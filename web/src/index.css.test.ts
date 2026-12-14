@@ -956,14 +956,16 @@ describe("index.css chat table breakout", () => {
     expect(cssSource).not.toContain("@container chat-column");
   });
 
-  it("re-homes the 120ch prose bump behind the viewport step that reached it", () => {
-    // The old chat-column query could only match once --chat-column-width hit
-    // 64rem, which happens at the >=2561px step alone; the media gate keeps
-    // prose from widening on ordinary wide viewports.
+  it("re-homes the 120ch prose bump to the pane width that reached it", () => {
+    // The old chat-column query measured the column's CONTENT box at 64rem.
+    // After the column's worst-case centered padding (2x1.75rem), that content
+    // box reaches 64rem only once the pane reaches 67.5rem — and only on the
+    // >=2561px viewport step that lets --chat-column-width reach 64rem at all.
+    // The gate pair must keep both halves, or starved panes widen prose.
     const bump = cssSource.match(
-      /@media \(min-width: 2561px\) \{\s*@container chat[^{]*\{[\s\S]*?\n\s*\}\n\}/,
+      /@media \(min-width: 2561px\) \{\s*@container chat \(min-width: 67\.5rem\) \{[\s\S]*?\n\s*\}\n\}/,
     );
-    expect(bump, "the 120ch prose bump lost its viewport gate").not.toBeNull();
+    expect(bump, "the 120ch prose bump lost its viewport or pane gate").not.toBeNull();
     expect(bump![0]).toContain("--chat-prose-width: 120ch");
   });
 });

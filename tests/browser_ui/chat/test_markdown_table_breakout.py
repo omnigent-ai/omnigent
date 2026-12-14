@@ -22,6 +22,7 @@ _EXTRA_WIDE_COLUMN_COUNT = 18
 _WIDE_TABLE_INDEX = 0
 _NARROW_TABLE_INDEX = 1
 _EXTRA_WIDE_TABLE_INDEX = 2
+_NESTED_TABLE_INDEX = 3
 
 
 def _table_markdown(column_count: int, row_count: int) -> str:
@@ -36,6 +37,12 @@ def _table_markdown(column_count: int, row_count: int) -> str:
     return "\n".join([header, rule, rows])
 
 
+def _indented(markdown: str, indent: str = " " * 6) -> str:
+    """Indent every line, e.g. to nest a table three list levels deep."""
+
+    return "\n".join(indent + line if line else line for line in markdown.split("\n"))
+
+
 _MESSAGE_MARKDOWN = (
     "Here is the run summary in prose, long enough to wrap onto several lines so the "
     "reading column's width is visible next to the tables below it.\n\n"
@@ -44,6 +51,13 @@ _MESSAGE_MARKDOWN = (
     "| Key | Value |\n| --- | --- |\n| Region | us-west-2 |\n| Status | healthy |\n\n"
     "And a very wide table that cannot fit even the widened column:\n\n"
     f"{_table_markdown(_EXTRA_WIDE_COLUMN_COUNT, 3)}\n\n"
+    "Tables nested in lists start further right, so their breakout budget must leave "
+    "their indentation out:\n\n"
+    "- Top level\n"
+    "  - Middle level\n"
+    "    - Leaf level\n"
+    "\n"
+    f"{_indented(_table_markdown(_WIDE_COLUMN_COUNT, 2))}\n\n"
     "Closing prose after the tables."
 )
 
@@ -60,6 +74,8 @@ _GEOMETRY_PROBE = """() => {
         wrapperWidths: wrappers.map((wrapper) => wrapper.getBoundingClientRect().width),
         widestRightEdge: Math.max(...wrappers.map(
             (wrapper) => wrapper.getBoundingClientRect().right)),
+        wrapperRightEdges: wrappers.map(
+            (wrapper) => wrapper.getBoundingClientRect().right),
         paneRight: pane.getBoundingClientRect().right,
         scrollerOverflow: scroller.scrollWidth - scroller.clientWidth,
         innerOverflow: wrappers.map((wrapper) => {
@@ -94,7 +110,7 @@ def test_tables_size_to_their_content_at_a_wide_viewport(
     expect(page.get_by_test_id("message-bubble")).to_be_visible()
     geometry = page.evaluate(_GEOMETRY_PROBE)
 
-    assert len(geometry["wrapperWidths"]) == 3
+    assert len(geometry["wrapperWidths"]) == 4
     wide = geometry["wrapperWidths"][_WIDE_TABLE_INDEX]
     narrow = geometry["wrapperWidths"][_NARROW_TABLE_INDEX]
     extra_wide = geometry["wrapperWidths"][_EXTRA_WIDE_TABLE_INDEX]
@@ -106,9 +122,10 @@ def test_tables_size_to_their_content_at_a_wide_viewport(
     # A table beyond the breakout cap stops at the cap and scrolls inside.
     assert extra_wide > wide
     assert geometry["innerOverflow"][_EXTRA_WIDE_TABLE_INDEX] > 1
-    # The breakout never reaches the pane's edge, so the transcript never
-    # gains a horizontal scrollbar.
-    assert geometry["widestRightEdge"] <= geometry["paneRight"]
+    # A table nested in lists starts further right, so its breakout must leave
+    # its indentation out: every wrapper stays clear of the pane's right edge
+    # (the inset the cap reserves), or the transcript would scroll sideways.
+    assert geometry["widestRightEdge"] <= geometry["paneRight"] - 12
     assert geometry["scrollerOverflow"] <= 1
 
 
@@ -120,10 +137,15 @@ def test_starved_viewport_keeps_the_column_bound_table(
     expect(page.get_by_test_id("message-bubble")).to_be_visible()
     geometry = page.evaluate(_GEOMETRY_PROBE)
 
-    assert len(geometry["wrapperWidths"]) == 3
-    for width in geometry["wrapperWidths"]:
-        assert abs(width - geometry["markdownWidth"]) <= 2
-    assert geometry["widestRightEdge"] <= geometry["paneRight"]
+    assert len(geometry["wrapperWidths"]) == 4
+    # Top-level tables stay on the column; the nested one stays on its
+    # indented container, so nothing grows past the column either way.
+    for index, width in enumerate(geometry["wrapperWidths"]):
+        if index == _NESTED_TABLE_INDEX:
+            assert width <= geometry["markdownWidth"]
+        else:
+            assert abs(width - geometry["markdownWidth"]) <= 2
+    assert geometry["widestRightEdge"] <= geometry["paneRight"] - 12
     assert geometry["scrollerOverflow"] <= 1
     # The wide tables overflow their wrappers, which scroll them in place.
     assert geometry["innerOverflow"][_WIDE_TABLE_INDEX] > 1
