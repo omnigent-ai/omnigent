@@ -47,8 +47,12 @@ from tests.e2e.conftest import (
 from tests.e2e.helpers import final_assistant_text
 from tests.e2e.test_runner_token_mint_429_e2e import _runner_log_tail
 
-# Runners wait out a rate-limited spec fetch from 0.26.0; the runner-compat CI pins older ones.
-pytestmark = pytest.mark.min_runner_version("0.26.0")
+pytestmark = [
+    # Runners wait out a rate-limited spec fetch from 0.26.0; the runner-compat CI pins older ones.
+    pytest.mark.min_runner_version("0.26.0"),
+    # The agent is installed and reinstalled with POST /v1/agents, which servers have from 0.18.0.
+    pytest.mark.min_server_version("0.18.0"),
+]
 
 _LIMIT_S = 20.0
 _RETRY_AFTER_S = 1
