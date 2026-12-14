@@ -16064,6 +16064,14 @@ async def _handle_mcp_tools_call(
         *,
         step: str,
     ) -> dict[str, Any]:
+        from omnigent.tools.builtins.upload_file import upload_execution_name
+
+        execute_params = {
+            **execute_params,
+            "name": upload_execution_name(
+                execute_params.get("name", ""), execute_params.get("arguments") or {}
+            ),
+        }
         body: dict[str, Any] = {"method": "tools/call", "params": execute_params}
         if operation_id is not None:
             body["_omnigent_operation"] = {"id": operation_id, "step": step}
