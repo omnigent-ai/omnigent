@@ -13,6 +13,7 @@ import weakref
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, Literal, NamedTuple
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
@@ -30,6 +31,7 @@ from omnigent.entities.conversation import (
     StartupInputOptions,
 )
 from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
+from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
 from omnigent.inner._subprocess_lifecycle import await_joined, to_thread_joined
 from omnigent.runtime import pending_inputs
 from omnigent.server.feature_flags import Feature, factory_may_be_enabled, resolve_feature_flags
@@ -48,10 +50,12 @@ from omnigent.stores.automatic_updates import EXPIRED_AUTOMATIC_LABEL, parse_aut
 from omnigent.stores.conversation_store import (
     MAX_PENDING_INPUTS,
     PENDING_INPUT_RESPONSE_ID,
+    SCHEDULED_TASK_ORIGIN_LABEL_KEY,
     STARTUP_LABEL,
     ConversationNotFoundError,
     ConversationStore,
     DeliveryClaim,
+    LabelChange,
     runner_seen_is_fresh,
 )
 from omnigent.stores.host_store import host_is_live
@@ -92,6 +96,35 @@ _UNCONFIRMED_INPUT_NOTE = (
 # How many transcript items on each side of an undelivered input its snapshot names.
 # Not every item renders, so clients place the message next to the nearest one they show.
 _NEIGHBOR_ITEM_LIMIT = 20
+
+
+# The labels that name a Slack manager's session and its watcher.
+_MANAGER_LABELS = (SCHEDULED_TASK_ORIGIN_LABEL_KEY, MANAGER_TARGET_LABEL)
+
+
+def _unlinked_manager_input(app: Any, conv: Any) -> bool:
+    """Whether *conv* is a Slack manager's session whose watcher is gone or Factory is off."""
+    from omnigent.factory.slack_manager_fire import manager_factory
+
+    task_id = conv.labels.get(SCHEDULED_TASK_ORIGIN_LABEL_KEY)
+    tasks = getattr(app.state, "scheduled_task_store", None)
+    if not conv.labels.get(MANAGER_TARGET_LABEL) or not task_id or tasks is None:
+        return False
+    task = tasks.get(task_id)
+    # Factory switched off while the sandbox started: the prompt is failed, and the next poll
+    # with Factory on replaces the session so its first start carries any saved record.
+    return task is None or task.state == "deleted" or manager_factory(app.state, task) is None
+
+
+class _StartupStopped(Exception):
+    """A stop cancelled the session's startup, so it settles the claimed input itself."""
+
+
+def _unless_stopped(startup: str | None) -> str | None:
+    """Keep the startup label as it is; refuse, rolling back the requeue, once a stop wrote it."""
+    if startup == "cancelled":
+        raise _StartupStopped
+    return startup
 
 
 class PendingInputRetryResult(NamedTuple):
@@ -294,33 +327,68 @@ class StartupInputContext:
         from omnigent.server.factory_turn_cap import (
             cap_not_preserved,
             inputs_closed,
-            reserve_input,
+            write_with_input_cap,
         )
 
         start_fire_stage("input_claim", session_id=session_id)
         # Read before the transition, so a switch that can't be read leaves the input queued.
         capped = await self.factory_cap_enabled(store, session_id, conversation=conversation)
-        won = await to_thread_joined(
-            store.transition_pending_input,
-            session_id,
-            self.input_id,
-            expected="in_progress",
-            status="incomplete",
-            created_at=self.input_created_at,
-        )
+        claimed: list[bool] = []
+
+        def transition(**changes: Any) -> bool:
+            won = store.transition_pending_input(
+                session_id,
+                self.input_id,
+                expected="in_progress",
+                status="incomplete",
+                created_at=self.input_created_at,
+                **changes,
+            )
+            claimed[:] = [won]
+            return won
+
+        try:
+            if capped and self.factory_level_cap is not None:
+                try:
+                    won = await write_with_input_cap(
+                        store,
+                        session_id,
+                        self.input_id,
+                        self.factory_level_cap,
+                        transition,
+                    )
+                except OmnigentError as error:
+                    if error.code != ErrorCode.FACTORY_ROUTER_UNAVAILABLE:
+                        raise
+                    self.deferred = True
+                    return False
+            else:
+                won = await to_thread_joined(transition)
+        except BaseException:
+            # A cancel can land after this claim committed: put back only the input it won,
+            # unless a stop cancelled the session's startup, which settles that input itself.
+            won_claim = bool(claimed) and claimed[-1]
+            try:
+                if won_claim:
+                    await self._requeue_unless_stopped(store, session_id)
+            except _StartupStopped:
+                pass  # The stop that cancelled startup settles this input.
+            except Exception:
+                # The original cancel or error still propagates; this input expires as before.
+                _logger.warning(
+                    "Could not requeue input %s for session %s",
+                    self.input_id,
+                    session_id,
+                    exc_info=True,
+                )
+            raise
         if won and self.factory_level_cap is not None and not capped:
             # Caps were switched off while the capped input waited, so it fails, not runs uncapped.
             await self._unclaim(store, session_id)
             raise cap_not_preserved()
         # ``capped`` implies a cap; the repeated check narrows its type.
         if won and capped and self.factory_level_cap is not None:
-            # Only the claim's winner reserves, and before the prompt is sent: a claimant
-            # that lost to an input which has since ended would save its cap again for good.
-            # The input's save reserved the cap already; this keeps a retried input capped.
             try:
-                await to_thread_joined(
-                    reserve_input, store, session_id, self.input_id, self.factory_level_cap
-                )
                 # Read after the transition, as a continuation reads the inputs after
                 # closing the queue, so one of them always sees the other.
                 self.deferred = await to_thread_joined(inputs_closed, store, session_id)
@@ -343,6 +411,18 @@ class StartupInputContext:
         if self.submitted:
             start_fire_stage("prompt_send", session_id=session_id)
         return self.submitted
+
+    async def _requeue_unless_stopped(self, store: ConversationStore, session_id: str) -> None:
+        """Put the input back unless a stop cancelled startup, in one conversation-locked write."""
+        await to_thread_joined(
+            store.transition_pending_input,
+            session_id,
+            self.input_id,
+            expected="incomplete",
+            status="in_progress",
+            created_at=self.input_created_at,
+            label_change=LabelChange(STARTUP_LABEL, _unless_stopped),
+        )
 
     async def _unclaim(self, store: ConversationStore, session_id: str) -> None:
         """Put the unsent input back in the queue, so it fails or waits as if never claimed."""
@@ -683,43 +763,29 @@ class ManagedStartupInputs:
                 )
             }
         )
-        try:
-            if factory_level_cap is not None:
-                from omnigent.server.factory_turn_cap import reserve_unsaved_input
+        append = partial(
+            self.conversations.append,
+            session_id,
+            [item],
+            **({"delivery_claim": delivery_claim} if delivery_claim is not None else {}),
+        )
+        if factory_level_cap is None:
+            saved = await to_thread_joined(append)
+        else:
+            from omnigent.server.factory_turn_cap import write_with_input_cap
 
-                await to_thread_joined(
-                    reserve_unsaved_input,
-                    self.conversations,
-                    session_id,
-                    input_id,
-                    factory_level_cap,
-                )
-            # Joined, so a create undone after a cancellation deletes this input too.
-            saved = await to_thread_joined(
-                self.conversations.append,
+            saved = await write_with_input_cap(
+                self.conversations,
                 session_id,
-                [item],
-                **({"delivery_claim": delivery_claim} if delivery_claim is not None else {}),
+                input_id,
+                factory_level_cap,
+                append,
             )
-            if saved[0].deduplicated and not _stable_id_reuse_is_exact_retry(saved[0], item):
-                raise OmnigentError(
-                    "This input id already belongs to a different message",
-                    code=ErrorCode.CONFLICT,
-                )
-            if factory_level_cap is not None:
-                from omnigent.server.factory_turn_cap import confirm_saved_input
-
-                await to_thread_joined(
-                    confirm_saved_input,
-                    self.conversations,
-                    session_id,
-                    input_id,
-                    factory_level_cap,
-                )
-        except BaseException:
-            if factory_level_cap is not None:
-                await self._release_unsaved_input(session_id, input_id)
-            raise
+        if saved[0].deduplicated and not _stable_id_reuse_is_exact_retry(saved[0], item):
+            raise OmnigentError(
+                "This input id already belongs to a different message",
+                code=ErrorCode.CONFLICT,
+            )
         if first:
             await to_thread_joined(
                 self.conversations.set_labels, session_id, {STARTUP_LABEL: "pending"}
@@ -755,20 +821,6 @@ class ManagedStartupInputs:
                     self.conversations.set_labels, session_id, {STARTUP_LABEL: "ready"}
                 )
         return saved[0]
-
-    async def _release_unsaved_input(self, session_id: str, input_id: str) -> None:
-        """Remove an enqueue's reservation unless its input was saved, even if cancelled."""
-        from omnigent.server.factory_turn_cap import release_unsaved_input
-
-        try:
-            await to_thread_joined(release_unsaved_input, self.conversations, session_id, input_id)
-        except Exception:
-            # The enqueue's own error matters more; the reservation stays, which is logged.
-            _logger.exception(
-                "Could not release the cap reserved for unsaved input %s in session %s",
-                input_id,
-                session_id,
-            )
 
     async def record_launch_failure(
         self,
@@ -1501,7 +1553,9 @@ class ManagedStartupInputs:
         dispatch_id = uuid4().hex
         try:
             conv = await asyncio.to_thread(
-                self.conversations.get_conversation, session_id, label_keys=label_keys
+                self.conversations.get_conversation,
+                session_id,
+                label_keys=None if label_keys is None else (*label_keys, *_MANAGER_LABELS),
             )
             current = await asyncio.to_thread(self.conversations.get_item, session_id, item.id)
             if (
@@ -1544,6 +1598,17 @@ class ManagedStartupInputs:
                 input_id=item.id,
                 dispatch_id=dispatch_id,
             )
+            if await asyncio.to_thread(_unlinked_manager_input, app, conv):
+                # Unlink removed this Slack manager while its sandbox started: never send it.
+                await asyncio.to_thread(
+                    self.conversations.transition_pending_input,
+                    session_id,
+                    item.id,
+                    expected="in_progress",
+                    status="failed",
+                    created_at=item.created_at,
+                )
+                return
             response = await self.dispatch(context, session_id, event)
             if response.get("denied"):
                 raise ValueError(str(response.get("reason", "Input denied by policy")))
