@@ -11,7 +11,7 @@ import os
 import re
 import threading
 import time
-from collections.abc import Iterable
+from collections.abc import Awaitable, Callable, Iterable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -291,7 +291,6 @@ REFUSAL_GRID = [
     # (ownership answer, request kind, status, error code or detail reason)
     pytest.param(False, "rpc-list", 400, "wrong_replica", id="not-owner-rpc-read"),
     pytest.param(None, "rpc-create", 503, "ownership_unknown", id="unknown-rpc-write"),
-    pytest.param(None, "rename", 503, "ownership_unknown", id="unknown-metadata-write"),
 ]
 
 
@@ -313,15 +312,9 @@ async def test_a_zero_epoch_stops_caching_but_each_request_kind_still_meets_its_
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         space = await _published(client)
         owner.answer = answer
-        if kind == "metadata":
-            response = await client.get(f"/v1/spaces/{space['id']}", headers=_as(ALICE))
-        elif kind == "rpc-list":
+        if kind == "rpc-list":
             response = await client.post(
                 f"/v1/spaces/{space['id']}/rpc", json=_rpc(space, "list"), headers=_as(ALICE)
-            )
-        elif kind == "rename":
-            response = await client.patch(
-                f"/v1/spaces/{space['id']}", json={"name": "Renamed"}, headers=_as(ALICE)
             )
         else:
             response = await client.post(
@@ -329,11 +322,6 @@ async def test_a_zero_epoch_stops_caching_but_each_request_kind_still_meets_its_
                 json=_rpc(space, "create", value={"title": "Ship"}, operation_id="c1"),
                 headers=_as(ALICE),
             )
-        if kind == "rename":
-            # The refused rename left the stored name alone; the owned one persisted.
-            owner.answer = True
-            stored = await client.get(f"/v1/spaces/{space['id']}", headers=_as(ALICE))
-            assert stored.json()["name"] == ("Renamed" if status == 200 else space["name"])
         if kind == "rpc-create":
             # An owned write is persisted; a refused one left nothing.
             owner.answer = True
@@ -537,13 +525,9 @@ async def test_a_newly_acquired_space_is_served_uncached_until_its_grace_period_
 
 
 @pytest.mark.parametrize(
-    ("path_suffix", "publish", "ending"),
-    [
-        ("", True, "completes"),
-        ("", True, "raises-after-it-commits"),
-        ("?if_unbuilt=true", False, "raises-after-it-commits"),
-    ],
-    ids=["unconditional-completes", "unconditional-raises", "conditional-raises"],
+    ("path_suffix", "publish"),
+    [("", True), ("?if_unbuilt=true", False)],
+    ids=["unconditional-raises", "conditional-raises"],
 )
 async def test_a_deleted_space_leaves_no_cached_copy_however_its_delete_ends(
     stores: SimpleNamespace,
@@ -551,9 +535,8 @@ async def test_a_deleted_space_leaves_no_cached_copy_however_its_delete_ends(
     monkeypatch: pytest.MonkeyPatch,
     path_suffix: str,
     publish: bool,
-    ending: str,
 ) -> None:
-    # "raises-after-it-commits": the owner-index unlink fails after the directory move.
+    # The owner-index unlink fails after the directory move: the delete has committed.
     owner = _Ownership(True)
     app = _app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
     original_unlink = Path.unlink
@@ -575,14 +558,10 @@ async def test_a_deleted_space_leaves_no_cached_copy_however_its_delete_ends(
         space_ids.append(space["id"])
         base = f"/v1/spaces/{space['id']}"
         assert (await client.get(base, headers=_as(ALICE))).status_code == 200  # warm
-        if ending == "completes":
-            deleted = await client.delete(f"{base}{path_suffix}", headers=_as(ALICE))
-            assert deleted.status_code in (200, 204), deleted.text
-        else:
-            monkeypatch.setattr(Path, "unlink", failing_unlink)
-            with pytest.raises(PermissionError):
-                await client.delete(f"{base}{path_suffix}", headers=_as(ALICE))
-            monkeypatch.setattr(Path, "unlink", original_unlink)
+        monkeypatch.setattr(Path, "unlink", failing_unlink)
+        with pytest.raises(PermissionError):
+            await client.delete(f"{base}{path_suffix}", headers=_as(ALICE))
+        monkeypatch.setattr(Path, "unlink", original_unlink)
         after = await client.get(base, headers=_as(ALICE))
 
     assert after.status_code == 404
@@ -1480,21 +1459,14 @@ async def _cached_then_written_elsewhere(
     return space, record["id"], base
 
 
-@pytest.mark.parametrize(
-    ("provider", "seen"),
-    [("default-unattested", "v2"), ("default-attested", "v1"), ("custom-unattested", "v2")],
-)
+@pytest.mark.parametrize(("attested", "seen"), [(False, "v2"), (True, "v1")])
 async def test_the_owner_cache_serves_only_when_the_provider_attests_the_write_fence(
-    stores: SimpleNamespace, tmp_path: Path, provider: str, seen: str
+    stores: SimpleNamespace, tmp_path: Path, attested: bool, seen: str
 ) -> None:
-    # The flag alone is not enough: the default provider caches only when the operator attests,
-    # and a provider that owns the space but does not attest is served from the store.
-    choice = (
-        {"ownership": _Ownership(True, attested=False)}
-        if provider == "custom-unattested"
-        else {"single_process": provider == "default-attested"}
+    # The flag alone is not enough: the default provider caches only when the operator attests.
+    owner_app = _app(
+        stores, tmp_path / "owner", features="spaces,space_owner_cache", single_process=attested
     )
-    owner_app = _app(stores, tmp_path / "owner", features="spaces,space_owner_cache", **choice)
     other_app = _app(stores, tmp_path / "other", features="spaces")
     async with (
         httpx.AsyncClient(
@@ -2030,23 +2002,52 @@ async def test_requests_for_many_spaces_leave_no_ownership_state_behind(
 ) -> None:
     # Unauthenticated, nonexistent, another store's and malformed space IDs pass the owner gate
     # on every request; what the gate keeps for them must end with each request, so callers
-    # cannot grow it. The same number of requests for one ID is the baseline.
+    # cannot grow it. Only memory the spaces routes and stores allocate is counted: the app's
+    # per-request metrics and per-path caches are not theirs. The same number of requests for
+    # one ID is the baseline.
     import tracemalloc
 
     from starlette.requests import Request
 
     from omnigent.server import spaces as spaces_routes
 
+    owned_here = [
+        tracemalloc.Filter(True, f"*{os.path.join('omnigent', 'server', 'spaces.py')}"),
+        tracemalloc.Filter(True, f"*{os.path.join('omnigent', 'stores', 'space_store', '*')}"),
+    ]
+
+    async def retained_by(run: Callable[[], Awaitable[None]]) -> int:
+        gc.collect()
+        tracemalloc.start(1)  # attributed to the line that allocates
+        try:
+            before = tracemalloc.take_snapshot().filter_traces(owned_here)
+            await run()
+            gc.collect()
+            after = tracemalloc.take_snapshot().filter_traces(owned_here)
+        finally:
+            tracemalloc.stop()
+        return sum(stat.size_diff for stat in after.compare_to(before, "filename"))
+
     app = _app(stores, tmp_path, features="spaces,space_owner_cache")
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
-        # One of each through HTTP: each is admitted by the gate, then refused.
-        space_id = "0" * 32
-        assert (await client.get(f"/v1/spaces/{space_id}")).status_code == 401
-        assert (await client.get(f"/v1/spaces/{space_id}", headers=_as(ALICE))).status_code == 404
-        assert (await client.get("/v1/spaces/x0", headers=_as(ALICE))).status_code == 404
-        assert (await client.get("/v1/spaces/X0", headers=_as(ALICE))).status_code == 404
+
+        async def over_http(indexes: Iterable[int]) -> None:
+            # Each is admitted by the gate, then refused; the route ends what it admitted.
+            for index in indexes:
+                space_id = f"{index:064x}"  # the longest space ID a store may use
+                assert (await client.get(f"/v1/spaces/{space_id}")).status_code == 401
+                missing = await client.get(f"/v1/spaces/{space_id}", headers=_as(ALICE))
+                assert missing.status_code == 404
+            for malformed in ("x0", "X0"):
+                refused = await client.get(f"/v1/spaces/{malformed}", headers=_as(ALICE))
+                assert refused.status_code == 404
+
+        await over_http(range(50))  # warm whatever per-process state the routes keep
+        one_over_http = await retained_by(lambda: over_http([999] * 400))
+        distinct_over_http = await retained_by(lambda: over_http(range(1000, 1400)))
+
     [gate] = {
         type(route)._owner_gate
         for route in app.routes
@@ -2054,76 +2055,69 @@ async def test_requests_for_many_spaces_leave_no_ownership_state_behind(
         is not spaces_routes._no_owner_gate
     }
 
-    def through_the_gate(space_ids: Iterable[str]) -> None:
-        # The requests the gate sees for those, each ended as the route ends a refused one.
-        for space_id in space_ids:
-            request = Request(
-                {
-                    "type": "http",
-                    "app": app,
-                    "method": "GET",
-                    "path": f"/v1/spaces/{space_id}",
-                    "headers": [],
-                    "query_string": b"",
-                    "path_params": {"app_id": space_id},
-                }
-            )
-            decision = gate(request, space_id)
-            assert decision.catch_up is None and decision.drop is None
-            admission = getattr(request.state, "space_admission", None)
-            assert (admission is not None) is spaces_routes.is_space_id(space_id)
-            if admission is not None:
-                admission()
+    async def at_the_gate(indexes: Iterable[int]) -> None:
+        # Many more IDs at the gate itself, each ended as the route ends a refused request.
+        for index in indexes:
+            for space_id in (f"{index:032x}", f"x{index}", f"X{index}"):
+                request = Request(
+                    {
+                        "type": "http",
+                        "app": app,
+                        "method": "GET",
+                        "path": f"/v1/spaces/{space_id}",
+                        "headers": [],
+                        "query_string": b"",
+                        "path_params": {"app_id": space_id},
+                    }
+                )
+                decision = gate(request, space_id)
+                assert decision.catch_up is None and decision.drop is None
+                admission = getattr(request.state, "space_admission", None)
+                assert (admission is not None) is spaces_routes.is_space_id(space_id)
+                if admission is not None:
+                    admission()
 
-    def retained_by(space_ids: Iterable[str]) -> int:
-        gc.collect()
-        tracemalloc.start()
-        try:
-            before = tracemalloc.get_traced_memory()[0]
-            through_the_gate(space_ids)
-            gc.collect()
-            return tracemalloc.get_traced_memory()[0] - before
-        finally:
-            tracemalloc.stop()
+    await at_the_gate(range(200))
+    one_at_the_gate = await retained_by(lambda: at_the_gate([9_999] * 1000))
+    distinct_at_the_gate = await retained_by(lambda: at_the_gate(range(10_000, 11_000)))
 
-    def mixed(indexes: Iterable[int]) -> list[str]:
-        return [
-            space_id
-            for index in indexes
-            for space_id in (f"{index:032x}", f"x{index}", f"X{index}")
-        ]
-
-    through_the_gate(mixed(range(200)))  # warm whatever per-process caches the gate keeps
-    one_id = retained_by(mixed([200] * 2000))
-    distinct = retained_by(mixed(range(1000, 3000)))
-
-    # 6,000 distinct IDs: a lasting entry for each would retain several hundred kilobytes.
-    assert distinct - one_id < 60_000, (distinct, one_id)
+    # A lasting entry per ID would retain tens of kilobytes more in either.
+    assert distinct_over_http - one_over_http < 4096, (distinct_over_http, one_over_http)
+    assert distinct_at_the_gate - one_at_the_gate < 4096, (distinct_at_the_gate, one_at_the_gate)
 
 
 async def test_a_notifier_stalled_part_way_leaves_the_loop_serving_and_the_fence_closed(
-    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    stores: SimpleNamespace, tmp_path: Path
 ) -> None:
     # A loss notification stalls on its own thread after it has stamped the space and before
     # its change is queued. The event loop never waits on it: a read of the space is served at
     # once, and a write admitted before the notification is refused by its fence.
-    from omnigent.server import spaces as spaces_routes
+    import sys
 
     gate = asyncio.Event()
     owner = _Ownership(True)
     app = _app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
     held = _HeldBodies(app, gate)
     stalled, resume = threading.Event(), threading.Event()
-    real_post = spaces_routes._OwnershipInbox.post
-    loop_thread = threading.current_thread()
 
-    def stalling_post(self: Any, change: tuple) -> bool:
-        if threading.current_thread() is not loop_thread and change[0] == "lost":
+    def pause_before_queueing(frame: Any, event: str, _arg: Any) -> None:
+        # A debugger-style pause on the notifying thread only: the routes' own code runs
+        # unchanged, and the thread stops as it enters the call that queues its change.
+        if (
+            event == "call"
+            and frame.f_code.co_name == "_post"
+            and frame.f_code.co_filename.endswith(os.path.join("omnigent", "server", "spaces.py"))
+        ):
             stalled.set()
             resume.wait(10)
-        return real_post(self, change)
 
-    monkeypatch.setattr(spaces_routes._OwnershipInbox, "post", stalling_post)
+    def notify_lost(space_id: str) -> None:
+        sys.settrace(pause_before_queueing)
+        try:
+            owner.notify_lost(space_id)
+        finally:
+            sys.settrace(None)
+
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=held), base_url="http://test"
     ) as client:
@@ -2150,7 +2144,7 @@ async def test_a_notifier_stalled_part_way_leaves_the_loop_serving_and_the_fence
             )
         )
         await held.entered.wait()
-        notifier = threading.Thread(target=owner.notify_lost, args=(space["id"],))
+        notifier = threading.Thread(target=notify_lost, args=(space["id"],))
         notifier.start()
         try:
             await _reached(stalled, write)

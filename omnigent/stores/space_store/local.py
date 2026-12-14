@@ -302,9 +302,9 @@ class LocalSpaceFiles(SpaceFiles):
 
     def delete_tree(self, path: str) -> None:
         target = self._resolve(path)
-        check_write_fence()
         trash = self._tmp_dir.parent / ".trash" / f"tree-{uuid.uuid4().hex}"
         trash.parent.mkdir(parents=True, exist_ok=True)
+        check_write_fence()  # just before the move: preparing the trash can take time
         # Moved out in one rename, so readers never see a partly removed directory.
         try:
             os.replace(target, trash)
@@ -711,8 +711,8 @@ class LocalSpaceStore(SpaceStore):
             if found is None:
                 return False
             space, segment = found
-            check_write_fence()
             trash.parent.mkdir(parents=True, exist_ok=True)
+            check_write_fence()  # just before the move: preparing the trash can take time
             try:
                 os.replace(self._space_dir(space_id), trash)
             except FileNotFoundError:

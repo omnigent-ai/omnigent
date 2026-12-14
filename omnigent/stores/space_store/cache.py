@@ -1,9 +1,8 @@
 """The owner's in-memory cache of space files.
 
 A process that owns a space serves its reads from memory and commits its writes through this
-cache. Nothing else writes the space while the owner holds it, so the cache needs no
-revalidation: it is filled only by reads that passed the store's normal checks, updated by the
-owner's own committed writes, and evicted least-recently-used under a byte budget.
+cache. Checked reads populate the cache; writes invalidate affected entries, and max-age expiry
+bounds missed-write staleness. Entries are evicted least-recently-used under a byte budget.
 
 Every invalidation bumps the space's epoch. A read captures the epoch before it reaches the
 store and fills the cache only if the epoch has not moved since, so a slow read cannot restore
@@ -443,7 +442,11 @@ class SpaceCache:
             )
             if not whole_space:
                 self._drop_scope(space_id, scope, path, drops, weight)
-                return
+                if self._bytes <= self._max_bytes:
+                    return
+                # No entry is left to evict, only other spaces' drops that fills in flight still
+                # need: this space's drops give way to a whole-space drop, which also refuses its
+                # fills in flight, so the total stays within its budget.
             # Bounded bookkeeping: past the limit, or the space's share, the whole space goes,
             # which is the same drop.
             dropped_at = self._mark_space_dropped(space_id)
