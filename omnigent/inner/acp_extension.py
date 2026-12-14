@@ -73,6 +73,9 @@ class AcpExtension:
         a JSON-RPC error, else ``None``.
     :param strict_model_selection: Fail the turn when the agent rejects a model
         selection, instead of answering on the model it already has.
+    :param steers_with_prompt: Given the ``initialize`` result, returns whether a
+        ``session/prompt`` sent during a running turn steers that turn. Off by
+        default, so a mid-turn message waits for the next turn.
     """
 
     name: str
@@ -84,6 +87,7 @@ class AcpExtension:
     delegate_fs_writes: bool = True
     turn_error_text: Callable[[str], str | None] | None = None
     strict_model_selection: bool = False
+    steers_with_prompt: Callable[[Mapping[str, object]], bool] | None = None
 
     @property
     def surfaces_subagents(self) -> bool:

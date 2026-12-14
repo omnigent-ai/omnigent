@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
 import shlex
 import subprocess
@@ -16,6 +18,7 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.inner.acp_executor import AcpAgentConfig, AcpExecutor
 from omnigent.inner.antigravity_acp import (
     ANTIGRAVITY_ACP_EXTENSION,
+    antigravity_steers_with_prompt,
     antigravity_system_prompt_meta,
     antigravity_turn_error,
     configure_antigravity_acp,
@@ -38,8 +41,10 @@ _FAKE_AGY = r"""
 import json, sys
 
 record = open(sys.argv[1], "a")
+agy_version = sys.argv[2] if len(sys.argv) > 2 else "1.5.30"
 authenticated = False
 pending = None
+held = None
 
 def send(obj):
     sys.stdout.write(json.dumps(obj) + "\n")
@@ -59,6 +64,7 @@ for line in sys.stdin:
     if method == "initialize":
         send({"jsonrpc": "2.0", "id": mid, "result": {
             "protocolVersion": 1,
+            "agentInfo": {"name": "Antigravity ACP Server", "version": agy_version},
             "agentCapabilities": {"promptCapabilities": {"image": True},
                                   "_meta": {"antigravity": {"systemPrompt": {"append": True}}}},
             "authMethods": [{"id": "oauth-personal"}, {"id": "gemini-api-key"}],
@@ -80,6 +86,24 @@ for line in sys.stdin:
         else:
             send({"jsonrpc": "2.0", "id": mid, "error": {
                 "code": -32602, "message": "Unknown model ID: " + params["modelId"]}})
+    elif method == "session/prompt" and held is not None:
+        # A prompt sent mid-turn steers the held turn. agy answers the held prompt first, then
+        # streams the steered reply, so updates arrive after the first prompt's response.
+        text = params["prompt"][0]["text"]
+        if "refuse" in text:
+            send({"jsonrpc": "2.0", "id": mid, "error": {
+                "code": -32600, "message": "No active turn to steer"}})
+            send({"jsonrpc": "2.0", "id": held, "result": {"stopReason": "end_turn"}})
+        else:
+            send({"jsonrpc": "2.0", "id": held, "result": {"stopReason": "end_turn"}})
+            update("agy-1", {"sessionUpdate": "agent_message_chunk",
+                             "content": {"type": "text", "text": "steered reply"}})
+            send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+        held = None
+    elif method == "session/prompt" and "hold" in params["prompt"][0]["text"]:
+        update("agy-1", {"sessionUpdate": "agent_message_chunk",
+                         "content": {"type": "text", "text": "working"}})
+        held = mid
     elif method == "session/prompt":
         text = params["prompt"][0]["text"]
         if "fail" in text or "missing" in text:
@@ -87,6 +111,11 @@ for line in sys.stdin:
                      else "\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n")
             update("agy-1", {"sessionUpdate": "agent_message_chunk", "content": {
                 "type": "text", "text": reply}})
+            send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+            continue
+        if "plain" in text:
+            update("agy-1", {"sessionUpdate": "agent_message_chunk",
+                             "content": {"type": "text", "text": "plain reply"}})
             send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
             continue
         update("agy-1", {"sessionUpdate": "tool_call", "status": "pending", **tool})
@@ -116,12 +145,12 @@ async def _run(
     ]
 
 
-def _wire_executor(tmp_path: Path) -> tuple[AcpExecutor, Path]:
+def _wire_executor(tmp_path: Path, *, agy_version: str = "1.5.30") -> tuple[AcpExecutor, Path]:
     """An executor driving the fake agy, and the file its received frames are recorded in."""
     agent = tmp_path / "fake_agy.py"
     agent.write_text(_FAKE_AGY)
     record = tmp_path / "requests.jsonl"
-    command = shlex.join([sys.executable, str(agent), str(record)])
+    command = shlex.join([sys.executable, str(agent), str(record), agy_version])
     executor = AcpExecutor(
         AcpAgentConfig(command=command, name="Antigravity ACP", auth_method_id="gemini-api-key"),
         cwd=str(tmp_path),
@@ -129,6 +158,102 @@ def _wire_executor(tmp_path: Path) -> tuple[AcpExecutor, Path]:
         extension=ANTIGRAVITY_ACP_EXTENSION,
     )
     return executor, record
+
+
+def _frames(record: Path) -> list[dict]:
+    return [json.loads(line) for line in record.read_text().splitlines()]
+
+
+def _prompt_texts(record: Path) -> list[str]:
+    return [
+        frame["params"]["prompt"][0]["text"]
+        for frame in _frames(record)
+        if frame.get("method") == "session/prompt"
+    ]
+
+
+async def _wait_until_agy_received(record: Path, text: str) -> None:
+    """Block until the fake agy has read a frame carrying *text* (it is then holding that turn)."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 10
+    while not (record.exists() and text in record.read_text()):
+        assert loop.time() < deadline, f"agy never received a prompt with {text!r}"
+        await asyncio.sleep(0.01)
+
+
+@pytest.mark.asyncio
+async def test_a_message_sent_mid_turn_steers_the_running_turn(tmp_path: Path) -> None:
+    """The steered reply streams into the open turn, which ends after both prompts answer."""
+    executor, record = _wire_executor(tmp_path)
+    try:
+        turn = asyncio.create_task(_run(executor, "hold the first turn"))
+        await _wait_until_agy_received(record, "hold the first turn")
+        assert executor.supports_live_message_queue()
+        assert await executor.enqueue_session_message("session", "also plain steer") is True
+        events = await asyncio.wait_for(turn, timeout=10)
+    finally:
+        await executor.close()
+
+    assert [e.text for e in events if isinstance(e, TextChunk)] == ["working", "steered reply"]
+    assert executor._turn_prompts is None
+    assert isinstance(events[-1], TurnComplete)
+    assert events[-1].response == "workingsteered reply"
+    assert _prompt_texts(record) == ["hold the first turn", "also plain steer"]
+    prompt_ids = [f["id"] for f in _frames(record) if f.get("method") == "session/prompt"]
+    assert len(set(prompt_ids)) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_refused_steer_runs_as_the_next_prompt_of_the_same_turn(tmp_path: Path) -> None:
+    """A steer agy refuses is not lost: it is sent again once the turn's prompts have answered."""
+    executor, record = _wire_executor(tmp_path)
+    try:
+        turn = asyncio.create_task(_run(executor, "hold the first turn"))
+        await _wait_until_agy_received(record, "hold the first turn")
+        assert await executor.enqueue_session_message("session", "refuse plain") is True
+        events = await asyncio.wait_for(turn, timeout=10)
+    finally:
+        await executor.close()
+
+    assert [e.text for e in events if isinstance(e, TextChunk)] == ["working", "plain reply"]
+    assert isinstance(events[-1], TurnComplete)
+    assert _prompt_texts(record) == ["hold the first turn", "refuse plain", "refuse plain"]
+
+
+@pytest.mark.asyncio
+async def test_agy_older_than_1_5_queues_a_mid_turn_message(tmp_path: Path) -> None:
+    executor, record = _wire_executor(tmp_path, agy_version="1.4.9")
+    turn = asyncio.create_task(_run(executor, "hold the first turn"))
+    try:
+        await _wait_until_agy_received(record, "hold the first turn")
+        assert not executor.supports_live_message_queue()
+        assert await executor.enqueue_session_message("session", "also plain steer") is False
+    finally:
+        turn.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await turn
+        await executor.close()
+
+    assert _prompt_texts(record) == ["hold the first turn"]
+
+
+@pytest.mark.parametrize(
+    ("initialize_result", "steers"),
+    [
+        ({"agentInfo": {"version": "1.5.30"}}, True),
+        ({"agentInfo": {"version": "1.5.0"}}, True),
+        ({"agentInfo": {"version": "v2.0.1"}}, True),
+        ({"agentInfo": {"version": "1.4.9"}}, False),
+        ({"agentInfo": {"version": "1.4.27"}}, False),
+        ({"agentInfo": {"version": "unknown"}}, False),
+        ({"agentInfo": {}}, False),
+        ({}, False),
+    ],
+)
+def test_steering_follows_the_agy_version_from_initialize(
+    initialize_result: dict[str, object], steers: bool
+) -> None:
+    assert antigravity_steers_with_prompt(initialize_result) is steers
 
 
 @pytest.mark.asyncio
