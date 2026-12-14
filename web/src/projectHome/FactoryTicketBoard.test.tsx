@@ -1498,6 +1498,9 @@ describe("Factory ticket label picker", () => {
       expect(within(priority).getByText("priority", { exact: true })).toBeInTheDocument();
       expect(within(priority).getByText("soon", { exact: true })).toBeInTheDocument();
       const waiting = screen.getByRole("option", { name: `waiting: ${longValue}` });
+      const waitingKey = within(waiting).getByText("waiting", { exact: true });
+      expect(waitingKey).toHaveClass("shrink-0", "max-w-1/2");
+      expect(waitingKey).not.toHaveClass("truncate");
       expect(within(waiting).getByText(longValue)).toHaveAttribute("title", longValue);
       await user.click(priority);
       await waitFor(() => expect(priority).toHaveAttribute("aria-checked", "false"));

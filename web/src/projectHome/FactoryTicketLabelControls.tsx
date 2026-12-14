@@ -425,7 +425,9 @@ export function TicketLabelEditor({
                     onClick={(event) => event.stopPropagation()}
                     onCheckedChange={() => toggle(label)}
                   />
-                  <span className="min-w-0 truncate font-normal">{label.key}</span>
+                  <span className="max-w-1/2 shrink-0 whitespace-normal wrap-anywhere font-normal">
+                    {label.key}
+                  </span>
                   <span
                     title={label.value}
                     className="ml-auto min-w-0 truncate text-muted-foreground"
