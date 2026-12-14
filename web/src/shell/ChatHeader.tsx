@@ -202,8 +202,9 @@ interface ChatHeaderProps {
    * for the default folder glyph. Shown as the breadcrumb's leading segment.
    */
   projectIcon?: string | null;
-  /** Show the authorized Factory name before its Lead's session title. */
-  showProjectName?: boolean;
+  /** Link a project team member’s chat to the authorized project home. */
+  projectLinkTo?: string;
+  leadPortrait?: ReactNode;
   /** Hide project controls for the currently gated role row. */
   projectReadOnly?: boolean;
   /**
@@ -390,7 +391,8 @@ export function ChatHeader({
   conversationTitle,
   projectName,
   projectIcon,
-  showProjectName = false,
+  projectLinkTo,
+  leadPortrait,
   projectReadOnly = false,
   titleLinkTo,
   pageTitle,
@@ -738,7 +740,7 @@ export function ChatHeader({
             conversationTitle={conversationTitle ?? UNTITLED_CONVERSATION_LABEL}
             projectName={projectName}
             projectIcon={projectIcon}
-            showProjectName={showProjectName}
+            projectLinkTo={projectLinkTo}
             projectTag={projectTag ?? undefined}
             titleSlot={titleSlot ?? undefined}
             titleLinkTo={titleLinkTo}
@@ -1028,6 +1030,7 @@ export function ChatHeader({
           </>
         )}
       </MobileHeaderButtonGroup>
+      {leadPortrait}
     </header>
   );
 }
