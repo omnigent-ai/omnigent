@@ -10221,6 +10221,7 @@ async def _dispatch_skill_slash_command_to_runner(
         conversation_store,
     )
 
+    from omnigent.native.permission_modes import acp_permission_turn_flag
     from omnigent.tools.browser_agent_tools import (
         browser_agent_tools_turn_flag,
         host_chrome_turn_flag,
@@ -10239,6 +10240,7 @@ async def _dispatch_skill_slash_command_to_runner(
         "browser_renderer_available": session_stream.has_subscribers(session_id),
         **browser_agent_tools_turn_flag(conv.labels),
         **host_chrome_turn_flag(),
+        **acp_permission_turn_flag(conv.labels),
         # The forwarded message carries ``meta_content`` — i.e. the
         # META item (persisted_items[1]), not the user-visible item.
         # Hand the runner that id so a cold-cache reload drops the
@@ -12596,6 +12598,16 @@ def _reject_server_reserved_label_seed(
         raise OmnigentError(
             "Tool monitoring labels are server-owned", code=ErrorCode.INVALID_INPUT
         )
+    from omnigent.native.permission_modes import ACP_PERMISSION_MODE_LABEL_KEY
+
+    if ACP_PERMISSION_MODE_LABEL_KEY in labels:
+        if not at_creation:
+            # Only create sets it, from the validated permission_mode.
+            raise OmnigentError(
+                "An ACP session's permission mode is set when it is created",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        del labels[ACP_PERMISSION_MODE_LABEL_KEY]
     from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
 
     if MANAGER_TARGET_LABEL in labels:

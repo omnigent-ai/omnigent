@@ -5,9 +5,12 @@ from __future__ import annotations
 import pytest
 
 from omnigent.native.permission_modes import (
+    ACP_PERMISSION_MODE_LABEL_KEY,
+    ACP_PERMISSION_MODES,
     APPROVAL_SKIPPING_PERMISSION_MODES,
     PERMISSION_LAUNCH_ARGS,
     PERMISSION_MODE_CONCEPTS,
+    acp_permission_turn_flag,
     automatic_review_launch_args,
     created_session_launch_args,
     inherited_permission_mode,
@@ -186,3 +189,47 @@ def test_every_codex_mode_preset_is_dropped(mode: str) -> None:
 )
 def test_without_codex_permission_args(args: list[str] | None, expected: list[str] | None) -> None:
     assert without_codex_permission_args(args) == (args if expected is None else expected)
+
+
+_ACP_GATED = [
+    (harness, mode)
+    for harness, modes in ACP_PERMISSION_MODES.items()
+    for mode in modes
+    if mode not in APPROVAL_SKIPPING_PERMISSION_MODES
+]
+
+
+@pytest.mark.parametrize(("harness", "mode"), _ACP_GATED)
+def test_acp_modes_that_keep_approval_carry_no_launch_args(harness: str, mode: str) -> None:
+    """ACP modes ride on the session label, so they add no CLI args at create time."""
+    assert created_session_launch_args(harness, mode) is None
+
+
+def test_acp_mode_that_skips_approval_is_refused() -> None:
+    with pytest.raises(ValueError, match="skips approval"):
+        created_session_launch_args("antigravity-acp", "bypassPermissions")
+
+
+def test_acp_refusal_names_the_acp_choices() -> None:
+    with pytest.raises(ValueError) as error:
+        created_session_launch_args("antigravity-acp", "auto")
+    message = str(error.value)
+    assert "is not a mode of 'antigravity-acp'" in message
+    assert "'acceptEdits'" in message
+    assert "'bypassPermissions'" not in message
+
+
+@pytest.mark.parametrize(
+    ("labels", "expected"),
+    [
+        ({ACP_PERMISSION_MODE_LABEL_KEY: "acceptEdits"}, {"acp_permission_mode": "acceptEdits"}),
+        ({ACP_PERMISSION_MODE_LABEL_KEY: ""}, {}),
+        ({"omnigent.other": "acceptEdits"}, {}),
+        (None, {}),
+    ],
+    ids=["set", "empty", "other-label", "no-labels"],
+)
+def test_acp_turn_flag_carries_only_a_set_mode(
+    labels: dict[str, str] | None, expected: dict[str, str]
+) -> None:
+    assert acp_permission_turn_flag(labels) == expected

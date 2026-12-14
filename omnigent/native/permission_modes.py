@@ -66,6 +66,15 @@ PERMISSION_LAUNCH_ARGS: dict[str, dict[str, list[str]]] = {
     "pi-native": {"ask": ["--omnigent-approval=ask"]},
 }
 
+# ACP harnesses keep the session's mode in a conversation label rather than CLI args.
+# Keep ACP_PERMISSION_MODES aligned with the web's ACP mode table in nativeHarnessModes.ts.
+ACP_PERMISSION_MODES: dict[str, tuple[str, ...]] = {
+    "antigravity-acp": ("default", "acceptEdits", "plan", "bypassPermissions"),
+}
+ACP_PERMISSION_MODE_LABEL_KEY = "omnigent.acp.permission_mode"
+# The per-turn runner field carrying the session's ACP mode, read into the spawn env.
+ACP_PERMISSION_MODE_TURN_KEY = "acp_permission_mode"
+
 # Shared by every rejection of an automation's permission_mode.
 AGENT_DEFAULT_PERMISSION_MODE_HINT = "JSON null (not the string 'null') for the agent default"
 
@@ -103,7 +112,7 @@ def created_session_launch_args(harness: str | None, mode: str) -> list[str] | N
             f"permission_mode {mode!r} skips approval, which a created session can't use; "
             "choose a mode that asks for approval or uses the harness's reviewer"
         )
-    modes = PERMISSION_LAUNCH_ARGS.get(harness or "", {})
+    modes = _permission_mode_args(harness)
     if mode not in modes:
         choices = [name for name in modes if name not in APPROVAL_SKIPPING_PERMISSION_MODES]
         supported = f"use one of {', '.join(map(repr, choices))}" if choices else "omit it"
@@ -111,6 +120,24 @@ def created_session_launch_args(harness: str | None, mode: str) -> list[str] | N
             f"permission_mode {mode!r} is not a mode of {harness or 'this agent'!r}; {supported}"
         )
     return list(modes[mode]) or None
+
+
+def _permission_mode_args(harness: str | None) -> dict[str, list[str]]:
+    """The modes a harness takes at create time, each with its CLI args (empty for ACP)."""
+    if harness in ACP_PERMISSION_MODES:
+        return {name: [] for name in ACP_PERMISSION_MODES[harness]}
+    return PERMISSION_LAUNCH_ARGS.get(harness or "", {})
+
+
+def acp_permission_turn_flag(labels: Mapping[str, str] | None) -> dict[str, str]:
+    """
+    The session's ACP permission mode, to spread into its per-turn runner message.
+
+    :param labels: The session's labels.
+    :returns: ``{"acp_permission_mode": <mode>}`` for an ACP session that has one, else ``{}``.
+    """
+    mode = (labels or {}).get(ACP_PERMISSION_MODE_LABEL_KEY)
+    return {ACP_PERMISSION_MODE_TURN_KEY: mode} if mode else {}
 
 
 def without_codex_permission_args(
@@ -203,6 +230,12 @@ PERMISSION_MODE_CONCEPTS: dict[str, dict[str, str]] = {
         "yolo": "full-access",
     },
     "antigravity-native": {"default": "manual", "skip": "full-access"},
+    "antigravity-acp": {
+        "default": "manual",
+        "acceptEdits": "edit-automatic",
+        "plan": "read-only",
+        "bypassPermissions": "full-access",
+    },
 }
 
 # A child spawned to do work inherits these. A planning or read-only parent's
