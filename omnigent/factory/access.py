@@ -300,7 +300,15 @@ async def require_project(
         if source is not None:
             # An agent filed in another project needs that project's board-reader link.
             origin = getattr(request.state, "verified_agent_origin", None)
-            home_project_id = origin.source.project_id if origin and origin.source else None
+            home = origin.source if origin else None
+            home_project_id = home.project_id if home else None
+            if home is not None and home_project_id is None:
+                # A child filed only through its parent counts as in that parent's project.
+                resolved, home_project_id = request.app.state.agent_session_scope.filed_project(
+                    home.id
+                )
+                if not resolved:
+                    raise not_found()
             if home_project_id is not None and home_project_id != caller.project.id:
                 from omnigent.factory import board_reads
 
