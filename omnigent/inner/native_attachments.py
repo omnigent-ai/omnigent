@@ -138,6 +138,7 @@ FILESYSTEM_ATTACHMENT_UPLOAD_HARNESSES: frozenset[str] = FILESYSTEM_ATTACHMENT_H
     "kimi-native",
     "hermes-native",
     "devin-native",
+    "prime-native",
 }
 
 # Advertised by builds that can deliver and restore these attachments.

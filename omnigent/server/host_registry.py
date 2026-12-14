@@ -48,6 +48,7 @@ from omnigent.host.frames import (
     HostMcpServersResultFrame,
     HostMcpToolsResultFrame,
     HostPluginsResultFrame,
+    HostPrimeSessionsResultFrame,
     HostProbeAccountsFrame,
     HostSetMcpServerEnabledResultFrame,
     HostSkillContentResultFrame,
@@ -209,6 +210,7 @@ def _fail_pending_inventory(pending: dict[str, asyncio.Future[Any]], host_id: st
 def _fail_pending_skills(conn: HostConnection) -> None:
     """Fail skill-discovery requests as soon as their host disappears."""
     _fail_pending_inventory(conn.pending_skills, conn.host_id)
+    _fail_pending_inventory(conn.pending_prime_sessions, conn.host_id)
 
 
 def _fail_pending_mcp_servers(conn: HostConnection) -> None:
@@ -650,6 +652,9 @@ class HostConnection:
         default_factory=dict,
     )
     pending_skills: dict[str, asyncio.Future[HostSkillsResultFrame]] = field(
+        default_factory=dict,
+    )
+    pending_prime_sessions: dict[str, asyncio.Future[HostPrimeSessionsResultFrame]] = field(
         default_factory=dict,
     )
     pending_harness_startup: dict[str, asyncio.Future[HarnessStartup | None]] = field(

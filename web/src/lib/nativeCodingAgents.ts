@@ -74,7 +74,8 @@ export type NativeCodingAgentIconKind =
   | "antigravity"
   | "kimi"
   | "hermes"
-  | "devin";
+  | "devin"
+  | "prime";
 export type NativeCodingAgentCapability =
   | "permissionMode"
   | "approvalMode"
@@ -271,6 +272,15 @@ export const NATIVE_CODING_AGENTS = [
     iconKind: "hermes",
     sortRank: 80,
   },
+  {
+    key: "prime",
+    agentName: "prime-native-ui",
+    harness: "prime-native",
+    wrapperLabel: "prime-native-ui",
+    displayName: "Prime Agent",
+    iconKind: "prime",
+    sortRank: 85,
+  },
 ] as const satisfies readonly NativeCodingAgentSpec[];
 
 const BY_AGENT_NAME = new Map<string, NativeCodingAgentSpec>(
@@ -306,6 +316,9 @@ const HARNESS_ALIASES: Record<string, string> = {
   "native-qwen": "qwen-native",
   "native-kimi": "kimi-native",
   "native-hermes": "hermes-native",
+  "native-prime": "prime-native",
+  "prime": "prime-native",
+  "prime-agent": "prime-native",
   "native-opencode": "opencode-native",
 };
 

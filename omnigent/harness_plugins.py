@@ -26,6 +26,7 @@ from omnigent._wrapper_labels import (
     KIRO_NATIVE_WRAPPER_VALUE,
     OPENCODE_NATIVE_WRAPPER_VALUE,
     PI_NATIVE_WRAPPER_VALUE,
+    PRIME_NATIVE_WRAPPER_VALUE,
     QWEN_NATIVE_WRAPPER_VALUE,
     UI_MODE_LABEL_KEY,
     UI_MODE_TERMINAL_VALUE,
@@ -266,6 +267,15 @@ HERMES_NATIVE_CODING_AGENT = NativeCodingAgent(
     terminal_name="hermes",
 )
 
+PRIME_NATIVE_CODING_AGENT = NativeCodingAgent(
+    key="prime",
+    display_name="Prime Agent",
+    agent_name="prime-native-ui",
+    harness="prime-native",
+    wrapper_label=PRIME_NATIVE_WRAPPER_VALUE,
+    terminal_name="prime",
+)
+
 
 # Native harnesses whose spawn-env builder takes a ``bridge_id=`` resolved from
 # a session label. Their label key follows the uniform
@@ -324,6 +334,7 @@ _BUILTIN_NATIVE_PROVIDERS: tuple[NativeHarnessProvider, ...] = tuple(
         KIMI_NATIVE_CODING_AGENT,
         HERMES_NATIVE_CODING_AGENT,
         DEVIN_NATIVE_CODING_AGENT,
+        PRIME_NATIVE_CODING_AGENT,
     )
 )
 
@@ -598,6 +609,22 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         instruction_delivery=_ID.NOT_DELIVERED,
         workspace_file_mentions=True,
     ),
+    "prime-native": _C(
+        _IM.NATIVE_TUI,
+        _EL.NONE,
+        _RS.WARM_REATTACH,
+        _EF.NONE,
+        _MF.MULTI,
+        _AU.OWN_AUTH,
+        subagents=False,
+        interrupt=True,
+        streaming=True,
+        fork_history=_FH.REBUILD,
+        shell_tool_name="python_repl",
+        shell_tool_prompt=_SHELL_PROMPT,
+        instruction_delivery=_ID.NOT_DELIVERED,
+        workspace_file_mentions=True,
+    ),
     # SDK / subprocess harnesses (run the vendor model directly). The first four
     # are bench-verified interrupt=streaming=True.
     "claude-sdk": _C(
@@ -794,6 +821,7 @@ _BUILTIN_CONTRIBUTION = HarnessContribution(
             "goose-native",
             "hermes",
             "hermes-native",
+            "prime-native",
             "kimi",
             "kimi-native",
             "kiro-native",
@@ -827,6 +855,7 @@ _BUILTIN_CONTRIBUTION = HarnessContribution(
         "goose-native": "omnigent.inner.goose_native_harness",
         "hermes": "omnigent.inner.hermes_harness",
         "hermes-native": "omnigent.inner.hermes_native_harness",
+        "prime-native": "omnigent.inner.prime_native_harness",
         "kimi": "omnigent.inner.kimi_harness",
         "kimi-native": "omnigent.inner.kimi_native_harness",
         "kiro-native": "omnigent.inner.kiro_native_harness",
@@ -860,6 +889,9 @@ _BUILTIN_CONTRIBUTION = HarnessContribution(
         "native-devin": "devin-native",
         "native-goose": "goose-native",
         "native-hermes": "hermes-native",
+        "prime": "prime-native",
+        "prime-agent": "prime-native",
+        "native-prime": "prime-native",
         "native-kimi": "kimi-native",
         "native-kiro": "kiro-native",
         "native-opencode": "opencode-native",
@@ -880,6 +912,7 @@ _BUILTIN_CONTRIBUTION = HarnessContribution(
             "goose-native",
             "hermes-native",
             "kimi-native",
+            "prime-native",
             "kiro-native",
             "native-agy",
             "native-antigravity",
@@ -890,6 +923,7 @@ _BUILTIN_CONTRIBUTION = HarnessContribution(
             "native-goose",
             "native-hermes",
             "native-kimi",
+            "native-prime",
             "native-kiro",
             "native-opencode",
             "native-pi",
@@ -912,6 +946,7 @@ _BUILTIN_CONTRIBUTION = HarnessContribution(
         KIMI_NATIVE_CODING_AGENT,
         HERMES_NATIVE_CODING_AGENT,
         DEVIN_NATIVE_CODING_AGENT,
+        PRIME_NATIVE_CODING_AGENT,
     ),
     native_providers=_BUILTIN_NATIVE_PROVIDERS,
     # Catalog rows gate readiness on their vendor binary; the install spec also
@@ -959,6 +994,7 @@ _BUILTIN_CONTRIBUTION = HarnessContribution(
         "cursor": "Cursor",
         "devin-native": "Devin",
         "hermes": "Hermes",
+        "prime-native": "Prime Agent",
         # openai-agents is intentionally omitted from the picker catalog: it
         # stays a valid harness for YAML specs (and the credential-free
         # integration mock LLM), but is no longer offered as a UI pick.

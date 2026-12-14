@@ -104,6 +104,9 @@ OMNIGENT_HARNESSES = frozenset(
         "goose-native",
         "hermes",
         "hermes-native",
+        "prime",
+        "prime-agent",
+        "prime-native",
         "openai-agents",
         "open-responses",
         "opencode-native",
@@ -129,6 +132,7 @@ OMNIGENT_HARNESS_ALIASES = frozenset(
         "opencode",
         "native-opencode",
         "native-hermes",
+        "native-prime",
         "github-copilot",
         "native-kimi",
     }
