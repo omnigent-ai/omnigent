@@ -2581,19 +2581,52 @@ body {
   margin-bottom: 0;
 }
 
-/* Use the usable chat column so side panels and split views keep narrow prose. */
-.chat-conversation-content {
-  container: chat-column / inline-size;
-}
-
 .is-assistant {
   --chat-prose-width: 80ch;
 }
 
-@container chat-column (min-width: 64rem) {
-  .is-assistant {
-    --chat-prose-width: 120ch;
+/* The chat column no longer establishes a size container, so the transcript
+ * pane (the `chat` container) is the nearest one for chat content and wide
+ * blocks can measure the pane. This bump used to query the column's content
+ * box at 64rem, which only --chat-column-width's >=2561px step can reach and
+ * which — after the column's centered padding — means a pane of at least
+ * 67.5rem. The media gate keeps the viewport reach; the pane threshold keeps
+ * starved panes on 80ch exactly as before. */
+@media (min-width: 2561px) {
+  @container chat (min-width: 67.5rem) {
+    .is-assistant {
+      --chat-prose-width: 120ch;
+    }
   }
+}
+
+/* Wide tables break out of the reading column, Pageless-style: a table grows
+ * past the column only as far as its content needs, up to the pane's free
+ * space. width:max-content sizes the wrapper to the table's unwrapped width,
+ * min-width keeps tables narrower than the column at today's full column
+ * width, and max-width caps the growth at the pane's right flank (minus a
+ * 2.5rem inset), so the scroller never gains horizontal overflow: the flank
+ * already excludes the centered column, so indentation cancels out and a
+ * starved pane (pane <= column) computes no breakout at all. A table wider
+ * than the cap still scrolls inside its wrapper, as before. */
+@container chat (min-width: 0px) {
+  .chat-markdown [data-streamdown="table-wrapper"] {
+    --chat-table-breakout: max(
+      0px,
+      (100cqw - min(var(--chat-column-width, 48rem), 100cqw)) / 2 - 2.5rem
+    );
+    width: max-content;
+    min-width: 100%;
+    max-width: calc(100% + var(--chat-table-breakout));
+  }
+}
+
+/* Worked-for narration folds clip their content, so a breakout wrapper would
+ * push its trailing columns and controls past the fold's clipping edge where
+ * nothing can reach them. Inside a fold, tables stay fold-bound and scroll
+ * internally instead. */
+.turn-fold-content [data-streamdown="table-wrapper"] {
+  max-width: 100%;
 }
 
 /* Prose shares one limit in ordinary replies and replies with wide content. */
