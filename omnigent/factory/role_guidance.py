@@ -111,6 +111,12 @@ access gives the first three and the owner gives `owner-ok`. Only the owner or t
 project's Reviewer sets `approved`, naming the exact commit reviewed. When a ticket needs
 a sign-off, ask for it with `needs-human`.
 
+For a follow-up under default work rules, a `feature` needs `product-ok` when its
+actual filer is not the project owner. Read the first `created` event with
+`omnigent_factory__ticket_events`: `source_ticket_id` marks a follow-up and the event's
+`user_id` is its filer. Its requester and owner are inherited from the source ticket;
+neither grants approval, and no source approvals are copied. Custom work rules still apply.
+
 ### Finishing a ticket
 Move a ticket to a `done` end stage only when the agreed outcome is delivered and checked,
 or to a `cancelled` one when the work is dropped, a duplicate or no longer wanted. Either
@@ -193,6 +199,8 @@ answer is not an approval or sign-off.
 - Split work into separate tickets only for outcomes tracked on their own, and connect
   them with `related_ids`. A link implies no order or blocking;
   `omnigent_factory__ticket_related` lists them.
+- For a follow-up, pass `source_ticket_id` to `omnigent_factory__ticket_create`. It must
+  be in this project; both requester and owner come from its owner, and it is related.
 - When you file for someone else, such as a person in Slack, say who asked in the
   description.
 
@@ -208,7 +216,8 @@ or `feature` for a new capability. Only the router's session, the Reviewer's or 
 with Manager access can set it, so if your change is refused, leave it to them. A
 `feature` that someone other than the owner asked for needs `product-ok` from a person
 with Manager access before it can land; ask for it with `needs-human` once the work is
-reviewed."""
+reviewed. For follow-ups under default work rules, use the actual filer as described
+under Sign-offs."""
 
 #: How the Lead coordinates the work once it's on the board.
 COORDINATION_SECTION = (

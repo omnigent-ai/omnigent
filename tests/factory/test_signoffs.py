@@ -22,6 +22,53 @@ from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStor
 OWNER, EDITOR, MANAGER = "owner@example.com", "editor@example.com", "manager@example.com"
 
 
+@pytest.mark.parametrize("requester", [OWNER, EDITOR])
+@pytest.mark.parametrize("filer", [OWNER, EDITOR])
+@pytest.mark.parametrize("custom", [False, True])
+def test_follow_up_product_approval_preserves_other_landing_rules(
+    requester: str, filer: str, custom: bool
+) -> None:
+    from omnigent.factory.signoffs import land_gate, pending_sign_offs
+    from omnigent.factory.stages import default_stages
+    from omnigent.factory.ticket_store import FollowUp
+    from omnigent.factory.work_rules import default_work_rules
+
+    settings = {}
+    kind = "feature"
+    if custom:
+        rules = default_work_rules().document()
+        kind = "special"
+        rules["kinds"].append(
+            {
+                "id": kind,
+                "name": "Special",
+                "land": {
+                    "owner": {"allowed": True, "requires": ["approved", "product-ok"]},
+                    "non_owner": {"allowed": True, "requires": ["approved", "owner-ok"]},
+                },
+            }
+        )
+        settings = {"work_rules": rules}
+    labels = [{"key": "kind", "value": kind}, {"key": "approved", "value": "a" * 40}]
+    options = {"requested_by": requester, "owner": OWNER, "settings": settings}
+    follow_up = FollowUp("a" * 32, filer)
+    pending = pending_sign_offs(labels, follow_up=follow_up, **options)
+    expected = (
+        (["product-ok"] if requester == OWNER else ["owner-ok"])
+        if custom
+        else (["product-ok"] if filer != OWNER else [])
+    )
+    assert pending == expected
+    assert land_gate(
+        labels, stage=default_stages().initial, follow_up=follow_up, **options
+    ).may_land == (not expected)
+    # Ordinary tickets retain requester-based product approval.
+    if not custom:
+        assert pending_sign_offs(labels, **options) == (
+            ["product-ok"] if requester != OWNER else []
+        )
+
+
 @pytest.fixture
 def board(db_uri: str) -> Iterator[tuple[FactoryRuntime, str]]:
     project = SqlAlchemyProjectStore(db_uri).create(uuid.uuid4().hex, "Review board", OWNER)

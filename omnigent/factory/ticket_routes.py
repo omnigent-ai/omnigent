@@ -97,6 +97,15 @@ class TicketCreate(BaseModel):
     stage_id: Id | None = None
     labels: list[Label] = Field(default_factory=list, max_length=tickets.LABELS_MAX)
     related_ids: list[Id] = Field(default_factory=list, max_length=RELATED_IDS_MAX)
+    source_ticket_id: Id | None = Field(
+        default=None,
+        description=(
+            "Optional same-project source ticket for a follow-up (Editor required). "
+            "Its owner becomes both requester and owner; it is linked as related. "
+            "No source labels or approvals are copied; the actual filer stays in the audit."
+            " The default product-ok rule uses the actual filer."
+        ),
+    )
     external_ref: str | None = Field(
         default=None,
         min_length=1,

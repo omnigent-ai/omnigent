@@ -337,6 +337,14 @@ class EventActor:
 
 
 @dataclass(frozen=True)
+class FollowUp:
+    """Immutable source and actual filer from the ticket's created event."""
+
+    source_ticket_id: str
+    filed_by: str | None
+
+
+@dataclass(frozen=True)
 class Ticket:
     project_id: str
     id: str
@@ -353,6 +361,7 @@ class Ticket:
     updated_at: int
     owner_id: str | None = None
     number: int | None = None
+    follow_up: FollowUp | None = None
 
 
 @dataclass(frozen=True)
@@ -640,7 +649,7 @@ def _labels(labels: Iterable[dict[str, str]]) -> list[dict[str, str]]:
     return checked
 
 
-def _ticket(row: SqlProjectTicket) -> Ticket:
+def _ticket(row: SqlProjectTicket, follow_up: FollowUp | None = None) -> Ticket:
     number = None if "number" in inspect(row).unloaded else row.number
     return Ticket(
         project_id=row.project_id,
@@ -658,6 +667,7 @@ def _ticket(row: SqlProjectTicket) -> Ticket:
         created_at=row.created_at,
         updated_at=row.updated_at,
         number=number,
+        follow_up=follow_up,
     )
 
 
@@ -934,6 +944,10 @@ class SqlAlchemyProjectTicketStore:
         labels: Iterable[dict[str, str]] = (),
         related_ids: Sequence[str] = (),
         requested_by: str | None = None,
+        choose_requester: Callable[
+            [Session], tuple[str | None, Sequence[tuple[str, dict[str, Any]]]]
+        ]
+        | None = None,
         payload: dict[str, Any] | None = None,
         events: Sequence[tuple[str, dict[str, Any]]] = (),
     ) -> tuple[Ticket, list[TicketEvent]]:
@@ -947,11 +961,12 @@ class SqlAlchemyProjectTicketStore:
         before the ticket commits. *events* are ``(kind, payload)`` pairs recorded
         after the ``created`` event. *check_project* runs under the project lock
         using the write session, before the ticket is created.
+        *choose_requester* resolves attribution and its events in that session after
+        the project check, replacing *requested_by* and *events*.
         """
         project_id = _require_id(project_id, "project")
         if (stage_id is None) == (choose_stage is None):
             raise TicketStoreError("give stage_id or choose_stage")
-        _check_kinds(kind for kind, _ in events)
         ticket_id = uuid.uuid4().hex
         checked_labels = _labels(labels)
         packed_related = _pack_related(related_ids)
@@ -965,6 +980,10 @@ class SqlAlchemyProjectTicketStore:
                 raise TicketProjectNotFoundError("project not found")
             if check_project is not None:
                 check_project(session, project)
+            requester, recorded_events = (
+                choose_requester(session) if choose_requester else (requested_by, events)
+            )
+            _check_kinds(kind for kind, _ in recorded_events)
             stage, recorded = (
                 choose_stage(project) if choose_stage is not None else (stage_id or "", {})
             )
@@ -990,7 +1009,7 @@ class SqlAlchemyProjectTicketStore:
                 labels=checked_labels,
                 related_ids=packed_related,
                 latest_update="",
-                requested_by=requested_by,
+                requested_by=requester,
                 comment_count=0,
                 next_event_position=1,
                 created_at=now,
@@ -1002,7 +1021,7 @@ class SqlAlchemyProjectTicketStore:
             created = {**(payload or {}), **recorded}
             event_rows = [_event_row(row, 0, "created", created, actor, now, self._session_ids)]
             session.add(event_rows[0])
-            for kind, event_payload in events:
+            for kind, event_payload in recorded_events:
                 event_rows.append(
                     _append(
                         session, row, kind, event_payload, actor, session_ids=self._session_ids
@@ -1043,19 +1062,53 @@ class SqlAlchemyProjectTicketStore:
                 raise TicketNumberConflictError("ticket number allocation conflicted") from exc
             raise
 
-    def get_ticket(self, project_id: str, ticket_id: str) -> Ticket | None:
-        """The ticket by primary key, or ``None``."""
+    def get_ticket(
+        self,
+        project_id: str,
+        ticket_id: str,
+        *,
+        session: Session | None = None,
+        include_follow_up: bool = False,
+    ) -> Ticket | None:
+        """The ticket by primary key, or ``None``; lock it in a supplied write session."""
         key = self._ticket_key(project_id, ticket_id)
         if key is None:
             return None
         numbers_ready = self._ticket_numbers_ready()
+        if session is not None:
+            row = _ticket_row(session, key, include_number=numbers_ready, with_for_update=True)
+            return (
+                _ticket(row, self._follow_up(session, key) if include_follow_up else None)
+                if row is not None
+                else None
+            )
         with self._session("select_ticket") as session:
             row = _ticket_row(
                 session,
                 key,
                 include_number=numbers_ready,
             )
-            return _ticket(row) if row is not None else None
+            return (
+                _ticket(row, self._follow_up(session, key) if include_follow_up else None)
+                if row is not None
+                else None
+            )
+
+    def _follow_up(self, session: Session, key: tuple[int, str, str]) -> FollowUp | None:
+        rows = select_envelope_rows(
+            session,
+            _first_event_query(key, "created").where(SqlProjectTicketEvent.position == 0),
+            SqlProjectTicketEvent,
+        )
+        if not rows:
+            return None
+        event = _event(rows[0], self._session_ids)
+        if "source_ticket_id" not in event.payload:
+            return None
+        source_id = parse_id(event.payload["source_ticket_id"])
+        if source_id is None:
+            raise EnvelopeDecodeError("follow-up source must be a ticket id")
+        return FollowUp(source_id, event.actor.user_id)
 
     def get_ticket_by_number(self, project_id: str, number: int) -> Ticket | None:
         """A project's ticket by its alternate number, or ``None``."""
@@ -1922,6 +1975,7 @@ class SqlAlchemyProjectTicketStore:
         lock_project: bool = False,
         check_project: Callable[[Session, Project], None] | None = None,
         latest_kind: str | None = None,
+        include_follow_up: bool = False,
     ) -> tuple[Ticket, list[TicketEvent]] | None:
         """Apply the change *edit* chooses from the locked ticket, with its events, at once.
 
@@ -1966,9 +2020,10 @@ class SqlAlchemyProjectTicketStore:
                 if latest_kind is not None
                 else None
             )
+            follow_up = self._follow_up(session, key) if include_follow_up else None
             change = edit(
                 project,
-                _ticket(row),
+                _ticket(row, follow_up),
                 _event(latest, self._session_ids) if latest is not None else None,
             )
             _check_kinds(kind for kind, _ in change.events)
@@ -2021,7 +2076,7 @@ class SqlAlchemyProjectTicketStore:
             if changed or events:
                 _keep_filter_columns(session, row)
             flush_envelope_rows(session)
-            return _ticket(row), [_event(event, self._session_ids) for event in events]
+            return _ticket(row, follow_up), [_event(event, self._session_ids) for event in events]
 
         return _sized(lambda: run_write_transaction(self._session_immediate, "edit_ticket", write))
 

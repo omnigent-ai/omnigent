@@ -188,6 +188,108 @@ async def test_shared_roles_hold_their_levels_and_owner_gates(board: Any, db_uri
     assert (await call("POST", ":delete-all", user=AS_BOB))["remaining"] == 0
 
 
+async def test_follow_up_uses_source_owner_with_fresh_approvals(board: Any, db_uri: str) -> None:
+    call = board.request
+    source = await call(
+        "POST",
+        title="Original request",
+        labels=[
+            {"key": "kind", "value": "feature"},
+            {"key": "product-ok"},
+            {"key": "risk-ok"},
+            {"key": "push-ok"},
+            {"key": "owner-ok", "value": "a" * 40},
+            {"key": "approved", "value": "a" * 40},
+        ],
+    )
+    before = board.factory.tickets.count_project_tickets(board.project)
+    for level, status in ((None, 404), (LEVEL_READ, 403)):
+        if level is not None:
+            _share(db_uri, board.project, level)
+        await call(
+            "POST", title="Refused", source_ticket_id=source["id"], user=AS_BOB, status=status
+        )
+    other_project = await _project(board.client, db_uri)
+    foreign = await board.client.post(
+        f"/v1/projects/{other_project}/tickets", headers=AS_ALICE, json={"title": "Private"}
+    )
+    assert foreign.status_code == 200
+    for source_id in (foreign.json()["id"], uuid.uuid4().hex, "not-an-id"):
+        refused = await call("POST", title="Refused", source_ticket_id=source_id, status=404)
+        assert refused["error"]["message"] == "Ticket not found"
+    for override in ("requested_by", "owner_id"):
+        await call(
+            "POST", title="Refused", source_ticket_id=source["id"], status=422, **{override: BOB}
+        )
+    assert board.factory.tickets.count_project_tickets(board.project) == before
+
+    board.app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "factory,factory_owner_handoffs"}
+    )
+    await call("POST", f"/{source['id']}/owner", owner_id=BOB, expected_owner_id=ALICE)
+    board.app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
+    agent = _from_agent(db_uri, ALICE)
+    follow_up = await call(
+        "POST",
+        title="Follow-up",
+        source_ticket_id=source["id"],
+        related_ids=[source["id"]],
+        user=agent,
+    )
+    assert follow_up["requested_by"] == follow_up["owner_id"] == BOB
+    assert follow_up["labels"] == [] and follow_up["ask"] is None
+    assert follow_up["related_ids"] == [source["id"]]
+    events = (await call("GET", f"/{follow_up['id']}/events"))["data"]
+    assert len(events) == 1 and events[0]["kind"] == "created"
+    assert events[0]["user_id"] == ALICE and events[0]["session_id"] is not None
+    assert events[0]["payload"]["source_ticket_id"] == source["id"]
+    await call("PATCH", f"/{follow_up['id']}", add_labels=[{"key": "kind", "value": "feature"}])
+    gates = await call("GET", f"/{follow_up['id']}/sign-offs")
+    assert "product-ok" not in {gate["key"] for gate in gates["pending"]}
+    original = await call("GET", f"/{source['id']}")
+    assert original["requested_by"] == ALICE and original["owner_id"] == BOB
+    assert original["labels"] == source["labels"]
+    asked = await call(
+        "POST",
+        title="Question about the source",
+        source_ticket_id=source["id"],
+        labels=[{"key": "needs-human", "value": "What should we do next?"}],
+        external_ref="https://example.test/context",
+    )
+    assert asked["ask"]["responders"] == [BOB]
+    activity = (await call("GET", f"/{asked['id']}/events"))["data"]
+    assert [event["kind"] for event in activity] == ["created", "ask", "output"]
+
+    ordinary = await call("POST", title="Ordinary", user=agent)
+    assert ordinary["requested_by"] == ordinary["owner_id"] == ALICE
+    plain = (await call("GET", f"/{ordinary['id']}/events"))["data"]
+    assert "source_ticket_id" not in plain[0]["payload"]
+    _share(db_uri, board.project, LEVEL_MANAGE)
+    owner_follow_up = await call(
+        "POST",
+        title="Owner's follow-up",
+        source_ticket_id=ordinary["id"],
+        labels=[
+            {"key": "kind", "value": "feature"},
+            {"key": "needs-human", "value": "product-ok please"},
+        ],
+        user=AS_BOB,
+    )
+    assert owner_follow_up["requested_by"] == owner_follow_up["owner_id"] == ALICE
+    gates = await call("GET", f"/{owner_follow_up['id']}/sign-offs")
+    assert "product-ok" in {gate["key"] for gate in gates["pending"]}
+    assert owner_follow_up["ask"]["reason"] == "product-ok"
+    # Related links are editable; the created event remains the attribution authority.
+    await call("PATCH", f"/{owner_follow_up['id']}", related_ids=[])
+    gates = await call("GET", f"/{owner_follow_up['id']}/sign-offs")
+    assert "product-ok" in {gate["key"] for gate in gates["pending"]}
+    approved = await call(
+        "POST", f"/{owner_follow_up['id']}/sign-offs", key="product-ok", snapshot=gates["snapshot"]
+    )
+    assert approved["pending"] == []
+    assert (await call("GET", f"/{owner_follow_up['id']}"))["ask"] is None
+
+
 async def test_ticket_owner_handoff_preserves_requester_and_rejects_stale_or_revoked_targets(
     board: Any, db_uri: str
 ) -> None:

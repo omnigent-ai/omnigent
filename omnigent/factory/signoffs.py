@@ -26,6 +26,7 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.access import FactoryCaller
 from omnigent.factory.stages import Stage
 from omnigent.factory.ticket_kinds import DEFAULT_LANDING_KINDS, normalize_kind
+from omnigent.factory.ticket_store import FollowUp
 from omnigent.factory.work_rules import (
     WORK_RULES_SETTING,
     has_default_landing,
@@ -68,6 +69,7 @@ def pending_sign_offs(
     requested_by: str | None,
     owner: str | None,
     settings: Mapping[str, Any] | None = None,
+    follow_up: FollowUp | None = None,
 ) -> list[str]:
     """The sign-offs a ticket still owes, in :data:`GATE_LABELS` order."""
     values = label_values(labels)
@@ -77,6 +79,13 @@ def pending_sign_offs(
         policy_settings = {}
     profile, _ = landing_policy(values.get(KIND_LABEL, ""), requested_by, owner, policy_settings)
     required = set(profile.requires)
+    if follow_up is not None and has_default_landing(policy_settings):
+        required.discard(PRODUCT_OK_LABEL)
+        if (
+            normalize_kind(values.get(KIND_LABEL, "")) == FEATURE_KIND
+            and follow_up.filed_by != owner
+        ):
+            required.add(PRODUCT_OK_LABEL)
     if RISK_LABEL in values:
         required.add(RISK_OK_LABEL)
     if is_outside_requester(requested_by):
@@ -161,10 +170,13 @@ def land_gate(
     owner: str | None,
     sha: str | None = None,
     settings: Mapping[str, Any] | None = None,
+    follow_up: FollowUp | None = None,
 ) -> LandDecision:
     """Whether a ticket with *labels*, in *stage*, may land commit *sha* (or its approved one).
 
     The labels are trusted as written, since each write checks who gives a sign-off.
+    For a stored ticket, load it with ``include_follow_up=True`` and pass its
+    ``follow_up`` so the default product requirement uses the actual filer.
     """
     values = label_values(labels)
     approved = values.get(APPROVED_LABEL)
@@ -214,14 +226,20 @@ def land_gate(
                     f"Work rules for kind {normalize_kind(values.get(KIND_LABEL, ''))!r} "
                     f"require {requirement}"
                 )
-    elif requested_by != owner:
+    else:
         kind = normalize_kind(values.get(KIND_LABEL, ""))
-        if not profile.allowed:
+        if requested_by != owner and not profile.allowed:
             reasons.append(
                 f"The owner didn't request it, so it needs a {KIND_LABEL} label "
                 f"({', '.join(KINDS)})"
             )
-        elif kind == FEATURE_KIND and PRODUCT_OK_LABEL not in values:
+        product_requester = follow_up.filed_by if follow_up is not None else requested_by
+        if (
+            (follow_up is not None or profile.allowed)
+            and product_requester != owner
+            and kind == FEATURE_KIND
+            and PRODUCT_OK_LABEL not in values
+        ):
             reasons.append(
                 f"It's a feature someone other than the owner requested; a Manager must "
                 f"add {PRODUCT_OK_LABEL}"

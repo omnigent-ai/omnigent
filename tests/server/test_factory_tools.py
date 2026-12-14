@@ -357,6 +357,19 @@ async def test_tools_call_the_board_in_process_as_the_session(
         (ticket["id"], finished_at)
     ], page
     assert sent == ["/v1/factory/mcp"] * 9
+    create_schema = next(
+        tool for tool in listed.json()["result"]["tools"] if tool["name"] == "ticket_create"
+    )
+    assert "source_ticket_id" in create_schema["inputSchema"]["properties"]
+    assert "source_ticket_id" not in create_schema["inputSchema"].get("required", [])
+    failed, follow_up = await _call(
+        client, agent, "ticket_create", title="Follow-up", source_ticket_id=ticket["id"]
+    )
+    assert not failed, follow_up
+    failed, follow_up = await _call(client, agent, "ticket_get", ticket_id=follow_up["id"])
+    assert not failed, follow_up
+    assert follow_up["requested_by"] == follow_up["owner_id"] == ALICE
+    assert follow_up["related_ids"] == [ticket["id"]]
 
 
 async def test_ticket_events_rejects_oversized_cursor_before_numeric_guidance() -> None:

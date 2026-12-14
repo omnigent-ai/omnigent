@@ -110,6 +110,7 @@ from omnigent.factory.ticket_store import (
     RELATED_IDS_MAX,
     TICKET_EVENT_CAP,
     TICKET_PAGE_MAX,
+    FollowUp,
     OwnerSelection,
     Ticket,
     TicketChange,
@@ -785,6 +786,7 @@ def _settle(
     explicit: bool,
     original_comment: str | None = None,
     original_labels: Sequence[Mapping[str, Any]] | None = None,
+    follow_up: FollowUp | None = None,
 ) -> _Settled:
     """Check the sign-offs a write gives, and raise or answer an ask, from locked labels.
 
@@ -818,6 +820,7 @@ def _settle(
             else needs_human(routing_labels),
             roles=reads.role_names,
             settings=settings,
+            follow_up=follow_up,
         )
         stored_question = comment if comment is not None else needs_human(after)
         ask = replace(ask, question=normalize_question(stored_question))
@@ -829,7 +832,7 @@ def _settle(
     if comment is not None:
         cleared_by = "comment"
     elif signed and not pending_sign_offs(
-        after, requested_by=requested_by, owner=owner, settings=settings
+        after, requested_by=requested_by, owner=owner, settings=settings, follow_up=follow_up
     ):
         cleared_by = signed[-1]
     else:
@@ -884,6 +887,7 @@ def create_ticket(
     labels: Sequence[Mapping[str, Any]] = (),
     related_ids: Sequence[str] = (),
     external_ref: str | None = None,
+    source_ticket_id: str | None = None,
 ) -> dict[str, Any]:
     """File a ticket, in the project's initial stage unless *stage_id* names another.
 
@@ -916,29 +920,55 @@ def create_ticket(
     if found:
         created["redacted"] = found
     related = _related(None, related_ids)
-    settled = _settle(
-        caller,
-        _reads(factory, caller, stored),
-        before=[],
-        after=stored,
-        requested_by=caller.user_id,
-        latest_ask=None,
-        comment=None,
-        explicit=True,
-        original_labels=validated_labels,
-    )
+    source_id = parse_id(source_ticket_id) if source_ticket_id is not None else None
+    if source_ticket_id is not None:
+        if source_id is None:
+            raise _ticket_not_found()
+        related = _related(None, list(dict.fromkeys([*related, source_id])))
+        created["source_ticket_id"] = source_id
     current = caller
+    current_reads: _Reads | None = None
+
+    def settle_creation(requester: str | None, reads: _Reads) -> list[tuple[str, dict[str, Any]]]:
+        settled = _settle(
+            current,
+            reads,
+            before=[],
+            after=stored,
+            requested_by=requester,
+            latest_ask=None,
+            comment=None,
+            explicit=True,
+            original_labels=validated_labels,
+            follow_up=FollowUp(source_id, caller.user_id) if source_id is not None else None,
+        )
+        return [*_ask_events(settled), *linked]
+
+    events = (
+        settle_creation(caller.user_id, _reads(factory, caller, stored))
+        if source_id is None
+        else []
+    )
 
     def check_project(session: Session, project: Project) -> None:
-        nonlocal current
-        current, reads = _approval_context(factory, caller, project, session, stored)
+        nonlocal current, current_reads
+        current, current_reads = _approval_context(factory, caller, project, session, stored)
         given_sign_offs(
             current,
             (),
             stored,
-            from_reviewer=reads.from_reviewer,
-            from_router=reads.from_router,
+            from_reviewer=current_reads.from_reviewer,
+            from_router=current_reads.from_router,
         )
+
+    def choose_requester(
+        session: Session,
+    ) -> tuple[str | None, Sequence[tuple[str, dict[str, Any]]]]:
+        assert source_id is not None and current_reads is not None
+        source = factory.tickets.get_ticket(caller.project.id, source_id, session=session)
+        if source is None:
+            raise _ticket_not_found()
+        return source.owner_id, settle_creation(source.owner_id, current_reads)
 
     def choose(project: Project | None) -> tuple[str, dict[str, Any]]:
         stages = _stages(project)
@@ -954,14 +984,15 @@ def create_ticket(
             description=description,
             choose_stage=choose,
             check_project=check_project
-            if APPROVED_LABEL in {label["key"] for label in stored}
+            if source_id is not None or APPROVED_LABEL in {label["key"] for label in stored}
             else None,
             actor=caller.actor,
             labels=stored,
             related_ids=related,
             requested_by=caller.user_id,
+            choose_requester=choose_requester if source_id is not None else None,
             payload=created,
-            events=[*_ask_events(settled), *linked],
+            events=events,
         )
     # Published as soon as the commit returns, before any read that could still fail.
     factory.ticket_events_written(ticket, recorded)
@@ -1072,6 +1103,7 @@ def update_ticket(
             requested_by=ticket.requested_by,
             latest_ask=latest,
             comment=posted["text"] if posted is not None else None,
+            follow_up=ticket.follow_up,
             explicit=explicit,
             original_comment=comment,
             original_labels=labels_after(ticket.labels, validated_labels, sorted(removed)),
@@ -1128,6 +1160,8 @@ def update_ticket(
             lock_project=stage_id is not None or final or approving,
             check_project=check_project if approving else None,
             latest_kind=ASK_EVENT if explicit else _answerable(caller, posted, audience),
+            include_follow_up=explicit
+            or bool(set(GATE_LABELS) & {label["key"] for label in added}),
         )
     if written is None:
         raise _ticket_not_found()
@@ -1353,8 +1387,16 @@ def _page(limit: int) -> int:
     return min(limit, TICKET_PAGE_MAX)
 
 
-def _found(factory: FactoryRuntime, caller: FactoryCaller, ticket_id: str) -> Ticket:
-    ticket = factory.tickets.get_ticket(caller.project.id, ticket_id)
+def _found(
+    factory: FactoryRuntime,
+    caller: FactoryCaller,
+    ticket_id: str,
+    *,
+    include_follow_up: bool = False,
+) -> Ticket:
+    ticket = factory.tickets.get_ticket(
+        caller.project.id, ticket_id, include_follow_up=include_follow_up
+    )
     if ticket is None:
         raise _ticket_not_found()
     return ticket
