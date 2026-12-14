@@ -2035,8 +2035,9 @@ class SqlAlchemyConversationStore(ConversationStore):
     def _discard_unpublished_fork(self, conversation_id: str) -> None:
         """Undo a fork whose conversation committed but whose metadata write failed.
 
-        Items go in bounded batches, one transaction each, then its search-index rows
-        in one delete, then the labels and the conversation row, then the staged journal.
+        Items go in bounded batches, one transaction each, then the labels and the
+        conversation row, then the staged journal. It has no search rows yet: a fork
+        writes those only once its metadata is in.
 
         :raises RuntimeError: When the items outlast the cleanup budget; the fork stays.
         """
@@ -2071,13 +2072,6 @@ class SqlAlchemyConversationStore(ConversationStore):
                 break
         else:
             raise RuntimeError(f"unpublished fork {conversation_id} outlasted its cleanup budget")
-        # The SQLite FTS mirror's ids are unindexed, so its rows go in one delete by
-        # conversation id after the items, as delete_conversation does, not once per batch.
-        run_write_transaction(
-            self._conv_session_immediate,
-            "discard_unpublished_fork_fts",
-            lambda session: delete_fts_by_conversation_ids(session, [conversation_id]),
-        )
         self._discard_unbound_conversation(conversation_id)
         discard_fork_journal(self._session_immediate, conversation_id)
 
@@ -9741,7 +9735,6 @@ class SqlAlchemyConversationStore(ConversationStore):
             # Explicit multi-row INSERTs avoid comment-sensitive MySQL
             # executemany rewriting (see _bulk_insert_conversation_items).
             _bulk_insert_conversation_items(session, prepared_item_rows)
-            insert_fts_bulk(session, fts_rows)
             if fork_labels:
                 _upsert_labels(session, new_conv_id, fork_labels, now)
             return new_conv
@@ -9836,6 +9829,22 @@ class SqlAlchemyConversationStore(ConversationStore):
             except Exception as cleanup_exc:
                 raise ConversationCreateIncompleteError(new_conv_id) from cleanup_exc
             raise
+
+        # Search rows go in only once the fork is published, so a failed fork has none
+        # to remove. The fork is complete here, so a failure only leaves it unsearchable.
+        if fts_rows:
+            try:
+                run_write_transaction(
+                    self._conv_session_immediate,
+                    "insert_fork_fts",
+                    lambda session: insert_fts_bulk(session, fts_rows),
+                )
+            except Exception:
+                _logger.warning(
+                    "fork %s: search rows were not written; its copied items won't match search",
+                    new_conv_id,
+                    exc_info=True,
+                )
 
         return _to_conversation(new_conv, fork_meta, fork_labels)
 

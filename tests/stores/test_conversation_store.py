@@ -8937,7 +8937,9 @@ def test_fork_retry_reuses_prepared_ids_and_encoded_payloads(
 
     fork = store.fork_conversation(source.id)
 
-    assert retrying_ap_maker.attempts == 2
+    # The copy commits on the second attempt; its search rows then go in their own
+    # transaction, once the fork's metadata is in.
+    assert retrying_ap_maker.attempts == 3
     # Copied payloads reuse the source's stored encoding verbatim (only
     # compaction payloads re-encode, and this source has none), so a retry
     # replays SQL alone: zero decode/encode hook calls on either attempt.

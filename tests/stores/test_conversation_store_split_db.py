@@ -1637,3 +1637,29 @@ def test_a_caller_named_create_whose_metadata_write_fails_keeps_its_conversation
     with pytest.raises(ConnectionError, match="insert_conversation_metadata"):
         store.create_conversation(title="imported", conversation_id=named)
     assert _col(conv_db, "conversations", "id") == [named]
+
+
+def test_a_fork_is_searchable_once_published(
+    conv_db: Path, store: SqlAlchemyConversationStore
+) -> None:
+    """A fork writes its search rows after its metadata, so a published fork is searchable."""
+    from omnigent.entities import MessageData, NewConversationItem
+
+    source = store.create_conversation(title="source")
+    store.append(
+        source.id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id="resp_1",
+                data=MessageData(
+                    role="user", content=[{"type": "input_text", "text": "summarize alerts"}]
+                ),
+            )
+        ],
+    )
+    before = _count(conv_db, "conversation_items_fts")
+    assert before > 0
+    fork = store.fork_conversation(source.id, title="copy")
+    assert _count(conv_db, "conversation_items_fts") == 2 * before
+    assert store.get_conversation(fork.id) is not None
