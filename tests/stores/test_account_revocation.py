@@ -2686,7 +2686,6 @@ def test_a_viewer_write_that_lands_after_deletion_is_still_cleaned_up(
     import os
     from types import SimpleNamespace
 
-    from omnigent.spaces import service as service_module
     from omnigent.stores.space_store import NotFound as SpaceNotFound
     from omnigent.stores.space_store import deadline as deadline_module
     from omnigent.stores.space_store.deadline import write_fence
@@ -2722,13 +2721,16 @@ def test_a_viewer_write_that_lands_after_deletion_is_still_cleaned_up(
     late_write = {"collection": "progress", "id": "a1", "value": {}, "operation_id": "a1"}
 
     if ending == "fails-after-the-commit":
-        real_create = service_module.ImmutableDocumentStore.create
+        # The record's file is linked, then the create-index link after it fails at the
+        # filesystem, so the write raises once its record has committed.
+        real_link = os.link
 
-        def commit_then_fail(self, *args, **kwargs):  # type: ignore[no-untyped-def]
-            real_create(self, *args, **kwargs)
-            raise OSError("synthetic failure after the record committed")
+        def fail_after_the_record(source, target, *args, **keywords):  # type: ignore[no-untyped-def]
+            if "/viewer-data/.creates/" in str(target):
+                raise OSError("synthetic failure after the record committed")
+            real_link(source, target, *args, **keywords)
 
-        monkeypatch.setattr(service_module.ImmutableDocumentStore, "create", commit_then_fail)
+        monkeypatch.setattr(os, "link", fail_after_the_record)
         with pytest.raises(OSError):
             old_alice.service.rpc(
                 app["id"], app["published_revision"], "data.v1.create", late_write

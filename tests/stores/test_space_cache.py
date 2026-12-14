@@ -19,7 +19,6 @@ from omnigent.stores.space_store import (
     Conflict,
     CorruptData,
     NotFound,
-    SpaceFiles,
 )
 from omnigent.stores.space_store.cache import _MISS, SpaceCache
 from omnigent.stores.space_store.group_commit import GroupCommit
@@ -27,38 +26,6 @@ from omnigent.stores.space_store.local import LocalSpaceFiles
 
 SPACE = "a" * 32
 SHARED = "shared"
-
-
-class DelegatingFiles(SpaceFiles):
-    """Delegates to *inner*: the store the cache wraps, seen only through its public calls."""
-
-    supports_delete = True
-
-    def __init__(self, inner: SpaceFiles) -> None:
-        self.inner = inner
-
-    def read_json(self, path: str) -> dict:
-        return self.inner.read_json(path)
-
-    def create_json(self, path: str, value: dict) -> None:
-        self.inner.create_json(path, value)
-
-    def list_paths(self, path: str) -> list[str]:
-        return self.inner.list_paths(path)
-
-    def list_page(self, path: str, *, after: str | None, limit: int) -> tuple[list[str], bool]:
-        return self.inner.list_page(path, after=after, limit=limit)
-
-    def mkdirs(self, path: str) -> None:
-        self.inner.mkdirs(path)
-
-    def delete_tree(self, path: str) -> None:
-        self.inner.delete_tree(path)
-
-    @contextlib.contextmanager
-    def exclusive(self, name: str) -> Iterator[bool]:
-        with self.inner.exclusive(name) as held:
-            yield held
 
 
 @pytest.fixture
@@ -89,7 +56,7 @@ def _write_behind_the_cache(scope: LocalSpaceFiles, path: str, value: dict | str
 
 def test_a_cached_value_cannot_be_changed_by_its_caller(scope: LocalSpaceFiles) -> None:
     _write(scope, "data/cards/one.json", {"title": "Ship", "tags": {"color": "red"}})
-    files = _cache().files(DelegatingFiles(scope), SPACE, SHARED)
+    files = _cache().files(scope, SPACE, SHARED)
     files.read_json("data/cards/one.json")["title"] = "changed by caller"
     # A shallow copy would still share this nested dictionary with the cache.
     files.read_json("data/cards/one.json")["tags"]["color"] = "changed by caller"
@@ -124,7 +91,7 @@ def test_an_owners_write_replaces_its_own_cached_entries_and_keeps_its_siblings(
 ) -> None:
     _write(scope, "data/cards/one.json", {"title": "One"})
     _write(scope, "data/cards/two.json", {"title": "Two"})
-    files = _cache().files(DelegatingFiles(scope), SPACE, SHARED)
+    files = _cache().files(scope, SPACE, SHARED)
     files.read_json("data/cards/one.json")
     files.read_json("data/cards/two.json")
     files.list_paths("data")
@@ -165,7 +132,7 @@ def test_list_page_pages_through_a_cached_listing_and_leaves_an_uncached_one_to_
 ) -> None:
     for name in ("a", "b", "c"):
         _write(scope, f"data/cards/{name}.json", {"name": name})
-    files = _cache().files(DelegatingFiles(scope), SPACE, SHARED)
+    files = _cache().files(scope, SPACE, SHARED)
 
     uncached, more = files.list_page("data/cards", after=None, limit=2)
     files.list_paths("data/cards")
@@ -181,7 +148,7 @@ def test_deleting_a_tree_drops_what_was_cached_under_it(
     scope: LocalSpaceFiles, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _write(scope, "data/cards/one.json", {"title": "Ship"})
-    files = _cache().files(DelegatingFiles(scope), SPACE, SHARED)
+    files = _cache().files(scope, SPACE, SHARED)
     assert files.read_json("data/cards/one.json") == {"title": "Ship"}  # warm file
     assert files.list_paths("data") == ["cards"]  # warm parent listing
 
@@ -221,9 +188,9 @@ def test_scopes_and_spaces_never_share_cached_files(
     _write(second_space, "data/cards/one.json", {"owner": "second space"})
     cache = _cache()
 
-    shared = cache.files(DelegatingFiles(scope), SPACE, SHARED)
-    viewer = cache.files(DelegatingFiles(other), SPACE, "viewer:key-of-bob")
-    other_space = cache.files(DelegatingFiles(second_space), "b" * 32, SHARED)
+    shared = cache.files(scope, SPACE, SHARED)
+    viewer = cache.files(other, SPACE, "viewer:key-of-bob")
+    other_space = cache.files(second_space, "b" * 32, SHARED)
 
     assert shared.read_json("data/cards/one.json") == {"owner": "shared"}
     assert viewer.read_json("data/cards/one.json") == {"owner": "viewer"}
@@ -234,7 +201,7 @@ def test_scopes_and_spaces_never_share_cached_files(
 
 def _one_entry_bytes(scope: LocalSpaceFiles, path: str) -> int:
     probe = _cache()
-    probe.files(DelegatingFiles(scope), SPACE, SHARED).read_json(path)
+    probe.files(scope, SPACE, SHARED).read_json(path)
     return probe.cached_bytes()
 
 
@@ -242,7 +209,7 @@ def test_the_least_recently_used_file_is_evicted_first(scope: LocalSpaceFiles) -
     for name in ("a", "b", "c"):
         _write(scope, f"data/cards/{name}.json", {"name": name, "pad": "x" * 100})
     unit = _one_entry_bytes(scope, "data/cards/a.json")
-    counting = DelegatingFiles(scope)
+    counting = scope
     # Two entries fit in the budget; a third does not.
     cache = _cache(max_bytes=2 * unit + 1, per_space_bytes=10 * unit)
     files = cache.files(counting, SPACE, SHARED)
@@ -277,7 +244,7 @@ def test_the_least_recently_used_file_is_evicted_first(scope: LocalSpaceFiles) -
             _write(scope, f"{directory}/{name}.json", {"n": name})
     short_entry = _one_entry_bytes(scope, "data/s/a.json")
     keyed = _cache(max_bytes=2 * short_entry + 10, per_space_bytes=10 * short_entry)
-    keyed_files = keyed.files(DelegatingFiles(scope), SPACE, SHARED)
+    keyed_files = keyed.files(scope, SPACE, SHARED)
     keyed_files.read_json(f"{long_directory}/a.json")
     keyed_files.read_json(f"{long_directory}/b.json")
     _write_behind_the_cache(scope, f"{long_directory}/a.json", {"n": "A"})
@@ -298,7 +265,7 @@ def test_the_memory_held_stays_within_the_budget_for_deeply_nested_documents(
         _write(scope, name, document)
     budget = 200_000
     cache = _cache(max_bytes=budget, per_space_bytes=budget)
-    files = cache.files(DelegatingFiles(scope), SPACE, SHARED)
+    files = cache.files(scope, SPACE, SHARED)
 
     gc.collect()
     tracemalloc.start()
@@ -340,7 +307,7 @@ def test_scoped_drops_are_charged_and_past_the_limit_the_whole_space_goes(
     # retain, measured, is within what they are charged; the 1,025th drops the whole space.
     _write(scope, "data/cards/one.json", {"title": "Ship"})
     cache = _cache(max_bytes=2_000_000, per_space_bytes=2_000_000)
-    files = cache.files(DelegatingFiles(scope), SPACE, SHARED)
+    files = cache.files(scope, SPACE, SHARED)
     files.read_json("data/cards/one.json")
     entry_bytes = cache.cached_bytes()
 
@@ -364,7 +331,7 @@ def test_scoped_drops_never_hold_more_than_the_spaces_share(scope: LocalSpaceFil
     _write(scope, "data/cards/one.json", {"title": "Ship"})
     budget = 100_000
     cache = _cache(max_bytes=budget, per_space_bytes=budget)
-    files = cache.files(DelegatingFiles(scope), SPACE, SHARED)
+    files = cache.files(scope, SPACE, SHARED)
     files.read_json("data/cards/one.json")
     charged: list[int] = []
 
@@ -384,9 +351,9 @@ def test_one_space_over_its_share_evicts_only_its_own_files(scope: LocalSpaceFil
         _write(scope, f"data/cards/{name}.json", {"name": name, "pad": "x" * 200})
     unit = _one_entry_bytes(scope, "data/cards/a.json")
     cache = _cache(max_bytes=10 * unit, per_space_bytes=2 * unit + 1)
-    big = cache.files(DelegatingFiles(scope), SPACE, SHARED)
+    big = cache.files(scope, SPACE, SHARED)
     small_space = "b" * 32
-    small = cache.files(DelegatingFiles(scope), small_space, SHARED)
+    small = cache.files(scope, small_space, SHARED)
     small.read_json("data/cards/a.json")
 
     for name in ("a", "b", "c"):
@@ -398,12 +365,12 @@ def test_one_space_over_its_share_evicts_only_its_own_files(scope: LocalSpaceFil
         )
     # The oversized space kept only its share: its oldest file was evicted and refills from the
     # store, while its newest file is still held with the value it had.
-    oversized_again = cache.files(DelegatingFiles(scope), SPACE, SHARED)
+    oversized_again = cache.files(scope, SPACE, SHARED)
     assert oversized_again.read_json("data/cards/a.json")["name"] == "A"
     assert oversized_again.read_json("data/cards/c.json")["name"] == "c"
 
     # The small space's own entry was not evicted by the oversized space.
-    other = cache.files(DelegatingFiles(scope), small_space, SHARED)
+    other = cache.files(scope, small_space, SHARED)
     assert other.read_json("data/cards/a.json")["name"] == "a"
 
     # Dropping a space forgets all of its files and leaves the other space's alone.
@@ -419,11 +386,11 @@ def test_a_read_inside_the_store_lock_sees_the_store_not_the_cache(
     # each service call wraps the space's files afresh, and a write it holds is not yet cached.
     _write(scope, "data/cards/one.json", {"title": "Ship"})
     cache = _cache()
-    holder = cache.files(DelegatingFiles(scope), SPACE, SHARED)
+    holder = cache.files(scope, SPACE, SHARED)
     assert holder.read_json("data/cards/one.json") == {"title": "Ship"}
 
     (scope._root / "data/cards/one.json").write_text(json.dumps({"title": "Reclaimed!"}))
-    reading = cache.files(DelegatingFiles(scope), SPACE, SHARED)  # another wrapper of the space
+    reading = cache.files(scope, SPACE, SHARED)  # another wrapper of the space
     with holder.exclusive("cards"):
         assert reading.read_json("data/cards/one.json") == {"title": "Reclaimed!"}
 
@@ -552,8 +519,8 @@ def test_a_cache_wide_drop_refuses_fills_in_flight_and_frees_entries_off_the_loc
     for name in ("a", "b"):
         _write(scope, f"data/cards/{name}.json", {"name": name})
     cache = _cache()
-    files = cache.files(DelegatingFiles(scope), SPACE, SHARED)
-    other = cache.files(DelegatingFiles(scope), "b" * 32, SHARED)
+    files = cache.files(scope, SPACE, SHARED)
+    other = cache.files(scope, "b" * 32, SHARED)
     files.read_json("data/cards/a.json")
     other.read_json("data/cards/b.json")
     lock_free_while_freed: list[bool] = []
@@ -715,7 +682,7 @@ def test_an_insert_that_evicts_a_spaces_only_entry_stays_reachable(
         cache = _cache(max_bytes=10 * unit, per_space_bytes=unit + 1)
     else:
         cache = _cache(max_bytes=unit + 1, per_space_bytes=10 * unit)
-    files = cache.files(DelegatingFiles(scope), SPACE, SHARED)
+    files = cache.files(scope, SPACE, SHARED)
     files.read_json("data/cards/a.json")
     files.read_json("data/cards/b.json")  # evicts a, the space's only entry
     # The store changes behind the cache: the retained entry answers with its old value, and
@@ -723,7 +690,7 @@ def test_an_insert_that_evicts_a_spaces_only_entry_stays_reachable(
     _write_behind_the_cache(scope, "data/cards/a.json", {"name": "A", "pad": "x" * 100})
     _write_behind_the_cache(scope, "data/cards/b.json", {"name": "B", "pad": "x" * 100})
 
-    again = cache.files(DelegatingFiles(scope), SPACE, SHARED)
+    again = cache.files(scope, SPACE, SHARED)
     assert again.read_json("data/cards/b.json")["name"] == "b"
     assert again.read_json("data/cards/a.json")["name"] == "A"
     cache.drop_space(SPACE)
@@ -1027,7 +994,7 @@ def test_a_read_that_pauses_past_the_max_age_before_inserting_is_not_served_afte
     _write(scope, "data/cards/one.json", {"title": "v1"})
     clock = FakeClock()
     taken, resume = _hold_the_next_read_after_its_bytes(monkeypatch, "data/cards/one.json")
-    files = _cache(max_age_seconds=60, clock=clock).files(DelegatingFiles(scope), SPACE, SHARED)
+    files = _cache(max_age_seconds=60, clock=clock).files(scope, SPACE, SHARED)
     returned: list[dict] = []
     reader = threading.Thread(
         target=lambda: returned.append(files.read_json("data/cards/one.json"))
