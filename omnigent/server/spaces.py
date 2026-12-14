@@ -704,7 +704,7 @@ def create_spaces_router(
         dropping = owner_cache.drop_space if owner_cache.holds_or_filling(space_id) else None
         owns = ownership.owns(space_id)
         if owns is False:
-            return _OwnerDecision(drop=owner_cache.drop_space, routing_key=_routing_key(space_id))
+            return _OwnerDecision(drop=dropping, routing_key=_routing_key(space_id))
         if owns is None:
             return _OwnerDecision(drop=dropping, watched=owner_cache, unknown=True)
         started = flag_on_since[0]

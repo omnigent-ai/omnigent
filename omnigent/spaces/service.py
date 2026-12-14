@@ -1211,7 +1211,7 @@ class SpaceService:
             # so they finish even when the write deadline has passed.
             with unfenced():
                 with contextlib.suppress(Exception):
-                    self.store.delete(space.id)
+                    self._delete_store(space.id)
                 with contextlib.suppress(Exception):
                     self._forget_own(space.id)
             raise
@@ -1248,7 +1248,7 @@ class SpaceService:
             with contextlib.suppress(Exception):
                 self.access.forget(space.id)
             with contextlib.suppress(Exception):
-                self.store.delete(space.id)
+                self._delete_store(space.id)
             with contextlib.suppress(Exception):
                 self._forget_own(space.id)
 
@@ -1587,7 +1587,7 @@ class SpaceService:
                         "could not forget the grants of a failed space copy", exc_info=True
                     )
                 try:
-                    self.store.delete(copied.id)
+                    self._delete_store(copied.id)
                 except Exception:  # noqa: BLE001 - logged; the original error is re-raised
                     _log.warning("could not delete a failed space copy", exc_info=True)
             raise
