@@ -334,24 +334,42 @@ async def test_an_executor_rejection_fails_each_check_like_its_own_read(
     store: SqlAlchemyConversationStore, caplog: pytest.LogCaptureFixture
 ) -> None:
     """A read the executor refuses fails each check with its warning, and later reads still run."""
-    session_ids = [store.create_conversation(runner_id="runner_b").id for _ in range(3)]
+    session_ids = [store.create_conversation(runner_id="runner_b").id for _ in range(250)]
     loop = asyncio.get_running_loop()
     executor = _RejectsOneSubmit()
     loop.set_default_executor(executor)
-    with caplog.at_level(logging.WARNING, logger=_LOGGER):
-        rejected = await asyncio.gather(
-            *(orchestration._relay_session_rebound(sid, store, "runner_a") for sid in session_ids)
-        )
+    passes = 0
+    stop = False
+
+    async def count_passes() -> None:
+        nonlocal passes
+        while not stop:
+            passes += 1
+            await asyncio.sleep(0)
+
+    async def check(session_id: str) -> tuple[bool, int]:
+        rebound = await orchestration._relay_session_rebound(session_id, store, "runner_a")
+        return rebound, passes
+
+    counter = asyncio.ensure_future(count_passes())
+    try:
+        with caplog.at_level(logging.WARNING, logger=_LOGGER):
+            rejected = await asyncio.gather(*(check(sid) for sid in session_ids))
+    finally:
+        stop = True
+        await counter
     retried = await asyncio.gather(
         *(orchestration._relay_session_rebound(sid, store, "runner_a") for sid in session_ids)
     )
 
     assert executor.rejections == 0
-    assert rejected == [False] * 3
+    assert [rebound for rebound, _ in rejected] == [False] * 250
+    # The failures go out 100 per loop pass too, not in one step.
+    assert len({seen for _, seen in rejected}) >= 3
     failures = [r for r in caplog.records if "runner binding lookup failed" in r.getMessage()]
     assert sorted(r.session_id for r in failures) == sorted(session_ids)
     assert all(
         r.exc_info is not None and isinstance(r.exc_info[1], RuntimeError) for r in failures
     )
-    assert retried == [True] * 3
+    assert retried == [True] * 250
     assert orchestration._liveness_reads == {}

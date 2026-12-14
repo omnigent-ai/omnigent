@@ -11096,17 +11096,20 @@ async def _drain_liveness_reads(reads: _LivenessReads) -> None:
         while reads.waiting:
             batch, reads.waiting = reads.waiting, {}
             # The thread builds the id list and the answers; the loop only hands them out.
+            outcomes: dict[str, Any] = {}
+            rejected: _LivenessReadFailed | None = None
             try:
                 outcomes = await asyncio.to_thread(_read_liveness_batch, reads.store, batch)
             except Exception as exc:  # noqa: BLE001 — e.g. no worker thread could start
                 # Each waiter fails as its own offloaded read would have; none is cancelled.
-                outcomes = dict.fromkeys(batch, _LivenessReadFailed(exc))
+                rejected = _LivenessReadFailed(exc)
             for index, (session_id, futures) in enumerate(batch.items()):
                 if index and index % _LIVENESS_ANSWERS_PER_PASS == 0:
                     await asyncio.sleep(0)
+                result = rejected if rejected is not None else outcomes[session_id]
                 for future in futures:
                     if not future.done():
-                        future.set_result(outcomes[session_id])
+                        future.set_result(result)
             batch = {}
     finally:
         if _liveness_reads.get(reads.key) is reads:
