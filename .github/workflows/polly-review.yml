@@ -41,6 +41,11 @@ on:
         description: Review without posting anything to the PR; write the review to the job summary.
         default: false
         type: boolean
+      compare_head:
+        description: Dry run only. Review this branch compared against main instead of a PR (pass pr=0).
+        required: false
+        default: ''
+        type: string
       source_session_id:
         description: Optional originating Omnigent session for usage attribution.
         required: false
@@ -190,9 +195,14 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number || inputs.pr }}
           COMMENT_BODY: ${{ github.event.comment.body }}
           FORCE_REVIEW: ${{ github.event_name == 'workflow_dispatch' && (inputs.force || inputs.dry_run) || false }}
+          COMPARE_HEAD: ${{ inputs.dry_run && inputs.compare_head || '' }}
         run: |
           set -euo pipefail
 
+          if [ -n "${COMPARE_HEAD:-}" ]; then
+            echo "::notice::Dry-run review of branch ${COMPARE_HEAD} against main."
+            exit 0
+          fi
           head_sha="$(gh api "repos/${REPO}/pulls/${PR_NUMBER}" --jq '.head.sha')"
           echo "head_sha=${head_sha}" >> "$GITHUB_OUTPUT"
 
@@ -326,13 +336,26 @@ jobs:
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
           EXPECTED_HEAD: ${{ inputs.expected_head }}
+          COMPARE_HEAD: ${{ inputs.dry_run && inputs.compare_head || '' }}
         run: |
           set -euo pipefail
 
           # Freeze both revisions so the file and review marker describe the same diff.
+          if [ -n "${COMPARE_HEAD:-}" ]; then
+            gh api "repos/${REPO}/compare/main...${COMPARE_HEAD}" > /tmp/compare.json
+            jq --arg head "$COMPARE_HEAD" '{
+                title: (.commits[-1].commit.message | split("\n")[0]),
+                body: (.commits[-1].commit.message | split("\n")[1:] | join("\n")),
+                baseRefName: "main", headRefName: $head,
+                baseRefOid: .merge_base_commit.sha, headRefOid: .commits[-1].sha,
+                additions: ([.files[].additions] | add), deletions: ([.files[].deletions] | add),
+                changedFiles: (.files | length), labels: []
+              }' /tmp/compare.json > /tmp/pr_meta.json
+          else
           gh pr view "$PR_NUMBER" --repo "$REPO" \
             --json title,body,baseRefName,headRefName,baseRefOid,headRefOid,additions,deletions,changedFiles,labels \
             > /tmp/pr_meta.json
+          fi
           base_sha="$(jq -r .baseRefOid /tmp/pr_meta.json)"
           head_sha="$(jq -r .headRefOid /tmp/pr_meta.json)"
           if [ -n "${EXPECTED_HEAD:-}" ] && [ "$EXPECTED_HEAD" != "$head_sha" ]; then
@@ -353,8 +376,12 @@ jobs:
           # from the REST API. Used to scope the "missing visual demonstration"
           # nudge to external contributors only. Default to NONE (treated as
           # external) if the field is missing.
+          if [ -n "${COMPARE_HEAD:-}" ]; then
+            echo "MEMBER" > /tmp/pr_author_assoc.txt
+          else
           gh api "repos/${REPO}/pulls/${PR_NUMBER}" \
             --jq '.author_association // "NONE"' > /tmp/pr_author_assoc.txt || echo "NONE" > /tmp/pr_author_assoc.txt
+          fi
 
           # Issues the PR closes define its scope; null records an unavailable lookup.
           python3 .github/scripts/polly-review-summary.py linked-issues "${REPO}#${PR_NUMBER}" /tmp/linked_issues.json
