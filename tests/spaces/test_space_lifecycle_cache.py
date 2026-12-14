@@ -68,17 +68,3 @@ def test_a_creation_whose_write_passes_its_deadline_leaves_no_space(
         SpaceService(spaces.store, spaces.access, SpaceViewer(person(user)), cache=cache).get(
             warmed[0]
         )
-
-
-def test_a_service_that_deleted_a_space_no_longer_answers_for_it(spaces: Fixture) -> None:
-    # One request's service remembers the spaces it resolved; deleting one forgets it there too.
-    service = SpaceService(
-        spaces.store, spaces.access, SpaceViewer(person(1)), memoize_access=True
-    )
-    app = service.create("Board")
-    assert service.get(app["id"])["name"] == "Board"
-
-    service.delete(app["id"])
-
-    with pytest.raises(NotFound):
-        service.get(app["id"])

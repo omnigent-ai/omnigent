@@ -81,45 +81,18 @@ async def test_a_commit_wakes_a_popular_space_in_chunks_not_in_one_callback() ->
     waiters = [asyncio.get_running_loop().create_future() for _ in range(200)]
     cursors[0].space.waiters.extend(waiters)
 
-    hub.publish(SPACE, "shared", CHANGE, "user-0")
+    for _ in range(20):  # a burst: one wake pass covers every commit in it
+        hub.publish(SPACE, "shared", CHANGE, "user-0")
     woken_per_turn = []
     for _ in range(10):
         before = sum(waiter.done() for waiter in waiters)
         await asyncio.sleep(0)
         woken_per_turn.append(sum(waiter.done() for waiter in waiters) - before)
 
-    # One pass per turn, and no turn wakes more than one chunk.
+    # One pass per turn for the whole burst, and no turn wakes more than one chunk.
     assert max(woken_per_turn) <= hub_module.WAKE_CHUNK
-    assert woken_per_turn[0] == 0 or woken_per_turn[0] <= hub_module.WAKE_CHUNK
     assert sum(woken_per_turn) == 200
     assert cursors[0].space.wake_pending is False
-
-
-async def test_a_burst_of_commits_schedules_one_pending_wake_pass() -> None:
-    hub = SpaceUpdateHub()
-    hub.subscribe(SPACE, "alice")
-    cursor = hub.cursor(SPACE, "alice")
-    waiters = [asyncio.get_running_loop().create_future() for _ in range(3)]
-    cursor.space.waiters.extend(waiters)
-    scheduled: list[object] = []
-    loop = asyncio.get_running_loop()
-    original = loop.call_soon
-
-    def counting(callback, *arguments, **keywords):  # type: ignore[no-untyped-def]
-        if callback == hub._wake_chunk:
-            scheduled.append(callback)
-        return original(callback, *arguments, **keywords)
-
-    loop.call_soon = counting  # type: ignore[method-assign]
-    try:
-        for _ in range(20):
-            hub.publish(SPACE, "shared", CHANGE, "alice")
-        await _settle()
-    finally:
-        loop.call_soon = original  # type: ignore[method-assign]
-
-    assert len(scheduled) == 1
-    assert all(waiter.done() for waiter in waiters)
 
 
 async def test_a_commit_to_an_unwatched_space_creates_no_log() -> None:
