@@ -22,8 +22,9 @@ import json
 import logging
 import unicodedata
 from dataclasses import dataclass
+from io import BytesIO
 from pathlib import PurePosixPath
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import unquote, urlsplit, urlunsplit
 
 from omnigent.db.db_models import MAX_STORED_VALUE_BYTES
@@ -128,6 +129,19 @@ def upload_type(filename: str, declared: str | None) -> tuple[str, int]:
     if len(content_type) > CONTENT_TYPE_MAX_CHARS:
         raise _invalid(f"Content type can be at most {CONTENT_TYPE_MAX_CHARS} characters")
     return content_type, min(limit, MAX_ATTACHMENT_UPLOAD_BYTES)
+
+
+def image_content_type(content: bytes) -> str:
+    """Verify an allowed raster image and identify its type from its bytes."""
+    from PIL import Image
+
+    try:
+        with Image.open(BytesIO(content), formats=["PNG", "JPEG", "GIF", "WEBP"]) as image:
+            content_type = Image.MIME[cast(str, image.format)]
+            image.verify()
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
+        raise _invalid("Attach a valid PNG, JPEG, GIF or WebP image") from exc
+    return content_type
 
 
 def fenced(payload: Any, text: str | None = None) -> str:
