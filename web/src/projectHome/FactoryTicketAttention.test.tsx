@@ -1,20 +1,14 @@
 // Routed asks must never make another person's question look like the viewer's approval.
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import {
-  QueryClient,
-  QueryClientProvider,
-  useMutation,
-  useQuery,
-  skipToken,
-  type InfiniteData,
-} from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider, useMutation } from "@tanstack/react-query";
 import { MemoryRouter, useLocation, useNavigate } from "react-router-dom";
 import { expect, it, vi } from "vitest";
-import { factoryKeys, type Page, type Ticket, type TicketAsk } from "@/lib/factoryApi";
+import { factoryKeys, type Ticket, type TicketAsk } from "@/lib/factoryApi";
 import type * as IdentityModule from "@/lib/identity";
 import { CardStatusProvider } from "./FactoryTicketCardStatus";
 import { TicketCard } from "./FactoryTicketCards";
 import { FactoryTicketDecision } from "./FactoryTicketDecisionPanel";
+import { useLoadedTicketPullRequests } from "./FactoryTicketPullRequests";
 import { askAttentionText } from "./factoryTicketDecision";
 
 const VIEWER = "viewer@example.test";
@@ -58,11 +52,7 @@ function Attention({
   onShowAsk?: (position: number) => void;
 }) {
   const answer = useMutation({ mutationFn: post });
-  const linked = useQuery<InfiniteData<Page<{ url: string }>>>({
-    queryKey: factoryKeys.ticketPullRequests("project", "ticket"),
-    queryFn: skipToken,
-  });
-  const linkedPullRequests = linked.data?.pages.flatMap((page) => page.data) ?? [];
+  const linkedPullRequests = useLoadedTicketPullRequests("project", "ticket");
   return (
     <>
       <CardStatusProvider projectId="project" enabled visible={false}>
@@ -203,6 +193,62 @@ it.each([
   });
   await waitFor(() => expect(within(detail).getAllByRole("link", { name: "#42" })).toHaveLength(1));
 });
+
+it.each([
+  {
+    scenario: "an Azure DevOps URL with a bare reference only",
+    url: "https://dev.azure.com/someorg/team/_git/somerepo/pullrequest/42",
+    responders: [VIEWER],
+    text: "Review #42, someorg/somerepo#42, team/somerepo#42 and PR 42 before #99?",
+    links: ["#42"],
+    plain: ["someorg/somerepo#42", "team/somerepo#42", "PR 42", "#99"],
+  },
+  {
+    scenario: "a differently cased owner and repository",
+    url: "https://github.com/example/project/pull/42",
+    responders: [VIEWER],
+    text: "Review Example/Project#42 before other/project#42?",
+    links: ["Example/Project#42"],
+    plain: ["other/project#42"],
+  },
+  {
+    scenario: "repo-qualified and word references",
+    url: "https://github.com/Example/Project/pull/73",
+    responders: [OTHER],
+    text: "Review example/PROJECT#73, other/project#73, PR 73 and PR #73 before PR 99?",
+    links: ["example/PROJECT#73", "73", "#73"],
+    plain: ["other/project#73", "PR 99"],
+  },
+])(
+  "links only the ticket's cached pull requests from $scenario",
+  async ({ url, responders, text, links, plain }) => {
+    const client = new QueryClient();
+    render(
+      <MemoryRouter>
+        <QueryClientProvider client={client}>
+          <Attention ask={{ ...question, responders, question: text }} post={vi.fn()} />
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+    const detail = screen.getByTestId(
+      responders.includes(VIEWER) ? "factory-ticket-decision" : "factory-ticket-waiting",
+    );
+    expect(within(detail).queryAllByRole("link")).toHaveLength(0);
+    await act(async () => {
+      client.setQueryData(factoryKeys.ticketPullRequests("project", "ticket"), {
+        pages: [{ data: [{ url }], next_cursor: null }],
+        pageParams: [null],
+      });
+    });
+    for (const name of links) {
+      expect(within(detail).getByRole("link", { name })).toHaveAttribute("href", url);
+    }
+    for (const name of plain) {
+      expect(detail).toHaveTextContent(name);
+      expect(within(detail).queryByRole("link", { name })).toBeNull();
+    }
+  },
+);
 
 it("retains the ask after a comment until the server clears it, then removes attention", async () => {
   const post = vi.fn(async () => ({}));

@@ -12,7 +12,7 @@ import {
 } from "react";
 import { parsePullRequestRefHref } from "@/components/ai-elements/pullRequestRefs";
 import { parseHttpUrl } from "@/lib/openLinkInApp";
-import { PULL_REQUEST_PATH } from "./TicketPullRequestLink";
+import { ticketPullRequestParts } from "./TicketPullRequestLink";
 import { parseMarkdownIntoBlocks } from "streamdown";
 import { MarkdownLink, ProseMarkdown } from "@/components/blocks/ChatMarkdown";
 import {
@@ -101,8 +101,12 @@ function TicketMarkdownLink(props: ComponentProps<"a">) {
   const pullRequests = useContext(TicketPullRequestsContext);
   const reference = pullRequests && parsePullRequestRefHref(props.href);
   if (reference) {
-    const url =
-      !reference.repo && !reference.afterWord ? pullRequests?.get(reference.number) : null;
+    const key = reference.repo
+      ? `${reference.repo.toLowerCase()}#${reference.number}`
+      : reference.afterWord
+        ? `pr-${reference.number}`
+        : reference.number;
+    const url = pullRequests?.get(key);
     return url ? (
       <MarkdownLink {...props} href={url} onClick={(event) => event.stopPropagation()} />
     ) : (
@@ -151,15 +155,21 @@ export function TicketMarkdown({
 }) {
   const pullRequests = useMemo(() => {
     if (!linkedPullRequests) return undefined;
-    const byNumber = new Map<string, string | null>();
+    const byReference = new Map<string, string | null>();
     for (const { url } of linkedPullRequests) {
       const parsed = parseHttpUrl(url);
-      const number = parsed && PULL_REQUEST_PATH.exec(parsed.pathname)?.[2];
-      if (!number) continue;
-      const previous = byNumber.get(number);
-      byNumber.set(number, previous === undefined || previous === url ? url : null);
+      const parts = parsed && ticketPullRequestParts(parsed);
+      if (!parts) continue;
+      const keys = [parts.number];
+      if (parts.repository) {
+        keys.push(`${parts.repository.toLowerCase()}#${parts.number}`, `pr-${parts.number}`);
+      }
+      for (const key of keys) {
+        const previous = byReference.get(key);
+        byReference.set(key, previous === undefined || previous === url ? url : null);
+      }
     }
-    return byNumber;
+    return byReference;
   }, [linkedPullRequests]);
   return (
     <TicketPullRequestsContext.Provider value={pullRequests}>
