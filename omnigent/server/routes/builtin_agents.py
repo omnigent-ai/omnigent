@@ -34,10 +34,12 @@ from starlette.types import Message
 from omnigent.db.utils import builtin_agent_id, installed_agent_id
 from omnigent.entities import Agent
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.agent_config import agent_config_object, edit_agent_bundle
 from omnigent.server.auth import AuthProvider
 from omnigent.server.bundles import content_bundle_location, validate_agent_bundle
+from omnigent.server.proactive_agent import PROACTIVE_AGENT_IDS
 from omnigent.server.routes._auth_helpers import require_user as _require_user
 from omnigent.server.routes._content_type import require_json_content_type
 from omnigent.server.routes._origin import require_trusted_origin
@@ -436,7 +438,9 @@ def create_builtin_agents_router(
         if updated is None:
             # A concurrent identical edit may reference this same content-addressed artifact.
             return _config_error(412, "precondition_failed", "Agent changed; reload before saving")
-        agent_cache.evict(agent.id)
+        # Evicting deletes the extracted bundle from disk; keep it off the event loop,
+        # and finish it even if the request is cancelled, so the cache can't go stale.
+        await to_thread_joined(agent_cache.evict, agent.id)
         _config_headers(response, updated)
         return agent_config_object(updated, spec)
 
@@ -457,9 +461,10 @@ def create_builtin_agents_router(
         is the last row the server read, which may not be in ``data``.
 
         Packaged built-ins the deployment suppressed via
-        ``OMNIGENT_SEEDED_AGENTS`` are filtered out after the store page is
-        read, so ``first_id``, ``last_id`` and ``has_more`` describe the rows
-        read, not the rows returned. A page can hold fewer than ``limit`` rows,
+        ``OMNIGENT_SEEDED_AGENTS``, and the built-in proactive agent, are
+        filtered out after the store page is read, so ``first_id``,
+        ``last_id`` and ``has_more`` describe the rows read, not the rows
+        returned. A page can hold fewer than ``limit`` rows,
         or none; keep following ``last_id`` while ``has_more`` is true.
         Suppressing hides a row without deleting it, so a session already
         bound to one keeps working.
@@ -476,15 +481,23 @@ def create_builtin_agents_router(
         """
         user_id = _require_user(request, auth_provider)
         if scope != "user":
-            page = agent_store.list(limit=limit, after=after, before=before, order=order)
+            page = await asyncio.to_thread(
+                agent_store.list, limit=limit, after=after, before=before, order=order
+            )
             # Written at lifespan startup; absent when the app never seeded.
             suppressed: frozenset[str] = getattr(
                 request.app.state, "suppressed_agent_names", frozenset()
             )
             return AgentList(
-                data=[
-                    _to_agent_object(a, agent_cache) for a in page.data if a.name not in suppressed
-                ],
+                # On a cache miss each spec load reads the bundle from the artifact store.
+                data=await asyncio.to_thread(
+                    lambda: [
+                        _to_agent_object(a, agent_cache)
+                        for a in page.data
+                        # The proactive agent runs only from its hidden tasks.
+                        if a.name not in suppressed and a.id not in PROACTIVE_AGENT_IDS
+                    ]
+                ),
                 first_id=page.first_id,
                 last_id=page.last_id,
                 has_more=page.has_more,
@@ -563,6 +576,7 @@ def create_builtin_agents_router(
             validate_agent_bundle,
             bundle_bytes,
             enforce_handler_allowlist=True,
+            validate_policy_params=True,
         )
         if spec.name is None:  # validate_agent_bundle rejects this; narrows the type
             raise OmnigentError("agent spec has no name", code=ErrorCode.INVALID_INPUT)
@@ -620,7 +634,7 @@ def create_builtin_agents_router(
                 )
         # Blobs stay: copies of this agent may share its bundle_location.
         await asyncio.to_thread(agent_store.delete, agent.id)
-        agent_cache.evict(agent.id)
+        await to_thread_joined(agent_cache.evict, agent.id)
         return {"id": agent.id, "deleted": True}
 
     return router

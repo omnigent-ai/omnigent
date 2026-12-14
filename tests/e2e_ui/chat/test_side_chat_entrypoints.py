@@ -180,6 +180,36 @@ def test_rail_new_tab_menu_opens_a_focused_side_chat(
     expect(page.get_by_test_id("side-chat-input")).to_be_focused()
 
 
+def test_typing_after_a_click_in_a_side_chat_goes_to_its_composer(
+    page: Page,
+    seeded_session: tuple[str, str],
+    side_chat_forks: list[str],
+    mock_llm_server_url: str,
+) -> None:
+    """A click on a side chat's reply, then typing, writes in that side chat, not the main chat."""
+    base_url, session_id = seeded_session
+    question = f"click-type-side-{session_id}: answer in the side chat"
+    reply = "Side chat reply to click on."
+    configure_mock_llm(mock_llm_server_url, [{"text": reply}], match=question)
+    page.goto(f"{base_url}/c/{session_id}")
+    main_composer = page.get_by_placeholder("Send a message…")
+    expect(main_composer).to_be_visible()
+    _start_side_chat(page, "panel", question)
+    pane = page.locator("[data-side-chat-pane]")
+    reply_text = pane.locator(_ASSISTANT).get_by_text(reply)
+    expect(reply_text).to_be_visible(timeout=30_000)
+    expect(pane.get_by_test_id("working-indicator")).to_have_count(0, timeout=30_000)
+    assert len(side_chat_forks) == 1
+
+    main_composer.click()
+    reply_text.click()
+    page.keyboard.type("follow up")
+
+    expect(page.get_by_test_id("side-chat-input")).to_have_value("follow up")
+    expect(page.get_by_test_id("side-chat-input")).to_be_focused()
+    expect(main_composer).to_have_value("")
+
+
 @pytest.mark.parametrize("entrypoint", ["slash", "panel"])
 def test_side_chat_sends_with_stale_branch_metadata(
     page: Page,
@@ -466,7 +496,7 @@ def test_ask_in_side_chat_opens_a_quoted_side_chat_tab(
     assert followup not in str(_items(base_url, session_id))
 
     pane.locator(_ASSISTANT).get_by_text(followup_reply, exact=True).select_text()
-    reply_popup = page.get_by_role("button", name="Reply ↵", exact=True)
+    reply_popup = page.get_by_role("button", name="Reply", exact=True)
     expect(reply_popup).to_be_visible()
     popup_bounds = reply_popup.bounding_box()
     viewport = page.viewport_size
@@ -480,7 +510,7 @@ def test_ask_in_side_chat_opens_a_quoted_side_chat_tab(
     reply_question = question + " explain this reply"
     page.get_by_test_id("side-chat-input").fill(reply_question)
     pane.locator(_ASSISTANT).get_by_text(side_reply, exact=True).select_text()
-    page.get_by_role("button", name="Reply ↵", exact=True).click()
+    page.get_by_role("button", name="Reply", exact=True).click()
     expect(pane.get_by_test_id("composer-reply-quote")).to_have_count(2)
     earlier_reply = pane.get_by_role("textbox", name="Reply text before quote 2")
     expect(earlier_reply).to_have_value(reply_question)
@@ -559,7 +589,7 @@ def test_side_chat_opens_in_a_drawer_on_mobile(
     expect(drawer.get_by_role("button", name="Side chat model and effort")).to_have_count(0)
 
     drawer.locator(_ASSISTANT).get_by_text(side_reply, exact=True).select_text()
-    reply_popup = page.get_by_role("button", name="Reply ↵", exact=True)
+    reply_popup = page.get_by_role("button", name="Reply", exact=True)
     expect(reply_popup).to_be_visible()
     popup_bounds = reply_popup.bounding_box()
     viewport = page.viewport_size
@@ -572,7 +602,7 @@ def test_side_chat_opens_in_a_drawer_on_mobile(
     first_reply = question + " explain this reply"
     drawer.get_by_test_id("side-chat-input").fill(first_reply)
     drawer.locator(_ASSISTANT).get_by_text(side_detail, exact=True).select_text()
-    page.get_by_role("button", name="Reply ↵", exact=True).click()
+    page.get_by_role("button", name="Reply", exact=True).click()
     expect(drawer.get_by_test_id("composer-reply-quote")).to_have_count(2)
     earlier_reply = drawer.get_by_role("textbox", name="Reply text before quote 2")
     expect(earlier_reply).to_have_value(first_reply)

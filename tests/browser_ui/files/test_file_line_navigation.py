@@ -104,6 +104,11 @@ def seeded_session(browser_contract: BrowserContract) -> BrowserSession:
     browser_contract.json(
         "/v1/projects/order", {"ordered_project_ids": None, "sort_mode": "alphabetical"}
     )
+    browser_contract.json(
+        "/v1/scheduled-tasks/default-timezone",
+        lambda request: request.post_data_json,
+        method="PUT",
+    )
     browser_contract.json("/v1/harnesses", {"data": [], "setup_steps": {}})
     browser_contract.json("/v1/sessions/projects", [])
     browser_contract.json(
@@ -195,6 +200,11 @@ def _open_viewer(
     )
     page.goto(f"{base_url}/c/{session_id}?file={path}")
     return page.locator('[data-testid="file-viewer"]:visible')
+
+
+def _choose_markdown_source(page: Page, viewer: Locator) -> None:
+    viewer.get_by_role("button", name=re.compile(r"^View mode")).first.click()
+    page.get_by_role("menuitem", name="Source", exact=True).click()
 
 
 def _open_monaco(page: Page, session: BrowserSession, layout: str | None = None) -> Locator:
@@ -768,6 +778,8 @@ def test_citation_preserves_offline_markdown_draft_with_diff_preference(
 
     viewer.get_by_role("button", name=re.compile(r"^View mode")).click()
     page.get_by_role("menuitem", name="Edit", exact=True).click()
+    # Wait for the closing menu to return focus before editing the new buffer.
+    expect(viewer.get_by_role("button", name="View mode: Edit", exact=True)).to_be_focused()
     editor.fill("Draft after following a citation")
     expect(viewer.get_by_text("Runner offline — changes save", exact=False)).to_be_visible()
     page.get_by_role("button", name="Plain Markdown", exact=True).click()
@@ -790,8 +802,10 @@ def test_plain_markdown_open_restores_scroll_after_citing_another_file(
         page,
         seeded_session,
         path,
-        {"diffActive": False, "previewableViewMode": "source"},
+        {"diffActive": False},
     )
+    # Markdown opens in the rich editor on every visit, so Source is chosen per visit.
+    _choose_markdown_source(page, viewer)
     target = viewer.locator('[data-line="200"]')
     expect(target).to_be_attached(timeout=30_000)
     # A real reader gesture stops the initial saved-scroll restoration.
@@ -804,6 +818,7 @@ def test_plain_markdown_open_restores_scroll_after_citing_another_file(
         _CENTERED_LINE, arg={"text": _AFTER_LINES[99], "diff": False}, timeout=30_000
     )
     page.get_by_role("button", name="Open Markdown", exact=True).click()
+    _choose_markdown_source(page, viewer)
     expect(target).to_be_in_viewport(timeout=30_000)
     page.wait_for_function(
         """top => Math.abs(
@@ -938,7 +953,7 @@ def test_markdown_comment_draft_survives_responsive_layouts(
         # Let CSS hide the old layout before React receives the new viewport.
         page.add_init_script("""
             const matchMedia = window.matchMedia.bind(window);
-            const query = '(max-width: 767.98px)';
+            const query = '(max-width: 1180.98px)';
             const media = matchMedia(query);
             let matches = media.matches;
             const deferred = new EventTarget();

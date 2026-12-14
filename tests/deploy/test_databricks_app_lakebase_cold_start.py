@@ -59,6 +59,7 @@ _BOOT_STORE_CLASSES = (
     "omnigent.stores.conversation_store.sqlalchemy_store.SqlAlchemyConversationStore",
     "omnigent.stores.file_store.sqlalchemy_store.SqlAlchemyFileStore",
     "omnigent.stores.host_store.HostStore",
+    "omnigent.stores.memory_store.sqlalchemy_store.SqlAlchemyMemoryStore",
     "omnigent.stores.permission_store.sqlalchemy_store.SqlAlchemyPermissionStore",
     "omnigent.stores.policy_store.sqlalchemy_store.SqlAlchemyPolicyStore",
     "omnigent.stores.project_store.sqlalchemy_store.SqlAlchemyProjectStore",
@@ -97,7 +98,9 @@ def boot_exit_codes(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator
     monkeypatch.setitem(sys.modules, "databricks.sdk", sdk_stub)
 
     # The SPA archive helper lives beside the entry point, not on sys.path.
-    monkeypatch.setitem(sys.modules, "web_ui_archive", MagicMock())
+    monkeypatch.setitem(
+        sys.modules, "web_ui_archive", MagicMock(find_web_ui_archive_parts=lambda _directory: [])
+    )
 
     # No real engines: the migration step is patched per test, so engines
     # are never used for I/O.

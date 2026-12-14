@@ -156,6 +156,34 @@ async def test_import_session_creates_normal_session_and_blocks_duplicate(
     assert [item["type"] for item in items.json()["data"]] == ["message", "message"]
 
 
+async def test_import_takes_the_browser_tools_mode_from_the_request_header(
+    client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """An import from a desktop app is labeled like a create from it."""
+    _seed_claude_agent(db_uri)
+    user_message = {
+        "type": "message",
+        "response_id": "claude:turn-1",
+        "data": {"role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+    }
+    store = SqlAlchemyConversationStore(db_uri)
+    for external_id, header, expected in [
+        ("browser-on", "on", "on"),
+        ("browser-trusted", "trusted", "trusted"),
+        ("browser-none", None, None),
+    ]:
+        response = await client.post(
+            "/v1/imports",
+            json={"source": "claude", "external_session_id": external_id, "items": [user_message]},
+            headers={} if header is None else {"X-Omnigent-Browser-Agent-Tools": header},
+        )
+        assert response.status_code == 201, response.text
+        conversation = store.get_conversation(response.json()["session_id"])
+        assert conversation is not None
+        assert conversation.labels.get("omnigent.browser_agent_tools") == expected
+
+
 async def test_import_dedupes_against_native_session(
     client: httpx.AsyncClient,
     db_uri: str,
@@ -428,6 +456,70 @@ async def test_force_import_replaces_existing_session(
     items = await client.get(f"/v1/sessions/{conversation.id}/items")
     assert items.status_code == 200
     assert [item["content"][0]["text"] for item in items.json()["data"]] == ["new prompt"]
+
+
+async def test_failed_delete_of_replaced_session_leaves_the_import_matched(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch,
+) -> None:
+    """Later imports match the import, not an older session whose replacing delete failed."""
+    import omnigent.stores.conversation_store.sqlalchemy_store as store_mod
+
+    # created_at is whole seconds; pin it so the native run is strictly the older match.
+    clock = {"now": 1000}
+    monkeypatch.setattr(store_mod, "now_epoch", lambda: clock["now"])
+    _seed_claude_agent(db_uri)
+    payload: dict[str, Any] = {
+        "source": "claude",
+        "external_session_id": "claude-force-failed-delete",
+        "items": [
+            {
+                "type": "message",
+                "response_id": "claude:old",
+                "data": {
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "old prompt"}],
+                },
+            }
+        ],
+    }
+    created = await client.post("/v1/imports", json=payload)
+    assert created.status_code == 201, created.text
+    import_id = created.json()["session_id"]
+    store = SqlAlchemyConversationStore(db_uri)
+    # A native run holds the source session's id, and is older than the forced import.
+    clock["now"] = 2000
+    native = store.fork_conversation(import_id, continue_source=True)
+    store.set_external_session_id(native.id, payload["external_session_id"])
+    await store.delete_conversation(import_id)
+
+    original_delete = SqlAlchemyConversationStore.delete_conversation
+
+    async def fail_deleting_native(self, session_id, **kwargs):
+        if session_id == native.id:
+            raise RuntimeError("database unavailable")
+        return await original_delete(self, session_id, **kwargs)
+
+    monkeypatch.setattr(SqlAlchemyConversationStore, "delete_conversation", fail_deleting_native)
+    payload["force"] = True
+    clock["now"] = 3000
+
+    with pytest.raises(RuntimeError, match="database unavailable"):
+        await client.post("/v1/imports", json=payload)
+    assert store.get_conversation(native.id) is not None
+
+    payload["force"] = False
+    repeated = await client.post("/v1/imports", json=payload)
+    assert repeated.status_code == 409
+    assert import_id in repeated.text
+    assert native.id not in repeated.text
+
+    # Replaces the import in place instead of colliding with it while replacing the native run.
+    payload["force"] = True
+    reimported = await client.post("/v1/imports", json=payload)
+    assert reimported.status_code == 201, reimported.text
+    assert reimported.json()["session_id"] == import_id
 
 
 @pytest.mark.parametrize("host_owner,expected_status", [(None, 404), ("bob@example.com", 403)])
