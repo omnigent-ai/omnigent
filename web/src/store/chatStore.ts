@@ -747,6 +747,8 @@ export interface PendingUserMessage {
   stillSending?: boolean;
   /** Replayed from the snapshot's `pending_inputs`: the session accepted it, though this page didn't post it. */
   replayed?: boolean;
+  /** Still pending after a turn-end edge, so the agent has not taken it yet. */
+  outlivedTurn?: boolean;
   /**
    * The server's pending-input id from the accepted POST. The bubble keeps
    * `tempId` as its React key, so this is its only link to the entry a
@@ -10873,8 +10875,15 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
             p.initialDraft ||
             ((p.pendingId !== undefined || p.replayed === true) &&
               !s.failedInputs.some((input) => input.pendingId === (p.pendingId ?? p.tempId)));
-          if (!s.isNativeTerminalSession && s.pendingUserMessages.some((p) => !keepsBubble(p))) {
-            patch.pendingUserMessages = s.pendingUserMessages.filter(keepsBubble);
+          const survivors =
+            !s.isNativeTerminalSession && s.pendingUserMessages.some((p) => !keepsBubble(p))
+              ? s.pendingUserMessages.filter(keepsBubble)
+              : s.pendingUserMessages;
+          // A posted send still pending past this edge is waiting for the agent.
+          if (survivors !== s.pendingUserMessages || survivors.some((p) => p.posted === true)) {
+            patch.pendingUserMessages = survivors.map((p) =>
+              p.posted === true && p.outlivedTurn !== true ? { ...p, outlivedTurn: true } : p,
+            );
           }
         }
         // Surface terminal-native failures carried only by session status.
