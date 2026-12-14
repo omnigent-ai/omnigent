@@ -69,6 +69,19 @@ export const MAX_RICH_MARKDOWN_BYTES = 1024 * 1024;
  */
 export const MAX_PREVIEW_MARKDOWN_BYTES = 1024 * 1024;
 
+/**
+ * Markdown above this size previews chunked and without comment anchors, and keeps the
+ * switch-to-edit hint: the commentable offset pass is not worth running on a large tree.
+ */
+export const MAX_COMMENTABLE_PREVIEW_MARKDOWN_BYTES = 256 * 1024;
+
+export function isMarkdownTooLargeForCommentablePreview(lang: string, content: string): boolean {
+  return (
+    lang === "markdown" &&
+    new TextEncoder().encode(content).byteLength > MAX_COMMENTABLE_PREVIEW_MARKDOWN_BYTES
+  );
+}
+
 /** Markdown above the rich-editor ceiling is large: it opens in Preview, or in Source above the preview ceiling. */
 export function isMarkdownTooLargeForRichView(lang: string, content: string): boolean {
   return (

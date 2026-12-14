@@ -79,6 +79,7 @@ import {
   isImageFile,
   isModelFile,
   isNotebookPath,
+  isMarkdownTooLargeForCommentablePreview,
   isPdfFile,
   rehypeChunkBlocks,
 } from "./codeViewerHelpers";
@@ -810,6 +811,12 @@ function CodeViewerBody({
   // must drop to read-only when this is set.
   const truncated = fileQuery.data?.truncated ?? false;
   const lang = detectLang(path);
+  // Preview is chunked and not commentable above the comment limit, even when the
+  // rich editor still opens the file (up to 1 MiB).
+  const largeMarkdownPreview = useMemo(
+    () => markdownSourceFallback || isMarkdownTooLargeForCommentablePreview(lang, content),
+    [markdownSourceFallback, lang, content],
+  );
   // Large Markdown edits in the virtualized code editor and shares its save/permission rules.
   const showMonaco =
     !projectFile && viewMode !== "preview" && (markdownSourceFallback || lang !== "markdown");
@@ -1328,7 +1335,7 @@ function CodeViewerBody({
         scrollReady={fileQuery.data !== undefined}
         tocOpen={tocOpen}
         onTocOpenChange={(open) => !open && onTocToggle?.()}
-        deferOffscreen={markdownSourceFallback}
+        deferOffscreen={largeMarkdownPreview}
         renderedContent={
           projectFile ? (
             <Suspense fallback={<p>Loading Markdown…</p>}>
@@ -1337,12 +1344,12 @@ function CodeViewerBody({
           ) : undefined
         }
         commentHint={
-          !projectFile && !isNotebook && markdownSourceFallback && onRequestEditMode
+          !projectFile && !isNotebook && largeMarkdownPreview && onRequestEditMode
             ? { conversationId, onSwitchToEdit: onRequestEditMode }
             : undefined
         }
         commentLayer={
-          !projectFile && !isNotebook && !markdownSourceFallback
+          !projectFile && !isNotebook && !largeMarkdownPreview
             ? {
                 conversationId,
                 comments: previewComments,

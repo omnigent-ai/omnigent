@@ -8,7 +8,11 @@ import type { Comment } from "@/hooks/useComments";
 import { CodeViewer, type CodeViewerProps } from "./CodeViewer";
 import { FileViewerContext } from "./FileViewerContext";
 import { ImageLightboxProvider } from "@/components/ImageLightbox";
-import { HTML_PREVIEW_SANDBOX, MAX_RICH_MARKDOWN_BYTES } from "./codeViewerHelpers";
+import {
+  HTML_PREVIEW_SANDBOX,
+  MAX_COMMENTABLE_PREVIEW_MARKDOWN_BYTES,
+  MAX_RICH_MARKDOWN_BYTES,
+} from "./codeViewerHelpers";
 import { BRIDGE_MSG } from "./htmlCommentBridge";
 import { connectHtmlPreviewBridge, requestedScrollRestore } from "@/test/htmlPreviewBridge";
 import { highlightCode } from "@/components/ai-elements/code-block";
@@ -1505,6 +1509,24 @@ it.each([true, false])(
     }
   },
 );
+
+describe("explicit Preview above the comment limit", () => {
+  const overLimit = "# Over limit\n\n" + "a".repeat(MAX_COMMENTABLE_PREVIEW_MARKDOWN_BYTES + 1);
+
+  it("keeps Preview chunked and offers the edit hint below the rich editor limit", async () => {
+    renderViewer(overLimit, true, "medium.md", { viewMode: "preview", onRequestEditMode: vi.fn() });
+    expect(await screen.findByRole("heading", { name: "Over limit" })).toBeVisible();
+    expect(screen.getByRole("button", { name: /switch to edit mode/i })).toBeDefined();
+    expect(document.querySelector("[data-md-chunk]")).not.toBeNull();
+  });
+
+  it("keeps a small Preview on full layout with no hint", async () => {
+    renderViewer("# Small", true, "small.md", { viewMode: "preview", onRequestEditMode: vi.fn() });
+    expect(await screen.findByRole("heading", { name: "Small" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: /switch to edit mode/i })).toBeNull();
+    expect(document.querySelector("[data-md-chunk]")).toBeNull();
+  });
+});
 
 describe("large Markdown source fallback", () => {
   const large = "# Large heading\n\n" + "a".repeat(MAX_RICH_MARKDOWN_BYTES + 1);
