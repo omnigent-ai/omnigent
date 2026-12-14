@@ -2047,11 +2047,23 @@ async def test_a_delayed_body_uses_up_the_deadline_the_write_was_admitted_with(
     assert readback.json()["result"]["value"] == {"title": "v1"}
 
 
+@pytest.mark.parametrize("notifications", ["applied", "still-queued"])
 async def test_a_write_admitted_before_a_reacquisition_is_refused_after_it(
-    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, notifications: str
 ) -> None:
     # Ownership is lost and taken back while the body is still to arrive: the write was admitted
-    # under the earlier acquisition, so it is refused even though ownership is confirmed now.
+    # under the earlier acquisition, so it is refused even though ownership is confirmed now,
+    # also while the loss and the acquisition are notified but the loop has not applied them.
+    from omnigent.server import spaces as spaces_routes
+
+    if notifications == "still-queued":
+        real_post = spaces_routes._OwnershipInbox.post
+
+        def queue_without_waking(self: Any, change: tuple) -> bool:
+            real_post(self, change)
+            return False  # no drain is scheduled: the changes wait in the queue
+
+        monkeypatch.setattr(spaces_routes._OwnershipInbox, "post", queue_without_waking)
     gate = asyncio.Event()
     owner = _Ownership(True)
     app = _app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)

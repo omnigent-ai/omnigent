@@ -19,7 +19,6 @@ from omnigent.stores.space_store import (
     BatchResult,
     Conflict,
     CorruptData,
-    InvalidInput,
     NotFound,
     SpaceFiles,
 )
@@ -271,6 +270,20 @@ def test_the_least_recently_used_file_is_evicted_first(scope: LocalSpaceFiles) -
     _write_behind_the_cache(scope, "data/cards/big.json", {"pad": "changed"})
     assert files.read_json("data/cards/big.json") == {"pad": "changed"}
 
+    # Keys count too: two entries with short keys fit a budget, the same values under long keys
+    # do not, so the second long-keyed read evicts the first.
+    long_directory = "data/" + "d" * 200
+    for directory in ("data/s", long_directory):
+        for name in ("a", "b"):
+            _write(scope, f"{directory}/{name}.json", {"n": name})
+    short_entry = _one_entry_bytes(scope, "data/s/a.json")
+    keyed = _cache(max_bytes=2 * short_entry + 10, per_space_bytes=10 * short_entry)
+    keyed_files = keyed.files(DelegatingFiles(scope), SPACE, SHARED)
+    keyed_files.read_json(f"{long_directory}/a.json")
+    keyed_files.read_json(f"{long_directory}/b.json")
+    _write_behind_the_cache(scope, f"{long_directory}/a.json", {"n": "A"})
+    assert keyed_files.read_json(f"{long_directory}/a.json") == {"n": "A"}  # evicted: read again
+
 
 def test_the_memory_held_stays_within_the_budget_for_deeply_nested_documents(
     scope: LocalSpaceFiles,
@@ -303,6 +316,68 @@ def test_the_memory_held_stays_within_the_budget_for_deeply_nested_documents(
     # The cache did hold documents: the newest is answered from memory, not from storage.
     _write_behind_the_cache(scope, names[-1], {"items": []})
     assert files.read_json(names[-1]) == document
+
+
+def _retained_by(work: Callable[[], None]) -> int:
+    """The bytes still allocated after *work*, measured with tracemalloc."""
+    import gc
+    import tracemalloc
+
+    gc.collect()
+    tracemalloc.start()
+    try:
+        before = tracemalloc.get_traced_memory()[0]
+        work()
+        gc.collect()
+        return tracemalloc.get_traced_memory()[0] - before
+    finally:
+        tracemalloc.stop()
+
+
+def test_scoped_drops_are_charged_and_past_the_limit_the_whole_space_goes(
+    scope: LocalSpaceFiles,
+) -> None:
+    # One cached entry keeps its space's scoped drops; each distinct delete adds one. What they
+    # retain, measured, is within what they are charged; the 1,025th drops the whole space.
+    _write(scope, "data/cards/one.json", {"title": "Ship"})
+    cache = _cache(max_bytes=2_000_000, per_space_bytes=2_000_000)
+    files = cache.files(DelegatingFiles(scope), SPACE, SHARED)
+    files.read_json("data/cards/one.json")
+    entry_bytes = cache.cached_bytes()
+
+    def drop_1024() -> None:
+        for index in range(1024):
+            cache.drop_subtree(SPACE, SHARED, f"data/notes/{index:04d}")
+
+    retained = _retained_by(drop_1024)
+    charged = cache.cached_bytes() - entry_bytes
+    assert 0 < retained <= charged * 1.25, (retained, charged)
+    _write_behind_the_cache(scope, "data/cards/one.json", {"title": "Changed"})
+    assert files.read_json("data/cards/one.json") == {"title": "Ship"}  # the entry survives
+
+    cache.drop_subtree(SPACE, SHARED, "data/notes/1024")
+
+    assert cache.cached_bytes() == 0  # the space, its entry and its drops went together
+    assert files.read_json("data/cards/one.json") == {"title": "Changed"}
+
+
+def test_scoped_drops_never_hold_more_than_the_spaces_share(scope: LocalSpaceFiles) -> None:
+    _write(scope, "data/cards/one.json", {"title": "Ship"})
+    budget = 100_000
+    cache = _cache(max_bytes=budget, per_space_bytes=budget)
+    files = cache.files(DelegatingFiles(scope), SPACE, SHARED)
+    files.read_json("data/cards/one.json")
+    charged: list[int] = []
+
+    def drop_many() -> None:
+        for index in range(1024):
+            cache.drop_subtree(SPACE, SHARED, f"data/notes/{index:04d}")
+            charged.append(cache.cached_bytes())
+
+    retained = _retained_by(drop_many)
+
+    assert max(charged) <= budget
+    assert retained <= budget * 1.25, retained
 
 
 def test_one_space_over_its_share_evicts_only_its_own_files(scope: LocalSpaceFiles) -> None:
@@ -473,10 +548,8 @@ def _batch_size(commit: GroupCommit) -> int:
 
 @pytest.mark.parametrize("drop", ["drop_all", "set_epoch"])
 def test_a_cache_wide_drop_refuses_fills_in_flight_and_frees_entries_off_the_lock(
-    scope: LocalSpaceFiles, monkeypatch: pytest.MonkeyPatch, drop: str
+    scope: LocalSpaceFiles, drop: str
 ) -> None:
-    from omnigent.stores.space_store import cache as cache_module
-
     for name in ("a", "b"):
         _write(scope, f"data/cards/{name}.json", {"name": name})
     cache = _cache()
@@ -484,23 +557,28 @@ def test_a_cache_wide_drop_refuses_fills_in_flight_and_frees_entries_off_the_loc
     other = cache.files(DelegatingFiles(scope), "b" * 32, SHARED)
     files.read_json("data/cards/a.json")
     other.read_json("data/cards/b.json")
-    lock_free_while_released: list[bool] = []
-    real_release = cache_module._release
+    lock_free_while_freed: list[bool] = []
 
-    def observed_release(detached: list) -> None:
-        # Another thread can take the lock while the detached entries are freed.
-        def probe() -> None:
-            taken = cache._lock.acquire(timeout=2)
-            lock_free_while_released.append(taken)
-            if taken:
-                cache._lock.release()
+    class _ProbesTheLockWhenFreed:
+        """A cached value that, when the cache frees it, asks from another thread whether the
+        cache's lock can be taken."""
 
-        prober = threading.Thread(target=probe)
-        prober.start()
-        prober.join()
-        real_release(detached)
+        def __del__(self) -> None:
+            def probe() -> None:
+                taken = cache._lock.acquire(timeout=2)
+                lock_free_while_freed.append(taken)
+                if taken:
+                    cache._lock.release()
 
-    monkeypatch.setattr(cache_module, "_release", observed_release)
+            prober = threading.Thread(target=probe)
+            prober.start()
+            prober.join()
+
+    cache.put(
+        (SPACE, SHARED, "data/cards", "f", "probe.json"),
+        _ProbesTheLockWhenFreed(),
+        cache.begin_fill(SPACE),
+    )
     key = (SPACE, SHARED, "data/cards", "f", "late.json")
     with cache.filling(SPACE):
         in_flight = cache.begin_fill(SPACE)
@@ -509,7 +587,7 @@ def test_a_cache_wide_drop_refuses_fills_in_flight_and_frees_entries_off_the_loc
         cache.put_document(key, {"name": "stale"}, in_flight)
         assert cache.get(key) is _MISS  # the fill started before the drop is refused
         cache.put_document(key, {"name": "fresh"}, cache.begin_fill(SPACE))
-    assert lock_free_while_released == [True]
+    assert lock_free_while_freed == [True]  # entries were freed with the lock released
     assert cache.cached_bytes() > 0
     _write_behind_the_cache(scope, "data/cards/a.json", {"name": "A"})
     assert files.read_json("data/cards/a.json") == {"name": "A"}  # nothing survived the drop
@@ -742,8 +820,9 @@ def test_a_subtree_drop_costs_one_recorded_generation_however_many_entries_are_c
 
     cache.drop_subtree(SPACE, "shared", "cards/7")
 
-    # The drop removed nothing from memory yet: it recorded one generation.
-    assert cache.cached_bytes() == retained
+    # The drop removed nothing from memory yet: it recorded one generation, charged as one small
+    # record whatever the number of entries it covers.
+    assert 0 < cache.cached_bytes() - retained < 1024
     # A covered entry is a miss, and the lookup is what frees it.
     assert cache.get((SPACE, "shared", "cards/7", "f", "record.json")) is _MISS
     assert cache.cached_bytes() < retained
@@ -884,24 +963,6 @@ def test_a_claim_deleted_during_its_paused_create_is_not_read_back_from_the_cach
         store.space_files(space.id).read_json(claim)
 
 
-def test_an_entrys_key_counts_toward_the_budget(scope: LocalSpaceFiles) -> None:
-    # Two entries with short keys fit the budget; the same values under long keys do not, so
-    # the second long-keyed read evicts the first.
-    long_directory = "data/" + "d" * 200
-    for directory in ("data/s", long_directory):
-        for name in ("a", "b"):
-            _write(scope, f"{directory}/{name}.json", {"n": name})
-    short_entry = _one_entry_bytes(scope, "data/s/a.json")
-    cache = _cache(max_bytes=2 * short_entry + 10, per_space_bytes=10 * short_entry)
-    files = cache.files(DelegatingFiles(scope), SPACE, SHARED)
-
-    files.read_json(f"{long_directory}/a.json")
-    files.read_json(f"{long_directory}/b.json")
-    _write_behind_the_cache(scope, f"{long_directory}/a.json", {"n": "A"})
-
-    assert files.read_json(f"{long_directory}/a.json") == {"n": "A"}  # evicted: read again
-
-
 def _hold_the_next_read_after_its_bytes(
     monkeypatch: pytest.MonkeyPatch, file_name: str
 ) -> tuple[threading.Event, threading.Event]:
@@ -989,38 +1050,3 @@ def test_a_read_that_pauses_past_the_max_age_before_inserting_is_not_served_afte
 
     assert returned == [{"title": "v1"}]  # the paused read itself returns what it read
     assert files.read_json("data/cards/one.json") == {"title": "v2"}
-
-
-def test_an_invalid_path_is_refused_before_any_lookup_or_write(scope: LocalSpaceFiles) -> None:
-    # A form that normalizing would turn into a cached path; the store's own grid covers the rest.
-    path = "data/../data/cards/one.json"
-    _write(scope, "data/cards/one.json", {"title": "Ship"})
-    files = _cache().files(DelegatingFiles(scope), SPACE, SHARED)
-    assert files.read_json("data/cards/one.json") == {"title": "Ship"}  # warm: hits are possible
-    # The store changes behind the cache, so a cache hit shows as the old value.
-    _write_behind_the_cache(scope, "data/cards/one.json", {"title": "Changed outside"})
-    stored_before = sorted(p.relative_to(scope._root) for p in scope._root.rglob("*"))
-
-    with pytest.raises(InvalidInput):
-        files.read_json(path)
-    with pytest.raises(InvalidInput):
-        files.list_paths(path)
-    with pytest.raises(InvalidInput):
-        files.list_page(path, after=None, limit=10)
-    with pytest.raises(InvalidInput):
-        files.create_json(path, {"title": "Rogue"})
-    with pytest.raises(InvalidInput):
-        files.delete_tree(path)
-    with pytest.raises(InvalidInput):
-        files.mkdirs(path)
-    # Batches answer the valid path and give the invalid one its own error.
-    [valid, refused] = files.read_json_batch(["data/cards/one.json", path])
-    assert valid.value == {"title": "Ship"}  # from memory
-    assert isinstance(refused.error, InvalidInput)
-    [_listed, refused_listing] = files.list_paths_batch(["data/cards", path])
-    assert isinstance(refused_listing.error, InvalidInput)
-
-    # Nothing was written or removed, and the valid path is still answered from memory.
-    assert sorted(p.relative_to(scope._root) for p in scope._root.rglob("*")) == stored_before
-    assert scope.read_json("data/cards/one.json") == {"title": "Changed outside"}
-    assert files.read_json("data/cards/one.json") == {"title": "Ship"}

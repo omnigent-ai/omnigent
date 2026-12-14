@@ -136,40 +136,35 @@ def test_a_create_whose_deadline_passes_while_staged_leaves_no_file_and_no_temp_
 def test_a_fence_that_expires_while_a_delete_waits_for_the_metadata_lock_moves_nothing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # The fence is valid when the delete starts and expires while it waits for the metadata lock:
-    # the check made under the lock must still refuse it before the directory moves.
-    clock = [1000.0]
-    monkeypatch.setattr(deadline_module, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    # The fence is valid when the delete starts and expires while it waits for the metadata lock,
+    # held here as another writer would hold it: the check made under the lock must still refuse
+    # it before the directory moves.
     store = LocalSpaceStore(str(tmp_path / "spaces"))
     space = store.create("alice@example.com", "Board")
     files = store.space_files(space.id)
     files.mkdirs("data/cards")
     files.create_json("data/cards/one.json", {"title": "Ship"})
-    real_lock = store._metadata_lock
-    waiting = threading.Event()
+    clock = [1000.0]
+    checked = threading.Event()
 
-    class _SignalsItsWait:
-        def __enter__(self) -> bool:
-            waiting.set()
-            return real_lock.__enter__()
+    def monotonic() -> float:
+        checked.set()  # the delete has checked its fence once, before it waits for the lock
+        return clock[0]
 
-        def __exit__(self, *exc: object) -> None:
-            real_lock.__exit__(*exc)
-
-    store._metadata_lock = _SignalsItsWait()  # type: ignore[assignment]
+    monkeypatch.setattr(deadline_module, "time", SimpleNamespace(monotonic=monotonic))
     outcome: list[object] = []
 
     def delete() -> None:
         try:
-            with write_fence(5.0):
+            with write_fence(5.0, admitted_at=1000.0):
                 outcome.append(store.delete(space.id))
         except Exception as error:  # the test asserts on it below
             outcome.append(error)
 
-    with real_lock:
+    with store._metadata_lock:  # the store's own lock, taken by another holder
         worker = threading.Thread(target=delete)
         worker.start()
-        assert waiting.wait(10)
+        assert checked.wait(10)
         clock[0] += 10  # the deadline passes while the delete waits for the lock
     worker.join(10)
 

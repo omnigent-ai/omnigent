@@ -140,7 +140,11 @@ class SpaceOwnership(ABC):
         return self._subscribe("_lost_listeners", listener)
 
     def notify_lost(self, space_id: str) -> None:
-        """Tell the listeners that this process no longer owns *space_id*."""
+        """Tell the listeners that this process no longer owns *space_id*.
+
+        Call it before :meth:`owns` stops answering ``True`` for the space, or at the same time;
+        a write admitted under the earlier acquisition is refused once the call returns.
+        """
         self._notify("_lost_listeners", space_id)
 
     def on_acquired(self, listener: Callable[[str], None]) -> Callable[[], None]:
@@ -148,7 +152,12 @@ class SpaceOwnership(ABC):
         return self._subscribe("_acquired_listeners", listener)
 
     def notify_acquired(self, space_id: str) -> None:
-        """Tell the listeners that this process has taken *space_id*."""
+        """Tell the listeners that this process has taken *space_id*.
+
+        Call it, and let it return, before :meth:`owns` answers ``True`` for the new
+        acquisition: its grace period starts at this call, and a request that sees the new
+        ownership before it would be served as if the earlier acquisition still held.
+        """
         self._notify("_acquired_listeners", space_id)
 
     @abstractmethod
