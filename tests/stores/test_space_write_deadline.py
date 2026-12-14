@@ -7,6 +7,7 @@ import os
 import threading
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -67,12 +68,20 @@ def test_a_create_whose_deadline_passes_while_staged_leaves_no_file_and_no_temp_
     assert list((tmp_path / "tmp").iterdir()) == []
 
 
-def test_a_fence_that_expires_while_a_delete_waits_for_the_metadata_lock_moves_nothing(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("primitive", "waits_on"),
+    [
+        ("delete", "metadata-lock"),
+        ("delete", "trash-directory"),
+        ("delete_tree", "trash-directory"),
+    ],
+)
+def test_a_fence_that_expires_while_a_delete_waits_moves_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, primitive: str, waits_on: str
 ) -> None:
-    # The fence is valid when the delete starts and expires while it waits for the metadata lock,
-    # held here as another writer would hold it: the check made under the lock must still refuse
-    # it before the directory moves.
+    # The fence is valid when the delete starts and expires while it waits: for the metadata
+    # lock, held here as another writer would hold it, or for the filesystem preparing the trash
+    # directory. The check made just before the move must still refuse it.
     store = LocalSpaceStore(str(tmp_path / "spaces"))
     space = store.create("alice@example.com", "Board")
     files = store.space_files(space.id)
@@ -86,21 +95,36 @@ def test_a_fence_that_expires_while_a_delete_waits_for_the_metadata_lock_moves_n
         return clock[0]
 
     monkeypatch.setattr(deadline_module, "time", SimpleNamespace(monotonic=monotonic))
+    if waits_on == "trash-directory":
+        real_mkdir = os.mkdir
+
+        def slow_mkdir(path: Any, *args: Any, **keywords: Any) -> None:
+            if os.fspath(path).endswith(".trash"):
+                clock[0] += 10  # the deadline passes while the filesystem prepares the trash
+            real_mkdir(path, *args, **keywords)
+
+        monkeypatch.setattr(os, "mkdir", slow_mkdir)
     outcome: list[object] = []
 
     def delete() -> None:
         try:
             with write_fence(5.0, admitted_at=1000.0):
-                outcome.append(store.delete(space.id))
+                if primitive == "delete":
+                    outcome.append(store.delete(space.id))
+                else:
+                    outcome.append(files.delete_tree("data/cards"))
         except Exception as error:  # the test asserts on it below
             outcome.append(error)
 
-    with store._metadata_lock:  # the store's own lock, taken by another holder
-        worker = threading.Thread(target=delete)
-        worker.start()
-        assert checked.wait(10)
-        clock[0] += 10  # the deadline passes while the delete waits for the lock
-    worker.join(10)
+    if waits_on == "metadata-lock":
+        with store._metadata_lock:  # the store's own lock, taken by another holder
+            worker = threading.Thread(target=delete)
+            worker.start()
+            assert checked.wait(10)
+            clock[0] += 10  # the deadline passes while the delete waits for the lock
+        worker.join(10)
+    else:
+        delete()
 
     assert len(outcome) == 1 and isinstance(outcome[0], WriteDeadlineExceeded), outcome
     assert store.get(space.id) is not None

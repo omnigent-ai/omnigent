@@ -1540,8 +1540,7 @@ def create_spaces_router(
                 on_access_lost=lambda space_id: _access_lost_elsewhere(request, space_id),
             )
             if not getattr(request.state, "write_fenced", False):
-                # Admitted with the feature fully off: no deadline and no fence, as before the
-                # feature existed.
+                # Admitted with the feature off: no deadline or fence.
                 return operation(service)
             app_id = request.path_params.get("app_id")
             admitted_at = getattr(request.state, "admitted_at", None)

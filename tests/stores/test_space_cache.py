@@ -336,6 +336,26 @@ def test_scoped_drops_never_hold_more_than_the_spaces_share(scope: LocalSpaceFil
     assert max(charged) <= budget
     assert retained <= budget * 1.25, retained
 
+    # Spaces with fills in flight and nothing cached share a smaller total: a drop that does
+    # not fit in it gives way to a whole-space drop, which refuses that space's fill too.
+    shared_total = _cache(max_bytes=1000, per_space_bytes=500)
+    charged.clear()
+    with contextlib.ExitStack() as filling:
+        fills = {}
+        for index in range(8):
+            space_id = f"{index:032x}"
+            filling.enter_context(shared_total.filling(space_id))
+            fills[space_id] = shared_total.begin_fill(space_id)
+            shared_total.drop_subtree(space_id, SHARED, "data/notes/gone")
+            charged.append(shared_total.cached_bytes())
+        for space_id, fill in fills.items():
+            key = (space_id, SHARED, "data/notes", "f", "gone.json")
+            shared_total.put_document(key, {"stale": True}, fill)
+            assert shared_total.get(key) is _MISS
+
+    assert 8 * charged[0] > 1000  # the drops alone would pass the total
+    assert max(charged) <= 1000, charged
+
 
 def test_one_space_over_its_share_evicts_only_its_own_files(scope: LocalSpaceFiles) -> None:
     for name in ("a", "b", "c"):
