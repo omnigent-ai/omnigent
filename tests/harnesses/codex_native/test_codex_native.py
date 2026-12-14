@@ -12250,8 +12250,18 @@ def test_clone_codex_rollout_returns_none_for_unsafe_target_id(
         (["system.ai.gpt-6-astra", "system.ai.gpt-6-1-sol"], "gpt-6.1-sol", True),
         ([], "system.ai.gpt-6-1-sol", True),
         (["system.ai.gpt-6-astra"], None, True),
+        # Two Unity Catalog services sharing a leaf are still different models:
+        # the source's history belongs to the service it ran on, so the clone
+        # is declined and the caller rebuilds it from items.
+        (["alpha.models.glm-5-3"], "beta.default.glm-5-3", False),
     ],
-    ids=["last-turn-other-model", "last-turn-same-model", "no-recorded-model", "no-clone-model"],
+    ids=[
+        "last-turn-other-model",
+        "last-turn-same-model",
+        "no-recorded-model",
+        "no-clone-model",
+        "qualified-services-share-no-fold",
+    ],
 )
 def test_clone_codex_rollout_declines_source_whose_last_turn_used_another_model(
     tmp_path: Path,
@@ -12294,7 +12304,7 @@ def test_clone_codex_rollout_declines_source_whose_last_turn_used_another_model(
         assert clone() is not None
     else:
         # A declined clone tells the caller that only an item rebuild carries the history.
-        with pytest.raises(codex_native._CodexForkModelMismatchError, match="gpt-6-astra"):
+        with pytest.raises(codex_native._CodexForkModelMismatchError, match=recorded_models[-1]):
             clone()
     assert bool(list(clone_home.glob("sessions/**/*.jsonl"))) is cloned
 

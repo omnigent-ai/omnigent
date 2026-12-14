@@ -559,15 +559,25 @@ def select_servable_model(requested: str, servable: Iterable[str]) -> str | None
         serves no such model. A served id spelled exactly like *requested*
         (case-insensitively) wins over a folded alias, so an explicitly
         selected service is never swapped for a differently-spelled sibling.
+        Ties below the exact match resolve in fold order — the prefix/dot
+        fold first, then the catalog-leaf fold for ids a workspace lists
+        under a full Unity Catalog name.
     """
-    from omnigent.models.codex_model_vocabulary import comparable_model_id
+    from omnigent.models.codex_model_vocabulary import (
+        catalog_leaf_model_id,
+        comparable_model_id,
+    )
 
     wanted = comparable_model_id(requested)
+    leaf = catalog_leaf_model_id(requested)
     exact = requested.strip().lower()
     folded: str | None = None
+    leafed: str | None = None
     for model_id in servable:
         if model_id.strip().lower() == exact:
             return model_id
         if folded is None and comparable_model_id(model_id) == wanted:
             folded = model_id
-    return folded
+        if leafed is None and catalog_leaf_model_id(model_id) == leaf:
+            leafed = model_id
+    return folded if folded is not None else leafed

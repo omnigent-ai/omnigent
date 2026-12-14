@@ -9,6 +9,7 @@ from omnigent.models.codex_model_vocabulary import (
     EXTENDED_MODEL_DEFAULT_EFFORT,
     EXTENDED_MODEL_EFFORTS,
     bare_model_id,
+    catalog_leaf_model_id,
     clamp_spawn_effort,
     codex_reachable_model_slug,
     codex_spawn_model,
@@ -111,13 +112,20 @@ def test_comparable_model_id_folds_prefix_dots_and_case() -> None:
     assert comparable_model_id("gpt-5.6-luna") == "gpt-5-6-luna"
     assert comparable_model_id("system.ai.glm-5-2") == "glm-5-2"
     assert comparable_model_id("Databricks-GPT-5-6-Sol[1M]") == "gpt-5-6-sol"
-    # Either spelling of the same served model resolves onto the other.
-    for spellings in (
-        ("system.ai.glm-5-3", "my_catalog.default.glm-5-3", "glm-5-3"),
-        ("databricks-gpt-5-6-luna", "gpt-5.6-luna", "my_catalog.models.gpt-5-6-luna"),
-    ):
-        folded = {comparable_model_id(spelling) for spelling in spellings}
-        assert len(folded) == 1
+
+
+def test_identity_helpers_keep_qualified_services_distinct() -> None:
+    """The identity fold stops at the catalog prefix, never at a schema.
+
+    Spawn translation, launch pins and history checks read these helpers, so
+    two differently-qualified services must never compare equal through
+    them — only the row selectors fold onto the leaf.
+    """
+    assert bare_model_id("my_catalog.default.glm-5-3") == "my_catalog.default.glm-5-3"
+    assert comparable_model_id("alpha.models.glm-5-3") != comparable_model_id(
+        "beta.default.glm-5-3"
+    )
+    assert comparable_model_id("my_catalog.default.glm-5-2") != comparable_model_id("glm-5-2")
 
 
 @pytest.mark.parametrize(
@@ -125,18 +133,30 @@ def test_comparable_model_id_folds_prefix_dots_and_case() -> None:
     [
         # A workspace whose model services live in a Unity Catalog schema
         # other than system.ai lists the model under its full three-part
-        # name, so the catalog and schema fold away like system.ai does;
-        # the upper-case input carries the case fold in the same pass.
+        # name; the leaf key folds catalog and schema away like system.ai,
+        # and the upper-case input carries the case fold in the same pass.
         ("MAIN.DEFAULT.GLM-5-3", "glm-5-3"),
-        # Codex's own slugs keep their dotted version: the leading segments
-        # carry a hyphen, so they are never catalog/schema identifiers.
-        ("gpt-5.6-luna", "gpt-5.6-luna"),
-        # Two segments name no schema-qualified model, so nothing folds.
-        ("my_catalog.glm-5-3", "my_catalog.glm-5-3"),
+        # Codex's own slugs keep their dotted version folded the way the
+        # comparable fold does: leading segments carry a hyphen, so they are
+        # never catalog/schema identifiers.
+        ("gpt-5.6-luna", "gpt-5-6-luna"),
+        # Two segments name no schema-qualified model, so nothing strips
+        # beyond the dot fold itself.
+        ("my_catalog.glm-5-3", "my_catalog-glm-5-3"),
     ],
 )
-def test_bare_model_id_folds_a_catalog_schema_prefix(model: str, expected: str) -> None:
-    assert bare_model_id(model) == expected
+def test_catalog_leaf_model_id_folds_a_catalog_schema_prefix(model: str, expected: str) -> None:
+    assert catalog_leaf_model_id(model) == expected
+
+
+def test_catalog_leaf_key_compares_all_spellings_of_one_service() -> None:
+    """Either spelling of the same served model resolves onto the other."""
+    for spellings in (
+        ("system.ai.glm-5-3", "my_catalog.default.glm-5-3", "glm-5-3"),
+        ("databricks-gpt-5-6-luna", "gpt-5.6-luna", "my_catalog.models.gpt-5-6-luna"),
+    ):
+        folded = {catalog_leaf_model_id(spelling) for spelling in spellings}
+        assert len(folded) == 1
 
 
 def test_catalog_id_translates_to_the_codex_slug() -> None:
@@ -205,6 +225,15 @@ def test_an_exact_row_wins_over_an_earlier_folded_alias() -> None:
     assert codex_reachable_model_slug("beta.default.glm-5-3", reversed(schemas)) == (
         "beta.default.glm-5-3"
     )
+
+
+def test_a_comparable_alias_beats_an_earlier_leaf_match() -> None:
+    """Fold order: prefix/dot matches outrank catalog-leaf matches."""
+    rows = [
+        {"id": "beta.default.glm-5-3", "model": "beta.default.glm-5-3"},
+        {"id": "system.ai.glm-5-3", "model": "system.ai.glm-5-3"},
+    ]
+    assert codex_reachable_model_slug("databricks-glm-5-3", rows) == "system.ai.glm-5-3"
 
 
 def test_an_id_no_row_names_is_not_reachable() -> None:

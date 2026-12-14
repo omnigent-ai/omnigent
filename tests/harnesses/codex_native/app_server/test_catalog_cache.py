@@ -401,6 +401,11 @@ def test_mark_launch_default_pins_the_rows_exact_spelling() -> None:
         row.get("isDefault")
         for row in mark_launch_default(list(reversed(rows)), "my_catalog.default.glm-5-3")
     ] == [True, None]
+    # A route-spelled pin still marks the only row naming that model.
+    leafed = [{"id": "my_catalog.default.glm-5-3", "model": "my_catalog.default.glm-5-3"}]
+    assert [row.get("isDefault") for row in mark_launch_default(leafed, "system.ai.glm-5-3")] == [
+        True
+    ]
 
 
 @pytest.mark.parametrize("reprobe", [False, True])

@@ -774,7 +774,7 @@ def test_route_turn_blocks_and_switches_on_a_routed_verdict(
             "terminal": True,
         }
 
-    def _switch(bdir: Path, model: str) -> str | None:
+    def _switch(bdir: Path, model: str, **kwargs: object) -> str | None:
         # The marker is only written after the switch is accepted.
         assert not (bdir / MARKER_FILE).exists()
         switched.append(model)
@@ -833,7 +833,7 @@ def test_route_turn_allows_and_marks_an_already_pinned_session(
     monkeypatch.setattr(
         codex_native_hook,
         "_apply_thread_model",
-        lambda *args: pytest.fail("an allow verdict must not switch the model"),
+        lambda *args, **kwargs: pytest.fail("an allow verdict must not switch the model"),
     )
 
     exit_code = _run_route_turn(bridge_dir, {"prompt": "hello"}, monkeypatch)
@@ -893,7 +893,7 @@ def test_route_turn_allows_the_prompt_when_the_switch_fails(
     monkeypatch.setattr(
         codex_native_hook,
         "_apply_thread_model",
-        lambda *args: "could not switch to gpt-5.6-luna",
+        lambda *args, **kwargs: "could not switch to gpt-5.6-luna",
     )
 
     exit_code = _run_route_turn(bridge_dir, {"prompt": "hello"}, monkeypatch)
@@ -933,7 +933,9 @@ def test_route_turn_declines_visibly_when_the_pane_cannot_serve_the_pick(
     monkeypatch.setattr(
         codex_native_hook,
         "_apply_thread_model",
-        lambda *args: "routed model not in this pane's catalog (databricks-claude-opus-5)",
+        lambda *args, **kwargs: (
+            "routed model not in this pane's catalog (databricks-claude-opus-5)"
+        ),
     )
 
     exit_code = _run_route_turn(bridge_dir, {"prompt": "hello"}, monkeypatch)
@@ -955,6 +957,53 @@ def test_route_turn_no_ops_without_an_advertisement(
     exit_code = _run_route_turn(bridge_dir, {"prompt": "hello"}, monkeypatch)
     assert exit_code == 0
     assert capsys.readouterr().out == ""
+
+
+def test_route_turn_runs_unblocked_when_the_routed_spelling_names_the_running_model(
+    bridge_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """
+    A verdict spelled with the route while the pane runs the catalog-qualified
+    row of the same model blocks nothing.
+
+    The routed id resolves onto the row the thread already runs, so the switch
+    declines as a no-op: no block, no marker, no replay — the prompt keeps
+    running where it was.
+    """
+    from omnigent.runner.turn_routing import MARKER_FILE
+
+    _advertise_turn_router(bridge_dir)
+    monkeypatch.setattr(
+        codex_native_hook,
+        "_post_json",
+        lambda *args, **kwargs: {
+            "action": "route",
+            "model": "system.ai.glm-5-3",
+            "rationale": "cheap lookup",
+            "terminal": True,
+        },
+    )
+    catalog: list[dict[str, object]] = [
+        {"id": "my_catalog.default.glm-5-3", "model": "my_catalog.default.glm-5-3"}
+    ]
+    client = _install_fake_client(monkeypatch, _FakeAppServerClient(catalog))
+
+    exit_code = _run_route_turn(
+        bridge_dir,
+        {"prompt": "hello", "turn_id": "turn_1", "model": "my_catalog.default.glm-5-3"},
+        monkeypatch,
+    )
+
+    captured = capsys.readouterr()
+    assert exit_code == 0
+    # The prompt runs, unblocked, on the pane's own model.
+    assert captured.out == ""
+    assert "already running the routed model" in captured.err
+    assert not (bridge_dir / MARKER_FILE).exists()
+    # The catalog was read, and no switch was requested.
+    assert client.requests == [("model/list", {"includeHidden": True})]
 
 
 def test_route_turn_no_ops_on_an_empty_prompt(
@@ -1091,7 +1140,7 @@ def test_route_turn_traces_the_route_it_applied(
             "terminal": True,
         },
     )
-    monkeypatch.setattr(codex_native_hook, "_apply_thread_model", lambda *args: None)
+    monkeypatch.setattr(codex_native_hook, "_apply_thread_model", lambda *args, **kwargs: None)
 
     assert _run_route_turn(bridge_dir, {"prompt": "hello"}, monkeypatch) == 0
     assert json.loads(capsys.readouterr().out)["decision"] == "block"
@@ -1352,6 +1401,62 @@ def test_apply_thread_model_declines_a_model_this_pane_cannot_serve(
     assert client.requests == [("model/list", {"includeHidden": True})]
     assert client.closed is True
     assert read_codex_config_model(bridge_dir) is None
+
+
+def test_apply_thread_model_declines_a_no_op_switch_between_spellings(
+    bridge_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A routed id naming the row the thread already runs blocks nothing.
+
+    A verdict spelled with the system route while the launch lists the same
+    model under a full Unity Catalog name IS the model this thread runs;
+    switching would block and replay the prompt for a no-op, so the switch
+    declines and the prompt keeps running where it was.
+    """
+    catalog: list[dict[str, object]] = [
+        {"id": "my_catalog.default.glm-5-3", "model": "my_catalog.default.glm-5-3"}
+    ]
+    client = _install_fake_client(monkeypatch, _FakeAppServerClient(catalog))
+
+    declined = codex_native_hook._apply_thread_model(
+        bridge_dir, "system.ai.glm-5-3", current_model="my_catalog.default.glm-5-3"
+    )
+
+    assert declined is not None
+    assert "already running the routed model" in declined
+    # The catalog was read, and no switch was requested.
+    assert client.requests == [("model/list", {"includeHidden": True})]
+    assert client.closed is True
+
+
+def test_apply_thread_model_switches_between_distinct_qualified_services(
+    bridge_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Two catalogs sharing a leaf are distinct services, and a route between them applies.
+
+    The running service's row and the routed service's row both exist, so the
+    resolved slugs differ and the thread is switched for real.
+    """
+    codex_home_for_bridge_dir(bridge_dir).mkdir(parents=True, exist_ok=True)
+    catalog: list[dict[str, object]] = [
+        {"id": "alpha.models.glm-5-3", "model": "alpha.models.glm-5-3"},
+        {"id": "beta.default.glm-5-3", "model": "beta.default.glm-5-3"},
+    ]
+    client = _install_fake_client(monkeypatch, _FakeAppServerClient(catalog))
+
+    switched = codex_native_hook._apply_thread_model(
+        bridge_dir, "beta.default.glm-5-3", current_model="alpha.models.glm-5-3"
+    )
+
+    assert switched is None
+    assert client.requests[-1] == (
+        "thread/settings/update",
+        {"threadId": "thread_abc", "model": "beta.default.glm-5-3"},
+    )
 
 
 def test_apply_thread_model_declines_when_the_catalog_cannot_be_read(

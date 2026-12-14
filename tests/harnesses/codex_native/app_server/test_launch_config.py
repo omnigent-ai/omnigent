@@ -550,6 +550,13 @@ def test_build_codex_native_server_bypass_emits_full_access_config(
     [
         pytest.param(None, "gpt-5.4-mini", id="default-launch"),
         pytest.param("gpt-5.5", "gpt-5.5", id="explicit-pick"),
+        # A workspace that serves the model under a full Unity Catalog name
+        # pins that spelling; translating it onto the route spelling would
+        # send the side-chat fork and every config reader to a different
+        # service than the one the profile resolved.
+        pytest.param(
+            "my_catalog.default.glm-5-2", "my_catalog.default.glm-5-2", id="custom-catalog-service"
+        ),
     ],
 )
 def test_build_codex_native_server_pins_profile_resolved_model(

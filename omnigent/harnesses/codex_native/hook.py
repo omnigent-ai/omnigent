@@ -348,7 +348,7 @@ def _main_route_turn(argv: list[str]) -> int:
             _write_marker(bridge_dir, session_id, decision)
         return 0
 
-    declined = _apply_thread_model(bridge_dir, model)
+    declined = _apply_thread_model(bridge_dir, model, current_model=body["model"])
     if declined is not None:
         # No marker: the prompt is about to run, and the marker is what
         # tells the runner to replay it. Writing one here would replay a
@@ -450,7 +450,9 @@ def _post_json(
     return decoded if isinstance(decoded, dict) else None
 
 
-def _apply_thread_model(bridge_dir: Path, model: str) -> str | None:
+def _apply_thread_model(
+    bridge_dir: Path, model: str, *, current_model: str | None = None
+) -> str | None:
     """
     Switch the live Codex thread onto *model*, if this pane can serve it.
 
@@ -469,8 +471,16 @@ def _apply_thread_model(bridge_dir: Path, model: str) -> str | None:
     routed id no row names declines the switch instead, and the pane keeps
     running on its own model.
 
+    A routed id that resolves onto the row the thread already runs
+    (a verdict spelled with the system route while the launch lists the
+    same model under a full Unity Catalog name) is a no-op switch: it
+    declines too, so the prompt is neither blocked nor replayed for a
+    model the pane is already on.
+
     :param bridge_dir: Native Codex bridge directory.
     :param model: Routed model id, e.g. ``"databricks-gpt-5-6-luna"``.
+    :param current_model: The model the thread is running, as its settings
+        last reported; ``None`` skips the no-op check.
     :returns: ``None`` when Codex accepted the switch, else a short reason
         the switch was declined, for the caller's trace and stderr note.
     """
@@ -511,6 +521,16 @@ def _apply_thread_model(bridge_dir: Path, model: str) -> str | None:
             slug = codex_reachable_model_slug(model, rows)
             if slug is None:
                 declined = f"routed model not in this pane's catalog ({model})"
+                return
+            if (
+                isinstance(current_model, str)
+                and current_model.strip()
+                and codex_reachable_model_slug(current_model, rows) == slug
+            ):
+                # The routed model is the one this thread already runs, just
+                # spelled differently; switching would block and replay the
+                # prompt for a no-op.
+                declined = f"already running the routed model ({slug})"
                 return
             # An effort applied while its config write failed is recorded beside the config.
             inherited_effort = read_unmirrored_codex_settings(bridge_dir).get(

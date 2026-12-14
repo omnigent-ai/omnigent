@@ -1692,6 +1692,28 @@ async def test_a_pick_equal_to_the_live_model_is_allowed_not_blocked(
     assert [model for model, _verdict in rec.chips] == [routed_model]
 
 
+async def test_a_verdict_onto_a_distinct_qualified_service_routes() -> None:
+    """Two catalogs sharing a leaf are distinct services, so the switch applies."""
+    verdict = "beta.default.glm-5-3"
+
+    async def _route(harness: str | None, prompt: str) -> tuple[str | None, dict[str, Any]]:
+        return verdict, {"rationale": "short lookup", "model": verdict}
+
+    rec = _Recorder()
+    decision = await resolve_turn_route(
+        "conv_1",
+        _request(model="alpha.models.glm-5-3"),
+        conv=_FakeConv(),
+        route_turn=_route,
+        pin=rec.pin,
+        persist=rec.persist,
+    )
+
+    assert decision.action == "route"
+    assert decision.model == verdict
+    assert rec.pinned == [verdict]
+
+
 async def test_a_no_op_verdict_arms_no_replay(tmp_path: Path) -> None:
     """The relay only owes a replay for a verdict that blocked something."""
     client = _FakeServerClient(

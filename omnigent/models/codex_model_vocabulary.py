@@ -30,8 +30,8 @@ vocabulary authority: the live ``model/list`` response IS the mapping, so
 rows (``system.ai.glm-5-2``) are listed under the catalog spelling, so they
 translate to themselves; a workspace whose model services live in a Unity
 Catalog schema other than system.ai lists the same model under its full
-three-part name (``<catalog>.<schema>.<id>``), which folds onto the same bare
-id (:func:`bare_model_id`).
+three-part name (``<catalog>.<schema>.<id>``), which matches through the
+catalog-leaf fold (:func:`catalog_leaf_model_id`).
 
 An id no row matches is not reachable from this pane, and the function returns
 ``None`` rather than the id: the routing decision comes from a server-side
@@ -64,8 +64,8 @@ _CATALOG_PREFIXES: tuple[str, ...] = ("databricks-", _MODEL_ROUTE_PREFIX)
 #: One leading segment of a Unity Catalog three-part name: catalog and schema
 #: identifiers are plain (letters, digits, underscore — no hyphen, no dot), so
 #: codex's own slugs (``gpt-5.6-luna``) and vendor ids (``openai/gpt-4o``)
-#: never qualify. Same shape as the executor's
-#: ``_UNITY_CATALOG_MODEL_RE``, which aliases these ids in codex's catalog.
+#: never qualify. Plain catalog/schema segments; the remaining model id is
+#: preserved as-is.
 _CATALOG_SCHEMA_SEGMENT_RE = re.compile(r"[a-z0-9_]+")
 
 
@@ -125,15 +125,14 @@ def bare_model_id(model: str) -> str:
     :returns: The bare id, e.g. ``"gpt-5-6-luna"``. A codex slug keeps its
         dotted version (``"gpt-5.6-luna"``); use :func:`comparable_model_id`
         to fold the two spellings together. A Unity Catalog three-part name
-        keeps only its model id (``"my_catalog.default.glm-5-3"`` →
-        ``"glm-5-3"``), the same fold either side of a ``system.ai.`` route
-        applies.
+        keeps its catalog and schema; use :func:`catalog_leaf_model_id` to
+        fold those onto the same leaf as the route spelling.
     """
     bare = model.strip().lower().removesuffix("[1m]")
     for prefix in _CATALOG_PREFIXES:
         if bare.startswith(prefix):
-            return _strip_catalog_schema_prefix(bare[len(prefix) :])
-    return _strip_catalog_schema_prefix(bare)
+            return bare[len(prefix) :]
+    return bare
 
 
 def comparable_model_id(model: str) -> str:
@@ -145,10 +144,31 @@ def comparable_model_id(model: str) -> str:
     catalog rule.
 
     :param model: Any model id, catalog or codex spelling.
-    :returns: The comparable bare id, e.g. ``"gpt-5-6-luna"``; a Unity
-        Catalog three-part name compares on its model id alone.
+    :returns: The comparable bare id, e.g. ``"gpt-5-6-luna"``.
     """
     return bare_model_id(model).replace(".", "-")
+
+
+def catalog_leaf_model_id(model: str) -> str:
+    """Fold a model id onto its leaf, for catalog-qualified spellings.
+
+    :func:`comparable_model_id`'s fold plus a leading ``<catalog>.<schema>.``
+    strip, so a workspace that lists a model under its full Unity Catalog
+    name compares onto the same leaf as the route spelling
+    (``my_catalog.default.glm-5-3`` and ``system.ai.glm-5-3`` both fold to
+    ``glm-5-3``). A list-selection key only, never a value to send anywhere:
+    the identity helpers stay prefix-only so spawn translation, launch pins
+    and history checks never conflate two differently-qualified services.
+
+    :param model: Any model id, catalog or codex spelling.
+    :returns: The comparable leaf id, e.g. ``"glm-5-3"``.
+    """
+    bare = model.strip().lower().removesuffix("[1m]")
+    for prefix in _CATALOG_PREFIXES:
+        if bare.startswith(prefix):
+            bare = bare[len(prefix) :]
+            break
+    return _strip_catalog_schema_prefix(bare).replace(".", "-")
 
 
 def codex_spawn_model(model: str) -> str | None:
@@ -212,14 +232,19 @@ def codex_reachable_model_slug(
         same model (an empty catalog included). A row spelled exactly like
         *model* (case-insensitively) wins over a folded alias, so a pick
         naming one of two listed spellings of the same model launches on
-        the row it named, whichever order the list carries.
+        the row it named, whichever order the list carries. Ties below the
+        exact match resolve in fold order — the prefix/dot fold first, then
+        the catalog-leaf fold — so a same-service alias still beats a
+        different-catalog leaf match.
     """
     if not isinstance(model, str) or not model.strip():
         return None
     pick = model.strip()
     exact = pick.lower()
     target = comparable_model_id(pick)
+    leaf = catalog_leaf_model_id(pick)
     folded: str | None = None
+    leafed: str | None = None
     for option in options:
         if not isinstance(option, Mapping):
             continue
@@ -236,4 +261,6 @@ def codex_reachable_model_slug(
                 return slug.strip()
             if folded is None and comparable_model_id(spelling) == target:
                 folded = slug.strip()
-    return folded
+            if leafed is None and catalog_leaf_model_id(spelling) == leaf:
+                leafed = slug.strip()
+    return folded if folded is not None else leafed

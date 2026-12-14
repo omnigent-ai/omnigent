@@ -499,6 +499,22 @@ def test_select_servable_model_prefers_the_exact_spelling() -> None:
     )
 
 
+def test_select_servable_model_folds_a_catalog_qualified_request() -> None:
+    """A route-spelled or bare request resolves to the catalog-qualified id.
+
+    A workspace whose model services live in a Unity Catalog schema other
+    than system.ai serves each model under its full three-part name only.
+    """
+    from omnigent.models.databricks_model_discovery import select_servable_model
+
+    servable = ["my_catalog.default.glm-5-3"]
+    assert select_servable_model("system.ai.glm-5-3", servable) == "my_catalog.default.glm-5-3"
+    assert select_servable_model("glm-5-3", servable) == "my_catalog.default.glm-5-3"
+    # Fold order: a same-service alias outranks a different-catalog leaf.
+    both = ["beta.default.glm-5-3", "system.ai.glm-5-3"]
+    assert select_servable_model("databricks-glm-5-3", both) == "system.ai.glm-5-3"
+
+
 def test_discover_gemini_models_uses_supported_api_types_with_prefix_fallback() -> None:
     """Gemini discovery honors declared Gemini wire types and falls back on legacy listings."""
     from omnigent.models.databricks_model_discovery import discover_databricks_gemini_models

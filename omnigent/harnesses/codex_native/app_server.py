@@ -845,6 +845,9 @@ def _codex_model_catalog_entry(catalog: object, model: str) -> dict[str, object]
     An entry spelled exactly like *model* (case-insensitively) wins over a
     folded alias, so a catalog listing one model under two spellings lends
     the entry the running spelling declares — its own ladder or upgrade.
+    Ties below the exact match resolve in fold order — the prefix/dot fold
+    first, then the catalog-leaf fold for ids a workspace lists under a
+    full Unity Catalog name.
     """
     if isinstance(catalog, dict):
         models = catalog.get("models")
@@ -852,11 +855,16 @@ def _codex_model_catalog_entry(catalog: object, model: str) -> dict[str, object]
         models = catalog
     if not isinstance(models, list):
         return None
-    from omnigent.models.codex_model_vocabulary import comparable_model_id
+    from omnigent.models.codex_model_vocabulary import (
+        catalog_leaf_model_id,
+        comparable_model_id,
+    )
 
     model_key = comparable_model_id(model)
+    leaf = catalog_leaf_model_id(model)
     exact = model.strip().lower()
     folded: dict[str, object] | None = None
+    leafed: dict[str, object] | None = None
     for entry in models:
         if not isinstance(entry, dict):
             continue
@@ -868,7 +876,9 @@ def _codex_model_catalog_entry(catalog: object, model: str) -> dict[str, object]
                 return entry
             if folded is None and comparable_model_id(name) == model_key:
                 folded = entry
-    return folded
+            if leafed is None and catalog_leaf_model_id(name) == leaf:
+                leafed = entry
+    return folded if folded is not None else leafed
 
 
 def _codex_model_upgrade_target(catalog: object, model: str) -> str | None:
@@ -2072,13 +2082,18 @@ def mark_launch_default(rows: list[_JsonObject], pinned_model: str | None) -> li
     :param pinned_model: The model the session runs, or ``None``.
     :returns: The rows with a single default marked.
     """
-    from omnigent.models.codex_model_vocabulary import comparable_model_id
+    from omnigent.models.codex_model_vocabulary import (
+        catalog_leaf_model_id,
+        comparable_model_id,
+    )
 
     codex_default_index: int | None = None
     pinned_index: int | None = None
     pinned_exact_index: int | None = None
+    pinned_leaf_index: int | None = None
     pinned_key = comparable_model_id(pinned_model) if pinned_model else None
     pinned_exact = pinned_model.strip().lower() if pinned_model else None
+    pinned_leaf = catalog_leaf_model_id(pinned_model) if pinned_model else None
     marked: list[_JsonObject] = []
     for index, row in enumerate(rows):
         cleaned = {key: value for key, value in row.items() if key != "isDefault"}
@@ -2097,11 +2112,21 @@ def mark_launch_default(rows: list[_JsonObject], pinned_model: str | None) -> li
             if pinned_index is None and pinned_key is not None:
                 if comparable_model_id(spelling) == pinned_key:
                     pinned_index = index
+            if pinned_leaf_index is None and pinned_leaf is not None:
+                if catalog_leaf_model_id(spelling) == pinned_leaf:
+                    pinned_leaf_index = index
     if pinned_key is not None:
         # The effective model is authoritative even when hidden from the
         # visible rows; never substitute a model the config did not select.
-        # An exactly-spelled row outranks the first folded alias.
-        default_index = pinned_exact_index if pinned_exact_index is not None else pinned_index
+        # An exactly-spelled row outranks the first folded alias, which in
+        # turn outranks the first catalog-leaf match.
+        default_index = (
+            pinned_exact_index
+            if pinned_exact_index is not None
+            else pinned_index
+            if pinned_index is not None
+            else pinned_leaf_index
+        )
     else:
         default_index = codex_default_index
     if default_index is not None:
