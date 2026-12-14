@@ -747,8 +747,8 @@ jobs:
           with the evidence the reference names: a stated bound for CPU or in-memory
           work, or a test that shows the loop stays free. Suggest its
           remedies: cut the work, or move it off the loop with a bound
-          (`to_thread_joined` for writes). Offloading a large C-level JSON parse
-          or encode (`json.loads`, `orjson`) doesn't free the loop, because it
+          (`to_thread_joined` for writes). Moving a large C-level JSON parse
+          or encode (`json.loads`, `orjson`) to a worker thread doesn't free the loop, because it
           holds the GIL for the whole call; the fix is to parse or encode less,
           and an offload alone doesn't clear it. Never suggest a rate limit, a
           throttle, a longer interval or a smaller workload.
