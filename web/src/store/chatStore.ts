@@ -93,6 +93,7 @@ import {
   fetchSessionItemsPage,
   HOST_OFFLINE_CODE,
   INITIAL_WINDOW_ITEMS,
+  SANDBOX_STARTING_CODE,
   interrupt as interruptSession,
   OLDER_HISTORY_PAGE_ITEMS,
   openSessionStream,
@@ -325,6 +326,8 @@ export interface SendOptions {
    * the send for an automatic resend only when this is given.
    */
   rateLimitRetries?: RateLimitedRetries & { order?: number };
+  /** Epoch ms when a resend of a sandbox-held message stops waiting and fails. */
+  sandboxStartDeadline?: number;
   /** Asked once uploads are done, just before posting: a reason given fails the send unposted. */
   beforePost?: () => Promise<string | null>;
   /**
@@ -801,8 +804,16 @@ export interface QueuedMessage {
   stableId?: string;
   /** A failed send stays queued until the user explicitly retries or edits it. */
   requiresRetry?: boolean;
-  /** The session's host was offline; held until it reconnects, then sent. */
+  /**
+   * Held for the session's host: sent once it reconnects (or, with `sandboxStartDeadline`,
+   * resent on a timer).
+   */
   waitingForHost?: boolean;
+  /**
+   * Held while the sandbox starts: resent on a timer even if the host reads offline; fails
+   * once `Date.now()` passes this (epoch ms).
+   */
+  sandboxStartDeadline?: number;
   /**
    * The server rate limited this message's send (429). Held until `resendAt`
    * (epoch ms; `null` once released), then sent again like any queued message.
@@ -2200,6 +2211,11 @@ const backgroundHostRecheckTimers = new Map<
   string,
   { at: number; timer: ReturnType<typeof setTimeout> }
 >();
+// One resend timer per conversation with a send held for its starting sandbox.
+const sandboxHoldRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+// `failed` stages a later `sandbox_starting` refusal outdated: a snapshot never replaces a
+// `failed` stage, so without this an old launch's failure would end a new launch's hold.
+const outdatedSandboxFailures = new WeakSet<SandboxStatus>();
 
 // Remembers each File's successful upload so a retry reuses the server-assigned
 // file_id instead of re-uploading the blob (which would orphan the prior one).
@@ -2464,6 +2480,8 @@ export function initChatStore(client: QueryClient): void {
   backgroundHostRecheckAt.clear();
   for (const { timer } of backgroundHostRecheckTimers.values()) clearTimeout(timer);
   backgroundHostRecheckTimers.clear();
+  for (const timer of sandboxHoldRetryTimers.values()) clearTimeout(timer);
+  sandboxHoldRetryTimers.clear();
   // Drop every live conversation: their streams must not outlive the app (or,
   // in tests, leak into the next case).
   conversationRegistry.clear();
@@ -3202,6 +3220,19 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
             holdSendForHost(conversationId, describeSendFailure(err).message, head);
             return;
           }
+          if (err instanceof ApiError && err.code === SANDBOX_STARTING_CODE) {
+            const deadline = head.sandboxStartDeadline ?? Date.now() + SANDBOX_LAUNCH_MAX_WAIT_MS;
+            if (deadline > Date.now()) {
+              outdateSandboxFailure(conversationId);
+              holdSendForHost(conversationId, err.message, {
+                ...head,
+                sandboxStartDeadline: deadline,
+              });
+            } else {
+              failSandboxHeldSend(conversationId, head, SANDBOX_HOLD_EXPIRED_MESSAGE);
+            }
+            return;
+          }
           if (err instanceof RateLimitBudgetSpentError) {
             requeueRateLimited(head, spentRateLimit(), head.rateLimit);
             return;
@@ -3209,6 +3240,12 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
           // Rate limited: wait and retry on the same terms as a foreground send.
           if (err instanceof ApiError && err.status === 429) {
             requeueRateLimited(head, err, head.rateLimit);
+            return;
+          }
+          // A sandbox-held resend that failed otherwise (the launch failed, say): resending
+          // would only start another launch, so it waits for Retry and says why.
+          if (head.sandboxStartDeadline !== undefined) {
+            failSandboxHeldSend(conversationId, head, describeSendFailure(err).message);
             return;
           }
           // A rate-limit resend that failed otherwise may have arrived: it waits for Retry,
@@ -3770,7 +3807,15 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       queryClient?.invalidateQueries({ queryKey: ["conversations"] });
     } catch (err) {
       if (initialDraft && !initialDispatched && !initialSendPending()) return;
-      const { message, code, throttled } = describeSendFailure(err);
+      const sandboxStarting = err instanceof ApiError && err.code === SANDBOX_STARTING_CODE;
+      const sandboxStartDeadline = sandboxStarting
+        ? (opts?.sandboxStartDeadline ?? Date.now() + SANDBOX_LAUNCH_MAX_WAIT_MS)
+        : undefined;
+      const sandboxHoldExpired =
+        sandboxStartDeadline !== undefined && sandboxStartDeadline <= Date.now();
+      const failure = describeSendFailure(err);
+      const { code, throttled } = failure;
+      const message = sandboxHoldExpired ? SANDBOX_HOLD_EXPIRED_MESSAGE : failure.message;
       endProgress();
       // A stop counts only when the upload itself was aborted: a press during the cleanup of a
       // real failure must not replace that failure's reason.
@@ -3811,7 +3856,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       const heldForHost =
         !opts?.external &&
         err instanceof ApiError &&
-        err.code === HOST_OFFLINE_CODE &&
+        (err.code === HOST_OFFLINE_CODE || (sandboxStarting && !sandboxHoldExpired)) &&
         holdTarget !== null;
       // A send refused before keeps its retries so far and its place among the refused.
       const prior = opts?.rateLimitRetries;
@@ -3819,9 +3864,23 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         prior?.order !== undefined
           ? { rateLimit: { ...prior, order: prior.order, resendAt: null } }
           : {};
+      // A sandbox-held resend that failed otherwise fails like any queued send (its onError);
+      // the timer must not resend it.
+      if (
+        opts?.sandboxStartDeadline !== undefined &&
+        !heldForHost &&
+        !(err instanceof QueueHeldError) &&
+        !(err instanceof RateLimitBudgetSpentError) &&
+        throttled !== true &&
+        holdTarget !== null
+      ) {
+        clearSandboxHoldRetry(holdTarget);
+      }
       if (heldForHost) {
+        if (sandboxStarting) outdateSandboxFailure(holdTarget);
         holdSendForHost(holdTarget, message, {
           ...priorRateLimit,
+          ...(sandboxStartDeadline !== undefined ? { sandboxStartDeadline } : {}),
           text,
           stableId,
           ...(agentId ? { agentId } : {}),
@@ -5246,17 +5305,127 @@ async function withStillSendingMark<T>(
 }
 
 const HOST_HOLD_NOTICE_TITLE = "Waiting for host";
+const SANDBOX_HOLD_NOTICE_TITLE = "Waiting for sandbox";
+const SANDBOX_HOLD_NOTICE =
+  "The session's sandbox is still starting. Your message will be sent when it is ready.";
+// Resend interval: the server already waited minutes on the launch, so a resend should find
+// it still in flight or settled.
+export const SANDBOX_HOLD_RETRY_MS = 30_000;
+const SANDBOX_HOLD_EXPIRED_MESSAGE =
+  "The sandbox did not finish starting. Your message was not sent.";
+
+/** Whether a conversation has a message held for its starting sandbox. */
+function waitsForSandbox(queuedMessages: QueuedMessage[], conversationId: string): boolean {
+  return queuedMessages.some(
+    (m) =>
+      m.conversationId === conversationId &&
+      m.waitingForHost === true &&
+      m.sandboxStartDeadline !== undefined,
+  );
+}
+
+/** The server just saw a launch still running, so a `failed` stage showing now is older. */
+function outdateSandboxFailure(conversationId: string): void {
+  const sandboxStatus = conversationRegistry.peek(conversationId)?.getState().sandboxStatus;
+  if (sandboxStatus?.stage === "failed") outdatedSandboxFailures.add(sandboxStatus);
+}
+
+function clearSandboxHoldRetry(conversationId: string): void {
+  clearTimeout(sandboxHoldRetryTimers.get(conversationId));
+  sandboxHoldRetryTimers.delete(conversationId);
+}
 
 /**
- * Queue a send the server refused because the session's host is offline. It
- * waits ahead of the conversation's other queued messages until
- * `releaseHostHeldMessages` runs, then flushes like any queued message.
+ * Resend a conversation's held sends after SANDBOX_HOLD_RETRY_MS even if its host still reads
+ * offline: a wake that fails leaves the host offline, so waiting for it alone could hold forever.
+ */
+function scheduleSandboxHoldRetry(conversationId: string): void {
+  clearTimeout(sandboxHoldRetryTimers.get(conversationId));
+  const timer = setTimeout(() => {
+    sandboxHoldRetryTimers.delete(conversationId);
+    const store = useChatStore.getState();
+    const waiting = store.queuedMessages.filter(
+      (m) =>
+        m.conversationId === conversationId &&
+        m.sandboxStartDeadline !== undefined &&
+        !m.requiresRetry,
+    );
+    if (waiting.length === 0) return;
+    store.releaseHostHeldMessages(conversationId);
+    if (conversationId === store.conversationId) store.maybeFlushQueuedHead();
+    else store.flushBackgroundQueues();
+    const now = Date.now();
+    // Past the wait, one the flush could not send (the session was busy, say) fails too.
+    const unsent = useChatStore
+      .getState()
+      .queuedMessages.some(
+        (m) =>
+          m.conversationId === conversationId &&
+          m.sandboxStartDeadline !== undefined &&
+          m.sandboxStartDeadline <= now &&
+          !m.requiresRetry,
+      );
+    if (unsent) {
+      failSandboxHeldSend(conversationId, null, SANDBOX_HOLD_EXPIRED_MESSAGE);
+      return;
+    }
+    // A session not ready to send yet keeps the message queued: try again until it gives up.
+    if (waiting.some((m) => m.sandboxStartDeadline! > now)) {
+      scheduleSandboxHoldRetry(conversationId);
+    }
+  }, SANDBOX_HOLD_RETRY_MS);
+  sandboxHoldRetryTimers.set(conversationId, timer);
+}
+
+/**
+ * Give up on sandbox-held sends: mark them for the user's Retry (a failed head also holds the
+ * messages behind it), stop the resend timer, and show the reason in the transcript. A null
+ * message fails all of the conversation's held sends.
+ */
+function failSandboxHeldSend(
+  conversationId: string,
+  message: QueuedMessage | null,
+  reason: string,
+): void {
+  clearSandboxHoldRetry(conversationId);
+  setActive((s) => {
+    const failed = (m: QueuedMessage): QueuedMessage => {
+      const { sandboxStartDeadline: _deadline, waitingForHost: _held, ...rest } = m;
+      return { ...rest, requiresRetry: true };
+    };
+    if (message !== null) {
+      const at = s.queuedMessages.findIndex((m) => m.conversationId === conversationId);
+      const index = at === -1 ? s.queuedMessages.length : at;
+      return {
+        queuedMessages: [
+          ...s.queuedMessages.slice(0, index),
+          failed(message),
+          ...s.queuedMessages.slice(index),
+        ],
+      };
+    }
+    return {
+      queuedMessages: s.queuedMessages.map((m) =>
+        m.conversationId === conversationId && m.sandboxStartDeadline !== undefined ? failed(m) : m,
+      ),
+    };
+  });
+  setterFor(conversationId)((s) => ({
+    blocks: [...s.blocks, makeClientErrorBlock(reason, "")],
+  }));
+}
+
+/**
+ * Queue a send refused for an offline host or a starting sandbox; it waits ahead of the
+ * conversation's queue until released. `notice` is the server's text; a sandbox hold shows its own.
  */
 function holdSendForHost(
   conversationId: string,
   notice: string,
   message: Omit<QueuedMessage, "queueId" | "conversationId">,
 ): void {
+  const code =
+    message.sandboxStartDeadline !== undefined ? SANDBOX_STARTING_CODE : HOST_OFFLINE_CODE;
   queueSeq += 1;
   const held: QueuedMessage = {
     ...message,
@@ -5275,19 +5444,25 @@ function holdSendForHost(
   });
   setterFor(conversationId)((s) => {
     const last = s.blocks[s.blocks.length - 1];
-    if (last?.type === "error" && last.code === HOST_OFFLINE_CODE) return {};
+    if (last?.type === "error" && last.code === code) return {};
     // A held send is waiting, not failed.
     return {
       blocks: [
         ...s.blocks,
         {
-          ...makeClientErrorBlock(notice, HOST_OFFLINE_CODE),
+          // The server's refusal promises no resend (not every client resends); this queue does.
+          ...makeClientErrorBlock(
+            code === SANDBOX_STARTING_CODE ? SANDBOX_HOLD_NOTICE : notice,
+            code,
+          ),
           level: "info",
-          title: HOST_HOLD_NOTICE_TITLE,
+          title:
+            code === SANDBOX_STARTING_CODE ? SANDBOX_HOLD_NOTICE_TITLE : HOST_HOLD_NOTICE_TITLE,
         },
       ],
     };
   });
+  if (code === SANDBOX_STARTING_CODE) scheduleSandboxHoldRetry(conversationId);
 }
 
 /**
@@ -5480,6 +5655,10 @@ function queuedSendOptions(
     replyDraft: message.replyDraft,
     stableId,
     pinnedConversationId: message.conversationId,
+    // A manual Retry starts a fresh sandbox wait.
+    ...(message.sandboxStartDeadline !== undefined && !message.requiresRetry
+      ? { sandboxStartDeadline: message.sandboxStartDeadline }
+      : {}),
     // A manual Retry, after the budget ran out, starts a fresh one in the same place.
     rateLimitRetries: message.requiresRetry
       ? { retries: 0, order: message.rateLimit?.order }
@@ -5961,6 +6140,18 @@ function scheduleEntryFlush(id: string): void {
   });
 }
 conversationRegistry.subscribe(scheduleEntryFlush);
+// A sandbox that failed to start will not take a send held for it.
+conversationRegistry.subscribe((id) => {
+  const sandboxStatus = conversationRegistry.peek(id)?.getState().sandboxStatus;
+  if (sandboxStatus?.stage !== "failed" || outdatedSandboxFailures.has(sandboxStatus)) return;
+  if (!waitsForSandbox(useChatStore.getState().queuedMessages, id)) return;
+  const reason = sandboxStatus.error;
+  failSandboxHeldSend(
+    id,
+    null,
+    `The session's managed sandbox failed to launch${reason ? `: ${reason}` : "."}`,
+  );
+});
 // A moved total (live event, usage read or reconnect) means some agent's cost moved.
 useChatStore.subscribe((state, previous) => {
   if (

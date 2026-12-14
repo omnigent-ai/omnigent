@@ -143,7 +143,13 @@ import {
 import { relativeTime } from "@/lib/relativeTime";
 import { Link, useNavigate } from "@/lib/routing";
 import { useOmnigentAnalytics } from "@/lib/analytics";
-import { ApiError, HOST_OFFLINE_CODE, fetchSessionItemsPage, postEvent } from "@/lib/sessionsApi";
+import {
+  ApiError,
+  HOST_OFFLINE_CODE,
+  SANDBOX_STARTING_CODE,
+  fetchSessionItemsPage,
+  postEvent,
+} from "@/lib/sessionsApi";
 import { userColor, userInitials } from "@/lib/userBadge";
 import { cn } from "@/lib/utils";
 import { FileViewerContext } from "@/shell/FileViewerContext";
@@ -170,6 +176,11 @@ const HOST_OFFLINE_REPLY_MESSAGE =
   "The host for this session is offline, so the reply wasn’t sent. Try again once it reconnects.";
 const HOST_OFFLINE_RESUME_MESSAGE =
   "The host for this session is still offline, so the run can’t resume yet. Try again once it reconnects.";
+// The Inbox doesn't resend a send refused while the sandbox starts, either.
+const SANDBOX_STARTING_REPLY_MESSAGE =
+  "The session's sandbox is still starting, so the reply wasn’t sent. Try again shortly.";
+const SANDBOX_STARTING_RESUME_MESSAGE =
+  "The session's sandbox is still starting, so the run can’t resume yet. Try again shortly.";
 const INTERRUPTED_RUN_PREVIEW = "The host disconnected before the agent finished.";
 const INTERRUPTED_RUN_DETAIL =
   "The host disconnected while the agent was working, so the run stopped before it finished. Resume asks the agent to continue from where it left off.";
@@ -661,10 +672,13 @@ export function InboxPage() {
         showToast(`Resumed ${title}`);
       },
       (error: unknown) => {
+        const code = error instanceof ApiError ? error.code : null;
         const message =
-          error instanceof ApiError && error.code === HOST_OFFLINE_CODE
+          code === HOST_OFFLINE_CODE
             ? HOST_OFFLINE_RESUME_MESSAGE
-            : describeSendFailure(error).message;
+            : code === SANDBOX_STARTING_CODE
+              ? SANDBOX_STARTING_RESUME_MESSAGE
+              : describeSendFailure(error).message;
         setResumeStatuses((prev) => ({
           ...prev,
           [statusKey]: { state: "failed", message, retryStableId: stableId },
@@ -1097,10 +1111,13 @@ export function InboxPage() {
         },
         (error: unknown) => {
           // Keep the draft so the user can retry or open the session instead.
+          const code = error instanceof ApiError ? error.code : null;
           const message =
-            error instanceof ApiError && error.code === HOST_OFFLINE_CODE
+            code === HOST_OFFLINE_CODE
               ? HOST_OFFLINE_REPLY_MESSAGE
-              : describeSendFailure(error).message;
+              : code === SANDBOX_STARTING_CODE
+                ? SANDBOX_STARTING_REPLY_MESSAGE
+                : describeSendFailure(error).message;
           setReplyStatuses((prev) => ({
             ...prev,
             [sessionId]: { state: "failed", message, retryStableId: stableId },

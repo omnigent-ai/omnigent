@@ -190,6 +190,27 @@ describe("design outbox", () => {
     expect(sentIds().slice(-2)).toEqual([failed, failed]);
   });
 
+  it("says a send refused while the sandbox starts wasn't sent, keeping any provider advice", async () => {
+    send.mockImplementationOnce(async (_t, _a, _f, opts) =>
+      opts?.onError?.("The session's sandbox is still starting; try again shortly.", true),
+    );
+    queueDesignRequest({ tabId: TAB, label: "Annotate", text: "Plain" });
+    await flush();
+    expect(useDesignOutbox.getState().requests[0]).toMatchObject({
+      status: "failed",
+      error: "The session's sandbox is still starting, so this wasn't sent. Retry once it's ready.",
+    });
+    const advice =
+      "The session's sandbox is still starting; its host has not connected to the server — Check its network.";
+    send.mockImplementationOnce(async (_t, _a, _f, opts) => opts?.onError?.(advice, true));
+    queueDesignRequest({ tabId: TAB, label: "Annotate", text: "Advised" });
+    await flush();
+    expect(useDesignOutbox.getState().requests.at(-1)).toMatchObject({
+      status: "failed",
+      error: `Couldn't send: ${advice}`,
+    });
+  });
+
   it("says a slow send is slow, but never sends it again while it runs", async () => {
     vi.useFakeTimers();
     let answer = () => {};

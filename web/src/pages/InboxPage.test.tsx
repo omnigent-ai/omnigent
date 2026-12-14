@@ -1548,6 +1548,29 @@ describe("InboxPage replies", () => {
     expect(box).toHaveValue("Wake up");
   });
 
+  it("says the reply wasn't sent while the session's sandbox is still starting", async () => {
+    // WHY: only the chat composer resends a send refused while the sandbox starts.
+    const row = unreadConversation();
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
+    vi.mocked(sessionsApi.postEvent).mockRejectedValueOnce(
+      new sessionsApi.ApiError(
+        "The session's sandbox is still starting; try again shortly.",
+        503,
+        sessionsApi.SANDBOX_STARTING_CODE,
+      ),
+    );
+    renderPage();
+
+    await screen.findByTestId("inbox-unread");
+    const item = expandUnread();
+    const box = await typeAndSend(item, "Wake up");
+
+    expect(await within(item).findByRole("alert")).toHaveTextContent(
+      "The session's sandbox is still starting, so the reply wasn’t sent. Try again shortly.",
+    );
+    expect(box).toHaveValue("Wake up");
+  });
+
   it("retries an untouched failed reply under the same stable id, an edited one under a new id", async () => {
     // WHY: an untouched retry reuses the id so the server dedupes a reply that
     // already landed, after a lost response or a refusal after saving.
@@ -2008,6 +2031,26 @@ describe("interrupted runs", () => {
     await waitFor(() => expect(screen.queryByTestId("inbox-interrupted")).toBeNull());
     const [first, second] = vi.mocked(sessionsApi.postEvent).mock.calls;
     expect(second![1]).toEqual(first![1]);
+  });
+
+  it("says a resume wasn't sent while the session's sandbox is still starting", async () => {
+    const row = interruptedConversation("sess_interrupted_starting");
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
+    vi.mocked(sessionsApi.postEvent).mockRejectedValueOnce(
+      new sessionsApi.ApiError(
+        "The session's sandbox is still starting; try again shortly.",
+        503,
+        sessionsApi.SANDBOX_STARTING_CODE,
+      ),
+    );
+    renderPage();
+
+    const item = await screen.findByTestId("inbox-interrupted");
+    fireEvent.click(within(item).getByRole("button", { name: "Resume" }));
+    expect(await within(item).findByRole("alert")).toHaveTextContent(
+      "The session's sandbox is still starting, so the run can’t resume yet. Try again shortly.",
+    );
+    expect(screen.getByTestId("inbox-interrupted")).toBeInTheDocument();
   });
 
   it("reports a policy-denied resume, and drops that failure once a new interruption arrives", async () => {

@@ -294,6 +294,25 @@ describe("QueuedMessagesStrip", () => {
     expect(onSteer).not.toHaveBeenCalled();
   });
 
+  it("labels a held row by what it waits for", () => {
+    render(
+      <TooltipProvider>
+        <QueuedMessagesStrip
+          messages={[
+            { ...msg("q_1", "host"), waitingForHost: true },
+            { ...msg("q_2", "sandbox"), waitingForHost: true, sandboxStartDeadline: 1 },
+          ]}
+          onDelete={vi.fn()}
+          onEdit={vi.fn()}
+          onSteer={vi.fn()}
+        />
+      </TooltipProvider>,
+    );
+    expect(screen.getAllByText(/^Waiting for (host|sandbox)$/).map((el) => el.textContent)).toEqual(
+      ["Waiting for host", "Waiting for sandbox"],
+    );
+  });
+
   it("leaves a rate-limited send to the transcript and holds the queue behind it", () => {
     render(
       <TooltipProvider>

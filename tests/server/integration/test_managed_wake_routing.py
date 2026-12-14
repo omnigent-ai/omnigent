@@ -558,3 +558,49 @@ async def test_server_internal_wake_is_not_guarded(
     # No request means no routing key to check, so the wake runs here as before.
     assert "resume" in events, events
     assert "slice_key_enabled=True" in events, events
+
+
+@pytest.mark.parametrize("two_replica_stack", ["managed"], indirect=True)
+@pytest.mark.parametrize(
+    ("client_holds", "resume_outcome", "expected_code"),
+    [
+        (True, "still-running", "sandbox_starting"),
+        (False, "still-running", "runner_unavailable"),
+        (True, "failed", "runner_unavailable"),
+    ],
+)
+async def test_message_that_outwaits_a_wake_is_refused_without_being_recorded(
+    two_replica_stack: Any,
+    managed_wake: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    client_holds: bool,
+    resume_outcome: str,
+    expected_code: str,
+) -> None:
+    """Only a client that holds sends gets sandbox_starting for a wake that is still running."""
+    from fastapi import HTTPException
+
+    arrange, _events = managed_wake
+    session_id = await arrange(keyed=True)
+    monkeypatch.setattr(managed_hosts, "MANAGED_LAUNCH_RENDEZVOUS_TIMEOUT_S", 0.2)
+    resume_finishes = asyncio.Event()
+
+    async def resume(*_args: object, **_kwargs: object) -> None:
+        if resume_outcome == "failed":
+            raise HTTPException(status_code=502, detail="resume failed")
+        await resume_finishes.wait()
+
+    monkeypatch.setattr(managed_hosts, "resume_managed_host", resume)
+    headers = _headers(HOST_ID)
+    if client_holds:
+        headers["x-omnigent-hold-when-host-offline"] = "on"
+    try:
+        response = await two_replica_stack.tunnel_client.post(
+            f"/v1/sessions/{session_id}/events", headers=headers, json=MESSAGE
+        )
+    finally:
+        await sessions_module.cancel_managed_launch_tasks()
+
+    assert response.status_code == 503, response.text
+    assert response.json()["error"]["code"] == expected_code
+    assert two_replica_stack.conv_store.list_items(session_id, type="message").data == []

@@ -114,6 +114,31 @@ describe("ErrorBanner", () => {
     expect(screen.queryByText("Expand for details")).toBeNull();
   });
 
+  it("offers Retry for a send refused while the sandbox started, but not on the chat's hold notice", () => {
+    const { unmount } = render(
+      <ErrorBanner
+        message="The session's sandbox is still starting; try again shortly."
+        source=""
+        code="sandbox_starting"
+        onRetry={vi.fn()}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "Resume session" })).toBeInTheDocument();
+    unmount();
+
+    render(
+      <ErrorBanner
+        message="The session's sandbox is still starting. Your message will be sent when it is ready."
+        source=""
+        code="sandbox_starting"
+        level="info"
+        title="Waiting for sandbox"
+        onRetry={vi.fn()}
+      />,
+    );
+    expect(screen.queryByRole("button", { name: "Resume session" })).toBeNull();
+  });
+
   it("replaces the full banner during recovery and restores it after failure", async () => {
     let rejectRetry: ((error: Error) => void) | undefined;
     const onRetry = vi.fn(
