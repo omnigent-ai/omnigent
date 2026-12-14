@@ -11235,6 +11235,46 @@ def test_spawn_tree_usage_for_roots_member_reads_seek_each_root(
         assert not any(step.startswith("SCAN conversations") for step in plan), plan
 
 
+def test_spawn_tree_usage_for_roots_leaves_out_trees_that_change_after_discovery(
+    conversation_store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A member deleted and recreated under another root between reads leaves its tree out.
+
+    The caller then reads that tree on its own; untouched trees still come back whole.
+    """
+    import asyncio
+
+    moved_from = conversation_store.create_conversation(title="moved-from")
+    child = conversation_store.create_conversation(
+        kind="sub_agent", parent_conversation_id=moved_from.id
+    )
+    conversation_store.set_session_usage(child.id, {"total_cost_usd": 0.25})
+    untouched = conversation_store.create_conversation(title="untouched")
+    kept = conversation_store.create_conversation(
+        kind="sub_agent", parent_conversation_id=untouched.id
+    )
+    conversation_store.set_session_usage(kept.id, {"total_cost_usd": 0.5})
+    elsewhere = conversation_store.create_conversation(title="elsewhere")
+    discover = conversation_store._spawn_tree_member_ids
+
+    def discover_then_move(stored_roots: list[str]) -> dict[str, list[str]]:
+        discovered = discover(stored_roots)
+        asyncio.run(conversation_store.delete_conversation(child.id))
+        conversation_store.create_conversation(
+            kind="sub_agent", parent_conversation_id=elsewhere.id, conversation_id=child.id
+        )
+        return discovered
+
+    monkeypatch.setattr(conversation_store, "_spawn_tree_member_ids", discover_then_move)
+    trees = conversation_store.list_spawn_tree_usage_for_roots([moved_from.id, untouched.id])
+
+    assert trees is not None and set(trees) == {untouched.id}
+    assert [(m.id, m.parent_conversation_id, m.session_usage) for m in trees[untouched.id]] == [
+        (kept.id, untouched.id, {"total_cost_usd": 0.5}),
+        (untouched.id, None, {}),
+    ]
+
+
 def test_spawn_tree_usage_for_roots_follows_subclass_listing(
     conversation_store: SqlAlchemyConversationStore, db_uri: str
 ) -> None:

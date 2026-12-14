@@ -5777,11 +5777,30 @@ class SqlAlchemyConversationStore(ConversationStore):
                             )
                         ).all()
                     )
+        # Discovery and this read are separate scopes: a tree whose members moved or
+        # vanished in between is left out, so its caller reads it whole.
+        discovered_root = {
+            member_id: root for root, ids in member_ids_by_root.items() for member_id in ids
+        }
+        found: dict[str, int] = dict.fromkeys(member_ids_by_root, 0)
+        changed: set[str] = set()
+        for row in members:
+            root = discovered_root[str(row.id)]
+            if str(row.root_conversation_id) == root:
+                found[root] += 1
+            else:
+                changed.add(root)
+        changed.update(root for root, ids in member_ids_by_root.items() if found[root] != len(ids))
         trees: dict[str, list[SpawnTreeUsage]] = {
-            self._public_conversation_id(root): [] for root in member_ids_by_root
+            self._public_conversation_id(root): []
+            for root in member_ids_by_root
+            if root not in changed
         }
         for row in members:
-            trees[self._public_conversation_id(str(row.root_conversation_id))].append(
+            root = discovered_root[str(row.id)]
+            if root in changed:
+                continue
+            trees[self._public_conversation_id(root)].append(
                 SpawnTreeUsage(
                     id=self._public_conversation_id(str(row.id)),
                     parent_conversation_id=(
