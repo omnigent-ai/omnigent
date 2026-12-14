@@ -10867,10 +10867,12 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
           //
           // A held first message (`initialDraft`) is not sent yet, so no turn
           // edge settles it; only Stop takes it back.
-          // A send the server saved (it has a pending id) stays until its consumed event or
-          // a failed-input receipt settles it, even across a turn-end edge.
+          // A send the server saved (sent with a pending id, or replayed from a reload) stays
+          // until its consumed event or a failed-input receipt settles it, past a turn end.
           const keepsBubble = (p: PendingUserMessage) =>
-            p.initialDraft || p.pendingId !== undefined;
+            p.initialDraft ||
+            ((p.pendingId !== undefined || p.replayed === true) &&
+              !s.failedInputs.some((input) => input.pendingId === (p.pendingId ?? p.tempId)));
           if (!s.isNativeTerminalSession && s.pendingUserMessages.some((p) => !keepsBubble(p))) {
             patch.pendingUserMessages = s.pendingUserMessages.filter(keepsBubble);
           }

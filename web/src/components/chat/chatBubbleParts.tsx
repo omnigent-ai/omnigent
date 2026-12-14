@@ -328,6 +328,10 @@ export function buildPendingBubbles(
       ...(p.sentMidTurn ? { awaitingAgent: true } : {}),
       ...(p.stillSending && p.posted !== true ? { stillSending: true } : {}),
       ...(p.posted === true ? { accepted: true } : {}),
+      // Saved on the server: sent and held by its pending id, or replayed from a reload.
+      ...(p.replayed === true || (p.posted === true && p.pendingId !== undefined)
+        ? { waiting: true }
+        : {}),
       content: p.content,
       ...(author !== null ? { createdBy: author } : {}),
       // Stamped once at send time; absent for snapshot-replayed entries,
@@ -1413,6 +1417,14 @@ function UserBubble({
             data-testid="message-awaiting-agent"
           >
             The agent will read this after its current step
+          </span>
+        )}
+        {bubble.waiting === true && (
+          <span
+            className="max-w-full text-balance text-right text-sm leading-4 text-muted-foreground"
+            data-testid="message-waiting"
+          >
+            Will be delivered when the agent is ready
           </span>
         )}
         <div id={actionsId} className={cn("flex shrink-0 items-center gap-3", visibilityClassName)}>

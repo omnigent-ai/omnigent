@@ -15,6 +15,7 @@ import type { TerminalInfo } from "@/hooks/useTerminals";
 import { terminalsQueryKey } from "@/hooks/useTerminals";
 import { getAskUserQuestionDraft } from "@/lib/askUserQuestionDrafts";
 import * as sessionTimersApi from "@/lib/sessionTimersApi";
+import type { PendingInput } from "@/lib/types";
 import type {
   AnyBlock,
   ElicitationBlock,
@@ -734,27 +735,102 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
       expect(useChatStore.getState().sessionStatus).toBe("waiting");
     });
 
-    // A send the server saved (queued behind a busy or unconnected agent) stays
-    // as a waiting bubble across the turn-end edge until its consumed event lands.
-    it("keeps a saved send waiting through a turn-end idle edge", () => {
-      const saved = {
+    describe("a saved send until the agent takes it", () => {
+      const savedSend: PendingUserMessage = {
         tempId: "temp_saved",
-        content: [{ type: "input_text" as const, text: "queued while busy" }],
+        content: [{ type: "input_text", text: "queued while busy" }],
         posted: true,
         pendingId: "pending_saved",
       };
-      useChatStore.setState({
-        conversationId: "conv_abc",
-        sessionStatus: "running",
-        status: "streaming",
-        pendingUserMessages: [saved],
+      const bubblesFor = (pending: PendingUserMessage[], failedInputs: PendingInput[] = []) =>
+        withUncommittedUserBubbles([], pending, failedInputs, null);
+      const savedSendRows: [string, () => Promise<void>][] = [
+        [
+          "waiting, then delivered: one row, no duplicate",
+          async () => {
+            useChatStore.setState({
+              conversationId: "conv_abc",
+              sessionStatus: "running",
+              status: "streaming",
+              pendingUserMessages: [savedSend],
+            });
+            expect(bubblesFor([savedSend])).toMatchObject([{ kind: "user", waiting: true }]);
+            // The turn ends before the agent takes the saved send: it still waits.
+            handleSessionEvent({
+              type: "session_status",
+              conversationId: "conv_abc",
+              status: "idle",
+            });
+            expect(useChatStore.getState().pendingUserMessages).toEqual([savedSend]);
+            handleSessionEvent({
+              type: "session_input_consumed",
+              itemId: "item_saved",
+              itemType: "message",
+              data: { role: "user", content: savedSend.content },
+              clearedPendingId: "pending_saved",
+            });
+            expect(useChatStore.getState().pendingUserMessages).toEqual([]);
+            expect(
+              useChatStore.getState().blocks.filter((b) => b.type === "user_message"),
+            ).toHaveLength(1);
+          },
+        ],
+        [
+          "reload while waiting: rehydrates from the snapshot's pending inputs",
+          async () => {
+            const id = "conv_reload_waiting";
+            fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+              const url = typeof input === "string" ? input : input.toString();
+              if (url.startsWith(`/v1/sessions/${id}?`) && (init?.method ?? "GET") === "GET") {
+                return mockResponse({
+                  id,
+                  agent_id: "agent_xyz",
+                  status: "running",
+                  created_at: 0,
+                  labels: { "omnigent.startup": "ready" },
+                  pending_elicitations: [],
+                  pending_inputs: [{ pending_id: "pending_saved", content: savedSend.content }],
+                  items: [],
+                });
+              }
+              return defaultFetchHandler(input, init);
+            });
+            await useChatStore.getState().switchTo(id);
+            await waitFor(() =>
+              expect(useChatStore.getState().pendingUserMessages).toHaveLength(1),
+            );
+            expect(bubblesFor(useChatStore.getState().pendingUserMessages)).toMatchObject([
+              { kind: "user", waiting: true, content: savedSend.content },
+            ]);
+          },
+        ],
+        [
+          "failed delivery: shows undelivered, not waiting",
+          async () => {
+            const failed: PendingInput = { pendingId: "pending_saved", content: savedSend.content };
+            const bubbles = bubblesFor([savedSend], [failed]);
+            expect(bubbles).toMatchObject([{ kind: "user", undelivered: true }]);
+            expect(bubbles[0]!.waiting).toBeUndefined();
+            // The turn ends with the failure recorded: the hidden send is released, not held.
+            useChatStore.setState({
+              conversationId: "conv_abc",
+              sessionStatus: "running",
+              status: "streaming",
+              failedInputs: [failed],
+              pendingUserMessages: [savedSend],
+            });
+            handleSessionEvent({
+              type: "session_status",
+              conversationId: "conv_abc",
+              status: "idle",
+            });
+            expect(useChatStore.getState().pendingUserMessages).toEqual([]);
+          },
+        ],
+      ];
+      it.each(savedSendRows)("%s", async (_name, run) => {
+        await run();
       });
-      handleSessionEvent({
-        type: "session_status",
-        conversationId: "conv_abc",
-        status: "idle",
-      });
-      expect(useChatStore.getState().pendingUserMessages).toEqual([saved]);
     });
 
     it.each([
