@@ -3,22 +3,32 @@
 Covers both real ``agy`` token formats — macOS ``oauth_creds.json``
 (``access_token`` / ``refresh_token``) and Linux
 ``antigravity-cli/antigravity-oauth-token`` (``{auth_method, token}``) — the
-dual-path default that recognizes a logged-in user on either platform, and the
+dual-path default that recognizes a logged-in user on either platform, the
 macOS-only ``agy models`` fallback that covers agy 1.1.7+, which keeps OAuth in
-the Keychain and writes no token file. The Linux shape was confirmed live
-against agy 1.0.10 on k3s.
+the Keychain and writes no token file, and the Linux-only OS keyring fallback
+that covers agy 1.5.x, which can likewise keep OAuth in the Secret Service and
+write no token file. The Linux file shape was confirmed live against agy
+1.0.10 on k3s; the Linux keyring shape was confirmed live against agy 1.5.30.
 """
 
 from __future__ import annotations
 
 import json
 import subprocess
+import sys
+import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from omnigent.onboarding import gemini_auth as ga
 from omnigent.onboarding import harness_install
+
+# Captured before the autouse fixture below stubs ``ga._agy_linux_keyring_has_token``
+# to "absent", so the tests that exercise the real implementation can restore
+# it for just their own test.
+_REAL_AGY_LINUX_KEYRING_HAS_TOKEN = ga._agy_linux_keyring_has_token
 
 
 def _write(path: Path, payload: object) -> Path:
@@ -27,14 +37,32 @@ def _write(path: Path, payload: object) -> Path:
     return path
 
 
+def _fake_keyring_module(get_password):
+    """Build a stand-in for the ``keyring`` module exposing only ``get_password``.
+
+    :mod:`omnigent.onboarding.gemini_auth` imports ``keyring`` lazily inside
+    :func:`~omnigent.onboarding.gemini_auth._agy_linux_keyring_has_token`, so
+    swapping ``sys.modules["keyring"]`` (rather than an attribute on ``ga``)
+    is what that import actually resolves to.
+
+    :param get_password: Callable taking ``(service, username)`` and
+        returning the stored password or ``None``, or one that raises to
+        simulate a backend failure.
+    :returns: An object usable in place of the ``keyring`` module.
+    """
+    return SimpleNamespace(get_password=get_password)
+
+
 @pytest.fixture(autouse=True)
 def _isolate_detection(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Keep detection off the developer's real machine.
 
-    Points the default credential paths at an empty tmp home and neutralizes the
-    macOS CLI fallback, so no test reads a real ``~/.gemini`` or shells out to a
-    real ``agy models`` — which on a signed-in Mac would flip the not-logged-in
-    assertions. Tests opt back in to exactly the signal they exercise.
+    Points the default credential paths at an empty tmp home, neutralizes the
+    macOS CLI fallback, and stubs the Linux keyring fallback to "absent", so
+    no test reads a real ``~/.gemini``, shells out to a real ``agy models``,
+    or queries this machine's real OS keyring — any of which, on a signed-in
+    host, would flip the not-logged-in assertions. Tests opt back in to
+    exactly the signal they exercise.
 
     :param monkeypatch: pytest's env/attr patching fixture.
     :param tmp_path: pytest's per-test temporary directory fixture.
@@ -47,6 +75,7 @@ def _isolate_detection(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         (home / "oauth_creds.json", home / "antigravity-cli" / "antigravity-oauth-token"),
     )
     monkeypatch.setattr(harness_install, "harness_cli_logged_in", lambda key: False)
+    monkeypatch.setattr(ga, "_agy_linux_keyring_has_token", lambda: False)
 
 
 def test_macos_oauth_creds_format_detected(tmp_path: Path) -> None:
@@ -218,19 +247,149 @@ def test_omnigent_written_settings_json_is_not_a_login(
 
 
 def test_non_darwin_never_runs_cli_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Off macOS the fallback never runs — detection stays file-only.
+    """Off macOS the ``agy models`` CLI fallback never runs.
 
-    Linux writes a real token file, so its absence is a true negative. Running
-    the fallback there would only add a subprocess and weaken a signal that
-    already works. The stub raises if called, so any non-darwin invocation fails.
+    Linux has its own fallback (the OS keyring, exercised below) instead of
+    paying for an ``agy models`` subprocess — and, unlike the Keychain, a
+    Linux Secret Service query doesn't need one. The stub raises if called, so
+    any non-darwin invocation of the CLI fallback fails this test.
     """
     monkeypatch.setattr(ga.sys, "platform", "linux")
+    monkeypatch.setattr(ga, "_agy_linux_keyring_has_token", lambda: False)
 
     def _must_not_call(key: str) -> bool:
         raise AssertionError(f"CLI fallback must not run off macOS (key={key!r})")
 
     monkeypatch.setattr(harness_install, "harness_cli_logged_in", _must_not_call)
     assert ga.gemini_login_detected() is False
+
+
+# ---------------------------------------------------------------------------
+# Linux OS keyring fallback (agy 1.5.x)
+# ---------------------------------------------------------------------------
+
+
+def test_linux_keyring_login_detected(monkeypatch: pytest.MonkeyPatch) -> None:
+    """On Linux with no token file, a keyring-backed login counts as logged in.
+
+    agy 1.5.x can put the OAuth credential in the Secret Service and write
+    neither token file, so a file-only check reported ``antigravity-native``
+    as unconfigured for a user who was in fact signed in.
+    """
+    monkeypatch.setattr(ga.sys, "platform", "linux")
+    monkeypatch.setattr(ga, "_agy_linux_keyring_has_token", lambda: True)
+
+    def _must_not_call(key: str) -> bool:
+        raise AssertionError(f"CLI fallback must not run on Linux (key={key!r})")
+
+    monkeypatch.setattr(harness_install, "harness_cli_logged_in", _must_not_call)
+    assert ga.gemini_login_detected() is True
+
+
+def test_linux_keyring_absent_not_detected(monkeypatch: pytest.MonkeyPatch) -> None:
+    """On Linux with no token file and no keyring entry, detection is False."""
+    monkeypatch.setattr(ga.sys, "platform", "linux")
+    monkeypatch.setattr(ga, "_agy_linux_keyring_has_token", lambda: False)
+    assert ga.gemini_login_detected() is False
+
+
+def test_linux_token_file_short_circuits_keyring_fallback(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A usable token file wins on Linux without paying for a keyring probe."""
+    monkeypatch.setattr(ga.sys, "platform", "linux")
+    linux = _write(tmp_path / "antigravity-oauth-token", {"token": {"access_token": "ya29.linux"}})
+    monkeypatch.setattr(ga, "GEMINI_OAUTH_CRED_PATHS", (linux,))
+
+    def _must_not_call() -> bool:
+        raise AssertionError("file-present path must not query the keyring")
+
+    monkeypatch.setattr(ga, "_agy_linux_keyring_has_token", _must_not_call)
+    assert ga.gemini_login_detected() is True
+
+
+def test_linux_explicit_creds_path_skips_keyring_fallback(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """An explicit *creds_path* checks only that file on Linux too."""
+    monkeypatch.setattr(ga.sys, "platform", "linux")
+
+    def _must_not_call() -> bool:
+        raise AssertionError("explicit creds_path must not query the keyring")
+
+    monkeypatch.setattr(ga, "_agy_linux_keyring_has_token", _must_not_call)
+    assert ga.gemini_auth_has_credential(tmp_path / "nope.json") is False
+
+
+def test_agy_linux_keyring_has_token_present(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A keyring entry under the agy service/username reads as present."""
+    monkeypatch.setattr(ga, "_agy_linux_keyring_has_token", _REAL_AGY_LINUX_KEYRING_HAS_TOKEN)
+
+    def _get_password(service: str, username: str) -> str | None:
+        assert (service, username) == (
+            ga._AGY_LINUX_KEYRING_SERVICE,
+            ga._AGY_LINUX_KEYRING_USERNAME,
+        )
+        return "ya29.secret"
+
+    monkeypatch.setitem(sys.modules, "keyring", _fake_keyring_module(_get_password))
+    assert ga._agy_linux_keyring_has_token() is True
+
+
+def test_agy_linux_keyring_has_token_absent(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No matching keyring entry (``get_password`` returns ``None``) reads as absent."""
+    monkeypatch.setattr(ga, "_agy_linux_keyring_has_token", _REAL_AGY_LINUX_KEYRING_HAS_TOKEN)
+    monkeypatch.setitem(
+        sys.modules, "keyring", _fake_keyring_module(lambda service, username: None)
+    )
+    assert ga._agy_linux_keyring_has_token() is False
+
+
+def test_agy_linux_keyring_has_token_empty_string_absent(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An empty stored password reads as absent, matching the file check's rules."""
+    monkeypatch.setattr(ga, "_agy_linux_keyring_has_token", _REAL_AGY_LINUX_KEYRING_HAS_TOKEN)
+    monkeypatch.setitem(sys.modules, "keyring", _fake_keyring_module(lambda service, username: ""))
+    assert ga._agy_linux_keyring_has_token() is False
+
+
+def test_agy_linux_keyring_has_token_backend_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A keyring backend error (locked / no Secret Service) reads as absent, not an error."""
+    monkeypatch.setattr(ga, "_agy_linux_keyring_has_token", _REAL_AGY_LINUX_KEYRING_HAS_TOKEN)
+
+    def _raise(service: str, username: str) -> str | None:
+        raise RuntimeError("no backend")
+
+    monkeypatch.setitem(sys.modules, "keyring", _fake_keyring_module(_raise))
+    assert ga._agy_linux_keyring_has_token() is False
+
+
+def test_agy_linux_keyring_has_token_missing_dependency(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A missing ``keyring`` package (optional dependency not installed) reads as absent."""
+    monkeypatch.setattr(ga, "_agy_linux_keyring_has_token", _REAL_AGY_LINUX_KEYRING_HAS_TOKEN)
+    monkeypatch.setitem(sys.modules, "keyring", None)
+    assert ga._agy_linux_keyring_has_token() is False
+
+
+def test_agy_linux_keyring_has_token_times_out(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A probe that outlives the bound reads as absent instead of blocking.
+
+    Simulates a locked keyring stuck on an unanswered unlock prompt: the probe
+    thread never returns, so the function must still return within its own
+    timeout rather than waiting on the thread.
+    """
+    monkeypatch.setattr(ga, "_agy_linux_keyring_has_token", _REAL_AGY_LINUX_KEYRING_HAS_TOKEN)
+    release = threading.Event()
+
+    def _blocking_get_password(service: str, username: str) -> str | None:
+        release.wait(timeout=5)
+        return "ya29.too-late"
+
+    monkeypatch.setattr(ga, "_AGY_LINUX_KEYRING_PROBE_TIMEOUT_S", 0.05)
+    monkeypatch.setitem(sys.modules, "keyring", _fake_keyring_module(_blocking_get_password))
+    try:
+        assert ga._agy_linux_keyring_has_token() is False
+    finally:
+        release.set()
 
 
 def test_token_file_short_circuits_cli_fallback(
