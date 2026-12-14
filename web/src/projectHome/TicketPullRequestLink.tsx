@@ -4,7 +4,8 @@ import { parseCodeHostPullRequestUrl } from "@/lib/codeHosts";
 import { cn } from "@/lib/utils";
 import { TicketPullRequestPills } from "./TicketPullRequestPills";
 
-const PULL_REQUEST_PATH = /^\/(.+?)(?:\/-)?\/(?:pull|pull-requests|merge_requests)\/(\d+)(?:\/|$)/;
+export const PULL_REQUEST_PATH =
+  /^\/(.+?)(?:\/-)?\/(?:pull|pull-requests|merge_requests)\/(\d+)(?:\/|$)/;
 
 export function TicketPullRequestLink({
   url,

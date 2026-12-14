@@ -1662,6 +1662,7 @@ export function ProseMarkdown({
   allowWorkspaceImages,
   personMentions,
   roleMentions,
+  linkPullRequestRefs,
 }: {
   children: string;
   className?: string;
@@ -1669,6 +1670,7 @@ export function ProseMarkdown({
   allowWorkspaceImages?: boolean;
   personMentions?: readonly PersonMentionForm[];
   roleMentions?: readonly RoleMentionForm[];
+  linkPullRequestRefs?: boolean;
 }) {
   return (
     <FilePathAwareMessageResponse
@@ -1679,6 +1681,7 @@ export function ProseMarkdown({
       allowWorkspaceImages={allowWorkspaceImages}
       personMentions={personMentions}
       roleMentions={roleMentions}
+      linkPullRequestRefs={linkPullRequestRefs}
       className={cn(PROSE_MARKDOWN_CLASS, className)}
     >
       {children}

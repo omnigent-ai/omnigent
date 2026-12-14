@@ -24,6 +24,7 @@ import {
 import { personLabel } from "./factoryTicketLabels";
 
 const QUESTION_REASON = "question";
+const NO_PULL_REQUESTS: readonly { url: string }[] = [];
 /** The server keeps at most this many code points of a question (`ASK_QUESTION_MAX_CHARS`). */
 const STORED_QUESTION_LIMIT = 500;
 
@@ -123,8 +124,10 @@ export function FactoryTicketDecision({
   onReply,
   askText = null,
   onShowAsk,
+  linkedPullRequests = NO_PULL_REQUESTS,
 }: {
   ask: TicketAsk;
+  linkedPullRequests?: readonly { url: string }[];
   viewerId: string | null;
   identities: IdentityPage | undefined;
   /** Whether the viewer may comment, which is how an answer is posted. */
@@ -169,7 +172,9 @@ export function FactoryTicketDecision({
             stored={question}
             whole={askText}
             cut={cut}
-            render={(text) => <p className="text-sm whitespace-pre-wrap">{text}</p>}
+            render={(text) => (
+              <TicketMarkdown linkedPullRequests={linkedPullRequests}>{text}</TicketMarkdown>
+            )}
           />
         )}
         {!isQuestion && <p className="text-sm">Required sign-off: {ask.reason}</p>}
@@ -228,7 +233,10 @@ export function FactoryTicketDecision({
         cut={cut}
         render={(text) =>
           text ? (
-            <TicketMarkdown className="rounded-md border border-brand-accent/20 bg-background/60 p-3 text-[15px] font-medium">
+            <TicketMarkdown
+              linkedPullRequests={linkedPullRequests}
+              className="rounded-md border border-brand-accent/20 bg-background/60 p-3 text-[15px] font-medium"
+            >
               {text}
             </TicketMarkdown>
           ) : (

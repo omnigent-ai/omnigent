@@ -1,9 +1,16 @@
 // Routed asks must never make another person's question look like the viewer's approval.
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { QueryClient, QueryClientProvider, useMutation } from "@tanstack/react-query";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import {
+  QueryClient,
+  QueryClientProvider,
+  useMutation,
+  useQuery,
+  skipToken,
+  type InfiniteData,
+} from "@tanstack/react-query";
 import { MemoryRouter, useLocation, useNavigate } from "react-router-dom";
 import { expect, it, vi } from "vitest";
-import type { Ticket, TicketAsk } from "@/lib/factoryApi";
+import { factoryKeys, type Page, type Ticket, type TicketAsk } from "@/lib/factoryApi";
 import type * as IdentityModule from "@/lib/identity";
 import { CardStatusProvider } from "./FactoryTicketCardStatus";
 import { TicketCard } from "./FactoryTicketCards";
@@ -51,6 +58,11 @@ function Attention({
   onShowAsk?: (position: number) => void;
 }) {
   const answer = useMutation({ mutationFn: post });
+  const linked = useQuery<InfiniteData<Page<{ url: string }>>>({
+    queryKey: factoryKeys.ticketPullRequests("project", "ticket"),
+    queryFn: skipToken,
+  });
+  const linkedPullRequests = linked.data?.pages.flatMap((page) => page.data) ?? [];
   return (
     <>
       <CardStatusProvider projectId="project" enabled visible={false}>
@@ -59,6 +71,7 @@ function Attention({
       {ask && (
         <FactoryTicketDecision
           ask={ask}
+          linkedPullRequests={linkedPullRequests}
           viewerId={VIEWER}
           identities={undefined}
           canAnswer
@@ -107,6 +120,88 @@ it.each([
   if (ask.reason !== "question") expect(detail).toHaveTextContent("Required sign-off: risk-ok");
   expect(screen.queryByRole("button", { name: /approve|decline/i })).toBeNull();
   expect(post).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["Question for you", [VIEWER]],
+  ["Question · Waiting on Pat", [OTHER]],
+])("renders question markdown and links through folding: %s", async (title, responders) => {
+  const post = vi.fn(async () => ({}));
+  const onShowAsk = vi.fn();
+  const onCardClick = vi.fn();
+  const client = new QueryClient();
+  const linkedUrl = "https://github.com/example/project/pull/42";
+  const stored =
+    "Read **bold** [the guide](https://example.test/guide) and https://example.test/check before #42 or #99? `#42` [#42](https://example.test/existing)\nA. Compact\nB. Spacious";
+  render(
+    <MemoryRouter>
+      <QueryClientProvider client={client}>
+        <div onClick={onCardClick}>
+          <Attention
+            ask={{ ...question, raised_by_user_id: null, responders, question: stored }}
+            askText={stored + "\nFurther context."}
+            post={post}
+            onShowAsk={onShowAsk}
+          />
+        </div>
+      </QueryClientProvider>
+    </MemoryRouter>,
+  );
+  const detail = screen.getByRole("region", { name: title });
+  expect(within(detail).getByText("bold")).toHaveAttribute("data-streamdown", "strong");
+  expect(detail).not.toHaveTextContent("**");
+  expect(within(detail).getAllByRole("link", { name: "#42" })).toHaveLength(1);
+  await act(async () => {
+    client.setQueryData(factoryKeys.ticketPullRequests("project", "ticket"), {
+      pages: [
+        { data: [{ url: linkedUrl }], next_cursor: "older" },
+        {
+          data: [{ url: linkedUrl }, { url: "javascript://example.test/example/project/pull/99" }],
+          next_cursor: null,
+        },
+      ],
+      pageParams: [null, "older"],
+    });
+  });
+  await waitFor(() => expect(within(detail).getAllByRole("link", { name: "#42" })).toHaveLength(2));
+  for (const expanded of [false, true]) {
+    if (expanded) fireEvent.click(within(detail).getByRole("button", { name: "Show more" }));
+    const guide = within(detail).getByRole("link", { name: "the guide" });
+    expect(guide).toHaveAttribute("href", "https://example.test/guide");
+    expect(
+      within(detail).getByRole("link", { name: "https://example.test/check" }),
+    ).toHaveAttribute("href", "https://example.test/check");
+    expect(within(detail).queryByRole("link", { name: "#99" })).toBeNull();
+    const references = within(detail).getAllByRole("link", { name: "#42" });
+    expect(references.map((link) => link.getAttribute("href"))).toEqual([
+      linkedUrl,
+      "https://example.test/existing",
+    ]);
+    expect(detail.querySelector("code")).toHaveTextContent("#42");
+    const toggle = within(detail).getByRole("button", {
+      name: expanded ? "Show less" : "Show more",
+    });
+    guide.focus();
+    expect(guide).toHaveFocus();
+    onCardClick.mockClear();
+    fireEvent.click(guide, { ctrlKey: true });
+    expect(onCardClick).not.toHaveBeenCalled();
+    expect(toggle).toHaveAttribute("aria-expanded", String(expanded));
+    expect(onShowAsk).not.toHaveBeenCalled();
+    expect(post).not.toHaveBeenCalled();
+  }
+  await act(async () => {
+    client.setQueryData(factoryKeys.ticketPullRequests("project", "ticket"), {
+      pages: [
+        {
+          data: [{ url: linkedUrl }, { url: "https://github.com/example/other/pull/42" }],
+          next_cursor: null,
+        },
+      ],
+      pageParams: [null],
+    });
+  });
+  await waitFor(() => expect(within(detail).getAllByRole("link", { name: "#42" })).toHaveLength(1));
 });
 
 it("retains the ask after a comment until the server clears it, then removes attention", async () => {
