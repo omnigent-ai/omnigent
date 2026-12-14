@@ -6,6 +6,7 @@ import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { fetchGithubBranches, fetchGithubRepos, type GithubRepo } from "@/lib/githubIntegration";
 import type { LastSandboxRepo } from "@/lib/repoPreferences";
+import { ComposerPresentationContext, type ComposerPresentation } from "./composerPresentation";
 import { SandboxRepositoryPicker } from "./SandboxRepositoryPicker";
 
 vi.mock("@/lib/CapabilitiesContext", () => ({ useServerInfo: vi.fn() }));
@@ -22,7 +23,11 @@ const REPOSITORIES: GithubRepo[] = ["api", "web"].map((name) => ({
   pushed_at: null,
 }));
 
-function renderPicker(initialSelections: LastSandboxRepo[] = [], maxRepos = 10) {
+function renderPicker(
+  initialSelections: LastSandboxRepo[] = [],
+  maxRepos = 10,
+  presentation: ComposerPresentation = { kind: "page" },
+) {
   const onChange = vi.fn();
   const onPendingUrlChange = vi.fn();
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -31,20 +36,22 @@ function renderPicker(initialSelections: LastSandboxRepo[] = [], maxRepos = 10) 
     const [pendingUrl, setPendingUrl] = useState("");
     return (
       <QueryClientProvider client={client}>
-        <SandboxRepositoryPicker
-          selections={selections}
-          onChange={(next) => {
-            setSelections(next);
-            onChange(next);
-          }}
-          maxRepos={limit}
-          pendingUrl={pendingUrl}
-          onPendingUrlChange={(url) => {
-            setPendingUrl(url);
-            onPendingUrlChange(url);
-          }}
-          testIdPrefix="sandbox-repo"
-        />
+        <ComposerPresentationContext.Provider value={presentation}>
+          <SandboxRepositoryPicker
+            selections={selections}
+            onChange={(next) => {
+              setSelections(next);
+              onChange(next);
+            }}
+            maxRepos={limit}
+            pendingUrl={pendingUrl}
+            onPendingUrlChange={(url) => {
+              setPendingUrl(url);
+              onPendingUrlChange(url);
+            }}
+            testIdPrefix="sandbox-repo"
+          />
+        </ComposerPresentationContext.Provider>
       </QueryClientProvider>
     );
   }
@@ -269,5 +276,38 @@ describe("SandboxRepositoryPicker", () => {
     expect(onChange).toHaveBeenLastCalledWith([
       { url: "https://git.example.com/org/repo", branch: "release" },
     ]);
+  });
+
+  it("points to Connect GitHub when the user has not linked GitHub", async () => {
+    vi.mocked(fetchGithubRepos).mockResolvedValue({ connected: false, repos: [] });
+    renderPicker();
+    const hint = await screen.findByTestId("sandbox-repo-connect-github");
+    expect(within(hint).getByRole("link", { name: "Connect GitHub" })).toHaveAttribute(
+      "href",
+      expect.stringMatching(/\/settings\/integrations$/),
+    );
+    expect(screen.getByRole("textbox", { name: "Repository URL" })).toBeInTheDocument();
+  });
+
+  it("opens Settings in a main window from the floating composer's Connect GitHub link", async () => {
+    vi.mocked(fetchGithubRepos).mockResolvedValue({ connected: false, repos: [] });
+    const openAppPage = vi.fn();
+    renderPicker([], 10, {
+      kind: "floating",
+      launch: vi.fn(),
+      onFilePicker: vi.fn(),
+      openAppPage,
+      subscribeShown: () => () => {},
+    });
+    const hint = await screen.findByTestId("sandbox-repo-connect-github");
+    // The link handles the click itself (default prevented), so the panel never navigates.
+    expect(fireEvent.click(within(hint).getByRole("link", { name: "Connect GitHub" }))).toBe(false);
+    expect(openAppPage).toHaveBeenCalledExactlyOnceWith("/settings/integrations");
+  });
+
+  it("hides the Connect GitHub hint once GitHub is linked", async () => {
+    renderPicker();
+    await screen.findByRole("combobox", { name: "GitHub repository" });
+    expect(screen.queryByTestId("sandbox-repo-connect-github")).toBeNull();
   });
 });

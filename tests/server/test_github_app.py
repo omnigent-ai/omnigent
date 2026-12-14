@@ -169,3 +169,33 @@ async def test_list_branches_non_200_raises() -> None:
 
     with pytest.raises(GitHubAppError):
         await _client(handler).list_branches("ghu_bad", "caffeinelabs/nope")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "payload", "expected"),
+    [
+        (200, {"private": False}, True),
+        (404, {"message": "Not Found"}, False),
+        (403, {"message": "API rate limit exceeded"}, None),
+        (200, {"name": "app"}, None),
+    ],
+)
+async def test_is_publicly_readable_maps_anonymous_lookup(status, payload, expected) -> None:
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(status, json=payload)
+
+    assert await _client(handler).is_publicly_readable("example-org/app") is expected
+    assert seen[0].url.path == "/repos/example-org/app"
+    assert "Authorization" not in seen[0].headers
+
+
+@pytest.mark.asyncio
+async def test_is_publicly_readable_network_error_is_inconclusive() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("down")
+
+    assert await _client(handler).is_publicly_readable("example-org/app") is None

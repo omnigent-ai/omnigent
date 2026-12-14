@@ -30,6 +30,7 @@ _REPOS_PER_PAGE = 100
 # response for the picker (the newest ~300 by push time).
 _REPOS_MAX_PAGES = 3
 
+_REPO_ENDPOINT = "https://api.github.com/repos/{full_name}"
 _REPO_BRANCHES_ENDPOINT = "https://api.github.com/repos/{full_name}/branches"
 _BRANCHES_PER_PAGE = 100
 # Cap the branch walk the same way — a busy repo can have hundreds of
@@ -191,6 +192,37 @@ class GitHubAppClient:
                 if len(batch) < _BRANCHES_PER_PAGE:
                     break
         return branches
+
+    async def is_publicly_readable(self, full_name: str) -> bool | None:
+        """Whether ``full_name`` (``owner/repo``) can be read without a token.
+
+        An unauthenticated ``GET /repos/{full_name}``: a public repo returns 200,
+        while a private or missing one returns 404. Any other outcome (rate
+        limiting, an outage, a network error) is inconclusive.
+
+        :param full_name: The repository's ``owner/name``.
+        :returns: ``True`` for a public repo, ``False`` when GitHub reports it
+            not found anonymously, ``None`` when the answer is unknown.
+        """
+        try:
+            async with self._http_client() as client:
+                resp = await client.get(
+                    _REPO_ENDPOINT.format(full_name=full_name),
+                    headers={"Accept": "application/vnd.github+json"},
+                )
+        except httpx.HTTPError:
+            return None
+        if resp.status_code == 404:
+            return False
+        if resp.status_code != 200:
+            return None
+        try:
+            payload = resp.json()
+        except ValueError:
+            return None
+        if not isinstance(payload, dict) or not isinstance(payload.get("private"), bool):
+            return None
+        return not payload["private"]
 
     async def _token_request(self, fields: dict[str, str]) -> GitHubTokenSet:
         """POST the given form fields to the token endpoint and parse the reply."""
