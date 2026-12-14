@@ -838,6 +838,20 @@ def test_unknown_or_non_pr_input_keeps_full_coverage(tmp_path, merged_repo, faul
         assert scope["reason"] == "Push, scheduled and manual runs use full CI"
 
 
+def test_cockroachdb_lane_runs_schema_ddl_in_its_own_entry():
+    jobs = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())["jobs"]
+    entries = jobs["stores-cockroachdb"]["strategy"]["matrix"]["include"]
+    lanes = {
+        (entry["crdb_version"], entry.get("suffix", "")): entry.get("markexpr", "not databricks")
+        for entry in entries
+    }
+    assert lanes == {
+        ("23.2.28", ""): "not databricks",
+        ("25.2.10", ""): "not databricks and not crdb_schema_ddl",
+        ("25.2.10", "-ddl"): "not databricks and crdb_schema_ddl",
+    }
+
+
 def test_workflows_connect_selection_to_jobs():
     workflows = {
         name: yaml.safe_load((ROOT / ".github/workflows" / f"{name}.yml").read_text())
