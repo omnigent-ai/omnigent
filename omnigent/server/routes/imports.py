@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import logging
 import secrets
 import threading
 import time
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal, cast, get_args
 
@@ -731,6 +732,30 @@ def _session_store_error(
     return classified
 
 
+@contextlib.contextmanager
+def _store_failures_classified(conversation_store: ConversationStore) -> Iterator[None]:
+    """Answer a storage failure with its import code and error id, never a bare 500.
+
+    An ``OmnigentError`` or ``HTTPException`` is already a deliberate response
+    (an unknown project, the owner check, the host-ownership 403/404) and passes
+    through.
+    """
+    try:
+        yield
+    except (OmnigentError, HTTPException):
+        raise
+    except Exception as exc:
+        # A storage failure the backend recognizes gets its status and message;
+        # anything else is `internal` with the id of its log line.
+        failure = _session_store_error(conversation_store, exc)
+        error_id = failure.details.get("error_id")
+        add_audit_attrs(
+            import_code=failure.import_code,
+            error_id=error_id if isinstance(error_id, str) else None,
+        )
+        raise failure from exc
+
+
 def _anchor_compactions(items: list[NewConversationItem]) -> list[NewConversationItem]:
     """Point each imported compaction at the stored item it follows, or itself when first.
 
@@ -968,7 +993,9 @@ def create_imports_router(
     ) -> ImportSessionResponse:
         """Import one normalized transcript, optionally replacing its prior import."""
         try:
-            return await _import_session(body, request, response)
+            # The dedupe lookup and owner check read storage before the save does.
+            with _store_failures_classified(conversation_store):
+                return await _import_session(body, request, response)
         except OmnigentError as exc:
             # An item type, project or session the caller can't use is rejected the
             # same way every time, so clients must not offer a retry.
@@ -1014,36 +1041,20 @@ def create_imports_router(
                 body.project_id,
                 project_explicit,
             )
-        try:
-            session_id, _title = await _persist_import(
-                source=body.source,
-                external_session_id=body.external_session_id,
-                items=items,
-                workspace=body.workspace,
-                user_id=user_id,
-                native_title=body.title,
-                project_id=body.project_id,
-                project_explicit=project_explicit,
-                host_id=body.host_id,
-                archived=body.archived,
-                replace_conversation_id=existing.id if existing is not None else None,
-                request_headers=request.headers,
-            )
-        except (OmnigentError, HTTPException):
-            # Already a deliberate response (e.g. an unknown project, or the
-            # host-ownership 403/404).
-            raise
-        except Exception as exc:
-            # A storage failure the backend recognizes gets its status and message;
-            # anything else is `internal` with the id of its log line.
-            failure = _session_store_error(conversation_store, exc)
-            error_id = failure.details.get("error_id")
-            add_audit_attrs(
-                import_code=failure.import_code,
-                error_id=error_id if isinstance(error_id, str) else None,
-            )
-            raise failure from exc
-
+        session_id, _title = await _persist_import(
+            source=body.source,
+            external_session_id=body.external_session_id,
+            items=items,
+            workspace=body.workspace,
+            user_id=user_id,
+            native_title=body.title,
+            project_id=body.project_id,
+            project_explicit=project_explicit,
+            host_id=body.host_id,
+            archived=body.archived,
+            replace_conversation_id=existing.id if existing is not None else None,
+            request_headers=request.headers,
+        )
         response.status_code = 201
         return ImportSessionResponse(
             session_id=session_id,
@@ -1320,16 +1331,18 @@ def create_imports_router(
         mid-stream this raises after the sessions read so far are already
         committed; a retry is idempotent (they come back as already-imported).
         """
-        project_id = None
-        if agent_scope_enabled(request):
-            project_id = await asyncio.to_thread(
-                request.app.state.agent_session_scope.project_for_create,
-                request,
-                None,
-                None,
-                False,
-            )
-        user_id, host_conn, host = _resolve_import_target(request, body)
+        # The project and host-owner reads come before the import's own boundary.
+        with _store_failures_classified(conversation_store):
+            project_id = None
+            if agent_scope_enabled(request):
+                project_id = await asyncio.to_thread(
+                    request.app.state.agent_session_scope.project_for_create,
+                    request,
+                    None,
+                    None,
+                    False,
+                )
+            user_id, host_conn, host = _resolve_import_target(request, body)
         counts: dict[str, int] = {}
         sessions: list[ImportedSessionRef] = []
         failures: list[ImportFailureRef] = []
@@ -1414,16 +1427,18 @@ def create_imports_router(
         Request validation still fails ahead of the stream with the usual HTTP
         error.
         """
-        project_id = None
-        if agent_scope_enabled(request):
-            project_id = await asyncio.to_thread(
-                request.app.state.agent_session_scope.project_for_create,
-                request,
-                None,
-                None,
-                False,
-            )
-        user_id, host_conn, host = _resolve_import_target(request, body)
+        # The project and host-owner reads come before the import's own boundary.
+        with _store_failures_classified(conversation_store):
+            project_id = None
+            if agent_scope_enabled(request):
+                project_id = await asyncio.to_thread(
+                    request.app.state.agent_session_scope.project_for_create,
+                    request,
+                    None,
+                    None,
+                    False,
+                )
+            user_id, host_conn, host = _resolve_import_target(request, body)
         ping_interval_s = _ping_interval_s(request)
 
         async def _events() -> AsyncIterator[bytes]:

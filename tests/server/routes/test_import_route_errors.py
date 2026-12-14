@@ -11,7 +11,8 @@ error") and lost the tally. These tests pin the boundary:
   into an actionable code and message;
 - the stream always ends with ``done`` (``total`` + ``complete``), even after
   an unexpected exception;
-- ``/v1/imports`` returns a classified status and body instead of a bare 500.
+- ``/v1/imports`` returns a classified status and body instead of a bare 500,
+  for a failed read before the save as for the save itself.
 
 A CLI import naming a host this server never registered is rejected with
 ``host_not_connected``, and pre-stream rejections carry ``import_code``,
@@ -21,14 +22,19 @@ A CLI import naming a host this server never registered is rejected with
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
+import re
+import sqlite3
 import tempfile
 import types
 import unittest
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, cast
 
 import httpx
+import sqlalchemy as sa
 from fastapi.testclient import TestClient
 from pydantic import BaseModel
 
@@ -499,6 +505,7 @@ class AuditRowTest(ImportPatchTestCase):
         self.hosts = HostStore(metadata_uri)
         agents = SqlAlchemyAgentStore(metadata_uri, conversation_uri)
         conversations = SqlAlchemyConversationStore(metadata_uri, conversation_uri)
+        self.conversations = conversations
         files = SqlAlchemyFileStore(metadata_uri)
         artifacts = LocalArtifactStore(str(path / "artifacts"))
         cache = AgentCache(artifact_store=artifacts, cache_dir=path / "cache")
@@ -530,6 +537,28 @@ class AuditRowTest(ImportPatchTestCase):
         self.client = self.enterContext(
             TestClient(app, headers={"X-Forwarded-Email": "u@example.com"})
         )
+
+    @contextlib.contextmanager
+    def _failing_reads_of(self, table: str) -> Iterator[None]:
+        """Fail every SELECT from ``table`` in the driver, as a lost database would."""
+        from_table = re.compile(rf"\bFROM {table}\b")
+
+        def fail(_conn: Any, _cursor: Any, statement: str, parameters: Any, *_args: Any) -> None:
+            if statement.lstrip().upper().startswith("SELECT") and from_table.search(statement):
+                raise sa.exc.OperationalError(
+                    statement, parameters, sqlite3.OperationalError(_DRIVER_ERROR)
+                )
+
+        engines = dict.fromkeys(
+            [self.conversations._engine, self.conversations._conv_engine, self.hosts._engine]
+        )
+        for engine in engines:
+            sa.event.listen(engine, "before_cursor_execute", fail)
+        try:
+            yield
+        finally:
+            for engine in engines:
+                sa.event.remove(engine, "before_cursor_execute", fail)
 
     def _final(self, operation: str) -> dict[str, str]:
         return next(
@@ -609,6 +638,60 @@ class AuditRowTest(ImportPatchTestCase):
         ]
         assert "api_token_abc123" not in summary and "caller_key" not in summary
         assert len(entries) == 8
+
+    def test_cli_import_whose_lookup_fails_is_classified_and_saves_nothing(self) -> None:
+        with (
+            self._failing_reads_of("conversations"),
+            self.assertLogs(imports_module.__name__, level=logging.ERROR) as logs,
+        ):
+            response = self.client.post("/v1/imports", json=_cli_body())
+        assert response.status_code == 500, response.text
+        error = response.json()["error"]
+        assert (error["code"], error["import_code"], error["retryable"]) == (
+            ErrorCode.INTERNAL_ERROR,
+            ImportErrorCode.INTERNAL,
+            True,
+        )
+        error_id = error["error_id"]
+        assert error_id.startswith("err_")
+        # The driver's text and the SQL stay in the log line the id finds.
+        assert _DRIVER_ERROR not in response.text and "SELECT" not in response.text
+        (record,) = [r for r in logs.records if getattr(r, "error_id", None) == error_id]
+        assert record.exc_info is not None
+        assert isinstance(record.exc_info[1], sa.exc.OperationalError)
+        assert _DRIVER_ERROR in str(record.exc_info[1])
+        attrs = self._final("import_session")
+        assert (attrs["import_code"], attrs["error_id"]) == (ImportErrorCode.INTERNAL, error_id)
+        assert self.conversations.find_conversation_by_external_session_id("ext-1") is None
+        assert (
+            self.conversations.get_conversation(
+                imports_module._import_conversation_id("claude", "ext-1")
+            )
+            is None
+        )
+
+    def test_host_import_whose_host_lookup_fails_is_classified(self) -> None:
+        for path, operation in (
+            ("/v1/imports/local", "import_local_sessions"),
+            ("/v1/imports/local/stream", "import_local_sessions_stream"),
+        ):
+            with self.subTest(path):
+                with self._failing_reads_of("hosts"):
+                    response = self.client.post(path, json=_stream_body())
+                assert response.status_code == 500, response.text
+                error = response.json()["error"]
+                assert (error["code"], error["import_code"], error["retryable"]) == (
+                    ErrorCode.INTERNAL_ERROR,
+                    ImportErrorCode.INTERNAL,
+                    True,
+                )
+                assert error["error_id"].startswith("err_")
+                assert _DRIVER_ERROR not in response.text
+                assert self._final(operation)["error_id"] == error["error_id"]
+
+
+# Driver text that can name a path, so must never reach a response.
+_DRIVER_ERROR = "disk I/O error reading /srv/private/omnigent.db"
 
 
 if __name__ == "__main__":
