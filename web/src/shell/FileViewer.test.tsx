@@ -3277,6 +3277,23 @@ describe("FileViewer Cmd+F opens find on Monaco surfaces", () => {
     expect(searchOpenOf("code-viewer")).toBe("false");
   });
 
+  it("leaves medium Markdown in the rich editor to CodeViewer's find handler, and owns Source find", () => {
+    vi.mocked(useFileContent).mockReturnValue({
+      data: { content: "a".repeat(MAX_COMMENTABLE_PREVIEW_MARKDOWN_BYTES + 1), encoding: "utf-8" },
+    } as ReturnType<typeof useFileContent>);
+    render(viewerTree({ open: true, path: "medium.md" }));
+    const viewMode = () => screen.getByTestId("code-viewer").getAttribute("data-view-mode");
+    expect(viewMode()).toBe("editor");
+    fireEvent.keyDown(window, { key: "f", metaKey: true });
+    expect(searchOpenOf("code-viewer")).toBe("false");
+    fireEvent.pointerDown(screen.getByRole("button", { name: /^View mode/ }), { button: 0 });
+    fireEvent.click(screen.getByRole("menuitem", { name: "Source" }));
+    expect(viewMode()).toBe("source");
+    fireEvent.mouseDown(screen.getByTestId("code-viewer"));
+    vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux");
+    fireEvent.keyDown(window, { key: "f", ctrlKey: true });
+    expect(searchOpenOf("code-viewer")).toBe("true");
+  });
   const insideButton = () =>
     within(screen.getByTestId("file-viewer")).getByRole("button", { name: "make dirty" });
 

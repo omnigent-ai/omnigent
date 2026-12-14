@@ -1626,7 +1626,8 @@ function FileViewerBody({
   // would swallow the browser's find-in-page with no find widget to show.
   const isMonacoFindSurface =
     diffViewActive ||
-    ((lang !== "markdown" || markdownSourceFallback || markdownOverCommentLimit) &&
+    ((lang !== "markdown" ||
+      ((markdownSourceFallback || markdownOverCommentLimit) && viewMode === "source")) &&
       viewMode !== "preview" &&
       !isImage &&
       !isPdf &&
