@@ -869,3 +869,38 @@ def test_parse_exec_sse_routes_events_and_requires_exit() -> None:
 
     with pytest.raises(RuntimeError, match="without exit event"):
         _parse_exec_sse(iter(["event: stdout", "data: hello", ""]), on_stdout=None, on_stderr=None)
+
+
+@pytest.mark.parametrize(
+    ("process_table", "expected_pauses"),
+    [
+        ("  41 sleep infinity\n", []),
+        ("  41 sleep infinity\n  77 python -m omnigent host --server https://srv\n", [0.5]),
+    ],
+    ids=["fresh-sandbox", "preserved-host"],
+)
+def test_stop_preserved_host_script_pauses_only_after_stopping_a_host(
+    monkeypatch: pytest.MonkeyPatch, process_table: str, expected_pauses: list[float]
+) -> None:
+    """A fresh sandbox has no host to wait out, and the pause is on the launch path."""
+    import subprocess
+    import time
+
+    from omnigent.onboarding.sandboxes.islo import _STOP_PRESERVED_HOST_DAEMON_SCRIPT
+
+    pauses: list[float] = []
+    signalled: list[int] = []
+
+    def kill(pid: int, sig: int) -> None:
+        if sig == 0:
+            raise ProcessLookupError
+        signalled.append(pid)
+
+    monkeypatch.setattr(subprocess, "check_output", lambda *args, **kwargs: process_table)
+    monkeypatch.setattr(time, "sleep", pauses.append)
+    monkeypatch.setattr("os.kill", kill)
+
+    exec(_STOP_PRESERVED_HOST_DAEMON_SCRIPT, {"__name__": "__main__"})
+
+    assert pauses == expected_pauses
+    assert signalled == ([77] if expected_pauses else [])

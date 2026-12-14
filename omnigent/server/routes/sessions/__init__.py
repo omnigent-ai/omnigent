@@ -322,6 +322,7 @@ from omnigent.server.routes._sessions.common import (
     _logger as _logger,
     _managed_launch_tasks as _managed_launch_tasks,
     _model_options_cache as _model_options_cache,
+    _model_options_failure_hold as _model_options_failure_hold,
     _model_options_inflight as _model_options_inflight,
     _model_options_stale as _model_options_stale,
     _native_ask_gate_locks as _native_ask_gate_locks,
@@ -833,6 +834,9 @@ def create_sessions_router(
     register_initial_file_upload: Callable[..., None] | None = None,
     register_session_create: Callable[..., None] | None = None,
     register_session_archive: Callable[..., None] | None = None,
+    register_role_session_replace: Callable[..., None] | None = None,
+    register_role_session_stop: Callable[..., None] | None = None,
+    register_session_interrupt: Callable[..., None] | None = None,
 ) -> APIRouter:
     """
     Factory that builds the sessions router.
@@ -946,6 +950,7 @@ def create_sessions_router(
         pull_request_refresher=pull_request_refresher,
         register_session_create=register_session_create,
         register_session_archive=register_session_archive,
+        register_role_session_replace=register_role_session_replace,
     )
 
     register_hooks_routes(
@@ -965,6 +970,7 @@ def create_sessions_router(
         auth_provider=auth_provider,
         permission_store=permission_store,
         liveness_lookup=liveness_lookup,
+        agent_cache=agent_cache,
     )
 
     register_resources_routes(
@@ -1023,6 +1029,8 @@ def create_sessions_router(
         register_runner_ingest=register_runner_ingest,
         register_startup_dispatch=register_startup_dispatch,
         clear_session_into_fresh_session=clear_session_into_fresh_session,
+        register_role_session_stop=register_role_session_stop,
+        register_session_interrupt=register_session_interrupt,
     )
 
     register_permissions_routes(

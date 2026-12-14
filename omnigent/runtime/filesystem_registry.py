@@ -29,6 +29,7 @@ import dataclasses
 import fnmatch
 import logging
 import os
+import stat
 import subprocess
 import threading
 import time
@@ -315,24 +316,61 @@ def _find_git_root(path: Path) -> Path | None:
         current = parent
 
 
+# A ``.git`` link or ``commondir`` file is one short line; a larger one isn't either.
+_GIT_MARKER_MAX_BYTES = 4096
+
+
+def _read_git_marker(path: Path) -> str | None:
+    """Read a ``.git`` link or ``commondir`` file, or ``None`` when it can't be one.
+
+    Only a regular file of at most :data:`_GIT_MARKER_MAX_BYTES` is read, and it is opened
+    without blocking, so a FIFO, a device or an oversized file in a workspace can't stall
+    or exhaust the reader.
+
+    :param path: The marker file, e.g. ``repo/.git``.
+    :returns: Its text, stripped; ``None`` when it is missing, not a small regular file,
+        can't be decoded as a filesystem path, is empty or holds a NUL.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    except OSError:
+        return None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > _GIT_MARKER_MAX_BYTES:
+            return None
+        data = os.read(fd, _GIT_MARKER_MAX_BYTES + 1)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    if len(data) > _GIT_MARKER_MAX_BYTES:
+        return None
+    try:
+        # Decoded as the filesystem encodes names, so a link to a non-UTF-8 path still resolves.
+        text = os.fsdecode(data).strip()
+    except UnicodeDecodeError:
+        return None
+    # Neither names a path git can use, and a NUL makes path resolution raise.
+    return text if text and "\x00" not in text else None
+
+
 def _git_common_dir(git_root: Path) -> Path:
     """Return the Git directory shared by a repository and its worktrees."""
     git_entry = git_root / ".git"
     if git_entry.is_dir():
-        return git_entry.resolve()
-    try:
-        marker = git_entry.read_text(encoding="utf-8").strip()
-    except OSError:
-        return git_entry
-    if not marker.startswith("gitdir:"):
-        return git_entry
-    git_dir = Path(marker.removeprefix("gitdir:").strip())
-    if not git_dir.is_absolute():
-        git_dir = git_root / git_dir
-    git_dir = git_dir.resolve()
-    try:
-        common_marker = (git_dir / "commondir").read_text(encoding="utf-8").strip()
-    except OSError:
+        git_dir = git_entry.resolve()
+    else:
+        marker = _read_git_marker(git_entry)
+        if marker is None or not marker.startswith("gitdir:"):
+            return git_entry
+        git_dir = Path(marker.removeprefix("gitdir:").strip())
+        if not git_dir.is_absolute():
+            git_dir = git_root / git_dir
+        git_dir = git_dir.resolve()
+    # Either form of git directory may name the store it shares in ``commondir``.
+    common_marker = _read_git_marker(git_dir / "commondir")
+    if common_marker is None:
         return git_dir
     common_dir = Path(common_marker)
     if not common_dir.is_absolute():
@@ -346,11 +384,8 @@ def _resolve_gitfile(git_entry: Path) -> Path | None:
     :returns: The resolved git directory, or ``None`` when the file is not
         a readable ``gitdir:`` link or its target is not a directory.
     """
-    try:
-        marker = git_entry.read_text(encoding="utf-8").strip()
-    except OSError:
-        return None
-    if not marker.startswith("gitdir:"):
+    marker = _read_git_marker(git_entry)
+    if marker is None or not marker.startswith("gitdir:"):
         return None
     git_dir = Path(marker.removeprefix("gitdir:").strip())
     if not git_dir.is_absolute():
@@ -371,7 +406,8 @@ def detect_git_root(path: Path) -> Path | None:
     """
     try:
         return _find_git_root(path)
-    except OSError:
+    except (OSError, ValueError, RuntimeError):
+        # ValueError: a NUL in a path; RuntimeError: a symlink loop, on Python before 3.13.
         return None
 
 
@@ -397,8 +433,28 @@ def _is_git_repo(git_root: Path) -> bool:
         return False
     if not (git_dir / "HEAD").exists():
         return False
+    # Git reads a present ``commondir`` first, so one this can't read makes no repository.
+    commondir = git_dir / "commondir"
+    if os.path.lexists(commondir) and _read_git_marker(commondir) is None:
+        return False
     common_dir = _git_common_dir(git_root)
     return (common_dir / "objects").is_dir() and (common_dir / "refs").is_dir()
+
+
+def _is_readable_git_repo(git_root: Path) -> bool:
+    """Return whether git can read *git_root* as a repository, without raising.
+
+    A stray ``.git`` folder, an orphaned or unreadable worktree link, or a
+    directory this user may not enter is an ordinary folder here, as it is to git.
+
+    :param git_root: Directory whose ``.git`` entry to validate.
+    """
+    try:
+        return _is_git_repo(git_root)
+    except (OSError, ValueError, RuntimeError):
+        # ValueError: an undecodable link or a NUL in its path; RuntimeError: a
+        # symlink loop while resolving it, on Python before 3.13.
+        return False
 
 
 @contextlib.contextmanager
@@ -1693,6 +1749,12 @@ class MultiRepositoryFilesystemRegistry(AgentEditFilesystemRegistry):
 
     _run_repository_git: GitCommandRunner | None = None
 
+    def __init__(self, watch_path: Path) -> None:
+        super().__init__(watch_path)
+        # Each child's repository verdict under its ``.git`` entry's stat, so
+        # routing a path costs one stat. Request copies share it with this one.
+        self._repository_verdicts: dict[Path, tuple[tuple[int, int, int], bool]] = {}
+
     def needs_snapshot(self, path: str) -> bool:
         return self._owner(path) is None and super().needs_snapshot(path)
 
@@ -1718,9 +1780,10 @@ class MultiRepositoryFilesystemRegistry(AgentEditFilesystemRegistry):
         return reader
 
     def _repository_roots(self) -> dict[str, Path]:
-        if (self._cwd / ".git").exists() and _is_git_repo(self._cwd):
+        if (self._cwd / ".git").exists() and _is_readable_git_repo(self._cwd):
             return {"": self._cwd}
         roots = {}
+        checked: set[Path] = set()
         deadline = time.monotonic() + 0.25
         try:
             with os.scandir(self._cwd) as entries:
@@ -1730,25 +1793,51 @@ class MultiRepositoryFilesystemRegistry(AgentEditFilesystemRegistry):
                     if entry.name in _SKIP_DIRS or not entry.is_dir(follow_symlinks=False):
                         continue
                     root = Path(entry.path)
-                    if (root / ".git").exists():
+                    checked.add(root)
+                    if self._is_repository(root, revalidate=True):
                         roots[entry.name] = root
                         if len(roots) > 32:
                             raise GitStatusUnavailable("Workspace exceeds 32 repositories")
         except OSError as exc:
             raise GitStatusUnavailable("Repository discovery could not complete") from exc
+        # A completed scan saw every child, so verdicts for children since removed are dropped.
+        for root in list(self._repository_verdicts):
+            if root not in checked:
+                self._repository_verdicts.pop(root, None)
         return roots
 
     def _owner(self, path: str) -> tuple[str, Path] | None:
         norm = _normalize_path(path, self._cwd)
         if norm is None or Path(norm).is_absolute():
             return None
-        if (self._cwd / ".git").exists() and _is_git_repo(self._cwd):
+        if (self._cwd / ".git").exists() and _is_readable_git_repo(self._cwd):
             return "", self._cwd
         parts = Path(norm).parts
         if len(parts) < 2 or parts[0] in _SKIP_DIRS:
             return None
         root = self._cwd / parts[0]
-        return (parts[0], root) if not root.is_symlink() and (root / ".git").exists() else None
+        return (parts[0], root) if not root.is_symlink() and self._is_repository(root) else None
+
+    def _is_repository(self, root: Path, *, revalidate: bool = False) -> bool:
+        """Return whether *root* is a repository git can read.
+
+        The verdict is kept until *root*'s ``.git`` entry changes; *revalidate*
+        checks again regardless, as discovery does for every listing.
+
+        :param root: A direct child of the workspace.
+        :param revalidate: Ignore a kept verdict.
+        """
+        try:
+            git_entry = (root / ".git").stat()
+        except OSError:
+            return False
+        signature = (git_entry.st_ino, git_entry.st_mtime_ns, git_entry.st_size)
+        kept = self._repository_verdicts.get(root)
+        if not revalidate and kept is not None and kept[0] == signature:
+            return kept[1]
+        verdict = _is_readable_git_repo(root)
+        self._repository_verdicts[root] = (signature, verdict)
+        return verdict
 
     def _reader(self, root: Path) -> GitFilesystemRegistry:
         if self._run_repository_git is None:
@@ -1767,7 +1856,15 @@ class MultiRepositoryFilesystemRegistry(AgentEditFilesystemRegistry):
         )
 
     def list_changed_files(self, conversation_id: str, *, limit: int) -> list[dict[str, Any]]:
-        roots = self._repository_roots()
+        try:
+            roots = self._repository_roots()
+        except GitStatusUnavailable as exc:
+            _logger.warning(
+                "MultiRepositoryFilesystemRegistry.list_changed_files: %s in %s",
+                exc.reason,
+                self._cwd,
+            )
+            raise
         records = self._list_observed_files(conversation_id, limit=10_001, excluded_roots=roots)
         untracked: set[str] = set()
         for prefix, root in sorted(roots.items()):
@@ -1827,12 +1924,16 @@ def create_filesystem_registry(watch_path: Path) -> FilesystemRegistry:
     """
     try:
         git_root = _find_git_root(watch_path.resolve())
-    except OSError as exc:
+    except (OSError, ValueError, RuntimeError) as exc:
+        # ValueError: a NUL in a path; RuntimeError: a symlink loop, on Python before 3.13.
         _logger.warning(
             "Git metadata is unavailable; using ordinary file-change tracking",
             extra={
                 "event_name": "filesystem_git_discovery_failed",
-                "attributes": {"exception_type": type(exc).__name__, "errno": exc.errno},
+                "attributes": {
+                    "exception_type": type(exc).__name__,
+                    "errno": getattr(exc, "errno", None),
+                },
             },
         )
         git_root = None

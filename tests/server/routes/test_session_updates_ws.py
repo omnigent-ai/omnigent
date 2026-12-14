@@ -212,6 +212,8 @@ def test_watch_returns_snapshot_of_accessible_sessions(
     those sessions, with their persisted titles."""
     s1 = _seed_session(stores, owner=ALICE, title="first")
     s2 = _seed_session(stores, owner=ALICE, title="second")
+    # Keep the 4s background rescan out of the single-tick checkout budget under CI load.
+    monkeypatch.setattr(sessions_routes, "_SESSION_UPDATES_RESCAN_INTERVAL_S", 60)
     with TestClient(app).websocket_connect(
         "/v1/sessions/updates", headers={"X-Forwarded-Email": ALICE}
     ) as ws:

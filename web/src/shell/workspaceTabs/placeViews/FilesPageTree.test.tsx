@@ -88,7 +88,8 @@ vi.mock("@/shell/fileTree/FilesTreeMatches", () => ({
     </div>
   ),
 }));
-vi.mock("@/hooks/useSession", () => ({
+vi.mock("@/hooks/useSession", async (importOriginal) => ({
+  ...(await importOriginal<Record<string, unknown>>()),
   useSession: () => ({ session: { permissionLevel: null } }),
 }));
 vi.mock("@/shell/fileTree/FilesTree", async (importOriginal) => {

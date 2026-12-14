@@ -472,6 +472,7 @@ class SandboxPolicy:
     # Framework scratch roots must survive launcher serialization without
     # masking their private runtime files, including the egress socket.
     mask_scan_skip_roots: list[Path] | None = None
+    docker_build: bool = False
 
     def to_jsonable(self) -> dict[str, JsonValue]:
         result: dict[str, JsonValue] = {
@@ -527,10 +528,15 @@ class SandboxPolicy:
             ),
             "mask_scan_skip_roots": _json_string_list(self.mask_scan_skip_roots or []),
         }
+        if self.docker_build:
+            result["docker_build"] = True
         return result
 
     @classmethod
     def from_jsonable(cls, data: dict[str, JsonValue]) -> SandboxPolicy:
+        from .datamodel import parse_docker_build
+
+        docker_build = parse_docker_build(data.get("docker_build", False))
         read_roots_data = data.get("read_roots")
         read_roots = None
         if isinstance(read_roots_data, list):
@@ -615,6 +621,7 @@ class SandboxPolicy:
             copy_on_write_namespace=namespace,
             backend_type=str(data.get("backend_type", "none")),
             active=bool(data.get("active", False)),
+            docker_build=docker_build,
             read_roots=read_roots,
             write_roots=[Path(str(root)) for root in write_roots_data],
             write_files=[Path(str(path)) for path in write_files_data],
@@ -1006,6 +1013,11 @@ def reject_unsupported_harness_sandbox(spec: OSEnvSpec | None, harness: str) -> 
 
 def resolve_sandbox(spec: OSEnvSpec, cwd: Path) -> SandboxPolicy:
     sandbox_spec = spec.sandbox or _default_sandbox_for_platform()
+    if sandbox_spec.docker_build:
+        from omnigent.sandbox.docker_build import docker_build_diagnostics, inspect_build_host
+
+        reasons = docker_build_diagnostics(inspect_build_host(sandbox_spec.type))
+        logger.warning("Docker builds are unavailable: %s", "; ".join(reasons))
     if sandbox_spec.git_ssh:
         if sandbox_spec.type not in ("linux_bwrap", "darwin_seatbelt"):
             raise ValueError("git_ssh requires linux_bwrap or darwin_seatbelt")
@@ -1055,6 +1067,7 @@ def resolve_sandbox(spec: OSEnvSpec, cwd: Path) -> SandboxPolicy:
         write_files = [_resolve_grant_root(cwd, root) for root in (sandbox_spec.write_files or [])]
         return SandboxPolicy(
             backend_type="none",
+            docker_build=sandbox_spec.docker_build,
             active=False,
             read_roots=read_roots,
             write_roots=write_roots,
@@ -1062,6 +1075,8 @@ def resolve_sandbox(spec: OSEnvSpec, cwd: Path) -> SandboxPolicy:
             allow_network=True,
         )
     policy = _get_backend(sandbox_spec.type).resolve(spec, cwd)
+    if sandbox_spec.docker_build:
+        policy.docker_build = True
     if policy.tcp_egress:
         policy = replace(policy, allow_network=False)
     if policy.credential_proxy is not None:
@@ -1385,6 +1400,7 @@ def _clone_policy_with(
         copy_on_write_namespace=policy.copy_on_write_namespace,
         backend_type=policy.backend_type,
         active=policy.active,
+        docker_build=policy.docker_build,
         read_roots=read_roots,
         write_roots=write_roots,
         write_files=write_files,
@@ -2254,6 +2270,15 @@ def _shared_python_runtime_entries(stdlib_roots: set[Path]) -> set[Path]:
     return entries
 
 
+def _interpreter_startup_entries(executable: Path) -> set[Path]:
+    """Name the config files this executable reads beside itself before containment."""
+    return {
+        executable.parent / "pyvenv.cfg",
+        executable.parent.parent / "pyvenv.cfg",
+        executable.with_name(executable.name + "._pth"),
+    }
+
+
 def _validate_launcher_runtime(sandbox: SandboxPolicy) -> None:
     """Reject writes to code or startup configuration used before containment."""
     if not sandbox.active or sandbox.backend_type not in _SPAWN_WRAP_BACKENDS:
@@ -2280,8 +2305,7 @@ def _validate_launcher_runtime(sandbox: SandboxPolicy) -> None:
         trees.update(prefix / name for name in ("lib", "lib64", "Lib", "DLLs"))
     for executable in _launcher_path_variants(Path(sys.executable)):
         entries.add(executable)
-        entries.add(executable.parent / "pyvenv.cfg")
-        entries.add(executable.parent.parent / "pyvenv.cfg")
+        entries.update(_interpreter_startup_entries(executable))
         trees.add(executable.parent.parent / "lib")
 
     paths = sysconfig.get_paths()

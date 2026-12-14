@@ -1516,6 +1516,81 @@
         "title": "ChildSessionSummary",
         "type": "object"
       },
+      "ChromeBrowserCopySignInsRequest": {
+        "description": "Optional body for copying sign-ins.",
+        "properties": {
+          "domains": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Domains"
+          }
+        },
+        "title": "ChromeBrowserCopySignInsRequest",
+        "type": "object"
+      },
+      "ChromeBrowserHostChromeSaveRequest": {
+        "description": "Body for turning a host's own Chrome on or off.",
+        "properties": {
+          "enabled": {
+            "title": "Enabled",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "enabled"
+        ],
+        "title": "ChromeBrowserHostChromeSaveRequest",
+        "type": "object"
+      },
+      "ChromeBrowserProfileSetupSaveRequest": {
+        "description": "Body for saving a host's own profile setup setting.",
+        "properties": {
+          "profile_setup": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Profile Setup"
+          }
+        },
+        "required": [
+          "profile_setup"
+        ],
+        "title": "ChromeBrowserProfileSetupSaveRequest",
+        "type": "object"
+      },
+      "ChromeBrowserSetupStartRequest": {
+        "description": "Optional body for starting setup.",
+        "properties": {
+          "start_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Start Url"
+          }
+        },
+        "title": "ChromeBrowserSetupStartRequest",
+        "type": "object"
+      },
       "ClearCodexGoalResponse": {
         "description": "Response body for `DELETE /v1/sessions/{id}/codex_goal`.",
         "properties": {
@@ -2843,8 +2918,15 @@
             "title": "Reasoning Effort"
           },
           "rrule": {
-            "title": "Rrule",
-            "type": "string"
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rrule"
           },
           "session_id": {
             "anyOf": [
@@ -2891,6 +2973,18 @@
             "default": "UTC",
             "title": "Timezone"
           },
+          "trigger_config": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trigger Config"
+          },
           "workflow_details": {
             "anyOf": [
               {
@@ -2929,7 +3023,6 @@
         },
         "required": [
           "name",
-          "rrule",
           "agent_id"
         ],
         "title": "CreateScheduledTaskRequest",
@@ -8895,6 +8988,11 @@
             "title": "Scheduled Task Session Modes",
             "type": "boolean"
           },
+          "scheduled_task_session_triggers": {
+            "default": false,
+            "title": "Scheduled Task Session Triggers",
+            "type": "boolean"
+          },
           "scheduled_task_shared_with_me": {
             "default": false,
             "title": "Scheduled Task Shared With Me",
@@ -11230,7 +11328,7 @@
         "type": "object"
       },
       "SessionHeartbeatEvent": {
-        "description": "Idle-stream keepalive on `GET /v1/sessions/{id}/stream`.\n\nEmitted by the session-stream route on a fixed cadence whenever\nthe underlying publish queue has been quiet (no turn in flight,\nno resource events). Distinct from `HeartbeatEvent`\n(`response.heartbeat`), which is per-turn and is driven by\nthe runtime workflow while a response is producing output.\n\nWhy this exists: the session stream stays open across many turns\nand through idle periods (waiting for the user to type). Without\na periodic emit, intermediate proxies, OS-level sockets, and the\nclient's SSE read-timeout can leave a half-open stream\nundetected for minutes after a network event (laptop sleep,\nWi-Fi handoff). The heartbeat puts a regular byte on the wire\nso the client's read-timeout and the server's\n`request.is_disconnected()` check both fire promptly.\n\nConsumers MAY ignore the payload entirely (the bytes crossing\nthe wire are sufficient). The optional `server_time` mirrors\n`HeartbeatEvent` for symmetry and debugging.",
+        "description": "Idle-stream keepalive on `GET /v1/sessions/{id}/stream`.\n\nEmitted by the session-stream route on a fixed cadence whenever\nthe underlying publish queue has been quiet (no turn in flight,\nno resource events). Distinct from `HeartbeatEvent`\n(`response.heartbeat`), which is per-turn and is driven by\nthe runtime workflow while a response is producing output.\n\nWhy this exists: the session stream stays open across many turns\nand through idle periods (waiting for the user to type). Without\na periodic emit, intermediate proxies, OS-level sockets, and the\nclient's SSE read-timeout can leave a half-open stream\nundetected for minutes after a network event (laptop sleep,\nWi-Fi handoff). The heartbeat puts a regular byte on the wire\nso the client's read-timeout and the server's disconnect\ndetection both fire promptly.\n\nConsumers MAY ignore the payload entirely (the bytes crossing\nthe wire are sufficient). The optional `server_time` mirrors\n`HeartbeatEvent` for symmetry and debugging.",
         "properties": {
           "sequence_number": {
             "anyOf": [
@@ -13701,6 +13799,24 @@
             "description": "Per-shell detail for the running tally above, so a reload can restore each shell's description/command. `None` when none are tracked (or when an older runner reported only the count).",
             "title": "Background Tasks"
           },
+          "background_work_running": {
+            "default": false,
+            "description": "Whether work outlives the session's turn, as the session list reports it.",
+            "title": "Background Work Running",
+            "type": "boolean"
+          },
+          "blocked_on": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why a `running` session's agent is parked on a terminal prompt, e.g. `\"permission prompt\"`, as the session list reports it. `None` when it isn't parked.",
+            "title": "Blocked On"
+          },
           "context_window": {
             "anyOf": [
               {
@@ -14939,10 +15055,11 @@
           },
           "reason": {
             "default": "clear",
-            "description": "Why the session was superseded: `\"clear\"` (a `/clear`) or `\"rewind\"` (a `/rewind` onto a truncated fork).",
+            "description": "Why the session was superseded: `\"clear\"` (a `/clear`), `\"rewind\"` (a `/rewind` onto a truncated fork), or `\"role_restart\"` (a teammate replacement keeping its history).",
             "enum": [
               "clear",
-              "rewind"
+              "rewind",
+              "role_restart"
             ],
             "title": "Reason",
             "type": "string"
@@ -17103,6 +17220,18 @@
             ],
             "title": "Timezone"
           },
+          "trigger_config": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trigger Config"
+          },
           "workflow_details": {
             "anyOf": [
               {
@@ -17413,6 +17542,183 @@
           }
         },
         "title": "UpdateSessionRequest",
+        "type": "object"
+      },
+      "UpdateTriggerSubscriptionRequest": {
+        "additionalProperties": false,
+        "description": "Body for `PATCH /v1/scheduled-tasks/{id}/trigger-subscription`.\n\nUpdates only the filter and mute conditions of an `omnigent` event\ntrigger. Prompt, permission mode, execution target, schedule, state, and\n`include_own_sessions` cannot be changed through this endpoint.",
+        "properties": {
+          "agent_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "maxLength": 64,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "maxItems": 64,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Agent Ids"
+          },
+          "created_by_session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Created By Session Id"
+          },
+          "events": {
+            "anyOf": [
+              {
+                "items": {
+                  "enum": [
+                    "session.created",
+                    "session.renamed",
+                    "session.archived",
+                    "session.unarchived",
+                    "turn.completed",
+                    "turn.failed",
+                    "input.requested",
+                    "input.resolved",
+                    "comment.created",
+                    "ticket.created",
+                    "ticket.updated",
+                    "ticket.ask",
+                    "ticket.comment"
+                  ],
+                  "type": "string"
+                },
+                "maxItems": 64,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Events"
+          },
+          "labels": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "maxProperties": 16,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Labels"
+          },
+          "mute_session_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "maxLength": 64,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "maxItems": 256,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mute Session Ids"
+          },
+          "muted_session_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "maxLength": 64,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "maxItems": 256,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Muted Session Ids"
+          },
+          "project_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "maxLength": 64,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "maxItems": 64,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Ids"
+          },
+          "session_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "maxLength": 64,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "maxItems": 128,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Session Ids"
+          },
+          "title_contains": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Title Contains"
+          },
+          "unmute_session_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "maxLength": 64,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "maxItems": 256,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Unmute Session Ids"
+          }
+        },
+        "title": "UpdateTriggerSubscriptionRequest",
         "type": "object"
       },
       "UpdateWorkflowRequest": {
@@ -19368,6 +19674,186 @@
         "summary": "Get Host",
         "tags": [
           "hosts"
+        ]
+      }
+    },
+    "/v1/hosts/{host_id}/chrome_browser/host_chrome": {
+      "get": {
+        "description": "Whether the host runs its own Chrome for the Chrome browser tab, and why.",
+        "operationId": "get_host_chrome_browser_host_chrome_v1_hosts__host_id__chrome_browser_host_chrome_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "host_id",
+            "required": true,
+            "schema": {
+              "title": "Host Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Host Chrome Browser Host Chrome",
+        "tags": [
+          "chrome-browser"
+        ]
+      },
+      "put": {
+        "description": "Start or stop the host's own Chrome now and save it in the host's config.yaml.",
+        "operationId": "save_host_chrome_browser_host_chrome_v1_hosts__host_id__chrome_browser_host_chrome_put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "host_id",
+            "required": true,
+            "schema": {
+              "title": "Host Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChromeBrowserHostChromeSaveRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Save Host Chrome Browser Host Chrome",
+        "tags": [
+          "chrome-browser"
+        ]
+      }
+    },
+    "/v1/hosts/{host_id}/chrome_browser/profile_setup": {
+      "get": {
+        "description": "The host's saved profile setup setting, and the server's, which wins when set.",
+        "operationId": "get_host_chrome_browser_profile_setup_v1_hosts__host_id__chrome_browser_profile_setup_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "host_id",
+            "required": true,
+            "schema": {
+              "title": "Host Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Host Chrome Browser Profile Setup",
+        "tags": [
+          "chrome-browser"
+        ]
+      },
+      "put": {
+        "description": "Save the host's own profile setup setting, for sessions started afterwards.",
+        "operationId": "save_host_chrome_browser_profile_setup_v1_hosts__host_id__chrome_browser_profile_setup_put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "host_id",
+            "required": true,
+            "schema": {
+              "title": "Host Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChromeBrowserProfileSetupSaveRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Save Host Chrome Browser Profile Setup",
+        "tags": [
+          "chrome-browser"
         ]
       }
     },
@@ -23495,6 +23981,61 @@
         ]
       }
     },
+    "/v1/scheduled-tasks/{scheduled_task_id}/trigger-subscription": {
+      "patch": {
+        "description": "Update only the filter/mute conditions of an `omnigent` event trigger.\n\nWhen called from an agent session, the server requires a verified calling\nsession and allows edits only to an `omnigent` trigger that continues\nthat exact session. Safety events (`UNMUTABLE_EVENTS`) can never be\nsuppressed by per-session muting.",
+        "operationId": "update_trigger_subscription_v1_scheduled_tasks__scheduled_task_id__trigger_subscription_patch",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "scheduled_task_id",
+            "required": true,
+            "schema": {
+              "title": "Scheduled Task Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateTriggerSubscriptionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Update Trigger Subscription V1 Scheduled Tasks  Scheduled Task Id  Trigger Subscription Patch",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Update Trigger Subscription",
+        "tags": [
+          "scheduled_tasks"
+        ]
+      }
+    },
     "/v1/sessions": {
       "get": {
         "description": "List sessions with cursor-based pagination.\n\nSessions are conversations with a non-`None` `agent_id`\n\u2014 i.e. those created via `POST /v1/sessions`.\nConversations without an agent binding are excluded.\n\n**Returns:** A `PaginatedList` of `SessionListItem`.",
@@ -25864,7 +26405,7 @@
     },
     "/v1/sessions/{session_id}/labels": {
       "get": {
-        "description": "Return only the labels for a session.\n\nNative runner bridge setup needs labels during harness spawn,\nbut the full session snapshot also loads history, skills,\nrunner status, and agent metadata. This endpoint keeps that\nspawn-time dependency to one authorized conversation read.\n\n**Returns:** The session id and labels.\n\n**Raises**\n\n- `OmnigentError` \u2014 404 if no session exists.",
+        "description": "Return only the labels for a session.\n\nNative runner bridge setup needs labels during harness spawn,\nbut the full session snapshot also loads history, skills,\nrunner status, and agent metadata. This endpoint keeps that\nspawn-time dependency to one authorized conversation read.\n\n**Returns:** The session id and labels.\n\n**Raises**\n\n- `OmnigentError` \u2014 404 if no session exists; `INVALID_INPUT` for more than `_MAX_LABEL_KEYS` keys.",
         "operationId": "get_session_labels_v1_sessions__session_id__labels_get",
         "parameters": [
           {
@@ -25875,6 +26416,26 @@
             "schema": {
               "title": "Session Id",
               "type": "string"
+            }
+          },
+          {
+            "description": "Exact label keys to read, e.g. `[\"omnigent.browser_agent_tools\"]`; only those are read and returned. Omitted, every label is.",
+            "in": "query",
+            "name": "key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Key"
             }
           }
         ],
@@ -26870,6 +27431,282 @@
           }
         },
         "summary": "List Session Resources",
+        "tags": [
+          "session_resources"
+        ]
+      }
+    },
+    "/v1/sessions/{session_id}/resources/chrome_browser/copy_sign_ins": {
+      "get": {
+        "description": "What a copy would use: the everyday Chrome profile and the setting's domains.\n\nAnswers `refused` with a `reason` when a copy can't run on this host.",
+        "operationId": "preview_chrome_browser_copy_sign_ins_v1_sessions__session_id__resources_chrome_browser_copy_sign_ins_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Preview Chrome Browser Copy Sign Ins",
+        "tags": [
+          "session_resources"
+        ]
+      },
+      "post": {
+        "description": "Copy the owner's cookies for the listed sites from their Chrome into the host's.\n\nAnswers `copied`, `domains_without_cookies`, `domains_rejected` and\n`skipped`. The host's Chrome keeps running.",
+        "operationId": "copy_chrome_browser_sign_ins_v1_sessions__session_id__resources_chrome_browser_copy_sign_ins_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ChromeBrowserCopySignInsRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Copy Chrome Browser Sign Ins",
+        "tags": [
+          "session_resources"
+        ]
+      }
+    },
+    "/v1/sessions/{session_id}/resources/chrome_browser/reset": {
+      "post": {
+        "description": "Delete the host's Chrome profile and relaunch it signed out.",
+        "operationId": "reset_chrome_browser_v1_sessions__session_id__resources_chrome_browser_reset_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Reset Chrome Browser",
+        "tags": [
+          "session_resources"
+        ]
+      }
+    },
+    "/v1/sessions/{session_id}/resources/chrome_browser/setup": {
+      "get": {
+        "description": "The host's setup state: `running`, `idle` or `failed`, read from the host.\n\n`sign_in_available` is true when the host can open a sign-in window at a\nstart page the owner chooses.",
+        "operationId": "get_chrome_browser_setup_v1_sessions__session_id__resources_chrome_browser_setup_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Chrome Browser Setup",
+        "tags": [
+          "session_resources"
+        ]
+      },
+      "post": {
+        "description": "Open the sign-in window on the session's host; joins one already running.",
+        "operationId": "start_chrome_browser_setup_v1_sessions__session_id__resources_chrome_browser_setup_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ChromeBrowserSetupStartRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Start Chrome Browser Setup",
+        "tags": [
+          "session_resources"
+        ]
+      }
+    },
+    "/v1/sessions/{session_id}/resources/chrome_browser/setup/cancel": {
+      "post": {
+        "description": "Close the sign-in window of the host's running setup and relaunch Chrome as it was.",
+        "operationId": "cancel_chrome_browser_setup_v1_sessions__session_id__resources_chrome_browser_setup_cancel_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Cancel Chrome Browser Setup",
         "tags": [
           "session_resources"
         ]

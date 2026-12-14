@@ -16,6 +16,7 @@ from omnigent.harnesses.claude_native.bridge import (
     TranscriptReadResult,
     record_hook_event,
 )
+from omnigent.util.http_retry import RateLimitGate
 from tests.harnesses.claude_native.forwarder._support import (
     _get_recorded_request,
     _start_recording_server,
@@ -561,7 +562,9 @@ async def test_historical_summary_without_pending_is_skipped(tmp_path: Path) -> 
 
 
 @pytest.mark.asyncio
-async def test_ambiguous_boundary_post_marks_persisted(tmp_path: Path) -> None:
+async def test_ambiguous_boundary_post_marks_persisted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """
     An ambiguous POST failure is treated as delivered (no duplicate boundary).
 
@@ -576,6 +579,14 @@ async def test_ambiguous_boundary_post_marks_persisted(tmp_path: Path) -> None:
         bridge_dir, claude_session_id="claude-1", transcript_path=None
     )
 
+    monkeypatch.setattr("omnigent.util.http_retry.random.random", lambda: 1.0)
+    now = [100.0]
+    monkeypatch.setattr("omnigent.util.http_retry._clock", lambda: now[0])
+    gate = RateLimitGate()
+    # Two rate-limited posts before the boundary post, whose wait has run out.
+    gate.record_rate_limit(httpx.Response(429))
+    gate.record_rate_limit(httpx.Response(429))
+    now[0] += 10.0
     ambiguous = AsyncMock(side_effect=httpx.ReadError("connection dropped mid-response"))
 
     with (
@@ -592,13 +603,15 @@ async def test_ambiguous_boundary_post_marks_persisted(tmp_path: Path) -> None:
             session_id="conv_ambiguous",
             bridge_dir=bridge_dir,
             item=_compact_summary_item(),
-            retry_tracker=forwarder._PostRetryTracker(),
+            retry_tracker=forwarder._PostRetryTracker(rate_limit_gate=gate),
         )
 
     assert handled is True
     state = forwarder._read_compaction_state(bridge_dir)
     assert 1 in state.persisted_seqs
     assert state.pending is None
+    # An unacknowledged post isn't a success: the shared rate-limit backoff keeps its strikes.
+    assert gate.record_rate_limit(httpx.Response(429)) == 4.0
 
 
 @pytest.mark.asyncio

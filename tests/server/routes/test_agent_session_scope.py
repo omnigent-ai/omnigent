@@ -99,7 +99,7 @@ def _listed(response: httpx.Response) -> set[str]:
 
 
 @pytest.mark.parametrize("caller_factory", [True, False], ids=["static", "caller_off"])
-async def test_with_factory_on_an_agent_reaches_only_its_own_project_and_unfiled_sessions(
+async def test_with_factory_on_an_agent_reaches_only_its_own_project_and_its_started_sessions(
     multi_user_app: FastAPI,
     multi_user_client: httpx.AsyncClient,
     db_uri: str,
@@ -143,7 +143,7 @@ async def test_with_factory_on_an_agent_reaches_only_its_own_project_and_unfiled
         assert response.status_code == 404, response.text
     assert SqlAlchemyConversationStore(db_uri).get_conversation(private.id).title == private.title
 
-    readable = {alice["own_session"], alice["unfiled"], alice["started"]}
+    readable = {alice["own_session"], alice["started"]}
     for session_id in readable:
         assert (await client.get(f"/v1/sessions/{session_id}", headers=agent)).status_code == 200
 
@@ -175,7 +175,7 @@ async def test_with_factory_on_an_agent_reaches_only_its_own_project_and_unfiled
     assert conversations.get_conversation(alice["unfiled"]).live_status == "running"
     assert conversations.get_conversation(alice["own_session"]).live_status == "idle"
     assert {other, alice["other_child"]} <= seen_by_alice
-    assert not {other, alice["other_child"]} & seen_by_agent
+    assert not {other, alice["other_child"], alice["unfiled"]} & seen_by_agent
     assert readable <= seen_by_agent
 
     from omnigent.server.routes.sessions import routes_items
@@ -342,13 +342,78 @@ async def test_with_factory_on_a_runner_token_call_without_a_source_header_is_sc
         response = await client.get(f"/v1/sessions/{session_id}", headers=token_only)
         assert response.status_code == 404, (session_id, response.text)
     unfiled = await client.get(f"/v1/sessions/{alice['unfiled']}", headers=token_only)
-    assert unfiled.status_code == 200, unfiled.text
+    assert unfiled.status_code == 404, unfiled.text
     seen = _listed(await client.get(_LIST, headers=token_only))
-    assert alice["unfiled"] in seen
+    assert alice["unfiled"] not in seen
     assert not filed & seen
     assert alice["other_session"] in seen
     own = await client.get(f"/v1/sessions/{alice['own_session']}", headers=alice["agent"])
     assert own.status_code == 200, own.text
+
+
+async def test_with_factory_on_an_agent_is_refused_its_owners_unfiled_sessions(
+    multi_user_app: FastAPI, multi_user_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    """Reading, listing and messaging an owner's unfiled session are refused to the agent,
+    while its own project's session still accepts a message."""
+    _set_factory(multi_user_app, True)
+    client = multi_user_client
+    alice = await _alice_with_two_projects(client, db_uri)
+    agent = alice["agent"]
+    unfiled = alice["unfiled"]
+    message = {
+        "type": "message",
+        "data": {"role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+    }
+
+    assert (
+        await client.get(f"/v1/sessions/{unfiled}", headers=_as_user(ALICE))
+    ).status_code == 200
+    assert (await client.get(f"/v1/sessions/{unfiled}", headers=agent)).status_code == 404
+    assert unfiled not in _listed(await client.get(_LIST, headers=agent))
+    refused = await client.post(f"/v1/sessions/{unfiled}/events", json=message, headers=agent)
+    assert refused.status_code == 404, refused.text
+
+    own = alice["own_session"]
+    assert (await client.get(f"/v1/sessions/{own}", headers=agent)).status_code == 200
+    assert own in _listed(await client.get(_LIST, headers=agent))
+
+
+_SCOPE_ORIGIN_CASES = [
+    pytest.param(("filed", "unfiled"), "filed", 200, id="started-by-filed-origin"),
+    pytest.param(("filed", "unfiled"), "unfiled", 404, id="started-by-unfiled-origin-only"),
+    pytest.param(("filed", "other"), "filed", 404, id="other-filed-origin-did-not-start"),
+]
+
+
+@pytest.mark.parametrize("origins,starter,expected", _SCOPE_ORIGIN_CASES)
+async def test_with_factory_on_a_token_call_needs_every_filed_origin_to_start_an_unfiled_session(
+    multi_user_app: FastAPI,
+    multi_user_client: httpx.AsyncClient,
+    db_uri: str,
+    origins: tuple[str, ...],
+    starter: str,
+    expected: int,
+) -> None:
+    """A token-only call sees several origins; an unfiled session is its own only when every
+    filed origin started it, so one unfiled origin can't grant access alone."""
+    _set_factory(multi_user_app, True)
+    client = multi_user_client
+    agent_id = (await create_test_agent(client, user=ALICE))["id"]
+    projects = {
+        "filed": await _project_id(client, "Own"),
+        "other": await _project_id(client, "Other"),
+        "unfiled": None,
+    }
+    origin_ids: dict[str, str] = {}
+    for role in origins:
+        origin_ids[role] = _session(db_uri, agent_id, project_id=projects[role])
+        runner_headers = _bind_runner(db_uri, origin_ids[role])
+    target = _session(db_uri, agent_id, labels={CREATED_BY_SESSION_LABEL_KEY: origin_ids[starter]})
+    response = await client.get(
+        f"/v1/sessions/{target}", headers={**_as_user(ALICE), **runner_headers}
+    )
+    assert response.status_code == expected, response.text
 
 
 def _token_only(headers: dict[str, str]) -> dict[str, str]:

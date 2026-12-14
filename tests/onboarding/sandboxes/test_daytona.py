@@ -450,8 +450,8 @@ class _FakeDaytonaState:
 
 def _install_fake_daytona(monkeypatch: pytest.MonkeyPatch) -> _FakeDaytonaState:
     """
-    Inject a fake ``daytona`` module into ``sys.modules`` and return
-    its recorder state.
+    Inject fake ``daytona`` and ``daytona.v0`` modules into ``sys.modules``
+    and return their recorder state.
 
     :param monkeypatch: pytest monkeypatch (restores sys.modules after
         the test).
@@ -462,7 +462,7 @@ def _install_fake_daytona(monkeypatch: pytest.MonkeyPatch) -> _FakeDaytonaState:
     state = _FakeDaytonaState()
 
     class _Client:
-        """Fake ``daytona.Daytona`` API client."""
+        """Fake ``Daytona().v0`` API client."""
 
         def __init__(self) -> None:
             state.client_count += 1
@@ -506,16 +506,26 @@ def _install_fake_daytona(monkeypatch: pytest.MonkeyPatch) -> _FakeDaytonaState:
             state.deleted.append(sandbox.id)
             state.sandboxes.pop(sandbox.id, None)
 
+    class _RootClient:
+        """Fake SDK 2.x ``daytona.Daytona``, whose ``v0`` is the v0-platform client."""
+
+        def __init__(self) -> None:
+            self.v0 = _Client()
+
+    fake_v0 = types.ModuleType("daytona.v0")
+    fake_v0.Sandbox = _FakeSandbox  # type: ignore[attr-defined]
+    fake_v0.CreateSandboxFromImageParams = _ImageParams  # type: ignore[attr-defined]
+    fake_v0.CreateSandboxFromSnapshotParams = _SnapshotParams  # type: ignore[attr-defined]
+    fake_v0.Resources = _FakeResources  # type: ignore[attr-defined]
+    fake_v0.DaytonaError = _FakeDaytonaError  # type: ignore[attr-defined]
+    fake_v0.DaytonaNotFoundError = _FakeNotFoundError  # type: ignore[attr-defined]
+    fake_v0.DaytonaConflictError = _FakeConflictError  # type: ignore[attr-defined]
+    fake_v0.SandboxState = _FakeSandboxState  # type: ignore[attr-defined]
     fake = types.ModuleType("daytona")
-    fake.Daytona = _Client  # type: ignore[attr-defined]
-    fake.CreateSandboxFromImageParams = _ImageParams  # type: ignore[attr-defined]
-    fake.CreateSandboxFromSnapshotParams = _SnapshotParams  # type: ignore[attr-defined]
-    fake.Resources = _FakeResources  # type: ignore[attr-defined]
-    fake.DaytonaError = _FakeDaytonaError  # type: ignore[attr-defined]
-    fake.DaytonaNotFoundError = _FakeNotFoundError  # type: ignore[attr-defined]
-    fake.DaytonaConflictError = _FakeConflictError  # type: ignore[attr-defined]
-    fake.SandboxState = _FakeSandboxState  # type: ignore[attr-defined]
+    fake.Daytona = _RootClient  # type: ignore[attr-defined]
+    fake.v0 = fake_v0  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "daytona", fake)
+    monkeypatch.setitem(sys.modules, "daytona.v0", fake_v0)
     return state
 
 
@@ -1012,6 +1022,73 @@ def test_launcher_reuses_one_client(fake_daytona: _FakeDaytonaState) -> None:
     launcher.provision("a")
     launcher.provision("b")
     assert fake_daytona.client_count == 1
+
+
+@pytest.mark.parametrize(
+    ("api_url", "legacy_url", "refused"),
+    [
+        ("https://daytona.example.com/api", "https://app.daytona.io/api", True),
+        ("https://app.daytona.io/api/", "https://daytona.example.com/api", False),
+        (None, "https://daytona.example.com/api", True),
+        ("", "https://daytona.example.com/api", True),
+        (None, "https://app.daytona.io/api/", False),
+        (None, None, False),
+    ],
+    ids=[
+        "primary-self-hosted",
+        "primary-cloud",
+        "legacy-self-hosted",
+        "empty-primary",
+        "legacy-cloud",
+        "unset",
+    ],
+)
+def test_self_hosted_api_url_is_refused(
+    fake_daytona: _FakeDaytonaState,
+    monkeypatch: pytest.MonkeyPatch,
+    api_url: str | None,
+    legacy_url: str | None,
+    refused: bool,
+) -> None:
+    """SDK 2.x would send the API key to Daytona Cloud, so a self-hosted URL stops the launch."""
+    for name, value in (("DAYTONA_API_URL", api_url), ("DAYTONA_SERVER_URL", legacy_url)):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+    launcher = DaytonaSandboxLauncher()
+
+    if refused:
+        with pytest.raises(click.ClickException, match=r"Omnigent 0\.25"):
+            launcher.provision("a")
+        assert fake_daytona.client_count == 0
+    else:
+        assert launcher.provision("a") == "dt-new-1"
+
+
+@pytest.mark.parametrize(
+    "v0_installed", [False, True], ids=["sdk-0.x", "sdk-2.x-without-v0-extra"]
+)
+def test_missing_v0_namespace_gives_install_hint(
+    fake_daytona: _FakeDaytonaState, monkeypatch: pytest.MonkeyPatch, v0_installed: bool
+) -> None:
+    """SDK 0.x has no ``daytona.v0``; SDK 2.x without the extra fails on first use."""
+    import types
+
+    if v0_installed:
+        unusable = types.ModuleType("daytona.v0")
+
+        def _missing_extra(name: str) -> object:
+            raise ImportError(f'The v0 namespace needs the "v0-sdk" extra ({name})')
+
+        unusable.__getattr__ = _missing_extra  # type: ignore[method-assign]
+        monkeypatch.setitem(sys.modules, "daytona.v0", unusable)
+    else:
+        monkeypatch.setitem(sys.modules, "daytona.v0", None)
+
+    with pytest.raises(click.ClickException, match=r"omnigent\[daytona\]"):
+        DaytonaSandboxLauncher().provision("a")
+    assert fake_daytona.create_calls == []
 
 
 # ── run ─────────────────────────────────────────────────────

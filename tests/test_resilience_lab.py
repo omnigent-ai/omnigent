@@ -187,7 +187,6 @@ def test_host_startup_waits_for_rpc_when_online_row_precedes_tunnel(
                 monkeypatch.setattr("tests.e2e.resilience.lab.lab._STARTUP_TIMEOUT_S", 1.0)
             start_host = lab._start_host
         else:
-            monkeypatch.setattr("tests._helpers.server_runner.find_free_port", lambda: 1)
             stack = ServerRunner(
                 tmp_path / "stack",
                 resources,

@@ -571,8 +571,12 @@ async def _run(
     stdout_sink: Callable[[bytes], None] | None = None,
     literal_pathspecs: bool = True,
     store_environment: Mapping[str, str] | None = None,
+    configuration: Sequence[str] = (),
 ) -> GitOutput:
-    """Start one Git child once ``slots`` allow it, and clean up its process group."""
+    """Start one Git child once ``slots`` allow it, and clean up its process group.
+
+    :param configuration: ``name=value`` settings after the fixed ones, for this call only.
+    """
     if deadline.expired():
         raise GitError(GitProblem.TIMEOUT)
     async with contextlib.AsyncExitStack() as held:
@@ -584,7 +588,7 @@ async def _run(
         except TimeoutError:
             raise GitError(GitProblem.TIMEOUT) from None
         argv = ["git"]
-        for setting in _FIXED_CONFIGURATION:
+        for setting in (*_FIXED_CONFIGURATION, *configuration):
             argv += ["-c", setting]
         argv += arguments
         try:
@@ -875,6 +879,7 @@ class GitRepository:
         allow_partial: bool = False,
         stdout_sink: Callable[[bytes], None] | None = None,
         background: bool = False,
+        configuration: Sequence[str] = (),
     ) -> GitOutput:
         """Run a command on this repository and return its output whatever its exit status.
 
@@ -884,6 +889,7 @@ class GitRepository:
             so a large listing is never held whole; ``stdout`` is then empty.
         :param background: A long call no request waits on, run in the host's background
             slots instead of the ones requests share.
+        :param configuration: ``name=value`` settings for this call, after the fixed ones.
         """
         assert self._slots is not None
         subcommand, *rest = arguments
@@ -907,6 +913,7 @@ class GitRepository:
             stdout_sink=stdout_sink,
             literal_pathspecs=subcommand not in _MAGIC_PATHSPEC_SUBCOMMANDS,
             store_environment=self.store_environment or None,
+            configuration=configuration,
         )
 
 

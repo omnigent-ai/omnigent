@@ -136,6 +136,19 @@ def configure(
         _active_child_counts.clear()
 
 
+def records_recovery_turns(store: ConversationStore) -> bool:
+    """
+    Whether :func:`record_recovery_turn` can record anything into *store*.
+
+    Reads only configuration, so a caller on the event loop can skip the worker hop.
+
+    :param store: The store the caller would record into.
+    :returns: ``True`` when a recovery integration is configured for *store*.
+    """
+    recoverer = _host_session_recoverer
+    return recoverer is not None and recoverer.store is store and store.supports_session_recovery
+
+
 def record_recovery_turn(
     store: ConversationStore,
     session_id: str,

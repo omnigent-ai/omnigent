@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 import random
 import time
@@ -87,8 +88,115 @@ def jittered_retry_delay(
     return delay + random.uniform(0.0, min(backoff, max_delay - delay))
 
 
+def retry_wait_seconds(
+    response: httpx.Response | None,
+    *,
+    backoff: float,
+    max_hint: float = 120.0,
+    hint_jitter: float = 0.2,
+) -> float:
+    """Return a jittered wait before retrying a failed request, for loops that never give up.
+
+    The wait is half to all of *backoff*, so a capped schedule keeps its jitter at the
+    cap. A ``Retry-After`` on *response* is a floor: capped at *max_hint* and spread over
+    the following *hint_jitter* fraction so clients told the same hint don't return
+    together. A repeated short hint still lets the caller's backoff grow.
+
+    :param response: The failed response, or ``None`` for a transport failure.
+    :param backoff: The caller's current backoff step in seconds, e.g. ``4.0``.
+    :param max_hint: Longest server hint honored, in seconds.
+    :param hint_jitter: Fraction of the hint added at most, e.g. ``0.2``.
+    :returns: Seconds to wait.
+    """
+    wait = backoff * (1 + random.random()) / 2
+    hint = _retry_after_seconds(response) if response is not None else None
+    if hint is not None:
+        wait = max(wait, min(hint, max_hint) * (1 + random.random() * hint_jitter))
+    return wait
+
+
+async def wait_out_rate_limits(
+    send: Callable[[], Awaitable[httpx.Response]],
+    *,
+    budget_s: float = 60.0,
+    base_s: float = 1.0,
+    max_s: float = 60.0,
+) -> httpx.Response:
+    """Send a request, sending it again after each 429 until *budget_s* runs out.
+
+    Each wait comes from :func:`retry_wait_seconds`: ``Retry-After`` is a floor and the
+    jittered backoff doubles from *base_s* to *max_s*, so a repeated short hint still
+    spaces the sends out. A backoff that would end past the budget is cut short, so a
+    last send goes out as the budget ends; a ``Retry-After`` past it stops at once.
+
+    :param send: Builds and sends one attempt, e.g. ``lambda: client.get(path)``.
+    :param budget_s: Seconds to keep trying, counted from the first send, e.g. ``60.0``.
+    :param base_s: First backoff step in seconds, e.g. ``1.0``.
+    :param max_s: Largest backoff step in seconds, e.g. ``60.0``.
+    :returns: The first response that isn't a 429, or the last 429.
+    """
+    deadline = _clock() + budget_s
+    backoff = base_s
+    last_send = False
+    while (response := await send()).status_code == 429 and not last_send:
+        remaining = deadline - _clock()
+        if (_retry_after_seconds(response) or 0.0) > remaining:
+            break
+        wait = retry_wait_seconds(response, backoff=backoff, max_hint=remaining)
+        if wait >= remaining:
+            wait, last_send = remaining, True
+        backoff = min(backoff * 2, max_s)
+        await response.aclose()
+        await _sleep(wait)
+    return response
+
+
+class RateLimitGate:
+    """Hold back every request from one client while a rate limit lasts.
+
+    Each 429 the client receives sets a wait with :func:`retry_wait_seconds`. Its
+    backoff doubles from *base_s* up to *max_s* on every consecutive 429, whichever
+    request received it, so new requests don't restart the backoff at its fastest
+    step. Only a successful request resets it.
+
+    :param base_s: First backoff step in seconds, e.g. ``1.0``.
+    :param max_s: Largest backoff step in seconds, e.g. ``60.0``.
+    """
+
+    def __init__(self, *, base_s: float = 1.0, max_s: float = 60.0) -> None:
+        self._base_s = base_s
+        self._max_s = max_s
+        self._strikes = 0
+        self._until = 0.0
+
+    def remaining_s(self) -> float:
+        """Return how many seconds requests must still wait, or ``0.0``."""
+        return max(0.0, self._until - _clock())
+
+    def record_rate_limit(self, response: httpx.Response) -> float:
+        """Record a 429 *response*; return the wait it set for every request."""
+        backoff = min(self._base_s * 2 ** min(self._strikes, 32), self._max_s)
+        self._strikes += 1
+        wait = retry_wait_seconds(response, backoff=backoff)
+        self._until = max(self._until, _clock() + wait)
+        return wait
+
+    def reset(self) -> None:
+        """Restart the backoff after a request succeeded."""
+        self._strikes = 0
+
+
 def _retry_after_seconds(response: httpx.Response) -> float | None:
-    value = response.headers.get("retry-after")
+    return parse_retry_after(response.headers.get("retry-after"))
+
+
+def parse_retry_after(value: str | None) -> float | None:
+    """Return a ``Retry-After`` header value in seconds, or ``None`` when unusable.
+
+    :param value: The header value, delta-seconds or an HTTP date, e.g. ``"3"``.
+    :returns: A positive delay, e.g. ``3.0``; ``None`` for a missing, malformed,
+        zero or past value.
+    """
     if value is None:
         return None
     try:
@@ -104,3 +212,29 @@ def _retry_after_seconds(response: httpx.Response) -> float | None:
     if not math.isfinite(delay) or delay <= 0:
         return None
     return delay
+
+
+def rate_limit_close_hint(reason: str | None) -> tuple[bool, float | None]:
+    """Return whether a 1013 close reason is a server rate limit, and its hint.
+
+    Rate-limited and shed sockets close with 1013 and a compact JSON reason, e.g.
+    ``{"code": "rate_limited", "limit": "ws_messages", "retry_after_s": 5}``. Other
+    1013 closes, such as a handshake timeout, carry plain text and are not limits.
+
+    :param reason: The close reason text, or ``None``.
+    :returns: ``(True, seconds)`` for a rate-limit payload, with ``None`` seconds
+        when it has no positive ``retry_after_s``; ``(False, None)`` otherwise.
+    """
+    try:
+        payload = json.loads(reason or "")
+    except ValueError:
+        return False, None
+    if not isinstance(payload, dict) or (
+        payload.get("code") not in ("rate_limited", "load_shed") and "retry_after_s" not in payload
+    ):
+        return False, None
+    hint = payload.get("retry_after_s")
+    if isinstance(hint, bool) or not isinstance(hint, (int, float)):
+        return True, None
+    delay = float(hint)
+    return True, (delay if math.isfinite(delay) and delay > 0 else None)
