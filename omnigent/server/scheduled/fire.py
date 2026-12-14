@@ -1756,7 +1756,28 @@ def _launch_args_approval_skipping_mode(launch_args: Sequence[str]) -> str | Non
     for needle in _APPROVAL_SKIPPING_LAUNCH_ARGS:
         if launch_args_contain(launch_args, needle):
             return " ".join(needle)
+    if _codex_effective_policy_skips_approval(options):
+        return "--ask-for-approval never"
     return None
+
+
+def _codex_effective_policy_skips_approval(options: Sequence[str]) -> bool:
+    """Whether Codex, reading *options* as it does at launch and resume, never asks.
+
+    This reuses Codex's own normalization, precedence and config decoding, so a legacy
+    Full Access profile counts too. Settings it can't read, whether conflicting or too
+    deeply nested to parse, count as skipping.
+    """
+    from omnigent.harnesses.codex_native.app_server import _codex_resume_permission_params
+    from omnigent.harnesses.codex_native.launch_args import codex_config_profile
+
+    try:
+        # A file profile's policy is only known at launch, so it can't be shown to ask.
+        if codex_config_profile(options) is not None:
+            return True
+        return dict(_codex_resume_permission_params(options)).get("approvalPolicy") == "never"
+    except (ValueError, RecursionError):
+        return True
 
 
 def launch_args_skip_approval(launch_args: Sequence[str]) -> bool:
@@ -1770,7 +1791,7 @@ def session_approval_skipping_mode(conv: Conversation) -> str | None:
     The Claude label tracks the live mode, including switches made inside the
     CLI, so it wins over the launch flags it may have replaced. Without a live
     label, check every original argument first, then permission options using
-    the equals spelling, without inferring CLI-specific parsing rules.
+    the equals spelling, then Codex's own reading of its approval policy.
     """
     claude_mode = conv.labels.get(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY)
     if claude_mode:

@@ -551,3 +551,13 @@ def test_side_chat_ancestry_preserves_project_scope(policy, source_kind, legacy)
     else:
         assert lineage is not None
         assert next(row.project_id for row in lineage if row.project_id) == "P"
+
+
+def test_a_websocket_resolves_its_agent_source_on_every_check(policy):
+    """Guards long-lived connections; missed because one HTTP request never sees a refiling."""
+    scope, sessions, _, connection, _ = policy
+    http = connection("named_unfiled")
+    websocket = HTTPConnection({**http.scope, "type": "websocket"})
+    assert scope.source(websocket) is None
+    sessions["unfiled_source"].project_id = "P"
+    assert scope.source(websocket) is not None

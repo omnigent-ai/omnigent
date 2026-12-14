@@ -496,6 +496,13 @@ async def test_with_factory_on_a_token_for_an_overflowing_runner_reaches_only_un
     seen = _listed(await client.get(_LIST, headers=token_only))
     assert alice["unfiled"] in seen
     assert alice["own_session"] not in seen
+    # Nor can it switch the sessions it does reach to a mode that skips approval.
+    skip = await client.patch(
+        f"/v1/sessions/{alice['agent'][ORCHESTRATION_SOURCE_HEADER]}",
+        headers=token_only,
+        json={"terminal_launch_args": ["--dangerously-skip-permissions"]},
+    )
+    assert skip.status_code == 400 and "skips approval" in skip.text, skip.text
 
 
 @pytest.mark.parametrize("factory", [True, False], ids=["factory_on", "factory_off"])

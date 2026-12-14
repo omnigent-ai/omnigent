@@ -2895,12 +2895,21 @@ async def test_nested_agent_starts_in_its_creators_permission_mode(
     assert worker.terminal_launch_args == expected
 
 
-@pytest.mark.parametrize("placement", ["same_host", "own-host"])
+@pytest.mark.parametrize(
+    ("placement", "filed"),
+    [
+        ("same_host", "own"),
+        ("own-host", "own"),
+        # Guards a creator filed only through its parent; missed because creators were filed.
+        ("same_host", "parent"),
+    ],
+)
 async def test_nested_agent_in_a_factory_project_refuses_its_creators_skip_mode(
     factory_client_for,  # noqa: F811
     db_uri,
     monkeypatch,
     placement,
+    filed,
 ):
     """In a Factory project a child on the creator's host can't take its approval-skipping mode."""
     from omnigent.server.routes.sessions import routes_core
@@ -2917,6 +2926,20 @@ async def test_nested_agent_in_a_factory_project_refuses_its_creators_skip_mode(
     )
     creator_row = SqlAlchemyConversationStore(db_uri).get_conversation(creator["session_id"])
     assert creator_row is not None and creator_row.project_id == project_id
+    caller_id = creator["session_id"]
+    if filed == "parent":
+        # A child session with no project of its own, on its own runner, in full-access.
+        store = SqlAlchemyConversationStore(db_uri)
+        caller_id = store.create_conversation(
+            agent_id=creator["agent_id"],
+            parent_conversation_id=caller_id,
+            host_id=creator["host_id"],
+            workspace="/tmp",
+            terminal_launch_args=PERMISSION_LAUNCH_ARGS["codex-native"]["full-access"],
+        ).id
+        SqlAlchemyPermissionStore(db_uri).grant(ALICE_EMAIL, caller_id, LEVEL_OWNER)
+        store.set_labels(caller_id, {"omnigent.codex_native.approval_mode": "full-access"})
+        client.headers.update(_bind_runner(db_uri, caller_id))
 
     async def launch(**kwargs):
         pass
@@ -2932,7 +2955,7 @@ async def test_nested_agent_in_a_factory_project_refuses_its_creators_skip_mode(
         tool_name="sys_session_create",
         arguments=json.dumps(arguments),
         server_client=client,
-        conversation_id=creator["session_id"],
+        conversation_id=caller_id,
     )
     assert "skips approval" in raw, raw
     assert "conversation_id" not in raw

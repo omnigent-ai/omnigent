@@ -5099,7 +5099,16 @@ def test_session_approval_skipping_mode(
         (["--permission-mode=bypassPermissions"], True),
         (["--permission-mode=dontAsk"], True),
         (["--ask-for-approval=never"], True),
-        (["-a", "never"], False),
+        (["-a", "never"], True),
+        # Codex's own reading: legacy Full Access, typed flags winning, and TOML comments.
+        (["-c", 'default_permissions=":danger-full-access"'], True),
+        (["-a", "never", "-c", 'approval_policy="on-request"'], True),
+        (["-c", 'approval_policy="never" # note'], True),
+        (["-a", "on-request"], False),
+        # Config too deeply nested for the parser counts as skipping, instead of raising.
+        (["-c", "network.example=" + "[" * 500 + "0" + "]" * 500], True),
+        # A file profile's policy is only known at launch, so it counts as skipping.
+        (["--profile", "open"], True),
         (["--ask-for-approval", "never", "--ask-for-approval", "on-request", "-a", "never"], True),
         (["--permission-mode=auto"], False),
         (["--append-system-prompt=--dangerously-skip-permissions"], False),

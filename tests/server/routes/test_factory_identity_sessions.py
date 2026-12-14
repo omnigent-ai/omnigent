@@ -4215,6 +4215,62 @@ APPROVAL_SKIPPING_EDITS: list[dict[str, Any]] = [
 ]
 
 
+# Codex settings that leave it never asking, as Codex itself reads them.
+CODEX_NEVER_ASK_EDITS: list[dict[str, Any]] = [
+    {"terminal_launch_args": ["-a", "never"]},
+    {"terminal_launch_args": ["-c", 'approval_policy="never"']},
+    {"terminal_launch_args": ["-c", 'default_permissions=":danger-full-access"']},
+    {"terminal_launch_args": ["-c", "network.example=" + "[" * 500 + "0" + "]" * 500]},
+    {"terminal_launch_args": ["--profile", "open"]},
+]
+
+
+# Guards an agent's skip-mode edit outside roles; missed because only roles were refused.
+@pytest.mark.parametrize("actor", ["agent", "agent-child", "person", "agent-factory-off"])
+async def test_an_agent_in_factory_never_switches_a_session_to_a_mode_that_skips_approval(
+    client_for: Any, db_uri: str, actor: str
+) -> None:
+    """An agent filed in a Factory project can't switch any session to skip approval."""
+    client = client_for("factory")
+    project_id, _ = await _project_with_identity(
+        client, db_uri, factory_on=actor != "agent-factory-off"
+    )
+    target = SqlAlchemyConversationStore(db_uri).create_conversation(
+        title="Ordinary", agent_id=IDENTITY_AGENT_ID, project_id=project_id
+    )
+    SqlAlchemyPermissionStore(db_uri).grant(ALICE, target.id, LEVEL_OWNER)
+    headers = HEADERS if actor == "person" else _agent_in(db_uri, project_id)
+    refused = actor.startswith("agent") and actor != "agent-factory-off"
+    if actor == "agent-child":
+        # Filed only through its parent, with no project of its own.
+        parent = headers[ORCHESTRATION_SOURCE_HEADER]
+        headers = _agent_in(db_uri, project_id, parent_session_id=parent)
+        SqlAlchemyConversationStore(db_uri).set_conversation_project(
+            headers[ORCHESTRATION_SOURCE_HEADER], None
+        )
+    conversations = SqlAlchemyConversationStore(db_uri)
+    for edit in [*APPROVAL_SKIPPING_EDITS, *CODEX_NEVER_ASK_EDITS]:
+        before = conversations.get_conversation(target.id)
+        response = await client.patch(f"/v1/sessions/{target.id}", json=edit, headers=headers)
+        if refused:
+            assert response.status_code == 400, (edit, response.text)
+            assert "skips approval" in response.text, (edit, response.text)
+            assert conversations.get_conversation(target.id) == before
+        else:
+            assert "skips approval" not in response.text, (edit, response.text)
+    if refused:
+        # Launch args are bounded before any check scans them.
+        oversized = ["--dangerously-skip-permissions"] * 257
+        response = await client.patch(
+            f"/v1/sessions/{target.id}", json={"terminal_launch_args": oversized}, headers=headers
+        )
+        assert response.status_code == 400 and "exceeds" in response.text, response.text
+    else:
+        # The controls still save a raw skip flag, as they do today.
+        saved = SqlAlchemyConversationStore(db_uri).get_conversation(target.id)
+        assert saved is not None and saved.labels.get(CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY) == "1"
+
+
 @pytest.mark.parametrize("native", [False, True])
 async def test_a_role_session_never_switches_to_a_mode_that_skips_approval(
     client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, native: bool

@@ -276,6 +276,7 @@ from omnigent.server.routes._sessions.orchestration import (
     _settle_orphaned_running_rows,
     _spawn_archive_stop,
     _validate_session_model_selection,
+    agent_home_factory_active,
     ensure_runner_connected,
 )
 from omnigent.server.routes.scheduled_task_permissions import request_from_agent
@@ -4780,6 +4781,25 @@ def register_core_routes(
         if pre_write_conv is None:  # Without permissions the check reads nothing.
             pre_write_conv = await asyncio.to_thread(
                 conversation_store.get_conversation, session_id
+            )
+        # Bound the launch args before any check scans them.
+        try:
+            _validate_terminal_launch_args(body.terminal_launch_args)
+        except ValueError as exc:
+            raise OmnigentError(
+                f"invalid terminal_launch_args: {exc}", code=ErrorCode.INVALID_INPUT
+            ) from exc
+        # An agent in a Factory project never switches any session to a mode that skips
+        # approval. Its project is read only for an edit that asks for one.
+        if (
+            set_launch_args
+            and agent_scope_enabled(request)
+            and await asyncio.to_thread(_update_skips_approval, body)
+            and await asyncio.to_thread(agent_home_factory_active, request)
+        ):
+            raise OmnigentError(
+                "An agent can't switch a session to a mode that skips approval",
+                code=ErrorCode.INVALID_INPUT,
             )
         if set_launch_args:
             await _validate_factory_role_edit(

@@ -43,6 +43,8 @@ SESSION_SCOPE_LABEL_KEYS = (
     _TURN_LEVEL_CAP_LABEL,
 )
 SessionOperation = Literal["read", "change", "own"]
+# Where a request keeps its resolved agent origins.
+_SOURCE_SCOPE_KEY = "omnigent.agent_scope_source"
 
 
 @dataclass(frozen=True)
@@ -105,10 +107,13 @@ class AgentSessionScope:
             chain.append(parent)
         return chain
 
-    def filed_project(self, session_id: str) -> tuple[bool, str | None]:
-        """Return whether *session_id*'s parents resolve, and the nearest project filing it."""
+    def filed_project(self, session_id: str, *, loaded: Any = None) -> tuple[bool, str | None]:
+        """Return whether *session_id*'s parents resolve, and the nearest project filing it.
+
+        *loaded* is the session already read with its lineage labels, to skip a reread.
+        """
         cache: dict[str, Any] = {}
-        session = self._get(session_id, cache)
+        session = loaded if loaded is not None else self._get(session_id, cache)
         lineage = self._lineage(session, cache) if session is not None else None
         if lineage is None:
             return False, None
@@ -133,10 +138,22 @@ class AgentSessionScope:
     def source(
         self, connection: HTTPConnection, cache: dict[str, Any] | None = None
     ) -> AgentSource | None:
-        """Return origins; None means a human, Factory off, or verified unfiled origins."""
+        """Return origins; None means a human, Factory off, or verified unfiled origins.
+
+        An HTTP request keeps the answer, so its later checks don't resolve it again. A
+        WebSocket resolves it on every check, since its filing can change while it's open.
+        """
         if not agent_scope_enabled(connection):
             return None
-        cache = {} if cache is None else cache
+        keep = connection.scope.get("type") == "http"
+        if keep and _SOURCE_SCOPE_KEY in connection.scope:
+            return connection.scope[_SOURCE_SCOPE_KEY]
+        result = self._source(connection, {} if cache is None else cache)
+        if keep:
+            connection.scope[_SOURCE_SCOPE_KEY] = result
+        return result
+
+    def _source(self, connection: HTTPConnection, cache: dict[str, Any]) -> AgentSource | None:
         sessions = self._calling_sessions(connection, cache)
         filed: list[tuple[str, str | None]] = []
         for session in sessions:
