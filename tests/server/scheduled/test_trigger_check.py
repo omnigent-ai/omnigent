@@ -17,7 +17,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from omnigent.db.account_authority import current_account_user
-from omnigent.db.db_models import current_workspace_id, workspace_scope
+from omnigent.db.db_models import LABEL_VALUE_MAX_LEN, current_workspace_id, workspace_scope
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER
 from omnigent.server.managed_hosts import MANAGED_REPO_LABEL_KEY
 from omnigent.server.routes import sessions
@@ -46,7 +46,6 @@ from omnigent.server.scheduled.fire import (
 from omnigent.server.scheduled.schedule import continued_task_sandbox_host_id
 from omnigent.server.scheduled.trigger_check import (
     TRIGGER_CHECK_BACKSTOP_MARGIN_SECONDS,
-    TRIGGER_CHECK_LABEL_MAX_LENGTH,
     TRIGGER_CHECK_MAX_CALLS,
     TRIGGER_CHECK_MAX_HANDLED_PER_POLL,
     TRIGGER_CHECK_MAX_IN_FLIGHT,
@@ -1245,7 +1244,7 @@ def test_the_seen_label_stays_within_its_cap_and_keeps_the_first_keys() -> None:
 
     label = format_seen(stored, keys, GITHUB_FP)
 
-    assert len(label) <= TRIGGER_CHECK_LABEL_MAX_LENGTH
+    assert len(label) <= LABEL_VALUE_MAX_LEN
     hashes = label.split(" ")[4:]
     assert hashes == [item_key_hash(key) for key in keys[: len(hashes)]]
     assert len(hashes) == seen_label_room(GITHUB_FP)
@@ -2969,8 +2968,8 @@ class _ScopedAdapter:
 class _ScriptedRunner(_Runner):
     """Answers each scope's call with its own reply, and runs ``on_call`` after each call."""
 
-    def __init__(self, replies: dict, on_call=None) -> None:
-        super().__init__(schemas=[{"name": TOOL, "parameters": {}}])
+    def __init__(self, replies: dict, on_call=None, *, session_id=SESSION_ID) -> None:
+        super().__init__(schemas=[{"name": TOOL, "parameters": {}}], session_id=session_id)
         self.replies = replies
         self.on_call = on_call
 
@@ -3812,50 +3811,37 @@ async def test_a_long_safety_net_never_certifies_an_unsearched_gap(
     assert SINCE_LABEL not in saved
 
 
-def test_one_check_reads_the_agent_row_once() -> None:
-    # Admission and runtime-compatibility routing share one agent-row read inside
-    # a check's read scope. Both production consumers run here: admission reads
-    # the task's agent row, compatibility reads the conversation's — the same
-    # row, read once.
-    from omnigent.server.runtime_compatibility import (
-        agent_read_scope,
-        require_session_runtime_support,
-        scoped_agent_row,
-    )
-
+async def test_one_check_reads_the_agent_row_once(
+    store, monkeypatch, github_builtin, db_uri: str
+) -> None:
+    # Admission and runtime-compatibility routing share one agent-row read
+    # inside a check's read scope: a real check that runs both consumers hits
+    # the agent store exactly once.
+    conversation_store, conversation_id = _real_conversation(db_uri)
     reads: list[str] = []
 
-    class _Store:
+    class _CountingAgents:
         def get(self, agent_id):
             reads.append(agent_id)
             return SimpleNamespace(id=agent_id, bundle_location=None, operator_authored=False)
 
-    class _Cache:
-        def load(self, *args, **kwargs):
-            # The capabilities here need no registry or egress decision, so the
-            # load result never matters; it is reached only after the row read.
-            spec = SimpleNamespace(mcp_servers={}, sub_agents=[], os_env=None, terminals={})
-            return SimpleNamespace(spec=spec)
-
-    class _Conv:
-        agent_id = "agent-1"
-        labels: dict = {}
-
-    store, conv = _Store(), _Conv()
-    with agent_read_scope():
-        # Admission's read (through the same scoped helper the check uses) and
-        # compatibility's read name the same agent: one store hit for both.
-        scoped_agent_row(store, "agent-1")
-        require_session_runtime_support(
-            conv, capabilities=(), component="runner", agent_store=store, agent_cache=_Cache()
-        )
-    assert reads == ["agent-1"]
-    # Outside a scope each read is its own, as before.
-    scoped_agent_row(store, "agent-1")
-    require_session_runtime_support(
-        conv, capabilities=(), component="runner", agent_store=store, agent_cache=_Cache()
+    _connect(monkeypatch, _github_runner('{"total_count": 0, "items": []}', conversation_id))
+    task = _task(store, prompt=GITHUB_PROMPT, session_id=conversation_id)
+    conversation_store.set_labels(
+        conversation_id,
+        {trigger_check_accepted_key(task.id): format_accepted(GITHUB_FP, "run-a", NOW - 180, 1)},
     )
-    assert reads == ["agent-1", "agent-1", "agent-1"]
+    deps = FireDeps(
+        scheduled_task_store=store,
+        agent_store=_CountingAgents(),
+        conversation_store=conversation_store,
+        permission_store=None,
+        host_store=None,
+        host_registry=None,
+    )
+    outcome = await _build_trigger_check_real(deps)(task, NOW)
+    assert outcome is True, "the check answered nothing new"
+    assert reads == [task.agent_id], "one agent-row read for the whole check"
 
 
 async def test_an_unrecordable_result_keeps_its_search_window(
@@ -4586,29 +4572,25 @@ async def test_an_incomplete_marker_is_retried_once_per_safety_window(
     assert seen_key not in saved, "the marker was resolved"
 
 
-@pytest.mark.parametrize("missing", ["no-method", "inherited-default"])
+@pytest.mark.parametrize("missing", ["inherited-default"])
 async def test_a_store_without_conditional_writes_never_checks(
     store, monkeypatch, github_builtin, db_uri: str, missing
 ) -> None:
     # A store without the conditional write primitive cannot record a check's
     # state without racing a successor's, so its checks are inconclusive: the
-    # poll is sent, no search runs, and nothing is written. Both shapes are
-    # caught before any runner I/O: a store with no method at all, and a
-    # store that inherits the base class's raising default — the base defines
-    # one, so a plain missing-attribute check never fires for a subclass.
+    # poll is sent, no search runs, and nothing is written. The shape caught
+    # before any runner I/O is the base class's raising default — every
+    # ConversationStore subclass defines the method, so a missing-attribute
+    # check never fires for one.
     from omnigent.stores.conversation_store import ConversationStore
 
     conversation_store, conversation_id = _real_conversation(db_uri)
-    if missing == "no-method":
-        monkeypatch.delattr(type(conversation_store), "set_labels_if", raising=False)
-        target = conversation_store
-    else:
 
-        class inherited(conversation_store.__class__):
-            # The base default, un-overridden: the gate must catch it.
-            set_labels_if = ConversationStore.set_labels_if
+    class inherited(conversation_store.__class__):
+        # The base default, un-overridden: the gate must catch it.
+        set_labels_if = ConversationStore.set_labels_if
 
-        target = inherited.__new__(inherited)
+    target = inherited.__new__(inherited)
     try:
         task_id = _task(store, prompt=GITHUB_PROMPT, session_id=conversation_id).id
         # A valid window — the accepted anchor — so the decline comes from the
@@ -4742,28 +4724,54 @@ async def test_a_raising_feature_provider_means_off_for_that_call(
 
 
 async def test_acceptance_bookkeeping_failure_never_fails_the_delivered_prompt(
-    store, monkeypatch, caplog
+    store, monkeypatch, github_builtin, db_uri: str
 ) -> None:
-    # Evidence only: an error while recording an accepted poll is logged and
-    # swallowed, so the delivered prompt's run can never be marked failed by
-    # its own bookkeeping.
-    caplog.set_level(logging.WARNING)
-    task = _task(store, prompt=GITHUB_PROMPT)
-    conversations = _Conversations()
+    # Evidence only: an error while recording an accepted poll — at the store
+    # boundary the recording writes through — is logged and swallowed, so the
+    # delivered prompt's run is never marked failed by its own bookkeeping.
+    from omnigent.server.routes import sessions as route_sessions
+    from omnigent.server.scheduled.dispatch_scheduler import StartupLease
 
-    def explode(*_args, **_kwargs):
-        raise RuntimeError("bookkeeping exploded")
+    conversation_store, conversation_id = _real_conversation(db_uri)
+    task_id = _task(store, prompt=GITHUB_PROMPT, session_id=conversation_id).id
+    task = store.get(task_id)
 
-    monkeypatch.setattr(fire_mod, "_checks_enabled_for", explode)
-    await fire_mod._record_prompt_accepted(
-        _deps(conversations, task_store=store), task, conversations
-    )  # no raise
-    [warning] = [
-        record
-        for record in caplog.records
-        if record.getMessage().startswith("Trigger check acceptance bookkeeping failed")
-    ]
-    assert task.id in warning.getMessage()
+    real_write = conversation_store.set_labels_if
+
+    def exploding_write(conversation_id_, expected, updates, deletes=()):
+        if SINCE_LABEL in expected or SEEN_LABEL in expected:
+            raise RuntimeError("bookkeeping exploded")
+        return real_write(conversation_id_, expected, updates, deletes)
+
+    monkeypatch.setattr(conversation_store, "set_labels_if", exploding_write)
+    accepted = route_sessions._SessionEventDispatchResult(
+        item_id="item-1", pending_id=None, accepted=True
+    )
+    monkeypatch.setattr(
+        route_sessions, "_dispatch_session_event_to_runner", AsyncMock(return_value=accepted)
+    )
+    monkeypatch.setattr(route_sessions, "_ensure_runner_session_initialized", AsyncMock())
+    monkeypatch.setattr(fire_mod, "_agent_revision", AsyncMock(return_value=None))
+    monkeypatch.setattr(fire_mod, "_check_timer_wake", AsyncMock())
+    monkeypatch.setattr(
+        route_sessions,
+        "ensure_runner_connected",
+        AsyncMock(side_effect=lambda **kwargs: (object(), kwargs["conv"])),
+    )
+    deps = _deps(conversation_store, task_store=store)
+    deps.trigger_poll_resolver = _resolver(True)
+    run = store.claim_scheduled_run(
+        task,
+        now=task.next_run_at,
+        next_run_at=task.next_run_at + 600,
+        host_id=uuid.uuid4().hex,
+        lease_seconds=600,
+    )
+    assert run is not None
+    lease = StartupLease(store, run, now=lambda: task.next_run_at, lease_seconds=600)
+    await fire_mod.ClaimedRunExecutor(deps).fire(task, lease)
+    [delivered] = _occurrence_runs(store, task_id)
+    assert delivered.status == "succeeded", "the delivered prompt's run stands"
 
 
 async def test_a_shared_session_with_an_editor_still_checks(
@@ -4797,3 +4805,73 @@ async def test_a_shared_session_with_an_editor_still_checks(
     # The check never consulted the grants: the reserved namespaces, not a
     # permission read, carry the provenance.
     assert permissions.grant_lookups == []
+
+
+async def test_an_overflow_markers_owed_polls_survive_a_smaller_answer(
+    store, monkeypatch, db_uri: str, caplog
+) -> None:
+    # A complete multi-scope answer of forty keys records a four-poll marker:
+    # the label cannot hold them, so nothing is claimed handled. One
+    # acceptance, then a complete answer that shrinks to a single key: the
+    # marker's count, base and covered bound stay frozen — the smaller answer
+    # cannot replace a debt its polls have not earned — so the next check
+    # keeps polling, with no search at all, until all four owed polls are
+    # accepted.
+    conversation_store, conversation_id = _real_conversation(db_uri)
+    prompt = _scoped_prompt("a, b, c, d")
+    fingerprint = trigger_config_fingerprint(parse_trigger_config(prompt))
+    keys = {scope: tuple(f"{scope}#{n}" for n in range(10)) for scope in ("a", "b", "c", "d")}
+    runner = _ScriptedRunner(
+        {scope: _scope_reply(skeys) for scope, skeys in keys.items()},
+        session_id=conversation_id,
+    )
+    _connect(monkeypatch, runner)
+    register_trigger_check_adapter("fake", _ScopedAdapter())
+    task_id = _task(store, prompt=prompt, session_id=conversation_id).id
+    # The accepted poll the task's last delivered run implies: the anchor the
+    # stateless task needs, seeded explicitly.
+    conversation_store.set_labels(
+        conversation_id,
+        {
+            trigger_check_accepted_key(task_id): format_accepted(
+                fingerprint, "anchor-seed", store.get(task_id).last_run_at, 0
+            )
+        },
+    )
+    check = _build_trigger_check_real(_deps(conversation_store, task_store=store))
+    task = store.get(task_id)
+
+    def marker_state():
+        saved = conversation_store.get_conversation(
+            conversation_id, label_keys=(SEEN_LABEL,)
+        ).labels
+        return parse_seen(saved[SEEN_LABEL], fingerprint)
+
+    # The forty-key burst answers "new" and records the four-poll marker.
+    assert await check(task, NOW) is False
+    import logging as _logging
+
+    _logging.getLogger("omnigent.server.scheduled.fire").setLevel(_logging.INFO)
+    caplog.set_level(_logging.INFO)
+    marker = marker_state()
+    assert marker is not None and marker[1] == frozenset() and marker[2] == 4
+
+    # One acceptance, then the answer shrinks to a single key.
+    await _deliver_accepted_prompt(store, conversation_store, conversation_id, task_id)
+    runner.replies = {scope: _scope_reply((f"{scope}#0",)) for scope in ("a", "b", "c", "d")}
+    searches = len([c for c in runner.calls if c["method"] == "tools/call"])
+    assert await check(store.get(task_id), NOW + 120) is False
+    still = marker_state()
+    assert still == marker, "the debt, its base and its bound stay frozen"
+    assert len([c for c in runner.calls if c["method"] == "tools/call"]) == searches, (
+        "the owed polls freeze before any search"
+    )
+
+    # Three more acceptances cover the four owed polls; only then may the
+    # answer replace the marker, and its one new key polls again.
+    for _ in range(3):
+        await _deliver_accepted_prompt(store, conversation_store, conversation_id, task_id)
+    assert await check(store.get(task_id), NOW + 240) is False
+    replaced = marker_state()
+    assert replaced is not None
+    assert replaced[1] == {item_key_hash(f"{scope}#0") for scope in ("a", "b", "c", "d")}

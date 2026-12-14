@@ -90,6 +90,22 @@ def _log_safely(log: Callable[[], None]) -> None:
             _logger.exception("Could not log a scheduler event")
 
 
+def _check_inconclusive(task: ScheduledTask, reason: str) -> None:
+    """Log why a scheduler-side check decision gave no answer, so its poll is sent."""
+    _log_event(
+        _logger.info,
+        "Trigger check for task %s was inconclusive (%s); sending its prompt",
+        task.id,
+        reason,
+        extra=debug_event(
+            "scheduled_trigger_check_inconclusive",
+            task_id=task.id,
+            task_workspace_id=task.workspace_id,
+            reason=reason,
+        ),
+    )
+
+
 def _log_event(log: Callable[..., None], message: str, *args: object, **kwargs: object) -> None:
     """Log a scheduler event at its call site; a logging failure must never change scheduling."""
     try:
@@ -867,18 +883,7 @@ class PersistentTaskScheduler:
             if run is not None:
                 self._trigger_checks.pop(key, None)
                 await self._join_cancelled_check(run)
-            _log_event(
-                _logger.info,
-                "Trigger check for task %s was inconclusive (%s); sending its prompt",
-                task.id,
-                reason,
-                extra=debug_event(
-                    "scheduled_trigger_check_inconclusive",
-                    task_id=task.id,
-                    task_workspace_id=task.workspace_id,
-                    reason=reason,
-                ),
-            )
+            _check_inconclusive(task, reason)
             return "send"
         if (
             run is None
@@ -891,18 +896,7 @@ class PersistentTaskScheduler:
                 await self._join_cancelled_check(run)
             in_flight = sum(not pending.check.done() for pending in self._trigger_checks.values())
             if in_flight >= TRIGGER_CHECK_MAX_IN_FLIGHT:
-                _log_event(
-                    _logger.info,
-                    "Trigger check for task %s was inconclusive (%s); sending its prompt",
-                    task.id,
-                    "concurrency_limit",
-                    extra=debug_event(
-                        "scheduled_trigger_check_inconclusive",
-                        task_id=task.id,
-                        task_workspace_id=task.workspace_id,
-                        reason="concurrency_limit",
-                    ),
-                )
+                _check_inconclusive(task, "concurrency_limit")
                 return "send"
             check = asyncio.create_task(self._trigger_check(task, now))
             self._trigger_checks[key] = _TriggerCheckRun(
@@ -922,34 +916,12 @@ class PersistentTaskScheduler:
                 return "defer"
             self._trigger_checks.pop(key, None)
             await self._join_cancelled_check(run)
-            _log_event(
-                _logger.info,
-                "Trigger check for task %s was inconclusive (%s); sending its prompt",
-                task.id,
-                "timeout",
-                extra=debug_event(
-                    "scheduled_trigger_check_inconclusive",
-                    task_id=task.id,
-                    task_workspace_id=task.workspace_id,
-                    reason="timeout",
-                ),
-            )
+            _check_inconclusive(task, "timeout")
             return "send"
         self._trigger_checks.pop(key, None)
         if run.check.cancelled():
             # Cancelled from outside the scheduler's own handling, so the check did not answer.
-            _log_event(
-                _logger.info,
-                "Trigger check for task %s was inconclusive (%s); sending its prompt",
-                task.id,
-                "error",
-                extra=debug_event(
-                    "scheduled_trigger_check_inconclusive",
-                    task_id=task.id,
-                    task_workspace_id=task.workspace_id,
-                    reason="error",
-                ),
-            )
+            _check_inconclusive(task, "error")
             return "send"
         try:
             unchanged = run.check.result()

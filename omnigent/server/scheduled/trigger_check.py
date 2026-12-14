@@ -16,6 +16,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
+from omnigent.db.db_models import LABEL_VALUE_MAX_LEN
+
 if TYPE_CHECKING:
     from omnigent.entities import ScheduledTask
 
@@ -27,7 +29,6 @@ TRIGGER_CHECK_ACCEPTED_LABEL_PREFIX = "omnigent.trigger_check.accepted."
 # Hex characters of the task ID's SHA-256 that name its two labels.
 TRIGGER_CHECK_TASK_DIGEST_CHARS = 16
 # Label values are stored with this cap.
-TRIGGER_CHECK_LABEL_MAX_LENGTH = 256
 # Each reported key is kept as this many hex characters of its SHA-256.
 TRIGGER_CHECK_HASH_CHARS = 10
 # Characters of the trigger configuration's digest that prefix each stored label value.
@@ -44,7 +45,6 @@ TRIGGER_CHECK_OVERLAP = timedelta(seconds=300)
 # Each accepted poll covers at most ten items; larger results retain poll debt.
 TRIGGER_CHECK_MAX_HANDLED_PER_POLL = 10
 # The window with no valid check time, matching the lookback the trigger prompt names.
-TRIGGER_CHECK_LOOKBACK = timedelta(hours=1)
 # A poll is sent when the last recorded poll is at least this old, so a quiet source never stalls.
 # These are the defaults; a deployment can change them, within the bounds below.
 TRIGGER_CHECK_MAX_SKIP_SECONDS = 60 * 60
@@ -232,10 +232,10 @@ def declared_search_tools(
 
 
 def part_within_bounds(keys: Sequence[str]) -> bool:
-    """Whether one call's keys fit the central per-part bounds a check may combine.
+    """Whether one deployment adapter's part fits the per-part bounds a check reads.
 
-    The shipped adapters enforce this themselves before returning; this central bound
-    keeps the guarantee for a deployment adapter that does not.
+    The shipped adapters enforce ``result_within_bounds`` themselves; this central
+    bound keeps the record and byte guarantees for one that does not.
     """
     return (
         len(keys) <= TRIGGER_CHECK_MAX_RECORDS
@@ -454,7 +454,7 @@ def format_accepted(fingerprint: str, run_id: str, fired_at: int, count: int) ->
 def parse_accepted(value: str | None, fingerprint: str) -> tuple[str, int, int] | None:
     """The (run id, start time, acceptance count) an accepted label under
     ``fingerprint`` names, or ``None`` — another configuration's evidence is none."""
-    if not value or len(value) > TRIGGER_CHECK_LABEL_MAX_LENGTH:
+    if not value or len(value) > LABEL_VALUE_MAX_LEN:
         return None
     tokens = value.split(" ")
     if len(tokens) != 4 or tokens[0] != fingerprint:
@@ -472,7 +472,7 @@ def format_since(now: int, fingerprint: str) -> str:
 
 def parse_since(value: str | None, fingerprint: str) -> datetime | None:
     """The check time of a ``since`` label written under ``fingerprint``, else ``None``."""
-    if not value or len(value) > TRIGGER_CHECK_LABEL_MAX_LENGTH:
+    if not value or len(value) > LABEL_VALUE_MAX_LEN:
         return None
     label_fingerprint, _, stamp = value.partition(" ")
     if label_fingerprint != fingerprint:
@@ -578,7 +578,7 @@ def seen_label_room(
     label is never silently cut: a cut record would hide the keys it dropped.
     """
     prefix = _seen_prefix(fingerprint, 0, polls_needed, accepted_base, searched_from)
-    return (TRIGGER_CHECK_LABEL_MAX_LENGTH - len(prefix)) // (TRIGGER_CHECK_HASH_CHARS + 1)
+    return (LABEL_VALUE_MAX_LEN - len(prefix)) // (TRIGGER_CHECK_HASH_CHARS + 1)
 
 
 def format_seen(
@@ -602,7 +602,7 @@ def format_seen(
     label cap, keeping the first keys.
     """
     prefix = _seen_prefix(fingerprint, now, polls_needed, accepted_base, searched_from)
-    room = (TRIGGER_CHECK_LABEL_MAX_LENGTH - len(prefix)) // (TRIGGER_CHECK_HASH_CHARS + 1)
+    room = seen_label_room(fingerprint, polls_needed, accepted_base, searched_from=searched_from)
     hashes = list(dict.fromkeys(item_key_hash(key) for key in keys))[:room]
     return " ".join([prefix, *hashes])
 
@@ -616,7 +616,7 @@ def parse_seen(
     wrote the state actually searched from. A label without it carries no
     trustworthy bound: its debt cannot keep a search conservative.
     """
-    if not value or len(value) > TRIGGER_CHECK_LABEL_MAX_LENGTH:
+    if not value or len(value) > LABEL_VALUE_MAX_LEN:
         return None
     tokens = value.split(" ")
     if len(tokens) < 4 or tokens[0] != fingerprint:

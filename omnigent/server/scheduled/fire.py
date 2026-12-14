@@ -1132,21 +1132,33 @@ def _accepted_anchor(accepted_label: str | None, fingerprint: str) -> int | None
     """The start of the accepted poll the accepted label names, for this config.
 
     The label is server-written only while the task's checks were enabled, so its
-    start is positive acceptance evidence — unlike a `succeeded` run, which a
-    refused prompt also records while checks are off. Its fingerprint must match
-    the current configuration: an acceptance under an earlier scope proves
-    nothing about this one, so after an edit the check has no trustworthy
+    start is positive acceptance evidence. ``parse_accepted`` already rejects
+    another configuration's label, so after an edit the check has no trustworthy
     window until this configuration's own first accepted poll establishes one.
     """
-    if not accepted_label or len(accepted_label) > 256:
-        return None
-    tokens = accepted_label.split(" ")
-    if len(tokens) != 4:
-        return None
-    label_fingerprint, _run_id, stamp, _count = tokens
-    if label_fingerprint != fingerprint or not stamp.isdigit():
-        return None
-    return int(stamp)
+    accepted = parse_accepted(accepted_label, fingerprint)
+    return accepted[1] if accepted is not None else None
+
+
+def _outstanding_debt(seen_label: str | None, accepted_label: str | None, fingerprint: str) -> int:
+    """Polls an outstanding seen state still owes, whatever an answer holds.
+
+    Hashed debt owes one poll per ten keys the accepted polls have not covered;
+    a positive marker owes its recorded count less the acceptances since its
+    base. Zero means nothing is owed — a covered state, or none at all — and
+    the search proceeds, since its answer can still change the decision.
+    """
+    prior = parse_seen(seen_label, fingerprint)
+    if prior is None:
+        return 0
+    if prior[1]:
+        uncovered = len(prior[1] - seen_keys(seen_label, accepted_label, fingerprint))
+        return -(-uncovered // TRIGGER_CHECK_MAX_HANDLED_PER_POLL)
+    if prior[2] <= 0 or valid_seen(seen_label, accepted_label, fingerprint) is not None:
+        return 0
+    accepted = parse_accepted(accepted_label, fingerprint)
+    credited = (accepted[2] - prior[3]) if accepted is not None else 0
+    return max(prior[2] - credited, 0)
 
 
 async def _record_prompt_accepted(deps: FireDeps, task: ScheduledTask, conv: Conversation) -> None:
@@ -1250,16 +1262,6 @@ def _checks_enabled_for(deps: FireDeps, task: ScheduledTask) -> bool:
     return resolver.resolve(task, int(time.time())).check_enabled
 
 
-def _result_recordable(result: Any, handled: frozenset[str], fingerprint: str, since: Any) -> bool:
-    """Whether a new-result state can be written for this answer."""
-    if not result.complete:
-        return False
-    hashes = {item_key_hash(key) for key in result.keys}
-    if not hashes - handled:
-        return False
-    return len(hashes) <= seen_label_room(fingerprint, searched_from=int(since.timestamp()))
-
-
 async def _record_unresolved(
     deps: FireDeps,
     conversation: Any,
@@ -1271,18 +1273,7 @@ async def _record_unresolved(
     polls_needed: int,
     writes: _JoinedWrites | None = None,
 ) -> None:
-    """Mark a search whose new result could not be recorded as unresolved.
-
-    An over-capacity answer owes ``ceil(items / 10)`` accepted polls, by the same
-    per-poll rule as ordinary debt, and resolves once they are counted. An
-    incomplete page owes zero: its unreturned remainder is unknown and no
-    guessed poll count proves coverage, so it is retried at most once per
-    safety-net window from the marker's bound — this rewrite refreshes that
-    clock — until a complete answer resolves it or the trigger's configuration
-    changes. A state with
-    recorded hashes stands only while its debt is outstanding: uncovered debt is
-    left untouched, and covered state yields to a new marker.
-    """
+    """Record unresolved coverage without replacing outstanding debt."""
     _since_key, seen_key = trigger_check_label_keys(task.id)
     standing = parse_seen(labels.get(seen_key), fingerprint)
     accepted = parse_accepted(labels.get(trigger_check_accepted_key(task.id)), fingerprint)
@@ -1459,6 +1450,11 @@ async def _run_trigger_check_once(
         # No trustworthy window and no last poll to reach back to: an empty
         # answer over a shorter window could certify a gap that went unsearched.
         return _inconclusive(task, "no_window")
+    if _outstanding_debt(labels.get(seen_key), accepted_label, fingerprint) > 0:
+        # Outstanding debt — hashed keys the accepted polls have not covered,
+        # or a marker's owed polls — cannot be changed by any answer, so its
+        # poll is sent without a search.
+        return False
     runner_client = await _get_runner_client(
         conversation.id, deps.runner_router, conversation=conversation
     )
@@ -1526,22 +1522,6 @@ async def _run_trigger_check_once(
         return _inconclusive(task, "result_unknown")
     handled = seen_keys(labels.get(seen_key), accepted_label, fingerprint)
     prior = parse_seen(labels.get(seen_key), fingerprint)
-    if prior is not None and prior[1] - handled:
-        # Keep pending debt unchanged until enough matching polls are accepted;
-        # no answer may skip its poll.
-        return False
-    if (
-        prior is not None
-        and not prior[1]
-        and prior[2] != 0
-        and valid_seen(labels.get(seen_key), accepted_label, fingerprint) is None
-        and not _result_recordable(result, handled, fingerprint, since)
-    ):
-        # An over-capacity marker owes known polls: no answer may skip until
-        # they are counted, and only a recordable answer replaces it. An
-        # incomplete marker (zero debt) is exempt: its retry falls through to
-        # refresh the marker's clock or resolve it, never to skip.
-        return False
     if decide_check(result, handled) == "nothing_new":
         if not _live_check_enabled(resolver, task, now):
             return _inconclusive(task, "disabled")
@@ -1609,24 +1589,21 @@ async def _run_trigger_check_once(
     # so a later search cannot start after items the debt still holds. The
     # write is conditional: a successor that changed the state in the
     # meantime keeps its own, and this poll still goes out.
-    try:
-        await writes.run(
-            deps.conversation_store.set_labels_if,
-            conversation.id,
-            _check_state_expected(task, labels),
-            {
-                seen_key: format_seen(
-                    now,
-                    result.keys,
-                    fingerprint,
-                    polls_needed=polls_needed,
-                    accepted_base=accepted_base,
-                    searched_from=int(since.timestamp()),
-                )
-            },
-        )
-    except NotImplementedError:
-        return _inconclusive(task, "no_conditional_label_write")
+    await writes.run(
+        deps.conversation_store.set_labels_if,
+        conversation.id,
+        _check_state_expected(task, labels),
+        {
+            seen_key: format_seen(
+                now,
+                result.keys,
+                fingerprint,
+                polls_needed=polls_needed,
+                accepted_base=accepted_base,
+                searched_from=int(since.timestamp()),
+            )
+        },
+    )
     return False
 
 
