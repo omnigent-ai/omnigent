@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+
 import httpx
 import pytest
 
@@ -62,7 +64,7 @@ def test_creation_stage_records_failed_work(monkeypatch: pytest.MonkeyPatch) -> 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["success", "invalid", "managed_failure", "child_failure"])
 async def test_creation_request_correlation_and_classification(
-    client: httpx.AsyncClient, outcome: str
+    client: httpx.AsyncClient, outcome: str, caplog: pytest.LogCaptureFixture
 ) -> None:
     agent = await create_test_agent(client, name="logging-test")
     agent_id = agent["id"]
@@ -74,10 +76,26 @@ async def test_creation_request_correlation_and_classification(
     elif outcome == "invalid":
         body = {"agent_id": 42}
 
-    with capture_debug_rows("server") as rows:
+    with (
+        capture_debug_rows("server") as rows,
+        caplog.at_level(logging.INFO, logger="omnigent.server.app"),
+    ):
         response = await client.post("/v1/sessions", json=body)
         # Reads and unrelated requests must not grow the creation denominator.
         await client.get("/v1/sessions")
+
+    completion_records = [
+        record
+        for record in caplog.records
+        if record.getMessage() == "Session creation request finished"
+    ]
+    expected_level = {
+        "success": logging.INFO,
+        "invalid": logging.WARNING,
+        "managed_failure": logging.WARNING,
+        "child_failure": logging.WARNING,
+    }[outcome]
+    assert [record.levelno for record in completion_records] == [expected_level]
 
     starts = [row for row in rows if row["event_name"] == "session_creation_started"]
     ends = [
