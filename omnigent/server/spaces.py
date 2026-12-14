@@ -484,6 +484,58 @@ def _limit(request: Request, default: int) -> int:
 # Timing assumptions, all asserted or documented: the write deadline is shorter than the owner's
 # grace (checked when the router is built), and a flag change reaches every process within the
 # warm-up and the drain, which are each at least five minutes.
+# Changes applied per event-loop callback: a rebalance's backlog is applied a batch at a time.
+SPACE_OWNERSHIP_CHANGES_PER_CALLBACK = 64
+
+
+class _OwnershipInbox:
+    """Ownership changes posted from any thread, applied on the event loop in bounded batches.
+
+    A space keeps only its latest unapplied ownership change; catch-up reports keep their order.
+    Dict and deque stores are atomic, so posting takes no lock.
+    """
+
+    def __init__(self) -> None:
+        self._latest: dict[str, tuple[Any, ...]] = {}
+        self._reports: collections.deque[tuple[Any, ...]] = collections.deque()
+        self._wake_scheduled = False
+
+    def post(self, change: tuple[Any, ...]) -> bool:
+        """Queue *change*. Returns whether the caller must schedule a drain: one is scheduled at
+        a time, however many changes arrive meanwhile."""
+        if change[0] == "caught_up":
+            self._reports.append(change)
+        else:
+            self._latest[change[1]] = change
+        if self._wake_scheduled:
+            return False
+        self._wake_scheduled = True
+        return True
+
+    def take(self, space_id: str) -> tuple[Any, ...] | None:
+        """The space's pending ownership change, for a request about to be admitted for it."""
+        return self._latest.pop(space_id, None)
+
+    def take_batch(self, limit: int) -> list[tuple[Any, ...]]:
+        """Up to *limit* changes: ownership changes oldest first, then catch-up reports.
+
+        Clears the wake flag first, so a change posted while the batch is applied schedules
+        (or finds) the next drain.
+        """
+        self._wake_scheduled = False
+        batch = [self._latest.pop(key) for key in list(itertools.islice(self._latest, limit))]
+        while len(batch) < limit and self._reports:
+            batch.append(self._reports.popleft())
+        return batch
+
+    def pending(self) -> bool:
+        return bool(self._latest) or bool(self._reports)
+
+    def reschedule(self) -> None:
+        """Mark the next drain as scheduled: the caller schedules it."""
+        self._wake_scheduled = True
+
+
 SPACE_OWNER_GRACE_SECONDS = 45.0
 # How long the feature must have been on in this process before its cache is filled or served:
 # longer than the time for a flag change to reach every process.
@@ -571,11 +623,7 @@ def create_spaces_router(
     held_generation: dict[str, int] = {}
     catching_up: dict[str, int] = {}
     generations = itertools.count(1)
-    # The latest unapplied ownership change of each space: a burst of notifications for one space
-    # keeps only its last, so the backlog is bounded by the number of spaces.
-    pending_ownership: dict[str, tuple[Any, ...]] = {}
-    # Catch-up reports, at most one per reserved catch-up.
-    pending_reports: collections.deque[tuple[Any, ...]] = collections.deque()
+    inbox = _OwnershipInbox()
     loop_box: list[asyncio.AbstractEventLoop | None] = [None]
     clock = time.monotonic
     # Spaces with an uncached request in flight. Only the event loop reads or changes this count.
@@ -737,9 +785,12 @@ def create_spaces_router(
         )
 
     def _owner_gate(request: Request, space_id: str | None) -> _OwnerDecision:
-        if loop_box[0] is None:
-            loop_box[0] = asyncio.get_running_loop()
-        _apply_pending()  # the changes queued before this request are visible to it
+        _bind_loop()
+        if space_id is not None:
+            # This space's queued change is visible to the request; the rest drain in batches.
+            change = inbox.take(space_id)
+            if change is not None:
+                _apply(change)
         enabled = space_owner_cache_enabled(request.app.state)
         decision = _decide(enabled, space_id)
         # Decided once here: a later flag change must not unfence an admitted write.
@@ -754,29 +805,38 @@ def create_spaces_router(
             return replace(decision, track=_track_uncached)
         return decision
 
-    def _post(change: tuple[Any, ...]) -> None:
-        """Queue an acquisition change for the event loop. Safe from any thread: a dict store and a
-        deque append are atomic. The wake-up is skipped while no loop is known (the next request
-        applies the change)."""
-        if change[0] == "caught_up":
-            pending_reports.append(change)
-        else:
-            pending_ownership[change[1]] = change
-        loop = loop_box[0]
-        if loop is not None:
-            with contextlib.suppress(RuntimeError):  # the loop is closed: nothing reads the state
-                loop.call_soon_threadsafe(_apply_pending)
+    def _bind_loop() -> None:
+        """Record the serving loop at its first request, and drain anything queued before it."""
+        if loop_box[0] is None:
+            loop_box[0] = asyncio.get_running_loop()
+            if inbox.pending():
+                inbox.reschedule()
+                loop_box[0].call_soon(_drain)
 
-    def _apply_pending() -> None:
-        """Apply the queued changes. Runs on the event loop only.
+    def _post(change: tuple[Any, ...]) -> None:
+        """Queue an acquisition change for the event loop. Safe from any thread. The wake-up is
+        skipped while no loop is known; the first request schedules the drain."""
+        if not inbox.post(change):
+            return
+        loop = loop_box[0]
+        if loop is None:
+            inbox.reschedule()  # nothing to wake yet: the first request drains
+            return
+        with contextlib.suppress(RuntimeError):  # the loop is closed: nothing reads the state
+            loop.call_soon_threadsafe(_drain)
+
+    def _drain() -> None:
+        """Apply one bounded batch of queued changes on the event loop, and schedule the next
+        batch while any remain.
 
         Ownership changes go first. A catch-up report applied after a later ownership change only
         finds its acquisition gone, and its request falls back to an uncached, tracked one.
         """
-        while pending_ownership:
-            _apply(pending_ownership.popitem()[1])
-        while pending_reports:
-            _apply(pending_reports.popleft())
+        for change in inbox.take_batch(SPACE_OWNERSHIP_CHANGES_PER_CALLBACK):
+            _apply(change)
+        if inbox.pending():
+            inbox.reschedule()
+            asyncio.get_running_loop().call_soon(_drain)
 
     def _apply(change: tuple[Any, ...]) -> None:
         kind = change[0]

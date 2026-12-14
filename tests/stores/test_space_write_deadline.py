@@ -3,6 +3,7 @@ ownership has moved."""
 
 from __future__ import annotations
 
+import contextlib
 import os
 import threading
 from pathlib import Path
@@ -48,47 +49,30 @@ def test_a_create_is_refused_only_past_its_deadline_or_without_confirmed_ownersh
     assert list((tmp_path / "tmp").iterdir()) == []
 
 
-def test_a_rename_past_its_deadline_leaves_the_metadata_alone_for_every_replica(
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    ("seconds", "owned", "refused", "name"),
+    [
+        (-1.0, None, True, "Board"),
+        (60.0, False, True, "Board"),
+        (60.0, True, False, "Renamed"),
+    ],
+    ids=["past-its-deadline", "ownership-moved", "inside-its-deadline"],
+)
+def test_a_rename_under_a_fence_is_seen_by_every_replica_only_when_it_may_commit(
+    tmp_path: Path, seconds: float, owned: bool | None, refused: bool, name: str
 ) -> None:
-    from omnigent.stores.space_store.local import LocalSpaceStore
-
     former_owner = LocalSpaceStore(str(tmp_path / "spaces"))
     new_owner = LocalSpaceStore(str(tmp_path / "spaces"))
     space = former_owner.create("alice@example.com", "Board")
+    still_owned = None if owned is None else (lambda: owned)
 
-    with pytest.raises(WriteDeadlineExceeded), write_fence(-1.0):
+    with contextlib.ExitStack() as stack:
+        if refused:
+            stack.enter_context(pytest.raises(WriteDeadlineExceeded))
+        stack.enter_context(write_fence(seconds, still_owned))
         former_owner.rename(space.id, "Renamed")
 
-    assert new_owner.get(space.id).name == "Board"
-
-
-def test_a_rename_after_ownership_moved_leaves_the_metadata_alone_for_every_replica(
-    tmp_path: Path,
-) -> None:
-    from omnigent.stores.space_store.local import LocalSpaceStore
-
-    former_owner = LocalSpaceStore(str(tmp_path / "spaces"))
-    new_owner = LocalSpaceStore(str(tmp_path / "spaces"))
-    space = former_owner.create("alice@example.com", "Board")
-
-    with pytest.raises(WriteDeadlineExceeded), write_fence(60.0, lambda: False):
-        former_owner.rename(space.id, "Renamed")
-
-    assert new_owner.get(space.id).name == "Board"
-
-
-def test_a_rename_inside_its_deadline_is_seen_by_the_new_owner(tmp_path: Path) -> None:
-    from omnigent.stores.space_store.local import LocalSpaceStore
-
-    former_owner = LocalSpaceStore(str(tmp_path / "spaces"))
-    new_owner = LocalSpaceStore(str(tmp_path / "spaces"))
-    space = former_owner.create("alice@example.com", "Board")
-
-    with write_fence(60.0, lambda: True):
-        former_owner.rename(space.id, "Renamed")
-
-    assert new_owner.get(space.id).name == "Renamed"
+    assert new_owner.get(space.id).name == name
 
 
 def _slow_filesystem_while_staging(monkeypatch: pytest.MonkeyPatch) -> list[float]:

@@ -29,6 +29,7 @@ from omnigent.spaces.ownership import SpaceOwnership
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.space_store.cache import SpaceCache
 from omnigent.stores.space_store.local import LocalSpaceStore
+from tests._helpers.statements import is_write_statement, recorded_statements
 from tests.server.routes.test_spaces_routes import ALICE, BOB, _app, _as, _published, _rpc
 from tests.spaces.grant_store import SpaceGrantStore
 
@@ -122,6 +123,8 @@ async def owned_client(stores: SimpleNamespace, tmp_path: Path):
 async def test_the_owner_cache_adds_a_routing_key_to_space_responses(
     owned_client: httpx.AsyncClient,
 ) -> None:
+    info = (await owned_client.get("/v1/info", headers=_as(ALICE))).json()
+    assert info["space_routing_key"] is True
     space = await _published(owned_client)
     base = f"/v1/spaces/{space['id']}"
 
@@ -143,6 +146,8 @@ REFUSAL_GRID = [
     pytest.param(None, "rpc-create", 503, "ownership_unknown", id="unknown-rpc-write"),
     pytest.param(None, "metadata", 200, None, id="unknown-metadata-read"),
     pytest.param(True, "rpc-create", 200, None, id="owned-rpc-write"),
+    pytest.param(None, "rename", 503, "ownership_unknown", id="unknown-metadata-write"),
+    pytest.param(True, "rename", 200, None, id="owned-metadata-write"),
 ]
 
 
@@ -171,12 +176,21 @@ async def test_each_request_kind_meets_its_ownership_answer_with_its_refusal(
             response = await client.post(
                 f"/v1/spaces/{space['id']}/rpc", json=_rpc(space, "list"), headers=_as(ALICE)
             )
+        elif kind == "rename":
+            response = await client.patch(
+                f"/v1/spaces/{space['id']}", json={"name": "Renamed"}, headers=_as(ALICE)
+            )
         else:
             response = await client.post(
                 f"/v1/spaces/{space['id']}/rpc",
                 json=_rpc(space, "create", value={"title": "Ship"}, operation_id="c1"),
                 headers=_as(ALICE),
             )
+        if kind == "rename":
+            # The refused rename left the stored name alone; the owned one persisted.
+            owner.answer = True
+            stored = await client.get(f"/v1/spaces/{space['id']}", headers=_as(ALICE))
+            assert stored.json()["name"] == ("Renamed" if status == 200 else space["name"])
         if kind == "rpc-create" and status == 200:
             # An owned write is persisted: the value it wrote reads back.
             readback = await client.post(
@@ -250,10 +264,25 @@ async def test_the_off_path_makes_no_ownership_call(
         assert replaced.status_code == 200, replaced.text
         opened.clear()
         scanned.clear()
-        readback = await client.post(
-            base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
-        )
-        listed = await client.post(base, json=_rpc(space, "list"), headers=_as(ALICE))
+        with recorded_statements(stores.db_uri) as off_statements:
+            readback = await client.post(
+                base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
+            )
+            listed = await client.post(base, json=_rpc(space, "list"), headers=_as(ALICE))
+
+    # The same reads with the owner cache on and warm run the same database statements: the cache
+    # changes where space files are read, not the permission checks each request makes.
+    cached_app = _app(stores, tmp_path / "cached", features="spaces,space_owner_cache")
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=cached_app), base_url="http://test"
+    ) as cached:
+        await cached.post(base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE))
+        await cached.post(base, json=_rpc(space, "list"), headers=_as(ALICE))  # warm
+        with recorded_statements(stores.db_uri) as on_statements:
+            await cached.post(base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE))
+            await cached.post(base, json=_rpc(space, "list"), headers=_as(ALICE))
+    assert not any(is_write_statement(statement) for statement in off_statements)
+    assert len(on_statements) == len(off_statements), (on_statements, off_statements)
 
     assert readback.json()["result"]["value"] == {"title": "v2"}
     assert "routing_key" not in readback.json()
@@ -379,7 +408,7 @@ async def test_a_newly_acquired_space_is_served_uncached_until_its_grace_period_
         assert after.json()["result"]["value"] == {"title": "v2"}
 
 
-async def test_a_burst_of_ownership_notifications_is_applied_as_its_last_one(
+async def test_a_burst_of_ownership_notifications_is_applied_as_each_spaces_last_one(
     stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # A provider can notify many times before the next request; only the last change per space
@@ -408,6 +437,9 @@ async def test_a_burst_of_ownership_notifications_is_applied_as_its_last_one(
         record = created.json()["result"]
 
         def burst() -> None:
+            # A rebalance: thousands of other spaces change hands around this one.
+            for index in range(5000):
+                owner.notify_acquired(f"{index:032x}")
             for _ in range(1000):
                 owner.notify_lost(space["id"])
                 owner.notify_acquired(space["id"])
@@ -747,32 +779,14 @@ async def test_the_event_loop_keeps_running_while_acquisition_work_waits_on_the_
     # The owner cache's lock is held by another thread, and an acquisition notified for a space
     # waits on it. A request for another space passes the gate on the event loop. The loop must
     # keep running meanwhile: it must not take a lock that a worker thread holds.
-    created: list[SpaceCache] = []
-    real_init = SpaceCache.__init__
-
-    def recording_init(self, *args, **keywords):  # type: ignore[no-untyped-def]
-        real_init(self, *args, **keywords)
-        created.append(self)
-
-    monkeypatch.setattr(SpaceCache, "__init__", recording_init)
+    created = _record_owner_caches(monkeypatch)
     owner = _Ownership(True)
     app = _app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
         space = await _published(client)
-        cache = created[-1]  # the one this app's router built
-        held = threading.Event()
-        release = threading.Event()
-
-        def hold_cache_lock() -> None:
-            with cache._lock:
-                held.set()
-                release.wait(5)  # bounded: a loop blocked on the lock still gets it back
-
-        holder = threading.Thread(target=hold_cache_lock)
-        holder.start()
-        assert held.wait(10)
+        holder, release = _hold_lock(created[-1])  # the cache this app's router built
         notifier = threading.Thread(
             target=lambda: (owner.notify_lost(space["id"]), owner.notify_acquired(space["id"]))
         )

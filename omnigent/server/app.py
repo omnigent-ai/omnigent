@@ -5072,10 +5072,10 @@ def create_app(
                 "space_shared_listing": getattr(app.state, "space_access", None) is None
                 or app.state.space_access.lists_shared,
                 "space_drafts": bool(app.state.spaces_available()),
-                # Something can reach the viewer as shared: grants in the permission store, or
-                # a deployment's own access rules.
                 "space_routing_key": app.state.spaces_available()
                 and app.state.feature_flags.enabled(Feature.SPACE_OWNER_CACHE),
+                # Something can reach the viewer as shared: grants in the permission store, or
+                # a deployment's own access rules.
                 "space_shared_list": app.state.spaces_available()
                 and (
                     stores_space_grants(permission_store)
