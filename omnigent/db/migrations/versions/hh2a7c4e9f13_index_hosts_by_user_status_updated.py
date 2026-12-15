@@ -16,7 +16,8 @@ index and rebuilds one a failed build left invalid. The downgrade drops only the
 
 Write cost: ``updated_at`` is in the key, so each host heartbeat (one per connected host
 every ``PING_INTERVAL_S``, 30 s) also moves that host's entry in this index, as connect and
-disconnect writes do.
+disconnect writes do. On PostgreSQL those updates are no longer HOT, so each one also adds
+an entry to every other index on ``hosts``.
 """
 
 import sqlalchemy as sa
