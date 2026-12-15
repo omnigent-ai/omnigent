@@ -98,5 +98,5 @@ describe("Sidebar row renders on a session update", () => {
       pointerType: "mouse",
     });
     expect(screen.getByTestId("session-actions-panel")).toBeInTheDocument();
-  }, 20_000);
+  });
 });
