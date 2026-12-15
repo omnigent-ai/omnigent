@@ -444,6 +444,25 @@ describe("SpacePushHub", () => {
     expect(opened).toHaveLength(1);
   });
 
+  it("waits on a replaced revision without refusing the space, and reconnects for the new one", async () => {
+    const log = listenerLog();
+    hub.subscribe("app-1", { revisionId: "r1", hidden: false }, log.listener);
+    lastSocket().open();
+    lastSocket().receive({ type: "snapshot", collections: {} });
+    lastSocket().drop(4412);
+
+    expect(log.live.at(-1)).toBe(false);
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(opened).toHaveLength(1);
+    // Another frame of the old revision opens nothing; a frame of the new one does.
+    hub.subscribe("app-1", { revisionId: "r1", hidden: false }, listenerLog().listener);
+    expect(opened).toHaveLength(1);
+    hub.subscribe("app-1", { revisionId: "r2", hidden: false }, listenerLog().listener);
+    expect(opened).toHaveLength(2);
+    lastSocket().open();
+    expect(lastSocket().subscribes().at(-1)).toMatchObject({ revision_id: "r2" });
+  });
+
   it("ends push on a revoked frame, passing a resync to the frames and reconnecting nothing", async () => {
     const log = listenerLog();
     hub.subscribe("app-1", { revisionId: "r1", hidden: false }, log.listener);

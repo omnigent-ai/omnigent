@@ -40,6 +40,7 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runtime.space_data_stream import (
     CLOSE_MOVED,
+    CLOSE_REVISION_REPLACED,
     CLOSE_TOO_MANY,
     Cursor,
     HubBusy,
@@ -74,7 +75,13 @@ from omnigent.spaces.documents import StoreLimits, WriteOutcome
 from omnigent.spaces.frame_errors import ReportRateLimiter, frame_error_fields
 from omnigent.spaces.ownership import SingleProcessOwnership, SpaceOwnership
 from omnigent.spaces.progress import SessionStateReader
-from omnigent.spaces.service import SpaceError, SpaceService, SpaceViewer, canonical_bytes
+from omnigent.spaces.service import (
+    FrontendRevisionChanged,
+    SpaceError,
+    SpaceService,
+    SpaceViewer,
+    canonical_bytes,
+)
 from omnigent.spaces.telemetry import note
 from omnigent.stores import ConversationStore
 from omnigent.stores.permission_store import PermissionStore
@@ -369,6 +376,16 @@ def _parse_subscribe(message: dict[str, Any]) -> tuple[str, list[tuple[str, int]
     if sum(limit for _, limit in parsed) > SPACE_UPDATES_MAX_SNAPSHOT_ITEMS:
         raise _Close(1009)
     return revision_id, parsed
+
+
+_FRAME_ENCODER = json.JSONEncoder()
+
+
+def _encode_frame(frame: dict[str, Any]) -> str:
+    """*frame* as JSON text, through the encoder's pure-Python path, so other threads, the event
+    loop's among them, run between its chunks; the C encoder would hold the interpreter for the
+    whole frame, and a snapshot can be hundreds of kilobytes. Run off the event loop."""
+    return "".join(_FRAME_ENCODER.iterencode(frame))
 
 
 def _coalesce(
@@ -1452,8 +1469,8 @@ def create_spaces_router(
 
         Only that space's own live subscribers are checked, at most its socket cap of distinct
         viewers, so no other space is touched and an unwatched one costs nothing. The pass
-        loads the space once and checks each viewer once: one account lookup and one
-        permission check per viewer. It reads stores, so it runs off the event loop, and it
+        loads the space once, reads every watcher's account in one batch, and checks each
+        viewer once. It reads stores, so it runs off the event loop, and it
         stops between viewers once the feature is off: its sockets are closing anyway, and
         the checks would only add database work after them.
         """
@@ -1470,10 +1487,15 @@ def create_spaces_router(
             for user_id in hub.watching_users(space_id):
                 hub.revoke_user(space_id, user_id)
             return
-        # One registration read per user for the pass: the owner's is read once, not once per
-        # viewer. Each pass starts afresh, so it sees access as it is now.
+        # The pass reads every watcher's registration, and the owner's, in one statement; each
+        # pass starts afresh, so it sees access as it is now. A batch that fails leaves each check
+        # to read its own, failing closed.
         with one_registration_read():
-            for user_id in hub.watching_users(space_id):
+            watching = hub.watching_users(space_id)
+            if permission_store is not None and watching:
+                with contextlib.suppress(Exception):
+                    account_registrations(permission_store, [*watching, space.owner_id])
+            for user_id in watching:
                 if not still_enabled():
                     # The feature went off while the pass ran: its sockets are closed or
                     # closing, so the remaining checks are only database work.
@@ -2366,8 +2388,9 @@ def create_spaces_router(
         cache: SpaceCache | None,
         *,
         feature_on: Callable[[], bool],
-    ) -> tuple[dict[str, Any], Cursor]:
-        """The first records of each collection as ``{id, version}``, and the cursor they reflect.
+    ) -> tuple[Cursor, str]:
+        """The snapshot frame of the first records of each collection as ``{id, version}``,
+        encoded, and the cursor it reflects. Sockets that share a load share its encoded frame.
 
         The cursor is taken before the records are read, so every change at or below it is in
         them. Concurrent subscribes with the same set share one read and its cursor, so a
@@ -2415,6 +2438,8 @@ def create_spaces_router(
                 return False
             try:
                 service.require_data_read(app_id, revision_id)
+            except FrontendRevisionChanged:
+                raise  # the subscriber asks again under the published revision
             except (NotFound, SpaceError, Conflict):
                 return False
             return True
@@ -2447,7 +2472,7 @@ def create_spaces_router(
                 # Every logged space is watched: this process cannot take another socket.
                 raise _Close(CLOSE_TOO_MANY) from None
 
-        async def load() -> tuple[dict[str, Any], Cursor]:
+        async def load() -> tuple[Cursor, str]:
             # Each subscriber establishes its own permission, and its service, before it
             # joins a shared read.
             authorized = await asyncio.to_thread(authorized_service)
@@ -2456,20 +2481,27 @@ def create_spaces_router(
                 # probe whether a space exists; 4403 ends an established subscription.
                 raise _Close(4404)
 
-            async def shared_load() -> tuple[dict[str, Any], Cursor]:
+            async def shared_load() -> tuple[Cursor, str]:
                 # The leader's cursor is taken with its data: every joiner advances to the
                 # frontier the shared answer reflects, never past a change it lacks.
                 frontier = take_cursor()
-                return await asyncio.to_thread(read_collections, authorized), frontier
+                position = {"incarnation": frontier.space.incarnation, "seq": frontier.seq}
+
+                def read_and_encode() -> str:
+                    # Encoded once for every joiner: their frames are the same.
+                    answer = read_collections(authorized)
+                    return _encode_frame({"type": "snapshot", **position, **answer})
+
+                return frontier, await asyncio.to_thread(read_and_encode)
 
             key = (app_id, viewer.key, revision_id, tuple(collections))
-            answer, frontier = await asyncio.shield(
+            frontier, encoded = await asyncio.shield(
                 _single_flight(inflight_snapshots, key, shared_load)
             )
             # A revoke that lands while the shared read is held stops delivery here.
             if not await asyncio.to_thread(still_reads):
                 raise _Close(4404)
-            return answer, frontier
+            return frontier, encoded
 
         return await load()
 
@@ -2493,8 +2525,7 @@ def create_spaces_router(
         tick = asyncio.Event()
 
         async def send(frame: dict[str, Any]) -> None:
-            # Encoded off the loop: a snapshot can be hundreds of kilobytes.
-            await websocket.send_text(await asyncio.to_thread(json.dumps, frame))
+            await websocket.send_text(await asyncio.to_thread(_encode_frame, frame))
 
         async def honor_notice() -> None:
             # Set by the hub when the space closes or the viewer's access is revoked.
@@ -2577,7 +2608,7 @@ def create_spaces_router(
             revision_id = state["revision_id"]
             collections = list(state["collections"])
 
-            async def load() -> tuple[dict[str, Any], Cursor]:
+            async def load() -> tuple[Cursor, str]:
                 cache = await _until_warm(app_id, feature_on, tick)
                 return await _snapshot_of(
                     app_id,
@@ -2589,7 +2620,10 @@ def create_spaces_router(
                 )
 
             try:
-                answer, cursor = await raced(load())
+                cursor, encoded = await raced(load())
+            except FrontendRevisionChanged:
+                # Readable, under another publication: the page reloads it, then subscribes.
+                raise _Close(CLOSE_REVISION_REPLACED) from None
             except (NotFound, SpaceError, Conflict):
                 # The space or its published revision is gone, or the revision does not approve
                 # data.read; the client resubscribes.
@@ -2601,16 +2635,7 @@ def create_spaces_router(
             if state["generation"] != generation:
                 return
             state["cursor"] = cursor
-            await raced(
-                send(
-                    {
-                        "type": "snapshot",
-                        "incarnation": cursor.space.incarnation,
-                        "seq": cursor.seq,
-                        **answer,
-                    }
-                )
-            )
+            await raced(websocket.send_text(encoded))
 
         async def resync() -> None:
             # A socket that falls behind again before it has delivered anything stays behind.

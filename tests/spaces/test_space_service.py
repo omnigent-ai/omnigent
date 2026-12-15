@@ -466,8 +466,12 @@ def test_a_data_read_check_needs_a_revision_id_its_publication_and_its_read_appr
     spaces: Fixture,
 ) -> None:
     # What a push socket's subscribe is checked against before anything is read: the answers a
-    # data.v1 read call gives, for each way the check can fail.
-    service = spaces.service()
+    # data.v1 read call gives, for each way the check can fail. Access is the real owner check,
+    # with no grants: an outsider cannot read a private space.
+    from omnigent.spaces.access import PermissionStoreSpaceAccess
+
+    access = PermissionStoreSpaceAccess(spaces.store, None)
+    service = SpaceService(spaces.store, access, SpaceViewer(person(1)), None)
     app = publish_board(service)
     service.require_data_read(app["id"], app["published_revision"])
     with pytest.raises(InvalidInput):
@@ -489,8 +493,9 @@ def test_a_data_read_check_needs_a_revision_id_its_publication_and_its_read_appr
     with pytest.raises(SpaceError) as denied:
         service.require_data_read(app["id"], republished["published_revision"])
     assert (denied.value.code, denied.value.status) == ("PERMISSION_DENIED", 403)
+    outsider = SpaceService(spaces.store, access, SpaceViewer(person(2)), None)
     with pytest.raises(NotFound):
-        spaces.service(2).require_data_read(app["id"], app["published_revision"])
+        outsider.require_data_read(app["id"], app["published_revision"])
 
 
 def test_external_frontend_changes_are_detected_before_serving(spaces: Fixture) -> None:

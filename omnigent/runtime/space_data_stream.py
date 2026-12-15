@@ -38,6 +38,7 @@ from typing import Any, Final
 
 __all__ = [
     "CLOSE_MOVED",
+    "CLOSE_REVISION_REPLACED",
     "CLOSE_TOO_MANY",
     "MAX_LOGGED_SPACES",
     "MAX_SUBSCRIBERS_PER_SPACE",
@@ -52,8 +53,11 @@ __all__ = [
 ]
 
 # Close codes of the space update socket: 4409 means the space moved (reconnect with the routing
-# key); 4429 means the viewer has too many sockets open, or the process is at its log capacity.
+# key); 4412 means the subscribe named a revision another publication replaced (subscribe again
+# once the page loads the published one); 4429 means the viewer has too many sockets open, or
+# the process is at its log capacity.
 CLOSE_MOVED: Final = 4409
+CLOSE_REVISION_REPLACED: Final = 4412
 CLOSE_TOO_MANY: Final = 4429
 MAX_SUBSCRIPTIONS_PER_VIEWER: Final = 64
 # Entries a log retains. A cursor that falls further behind than this is resynced.

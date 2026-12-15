@@ -3107,10 +3107,11 @@ def test_a_socket_s_snapshot_waits_only_for_a_write_that_cannot_push_its_change(
 def test_a_commit_made_while_the_flag_flickers_off_reaches_a_live_socket_by_a_reconnect(
     stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, admitted: str
 ) -> None:
-    # The flag goes off and back on before a live socket's heartbeat, so the socket never sees
-    # it off. A commit made meanwhile is never pushed: the socket is closed with 4409 instead,
-    # and its next snapshot lists the change. Also for a write admitted with the flag on whose
-    # commit lands while it is off.
+    # The flag goes off and back on before a live socket's heartbeat. A commit made meanwhile is
+    # never pushed: the socket is closed instead (4409, or 4404 if it wakes while the flag is
+    # still off), and its next snapshot lists the change. Also for a write admitted with the
+    # flag on whose commit lands while it is off. Without the close it would wait for its
+    # heartbeat and never see the change.
     on = resolve_feature_flags({"OMNIGENT_FEATURES": "spaces,space_owner_cache"})
     off = resolve_feature_flags({"OMNIGENT_FEATURES": "spaces"})
     real_link = os.link
@@ -3152,7 +3153,7 @@ def test_a_commit_made_while_the_flag_flickers_off_reaches_a_live_socket_by_a_re
             client.app.state.feature_flags = on  # back before the socket's heartbeat
             with pytest.raises(WebSocketDisconnect) as closed:
                 receive_json_before(socket, time.monotonic() + 10)
-        assert closed.value.code == 4409
+        assert closed.value.code in {4404, 4409}
         with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as again:
             again.send_json(_subscribe(space))
             snapshot = again.receive_json()
@@ -3731,6 +3732,14 @@ def test_a_direct_revoke_reaches_only_the_affected_principal(
                 _create(client, space, "After the grant", "c-granted")
                 assert bob.receive_json()["type"] == "changed"
                 assert owner.receive_json()["type"] == "changed"
+                lookups: list[list[str]] = []
+                original_lookups = grants.account_registrations
+
+                def recorded_lookups(user_ids: list[str]) -> dict:
+                    lookups.append(list(user_ids))
+                    return original_lookups(user_ids)
+
+                grants.account_registrations = recorded_lookups  # type: ignore[method-assign]
                 removed = client.delete(
                     f"/v1/spaces/{space['id']}/permissions/{BOB}", headers=_as(ALICE)
                 )
@@ -3739,8 +3748,14 @@ def test_a_direct_revoke_reaches_only_the_affected_principal(
                 with pytest.raises(WebSocketDisconnect) as closed:
                     bob.receive_json()
                 assert closed.value.code == 4403
+                grants.account_registrations = original_lookups  # type: ignore[method-assign]
                 _create(client, space, "After the revoke", "c10")
                 assert owner.receive_json()["type"] == "changed"
+
+    # The pass read both watchers' registrations, the owner's among them, in one statement.
+    assert [sorted(set(user_ids)) for user_ids in lookups if BOB in user_ids] == [
+        sorted({ALICE, BOB})
+    ]
 
 
 def test_a_revoke_with_the_feature_off_schedules_no_recheck(
@@ -3798,15 +3813,15 @@ def test_revokes_that_arrive_while_a_pass_runs_reach_every_revoked_viewer(
     grouped = SimpleNamespace(**{**vars(stores), "permissions": grants})
     carol, dave = "carol@example.com", "dave@example.com"
     armed, held, release = threading.Event(), threading.Event(), threading.Event()
-    original_lookups = grants.account_registrations
+    original_principals = grants.caller_principals
 
-    def held_lookups(user_ids: list[str]) -> dict:
-        if armed.is_set() and carol in user_ids and not held.is_set():
+    def held_principals(user_id: str) -> Any:
+        if armed.is_set() and user_id == carol and not held.is_set():
             held.set()  # the pass is at carol, with bob already checked
             release.wait(10)
-        return original_lookups(user_ids)
+        return original_principals(user_id)
 
-    monkeypatch.setattr(grants, "account_registrations", held_lookups)
+    monkeypatch.setattr(grants, "caller_principals", held_principals)
     viewers = (BOB, carol, dave)
     with _one_loop_client(grouped, tmp_path, features="spaces,space_owner_cache") as client:
         space = _published_sync(client)
@@ -3864,9 +3879,10 @@ def test_a_revoke_pass_stops_when_the_feature_turns_off_mid_pass(
     def record(_conn: Any, _cursor: Any, statement: str, parameters: Any, *_rest: Any) -> None:
         statements.append((statement, repr(parameters)))
         named = [user for user in watchers if user in repr(parameters)]
-        if armed["on"] and named and not first_viewer:
-            # The pass's first statement about a viewer (the revoke itself names none): the
-            # feature goes off on the pass's own thread, before it can reach the next viewer.
+        if armed["on"] and len(named) == 1 and not first_viewer:
+            # The pass's first statement about one viewer (the revoke names none, and the batch
+            # of registrations names them all): the feature goes off on the pass's own thread,
+            # before it can reach the next viewer.
             first_viewer.append(named[0])
             client.app.state.feature_flags = off
             at_disable.append(len(statements))
@@ -4168,7 +4184,7 @@ def test_a_republish_without_read_ends_the_old_sockets(
             )
             if republish == "succeeds-while-a-snapshot-load-is-held":
                 # Another socket of the viewer asks for the same R1 set after the republish: it
-                # is refused, rather than joining the load still held from before it.
+                # is told R1 was replaced, rather than joining the load still held from before it.
                 with pytest.raises(WebSocketDisconnect) as late:
                     with client.websocket_connect(
                         _socket_path(space), headers=_as(ALICE)
@@ -4176,7 +4192,7 @@ def test_a_republish_without_read_ends_the_old_sockets(
                         late_one.send_json(_subscribe(space))
                         load_release.set()
                         late_one.receive_json()
-                assert late.value.code == 4404
+                assert late.value.code == 4412
             # HTTP reads are refused under R1 (the publication changed) and under R2
             # (no data.read).
             for revision_id in (r1["published_revision"], r2["published_revision"]):
@@ -4215,6 +4231,52 @@ def test_a_republish_without_read_ends_the_old_sockets(
         assert refused.value.code == 4404  # R2 does not approve data.read
 
 
+def test_a_resubscribe_to_a_revision_a_readable_republish_replaced_waits_for_the_new_one(
+    stores: SimpleNamespace, tmp_path: Path
+) -> None:
+    # R2 still grants data.read. The old socket is closed by the publication; a page that
+    # resubscribes before it loads R2 names R1 and is told R1 was replaced (4412), which the
+    # client does not take as a refusal for good; once it names R2, it gets its snapshot.
+    with _one_loop_client(stores, tmp_path, features="spaces,space_owner_cache") as client:
+        r1 = _published_sync(client)
+        record = _create(client, r1, "Ship", "c1")
+        with client.websocket_connect(_socket_path(r1), headers=_as(ALICE)) as socket:
+            socket.send_json(_subscribe(r1))
+            assert socket.receive_json()["type"] == "snapshot"
+            revision = client.post(
+                f"/v1/spaces/{r1['id']}/revisions",
+                json={
+                    "html": "<main>Board v2</main>",
+                    "sdk_version": 1,
+                    "capabilities": ["data.read", "data.write"],
+                    "collections": _CARDS_SCHEMA,
+                    "actions": [],
+                },
+                headers=_as(ALICE),
+            )
+            assert revision.status_code == 201, revision.text
+            published = client.post(
+                f"/v1/spaces/{r1['id']}/publish",
+                json={"revision_id": revision.json()["id"], "if_version": r1["version"]},
+                headers=_as(ALICE),
+            )
+            assert published.status_code == 200, published.text
+            with pytest.raises(WebSocketDisconnect) as closed:
+                socket.receive_json()
+        r2 = published.json()
+        with pytest.raises(WebSocketDisconnect) as stale:
+            with client.websocket_connect(_socket_path(r1), headers=_as(ALICE)) as again:
+                again.send_json(_subscribe(r1))
+                again.receive_json()
+        with client.websocket_connect(_socket_path(r2), headers=_as(ALICE)) as current:
+            current.send_json(_subscribe(r2))
+            snapshot = current.receive_json()
+
+    assert closed.value.code == 4409
+    assert stale.value.code == 4412
+    assert snapshot["collections"]["cards"] == [{"id": record["id"], "version": record["version"]}]
+
+
 def test_an_agent_connection_is_refused_while_the_owner_s_own_socket_works(
     stores: SimpleNamespace, tmp_path: Path
 ) -> None:
@@ -4249,6 +4311,60 @@ def test_an_agent_connection_is_refused_while_the_owner_s_own_socket_works(
     assert refused.value.code == 4403
     assert read.status_code == 200, read.text
     assert read.json()["result"]["value"] == {"title": "Ship"}
+
+
+async def test_encoding_a_frame_of_the_admitted_size_leaves_the_event_loop_running() -> None:
+    # A snapshot of the 2,000 records a subscribe may ask for, with the longest IDs and versions,
+    # is a few hundred kilobytes. Encoded on a worker, it must leave the event loop running: the
+    # C encoder holds the interpreter for the whole frame, so the loop could not tick until it
+    # ended. Best of three, so one slow scheduling turn on a busy machine does not decide it.
+    import sys
+
+    from omnigent.server.spaces import SPACE_UPDATES_MAX_SNAPSHOT_ITEMS, _encode_frame
+
+    records = [
+        {"id": f"{index:064d}", "version": "v1." + "A" * 116}
+        for index in range(SPACE_UPDATES_MAX_SNAPSHOT_ITEMS)
+    ]
+    frame = {"type": "snapshot", "incarnation": "i", "seq": 1, "collections": {"cards": records}}
+
+    async def longest_stall_share() -> float:
+        ticks: list[float] = []
+        window: dict[str, float] = {}
+
+        def encode() -> str:
+            window["start"] = time.perf_counter()
+            try:
+                return _encode_frame(frame)
+            finally:
+                window["end"] = time.perf_counter()
+
+        async def ticker() -> None:
+            while True:
+                ticks.append(time.perf_counter())
+                await asyncio.sleep(0)
+
+        ticking = asyncio.create_task(ticker())
+        await asyncio.sleep(0)
+        try:
+            encoded = await asyncio.to_thread(encode)
+        finally:
+            ticking.cancel()
+        assert json.loads(encoded) == frame
+        inside = [tick for tick in ticks if window["start"] < tick < window["end"]]
+        edges = [window["start"], *inside, window["end"]]
+        longest = max(later - earlier for earlier, later in itertools.pairwise(edges))
+        return longest / (window["end"] - window["start"])
+
+    previous = sys.getswitchinterval()
+    sys.setswitchinterval(0.0005)
+    try:
+        shares = [await longest_stall_share() for _ in range(3)]
+    finally:
+        sys.setswitchinterval(previous)
+
+    # The loop ticked all through the encode: no stall close to its whole length.
+    assert min(shares) < 0.5, shares
 
 
 @pytest.mark.parametrize(

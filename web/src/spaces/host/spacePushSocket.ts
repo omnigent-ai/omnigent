@@ -62,6 +62,11 @@ export const PARK_AFTER_HIDDEN_MS = 5 * 60_000;
  * when the socket reached its lifetime bound and must reconnect to be re-checked.
  */
 export const SPACE_MOVED_CLOSE_CODE = 4409;
+/**
+ * The server closes a socket with 4412 when its subscribe named a revision that another
+ * publication replaced: push waits until a frame subscribes with another revision.
+ */
+export const SPACE_REVISION_REPLACED_CLOSE_CODE = 4412;
 /** A connection that stays up this long counts as healthy for the reconnect backoff. */
 const HEALTHY_CONNECTION_MS = 5_000;
 const MOVED_RETRY_MIN_MS = 200;
@@ -185,6 +190,8 @@ interface Channel {
   parked: boolean;
   /** Set for a refused space: no socket is opened again until the page reloads. */
   refused: boolean;
+  /** A revision the server said was replaced: no socket is opened again while it is current. */
+  replacedRevision: string | null;
   /** Set while the one prompt reconnect after a move is pending or in progress. */
   movedRetry: boolean;
   retryTimer: ReturnType<typeof setTimeout> | null;
@@ -238,6 +245,7 @@ export class SpacePushHub {
         failures: 0,
         parked: false,
         refused: this.refusedSpaces.has(appId),
+        replacedRevision: null,
         movedRetry: false,
         retryTimer: null,
         heartbeatTimer: null,
@@ -320,6 +328,7 @@ export class SpacePushHub {
 
   private connect(channel: Channel): void {
     if (channel.refused || channel.subscribers.size === 0) return;
+    if (channel.replacedRevision === channel.revisionId) return;
     channel.retryTimer = null;
     // A reconnect uses the owner key learned since the last socket, not the one it opened with.
     const learned = this.routingKeyOf(channel.appId);
@@ -420,6 +429,12 @@ export class SpacePushHub {
     this.setLive(channel, false);
     if (REFUSED_CLOSE_CODES.has(code)) {
       this.refuse(channel);
+      return;
+    }
+    if (code === SPACE_REVISION_REPLACED_CLOSE_CODE) {
+      // Retrying with this revision would be refused again; a frame with the published one
+      // reconnects (see connect).
+      channel.replacedRevision = channel.revisionId;
       return;
     }
     if (channel.subscribers.size === 0 || channel.parked) return;
