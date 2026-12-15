@@ -2654,13 +2654,12 @@ async def test_unmatched_echo_settles_no_saved_input_while_several_await_echoes(
     monkeypatch.setattr("omnigent.server.startup_inputs._RECEIPT_HOLD_S", 0.2)
     session_id = await _create(env, name=CLAUDE_NATIVE_CODING_AGENT.agent_name)
     _tunnel_runner(env, session_id)
-    startup = env.app.state.startup_inputs
     submitted: list[str] = []
-    startup.dispatch = _withholding_dispatch(env, submitted)
-    await startup.enqueue(
+    env.app.state.startup_inputs.dispatch = _withholding_dispatch(env, submitted)
+    await env.app.state.startup_inputs.enqueue(
         session_id, _message_event("Second message"), user_id=None, headers=Headers(), first=False
     )
-    await startup.deliver_pending(env.app, session_id)
+    await env.app.state.startup_inputs.deliver_pending(env.app, session_id)
     await poll_until_async(lambda: len(submitted) == 2, timeout_s=10)
     first, second = env.conv_store.list_pending_inputs(session_id)
     await _forwarder_echo(env.client, session_id, "Second message, reformatted", "echo-x")
@@ -2680,9 +2679,8 @@ async def test_withheld_echo_on_a_managed_host_releases_later_inputs_after_one_h
     env.app.state.feature_flags = resolve_feature_flags(flags)
     monkeypatch.setattr("omnigent.server.startup_inputs._RECEIPT_HOLD_S", 5.0)
     session_id = await _create(env)
-    host_id = uuid4().hex
-    env.conv_store.set_host_id(session_id, host_id, "/tmp/managed-workspace")
-    connection = _connect_host(env, host_id)
+    _bind(env, session_id)
+    connection = _connect_host(env, env.conv_store.get_conversation(session_id).host_id)
     startup = env.app.state.startup_inputs
     submitted: list[str] = []
     startup.dispatch = _withholding_dispatch(env, submitted)
