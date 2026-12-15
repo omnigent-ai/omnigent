@@ -244,6 +244,9 @@ DOC_KINDS: dict[str, DocKind] = {
         ttl_days=30,
     ),
     "mandate_proposal": DocKind(code=108, cap=50, key=key_format(ID)),
+    # How a person resolved a mandate proposal, keyed by its id, so a chat card can
+    # still say so once the proposal is gone.
+    "mandate_outcome": DocKind(code=121, cap=200, key=key_format(ID), ttl_days=30),
     # Keyed by the sha256 of the memory's path; the path is in the payload.
     "memory": DocKind(code=110, cap=1_000, key=key_format(HASH)),
     # Day, then root session. Each holds that session tree's integer micro-dollar

@@ -1,12 +1,14 @@
 """Mandate proposals that an agent may suggest and a person must accept."""
 
 import asyncio
+import logging
 import uuid
-from typing import TYPE_CHECKING, Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, ConfigDict
 
+from omnigent.db.envelope import EnvelopeCipherUnavailableError
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.beta.routes import BetaCaller, BetaGate
 from omnigent.factory.beta.store import PAGE_MAX, BetaStoreError, Doc
@@ -19,12 +21,23 @@ if TYPE_CHECKING:
     from omnigent.factory.beta.tools import BetaToolCall
     from omnigent.factory.runtime import FactoryRuntime
 
+_log = logging.getLogger(__name__)
+
+Outcome = Literal["accepted", "edited", "dismissed"]
+
 
 class ProposalInput(BaseModel):
     """The complete mandate to suggest as a replacement."""
 
     model_config = ConfigDict(extra="forbid")
     text: str
+
+
+class AcceptInput(BaseModel):
+    """An accept; *text*, when given, is the mandate the person edited it into."""
+
+    model_config = ConfigDict(extra="forbid")
+    text: str | None = None
 
 
 def _proposal_text(doc: Doc) -> str | None:
@@ -39,6 +52,29 @@ def _proposal_text(doc: Doc) -> str | None:
 def proposal_view(doc: Doc) -> dict[str, Any]:
     """A proposal for a person's inbox."""
     return {"id": doc.key, **doc.payload, "updated_at": doc.updated_at}
+
+
+def _record_outcome(
+    runtime: "FactoryRuntime", project_id: str, proposal_id: str, outcome: Outcome
+) -> None:
+    """Note how the proposal was resolved, for its chat card. A refused write only costs
+    the card its outcome, so it never fails the accept or dismiss."""
+    try:
+        runtime.beta.put_doc(
+            project_id, "mandate_outcome", proposal_id, {"v": 1, "outcome": outcome}
+        )
+    except (BetaStoreError, EnvelopeCipherUnavailableError):
+        _log.warning("Could not record a mandate proposal's outcome", exc_info=True)
+
+
+def proposal_state(runtime: "FactoryRuntime", project_id: str, proposal_id: str) -> str:
+    """``pending``, how it was resolved, or ``unknown`` once that record has expired."""
+    pending = runtime.beta.get_doc(project_id, "mandate_proposal", proposal_id)
+    if pending is not None and _proposal_text(pending) is not None:
+        return "pending"
+    resolved = runtime.beta.get_doc(project_id, "mandate_outcome", proposal_id)
+    outcome = resolved.payload.get("outcome") if resolved is not None else None
+    return outcome if outcome in ("accepted", "edited", "dismissed") else "unknown"
 
 
 def propose(
@@ -118,26 +154,43 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             "next_cursor": page.next_cursor,
         }
 
+    @router.get(path + "/{proposal_id}")
+    async def get_state(
+        request: Request,
+        proposal_id: str,
+        caller: Annotated[BetaCaller, Depends(gate.project())],
+    ) -> dict[str, str]:
+        state = await asyncio.to_thread(
+            proposal_state, request.app.state.factory, caller.project.id, proposal_id
+        )
+        return {"id": proposal_id, "state": state}
+
     @router.post(path + "/{proposal_id}/accept")
     async def accept(
         request: Request,
         proposal_id: str,
         caller: Annotated[BetaCaller, Depends(gate.project(min_level=LEVEL_MANAGE))],
+        body: AcceptInput | None = None,
     ) -> dict[str, bool]:
+        edited = None if body is None or body.text is None else validate_mandate(body.text)
+
         def save() -> Any:
             runtime = request.app.state.factory
             doc = runtime.beta.get_doc(caller.project.id, "mandate_proposal", proposal_id)
             if doc is None or (text := _proposal_text(doc)) is None:
                 raise OmnigentError("Proposal not found", code=ErrorCode.NOT_FOUND)
+            mandate = text if edited is None else edited
             project = runtime.settings.update(
                 caller.project.id,
                 actor_user_id=caller.user_id,
                 actor_level=caller.level,
-                changes={"mandate": text},
+                changes={"mandate": mandate},
             )
             if project is None:
                 raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
             runtime.beta.delete_doc(caller.project.id, "mandate_proposal", proposal_id)
+            outcome: Outcome = "accepted" if mandate == text else "edited"
+            _record_outcome(runtime, caller.project.id, proposal_id, outcome)
             return project
 
         project = await asyncio.to_thread(save)
@@ -151,12 +204,13 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         proposal_id: str,
         caller: Annotated[BetaCaller, Depends(gate.project(min_level=LEVEL_MANAGE))],
     ) -> dict[str, bool]:
-        deleted = await asyncio.to_thread(
-            request.app.state.factory.beta.delete_doc,
-            caller.project.id,
-            "mandate_proposal",
-            proposal_id,
-        )
-        if not deleted:
+        def drop() -> bool:
+            runtime = request.app.state.factory
+            if not runtime.beta.delete_doc(caller.project.id, "mandate_proposal", proposal_id):
+                return False
+            _record_outcome(runtime, caller.project.id, proposal_id, "dismissed")
+            return True
+
+        if not await asyncio.to_thread(drop):
             raise OmnigentError("Proposal not found", code=ErrorCode.NOT_FOUND)
         return {"dismissed": True}
