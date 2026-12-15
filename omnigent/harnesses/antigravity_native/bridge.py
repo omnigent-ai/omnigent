@@ -2069,6 +2069,32 @@ def _before_submit() -> Iterator[None]:
         raise AgyMessageNotSentError(str(exc)) from exc
 
 
+class AgyDeliveryStoppedError(AgyMessageNotSentError):
+    """The turn was stopped before any submit key reached agy, so agy never got its message."""
+
+
+class AgyDeliveryStoppedAfterSubmitError(_AgyMessageMaybeSentError):
+    """The turn was stopped after a submit key reached agy, which may hold its message."""
+
+
+def _raise_if_stopped(stop: threading.Event | None, *, submitted: bool = False) -> None:
+    """
+    Stop a delivery the user interrupted, before another key reaches agy.
+
+    :param stop: Set when the turn being delivered is interrupted, or ``None``.
+    :param submitted: Whether a submit key already reached agy for this message.
+    :raises AgyDeliveryStoppedError: When *stop* is set before any submit key.
+    :raises AgyDeliveryStoppedAfterSubmitError: When *stop* is set after one.
+    """
+    if stop is None or not stop.is_set():
+        return
+    if submitted:
+        raise AgyDeliveryStoppedAfterSubmitError(
+            "the turn was stopped after its message reached agy"
+        )
+    raise AgyDeliveryStoppedError("the turn was stopped before its message was sent")
+
+
 # Why typing stopped on an unreadable pane, by what Omnigent had typed so far.
 _UNREADABLE_BEFORE_TYPING = (
     "could not read the agy terminal, so Omnigent typed nothing into it; try again"
@@ -3008,6 +3034,7 @@ def _paste_and_submit(
     tmux_target: str,
     *,
     content: str,
+    stop: threading.Event | None = None,
 ) -> None:
     """
     Paste *content* into agy's empty input box through a tmux buffer, and submit it.
@@ -3022,14 +3049,19 @@ def _paste_and_submit(
     :param socket_path: tmux server socket path.
     :param tmux_target: tmux pane target.
     :param content: User text to deliver. Must be non-empty.
+    :param stop: Set when the turn is interrupted; checked before the paste and the
+        submit. A stop after the paste leaves the draft in agy's input box.
     :returns: None.
     :raises AgyMessageNotSentError: When delivery stops before the submit key.
+    :raises AgyDeliveryStoppedError: When *stop* is set before the submit.
     :raises RuntimeError: When the pane cannot be read, shows agy's workspace-trust
         menu or no composer, the TUI has exited, a tmux command fails, the pasted
         draft never renders, or the submit never starts a turn.
     """
     with _before_submit():
+        _raise_if_stopped(stop)
         draft = _paste_draft(bridge_dir, socket_path, tmux_target, content=content)
+        _raise_if_stopped(stop)
     _submit_and_verify(
         bridge_dir,
         socket_path,
@@ -3257,6 +3289,7 @@ def inject_user_message_via_tui(
     *,
     content: str,
     timeout_s: float = _TMUX_READY_TIMEOUT_S,
+    stop: threading.Event | None = None,
 ) -> None:
     """
     Deliver a user message into the agy TUI via a tmux bracketed paste + submit key.
@@ -3287,9 +3320,13 @@ def inject_user_message_via_tui(
         (``tmux.json`` advertised, then the input box mounted) so the worst case
         is one ``timeout_s``, not two stacked. Does NOT cover the
         account-verification re-delivery budget.
+    :param stop: Set when the turn is interrupted; checked before each paste, each
+        submit, and each re-delivery, so a pending stop keeps the message unsent.
     :returns: None.
     :raises AgyMessageNotSentError: When delivery stops before any submit key reached
         agy, e.g. on its workspace-trust menu, so agy cannot have recorded the message.
+    :raises AgyDeliveryStoppedError: When *stop* is set before a submit.
+    :raises AgyDeliveryStoppedAfterSubmitError: When *stop* is set after one.
     :raises RuntimeError: When the tmux target is never advertised, the pane cannot be
         read or shows no composer, agy is waiting on its workspace-trust menu, the agy
         TUI has exited, a tmux command fails, the submit never starts a turn, or agy
@@ -3326,12 +3363,14 @@ def inject_user_message_via_tui(
     retry_deadline = time.monotonic() + _VERIFY_RETRY_TIMEOUT_S
     submitted = False
     while True:
+        _raise_if_stopped(stop, submitted=submitted)
         try:
-            _paste_and_submit(bridge_dir, socket_path, tmux_target, content=content)
+            _paste_and_submit(bridge_dir, socket_path, tmux_target, content=content, stop=stop)
         except AgyMessageNotSentError as exc:
             if not submitted:
                 raise
             # agy took an earlier submit while verifying and may have recorded it.
+            _raise_if_stopped(stop, submitted=True)
             raise RuntimeError(str(exc)) from exc
         submitted = True
         if not _account_verification_rejected(socket_path, tmux_target):

@@ -10704,7 +10704,7 @@ async def test_native_refusal_before_delivery_is_not_reclassified_as_missing_by_
     else:
         auth_content = [{"type": "input_text", "text": "set up the worktree"}]
 
-        def _trust_menu_up(_bridge_dir: Path, *, content: str) -> None:
+        def _trust_menu_up(_bridge_dir: Path, *, content: str, **_kwargs: object) -> None:
             raise AgyMessageNotSentError(f"agy is asking whether to trust /work/repo: {content}")
 
         write_bridge_state(
