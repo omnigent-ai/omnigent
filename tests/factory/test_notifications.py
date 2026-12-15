@@ -33,7 +33,7 @@ from omnigent.db.utils import get_or_create_engine
 from omnigent.entities import Project
 from omnigent.factory import notifications, ticket_store, tickets
 from omnigent.factory.access import FactoryCaller
-from omnigent.factory.asks import ASK_QUESTION_MAX_CHARS, normalize_question
+from omnigent.factory.asks import ASK_QUESTION_MAX_CHARS, QUESTION, Ask, normalize_question
 from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
 from omnigent.factory.board_scan import SYSTEM_ACTOR
 from omnigent.factory.identity_store import (
@@ -351,6 +351,7 @@ def test_ticket_digest_groups_senders_and_fences_its_text_once() -> None:
             {"text": "Claimed by lead.", "audience": "agents", "author": f"Lead (session {lead})"},
         )
     )
+    # Real asks carry Ask.payload(), which has no audience: they read as asks to people.
     # A questionless sign-off is identified by its reason, not a question.
     events.append(
         _digest_event(
@@ -358,7 +359,16 @@ def test_ticket_digest_groups_senders_and_fences_its_text_once() -> None:
             ticket_b,
             EventActor(user_id=OWNER),
             "ask",
-            {"ask": True, "audience": "human", "question": None, "reason": "product-ok"},
+            Ask(reason="product-ok", responders=(), question=None).payload(),
+        )
+    )
+    events.append(
+        _digest_event(
+            8,
+            ticket_b,
+            EventActor(user_id=OWNER),
+            "ask",
+            Ask(reason=QUESTION, responders=(), question="Which window?").payload(),
         )
     )
     text = ticket_batch_turn(events, {lead: "Lead", reviewer: "Reviewer"})
@@ -376,6 +386,7 @@ def test_ticket_digest_groups_senders_and_fences_its_text_once() -> None:
     assert "- comment (agents): " in body and "- comment (human): Ship Friday?" in body
     assert "- stage: Agent review → Done" in body and "- labels: waiting=Reviewer" in body
     assert "- ask (human), sign-off: product-ok" in lines
+    assert "- ask (human): Which window?" in lines
     claimed = next(index for index, line in enumerate(lines) if "Claimed by lead." in line)
     header = next(line for line in reversed(lines[:claimed]) if line.startswith("From "))
     assert header == f"From Reviewer (session {reviewer}):"

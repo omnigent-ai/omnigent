@@ -170,7 +170,8 @@ def _sender_header(event: TicketEvent, names: Mapping[str, str]) -> str:
 def _event_line(event: TicketEvent, limit: int) -> str:
     """One event as a line: its kind, its text or what it changed."""
     payload = public_event_payload(event)
-    audience = payload.get("audience") or "agents"
+    # An ask's payload names no audience; asks are put to people, so it reads as theirs.
+    audience = payload.get("audience") or ("human" if event.kind == "ask" else "agents")
     asking = event.kind == "ask" or payload.get("ask") is True
     text = payload.get("question") if event.kind == "ask" else payload.get("text")
     if event.kind in ("comment", "ask", "execution") and isinstance(text, str):
