@@ -168,8 +168,8 @@ def space_failure(error: Exception, request_id: str | None = None) -> JSONRespon
     elif isinstance(error, NotFound):
         code, message, status = "NOT_FOUND", str(error), 404
     elif isinstance(error, Busy) or (isinstance(error, Conflict) and error.reason == "busy"):
-        # Other writers held the store's lock or the space's rule guard; the write changed
-        # nothing and is safe to retry with the same operation ID.
+        # A coordination step timed out; retry the same operation ID to recover any
+        # committed result.
         code, message, status = "UNAVAILABLE", str(error), 503
         details = {**(details or {}), "reason": "busy", "retryable": True}
         headers["Retry-After"] = "1"

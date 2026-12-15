@@ -322,25 +322,17 @@ def test_a_write_that_fails_before_its_revision_commits_leaves_no_change(
     app = publish(owner, scopes={}, collections=CATALOG_PROGRESS)
     start = changes(owner, app)["cursor"]
 
-    if spaces.layout.fake is not None:
-        # The fault lands at the SDK: the record's own upload fails, so the
-        # write stops where the commit would have happened.
-        _fail_uploads(
-            monkeypatch,
-            spaces,
-            RuntimeError("simulated crash before the record commits"),
-            "data/catalog/c1/00000001.json",
-        )
-    else:
-        # The fault lands at the filesystem: the record's own link fails.
-        _fail_local_links(
-            monkeypatch,
-            RuntimeError("simulated crash before the record commits"),
-            "data/catalog/c1/00000001.json",
-        )
-    with pytest.raises(RuntimeError):
-        call(owner, app, "create", "catalog", id="c1", value={"title": "A"}, operation_id="o1")
-    monkeypatch.undo()
+    crash = RuntimeError("simulated crash before the record commits")
+    with monkeypatch.context() as patch:
+        if spaces.layout.fake is not None:
+            # The fault lands at the SDK: the record's own upload fails, so the
+            # write stops where the commit would have happened.
+            _fail_uploads(patch, spaces, crash, "data/catalog/c1/00000001.json")
+        else:
+            # The fault lands at the filesystem: the record's own link fails.
+            _fail_local_links(patch, crash, "data/catalog/c1/00000001.json")
+        with pytest.raises(RuntimeError):
+            call(owner, app, "create", "catalog", id="c1", value={"title": "A"}, operation_id="o1")
 
     # A change is noted only after its commit, so nothing is noted for this write.
     assert advance(owner, app, start)["changed"] == []
@@ -502,29 +494,29 @@ def test_a_note_that_loses_every_slot_after_the_commit_does_not_fail_the_write(
     app = publish(owner, scopes={}, collections=CATALOG_PROGRESS)
     start = changes(owner, app)["cursor"]
 
-    if spaces.layout.fake is not None:
-        # The fault lands at the SDK: every change-note upload fails, after
-        # the record's own upload committed. A slot collision arrives as the
-        # SDK's own error, so the store's collision translation runs; an I/O
-        # failure is an SDK server error, which the store passes through.
-        from databricks.sdk.errors import AlreadyExists, InternalError
+    with monkeypatch.context() as patch:
+        if spaces.layout.fake is not None:
+            # The fault lands at the SDK: every change-note upload fails, after
+            # the record's own upload committed. A slot collision arrives as the
+            # SDK's own error, so the store's collision translation runs; an I/O
+            # failure is an SDK server error, which the store passes through.
+            from databricks.sdk.errors import AlreadyExists, InternalError
 
-        if isinstance(failure, Conflict):
-            sdk_failure: Exception = AlreadyExists("slot taken by another writer")
+            if isinstance(failure, Conflict):
+                sdk_failure: Exception = AlreadyExists("slot taken by another writer")
+            else:
+                sdk_failure = InternalError("the files service failed")
+            _fail_uploads(patch, spaces, sdk_failure, "/.changes/")
         else:
-            sdk_failure = InternalError("the files service failed")
-        _fail_uploads(monkeypatch, spaces, sdk_failure, "/.changes/")
-    else:
-        # The fault lands at the filesystem: every change-note link fails, a
-        # slot collision as the link's own FileExistsError.
-        local_failure = (
-            FileExistsError("slot taken by another writer")
-            if isinstance(failure, Conflict)
-            else failure
-        )
-        _fail_local_links(monkeypatch, local_failure, "/.changes/")
-    call(owner, app, "create", "catalog", id="c1", value={"title": "A"}, operation_id="o1")
-    monkeypatch.undo()
+            # The fault lands at the filesystem: every change-note link fails, a
+            # slot collision as the link's own FileExistsError.
+            local_failure = (
+                FileExistsError("slot taken by another writer")
+                if isinstance(failure, Conflict)
+                else failure
+            )
+            _fail_local_links(patch, local_failure, "/.changes/")
+        call(owner, app, "create", "catalog", id="c1", value={"title": "A"}, operation_id="o1")
 
     # The write committed; its change is not noted, so the periodic re-read is what delivers it.
     assert call(owner, app, "get", "catalog", id="c1") is not None

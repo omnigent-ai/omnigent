@@ -304,13 +304,17 @@ that operation's outcome is not guaranteed. Generation pointers are
 fenced against this: a deletion commits by creating the next generation's
 marker, never overwriting one, and the highest marker is live, so a deletion
 whose session dropped mid-way can collide with a newer marker or add a lower
-one, but never roll a directory back to an older generation. A space's
-metadata is not fenced: a rename whose session drops between reading
-`space.json` and overwriting it can write it back after another replica's
-delete of that space committed. The space then answers a direct lookup again
-but is missing from its owner's list, and its cleanup may stop. This interim
-store accepts that window; closing it needs a durable deletion record that
-every read checks. A session that fails to close is logged.
+one, but never roll a directory back to an older generation. Two files are
+overwritten in place and are not fenced. A rename whose session drops between
+reading a space's `space.json` and overwriting it can write it back after
+another replica's delete of that space committed; the space then answers a
+direct lookup again but is missing from its owner's list, and its cleanup may
+stop. A segment retirement whose session drops can write back an owner
+index's `head.json` older than another replica's rollover, hiding that
+owner's spaces in newer segments from their list. This interim store accepts
+both windows; closing them needs a durable deletion record that every read
+checks and a head that only moves forward. A session that fails to close is
+logged.
 
 ## Configuration reference
 

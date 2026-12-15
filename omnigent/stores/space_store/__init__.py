@@ -107,8 +107,9 @@ class Conflict(StoreError):
 class Busy(StoreError):
     """A coordination lock was held by another writer; retry the request.
 
-    Distinct from :class:`Conflict`: a busy answer means the write neither
-    happened nor collided, so no caller may read it as an existing file.
+    Distinct from :class:`Conflict`: the one store operation that answered busy
+    neither happened nor collided, so no caller may read it as an existing
+    file. Earlier operations of the same request may have committed.
     """
 
     code = "BUSY"

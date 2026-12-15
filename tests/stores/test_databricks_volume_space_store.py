@@ -6,6 +6,7 @@ import json
 import threading
 import time
 from collections.abc import Callable
+from typing import Any
 
 import pytest
 
@@ -57,6 +58,41 @@ def _real_locks_on_postgres(request: pytest.FixtureRequest):  # type: ignore[no-
             fake_module.LOCK_ENGINES.pop().dispose()
 
 
+# Workers this test started, with the gates that release them.
+_WORKERS: list[tuple[threading.Thread, tuple[threading.Event, ...]]] = []
+
+
+def _start(target: Callable[[], object], *gates: threading.Event) -> threading.Thread:
+    """Start a worker that teardown releases through *gates* and joins, so a
+    failed assertion never leaves it parked or running into the next test."""
+    thread = threading.Thread(target=target, daemon=True)
+    thread.start()
+    _WORKERS.append((thread, gates))
+    return thread
+
+
+def _volume_store(**options: Any) -> volume_module.DatabricksVolumeSpaceStore:
+    """A volume store that teardown closes."""
+    from tests.stores import fake_databricks_files as fake_module
+
+    store = volume_module.DatabricksVolumeSpaceStore(VOLUME_URI, **options)
+    fake_module.OPEN_STORES.append(store)
+    return store
+
+
+@pytest.fixture(autouse=True)
+def _released_at_teardown():  # type: ignore[no-untyped-def]
+    """Release and join every worker the test started; the stores' conftest
+    then closes every store it made."""
+    yield
+    workers, _WORKERS[:] = list(_WORKERS), []
+    for _, gates in workers:
+        for gate in gates:
+            gate.set()
+    for thread, _ in workers:
+        thread.join(10)
+
+
 def _space_with_files(store: SpaceStore, count: int) -> str:
     space = store.create(ALICE, "Board")
     files = store.space_files(space.id)
@@ -78,8 +114,7 @@ def _holder(
             arrived.set()
             release.wait(10)
 
-    thread = threading.Thread(target=hold)
-    thread.start()
+    thread = _start(hold, release)
     assert arrived.wait(10)
     return release, thread
 
@@ -95,8 +130,7 @@ def _real_lock_stores(db_uri: str, *, count: int = 1, maintain: bool = True):  #
     engine = _postgres_engine(db_uri)
     files = FakeDatabricksFiles()
     stores = [
-        volume_module.DatabricksVolumeSpaceStore(
-            VOLUME_URI,
+        _volume_store(
             engine=engine,
             workspace_client=FakeWorkspaceClient(files),
             maintain=maintain,
@@ -116,9 +150,7 @@ def test_construction_touches_no_storage() -> None:
     with pytest.raises(ValueError, match="database or lock coordinator"):
         DatabricksVolumeSpaceStore("dbfs:/Volumes/test/main/spaces")
     with pytest.raises(ValueError, match="PostgreSQL advisory locks"):
-        DatabricksVolumeSpaceStore(
-            "dbfs:/Volumes/test/main/spaces", engine=create_engine("sqlite:///:memory:")
-        )
+        _volume_store(engine=create_engine("sqlite:///:memory:"))
     with pytest.raises(ValueError, match="PostgreSQL advisory locks"):
         DatabricksVolumeSpaceStore("dbfs:/Volumes/test/main/spaces", db_uri="sqlite:///:memory:")
     _, files, _ = make_volume_space_store(maintain=True)
@@ -136,8 +168,7 @@ def test_construction_touches_no_storage() -> None:
     # A store handed a database URI builds its engine on the first lock
     # operation: construction connects to neither storage nor database.
     quiet = FakeDatabricksFiles()
-    db_store = volume_module.DatabricksVolumeSpaceStore(
-        VOLUME_URI,
+    db_store = _volume_store(
         db_uri="postgresql+psycopg://user:pass@example.invalid/omnigent",
         workspace_client=FakeWorkspaceClient(quiet),
         maintain=False,
@@ -163,8 +194,7 @@ def test_close_releases_the_lock_pool_it_built_and_leaves_a_passed_one_open(db_u
     try:
         # The store builds its own pool from the database URI; closing it
         # closes that pool's connections.
-        own = volume_module.DatabricksVolumeSpaceStore(
-            VOLUME_URI,
+        own = _volume_store(
             db_uri=db_uri,
             workspace_client=FakeWorkspaceClient(FakeDatabricksFiles()),
             maintain=False,
@@ -177,8 +207,7 @@ def test_close_releases_the_lock_pool_it_built_and_leaves_a_passed_one_open(db_u
         assert pool.checkedin() == 0 and own._engine is None
 
         # A pool the caller passed in keeps its connections and still serves.
-        borrowed = volume_module.DatabricksVolumeSpaceStore(
-            VOLUME_URI,
+        borrowed = _volume_store(
             engine=given,
             workspace_client=FakeWorkspaceClient(FakeDatabricksFiles()),
             maintain=False,
@@ -254,8 +283,7 @@ def test_a_file_and_a_directory_cannot_be_created_at_one_path_together(
         def creator() -> None:
             handle.create_json("docs/item", {"kind": "file"})
 
-        thread = threading.Thread(target=creator)
-        thread.start()
+        thread = _start(creator, resume)
         assert arrived.wait(10)
         with pytest.raises(Busy, match="busy"):
             handle.mkdirs("docs/item")
@@ -335,8 +363,7 @@ def test_a_rename_racing_a_delete_cannot_resurrect_the_space(
         def renamer() -> None:
             renamed["result"] = store.rename(space.id, "Back")
 
-        thread = threading.Thread(target=renamer)
-        thread.start()
+        thread = _start(renamer, resume)
         assert arrived.wait(10)
         with pytest.raises(Busy, match="busy"):
             store.delete(space.id)
@@ -381,8 +408,7 @@ def test_a_page_racing_a_create_keeps_the_new_spaces_marker(
         def creator() -> None:
             created["space"] = store.create(ALICE, "New")
 
-        thread = threading.Thread(target=creator)
-        thread.start()
+        thread = _start(creator, resume)
         assert arrived.wait(10)
         # Age the paused create's marker far past the grace, so the page must
         # take the owner lock and recheck rather than skip a young marker.
@@ -514,8 +540,7 @@ def test_an_empty_owner_listing_never_waits_behind_the_owner_index(coordination:
             held.set()
             release.wait(10)
 
-    thread = threading.Thread(target=holder)
-    thread.start()
+    thread = _start(holder, release)
     assert held.wait(10)
     try:
         # The emptied segment is the newest one: the page skips its
@@ -597,8 +622,7 @@ def test_drain_notes_are_held_one_instance_at_a_time(db_uri: str) -> None:
                 held.set()
                 release.wait(10)
 
-        thread = threading.Thread(target=holder)
-        thread.start()
+        thread = _start(holder, release)
         assert held.wait(10)
         # The other store's step leaves the held note's files entirely alone:
         # the note stands and so does every byte of the content it covers.
@@ -847,8 +871,8 @@ def _store_on(
 ) -> tuple[volume_module.DatabricksVolumeSpaceStore, FakeDatabricksFiles]:
     """A volume store over the fake Files API on *coordination*'s locks."""
     files = files if files is not None else FakeDatabricksFiles()
-    store = volume_module.DatabricksVolumeSpaceStore(
-        VOLUME_URI, workspace_client=FakeWorkspaceClient(files), maintain=maintain, **coordination
+    store = _volume_store(
+        workspace_client=FakeWorkspaceClient(files), maintain=maintain, **coordination
     )
     return store, files
 
@@ -886,8 +910,7 @@ def test_advisory_locks_exclude_and_release_on_a_real_postgres(db_uri: str) -> N
             finally:
                 lease.close()
 
-        thread = threading.Thread(target=holder)
-        thread.start()
+        thread = _start(holder, release)
         assert held.wait(10)
         contender = locks.open_lease("lock")
         try:
@@ -923,8 +946,7 @@ def test_advisory_locks_exclude_and_release_on_a_real_postgres(db_uri: str) -> N
                 finally:
                     shared.close()
 
-            thread = threading.Thread(target=reader)
-            thread.start()
+            thread = _start(reader)
             both.wait()
             thread.join(10)
         finally:
@@ -935,7 +957,6 @@ def test_advisory_locks_exclude_and_release_on_a_real_postgres(db_uri: str) -> N
         # earlier locks stay held and the session stays usable.
         from omnigent.stores.space_store.databricks_volume import (
             _LOCK_NS,
-            DatabricksVolumeSpaceStore,
             _lock_material,
         )
         from tests.stores.fake_databricks_files import (
@@ -944,12 +965,8 @@ def test_advisory_locks_exclude_and_release_on_a_real_postgres(db_uri: str) -> N
         )
 
         files = FakeDatabricksFiles()
-        store_a = DatabricksVolumeSpaceStore(
-            VOLUME_URI, engine=engine, workspace_client=FakeWorkspaceClient(files)
-        )
-        store_b = DatabricksVolumeSpaceStore(
-            VOLUME_URI, engine=engine, workspace_client=FakeWorkspaceClient(files)
-        )
+        store_a = _volume_store(engine=engine, workspace_client=FakeWorkspaceClient(files))
+        store_b = _volume_store(engine=engine, workspace_client=FakeWorkspaceClient(files))
         key_a = _lock_material(store_a._root, _LOCK_NS, "test", "a")
         key_b = _lock_material(store_a._root, _LOCK_NS, "test", "b")
         held_b, release_b = threading.Event(), threading.Event()
@@ -960,8 +977,7 @@ def test_advisory_locks_exclude_and_release_on_a_real_postgres(db_uri: str) -> N
                 held_b.set()
                 release_b.wait(10)
 
-        thread_b = threading.Thread(target=holder_b)
-        thread_b.start()
+        thread_b = _start(holder_b, release_b)
         assert held_b.wait(10)
 
         with store_a._hold([(key_a, True)], query_name="hold_a", timeout_s=10) as outer:
@@ -1010,13 +1026,11 @@ def test_concurrent_locked_writes_share_one_pool_of_sessions(
     try:
         from concurrent.futures import ThreadPoolExecutor
 
-        from omnigent.stores.space_store.databricks_volume import DatabricksVolumeSpaceStore
         from tests.stores.fake_databricks_files import FakeDatabricksFiles
 
         serving = {"on": False}
         files_api = FakeDatabricksFiles()
-        store = DatabricksVolumeSpaceStore(
-            "dbfs:/Volumes/test/main/spaces",
+        store = _volume_store(
             engine=engine,
             workspace_client=FakeWorkspaceClient(files_api),
             maintain=lambda: serving["on"],
@@ -1137,8 +1151,7 @@ def test_a_batch_reads_its_paths_together_under_one_session(coordination: dict) 
             handle.read_json_batch([f"data/cards/c{number}.json" for number in range(3)])
         )
 
-    thread = threading.Thread(target=reader)
-    thread.start()
+    thread = _start(reader, resume)
     assert arrived.wait(5), "the batch's reads never flew together"
     resume.set()
     thread.join(10)
@@ -1169,8 +1182,7 @@ def test_a_batch_reads_its_paths_together_under_one_session(coordination: dict) 
     def lister() -> None:
         listed.append(documents.list("decks", limit=100, bulk=True))
 
-    thread = threading.Thread(target=lister)
-    thread.start()
+    thread = _start(lister, resume)
     assert arrived.wait(10), "the window's downloads never flew together"
     resume.set()
     thread.join(10)
@@ -1212,8 +1224,7 @@ def test_a_batch_racing_a_committed_delete_answers_what_the_tree_is_now(
     def reader() -> None:
         batched.append(handle.read_json_batch(["data/a.json", "data/b.json", "../escape.json"]))
 
-    thread = threading.Thread(target=reader)
-    thread.start()
+    thread = _start(reader, resume)
     assert arrived.wait(10)
     handle.delete_tree("data")
     resume.set()
@@ -1308,9 +1319,7 @@ def test_independent_record_creates_in_one_collection_all_land(
         except BaseException as error:
             failures.append(error)
 
-    threads = [threading.Thread(target=create, args=(number,)) for number in range(3)]
-    for thread in threads:
-        thread.start()
+    threads = [_start(lambda number=number: create(number)) for number in range(3)]
     for thread in threads:
         thread.join(60)
     assert failures == []
@@ -1411,8 +1420,7 @@ def test_a_concurrent_drain_keeps_an_in_flight_space_deletes_note(db_uri: str) -
         def deleter() -> None:
             outcome["deleted"] = store.delete(space_id)
 
-        thread = threading.Thread(target=deleter)
-        thread.start()
+        thread = _start(deleter, resume)
         assert arrived.wait(10)
         assert other._drain_step() == 0  # the in-flight delete's note stays
         assert [path for path in files.tree() if "/.trash/" in path]
@@ -1461,8 +1469,7 @@ def test_a_single_file_read_racing_a_space_delete_answers_nothing_stale() -> Non
         except NotFound as error:
             read.append(("not_found", error))
 
-    thread = threading.Thread(target=reader)
-    thread.start()
+    thread = _start(reader, proceed)
     assert paused.wait(10)
     files.list_page = real_list_page  # type: ignore[method-assign]
     assert store.delete(space.id) is True
@@ -1502,16 +1509,14 @@ def test_a_descendant_delete_cannot_recreate_storage_after_the_space_is_gone(db_
         def child_deleter() -> None:
             handle.delete_tree("docs")
 
-        child_thread = threading.Thread(target=child_deleter)
-        child_thread.start()
+        child_thread = _start(child_deleter, proceed)
         assert paused.wait(10)
         outcome: dict[str, object] = {}
 
         def space_deleter() -> None:
             outcome["deleted"] = store.delete(space.id)
 
-        space_thread = threading.Thread(target=space_deleter)
-        space_thread.start()
+        space_thread = _start(space_deleter)
         space_thread.join(1.5)
         # The whole-space delete waits: the child's shared scope-root hold
         # excludes it, so nothing is removed while the child is uncommitted.
@@ -1667,8 +1672,7 @@ def test_a_stale_snapshot_cannot_roll_a_pointer_back_to_deleted_data(
     def slow_delete() -> None:
         outcomes["slow"] = handle.delete_tree("docs")
 
-    thread = threading.Thread(target=slow_delete)
-    thread.start()
+    thread = _start(slow_delete, resume)
     assert arrived.wait(10)
     # Drop the gate so A's and C's calls run; B's paused call waits on resume.
     files._gates.clear()
@@ -1709,8 +1713,7 @@ def test_a_stale_snapshot_cannot_roll_a_pointer_back_to_deleted_data(
             written.set()
             release.wait(10)
 
-    writer_thread = threading.Thread(target=writer)
-    writer_thread.start()
+    writer_thread = _start(writer, resume, release)
     assert arrived.wait(10)
     with handle.exclusive("records/other") as got:
         assert got
@@ -1781,11 +1784,9 @@ def test_a_deletion_whose_session_dropped_cannot_roll_a_generation_back(
     pausing = _PausingFiles(files)
     client_a = FakeWorkspaceClient(files)
     client_a.files = pausing  # type: ignore[assignment]
-    store_a = volume_module.DatabricksVolumeSpaceStore(
-        VOLUME_URI, engine=engine_a, workspace_client=client_a, maintain=False
-    )
-    store_b = volume_module.DatabricksVolumeSpaceStore(
-        VOLUME_URI, engine=engine_b, workspace_client=FakeWorkspaceClient(files), maintain=False
+    store_a = _volume_store(engine=engine_a, workspace_client=client_a, maintain=False)
+    store_b = _volume_store(
+        engine=engine_b, workspace_client=FakeWorkspaceClient(files), maintain=False
     )
     try:
         if scope == "dir":
@@ -1827,8 +1828,7 @@ def test_a_deletion_whose_session_dropped_cannot_roll_a_generation_back(
             except Exception as error:  # The stale outcome is not the claim.
                 outcome.append(error)
 
-        thread = threading.Thread(target=stale_deletion)
-        thread.start()
+        thread = _start(stale_deletion, pausing.resume)
         assert pausing.paused.wait(10), "deletion A never reached its pointer write"
         with engine_b.connect() as connection:
             terminated = connection.execute(
@@ -2392,27 +2392,56 @@ def test_a_long_rejected_prefix_never_starves_the_deletion_behind_it(
     scene.victim_stands()
 
 
-class _GenuineNote:
-    """A real deletion's cleanup note and the paths the validators compare it with."""
+# A directory deletion's note in a space's files, as a real deletion writes it.
+_NOTE_SPACE, _OTHER_SPACE, _NOTE_USER = "a" * 32, "b" * 32, "c" * 32
+_DOOMED = f"{VOLUME_ROOT}/spaces/{_NOTE_SPACE}/files/data/old"
+_ELSEWHERE = f"{VOLUME_ROOT}/spaces/{_OTHER_SPACE}/files/data/old"
+_DIR_NOTE = {
+    "kind": "dir",
+    "scope": f"spaces/{_NOTE_SPACE}/files",
+    "parts": ["data", "old"],
+    "generation": 0,
+    "root": None,
+    "resolved": [None, None],
+    "doomed": _DOOMED,
+}
+# One inside a user scope whose root is at generation 1, under an ancestor
+# directory at generation 2.
+_USER_ROOT = f"{VOLUME_ROOT}/users/{_NOTE_USER}"
+_USER_DIR_NOTE = {
+    "kind": "dir",
+    "scope": f"users/{_NOTE_USER}",
+    "parts": ["shelf", "old"],
+    "generation": 0,
+    "root": 1,
+    "resolved": [2, None],
+    "doomed": f"{_USER_ROOT}.g1/shelf.g2/old",
+}
 
-    def __init__(self) -> None:
-        self.store, files, _ = make_volume_space_store(maintain=False)
-        space = self.store.create(ALICE, "Board")
-        handle = self.store.space_files(space.id)
-        handle.mkdirs("data/old")
-        handle.create_json("data/old/x.json", {"n": 1})
-        handle.delete_tree("data/old")
-        (note,) = [p for p, e in files.tree().items() if "/.trash/" in p and not e.is_directory]
-        self.plan = json.loads(self.store._download(note))
-        self.doomed = self.plan["doomed"]
-        self.data = self.doomed.rsplit("/", 1)[0]
-        other = self.store.create(ALICE, "Other").id
-        self.elsewhere = f"{VOLUME_ROOT}/spaces/{other}/files/data/old"
+
+def test_a_real_deletions_note_passes_both_checks() -> None:
+    # The note a deletion actually writes has the fields the grids below
+    # build theirs from, and passes both checks.
+    store, files, _ = make_volume_space_store(maintain=False)
+    handle = store.space_files(store.create(ALICE, "Board").id)
+    handle.mkdirs("data/old")
+    handle.create_json("data/old/x.json", {"n": 1})
+    handle.delete_tree("data/old")
+    (note,) = [p for p, e in files.tree().items() if "/.trash/" in p and not e.is_directory]
+    plan = json.loads(store._download(note))
+    assert plan.keys() == _DIR_NOTE.keys()
+    assert volume_module._plan_well_formed(plan)
+    assert store._note_paths_bound(plan)
 
 
 @pytest.fixture
-def genuine_note() -> _GenuineNote:
-    return _GenuineNote()
+def note_checker() -> volume_module.DatabricksVolumeSpaceStore:
+    """A store to run the path checks with; constructing it calls nothing."""
+    return _volume_store(
+        lock_coordinator=InProcessLocks(),
+        workspace_client=FakeWorkspaceClient(FakeDatabricksFiles()),
+        maintain=False,
+    )
 
 
 # A note's field types are checked before any field is used, and its
@@ -2462,11 +2491,9 @@ def genuine_note() -> _GenuineNote:
         "user-scope-with-a-malformed-key",
     ],
 )
-def test_a_cleanup_note_is_checked_before_anything_it_names_is_touched(
-    genuine_note: _GenuineNote, change: dict
-) -> None:
+def test_a_cleanup_note_is_checked_before_anything_it_names_is_touched(change: dict) -> None:
     # The genuine note itself is the case with no change, and it passes.
-    assert volume_module._plan_well_formed({**genuine_note.plan, **change}) is (change == {})
+    assert volume_module._plan_well_formed({**_DIR_NOTE, **change}) is (change == {})
 
 
 @pytest.mark.parametrize(
@@ -2474,52 +2501,63 @@ def test_a_cleanup_note_is_checked_before_anything_it_names_is_touched(
     ["0" * 32, "../x", "A" * 32, "0" * 31, 7],
     ids=["well-formed", "path", "uppercase", "short", "not-a-string"],
 )
-def test_a_user_cleanup_note_needs_a_well_formed_key(
-    genuine_note: _GenuineNote, key: object
-) -> None:
-    user_note = {"kind": "user", "key": key, "generation": 0, "doomed": genuine_note.doomed}
+def test_a_user_cleanup_note_needs_a_well_formed_key(key: object) -> None:
+    user_note = {"kind": "user", "key": key, "generation": 0, "doomed": _USER_ROOT}
     assert volume_module._plan_well_formed(user_note) is (key == "0" * 32)
 
 
 # The doomed root and frontier must be exactly what the note's own deletion
-# recorded: each logical name in full, the doomed segment at the declared
-# generation, every frontier path canonical and inside.
+# recorded: each logical name in full, the scope root and every ancestor at
+# its recorded generation, the doomed segment at the declared generation,
+# every frontier path canonical and inside.
 @pytest.mark.parametrize(
-    "change",
+    ("note", "bound"),
     [
-        lambda n: {},
-        lambda n: {"frontier": [f"{n.doomed}/sub"]},
-        lambda n: {"doomed": n.elsewhere},
-        lambda n: {"doomed": f"{n.data}/olx"},
-        lambda n: {"doomed": f"{n.data}/old.g1"},
-        lambda n: {"doomed": f"{n.data}/older"},
-        lambda n: {"frontier": [n.elsewhere]},
-        lambda n: {"frontier": [f"{n.doomed}/../keep"]},
-        lambda n: {"frontier": [f"{n.doomed}//x"]},
-        lambda n: {"frontier": [f"{n.doomed}/./x"]},
-        lambda n: {"frontier": [f"{n.doomed}x"]},
-    ],
-    ids=[
-        "genuine",
-        "frontier-inside-its-own-tree",
-        "another-scopes-tree",
-        "same-length-sibling",
-        "live-generation",
-        "longer-name-sharing-the-prefix",
-        "frontier-in-another-scope",
-        "frontier-escaping-through-parent",
-        "frontier-empty-component",
-        "frontier-dot-component",
-        "frontier-sibling-sharing-the-text-prefix",
+        pytest.param(_DIR_NOTE, True, id="genuine"),
+        pytest.param({**_DIR_NOTE, "frontier": [f"{_DOOMED}/sub"]}, True, id="frontier-inside"),
+        pytest.param({**_DIR_NOTE, "doomed": _ELSEWHERE}, False, id="another-scopes-tree"),
+        pytest.param({**_DIR_NOTE, "doomed": _DOOMED[:-3] + "olx"}, False, id="same-length-name"),
+        pytest.param({**_DIR_NOTE, "doomed": f"{_DOOMED}.g1"}, False, id="live-generation"),
+        pytest.param({**_DIR_NOTE, "doomed": f"{_DOOMED}er"}, False, id="longer-name"),
+        pytest.param(
+            {**_DIR_NOTE, "doomed": _DOOMED.replace("/data/", "/data.g1/")},
+            False,
+            id="ancestor-generation-not-recorded",
+        ),
+        pytest.param({**_DIR_NOTE, "frontier": [_ELSEWHERE]}, False, id="frontier-elsewhere"),
+        pytest.param(
+            {**_DIR_NOTE, "frontier": [f"{_DOOMED}/../keep"]}, False, id="frontier-through-parent"
+        ),
+        pytest.param({**_DIR_NOTE, "frontier": [f"{_DOOMED}//x"]}, False, id="frontier-empty"),
+        pytest.param({**_DIR_NOTE, "frontier": [f"{_DOOMED}/./x"]}, False, id="frontier-dot-part"),
+        pytest.param({**_DIR_NOTE, "frontier": [f"{_DOOMED}x"]}, False, id="frontier-sibling"),
+        pytest.param(_USER_DIR_NOTE, True, id="user-scope-genuine"),
+        pytest.param(
+            {**_USER_DIR_NOTE, "doomed": f"{_USER_ROOT}.g2/shelf.g2/old"},
+            False,
+            id="user-root-at-another-generation",
+        ),
+        pytest.param(
+            {**_USER_DIR_NOTE, "doomed": f"{_USER_ROOT}/shelf.g2/old"},
+            False,
+            id="user-root-generation-dropped",
+        ),
+        pytest.param(
+            {**_USER_DIR_NOTE, "doomed": f"{_USER_ROOT}.g1/shelf.g3/old"},
+            False,
+            id="nested-ancestor-at-another-generation",
+        ),
+        pytest.param(
+            {**_USER_DIR_NOTE, "doomed": f"{_USER_ROOT}.g1/shelf/old"},
+            False,
+            id="nested-ancestor-generation-dropped",
+        ),
     ],
 )
 def test_a_cleanup_note_is_bound_to_exactly_its_own_tree(
-    genuine_note: _GenuineNote, change: Callable[[_GenuineNote], dict]
+    note_checker: volume_module.DatabricksVolumeSpaceStore, note: dict, bound: bool
 ) -> None:
-    note = genuine_note
-    altered = change(note)
-    within = altered == {} or altered.get("frontier") == [f"{note.doomed}/sub"]
-    assert note.store._note_paths_bound({**note.plan, **altered}) is within
+    assert note_checker._note_paths_bound(note) is bound
 
 
 def test_a_partway_create_failure_leaves_no_visible_space() -> None:
@@ -2679,9 +2717,7 @@ def test_a_kept_oversized_note_copies_through_either_sdk_upload_path(
 
     monkeypatch.setattr(requests_module.adapters.HTTPAdapter, "send", send)
     client = WorkspaceClient(host="http://127.0.0.1:1", token="fake")
-    store = volume_module.DatabricksVolumeSpaceStore(
-        VOLUME_URI, lock_coordinator=InProcessLocks(), workspace_client=client
-    )
+    store = _volume_store(lock_coordinator=InProcessLocks(), workspace_client=client)
     store._stream_copy(store._join(".trash", "big"), store._join(".trash-kept", "big"))
     assert b"".join(uploaded) == body, "every byte reached the upload"
 
@@ -2722,9 +2758,7 @@ def test_a_listing_charges_every_page_the_transport_makes(
 
     monkeypatch.setattr(requests_module.Session, "request", fake_request)
     client = WorkspaceClient(host="http://127.0.0.1:1", token="fake")
-    store = volume_module.DatabricksVolumeSpaceStore(
-        VOLUME_URI, lock_coordinator=InProcessLocks(), workspace_client=client
-    )
+    store = _volume_store(lock_coordinator=InProcessLocks(), workspace_client=client)
     budget = volume_module._CallBudget(10)
     store._drain_budget.state = budget
     try:
@@ -2924,8 +2958,7 @@ def test_cleanup_runs_once_per_request_after_its_outermost_write(
             held.set()
             release.wait(10)
 
-    thread = threading.Thread(target=holder)
-    thread.start()
+    thread = _start(holder, release)
     assert held.wait(10)
     files.reset_calls()
     before = notes_left()
@@ -3129,8 +3162,7 @@ def test_a_listing_racing_a_space_delete_never_answers_a_partial_tree() -> None:
         except NotFound as error:
             listed.append(("not_found", error))
 
-    thread = threading.Thread(target=lister)
-    thread.start()
+    thread = _start(lister, proceed)
     assert paused.wait(10)
     # The content read happened and saw the whole tree; the fence has not run.
     assert seen["content"] == 1

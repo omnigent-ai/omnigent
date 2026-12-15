@@ -499,6 +499,8 @@ VOLUME_ROOT = "/Volumes/test/main/spaces"
 # it, and the engines they open are disposed after each test.
 LOCK_DATABASE: list[str] = []
 LOCK_ENGINES: list[Engine] = []
+# Stores :func:`make_volume_space_store` made; the volume tests' teardown closes them.
+OPEN_STORES: list[DatabricksVolumeSpaceStore] = []
 
 
 def make_volume_space_store(
@@ -535,6 +537,7 @@ def make_volume_space_store(
                 workspace_client=FakeWorkspaceClient(files),
                 maintain=maintain,
             )
+            OPEN_STORES.append(store)
             return store, files, engine
     locks = InProcessLocks()
     store = _VolumeSpaceStore(
@@ -543,6 +546,7 @@ def make_volume_space_store(
         workspace_client=FakeWorkspaceClient(files),
         maintain=maintain,
     )
+    OPEN_STORES.append(store)
     return store, files, locks
 
 

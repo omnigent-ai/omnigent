@@ -646,7 +646,9 @@ def test_a_publish_whose_copy_fails_changes_nothing_for_template_users(
     assert user.template(app["template_id"])["revision"]["id"] == app["published_revision"]
 
 
-def test_a_publish_whose_lock_copy_fails_raises_and_a_retry_publishes() -> None:
+def test_a_publish_whose_lock_copy_fails_raises_and_a_retry_publishes(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A lock failure during the copy of the revision is busy, not a collision:
     the publish fails instead of acknowledging a copy that never happened, the
     template users keep the previous revision, and a retry publishes."""
@@ -671,6 +673,7 @@ def test_a_publish_whose_lock_copy_fails_raises_and_a_retry_publishes() -> None:
         VOLUME_URI, lock_coordinator=locks, workspace_client=FakeWorkspaceClient(files)
     )
     spaces = Fixture(store, StoreLayout(fake=files, locks=locks))
+    request.addfinalizer(spaces.close)
     access = UnlistedAccess(store)
     access.grants = spaces.access.grants
     spaces.access = access
@@ -697,10 +700,10 @@ def test_a_publish_whose_lock_copy_fails_raises_and_a_retry_publishes() -> None:
         lease.acquire = acquire  # type: ignore[method-assign]
         return lease
 
-    locks.open_lease = failing_open  # type: ignore[method-assign]
-    with pytest.raises(Busy):
-        owner.publish(app["id"], {"revision_id": newer["id"], "if_version": app["version"]})
-    locks.open_lease = real_open  # type: ignore[method-assign]
+    with monkeypatch.context() as patch:
+        patch.setattr(locks, "open_lease", failing_open)
+        with pytest.raises(Busy):
+            owner.publish(app["id"], {"revision_id": newer["id"], "if_version": app["version"]})
     assert failed["once"], "the copy's lock request failed"
     assert owner.get(app["id"])["published_revision"] == app["published_revision"]
     assert user.template(app["template_id"])["revision"]["id"] == app["published_revision"]
