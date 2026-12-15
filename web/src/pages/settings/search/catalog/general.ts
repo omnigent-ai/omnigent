@@ -175,6 +175,17 @@ export const PULL_REQUEST_OPEN_DESTINATION_ENTRY = settingsEntry({
   choices: ["Automatic", "Omnigent", "GitHub"],
 });
 
+export const PULL_REQUEST_REFRESH_ENTRY = settingsEntry({
+  id: "pull-request-refresh",
+  available: (availability) => availability.githubReadBudget,
+  section: "general",
+  label: "Open pull request refresh",
+  description:
+    "How often an open pull request checks GitHub for changes: every 30 seconds, or every 10 seconds with Faster, which uses more of the host's GitHub API budget. Either way, it pauses while the window isn't focused and slows down while nobody uses it.",
+  keywords: ["pull requests", "refresh", "poll", "interval", "github", "api", "rate limit"],
+  choices: ["Standard", "Faster"],
+});
+
 export const ADMIN_VIEW_ENTRY = settingsEntry({
   id: "admin-view",
   available: (availability) => availability.adminView,
@@ -325,6 +336,7 @@ export const GENERAL_SETTINGS = [
   CHROME_BROWSER_PROFILE_SETUP_ENTRY,
   OPEN_IN_DESKTOP_APP_ENTRY,
   PULL_REQUEST_OPEN_DESTINATION_ENTRY,
+  PULL_REQUEST_REFRESH_ENTRY,
   ADMIN_VIEW_ENTRY,
   PROJECT_KANBAN_BOARD_ENTRY,
   BROWSER_AGENT_TOOLS_ENTRY,

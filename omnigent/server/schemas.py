@@ -2590,6 +2590,9 @@ class SessionResponse(BaseModel):
         Ordinary native sends use the in-memory
         :mod:`omnigent.runtime.pending_inputs` index; startup inputs also
         survive server restart in the conversation store.
+    :param dropped_pending_inputs: Waiting messages the in-memory index dropped
+        past its per-session cap, as counted by the replica that served the
+        read. ``0`` when none were dropped.
     :param failed_inputs: Durable managed-startup inputs that were never
         delivered, e.g. because the sandbox host did not come online. Same
         shape as ``pending_inputs``, in submission order; their file blocks
@@ -2706,6 +2709,8 @@ class SessionResponse(BaseModel):
     # Durable startup inputs plus ordinary native inputs awaiting a receipt.
     # Each {"pending_id", "content"} restores a pending bubble on reconnect.
     pending_inputs: list[dict[str, Any]] = Field(default_factory=list)
+    # Additive: older clients ignore it. Per process, like pending_inputs.
+    dropped_pending_inputs: int = 0
     # Startup inputs that were never delivered, shown as undelivered messages.
     failed_inputs: list[dict[str, Any]] = Field(default_factory=list)
     workspace: str | None = None

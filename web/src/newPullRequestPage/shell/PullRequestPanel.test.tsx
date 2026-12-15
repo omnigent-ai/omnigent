@@ -3101,6 +3101,7 @@ describe("PullRequestPanel", () => {
       // The session's PR reads, its own and the shared records of its PRs, by one predicate.
       undefined,
       ["session-pull-requests", "conv_1"],
+      ["branch-pull-request", "conv_1"],
       // The desktop shell's account checks and commit lists; commit diffs never change.
       ["github-fast-track", "account_status"],
       ["github-fast-track", "pull_request_commits"],

@@ -5433,6 +5433,61 @@ def codex_model_window_overrides(terminal_launch_args: Sequence[str] | None) -> 
     return [f"{key}={value}" for key, value in windows.items()]
 
 
+def _sets_auto_compact_limit(args: Sequence[str], *, past_separator: bool) -> bool:
+    """Whether *args* carry an explicit ``model_auto_compact_token_limit`` assignment.
+
+    Each token is expanded with the app server's canonicalization, so every spelling
+    Codex accepts counts. A session's args stop at a ``--`` separator, since what follows
+    is prompt text. A configured wrapper's tail is scanned past it, as its ``-c`` options
+    still reach Codex before the generated overrides.
+    """
+    tokens: list[str] = []
+    for arg in args:
+        if arg == "--" and not past_separator:
+            break
+        tokens.extend(canonical_codex_launch_args([arg]))
+    for index, token in enumerate(tokens):
+        if token in ("-c", "--config") and index + 1 < len(tokens):
+            assignment = tokens[index + 1]
+        elif token.startswith(("--config=", "-c=")):
+            assignment = token.split("=", 1)[1]
+        else:
+            continue
+        if assignment.partition("=")[0].strip() == "model_auto_compact_token_limit":
+            return True
+    return False
+
+
+def codex_auto_compact_launch_args(
+    terminal_launch_args: Sequence[str] | None,
+    auto_compact_window: int | None,
+    *,
+    configured_args: Sequence[str] = (),
+) -> list[str] | None:
+    """Return the launch args with Codex's auto-compaction limit set, unless one is explicit.
+
+    An explicit limit is one in the session's launch args or in the configured app-server
+    args, which precede the generated overrides, so a Factory default there would win.
+    The limit goes first, ahead of any ``--`` prompt separator the args carry.
+
+    :param terminal_launch_args: Persisted Codex launch arguments, e.g.
+        ``["--model", "gpt-6"]``.
+    :param auto_compact_window: Token count to compact at, e.g. ``250000``;
+        ``None`` leaves the args unchanged.
+    :param configured_args: The configured app-server wrapper's args, e.g.
+        ``["-c", "model_auto_compact_token_limit=90000"]``.
+    :returns: The launch args, e.g. ``["-c", "model_auto_compact_token_limit=250000", ...]``.
+    """
+    args = list(terminal_launch_args) if terminal_launch_args is not None else None
+    if (
+        auto_compact_window is None
+        or _sets_auto_compact_limit(configured_args, past_separator=True)
+        or _sets_auto_compact_limit(terminal_launch_args or [], past_separator=False)
+    ):
+        return args
+    return ["-c", f"model_auto_compact_token_limit={auto_compact_window}", *(args or [])]
+
+
 _OMNIGENT_TOOL_APPROVAL_KEY = re.compile(r"mcp_servers\.omnigent\.tools\.([a-z_]+)\.approval_mode")
 
 

@@ -1,0 +1,311 @@
+{
+  "version": "lucide-scenes-v1",
+  "source": "https://github.com/lucide-icons/lucide",
+  "sourceHashes": {
+    "calendar-days": "9330eb8d7c4989e97b6361314abbf02953243c602874725c9e58ceca00da3bd7",
+    "database-arrow-up": "266c702aefc2355eacb3fdf1fb77be1a784f022e21b9113d9b5c1f5a39650d2e",
+    "chart-column-increasing": "3c20178ab3fd13fa06176f1e391b50d68bdca07f8116913eb7918fb8d028d524",
+    "file-pen-line": "a5eb2fceab005296a3d2240396869db01c86292e95207eeef65bb11166ec9a3e",
+    "pen-tool": "b97f3d3575fc2e5c1f1015324627c54c40b123f79485741d541ca766dc5f8961",
+    "list-checks": "08d26ab05aaf724222c4c0cd5a19d5eae753b2a5fff0eb2d81759dde11bac6b6",
+    "pause": "f122ec4ea7f5693a0b1baafa9c708b53980dc87b4aacb297c6e6f71c1a4c115c",
+    "square": "bd979354f0ab184b95cecf03eedefe40c2dc65830ac6d7e60017b2b25a354acb"
+  },
+  "compilerSha256": "643998eec654548cff14abdbe6c0dcca99495a0d6e3b1fe02e5a36ae2c1533d8",
+  "encoding": {
+    ".": "transparent",
+    "p": "opaque warm paper",
+    "i": "darkest avatar ink",
+    "a": "dark avatar-tinted accent"
+  },
+  "scenes": {
+    "planning": {
+      "icon": "calendar-days",
+      "motion": "Dates are selected in sequence.",
+      "frames": {
+        "7": [
+          ".ppppp.piiiiippiiiiippiapiippiippippiiiiip.ppppp.",
+          ".ppppp.piiiiippiiiiippiapiippiippippiiiiip.ppppp.",
+          ".ppppp.piiiiippiiiiippiipaippippiippiiiiip.ppppp.",
+          ".ppppp.piiiiippiiiiippiipaippippiippiiiiip.ppppp.",
+          ".ppppp.piiiiippiiiiippiipiippiappippiiiiip.ppppp.",
+          ".ppppp.piiiiippiiiiippiipiippiappippiiiiip.ppppp.",
+          ".ppppp.piiiiippiiiiippiipiippippaippiiiiip.ppppp.",
+          ".ppppp.piiiiippiiiiippiipiippippaippiiiiip.ppppp."
+        ],
+        "9": [
+          ".ppppppp.ppiiiiipppipipppippiiiiiiippipapppippipapppippipppppipppiiiiiip.ppppppp.",
+          ".ppppppp.ppiiiiipppipipppippiiiiiiippipapppippipapppippipppppipppiiiiiip.ppppppp.",
+          ".ppppppp.ppiiiiipppipipppippiiiiiiippippappippippappippipppppipppiiiiiip.ppppppp.",
+          ".ppppppp.ppiiiiipppipipppippiiiiiiippipppapippipppapippipppppipppiiiiiip.ppppppp.",
+          ".ppppppp.ppiiiiipppipipppippiiiiiiippipppppippipapppippipapppipppiiiiiip.ppppppp.",
+          ".ppppppp.ppiiiiipppipipppippiiiiiiippipppppippipapppippipapppipppiiiiiip.ppppppp.",
+          ".ppppppp.ppiiiiipppipipppippiiiiiiippipppppippippappippippappipppiiiiiip.ppppppp.",
+          ".ppppppp.ppiiiiipppipipppippiiiiiiippipppppippipppppippipppapipppiiiiiip.ppppppp."
+        ],
+        "12": [
+          ".pppppppppp.ppppippippppppiiiiiiiippppippppppippppiiiiiiiippppipappppippppiaappipippppipappppippppipippppippppiiiiiiiipppppppppppppp.pppppppppp.",
+          ".pppppppppp.ppppippippppppiiiiiiiippppippppppippppiiiiiiiippppipappppippppiaappipippppipappppippppipippppippppiiiiiiiipppppppppppppp.pppppppppp.",
+          ".pppppppppp.ppppippippppppiiiiiiiippppippppppippppiiiiiiiippppipppippippppipiaaipippppippppppippppipippppippppiiiiiiiipppppppppppppp.pppppppppp.",
+          ".pppppppppp.ppppippippppppiiiiiiiippppippppppippppiiiiiiiippppippppapippppipippaaippppippppppippppipippppippppiiiiiiiipppppppppppppp.pppppppppp.",
+          ".pppppppppp.ppppippippppppiiiiiiiippppippppppippppiiiiiiiippppippppppippppipippipippppipappppippppipappppippppiiiiiiiipppppppppppppp.pppppppppp.",
+          ".pppppppppp.ppppippippppppiiiiiiiippppippppppippppiiiiiiiippppippppppippppipippipippppipappppippppipappppippppiiiiiiiipppppppppppppp.pppppppppp.",
+          ".pppppppppp.ppppippippppppiiiiiiiippppippppppippppiiiiiiiippppippppppippppipippipippppipppappippppipiaappippppiiiiiiiipppppppppppppp.pppppppppp.",
+          ".pppppppppp.ppppippippppppiiiiiiiippppippppppippppiiiiiiiippppippppppippppipippipippppippppapippppipippaaippppiiiiiiiipppppppppppppp.pppppppppp."
+        ]
+      }
+    },
+    "fetching-data": {
+      "icon": "database-arrow-up",
+      "motion": "The arrow rises from the database and resets.",
+      "frames": {
+        "7": [
+          ".ppppp.piiiiippiiiiippipppippiiiiappiipaaa.ppppa.",
+          ".ppppp.piiiiippiiiiippipppippiiiiappiipaaa.ppppa.",
+          ".ppppp.piiiiippiiiiippipppippiiiaappiipaap.ppppp.",
+          ".ppppp.piiiiippiiiiippipppippiiiaappiipaap.ppppp.",
+          ".ppppp.piiiiippiiiiippipppippiiiaaapiippap.ppppp.",
+          ".ppppp.piiiiippiiiiippipppippiiiaaapiippap.ppppp.",
+          ".ppppp.piiiiippiiiiippipppippiiiaappiipaap.ppppp.",
+          ".ppppp.piiiiippiiiiippipppippiiiaappiipaap.ppppp."
+        ],
+        "9": [
+          ".ppppppp.ppiiiiipppiipppiippiiiiiiippipppppippiiiiippppipppaaapppiiiaaap.pppppap.",
+          ".ppppppp.ppiiiiipppiipppiippiiiiiiippipppppippiiiiippppipppaaapppiiiaaap.pppppap.",
+          ".ppppppp.ppiiiiipppiipppiippiiiiiiippipppppippiiiiiaappipppaaapppiiipaap.ppppppp.",
+          ".ppppppp.ppiiiiipppiipppiippiiiiiiippipppppippiiiiiaappipppaaapppiiipaap.ppppppp.",
+          ".ppppppp.ppiiiiipppiipppiippiiiiiiippipppppippiiiiiaappipppaaapppiiipapp.ppppppp.",
+          ".ppppppp.ppiiiiipppiipppiippiiiiiiippipppppippiiiiiaappipppaaapppiiipapp.ppppppp.",
+          ".ppppppp.ppiiiiipppiipppiippiiiiiiippipppppippiiiiiaappipppaaaappiiipapp.ppppppp.",
+          ".ppppppp.ppiiiiipppiipppiippiiiiiiippipppppippiiiiiaappipppaaapppiiipaap.ppppppp."
+        ],
+        "12": [
+          ".pppppppppp.ppppiiiippppppiippppiippppiipppppippppiiiiiiiippppippppppippppiippppppppppiiiiipaappppippppaaaapppiipppaaaappppiiiipaapp.ppppppppap.",
+          ".pppppppppp.ppppiiiippppppiippppiippppiipppppippppiiiiiiiippppippppppippppiippppppppppiiiiipaappppippppaaaapppiipppaaaappppiiiipaapp.ppppppppap.",
+          ".pppppppppp.ppppiiiippppppiippppiippppiipppppippppiiiiiiiippppippppppippppiipppppippppiiiiiiaappppippppaaaapppiipppaaaappppiiiipaapp.pppppppppp.",
+          ".pppppppppp.ppppiiiippppppiippppiippppiipppppippppiiiiiiiippppippppppippppiipppppippppiiiiiiaappppippppaaaapppiipppaaaappppiiiipaapp.pppppppppp.",
+          ".pppppppppp.ppppiiiippppppiippppiippppiipppppippppiiiiiiiippppippppppippppiippppaappppiiiiiaaaapppippppaaaapppiippppaapppppiiiippppp.pppppppppp.",
+          ".pppppppppp.ppppiiiippppppiippppiippppiipppppippppiiiiiiiippppippppppippppiippppaappppiiiiiaaaapppippppaaaapppiippppaapppppiiiippppp.pppppppppp.",
+          ".pppppppppp.ppppiiiippppppiippppiippppiipppppippppiiiiiiiippppippppppippppiipppppappppiiiiiiaaapppippppaaaapppiippppaapppppiiiipaapp.pppppppppp.",
+          ".pppppppppp.ppppiiiippppppiippppiippppiipppppippppiiiiiiiippppippppppippppiipppppippppiiiiiiaappppippppaaaapppiipppaaaappppiiiipaapp.pppppppppp."
+        ]
+      }
+    },
+    "analyzing": {
+      "icon": "chart-column-increasing",
+      "motion": "The three bars grow from left to right, then hold.",
+      "frames": {
+        "7": [
+          ".ppppp.pippppppippppppippppppippppppiiiiip.ppppp.",
+          ".ppppp.pippppppippppppippppppiaappppiiiiip.ppppp.",
+          ".ppppp.pippppppippppppipappppiaaapppiiiiip.ppppp.",
+          ".ppppp.pippppppippppppipaapppiaaapppiiiiip.ppppp.",
+          ".ppppp.pippppppippppppipaapppiaaapppiiiiip.ppppp.",
+          ".ppppp.pippppppippppppipaapppiaaapppiiiiip.ppppp.",
+          ".ppppp.pippppppippppppipaapppiaaapppiiiiip.ppppp.",
+          ".ppppp.pippppppippppppipaapppiaaapppiiiiip.ppppp."
+        ],
+        "9": [
+          ".ppppppp.pippppppppippppppppippppppppippppppppippppapppipppppppppiiiiiip.ppppppp.",
+          ".ppppppp.pippppppppippppppppippppppppippppppppipappapppipppppppppiiiiiip.ppppppp.",
+          ".ppppppp.pippppppppippppppppippppppppippppppppipaapapppipppppppppiiiiiip.ppppppp.",
+          ".ppppppp.pippppppppippppppppippppapppippapapppipaapapppipppppppppiiiiiip.ppppppp.",
+          ".ppppppp.pippppppppippppapppippppapppippapapppipaapapppipppppppppiiiiiip.ppppppp.",
+          ".ppppppp.pippppppppippppapppippppapppippapapppipaapapppipppppppppiiiiiip.ppppppp.",
+          ".ppppppp.pippppppppippppapppippppapppippapapppipaapapppipppppppppiiiiiip.ppppppp.",
+          ".ppppppp.pippppppppippppapppippppapppippapapppipaapapppipppppppppiiiiiip.ppppppp."
+        ],
+        "12": [
+          ".pppppppppp.ppppppppppppppipppppppppppipppppppppppipppppppppppipppppppppppipppppppppppipppapapppppipppppppppppiiiiiiiipppppppppppppp.pppppppppp.",
+          ".pppppppppp.ppppppppppppppipppppppppppipppppppppppipppppppppppipppppppppppipppppppppppipapapapppppipppppppppppiiiiiiiipppppppppppppp.pppppppppp.",
+          ".pppppppppp.ppppppppppppppipppppppppppipppppppppppipppppppppppipppppppppppipppapapppppipapapapppppipapppppppppiiiiiiiipppppppppppppp.pppppppppp.",
+          ".pppppppppp.ppppppppppppppipppppppppppipppppppppppipppapppppppipppapapppppipppapapppppipapapapppppipapapppppppiiiiiiiipppppppppppppp.pppppppppp.",
+          ".pppppppppp.ppppppppppppppipppppppppppipppppapppppipppapapppppipppapapppppipppapapppppipapapapppppipapapapppppiiiiiiiipppppppppppppp.pppppppppp.",
+          ".pppppppppp.ppppppppppppppipppppppppppipppppapppppipppapapppppipppapapppppipppapapppppipapapapppppipapapapppppiiiiiiiipppppppppppppp.pppppppppp.",
+          ".pppppppppp.ppppppppppppppipppppppppppipppppapppppipppapapppppipppapapppppipppapapppppipapapapppppipapapapppppiiiiiiiipppppppppppppp.pppppppppp.",
+          ".pppppppppp.ppppppppppppppipppppppppppipppppapppppipppapapppppipppapapppppipppapapppppipapapapppppipapapapppppiiiiiiiipppppppppppppp.pppppppppp."
+        ]
+      }
+    },
+    "writing": {
+      "icon": "file-pen-line",
+      "motion": "The pen writes while its short line extends.",
+      "frames": {
+        "7": [
+          ".ppppp.piiiipppippipppippaappipaaappiiaaip.ppppp.",
+          ".ppppp.piiiipppippipppippaappipaaappiiiaip.ppppp.",
+          ".ppppp.piiiipppippiappippaaapipiaappiiiiip.ppppp.",
+          ".ppppp.piiiipppippiappippaaapipiaappiiiiip.ppppp.",
+          ".ppppp.piiiipppippiaapippaaapippaappiiiiip.ppppp.",
+          ".ppppp.piiiipppippiaapippaaapippaappiiiiip.ppppp.",
+          ".ppppp.piiiipppippiappippaappipiaappiiiiip.ppppp.",
+          ".ppppp.piiiipppippiappippaappipiaappiiiiip.ppppp."
+        ],
+        "9": [
+          ".ppppppp.ppiiiippppppppiipppppppippppppppaaapppppaaappppiiaaappppiiiiipp.ppppppp.",
+          ".ppppppp.ppiiiippppppppiipppppppippppppppaaapppppaaappppiiaaappppiiiiipp.ppppppp.",
+          ".ppppppp.ppiiiippppppppiipppppppipapppppppaaapppppaaapppiiiaappppiiiiipp.ppppppp.",
+          ".ppppppp.ppiiiippppppppiipppppppipapppppppaaapppppaaapppiiiiappppiiiiipp.ppppppp.",
+          ".ppppppp.ppiiiippppppppiipppppppipaappppppaaapppppaaappiiiiiippppiiiiipp.ppppppp.",
+          ".ppppppp.ppiiiippppppppiipppppppipaappppppaaapppppaaappiiiiiippppiiiiipp.ppppppp.",
+          ".ppppppp.ppiiiippppppppiipppppppiaappppppaaappppppaapppiiiiiippppiiiiipp.ppppppp.",
+          ".ppppppp.ppiiiippppppppiipppppppiaappppppaaappppppaapppiiiiiippppiiiiipp.ppppppp."
+        ],
+        "12": [
+          ".pppppppppp.pppiiiiippppppipppiiipppppipppipipppppipppppppppppipppppaappppippppapappppipppapaappppipipaaapppppipppappipppppiiiiiiipp.pppppppppp.",
+          ".pppppppppp.pppiiiiippppppipppiiipppppipppipipppppipppppppppppipppppaappppippppapappppipppapaappppipiiaaapppppipppappipppppiiiiiiipp.pppppppppp.",
+          ".pppppppppp.pppiiiiippppppipppiiipppppipppipipppppippppppaapppipppppaaapppippppaapapppippppapappppiiiiiaapppppippppppipppppiiiiiiipp.pppppppppp.",
+          ".pppppppppp.pppiiiiippppppipppiiipppppipppipipppppippppppaapppipppppaaapppippppaapapppippppapappppiiiiiaapppppippppppipppppiiiiiiipp.pppppppppp.",
+          ".pppppppppp.pppiiiiippppppipppiiipppppipppipipppppippppppaapppipppppaapappippppaapapppippppaaappppiiiiiiapppppippppppipppppiiiiiiipp.pppppppppp.",
+          ".pppppppppp.pppiiiiippppppipppiiipppppipppipipppppippppppaapppipppppaapappippppaapapppippppaaappppiiiiiiipppppippppppipppppiiiiiiipp.pppppppppp.",
+          ".pppppppppp.pppiiiiippppppipppiiipppppipppipipppppippppppappppipppppapapppippppapaapppipppapaappppiiiiiiipppppippppppipppppiiiiiiipp.pppppppppp.",
+          ".pppppppppp.pppiiiiippppppipppiiipppppipppipipppppippppppappppipppppapapppippppapaapppipppapaappppiiiiiiipppppippppppipppppiiiiiiipp.pppppppppp."
+        ]
+      }
+    },
+    "designing": {
+      "icon": "pen-tool",
+      "motion": "The pen nib pivots gently around its point.",
+      "frames": {
+        "7": [
+          ".ppppp.piiiipppiiaipppiaaiipppiiiippppiipp.ppppp.",
+          ".ppppp.piiiipppiiaipppiaaiipppiiiippppiipp.ppppp.",
+          ".ppppp.piiiipppiiaipppiaaiippiiiiippppiipp.ppppp.",
+          ".ppppp.piiippppiipipppiaaipppiiiiipppiiipp.ppipp.",
+          ".ppppp.piiippppiipipppiaaipppiiiiipppiiipp.ppipp.",
+          ".ppppp.piiiipppiiaipppiaaiippiiiiippppiipp.ppppp.",
+          ".ppppp.piiiipppiiaipppiaaiipppiiiippppiipp.ppppp.",
+          ".ppppp.piiiipppiiaipppiaaiipppiiiippppiipp.ppppp."
+        ],
+        "9": [
+          ".ppppppp.piiiipppppiippiipppipiapippppiaapiipppippiiippppiiiipppppppiipp.ppppppp.",
+          ".ppppppp.piiiipppppiippiipppipiapippppiaapiipppippiiippppiiiipppppppiipp.ppppppp.",
+          ".ppppppp.piiippppppiipiippppipiapippppiaapiipppippiiippppiiiippppppiippp.ppppppp.",
+          ".ppppppp.piiippppppiipiippppipipippppipaapipppipppiiipppiiiiiipppppiippp.ppppppp.",
+          ".ppppppp.piiippppppiipiippppipipippppipaapipppipppiiipppiiiiiipppppiippp.ppppppp.",
+          ".ppppppp.piiippppppiipiippppipiapippppiaapiipppippiiippppiiiippppppiippp.ppppppp.",
+          ".ppppppp.piiiipppppiippiipppipiapippppiaapiipppippiiippppiiiipppppppiipp.ppppppp.",
+          ".ppppppp.piiiipppppiippiipppipiapippppiaapiipppippiiippppiiiipppppppiipp.ppppppp."
+        ],
+        "12": [
+          ".pppppppppp.ppiipppppppppiiiiiiipppppiiippppipppppipiaapipppppippaapiipppppipaapipippppipppipiipppppiiippippppppppiiippppppppppppppp.pppppppppp.",
+          ".pppppppppp.ppiipppppppppiiiiiiipppppiiippppipppppipiaapipppppippaapiipppppipaapipippppipppipiipppppiiippippppppppiiippppppppppppppp.pppppppppp.",
+          ".pppppppppp.ppiipppppppppiiiiiippppppiiipppiipppppipiappipppppipaaapipppppippaapiiippppipppippippppiiiippippppppppipipppppppppiipppp.pppppppppp.",
+          ".pppppppppp.ppiipppppppppiiiiipppppppiiippiipppppiiiippiipppppipaaapipppppipaaapipppppippppiiipppppiiiippipppppppipiippppppppiiipppp.pppppppppp.",
+          ".pppppppppp.ppiipppppppppiiiiipppppppiiippiipppppiiiippiipppppipaaapipppppipaaapipppppippppiiipppppiiiippipppppppipiippppppppiiipppp.pppppppppp.",
+          ".pppppppppp.ppiipppppppppiiiiiippppppiiipppiipppppipiappipppppipaaapipppppippaapiiippppipppippippppiiiippippppppppipipppppppppiipppp.pppppppppp.",
+          ".pppppppppp.ppiipppppppppiiiiiiipppppiiippppipppppipiaapipppppippaapiipppppipaapipippppipppipiipppppiiippippppppppiiippppppppppppppp.pppppppppp.",
+          ".pppppppppp.ppiipppppppppiiiiiiipppppiiippppipppppipiaapipppppippaapiipppppipaapipippppipppipiipppppiiippippppppppiiippppppppppppppp.pppppppppp."
+        ]
+      }
+    },
+    "testing": {
+      "icon": "list-checks",
+      "motion": "The checks appear in sequence.",
+      "frames": {
+        "7": [
+          ".ppppp.ppppiippppppppppppiippppppppppppiip.ppppp.",
+          ".ppppp.ppppiippaappppppppiippppppppppppiip.ppppp.",
+          ".ppppp.ppppiippaappppppppiippppppppppppiip.ppppp.",
+          ".ppppp.ppppiippaappppppppiippppppppppppiip.ppppp.",
+          ".ppppp.ppppiippaappppppppiippaapppppappiip.ppppp.",
+          ".ppppp.ppppiippaappppppppiippaapppppappiip.ppppp.",
+          ".ppppp.ppppiippaappppppppiippaapppppappiip.ppppp.",
+          ".ppppp.ppppiippaappppppppiippaapppppappiip.ppppp."
+        ],
+        "9": [
+          ".ppppppp.ppppppppppppppiiipppppppppppppppiiipppppppppppppppiiipppppppppp.ppppppp.",
+          ".ppppppp.ppppppppppppapiiipppapppppppppppiiipppppppppppppppiiipppppppppp.ppppppp.",
+          ".ppppppp.ppppppppppppapiiipppapppppppppppiiipppppppppppppppiiipppppppppp.ppppppp.",
+          ".ppppppp.ppppppppppppapiiipppapppppppppppiiipppppppppppppppiiipppppppppp.ppppppp.",
+          ".ppppppp.ppppppppppppapiiipppapppppppppppiiippppappppppaappiiipppppppppp.ppppppp.",
+          ".ppppppp.ppppppppppppapiiipppapppppppppppiiippppappppppaappiiipppppppppp.ppppppp.",
+          ".ppppppp.ppppppppppppapiiipppapppppppppppiiippppappppppaappiiipppppppppp.ppppppp.",
+          ".ppppppp.ppppppppppppapiiipppapppppppppppiiippppappppppaappiiipppppppppp.ppppppp."
+        ],
+        "12": [
+          ".pppppppppp.ppppppppppppppppppppppppppppppiiiippppppppppppppppppppppppppppppppiiiippppppppppppppppppppppppppppppppiiiipppppppppppppp.pppppppppp.",
+          ".pppppppppp.ppppppppppppppppppppppppppppapiiiippppaappppppppppppppppppppppppppiiiippppppppppppppppppppppppppppppppiiiipppppppppppppp.pppppppppp.",
+          ".pppppppppp.ppppppppppppppppppppppppppppapiiiippppaappppppppppppppppppppppppppiiiippppppppppppppppppppppppppppppppiiiipppppppppppppp.pppppppppp.",
+          ".pppppppppp.ppppppppppppppppppppppppppppapiiiippppaappppppppppppppppppppppppppiiiippppppppppppppppppppppppppppppppiiiipppppppppppppp.pppppppppp.",
+          ".pppppppppp.ppppppppppppppppppppppppppppapiiiippppaappppppppppppppppppppppppppiiiippppppapppppppppaappppppppppppppiiiipppppppppppppp.pppppppppp.",
+          ".pppppppppp.ppppppppppppppppppppppppppppapiiiippppaappppppppppppppppppppppppppiiiippppppapppppppppaappppppppppppppiiiipppppppppppppp.pppppppppp.",
+          ".pppppppppp.ppppppppppppppppppppppppppppapiiiippppaappppppppppppppppppppppppppiiiippppppapppppppppaappppppppppppppiiiipppppppppppppp.pppppppppp.",
+          ".pppppppppp.ppppppppppppppppppppppppppppapiiiippppaappppppppppppppppppppppppppiiiippppppapppppppppaappppppppppppppiiiipppppppppppppp.pppppppppp."
+        ]
+      }
+    },
+    "paused": {
+      "icon": "pause",
+      "motion": "Steady filled pause bars.",
+      "frames": {
+        "7": [
+          ".ppppp.pppppppppipippppipippppipippppppppp.ppppp.",
+          ".ppppp.pppppppppipippppipippppipippppppppp.ppppp.",
+          ".ppppp.pppppppppipippppipippppipippppppppp.ppppp.",
+          ".ppppp.pppppppppipippppipippppipippppppppp.ppppp.",
+          ".ppppp.pppppppppipippppipippppipippppppppp.ppppp.",
+          ".ppppp.pppppppppipippppipippppipippppppppp.ppppp.",
+          ".ppppp.pppppppppipippppipippppipippppppppp.ppppp.",
+          ".ppppp.pppppppppipippppipippppipippppppppp.ppppp."
+        ],
+        "9": [
+          ".ppppppp.ppppppppppppppppppppiipiippppiipiippppiipiipppppipppppppppppppp.ppppppp.",
+          ".ppppppp.ppppppppppppppppppppiipiippppiipiippppiipiipppppipppppppppppppp.ppppppp.",
+          ".ppppppp.ppppppppppppppppppppiipiippppiipiippppiipiipppppipppppppppppppp.ppppppp.",
+          ".ppppppp.ppppppppppppppppppppiipiippppiipiippppiipiipppppipppppppppppppp.ppppppp.",
+          ".ppppppp.ppppppppppppppppppppiipiippppiipiippppiipiipppppipppppppppppppp.ppppppp.",
+          ".ppppppp.ppppppppppppppppppppiipiippppiipiippppiipiipppppipppppppppppppp.ppppppp.",
+          ".ppppppp.ppppppppppppppppppppiipiippppiipiippppiipiipppppipppppppppppppp.ppppppp.",
+          ".ppppppp.ppppppppppppppppppppiipiippppiipiippppiipiipppppipppppppppppppp.ppppppp."
+        ],
+        "12": [
+          ".pppppppppp.pppppppppppppppppppppppppppiippiippppppiippiippppppiippiippppppiippiippppppiippiippppppiippiippppppppppppppppppppppppppp.pppppppppp.",
+          ".pppppppppp.pppppppppppppppppppppppppppiippiippppppiippiippppppiippiippppppiippiippppppiippiippppppiippiippppppppppppppppppppppppppp.pppppppppp.",
+          ".pppppppppp.pppppppppppppppppppppppppppiippiippppppiippiippppppiippiippppppiippiippppppiippiippppppiippiippppppppppppppppppppppppppp.pppppppppp.",
+          ".pppppppppp.pppppppppppppppppppppppppppiippiippppppiippiippppppiippiippppppiippiippppppiippiippppppiippiippppppppppppppppppppppppppp.pppppppppp.",
+          ".pppppppppp.pppppppppppppppppppppppppppiippiippppppiippiippppppiippiippppppiippiippppppiippiippppppiippiippppppppppppppppppppppppppp.pppppppppp.",
+          ".pppppppppp.pppppppppppppppppppppppppppiippiippppppiippiippppppiippiippppppiippiippppppiippiippppppiippiippppppppppppppppppppppppppp.pppppppppp.",
+          ".pppppppppp.pppppppppppppppppppppppppppiippiippppppiippiippppppiippiippppppiippiippppppiippiippppppiippiippppppppppppppppppppppppppp.pppppppppp.",
+          ".pppppppppp.pppppppppppppppppppppppppppiippiippppppiippiippppppiippiippppppiippiippppppiippiippppppiippiippppppppppppppppppppppppppp.pppppppppp."
+        ]
+      }
+    },
+    "stopped": {
+      "icon": "square",
+      "motion": "A steady filled stop square.",
+      "frames": {
+        "7": [
+          ".ppppp.pppppppppiiippppiiippppiiippppppppp.ppppp.",
+          ".ppppp.pppppppppiiippppiiippppiiippppppppp.ppppp.",
+          ".ppppp.pppppppppiiippppiiippppiiippppppppp.ppppp.",
+          ".ppppp.pppppppppiiippppiiippppiiippppppppp.ppppp.",
+          ".ppppp.pppppppppiiippppiiippppiiippppppppp.ppppp.",
+          ".ppppp.pppppppppiiippppiiippppiiippppppppp.ppppp.",
+          ".ppppp.pppppppppiiippppiiippppiiippppppppp.ppppp.",
+          ".ppppp.pppppppppiiippppiiippppiiippppppppp.ppppp."
+        ],
+        "9": [
+          ".ppppppp.pppppppppppppppppppppiiippppppiiippppppiiippppppppppppppppppppp.ppppppp.",
+          ".ppppppp.pppppppppppppppppppppiiippppppiiippppppiiippppppppppppppppppppp.ppppppp.",
+          ".ppppppp.pppppppppppppppppppppiiippppppiiippppppiiippppppppppppppppppppp.ppppppp.",
+          ".ppppppp.pppppppppppppppppppppiiippppppiiippppppiiippppppppppppppppppppp.ppppppp.",
+          ".ppppppp.pppppppppppppppppppppiiippppppiiippppppiiippppppppppppppppppppp.ppppppp.",
+          ".ppppppp.pppppppppppppppppppppiiippppppiiippppppiiippppppppppppppppppppp.ppppppp.",
+          ".ppppppp.pppppppppppppppppppppiiippppppiiippppppiiippppppppppppppppppppp.ppppppp.",
+          ".ppppppp.pppppppppppppppppppppiiippppppiiippppppiiippppppppppppppppppppp.ppppppp."
+        ],
+        "12": [
+          ".pppppppppp.ppppppppppppppppppppppppppppppppppppppppiiiippppppppiiiippppppppiiiippppppppiiiipppppppppppppppppppppppppppppppppppppppp.pppppppppp.",
+          ".pppppppppp.ppppppppppppppppppppppppppppppppppppppppiiiippppppppiiiippppppppiiiippppppppiiiipppppppppppppppppppppppppppppppppppppppp.pppppppppp.",
+          ".pppppppppp.ppppppppppppppppppppppppppppppppppppppppiiiippppppppiiiippppppppiiiippppppppiiiipppppppppppppppppppppppppppppppppppppppp.pppppppppp.",
+          ".pppppppppp.ppppppppppppppppppppppppppppppppppppppppiiiippppppppiiiippppppppiiiippppppppiiiipppppppppppppppppppppppppppppppppppppppp.pppppppppp.",
+          ".pppppppppp.ppppppppppppppppppppppppppppppppppppppppiiiippppppppiiiippppppppiiiippppppppiiiipppppppppppppppppppppppppppppppppppppppp.pppppppppp.",
+          ".pppppppppp.ppppppppppppppppppppppppppppppppppppppppiiiippppppppiiiippppppppiiiippppppppiiiipppppppppppppppppppppppppppppppppppppppp.pppppppppp.",
+          ".pppppppppp.ppppppppppppppppppppppppppppppppppppppppiiiippppppppiiiippppppppiiiippppppppiiiipppppppppppppppppppppppppppppppppppppppp.pppppppppp.",
+          ".pppppppppp.ppppppppppppppppppppppppppppppppppppppppiiiippppppppiiiippppppppiiiippppppppiiiipppppppppppppppppppppppppppppppppppppppp.pppppppppp."
+        ]
+      }
+    }
+  }
+}

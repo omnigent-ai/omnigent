@@ -14131,6 +14131,13 @@
             "title": "Created At",
             "type": "integer"
           },
+          "dropped_pending_inputs": {
+            "default": 0,
+            "description": "Waiting messages the in-memory index dropped past its per-session cap, as counted by the replica that served the read. `0` when none were dropped.",
+            "format": "int64",
+            "title": "Dropped Pending Inputs",
+            "type": "integer"
+          },
           "external_session_id": {
             "anyOf": [
               {
