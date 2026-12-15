@@ -1,5 +1,5 @@
-// A Factory board's project tools, Files and Team, opened from a rail of tabs on the board's
-// right edge. The open tool is the `tool` search parameter; the panel's width persists.
+// A Factory board's project tools open from tabs on its right edge.
+// The open tool is the `tool` search parameter; the panel's width persists.
 // On desktop the rail and open tool run the window's full height, beside the shell header.
 // Phones have no rail: a tool fills the screen.
 
@@ -11,7 +11,7 @@ import {
   type ReactNode,
   type RefObject,
 } from "react";
-import { ClockIcon, FolderIcon, MessageCircleIcon, UsersIcon } from "lucide-react";
+import { BrainIcon, ClockIcon, FolderIcon, MessageCircleIcon, UsersIcon } from "lucide-react";
 import { create } from "zustand";
 import { useQuery } from "@tanstack/react-query";
 import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
@@ -38,6 +38,7 @@ import { resolvedSharedProjectId, sharedProjectLookupOptions } from "./useFactor
 export const FACTORY_PROJECT_TOOLS = [
   { id: "files", label: "Files", Icon: FolderIcon, available: true, ownsEscape: true },
   { id: "team", label: "Team", Icon: UsersIcon, available: true, ownsEscape: false },
+  { id: "memory", label: "Memory", Icon: BrainIcon, available: true, ownsEscape: false },
   {
     id: "automations",
     label: "Automations",

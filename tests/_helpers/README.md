@@ -46,7 +46,8 @@ retain configuration, fault injection and behavioral assertions.
 | Whether the mock LLM server answers `/stats` yet, for a readiness loop | `mock_llm_answers` in [mock_llm.py](mock_llm.py) | [Process e2e fixture](../e2e/conftest.py), [browser e2e fixture](../e2e_ui/conftest.py) |
 | Tool names from captured mock-provider requests | `advertised_tool_names` in [mock_llm.py](mock_llm.py) | [MCP enablement](../e2e/test_mcp_disabled_servers.py), [sidecar allow-list](../e2e_ui/chat/test_sidecar_mcp_allowlist.py) |
 | Launch activation, strict MCP user settings and Claude/Codex config layers for executor hooks | `launch_activation`, `write_mcp_inheritance`, `isolate_codex_system_layers`, `isolate_claude_settings` in [mcp_disabled_servers.py](mcp_disabled_servers.py) | [launch planning](../test_mcp_disabled_servers.py), [Codex launch](../inner/test_codex_executor.py) |
-| A tool call's result text from captured mock-provider requests | `captured_tool_result` in [mock_llm.py](mock_llm.py) | [Nested-agent permission mode](../e2e/test_nested_agent_permission_mode_e2e.py) |
+| A tool call's result text from captured mock-provider requests; `find_captured_tool_result` returns `None` before it exists | `captured_tool_result`, `find_captured_tool_result` in [mock_llm.py](mock_llm.py) | [Nested-agent permission mode](../e2e/test_nested_agent_permission_mode_e2e.py), [native unprompted tools](../e2e/test_codex_native_unprompted_tools_e2e.py) |
+| Runner whose Claude Code and Codex read test-owned `/etc/claude-code` and `/etc/codex` (managed settings, Codex system layers) in a private namespace (Linux) | `system_config_runner_bootstrap` in [system_config.py](system_config.py), passed to `start_runner(bootstrap=...)` | [Native unprompted tools](../e2e/test_claude_native_unprompted_tools_e2e.py) |
 | Hermetic stdio ACP agent process | `FAKE_ACP_AGENT_SCRIPT`, `FAKE_ACP_AGENT_REPLY` in [acp_agent.py](acp_agent.py) | [Files tab survives an ACP reply](../e2e_ui/files/test_files_tab_survives_acp_reply.py) |
 | Codex home with rollouts, `history_base` lineage and thread store | `CodexRollout`, `write_codex_thread_store` in [codex_rollout.py](codex_rollout.py) | [Codex import history](../e2e/test_host_import_codex_history_e2e.py) |
 | Instructions and cycles every thread of another process (e.g. a server) retires around a callable, via `perf_event_open`, with the reason when it can't count | `count_process`, `instruction_counting_unavailable` in [instruction_count.py](instruction_count.py) | [Host startup scan CPU](../e2e/test_host_startup_scan_server_cpu_e2e.py) |
@@ -85,7 +86,8 @@ assert response.status_code == 403
 `bundle_files` archives caller-supplied member names/bytes. Use
 `create_native_session(client, base_url, harness="codex", metadata=metadata)` for
 the production native-wrapper spec; it returns a response dict with `session_id`.
-Its supported harnesses and model restrictions are documented in the function.
+Its supported harnesses and model restrictions are documented in the function;
+`tool_groups={"files": True}` turns on an opt-in tool group in that spec.
 Neither upload helper binds a runner or deletes the session. Bind explicitly with
 `bind_session_runner` when needed: binding can start native terminals.
 

@@ -518,6 +518,7 @@ class OmnigentError(Exception):
         category: ErrorCategory | None = None,
         impact: ErrorImpact | None = None,
         phase: ErrorPhase | None = None,
+        details: dict[str, Any] | None = None,
     ) -> None:
         """
         Create a new application error.
@@ -536,10 +537,13 @@ class OmnigentError(Exception):
         :param phase: Lifecycle-phase override. Defaults to the mapping for
             ``code`` (see :func:`phase_for_code`); pass it where the raise site
             knows the stage better than the code does.
+        :param details: Optional structured data a client can act on, sent as
+            ``error.details``; omitted from the response when unset.
         """
         super().__init__(message)
         self.code = code
         self.message = message
+        self.details = details
         self._category_override = category
         self._impact_override = impact
         self._phase_override = phase
