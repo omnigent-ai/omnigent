@@ -50,6 +50,11 @@ const PERMISSION_MODE_CONCEPTS: Record<string, Record<string, PermissionModeConc
     default: "manual",
     skip: "full-access",
   },
+  genie: {
+    "ask-for-approval": "manual",
+    "approve-for-me": "automatic",
+    "full-access": "full-access",
+  },
 };
 
 const NATIVE_HARNESS_ALIASES: Record<string, string> = {
@@ -253,6 +258,35 @@ export const CODEX_NATIVE_APPROVAL_MODES: NativeHarnessMode[] = [
   },
 ];
 
+// Create-time Genie Code CLI permission modes, named like the rows of Genie's own
+// `/permissions` menu. Headless: the runner reads the launch-arg token and starts
+// Genie's thread with the matching sandbox and approval settings (mirrors
+// PERMISSION_LAUNCH_ARGS["genie"] in omnigent/native/permission_modes.py).
+// The New session picker starts on Full Access and sends its flag. A session without the
+// flag runs in Ask for approval, the mode the runner starts it in.
+export const GENIE_DEFAULT_PERMISSION_MODE = "full-access";
+export const GENIE_UNFLAGGED_PERMISSION_MODE = "ask-for-approval";
+export const GENIE_PERMISSION_MODES: NativeHarnessMode[] = [
+  {
+    value: "ask-for-approval",
+    label: "Ask for approval",
+    description: "Edit and run in the workspace; asks before internet access or edits elsewhere",
+    args: ["--genie-permission-mode", "ask-for-approval"],
+  },
+  {
+    value: "approve-for-me",
+    label: "Approve for me",
+    description: "Genie's reviewer approves low-risk actions outside the workspace for you",
+    args: ["--genie-permission-mode", "approve-for-me"],
+  },
+  {
+    value: "full-access",
+    label: "Full Access",
+    description: "Edit any file and access the internet without approval",
+    args: ["--genie-permission-mode", "full-access"],
+  },
+];
+
 // Conversation-label key for the DANGEROUS codex full-bypass opt-in. When
 // set to "1" the runner launches Codex with
 // `--dangerously-bypass-approvals-and-sandbox` (no approval prompts, no
@@ -295,6 +329,8 @@ export const APPROVAL_SKIPPING_PERMISSION_MODES: ReadonlySet<string> = new Set([
 export const NEW_AUTOMATION_PERMISSION_MODES: Readonly<Record<string, string>> = {
   "claude-native": "auto",
   "codex-native": "approve-for-me",
+  // Genie's reviewer needs a newer Genie (0.5.2); on 0.5.1 this asks until it ships.
+  genie: "approve-for-me",
 };
 
 /** Create-time permission choices shared by New Chat and automations. */
@@ -310,6 +346,8 @@ export function nativePermissionOptions(harness: string | null | undefined) {
       return AGY_NATIVE_SKIP_MODES;
     case "devin-native":
       return DEVIN_NATIVE_PERMISSION_MODES;
+    case "genie":
+      return GENIE_PERMISSION_MODES;
     default:
       return [];
   }
@@ -328,6 +366,8 @@ export function nativeDefaultPermissionMode(harness: string | null | undefined):
       return AGY_NATIVE_DEFAULT_SKIP_MODE;
     case "devin-native":
       return DEVIN_NATIVE_DEFAULT_PERMISSION_MODE;
+    case "genie":
+      return GENIE_UNFLAGGED_PERMISSION_MODE;
     default:
       return null;
   }

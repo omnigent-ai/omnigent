@@ -57,6 +57,7 @@ _ENV_SKILLS_FILTER = "HARNESS_GENIE_SKILLS_FILTER"
 _ENV_BUNDLE_DIR = "HARNESS_GENIE_BUNDLE_DIR"
 _ENV_SKILLS_DIR = "HARNESS_GENIE_SKILLS_DIR"
 _ENV_AGENT_NAME = "HARNESS_GENIE_AGENT_NAME"
+_ENV_PERMISSION_MODE = "HARNESS_GENIE_PERMISSION_MODE"
 
 
 def _resolve_os_env() -> OSEnvSpec:
@@ -119,6 +120,7 @@ def _build_genie_executor() -> Executor:
     return GenieExecutor(
         cwd=os.environ.get(_ENV_CWD) or os.environ.get("OMNIGENT_RUNNER_WORKSPACE") or None,
         os_env=_resolve_os_env(),
+        permission_mode=os.environ.get(_ENV_PERMISSION_MODE, "").strip() or "ask-for-approval",
         codex_path=resolve_harness_path("genie"),
         enable_web_search=_parse_truthy(_ENV_ENABLE_WEB_SEARCH, default=True),
         disable_native_tools=_parse_truthy(_ENV_DISABLE_NATIVE_TOOLS, default=False),

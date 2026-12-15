@@ -2602,6 +2602,9 @@ async def _permission_mode_launch_options(
             ) from exc
         if role_options is not None:
             return role_options
+    if task.permission_mode is None and harness == "genie":
+        # Nobody watches an automation's turns, so an unset Genie mode asks nothing.
+        return list(PERMISSION_LAUNCH_ARGS["genie"]["approve-for-me"]), {}
     if task.permission_mode is None and not factory_active:
         return None, {}
     if task.permission_mode is None:

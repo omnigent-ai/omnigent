@@ -1297,6 +1297,30 @@ async def test_get_client_seeds_model_and_reuses_without_respawn(
         await manager.shutdown()
 
 
+async def test_get_client_respawns_when_the_genie_permission_mode_changes(
+    manager: HarnessProcessManager,
+) -> None:
+    """A Genie mode is fixed at spawn, so a later turn with another mode respawns.
+
+    Without this, a launch-args change or a catch-up turn would keep the first
+    spawn's mode for the harness's whole life.
+    """
+    mode_key = "HARNESS_GENIE_PERMISSION_MODE"
+    await manager.start()
+    try:
+        await manager.get_client("conv_a", "genie", env={mode_key: "ask-for-approval"})
+        first = manager._entries["conv_a"]
+
+        await manager.get_client("conv_a", "genie", env={mode_key: "ask-for-approval"})
+        assert manager._entries["conv_a"] is first
+
+        await manager.get_client("conv_a", "genie", env={mode_key: "full-access"})
+        assert manager._entries["conv_a"] is not first
+        assert manager._entries["conv_a"].permission_mode == "full-access"
+    finally:
+        await manager.shutdown()
+
+
 # ── Idle reaping ───────────────────────────────────────────────
 
 
