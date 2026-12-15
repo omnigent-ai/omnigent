@@ -51,8 +51,9 @@ def _write(scope: LocalSpaceFiles, path: str, value: dict) -> None:
 
 def _write_behind_the_cache(scope: LocalSpaceFiles, path: str, value: dict | str) -> None:
     """Changes the stored file behind the cache, as a writer outside the owner does: *value* is
-    written as JSON, or as the raw text given."""
-    scope._resolve(path).write_text(value if isinstance(value, str) else json.dumps(value))
+    written as the store's compact JSON, or as the raw text given."""
+    text = value if isinstance(value, str) else json.dumps(value, separators=(",", ":"))
+    scope._resolve(path).write_text(text)
 
 
 def test_a_cached_value_cannot_be_changed_by_its_caller(scope: LocalSpaceFiles) -> None:
@@ -78,6 +79,54 @@ OWNER_MUTATIONS = [
         "delete", {"data/cards/two.json": NotFound}, {"data/cards": ["one.json"]}, id="delete"
     ),
 ]
+
+
+@pytest.mark.parametrize("read", ["single", "batched"])
+def test_a_large_file_is_cached_as_the_bytes_it_was_read_from_never_encoded_again(
+    scope: LocalSpaceFiles, monkeypatch: pytest.MonkeyPatch, read: str
+) -> None:
+    # A revision can hold about a megabyte of HTML. A cold fill keeps the bytes the store read
+    # and checked: it encodes nothing, since encoding a whole file holds the interpreter for
+    # every thread. The entry is charged the file's size, a hit answers the stored value, and a
+    # file the store refuses is neither answered nor cached.
+    from types import SimpleNamespace
+
+    from omnigent.stores.space_store import cache as cache_module
+
+    revision = {"html": "<main>" + "x" * 1_000_000 + "</main>", "sdk_version": 1}
+    _write(scope, "state/revisions/r1.json", revision)
+    _write(scope, "state/revisions/r2.json", {"html": "<main>Board</main>"})
+    _write_behind_the_cache(scope, "state/revisions/r2.json", '{"html": NaN}')
+    size = scope._resolve("state/revisions/r1.json").stat().st_size
+    encodes: list[int] = []
+
+    def dumps(value: Any, **options: Any) -> str:
+        encodes.append(1)
+        return json.dumps(value, **options)
+
+    monkeypatch.setattr(cache_module, "json", SimpleNamespace(dumps=dumps, loads=json.loads))
+    cache = _cache()
+    files = cache.files(scope, SPACE, SHARED)
+
+    if read == "single":
+        cold = files.read_json("state/revisions/r1.json")
+        with pytest.raises(CorruptData):
+            files.read_json("state/revisions/r2.json")
+    else:
+        cold, refused = files.read_json_batch(
+            ["state/revisions/r1.json", "state/revisions/r2.json"]
+        )
+        assert isinstance(refused.error, CorruptData)
+        cold = cold.value
+    filled = cache.cached_bytes()
+    warm = files.read_json("state/revisions/r1.json")
+
+    assert encodes == []
+    assert cold == warm == revision
+    assert size <= filled <= size + 2048  # the file's bytes, and one entry's bookkeeping
+    assert cache.cached_bytes() == filled  # the hit added nothing; the refused file is not held
+    with pytest.raises(CorruptData):
+        files.read_json("state/revisions/r2.json")
 
 
 @pytest.mark.parametrize(("mutation", "reads", "listings"), OWNER_MUTATIONS)
@@ -869,25 +918,57 @@ def test_a_committed_create_replaces_a_cached_absence_even_when_its_fill_is_reje
 
 
 def test_a_subtree_drop_costs_one_recorded_generation_however_many_entries_are_cached() -> None:
+    from collections import OrderedDict
+
+    class Walked(OrderedDict):
+        """A cache table that counts every traversal of it."""
+
+        walks = 0
+
+        def __iter__(self) -> Iterator:  # type: ignore[type-arg]
+            Walked.walks += 1
+            return super().__iter__()
+
+        def items(self):  # type: ignore[no-untyped-def]
+            Walked.walks += 1
+            return super().items()
+
+        def keys(self):  # type: ignore[no-untyped-def]
+            Walked.walks += 1
+            return super().keys()
+
+        def values(self):  # type: ignore[no-untyped-def]
+            Walked.walks += 1
+            return super().values()
+
     cache = SpaceCache()
-    for index in range(5000):
-        cache.put(
-            (SPACE, "shared", f"cards/{index}", "f", "record.json"),
-            {"n": index},
-            cache.begin_fill(SPACE),
-        )
+    held = json.dumps({"title": "x" * 200}, separators=(",", ":")).encode("utf-8")
+    covered = [
+        (SPACE, SHARED, "cards/7", "f", "record.json"),
+        (SPACE, SHARED, "cards/7/history", "f", "v1.json"),
+        (SPACE, SHARED, "cards/7/history", "f", "v2.json"),
+    ]
+    others = [(SPACE, SHARED, f"cards/{index}", "f", "record.json") for index in range(5000)]
+    others.remove(covered[0])
+    for key in [*others, *covered]:
+        cache.put(key, held, cache.begin_fill(SPACE))
+    cache._entries = Walked(cache._entries)
+    cache._space_entries[SPACE] = Walked(cache._space_entries[SPACE])
     retained = cache.cached_bytes()
 
-    cache.drop_subtree(SPACE, "shared", "cards/7")
+    cache.drop_subtree(SPACE, SHARED, "cards/7")
 
-    # The drop removed nothing from memory yet: it recorded one generation, charged as one small
-    # record whatever the number of entries it covers.
+    # The drop walked no table and removed nothing from memory yet: it recorded one generation,
+    # charged as one small record whatever the number of entries it covers.
+    assert Walked.walks == 0
     assert 0 < cache.cached_bytes() - retained < 1024
     # A covered entry is a miss, and the lookup is what frees it.
-    assert cache.get((SPACE, "shared", "cards/7", "f", "record.json")) is _MISS
+    for key in covered:
+        assert cache.get(key) is _MISS
     assert cache.cached_bytes() < retained
-    # Entries outside the path are still served.
-    assert cache.get((SPACE, "shared", "cards/8", "f", "record.json")) == {"n": 8}
+    # Entries outside the path, including one whose name only starts with it, are still served.
+    assert cache.get((SPACE, SHARED, "cards/8", "f", "record.json")) == held
+    assert cache.get((SPACE, SHARED, "cards/70", "f", "record.json")) == held
 
 
 def test_a_submission_failure_settles_every_caller_and_runs_the_submitted_ones(
@@ -933,33 +1014,6 @@ class FakeClock:
         self.now += seconds
 
 
-def test_a_delete_during_a_paused_create_leaves_neither_cached_nor_stored_data(
-    scope: LocalSpaceFiles, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    scope.mkdirs("data/cards")
-    hold = _hold_link(monkeypatch, lambda path: path.endswith("/data/cards/one.json"))
-    files = _cache().files(scope, SPACE, SHARED)
-    creator = threading.Thread(
-        target=files.create_json, args=("data/cards/one.json", {"title": "Ship"})
-    )
-    creator.start()
-    assert hold.reached.wait(10)
-
-    files.delete_tree("data/cards/one.json")
-    hold.release.set()
-    creator.join(10)
-
-    assert not creator.is_alive()
-    with pytest.raises(NotFound):
-        files.read_json("data/cards/one.json")
-    with pytest.raises(NotFound):
-        scope.read_json("data/cards/one.json")
-    # A create that is not interrupted is not cached either: the next read reads the store.
-    files.create_json("data/cards/one.json", {"title": "Again"})
-    _write_behind_the_cache(scope, "data/cards/one.json", {"title": "Stored later"})
-    assert files.read_json("data/cards/one.json") == {"title": "Stored later"}
-
-
 def test_a_claim_deleted_during_its_paused_create_is_not_read_back_from_the_cache(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1000,6 +1054,13 @@ def test_a_claim_deleted_during_its_paused_create_is_not_read_back_from_the_cach
         files.read_json(claim)
     with pytest.raises(NotFound):
         store.space_files(space.id).read_json(claim)
+    # A create that is not interrupted is not cached either: the next read reads the store.
+    files.mkdirs("data/cards")
+    files.create_json("data/cards/one.json", {"title": "Again"})
+    _write_behind_the_cache(
+        store.space_files(space.id), "data/cards/one.json", {"title": "Stored later"}
+    )
+    assert files.read_json("data/cards/one.json") == {"title": "Stored later"}
 
 
 def _hold_the_next_read_after_its_bytes(

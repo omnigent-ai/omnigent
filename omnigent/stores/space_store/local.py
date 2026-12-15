@@ -257,6 +257,9 @@ class LocalSpaceFiles(SpaceFiles):
         return target
 
     def read_json(self, path: str) -> dict:
+        return self.read_json_raw(path)[0]
+
+    def read_json_raw(self, path: str) -> tuple[dict, bytes]:
         target = self._resolve(path)
         try:
             with target.open("rb") as handle:
@@ -273,7 +276,7 @@ class LocalSpaceFiles(SpaceFiles):
             raise CorruptData("Space file is not valid JSON") from exc
         if not isinstance(value, dict):
             raise CorruptData("Space file must hold a JSON object")
-        return value
+        return value, raw
 
     def create_json(self, path: str, value: dict) -> None:
         check_write_fence()

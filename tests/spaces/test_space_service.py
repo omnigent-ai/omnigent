@@ -1646,6 +1646,73 @@ def test_a_reference_to_a_record_whose_value_is_null_follows_its_delete_rule(
         assert left["value"] == {"n": 1}
 
 
+@pytest.mark.parametrize("then", ["retried", "another-write"])
+def test_a_cascade_whose_deadline_passes_between_its_commits_is_finished_by_a_later_write(
+    spaces: Fixture, monkeypatch: pytest.MonkeyPatch, then: str
+) -> None:
+    # The deadline passes once the parent's tombstone has committed and before the cascaded
+    # item's: the delete is refused as past its deadline, though the parent is gone. Reads do not
+    # finish the cascade. A retry with the same operation ID answers the committed delete and
+    # finishes it, as does the next write on the collections.
+    import os
+    from types import SimpleNamespace
+
+    from omnigent.stores.space_store import deadline as deadline_module
+    from omnigent.stores.space_store.deadline import WriteDeadlineExceeded, write_fence
+
+    service = spaces.service()
+    rule = {
+        "name": "item_parent",
+        "kind": "reference",
+        "collection": "items",
+        "field": "parent",
+        "target": "parents",
+        "on_delete": "cascade",
+    }
+    app = _publish_any_board(service, [rule], _ITEMS_WITH_PARENT)
+    parent = _put(service, app, "parents", "p", {"name": "P"}, "p")
+    _put(service, app, "items", "i", {"parent": "p", "n": 1}, "i")
+    clock = [1000.0]
+    monkeypatch.setattr(deadline_module, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    real_link = os.link
+
+    def late_after_the_parent(source, target, *args, **keywords):  # type: ignore[no-untyped-def]
+        real_link(source, target, *args, **keywords)
+        if "/data/parents/p/" in str(target) and clock[0] == 1000.0:
+            clock[0] += 60  # the parent's tombstone committed; the deadline passes now
+
+    monkeypatch.setattr(os, "link", late_after_the_parent)
+    with pytest.raises(WriteDeadlineExceeded), write_fence(5.0, admitted_at=1000.0):
+        rpc(
+            service,
+            app,
+            "delete",
+            collection="parents",
+            id="p",
+            if_version=parent["version"],
+            operation_id="p-del",
+        )
+    monkeypatch.undo()
+    assert clock[0] == 1060.0  # the deadline passed after the parent's commit, as intended
+
+    assert rpc(service, app, "get", collection="parents", id="p") is None
+    assert rpc(service, app, "get", collection="items", id="i")["value"] == {"parent": "p", "n": 1}
+    if then == "retried":
+        retried = rpc(
+            service,
+            app,
+            "delete",
+            collection="parents",
+            id="p",
+            if_version=parent["version"],
+            operation_id="p-del",
+        )
+        assert retried["deleted"] is True
+    else:
+        _put(service, app, "items", "j", {"n": 2}, "j")
+    assert rpc(service, app, "get", collection="items", id="i") is None
+
+
 _NUMBERED = {"type": "object", "properties": {"n": {}}}
 
 

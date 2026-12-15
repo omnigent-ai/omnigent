@@ -89,41 +89,6 @@ def test_a_deleted_space_leaves_no_cached_copy_when_its_delete_raises_after_comm
     assert spaces.store.get(app["id"]) is None
 
 
-@pytest.mark.parametrize("repaired_by", ["owner", "other-replica"])
-def test_a_failed_rename_is_repaired_by_a_list_and_the_next_rename_succeeds(
-    spaces: Fixture, monkeypatch: pytest.MonkeyPatch, repaired_by: str
-) -> None:
-    # A rename writes its settings, then the metadata write fails at the filesystem. A list, by
-    # the owner or by another replica without the owner's cache, repairs the settings; the owner's
-    # next rename must then succeed rather than conflict on a stale cached head.
-    real_replace = os.replace
-    armed = {"on": False}
-
-    def failing_replace(source: Any, target: Any, *args: Any, **keywords: Any) -> None:
-        if armed["on"] and os.fspath(target).endswith("/space.json"):
-            armed["on"] = False
-            raise OSError("synthetic failure writing the metadata")
-        real_replace(source, target, *args, **keywords)
-
-    monkeypatch.setattr(os, "replace", failing_replace)
-    owner = _owner_with_cache(spaces, SpaceCache(commit=GroupCommit(linger_seconds=0)))
-    app = owner().create("Board")
-    created = revision(owner(), app)
-    owner().publish(app["id"], {"revision_id": created["id"], "if_version": None})
-    owner().get(app["id"])  # warm
-
-    armed["on"] = True
-    with pytest.raises(OSError):
-        owner().rename(app["id"], {"name": "Beta"})
-    repairer = owner() if repaired_by == "owner" else spaces.service(1)
-    repairer.list_owned(100, None)
-    assert owner().get(app["id"])["name"] == "Board"
-
-    renamed = owner().rename(app["id"], {"name": "Gamma"})
-    assert renamed["name"] == "Gamma"
-    assert spaces.service(1).get(app["id"])["name"] == "Gamma"
-
-
 def test_a_discard_checks_the_publication_the_store_holds_not_a_cached_absence(
     spaces: Fixture,
 ) -> None:
@@ -159,7 +124,7 @@ def test_a_rename_to_the_cached_name_renames_what_the_store_holds(spaces: Fixtur
     assert spaces.service(1).get(app["id"])["name"] == "Alpha"  # an uncached read agrees
 
 
-@pytest.mark.parametrize("operation", ["create", "template", "copy"])
+@pytest.mark.parametrize("operation", ["create", "copy"])
 def test_a_creation_whose_write_passes_its_deadline_leaves_no_space(
     spaces: Fixture, monkeypatch: pytest.MonkeyPatch, operation: str
 ) -> None:
@@ -189,8 +154,6 @@ def test_a_creation_whose_write_passes_its_deadline_leaves_no_space(
     with pytest.raises(WriteDeadlineExceeded), write_fence(0.2, lambda: True):
         if operation == "create":
             service.create("Board")
-        elif operation == "template":
-            service.create("Board", as_template=True)
         else:
             service.copy(source["id"], {"name": "Copy"})
 

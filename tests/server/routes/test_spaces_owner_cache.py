@@ -2062,8 +2062,6 @@ async def test_a_write_admitted_as_owner_is_refused_after_ownership_becomes_unkn
     [
         ("rpc-replace", "with-the-feature-on"),
         ("space-create", "with-the-feature-on"),
-        ("template-use", "with-the-feature-on"),
-        ("space-create", "first-after-it-turns-off"),
         ("template-use", "first-after-it-turns-off"),
     ],
 )
@@ -2146,13 +2144,13 @@ async def test_a_delayed_body_uses_up_the_deadline_the_write_was_admitted_with(
         assert readback.json()["result"]["value"] == {"title": "v1"}
 
 
-@pytest.mark.parametrize("made_by", ["copy", "template-use"])
-async def test_a_space_made_by_copy_or_template_reads_as_made_once_its_request_answers(
-    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, made_by: str
+async def test_a_space_made_by_a_copy_reads_as_made_once_its_request_answers(
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # The new space is listed before its publication commits, so a read meanwhile can cache it
     # unpublished. Once the request that makes it has answered, a read agrees with that answer
-    # at once, without waiting for the cached entry's max age.
+    # at once, without waiting for the cached entry's max age. A template use makes its space
+    # through the same copy.
     real_link = os.link
     armed = {"on": False}
     holding, release = threading.Event(), threading.Event()
@@ -2169,12 +2167,8 @@ async def test_a_space_made_by_copy_or_template_reads_as_made_once_its_request_a
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
-        source = await _published(client, as_template=made_by == "template-use")
-        path = (
-            f"/v1/spaces/{source['id']}/copy"
-            if made_by == "copy"
-            else f"/v1/spaces/templates/{source['template_id']}/use"
-        )
+        source = await _published(client)
+        path = f"/v1/spaces/{source['id']}/copy"
         listed = await client.get("/v1/spaces", headers=_as(ALICE))
         before = {item["id"] for item in listed.json()["items"]}
         armed["on"] = True

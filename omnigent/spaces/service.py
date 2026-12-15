@@ -1116,17 +1116,8 @@ class SpaceService:
         return settings
 
     def _save_settings(self, space: Space, **changes: Any) -> dict:
-        try:
-            return self._write_settings(space, **changes)
-        except Conflict:
-            # The head this process read may be stale: another process repaired the settings
-            # since. Drop this space's cached state and write once more from a fresh read.
-            if self._cache is None:
-                raise
-            self._cache.drop_space(space.id)
-            return self._write_settings(space, **changes)
-
-    def _write_settings(self, space: Space, **changes: Any) -> dict:
+        # Writers of an existing space's settings hold its lifecycle lock, under which the owner
+        # cache reads from the store, so the head read here is never a stale cached one.
         store = self._state(space)
         current = store.get("settings", "current")
         value = {**self._settings(space), **changes}
