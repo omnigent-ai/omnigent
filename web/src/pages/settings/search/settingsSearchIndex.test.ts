@@ -50,6 +50,7 @@ const HIDDEN_SECTION: SettingsEntry = {
 };
 
 const SHOWN: SettingsAvailability = {
+  notificationSettings: true,
   globalShortcut: true,
   floatingComposerShortcut: true,
   widenWindowForRightSidebar: true,
@@ -68,6 +69,7 @@ const SHOWN: SettingsAvailability = {
   pullRequestsV2: true,
 };
 const HIDDEN: SettingsAvailability = {
+  notificationSettings: false,
   globalShortcut: false,
   floatingComposerShortcut: false,
   widenWindowForRightSidebar: false,
@@ -256,6 +258,20 @@ describe("availability", () => {
       settingsSearchTargets(SETTINGS_ENTRIES, shortcuts, availability).map((target) => target.key);
     expect(offered(SHOWN)).toContain("shortcuts-search");
     expect(offered(HIDDEN)).toContain("shortcuts-search");
+  });
+
+  it("offers notification settings only when the shell supports them", () => {
+    const sections = [{ id: "notifications", label: "Notifications" }] as const;
+    const offered = (availability: SettingsAvailability) =>
+      settingsSearchTargets(SETTINGS_ENTRIES, sections, availability).map((target) => target.key);
+    expect(offered(SHOWN)).toEqual(
+      expect.arrayContaining([
+        "notification-mode",
+        "notification-sound-choice:preview",
+        "notification-test:test",
+      ]),
+    );
+    expect(offered(HIDDEN)).toEqual([]);
   });
 
   it("keeps a row without an availability rule, whatever is hidden", () => {
