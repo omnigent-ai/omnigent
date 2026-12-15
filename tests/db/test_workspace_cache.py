@@ -138,6 +138,104 @@ def test_iteration_is_workspace_scoped() -> None:
         assert len(cache) == 2
 
 
+def test_iteration_snapshots_preserve_order_through_mutations() -> None:
+    cache: WorkspaceScopedCache[str, int] = WorkspaceScopedCache()
+    with workspace_scope(1):
+        cache.update({"a": 1, "b": 2})
+        keys = cache.keys()
+        values = cache.values()
+        items = cache.items()
+        iterator = iter(cache)
+    with workspace_scope(2):
+        cache["other"] = 9
+    with workspace_scope(1):
+        cache["a"] = 10
+        assert cache.setdefault("a", 0) == 10
+        assert cache.setdefault("c", 3) == 3
+        del cache["b"]
+        assert cache.pop("a") == 10
+        assert cache.pop("missing", None) is None
+        cache.update({"b": 20, "c": 30})
+
+        assert keys == ["a", "b"]
+        assert values == [1, 2]
+        assert items == [("a", 1), ("b", 2)]
+        assert list(iterator) == ["a", "b"]
+        assert cache.keys() == ["c", "b"]
+        assert cache.values() == [30, 20]
+        assert cache.items() == [("c", 30), ("b", 20)]
+        assert len(cache) == 2
+
+    assert cache.all_items() == [((2, "other"), 9), ((1, "c"), 30), ((1, "b"), 20)]
+    assert cache.all_values() == [9, 30, 20]
+    cache.clear()
+    for workspace in (1, 2):
+        with workspace_scope(workspace):
+            assert cache.keys() == cache.values() == cache.items() == []
+            assert len(cache) == 0
+    assert cache.all_items() == cache.all_values() == []
+
+
+@pytest.mark.parametrize("foreign_entries", [512, 1024])
+@pytest.mark.parametrize("local_entries", [0, 3])
+def test_iteration_work_does_not_grow_with_other_workspaces(
+    foreign_entries: int, local_entries: int
+) -> None:
+    comparisons = 0
+
+    class CountingWorkspaceId(int):
+        __hash__ = int.__hash__
+
+        def __eq__(self, other: object) -> bool:
+            nonlocal comparisons
+            comparisons += 1
+            return super().__eq__(other)
+
+    cache: WorkspaceScopedCache[str, int] = WorkspaceScopedCache()
+    with workspace_scope(CountingWorkspaceId(2)):
+        cache.update({f"foreign_{index}": index for index in range(foreign_entries)})
+    with workspace_scope(CountingWorkspaceId(1)):
+        cache.update({f"local_{index}": index for index in range(local_entries)})
+    comparisons = 0
+    with workspace_scope(1):
+        expected = [(f"local_{index}", index) for index in range(local_entries)]
+        assert cache.keys() == [key for key, _value in expected]
+        assert cache.values() == [value for _key, value in expected]
+        assert cache.items() == expected
+        assert list(cache) == [key for key, _value in expected]
+        assert len(cache) == local_entries
+
+    # Count real workspace comparisons, not elapsed time or mocked cache calls.
+    assert comparisons <= 10 * (local_entries + 1)
+
+
+def test_custom_dict_factory_observes_external_backing_changes() -> None:
+    backing: dict[tuple[int, str], int] = {}
+    cache: WorkspaceScopedCache[str, int] = WorkspaceScopedCache(lambda: backing)
+    with workspace_scope(1):
+        cache["a"] = 1
+    backing[(2, "other")] = 9
+    backing[(1, "b")] = 2
+    del backing[(1, "a")]
+    with workspace_scope(1):
+        assert cache.keys() == ["b"]
+        assert cache.values() == [2]
+        assert cache.items() == [("b", 2)]
+        assert len(cache) == 1
+
+
+def test_replaced_default_backing_is_not_hidden_by_iteration() -> None:
+    cache: WorkspaceScopedCache[str, int] = WorkspaceScopedCache()
+    cache["old"] = 1
+    cache._backing = {(DEFAULT_WORKSPACE_ID, "replacement"): 2}
+    cache["new"] = 3
+
+    assert cache.keys() == ["replacement", "new"]
+    assert cache.values() == [2, 3]
+    assert cache.items() == [("replacement", 2), ("new", 3)]
+    assert len(cache) == 2
+
+
 def test_all_values_crosses_workspaces() -> None:
     """``all_values`` is the escape hatch that ignores workspace scope."""
     cache: WorkspaceScopedCache[str, int] = WorkspaceScopedCache()
@@ -175,6 +273,49 @@ def test_bounded_backing_evicts_across_combined_keyspace() -> None:
         cache["c"] = 3  # evicts the LRU entry (ws1's "a") from the shared backing
     with workspace_scope(1):
         assert cache.get("a") is None
+
+
+def test_lru_iteration_observes_cross_workspace_eviction_and_access() -> None:
+    cache: WorkspaceScopedCache[str, int] = WorkspaceScopedCache(
+        lambda: cachetools.LRUCache(maxsize=2)
+    )
+    with workspace_scope(1):
+        cache["a"] = 1
+    with workspace_scope(2):
+        cache["b"] = 2
+    with workspace_scope(1):
+        assert cache.get("a") == 1
+    with workspace_scope(2):
+        cache["c"] = 3
+        assert cache.keys() == ["c"]
+        assert cache.values() == [3]
+        assert cache.items() == [("c", 3)]
+        assert len(cache) == 1
+    with workspace_scope(1):
+        assert cache.items() == [("a", 1)]
+    assert cache.all_items() == [((1, "a"), 1), ((2, "c"), 3)]
+
+
+def test_ttl_iteration_observes_expiration_without_writes() -> None:
+    now = 0.0
+    cache: WorkspaceScopedCache[str, int] = WorkspaceScopedCache(
+        lambda: cachetools.TTLCache(maxsize=4, ttl=5, timer=lambda: now)
+    )
+    with workspace_scope(1):
+        cache["a"] = 1
+    now = 2.0
+    with workspace_scope(2):
+        cache["b"] = 2
+    now = 5.0
+    with workspace_scope(1):
+        assert cache.keys() == cache.values() == cache.items() == []
+        assert len(cache) == 0
+    with workspace_scope(2):
+        assert cache.keys() == ["b"]
+        assert cache.values() == [2]
+        assert cache.items() == [("b", 2)]
+        assert len(cache) == 1
+    assert cache.all_values() == [2]
 
 
 def test_set_isolated_across_workspaces() -> None:
@@ -381,3 +522,43 @@ def test_operation_errors_propagate_without_reset_on_error(operation: str) -> No
     with pytest.raises(RuntimeError, match="corrupted backing"):
         call(cache)
     assert cache._backing is corrupted
+
+
+@pytest.mark.parametrize("operation", sorted(_FALLIBLE_OPERATIONS))
+def test_backing_reset_drops_previously_indexed_workspaces(operation: str) -> None:
+    call, expected = _FALLIBLE_OPERATIONS[operation]
+    cache: WorkspaceScopedCache[str, Any] = WorkspaceScopedCache(reset_on_error=True)
+    with workspace_scope(1):
+        cache["a"] = 1
+    with workspace_scope(2):
+        cache["b"] = 2
+    cache._backing = _RaisingMapping()
+
+    assert call(cache) == expected
+
+    for workspace in (1, 2):
+        with workspace_scope(workspace):
+            assert cache.keys() == cache.values() == cache.items() == []
+            assert len(cache) == 0
+            cache["new"] = 3
+            assert cache.items() == [("new", 3)]
+
+
+@pytest.mark.parametrize("reset_on_error", [False, True])
+def test_update_backing_error_preserves_partial_write_behavior(reset_on_error: bool) -> None:
+    class FailingWriteMapping(dict[tuple[int, str], int]):
+        def __setitem__(self, key: tuple[int, str], value: int) -> None:
+            if key[1] == "fail":
+                raise RuntimeError("write failed")
+            super().__setitem__(key, value)
+
+    cache: WorkspaceScopedCache[str, int] = WorkspaceScopedCache(
+        FailingWriteMapping, reset_on_error=reset_on_error
+    )
+    if reset_on_error:
+        cache.update({"first": 1, "fail": 2, "last": 3})
+        assert cache.items() == []
+    else:
+        with pytest.raises(RuntimeError, match="write failed"):
+            cache.update({"first": 1, "fail": 2, "last": 3})
+        assert cache.items() == [("first", 1)]
