@@ -125,14 +125,16 @@ describe("removing a reviewer from Recent", () => {
     expect(removedFrom(APP)).toEqual(["user:bob"]);
   });
 
-  it("keeps each workspace user's own, and nothing without a user", () => {
-    removeRecentReviewer(APP, user("ada"));
-    state.user = "user-2";
-    expect(removedFrom(APP)).toEqual([]);
+  it("keeps nothing signed out, and shows a user's own only to them", () => {
     state.user = null;
     removeRecentReviewer(APP, user("bob"));
     state.user = "user-1";
+    expect(removedFrom(APP)).toEqual([]);
+    removeRecentReviewer(APP, user("ada"));
     expect(removedFrom(APP)).toEqual(["user:ada"]);
+    // Whether a switch of user keeps it is the shared list's, covered in deviceRecentList.
+    state.user = "user-2";
+    expect(removedFrom(APP)).toEqual([]);
   });
 
   it(`keeps at most ${MAX_REMOVED_RECENT_REVIEWERS}`, () => {

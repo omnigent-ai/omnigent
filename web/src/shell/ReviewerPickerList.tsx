@@ -200,6 +200,19 @@ const NO_CANDIDATES: readonly PullRequestReviewCandidate[] = [];
 const NO_PEOPLE: Person[] = [];
 const NO_TARGETS: readonly PullRequestReviewerTarget[] = [];
 
+/**
+ * Take `target` out of Recent from `from`, inside the picker. The row goes, so focus returns
+ * to the filter first, where the list's keys work.
+ */
+function removeFromRecent(
+  from: Element,
+  target: PullRequestReviewerTarget,
+  onRemove: (target: PullRequestReviewerTarget) => void,
+): void {
+  from.closest("[cmdk-root]")?.querySelector<HTMLInputElement>("[cmdk-input]")?.focus();
+  onRemove({ login: target.login, kind: target.kind });
+}
+
 function CandidateItem({
   candidate,
   checked,
@@ -222,12 +235,7 @@ function CandidateItem({
     // The row's own select would check or uncheck the reviewer.
     event.preventDefault();
     event.stopPropagation();
-    // The row goes, so focus returns to the filter, where the list's keys work.
-    event.currentTarget
-      .closest("[cmdk-root]")
-      ?.querySelector<HTMLInputElement>("[cmdk-input]")
-      ?.focus();
-    onRemove?.({ login: candidate.login, kind: candidate.kind });
+    if (onRemove) removeFromRecent(event.currentTarget, candidate, onRemove);
   };
   return (
     <CheckboxCommandItem
@@ -468,13 +476,19 @@ export function ReviewerPickerList({
       shouldFilter={false}
       onKeyDown={(event) => {
         if (event.key !== "Delete" || !onRemoveRecent) return;
-        const key = event.currentTarget
-          .querySelector<HTMLElement>('[cmdk-item][data-selected="true"]')
-          ?.getAttribute("data-recent-key");
-        const person = key ? recentRows.find((row) => pullRequestReviewerKey(row) === key) : null;
-        if (!person) return;
+        // The row holding focus, such as one whose X is focused, else the highlighted one.
+        const focusedRow =
+          event.target instanceof Element ? event.target.closest("[cmdk-item]") : null;
+        const row =
+          focusedRow ??
+          event.currentTarget.querySelector<HTMLElement>('[cmdk-item][data-selected="true"]');
+        const key = row?.getAttribute("data-recent-key");
+        const person = key
+          ? recentRows.find((entry) => pullRequestReviewerKey(entry) === key)
+          : null;
+        if (!person || !row) return;
         event.preventDefault();
-        onRemoveRecent({ login: person.login, kind: person.kind });
+        removeFromRecent(row, person, onRemoveRecent);
       }}
     >
       <CommandInput

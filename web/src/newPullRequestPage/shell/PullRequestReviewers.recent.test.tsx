@@ -348,27 +348,42 @@ it("removes someone from Recent with its X, for good, without requesting or with
 });
 
 it("removes the highlighted Recent row with Delete, and only a Recent row", async () => {
-  recordRequestedReviewers(PR_URL, [{ login: "kim", kind: "user" }], requestedReviewersOwner());
+  const owner = requestedReviewersOwner();
+  recordRequestedReviewers(PR_URL, [{ login: "kim", kind: "user" }], owner);
+  recordRequestedReviewers(PR_URL, [{ login: "lee", kind: "user" }], owner);
   stubFetch(() => json({ object: "list", data: [alice], has_more: false }));
   renderReviewers(newClient());
   openPicker();
   const recent = await screen.findByRole("group", { name: "Recent" });
-  const kim = within(recent).getByRole("option", { name: /^kim/ });
-  expect(kim).toHaveAttribute("aria-keyshortcuts", "Delete");
+  const lee = within(recent).getByRole("option", { name: /^lee/ });
+  expect(lee).toHaveAttribute("aria-keyshortcuts", "Delete");
   const people = await screen.findByRole("group", { name: "People" });
   const aliceRow = within(people).getByRole("option", { name: /^alice/ });
   expect(aliceRow).not.toHaveAttribute("aria-keyshortcuts");
   const filter = screen.getByRole("combobox", { name: "Filter reviewers" });
 
-  // The list opens with its first row, kim, highlighted.
-  await waitFor(() => expect(kim).toHaveAttribute("data-selected", "true"));
+  // The list opens with its first row, lee, highlighted.
+  await waitFor(() => expect(lee).toHaveAttribute("data-selected", "true"));
+  // With kim's X focused, Delete takes kim, not the highlighted row, and refocuses the filter.
+  const removeKim = within(recent).getByRole("button", { name: "Remove kim from recent" });
+  removeKim.focus();
+  fireEvent.keyDown(removeKim, { key: "Delete" });
+  expect(
+    within(recent)
+      .getAllByRole("option")
+      .map((option) => option.textContent),
+  ).toEqual(["lee"]);
+  expect(filter).toHaveFocus();
+
+  // From the filter, Delete takes the highlighted row, and only a Recent one.
   fireEvent.keyDown(filter, { key: "ArrowDown" });
   expect(aliceRow).toHaveAttribute("data-selected", "true");
   fireEvent.keyDown(filter, { key: "Delete" });
-  expect(within(recent).getByRole("option", { name: /^kim/ })).toBeVisible();
+  expect(within(recent).getByRole("option", { name: /^lee/ })).toBeVisible();
   fireEvent.keyDown(filter, { key: "ArrowUp" });
   fireEvent.keyDown(filter, { key: "Delete" });
   expect(screen.queryByRole("group", { name: "Recent" })).toBeNull();
+  expect(filter).toHaveFocus();
   // Nothing was checked, so nothing will be sent.
   expect(screen.queryByText(/to request/)).toBeNull();
 });
