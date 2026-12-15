@@ -4553,6 +4553,25 @@ _AGY_ESCAPE = ["tmux", "-S", _AGY_SOCKET, "send-keys", "-t", "main", "Escape"]
         (_AGY_TOOL_APPROVAL_PANE, {}, False, []),
         (f"{_AGY_TOOL_APPROVAL_PANE}esc to cancel", {}, False, []),
         (f"{'─' * 60}\n{_AGY_TOOL_APPROVAL_PANE}{'─' * 60}\nesc to cancel", {}, False, []),
+        (
+            f"Edit app.py?\n{'─' * 60}\n> Yes\n  No, reject this change\n{'─' * 60}\n"
+            "esc to cancel",
+            {},
+            False,
+            [],
+        ),
+        (
+            f"{_AGY_RUNNING_PANE[: -len('esc to cancel')]}{_AGY_TOOL_APPROVAL_PANE}esc to cancel",
+            {},
+            False,
+            [],
+        ),
+        (
+            f"{'─' * 60}\n> fix the tests\n{'─' * 60}\nesc to cancel",
+            {"Escape": _AGY_IDLE_COMPOSER_PANE},
+            True,
+            [_AGY_ESCAPE],
+        ),
     ],
     ids=[
         "running-stops",
@@ -4561,6 +4580,9 @@ _AGY_ESCAPE = ["tmux", "-S", _AGY_SOCKET, "send-keys", "-t", "main", "Escape"]
         "approval-menu",
         "approval-over-footer",
         "boxed-approval-over-footer",
+        "boxed-approval-without-numbers",
+        "approval-under-an-older-prompt-box",
+        "running-with-a-draft",
     ],
 )
 def test_interrupt_turn_via_tui_presses_cancel_only_into_a_running_turn(

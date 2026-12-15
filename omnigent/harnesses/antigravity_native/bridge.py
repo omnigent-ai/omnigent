@@ -2551,6 +2551,29 @@ def _agy_input_box_showing(pane: str, *, pasted: str = "") -> bool:
     )
 
 
+def _agy_cancel_key_reaches_composer(pane: str) -> bool:
+    """Return whether Escape would land in agy's input box, not in a menu it would answer.
+
+    Only the bottom-most box counts, right on agy's running footer, holding nothing but
+    the ``>`` prompt row. A menu, boxed or not, or an older box higher up fails.
+    """
+    rows = [line.strip() for line in pane.splitlines() if line.strip()]
+    footer = rows[-_AGY_FOOTER_ROWS:]
+    marked = [
+        index
+        for index, row in enumerate(footer)
+        if any(marker in row for marker in _AGY_RUNNING_FOOTER_MARKERS)
+    ]
+    if not marked:
+        return False
+    footer_at = len(rows) - len(footer) + marked[0]
+    rules = [index for index in range(footer_at) if _agy_separator_line(rows[index])]
+    if len(rules) < 2 or rules[-1] != footer_at - 1:
+        return False
+    box = rows[rules[-2] + 1 : rules[-1]]
+    return len(box) == 1 and _AGY_UNFRAMED_PROMPT_RE.match(box[0]) is not None
+
+
 def _agy_separator_line(line: str) -> bool:
     """Return whether *line* is one of agy's composer separator rules.
 
@@ -3461,9 +3484,10 @@ def interrupt_turn_via_tui(
     """
     Stop agy's running turn with its cancel key, and wait until agy shows it stopped.
 
-    The key is typed only into a running turn, and never into agy's trust menu or a
-    pane that could not be read. A menu such as a tool approval gets no key: the
-    interaction bridge answers it, and agy's turn stays parked on it meanwhile.
+    The key is typed only into a running turn whose input box sits right on agy's
+    running footer, and never into agy's trust menu or a pane that could not be read.
+    A menu such as a tool approval gets no key: the interaction bridge answers it, and
+    agy's turn stays parked on it meanwhile.
 
     :param bridge_dir: Native Antigravity bridge directory holding ``tmux.json``.
     :param timeout_s: How long agy has to show its idle footer after the key.
@@ -3485,7 +3509,7 @@ def interrupt_turn_via_tui(
     _raise_if_agy_trust_prompt(bridge_dir, socket_path, tmux_target, pane)
     if not _agy_turn_running(pane):
         return _agy_composer_ready(pane)
-    if not _agy_composer_ready(pane):
+    if not _agy_cancel_key_reaches_composer(pane):
         # A tool approval drawn above agy's running footer would take Escape as its answer.
         return False
     _type_into_agy(bridge_dir, socket_path, "send-keys", "-t", tmux_target, _AGY_CANCEL_KEY)
