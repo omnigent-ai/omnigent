@@ -505,17 +505,23 @@ def _read_codex_native_goal_session(
         the session is missing, or 400 when it is not a codex-native UI
         wrapper session.
     """
+    # Rows the access check reads, so a session it found missing is not re-read.
+    ancestry: dict[str, Conversation | None] = {}
     with shared_read_scope():
-        conv = _require_access_sync(
+        _require_access_sync(
             user_id,
             session_id,
             required_level,
             permission_store,
             conversation_store,
-            read_conversation=True,
+            ancestry=ancestry,
         )
-        if conv is None:  # Without permissions the check reads nothing.
-            conv = conversation_store.get_conversation(session_id)
+        # The check reads no session for an admin, or without permissions.
+        conv = (
+            ancestry[session_id]
+            if session_id in ancestry
+            else conversation_store.get_conversation(session_id)
+        )
     return _checked_codex_native_goal_session(conv)
 
 

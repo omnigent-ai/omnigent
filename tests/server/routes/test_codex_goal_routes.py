@@ -33,6 +33,7 @@ from omnigent.server.routes.sessions import _RunnerForwardResult
 from omnigent.stores import ConversationStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from tests._helpers.statements import recorded_statements
 from tests.server.helpers import create_session_for_agent, create_test_agent
 
 SESSION = "conv_goal"
@@ -583,6 +584,31 @@ def test_goal_session_read_refuses_a_grant_revoked_on_another_replica(
     with pytest.raises(OmnigentError) as revoked:
         read()
     assert revoked.value.code == ErrorCode.NOT_FOUND
+
+
+@pytest.mark.parametrize("caller", ["reader@example.test", "admin@example.test"])
+@pytest.mark.parametrize("exists", [True, False], ids=["found", "missing"])
+def test_goal_session_read_selects_the_session_once(
+    codex_session: str, db_uri: str, caller: str, exists: bool
+) -> None:
+    """The access check's read of the session, found or missing, is the only one."""
+    conversations = SqlAlchemyConversationStore(db_uri)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user("admin@example.test", is_admin=True)
+    permissions.grant("reader@example.test", codex_session, LEVEL_READ)
+    session_id = codex_session if exists else "0" * 32
+
+    with recorded_statements(db_uri) as statements:
+        try:
+            found = codex._read_codex_native_goal_session(
+                caller, session_id, LEVEL_READ, permissions, conversations
+            ).id
+        except OmnigentError as error:
+            found = error.code
+
+    assert found == (codex_session if exists else ErrorCode.NOT_FOUND)
+    session_reads = [sql for sql in statements if "FROM conversations" in sql]
+    assert len(session_reads) == 1, statements
 
 
 @pytest.mark.parametrize("strict", [False, True])
