@@ -1,8 +1,8 @@
 """E2E: accepting all edits on a real Claude directory prompt stops later prompts there.
 
 A Manual-mode Claude Code session writes two files in a directory outside its
-workspace. The first Write asks for directory access; choosing "Accept & allow
-all edits" must let the second Write run without another approval card.
+workspace. The first Write asks for directory access; choosing "Accept all edits
+& allow directories" must let the second Write run without another approval card.
 Only the model replies are scripted; Claude Code, its hooks, and the browser run live.
 """
 
