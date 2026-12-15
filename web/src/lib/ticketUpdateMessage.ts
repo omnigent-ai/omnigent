@@ -294,9 +294,12 @@ export function ticketQuestionKey(text: string): string {
     .replace(/‹(?: *‹){2,}|>(?: *>){2,}/g, (run) => run.replaceAll(" ", ""));
 }
 
-// The server's `_flat` in responder.py: each run of whitespace becomes one space. JS `\s` plus
-// the next-line character Python also splits on.
-const FLAT_RUN = /[\s\x85]+/g;
+// The server's `_flat` in responder.py: each run of Python's str.split() whitespace becomes one
+// space. That is JS's White_Space set plus U+001C-U+001F, which lint rejects as literals.
+const FLAT_RUN = new RegExp(
+  `[\\p{White_Space}${String.fromCharCode(0x1c)}-${String.fromCharCode(0x1f)}]+`,
+  "gu",
+);
 const flatText = (text: string) => text.replace(FLAT_RUN, " ").replace(/^ | $/g, "");
 
 // `flat` compares a digest line's text, so the live question is flattened the same way.

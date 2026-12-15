@@ -351,6 +351,16 @@ def test_ticket_digest_groups_senders_and_fences_its_text_once() -> None:
             {"text": "Claimed by lead.", "audience": "agents", "author": f"Lead (session {lead})"},
         )
     )
+    # A questionless sign-off is identified by its reason, not a question.
+    events.append(
+        _digest_event(
+            7,
+            ticket_b,
+            EventActor(user_id=OWNER),
+            "ask",
+            {"ask": True, "audience": "human", "question": None, "reason": "product-ok"},
+        )
+    )
     text = ticket_batch_turn(events, {lead: "Lead", reviewer: "Reviewer"})
     body = text.split("<<<TICKET_EVENT\n", 1)[1].split("\nTICKET_EVENT>>>", 1)[0]
     lines = body.splitlines()
@@ -365,6 +375,7 @@ def test_ticket_digest_groups_senders_and_fences_its_text_once() -> None:
     assert body.count("From Reviewer") == 2
     assert "- comment (agents): " in body and "- comment (human): Ship Friday?" in body
     assert "- stage: Agent review → Done" in body and "- labels: waiting=Reviewer" in body
+    assert "- ask (human), sign-off: product-ok" in lines
     claimed = next(index for index, line in enumerate(lines) if "Claimed by lead." in line)
     header = next(line for line in reversed(lines[:claimed]) if line.startswith("From "))
     assert header == f"From Reviewer (session {reviewer}):"

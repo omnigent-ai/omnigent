@@ -525,6 +525,12 @@ describe("router digests", () => {
       true,
     ],
     [
+      "a question with a file separator and a zero-width no-break space",
+      "- ask (human): Ship it﻿?",
+      { question: "Ship\x1fit﻿?", reason: "question" },
+      true,
+    ],
+    [
       "a questionless sign-off",
       "- ask (human), sign-off: product-ok",
       { question: null, reason: "product-ok" },
