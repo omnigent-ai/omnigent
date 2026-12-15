@@ -4544,46 +4544,60 @@ def test_agy_no_turn_command_knows_only_agys_own_commands(text: str, command: bo
 _AGY_ESCAPE = ["tmux", "-S", _AGY_SOCKET, "send-keys", "-t", "main", "Escape"]
 
 
+_SEP = "─" * 60
+# Layouts agy draws for a running turn, each with its input box on screen.
+_AGY_RUNNING_LAYOUTS = {
+    "running-stops": _AGY_RUNNING_PANE,
+    "running-with-a-draft": f"{_SEP}\n> fix the tests\n{_SEP}\nesc to cancel",
+    "background-task-widget": _paste_pane("> ", background_widget=True, footer="esc to cancel"),
+    "activity-row-under-composer": (
+        f"> fix the tests\n{_SEP}\n>\n{_SEP}\n⣽ Running command... 3s\nesc to cancel"
+    ),
+    "sub-agent-row-under-composer": f"{_SEP}\n>\n{_SEP}\n  ⎿  Sending to agent...\nesc to cancel",
+    "queued-follow-up-row": (
+        f"{_SEP}\n>\n{_SEP}\n▸ also run lint (alt+m to send immediately)\n"
+        "Press up to edit queued messages"
+    ),
+    "wrapped-draft": _paste_pane(
+        _PASTE_COMPOSERS["wrapped-tail"], background_widget=False, footer="esc to cancel"
+    ),
+    "multi-line-draft": f"{_SEP}\n> first fix the tests\n  then run lint\n{_SEP}\nesc to cancel",
+    "unboxed-prompt": "> \nesc to cancel",
+    "two-row-status-line": (
+        f"{_SEP}\n>\n{_SEP}\nesc to cancel\n  ~/repo (main)\n  gemini-3 · 12% context"
+    ),
+}
+# Menus drawn over or instead of agy's input box, which would take Escape as their answer.
+_AGY_MENU_LAYOUTS = {
+    "approval-menu": _AGY_TOOL_APPROVAL_PANE,
+    "approval-over-footer": f"{_AGY_TOOL_APPROVAL_PANE}esc to cancel",
+    "boxed-approval-over-footer": f"{_SEP}\n{_AGY_TOOL_APPROVAL_PANE}{_SEP}\nesc to cancel",
+    "boxed-approval-without-numbers": (
+        f"Accept this file edit?\n{_SEP}\n> Yes, accept this change\n"
+        f"  No, reject this change\n{_SEP}\nesc to cancel"
+    ),
+    "approval-under-an-older-prompt-box": (
+        f"{_AGY_RUNNING_PANE[: -len('esc to cancel')]}{_AGY_TOOL_APPROVAL_PANE}esc to cancel"
+    ),
+    "menu-key-hints": (
+        f"{_SEP}\n> Allow\n  Deny\n{_SEP}\n↑/↓ Navigate · enter Confirm\nesc to cancel"
+    ),
+    "unboxed-approval-cursor": "Run this command?\n> Yes, run command\nesc to cancel",
+}
+
+
 @pytest.mark.parametrize(
     ("screen", "reactions", "stopped", "typed"),
     [
-        (_AGY_RUNNING_PANE, {"Escape": _AGY_IDLE_COMPOSER_PANE}, True, [_AGY_ESCAPE]),
+        *[
+            (pane, {"Escape": _AGY_IDLE_COMPOSER_PANE}, True, [_AGY_ESCAPE])
+            for pane in _AGY_RUNNING_LAYOUTS.values()
+        ],
         (_AGY_IDLE_COMPOSER_PANE, {}, True, []),
         (_AGY_RUNNING_PANE, {}, False, [_AGY_ESCAPE]),
-        (_AGY_TOOL_APPROVAL_PANE, {}, False, []),
-        (f"{_AGY_TOOL_APPROVAL_PANE}esc to cancel", {}, False, []),
-        (f"{'─' * 60}\n{_AGY_TOOL_APPROVAL_PANE}{'─' * 60}\nesc to cancel", {}, False, []),
-        (
-            f"Edit app.py?\n{'─' * 60}\n> Yes\n  No, reject this change\n{'─' * 60}\n"
-            "esc to cancel",
-            {},
-            False,
-            [],
-        ),
-        (
-            f"{_AGY_RUNNING_PANE[: -len('esc to cancel')]}{_AGY_TOOL_APPROVAL_PANE}esc to cancel",
-            {},
-            False,
-            [],
-        ),
-        (
-            f"{'─' * 60}\n> fix the tests\n{'─' * 60}\nesc to cancel",
-            {"Escape": _AGY_IDLE_COMPOSER_PANE},
-            True,
-            [_AGY_ESCAPE],
-        ),
+        *[(pane, {}, False, []) for pane in _AGY_MENU_LAYOUTS.values()],
     ],
-    ids=[
-        "running-stops",
-        "idle",
-        "running-ignores-key",
-        "approval-menu",
-        "approval-over-footer",
-        "boxed-approval-over-footer",
-        "boxed-approval-without-numbers",
-        "approval-under-an-older-prompt-box",
-        "running-with-a-draft",
-    ],
+    ids=[*_AGY_RUNNING_LAYOUTS, "idle", "running-ignores-key", *_AGY_MENU_LAYOUTS],
 )
 def test_interrupt_turn_via_tui_presses_cancel_only_into_a_running_turn(
     tmp_path: Path,
