@@ -77,8 +77,7 @@ the header menu), and each place is a separate entry point.
   removes all choices for this server and reloads. In the old palette, search
   **Enable feature preview: new QuickPick command palette** to opt in.
   An amber header flag shows active overrides and opens the picker.
-  **Workspace sidebar v2** brings sharp pane corners; floating panes are their
-  own server flag, and **Pane corners** floats them on a device. On touch devices, and for
+  On touch devices, and for
   **Pull Requests v2** without sidebar v2, with Spaces on, or with the server's
   workspace API off, the picker says why the page won't show.
   **Terminal theme colors** (`terminal_theme_colors`) gives terminal panes, split
@@ -137,13 +136,6 @@ the header menu), and each place is a separate entry point.
   sleeps or failed to wake (`web/src/pages/InboxPage.test.tsx`,
   `web/src/shell/markAllReadPaletteCommand.test.tsx`,
   `web/src/shell/resumeSandboxCommand.test.tsx`).
-- `palette-pane-corners`: where floating panes can show (`workspace_sidebar_v2` or
-  `floating_panes` on, and not a touch device), the QuickPick palette lists the
-  **Pane corners** setting. **Automatic** follows the server's `floating_panes`
-  policy and names what it gives now; **Floating panes** and **Sharp corners**
-  override it on this device, and a reload keeps the choice. Settings →
-  Appearance offers the same choice (`web/src/shell/settingsCommands.test.ts`,
-  `tests/e2e_ui/sessions/test_floating_panes.py`).
 - `workspace-full-screen`: with the tabs sidebar (`workspace_sidebar_v2`), ⇧⌘F
   (Ctrl+Shift+F off the Mac) and the ⌘K row **Make the workspace full screen** /
   **Exit workspace full screen** toggle the workspace sidebar's full screen. From

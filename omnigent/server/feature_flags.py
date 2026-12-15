@@ -20,8 +20,9 @@ _logger = logging.getLogger(__name__)
 FEATURES_ENV_VAR = "OMNIGENT_FEATURES"
 _REMOVED_HARNESS_INSTALL_ENV_VAR = "OMNIGENT_HARNESS_INSTALL_ENABLED"
 # Features made unconditional; leftover names or ``-name`` kill switches are ignored.
-# ``gadgets`` was renamed to ``spaces``; the old name never enables anything.
-_RETIRED_FEATURES = frozenset({"custom_agents_settings_ui", "gadgets"})
+# ``gadgets`` was renamed to ``spaces``; the old name never enables anything. Panes always have
+# sharp corners, so ``floating_panes`` no longer does anything.
+_RETIRED_FEATURES = frozenset({"custom_agents_settings_ui", "floating_panes", "gadgets"})
 
 
 class Feature(StrEnum):
@@ -78,7 +79,6 @@ class Feature(StrEnum):
     SIDEBAR_SAVED_VIEWS = "sidebar_saved_views"
     CHROME_BROWSER = "chrome_browser"
     CHROME_BROWSER_AGENT_TOOLS = "chrome_browser_agent_tools"
-    FLOATING_PANES = "floating_panes"
     SPACES = "spaces"
     SPACE_SHARING = "space_sharing"
     SHARED_SESSION_UPDATES_SOCKET = "shared_session_updates_socket"
@@ -589,12 +589,6 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         ),
         owner="server",
         review_by_release="0.30.0",
-    ),
-    FeatureDefinition(
-        feature=Feature.FLOATING_PANES,
-        description="Float the session's panes as rounded cards on the sidebar's color",
-        owner="web",
-        review_by_release="0.27.0",
     ),
     FeatureDefinition(
         feature=Feature.REDUCED_UI_POLLING,

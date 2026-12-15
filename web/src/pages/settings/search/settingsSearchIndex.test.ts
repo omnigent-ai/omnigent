@@ -64,7 +64,6 @@ const SHOWN: SettingsAvailability = {
   integrationProviders: { github: true, databricks: true },
   projectKanban: true,
   sessionTitleInstructions: true,
-  floatingPanes: true,
   proactiveAgent: true,
   pullRequestsV2: true,
 };
@@ -83,7 +82,6 @@ const HIDDEN: SettingsAvailability = {
   integrationProviders: { github: false, databricks: false },
   projectKanban: false,
   sessionTitleInstructions: false,
-  floatingPanes: false,
   proactiveAgent: false,
   pullRequestsV2: false,
 };
@@ -289,7 +287,6 @@ describe("availability", () => {
     ["session-title-instructions", "sessionTitleInstructions"],
     ["proactive-agent", "proactiveAgent"],
     ["widen-window-for-right-sidebar", "widenWindowForRightSidebar"],
-    ["pane-corners", "floatingPanes"],
     ["pull-request-open-destination", "pullRequestsV2"],
     ["default-browser", "chromeBrowser"],
   ] as const)("offers the catalog's %s only where %s is on", (id, gate) => {

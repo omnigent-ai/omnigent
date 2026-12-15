@@ -14,7 +14,6 @@ import {
   supportsGlobalShortcut,
   supportsWidenWindowForRightSidebar,
 } from "@/lib/nativeBridge";
-import { usePaneCorners } from "@/shell/useFloatingPanes";
 import { usePullRequestsV2 } from "@/lib/workspaceSurfaces";
 
 import type { SettingsAvailability } from "./catalog/types";
@@ -64,7 +63,6 @@ export function useSettingsAvailability(): SettingsAvailability {
   const projectKanban = isFeatureEnabled(info, "project_kanban");
   const sessionTitleInstructions = loaded?.session_title_instructions === true;
   const proactiveAgent = loaded?.proactive_agent_available === true;
-  const floatingPanes = usePaneCorners().available;
   const pullRequestsV2 = usePullRequestsV2();
   return useMemo(
     () => ({
@@ -83,7 +81,6 @@ export function useSettingsAvailability(): SettingsAvailability {
       projectKanban,
       sessionTitleInstructions,
       proactiveAgent,
-      floatingPanes,
       pullRequestsV2,
     }),
     [
@@ -103,7 +100,6 @@ export function useSettingsAvailability(): SettingsAvailability {
       projectKanban,
       sessionTitleInstructions,
       proactiveAgent,
-      floatingPanes,
       pullRequestsV2,
     ],
   );

@@ -75,9 +75,8 @@ Native subagents that share a parent's terminal show their work in chat and have
 no Chat/Terminal switcher. Open the parent session to use its terminal. Children
 with their own terminal retain the switcher.
 
-- Use the Chat/Terminal switcher in the session header. With `floating_panes` on, a
-  terminal-first session's chat card shows it in the card's top row instead. While a
-  split floats beside the chat as separate cards, it sits in the agent pane's row.
+- Use the Chat/Terminal switcher in the session header. While a split shows beside the
+  chat, it sits in the agent pane's row.
 - Press ⌘/Ctrl+Alt+\ to toggle between Chat and Terminal view. The chord is
   off while a rail-opened shell owns the main view.
 - On a phone, use the view mode choice in the header menu.
@@ -110,10 +109,9 @@ with their own terminal retain the switcher.
 - A split pane's title (its icon and name) is its drag grip: hovering it shows a pill with a
   move icon. A strip too narrow for its name keeps the icon as the grip; one too narrow for the
   icon too moves from anywhere. Move pane in the strip's menu and in ⌘K moves it from the keyboard.
-- With `floating_panes` on as well (off by default), a split's panes float as cards. With
-  workspace sidebar v2, in either Pane corners choice, only the title moves a pane, and a
-  double-click elsewhere on the strip maximizes it; without it the whole strip does both. There
-  too, a pane whose shell exits closes at once, and the pane beside it takes the keyboard.
+- With workspace sidebar v2 only the title moves a pane, and a double-click elsewhere on the
+  strip maximizes it; without it the whole strip does both. There too, a pane whose shell exits
+  closes at once, and the pane beside it takes the keyboard.
 
 **User shells:**
 

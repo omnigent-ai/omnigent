@@ -1,6 +1,8 @@
 // Whether a session's workspace sidebar shows as tabs, which decides where the app shell
 // routes and whether the tabs sidebar's code loads at all.
 
+import { useSyncExternalStore } from "react";
+
 import { useTouchClient } from "@/hooks/useTouchClient";
 import { isFeatureEnabled } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
@@ -14,4 +16,29 @@ export function useTabsSidebar(): boolean {
   const serverInfo = useServerInfo();
   const touchClient = useTouchClient();
   return isFeatureEnabled(serverInfo, "workspace_sidebar_v2") && !touchClient;
+}
+
+/** A media query reads rem from the browser's font size. */
+const WIDE_WINDOW_QUERY = "(min-width: 48rem)";
+
+function subscribeToWidth(callback: () => void): () => void {
+  if (typeof window === "undefined" || !window.matchMedia) return () => {};
+  const query = window.matchMedia(WIDE_WINDOW_QUERY);
+  query.addEventListener("change", callback);
+  return () => query.removeEventListener("change", callback);
+}
+
+function wideEnough(): boolean {
+  if (typeof window === "undefined" || !window.matchMedia) return false;
+  return window.matchMedia(WIDE_WINDOW_QUERY).matches;
+}
+
+/**
+ * Whether the tabs sidebar's desktop controls apply in this window now: the tabs sidebar on, in
+ * a window 48rem or wider. A pane moves by its title and the sidebar collapses from its own button.
+ */
+export function useWideTabsSidebar(): boolean {
+  const tabsSidebar = useTabsSidebar();
+  const wide = useSyncExternalStore(subscribeToWidth, wideEnough, () => false);
+  return wide && tabsSidebar;
 }
