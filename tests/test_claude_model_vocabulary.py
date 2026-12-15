@@ -461,114 +461,109 @@ def test_command_arg_keeps_failing_loud_when_the_picker_is_unknown() -> None:
     assert claude_model_command_arg("system.ai.glm-5-3", _PINNED_ENV, picker_values=()) is None
 
 
-def test_qualified_claude_namesake_maps_only_across_system_ai() -> None:
-    pick = "my_catalog.my_schema.claude-haiku-5-5"
-    system_rows = [{"id": "haiku", "model": "system.ai.claude-haiku-5-5"}]
-    other_rows = [{"id": "haiku", "model": "other_catalog.other_schema.claude-haiku-5-5"}]
-    assert qualified_claude_namesake(pick, system_rows) == "system.ai.claude-haiku-5-5"
-    # Two non-system.ai namespaces never map, so a reused service name stays unmatched.
-    assert qualified_claude_namesake(pick, other_rows) is None
-    # The non-system row is not a candidate, so the system.ai row is the unique match.
-    assert qualified_claude_namesake(pick, [*system_rows, *other_rows]) == (
-        "system.ai.claude-haiku-5-5"
-    )
+_SYSTEM_HAIKU = {"id": "haiku", "model": "system.ai.claude-haiku-5-5"}
+_CATALOG_HAIKU = {"id": "haiku", "model": "my_catalog.my_schema.claude-haiku-5-5"}
+_OTHER_HAIKU = {"id": "other", "model": "other_catalog.other_schema.claude-haiku-5-5"}
 
 
-def test_qualified_claude_namesake_non_system_pick_takes_system_ai_over_another_namespace() -> (
-    None
-):
-    pick = "my_catalog.my_schema.claude-haiku-5-5"
-    system_row = {"id": "haiku", "model": "system.ai.claude-haiku-5-5"}
-    other_row = {"id": "other", "model": "other_catalog.other_schema.claude-haiku-5-5"}
-    assert qualified_claude_namesake(pick, [system_row, other_row]) == (
-        "system.ai.claude-haiku-5-5"
-    )
-    assert qualified_claude_namesake(pick, [other_row, system_row]) == (
-        "system.ai.claude-haiku-5-5"
-    )
-
-
-def test_qualified_claude_namesake_system_pick_with_two_non_system_namesakes_is_ambiguous() -> (
-    None
-):
-    pick = "system.ai.claude-haiku-5-5"
-    rows = [
-        {"id": "a", "model": "my_catalog.my_schema.claude-haiku-5-5"},
-        {"id": "b", "model": "other_catalog.other_schema.claude-haiku-5-5"},
-    ]
-    assert qualified_claude_namesake(pick, rows) is None
-    assert qualified_claude_namesake(pick, rows[:1]) == "my_catalog.my_schema.claude-haiku-5-5"
-
-
-def test_qualified_claude_namesake_launches_on_the_wire_model_not_the_picker_id() -> None:
-    rows = [{"id": "haiku", "model": "system.ai.claude-haiku-5-5"}]
-    assert qualified_claude_namesake("my_catalog.my_schema.claude-haiku-5-5", rows) == (
-        "system.ai.claude-haiku-5-5"
-    )
-    id_only = [{"id": "system.ai.claude-haiku-5-5"}]
-    assert qualified_claude_namesake("my_catalog.my_schema.claude-haiku-5-5", id_only) == (
-        "system.ai.claude-haiku-5-5"
-    )
-
-
-def test_qualified_claude_namesake_keeps_the_1m_marker_and_model_variants_apart() -> None:
-    bare_pick = "system.ai.claude-haiku-5-5"
-    one_m_rows = [{"id": "haiku", "model": "my_catalog.my_schema.claude-haiku-5-5[1m]"}]
-    assert qualified_claude_namesake(bare_pick, one_m_rows) is None
-    assert qualified_claude_namesake(bare_pick + "[1m]", one_m_rows) == (
-        "my_catalog.my_schema.claude-haiku-5-5[1m]"
-    )
-    guardrail = "my_catalog.my_schema.claude-haiku-5-5-with-guardrails"
-    guardrail_rows = [{"id": "g", "model": guardrail}]
-    assert qualified_claude_namesake(bare_pick, guardrail_rows) is None
-    assert (
-        qualified_claude_namesake(
+@pytest.mark.parametrize(
+    ("pick", "rows", "expected"),
+    [
+        # Only system.ai maps to another namespace, in one direction at a time.
+        ("system.ai.claude-haiku-5-5", [_CATALOG_HAIKU], "my_catalog.my_schema.claude-haiku-5-5"),
+        ("my_catalog.my_schema.claude-haiku-5-5", [_SYSTEM_HAIKU], "system.ai.claude-haiku-5-5"),
+        # Two non-system.ai namespaces never map, whatever else is listed.
+        ("my_catalog.my_schema.claude-haiku-5-5", [_OTHER_HAIKU], None),
+        # A non-system pick takes the system.ai entry over another namespace, in either order.
+        (
+            "my_catalog.my_schema.claude-haiku-5-5",
+            [_SYSTEM_HAIKU, _OTHER_HAIKU],
+            _SYSTEM_HAIKU["model"],
+        ),
+        (
+            "my_catalog.my_schema.claude-haiku-5-5",
+            [_OTHER_HAIKU, _SYSTEM_HAIKU],
+            _SYSTEM_HAIKU["model"],
+        ),
+        # A system.ai pick with two non-system namesakes is ambiguous.
+        ("system.ai.claude-haiku-5-5", [_CATALOG_HAIKU, _OTHER_HAIKU], None),
+        # A listed exact pick is not mapped; the caller serves it directly.
+        ("system.ai.claude-haiku-5-5", [_SYSTEM_HAIKU, _CATALOG_HAIKU], None),
+        # [1m] and -with-guardrails are part of the model name, so neither maps across variants.
+        ("system.ai.claude-haiku-5-5[1m]", [_CATALOG_HAIKU], None),
+        (
+            "system.ai.claude-haiku-5-5",
+            [{"id": "h", "model": "my_catalog.my_schema.claude-haiku-5-5[1m]"}],
+            None,
+        ),
+        (
+            "system.ai.claude-haiku-5-5",
+            [{"id": "g", "model": "my_catalog.my_schema.claude-haiku-5-5-with-guardrails"}],
+            None,
+        ),
+        (
             "my_catalog.my_schema.claude-haiku-5-5-with-guardrails",
-            [{"id": "h", "model": bare_pick}],
-        )
-        is None
-    )
+            [_SYSTEM_HAIKU],
+            None,
+        ),
+        # Malformed or unqualified picks and non-row entries never match.
+        ("claude-haiku-5-5", [_CATALOG_HAIKU], None),
+        ("databricks-claude-haiku-5-5", [_CATALOG_HAIKU], None),
+        ("my_catalog..claude-haiku-5-5", [_SYSTEM_HAIKU], None),
+        ("system.ai.claude-haiku-5-5", [None, "not-a-row"], None),  # type: ignore[list-item]
+    ],
+)
+def test_qualified_claude_namesake_matches_only_across_system_ai(
+    pick: str, rows: list[object], expected: str | None
+) -> None:
+    assert qualified_claude_namesake(pick, rows) == expected  # type: ignore[arg-type]
 
 
-def test_qualified_claude_namesake_declines_listed_bare_and_non_three_part_picks() -> None:
-    pick = "system.ai.claude-haiku-5-5"
-    rows = [
-        {"id": "haiku", "model": pick},
-        {"id": "x", "model": "my_catalog.my_schema.claude-haiku-5-5"},
-    ]
-    assert qualified_claude_namesake(pick, rows) is None
-    assert qualified_claude_namesake("claude-haiku-5-5", rows) is None
-    assert qualified_claude_namesake("databricks-claude-haiku-5-5", rows) is None
-    assert qualified_claude_namesake("my_catalog..claude-haiku-5-5", rows) is None
-    assert qualified_claude_namesake(pick, [None, "not-a-row"]) is None  # type: ignore[list-item]
+# Real row shape: the 1M id carries the marker, its wire model is bare.
+_REAL_SHAPE_ROWS = [
+    {
+        "id": "my_catalog.my_schema.claude-opus-5-5[1m]",
+        "model": "my_catalog.my_schema.claude-opus-5-5",
+        "isDefault": True,
+    },
+    {
+        "id": "my_catalog.my_schema.claude-sonnet-5-5[1m]",
+        "model": "my_catalog.my_schema.claude-sonnet-5-5",
+    },
+]
 
 
-def test_qualified_claude_namesake_returns_the_spelling_that_matched() -> None:
-    # Real row shape: the 1M id carries the marker, its wire model is bare.
-    rows = [
-        {
-            "id": "my_catalog.my_schema.claude-opus-5-5[1m]",
-            "model": "my_catalog.my_schema.claude-opus-5-5",
-            "isDefault": True,
-        },
-        {
-            "id": "my_catalog.my_schema.claude-sonnet-5-5[1m]",
-            "model": "my_catalog.my_schema.claude-sonnet-5-5",
-        },
-    ]
-    # A 1M pick matches only the id, so the marker survives into the launch value.
-    assert qualified_claude_namesake("system.ai.claude-opus-5-5[1m]", rows) == (
-        "my_catalog.my_schema.claude-opus-5-5[1m]"
-    )
-    # A bare pick matches only the wire model, so it launches bare.
-    assert qualified_claude_namesake("system.ai.claude-sonnet-5-5", rows) == (
-        "my_catalog.my_schema.claude-sonnet-5-5"
-    )
-    # No row lists the bare Opus id, and the 1M row is not the bare model.
-    assert qualified_claude_namesake("system.ai.claude-opus-5-5", rows) == (
-        "my_catalog.my_schema.claude-opus-5-5"
-    )
-    assert qualified_claude_namesake("system.ai.claude-haiku-5-5[1m]", rows) is None
-    # When both spellings of one row match, the wire model is the launch value.
-    both = [{"id": "a.b.claude-haiku-5-5", "model": "c.d.claude-haiku-5-5"}]
-    assert qualified_claude_namesake("system.ai.claude-haiku-5-5", both) == "c.d.claude-haiku-5-5"
+@pytest.mark.parametrize(
+    ("pick", "rows", "expected"),
+    [
+        # A 1M pick matches only the id, so the marker survives into the launch value.
+        (
+            "system.ai.claude-opus-5-5[1m]",
+            _REAL_SHAPE_ROWS,
+            "my_catalog.my_schema.claude-opus-5-5[1m]",
+        ),
+        # A bare pick matches only the wire model, so it launches bare.
+        (
+            "system.ai.claude-sonnet-5-5",
+            _REAL_SHAPE_ROWS,
+            "my_catalog.my_schema.claude-sonnet-5-5",
+        ),
+        ("system.ai.claude-opus-5-5", _REAL_SHAPE_ROWS, "my_catalog.my_schema.claude-opus-5-5"),
+        # An id-only row launches on its id.
+        (
+            "system.ai.claude-haiku-5-5",
+            [{"id": "my_catalog.my_schema.claude-haiku-5-5"}],
+            "my_catalog.my_schema.claude-haiku-5-5",
+        ),
+        # When both spellings of one row match, the wire model is the launch value.
+        (
+            "system.ai.claude-haiku-5-5",
+            [{"id": "a.b.claude-haiku-5-5", "model": "c.d.claude-haiku-5-5"}],
+            "c.d.claude-haiku-5-5",
+        ),
+    ],
+)
+def test_qualified_claude_namesake_returns_the_matched_spelling(
+    pick: str, rows: list[dict[str, object]], expected: str
+) -> None:
+    assert qualified_claude_namesake(pick, rows) == expected
