@@ -2023,6 +2023,7 @@ _UNREADABLE_AFTER_SUBMIT = (
     "agy's screen couldn't be read after sending; check the Terminal before resending"
 )
 # Why a submit key was held back from a screen without agy's input box, e.g. a tool menu.
+_NO_INPUT_BOX_BEFORE_TYPING = "agy's input box is not showing, so the message was not typed"
 _NO_INPUT_BOX_AFTER_PASTE = (
     "agy's input box is not showing after the paste, so the message was not sent; "
     "check the Terminal, clear agy's input box, then resend"
@@ -2038,32 +2039,36 @@ def _pane_before_typing(
     tmux_target: str,
     *,
     unreadable: str = _UNREADABLE_BEFORE_TYPING,
+    no_input_box: str = _NO_INPUT_BOX_BEFORE_TYPING,
     interaction: bool = False,
     pasted: str = "",
 ) -> str:
     """
     Capture agy's pane for a decision to type into it.
 
+    Keys typed into a menu shown instead of agy's input box, or under it, would answer it,
+    so only an answer to a menu agy's RPC reported (*interaction*) may type into one.
+
     :param bridge_dir: Native Antigravity bridge directory.
     :param socket_path: tmux server socket path.
     :param tmux_target: tmux pane target.
     :param unreadable: Error when the capture fails, saying what was already typed,
         e.g. :data:`_UNREADABLE_AFTER_SUBMIT` once a submit key went out.
+    :param no_input_box: Error when agy's input box is not on screen,
+        e.g. :data:`_NO_INPUT_BOX_AFTER_PASTE`.
     :param interaction: Only an explicit interaction verdict can target a menu.
     :param pasted: First line of the message Omnigent pasted, see :func:`_agy_prompt_row_at`.
     :returns: The pane text, which does not show agy's trust menu.
     :raises RuntimeError: When the capture fails, since keys sent blind could answer the
-        trust menu, or when the menu is up.
+        trust menu, when the menu is up, or, unless *interaction*, when agy's input box is
+        not on screen or a menu is drawn in or under it.
     """
     pane = _capture_pane(socket_path, tmux_target)
     if pane is None:
         raise RuntimeError(unreadable)
     _raise_if_agy_trust_prompt(bridge_dir, socket_path, tmux_target, pane)
-    if not interaction and not _agy_composer_ready(pane, pasted=pasted):
-        raise RuntimeError(
-            "agy's input box is not showing, so delivery stopped; "
-            f"pane_tail:\n{_format_pane_debug_tail(pane)}"
-        )
+    if not interaction and not _agy_input_box_showing(pane, pasted=pasted):
+        raise RuntimeError(f"{no_input_box}; pane_tail:\n{_format_pane_debug_tail(pane)}")
     return pane
 
 
@@ -2357,16 +2362,7 @@ def _agy_composer_ready(pane: str, *, pasted: str = "") -> bool:
         return False
     lines = pane.splitlines()
     box = _agy_prompt_box_bounds(lines, pasted=pasted)
-    # A boxed approval also has a '>' cursor. Check the menu and any rows below
-    # an old composer, leaving quoted choices in the transcript alone.
-    bottom = lines[box[0] + 1 :] if box else lines[-_AGY_MENU_ROWS:]
-    # A pasted "1. Yes, do it" row is the message Omnigent just typed, not a choice.
-    choices = [
-        row
-        for row in (line.strip() for line in bottom)
-        if _AGY_APPROVAL_CHOICE_RE.match(row) and not _agy_shows_pasted_line(row, pasted)
-    ]
-    if len(choices) >= 2 and any(choice.startswith(">") for choice in choices):
+    if _agy_menu_on_screen(lines, box, pasted=pasted):
         return False
     if box is not None:
         return True
@@ -2380,28 +2376,49 @@ def _agy_composer_ready(pane: str, *, pasted: str = "") -> bool:
     return False
 
 
-def _agy_input_box_showing(pane: str, *, pasted: str = "") -> bool:
-    """Return whether agy's input box is on screen to type into, with no menu under it.
-
-    A menu drawn under the box would take a submit key as its highlighted choice. Rows
-    above the box are not read, since agy echoes earlier prompts there as ``> …`` rows.
-    *pasted* is the first line Omnigent pasted, see :func:`_agy_prompt_row_at`.
+def _agy_menu_on_screen(
+    lines: list[str], box: tuple[int, int] | None, *, pasted: str = ""
+) -> bool:
     """
-    if (
-        not _agy_composer_ready(pane, pasted=pasted)
-        or _agy_input_box_rows(pane, pasted=pasted) is None
-    ):
-        return False
-    lines = pane.splitlines()
-    bounds = _agy_prompt_box_bounds(lines, pasted=pasted)
-    if bounds is not None:
-        below = lines[bounds[1] + 1 :]
+    Return whether a menu that would take a submit key is drawn in or under agy's input box.
+
+    A boxed approval shows ``> 1. Yes`` and ``2. No`` choices, and any menu can be drawn
+    under a box still on screen, with a numbered cursor row or agy's key hints. Rows above
+    the box are not read, since agy echoes earlier prompts there as ``> …`` rows.
+
+    :param lines: Screen rows.
+    :param box: Rules around agy's prompt box, or ``None`` when none is visible.
+    :param pasted: First line of the message Omnigent pasted; a ``>`` row showing it is
+        that message, not a menu's cursor.
+    :returns: Whether such a menu is on screen.
+    """
+    bottom = lines[box[0] + 1 :] if box else lines[-_AGY_MENU_ROWS:]
+    choices = [
+        row
+        for row in (line.strip() for line in bottom)
+        if _AGY_APPROVAL_CHOICE_RE.match(row) and not _agy_shows_pasted_line(row, pasted)
+    ]
+    if len(choices) >= 2 and any(choice.startswith(">") for choice in choices):
+        return True
+    if box is not None:
+        below = lines[box[1] + 1 :]
     else:
         prompt_rows = _agy_unframed_prompt_rows(lines, pasted=pasted)
-        below = lines[prompt_rows[-1] + 1 :]
-    return not any(
+        below = lines[prompt_rows[-1] + 1 :] if prompt_rows else []
+    return any(
         _AGY_MENU_CURSOR_RE.match(row.strip()) or any(hint in row for hint in _AGY_MENU_KEY_HINTS)
         for row in below
+    )
+
+
+def _agy_input_box_showing(pane: str, *, pasted: str = "") -> bool:
+    """Return whether agy's input box is on screen to type into, with no menu in or under it.
+
+    *pasted* is the first line Omnigent pasted, see :func:`_agy_prompt_row_at`.
+    """
+    return (
+        _agy_composer_ready(pane, pasted=pasted)
+        and _agy_input_box_rows(pane, pasted=pasted) is not None
     )
 
 
@@ -2680,37 +2697,6 @@ def _type_first_submit_key(bridge_dir: Path, socket_path: str, tmux_target: str,
     _type_into_agy(bridge_dir, socket_path, "send-keys", "-t", tmux_target, key)
 
 
-def _pane_for_submit_key(
-    bridge_dir: Path,
-    socket_path: str,
-    tmux_target: str,
-    *,
-    unreadable: str,
-    no_input_box: str,
-    pasted: str = "",
-) -> str:
-    """
-    Capture agy's pane for a submit key, which a menu shown instead of the input box would take.
-
-    :param bridge_dir: Native Antigravity bridge directory.
-    :param socket_path: tmux server socket path.
-    :param tmux_target: tmux pane target.
-    :param unreadable: Error when the capture fails, e.g. :data:`_UNREADABLE_AFTER_PASTE`.
-    :param no_input_box: Error when agy's input box is not on screen,
-        e.g. :data:`_NO_INPUT_BOX_AFTER_PASTE`.
-    :param pasted: First line of the message Omnigent pasted, see :func:`_agy_prompt_row_at`.
-    :returns: The pane text, which shows agy's input box.
-    :raises RuntimeError: When the capture fails, or agy shows its trust menu or another
-        screen without its input box, such as a tool-approval menu.
-    """
-    pane = _pane_before_typing(
-        bridge_dir, socket_path, tmux_target, unreadable=unreadable, pasted=pasted
-    )
-    if not _agy_input_box_showing(pane, pasted=pasted):
-        raise RuntimeError(f"{no_input_box}; pane_tail:\n{_format_pane_debug_tail(pane)}")
-    return pane
-
-
 def _submit_and_verify(
     bridge_dir: Path,
     socket_path: str,
@@ -2765,7 +2751,7 @@ def _submit_and_verify(
                 "restart the session"
             )
         # A submit key on agy's trust menu or a tool menu would answer its highlighted "Yes".
-        pane = _pane_for_submit_key(
+        pane = _pane_before_typing(
             bridge_dir,
             socket_path,
             tmux_target,
@@ -2803,7 +2789,7 @@ def _submit_and_verify(
         ):
             return
         # An agy build without Alt+M leaves the draft in place; Enter at least queues it.
-        pane = _pane_for_submit_key(
+        pane = _pane_before_typing(
             bridge_dir,
             socket_path,
             tmux_target,
@@ -2831,7 +2817,7 @@ def _submit_and_verify(
                 "restart the session"
             )
         if attempt:
-            pane = _pane_for_submit_key(
+            pane = _pane_before_typing(
                 bridge_dir,
                 socket_path,
                 tmux_target,
@@ -3037,14 +3023,6 @@ def _quote_draft_opening(rows: list[str]) -> str:
     return opening + ("…" if opening != first or len(rows) > 1 else "")
 
 
-def _no_input_box_before_paste(pane: str) -> str:
-    """Return why nothing was typed into a screen that shows no input box of agy's."""
-    return (
-        "agy's input box is not showing, so the message was not typed; "
-        f"pane_tail:\n{_format_pane_debug_tail(pane)}"
-    )
-
-
 def _pane_with_empty_input_box(
     bridge_dir: Path, socket_path: str, tmux_target: str, pane: str
 ) -> str:
@@ -3054,28 +3032,23 @@ def _pane_with_empty_input_box(
     A draft is never cleared: agy would submit it with the message, and the clearing
     keys are bound to other actions, Ctrl+K to approving a waiting sub-agent's step.
     agy may still be redrawing a box it just emptied, so the box is read again for up
-    to :data:`_DRAFT_RECHECK_TIMEOUT_S` before a draft still in it is refused. A screen
-    without agy's prompt row is refused too, since its box could hold a draft.
+    to :data:`_DRAFT_RECHECK_TIMEOUT_S` before a draft still in it is refused.
 
     :param bridge_dir: Native Antigravity bridge directory.
     :param socket_path: tmux server socket path.
     :param tmux_target: tmux pane target.
-    :param pane: The pane just read, which shows agy's composer.
+    :param pane: A pane :func:`_pane_before_typing` read, which shows agy's input box.
     :returns: The pane with an empty input box.
-    :raises AgyMessageNotSentError: When a draft is still in agy's input box at the
-        deadline, or agy's input box is not recognisable on screen.
-    :raises RuntimeError: When the pane cannot be read or shows agy's trust menu.
+    :raises AgyMessageNotSentError: When a draft is still in agy's input box at the deadline.
+    :raises RuntimeError: When the pane cannot be read, shows agy's trust menu, or no
+        longer shows agy's input box.
     """
     deadline = time.monotonic() + _DRAFT_RECHECK_TIMEOUT_S
     while True:
-        # Without agy's prompt row, an empty box and a half-written draft look the same.
-        box = _agy_input_box_rows(pane) if _agy_input_box_showing(pane) else None
-        draft_rows = [] if box is None else _agy_draft_candidate_lines(box)
-        if box is not None and not draft_rows:
+        draft_rows = _agy_draft_candidate_lines(_agy_input_box_rows(pane) or "")
+        if not draft_rows:
             return pane
         if time.monotonic() >= deadline:
-            if box is None:
-                raise AgyMessageNotSentError(_no_input_box_before_paste(pane))
             raise AgyMessageNotSentError(
                 "agy's input box still holds an earlier draft; clear it in the Terminal and "
                 f"resend. It shows: {_quote_draft_opening(draft_rows)}"
