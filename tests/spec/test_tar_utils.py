@@ -40,7 +40,10 @@ def test_extract_valid_tarball(tmp_path: Path, dest: Path) -> None:
     assert yaml.safe_load((dest / "config.yaml").read_text())["name"] == "test"
 
 
-@pytest.mark.parametrize("damage", ["truncated-gzip-body", "corrupt-member-header", "early-eof"])
+@pytest.mark.parametrize(
+    "damage",
+    ["truncated-gzip-body", "corrupt-member-header", "early-eof", "bad-gzip-trailer-crc"],
+)
 def test_extract_wraps_archive_body_errors(tmp_path: Path, dest: Path, damage: str) -> None:
     tar_path = _create_tar(
         tmp_path,
@@ -50,6 +53,12 @@ def test_extract_wraps_archive_body_errors(tmp_path: Path, dest: Path, damage: s
     if damage == "truncated-gzip-body":
         damaged = compressed[: len(compressed) // 2]
         expected_cause = EOFError
+    elif damage == "bad-gzip-trailer-crc":
+        # End after the payload so iteration reads through the gzip trailer.
+        damaged_gzip = bytearray(gzip.compress(gzip.decompress(compressed)[: 1536 + 200_000]))
+        damaged_gzip[-8] ^= 0xFF
+        damaged = bytes(damaged_gzip)
+        expected_cause = gzip.BadGzipFile
     else:
         raw = bytearray(gzip.decompress(compressed))
         if damage == "corrupt-member-header":

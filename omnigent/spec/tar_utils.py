@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import io
 import tarfile
 import zlib
@@ -69,8 +70,8 @@ def extract_safe(
     total_bytes = 0
     entry_count = 0
 
-    with _open_tar(source) as tf:
-        try:
+    try:
+        with _open_tar(source) as tf:
             for member in tf:
                 entry_count += 1
                 if entry_count > max_entries:
@@ -91,9 +92,9 @@ def extract_safe(
                 # members but rejects anything malicious that slipped past
                 # the explicit checks above.
                 tf.extract(member, dest, set_attrs=False, filter="data")
-        except (tarfile.TarError, zlib.error, EOFError) as exc:
-            bundle_name = source.name if isinstance(source, Path) else "uploaded bundle"
-            raise ExtractionError(f"cannot read bundle: {bundle_name}") from exc
+    except (tarfile.TarError, zlib.error, EOFError, gzip.BadGzipFile) as exc:
+        bundle_name = source.name if isinstance(source, Path) else "uploaded bundle"
+        raise ExtractionError(f"cannot read bundle: {bundle_name}") from exc
 
     return dest
 
