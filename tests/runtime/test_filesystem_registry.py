@@ -973,7 +973,9 @@ def test_git_list_changed_files_reads_whole_tree_in_the_cached_untracked_mode(
     assert not [arg for arg in whole_tree if arg.startswith(":(")], whole_tree
     assert len(expansions) == 1, calls
     assert "--untracked-files=all" in expansions[0]
-    assert set(expansions[0][expansions[0].index("--") + 1 :]) == {
+    expanded = expansions[0][expansions[0].index("--") + 1 :]
+    assert ":(exclude)node_modules" in expanded, expansions[0]
+    assert {arg for arg in expanded if arg.startswith(":(literal)")} == {
         ":(literal):(glob)x/",
         ":(literal)nested/",
         ":(literal)new dir/",
@@ -1070,6 +1072,52 @@ def test_git_list_changed_files_lists_a_workspace_that_is_itself_untracked(
     records = {r["path"]: r["status"] for r in reg.list_changed_files("any-conv", limit=100)}
 
     assert records == {"a.txt": "created", "d/b.txt": "created"}
+
+
+def test_git_list_changed_files_lists_new_dirs_whose_names_are_not_utf8(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A new directory with a non-UTF-8 name still lists its files, as ``-uall`` did.
+
+    Its name can't be passed back to git once decoded, so the workspace is walked
+    instead, still skipping its root skip dirs.
+    """
+    _init_git_with_commit(tmp_path, "tracked.txt", "a\n")
+    try:
+        bad = tmp_path / os.fsdecode(b"bad\xffname")
+        bad.mkdir()
+    except OSError:
+        pytest.skip("this filesystem refuses names that aren't UTF-8")
+    (bad / "a.txt").write_text("a\n")
+    (tmp_path / "new").mkdir()
+    (tmp_path / "new" / "b.txt").write_text("b\n")
+    calls = _record_git_status_calls(monkeypatch)
+
+    reg = GitFilesystemRegistry(watch_path=tmp_path, git_root=tmp_path)
+    records = {r["path"]: r["status"] for r in reg.list_changed_files("any-conv", limit=100)}
+
+    assert records == {"bad\ufffdname/a.txt": "created", "new/b.txt": "created"}
+    assert len(calls) == 2, calls
+    assert not [arg for arg in calls[1] if arg.startswith(":(literal)")], calls[1]
+    assert ":(exclude)node_modules" in calls[1], calls[1]
+
+
+def test_git_list_changed_files_expanding_an_untracked_workspace_skips_its_skip_dirs(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Expanding a workspace git hasn't seen yet never reads its ``node_modules/``."""
+    _init_git_with_commit(tmp_path, "tracked.txt", "a\n")
+    workspace = tmp_path / "newproj"
+    (workspace / "node_modules").mkdir(parents=True)
+    (workspace / "node_modules" / "c.js").write_text("c")
+    (workspace / "a.txt").write_text("a\n")
+    calls = _record_git_status_calls(monkeypatch)
+
+    reg = GitFilesystemRegistry(watch_path=workspace, git_root=tmp_path)
+    records = {r["path"]: r["status"] for r in reg.list_changed_files("any-conv", limit=100)}
+
+    assert records == {"a.txt": "created"}
+    assert ":(exclude)newproj/node_modules" in calls[1], calls[1]
 
 
 # ── git-status performance tuning (timeout / pathspec / untracked cache) ──────

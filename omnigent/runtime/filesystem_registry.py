@@ -1580,7 +1580,8 @@ class GitFilesystemRegistry(FilesystemRegistry):
 
         Directories under :data:`_SKIP_DIRS` at the workspace root are dropped
         unread, since the listing filters them anyway. A workspace git hasn't
-        seen yet is itself one such line, and is expanded too. A nested
+        seen yet is itself one such line, and is expanded too. A name that isn't
+        UTF-8 can't be passed back, so the workspace is walked instead. A nested
         repository stays a single ``?? dir/`` line, as under ``--untracked-files=all``.
 
         :param lines: ``git status --porcelain`` lines in the normal untracked mode.
@@ -1604,12 +1605,16 @@ class GitFilesystemRegistry(FilesystemRegistry):
         if not directories:
             return kept
         argv = ["git", "status", "--porcelain", "--untracked-files=all"]
-        if len(directories) > _MAXIMUM_EXPANDED_DIRECTORIES:
-            # Too many to name on one command line: walk the workspace instead.
+        # Past the cap, or for a name decoding lost, the names can't be passed back to git.
+        if len(directories) > _MAXIMUM_EXPANDED_DIRECTORIES or any(
+            "\ufffd" in directory for directory in directories
+        ):
             argv += self._workspace_pathspecs() + self._skip_dir_pathspecs()
             return self._status_lines(argv, "list_changed_files")
         argv.append("--")
         argv.extend(f":(literal){directory}" for directory in directories)
+        # Keeps skip dirs unread when the workspace itself is the new directory.
+        argv.extend(self._skip_dir_pathspecs())
         return kept + self._status_lines(argv, "list_changed_files")
 
     def _skip_dir_pathspecs(self) -> list[str]:
