@@ -95,6 +95,7 @@ class Feature(StrEnum):
     WORKING_COPY_SNAPSHOT = "working_copy_snapshot"
     COMPARISON_PATCH_DIFFS = "comparison_patch_diffs"
     GITHUB_READ_BUDGET = "github_read_budget"
+    GITHUB_ETAG_READS = "github_etag_reads"
     HOST_SAVED_INPUT_SCAN = "host_saved_input_scan"
     SERVING_CAPACITY = "serving_capacity"
     SAVED_MESSAGE_DELIVERY = "saved_message_delivery"
@@ -712,6 +713,16 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         review_by_release="0.33.0",
         default_enabled=True,
     ),
+    FeatureDefinition(
+        feature=Feature.GITHUB_ETAG_READS,
+        description=(
+            "Before reading a pull request with GraphQL, ask GitHub's REST API with ETags "
+            "whether it changed, and reuse the last read while it hasn't"
+        ),
+        owner="server",
+        review_by_release="0.34.0",
+        frontend_visible=False,
+    ),
 )
 
 
@@ -817,6 +828,21 @@ def github_read_budget_stamp() -> bool | None:
     except Exception:  # the default is the safe side: it only removes reads
         _logger.warning("Couldn't read github_read_budget; stamping on", exc_info=True)
         return True
+
+
+def github_etag_reads_stamp() -> bool | None:
+    """
+    Whether ``github_etag_reads`` is on right now, stamped beside ``github_read_budget``.
+    ``None`` outside a server; a failing provider stamps off, the flag's default.
+    """
+    current = _serving_feature_flags
+    if current is None:
+        return None
+    try:
+        return current().enabled(Feature.GITHUB_ETAG_READS)
+    except Exception:  # off is the safe side: it adds no calls
+        _logger.warning("Couldn't read github_etag_reads; stamping off", exc_info=True)
+        return False
 
 
 def deployment_gate_enabled(gate: DeploymentGate, name: str) -> bool:
