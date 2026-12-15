@@ -1463,7 +1463,11 @@ def build_native_controls(
 
         guard: SavedDefaultGuard
         try:
-            guard = SavedDefaultGuard(value, kind=kind)
+            registry = resource_registry.terminal_registry
+            instance = registry.get(conv_id, "claude", "main") if registry is not None else None
+            if instance is None or instance.claude_user_settings_path is None:
+                return None
+            guard = SavedDefaultGuard(value, instance.claude_user_settings_path, kind=kind)
             settings_path = guard.settings_path.resolve()
             lock = _claude_default_locks.get(settings_path)
             if lock is None:

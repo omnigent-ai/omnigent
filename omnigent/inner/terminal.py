@@ -1247,6 +1247,8 @@ class TerminalInstance:
     keep_alive_after_exit: bool = False
     running: bool = False
     launch_cwd: str | None = None
+    # Snapshot from Claude's effective launch environment and working directory.
+    claude_user_settings_path: Path | None = field(default=None, init=False, repr=False)
     # Runtime-owned observation; never part of the portable terminal spec.
     program_status_app: str | None = None
     program_status: ProgramStatusReader | None = field(default=None, init=False, repr=False)

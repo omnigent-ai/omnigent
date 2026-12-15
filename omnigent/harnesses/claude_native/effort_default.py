@@ -159,12 +159,14 @@ class SavedDefaultGuard:
         self.settings_path = settings_path or claude_user_settings_path()
         self._id = uuid.uuid4().hex
         self._switch_ids = {self._id}
+        self._pending_ids = {self._id}
         self._record_path, self._lock_path = _record_paths(self.settings_path)
         self._active = True
 
     def take_over(self, previous: SavedDefaultGuard) -> None:
         """Transfer pending-switch cleanup from a watch being replaced."""
         self._switch_ids.update(previous._switch_ids)
+        self._pending_ids.update(previous._switch_ids)
         previous._switch_ids.clear()
 
     def begin(self) -> None:
@@ -195,6 +197,7 @@ class SavedDefaultGuard:
         """Restore switch-written defaults and adopt other edits; report settings changes."""
         with FileLock(self._lock_path, mode=0o600, timeout=_LOCK_TIMEOUT_SECONDS):
             record = _load_record(self._record_path, time.time())
+            self._pending_ids.intersection_update(record["switches"])
             if not self._switch_ids.intersection(record["switches"]):
                 self._active = False
                 return False
@@ -204,6 +207,8 @@ class SavedDefaultGuard:
             levels, model_pending = _pending(record)
             current, baseline = saved_defaults(settings), record["baseline"].copy()
             changed = False
+            restored_values: set[str] = set()
+            restored_model = False
             for key in current.keys() | baseline.keys():
                 now, before = current.get(key, _MISSING), baseline.get(key, _MISSING)
                 if now == before:
@@ -214,6 +219,10 @@ class SavedDefaultGuard:
                 if switch_saved:
                     _put_back(settings, key, before)
                     changed = True
+                    if key == MODEL_KEY:
+                        restored_model = True
+                    elif isinstance(now, str):
+                        restored_values.add(now)
                 elif now is _MISSING:
                     baseline.pop(key, None)
                 else:
@@ -224,6 +233,21 @@ class SavedDefaultGuard:
             if changed:
                 mode = stat.S_IMODE(self.settings_path.stat().st_mode)
                 _atomic_write_user_json(self.settings_path.resolve(), settings, mode=mode)
+                # Repeated writes cannot disambiguate identical picks or model aliases.
+                entries = list(record["switches"].values())
+                for switch_id in self._pending_ids.copy():
+                    entry = record["switches"][switch_id]
+                    model = entry["kind"] == MODEL_SWITCH
+                    candidates = [
+                        other
+                        for other in entries
+                        if other["kind"] == entry["kind"]
+                        and (model or other["level"] == entry["level"])
+                    ]
+                    if len(candidates) == 1 and (
+                        restored_model if model else entry["level"] in restored_values
+                    ):
+                        self._pending_ids.discard(switch_id)
             return changed
 
     def end(self, *, only_self: bool = False) -> bool:
@@ -240,10 +264,11 @@ class SavedDefaultGuard:
             else:
                 self._record_path.unlink(missing_ok=True)
             self._switch_ids.difference_update(switch_ids)
+            self._pending_ids.difference_update(switch_ids)
             return bool(self._switch_ids.intersection(record["switches"]))
 
     async def watch(self, *, watch_seconds: float | None = None) -> None:
-        """Poll at most twenty minutes, stopping on restore, lost state, or repeated errors."""
+        """Poll at most twenty minutes; quiet exit requires every owned switch to finish."""
         deadline = time.monotonic() + (WATCH_SECONDS if watch_seconds is None else watch_seconds)
         restored_at: float | None = None
         lock_warned = False
@@ -275,7 +300,11 @@ class SavedDefaultGuard:
                             failures,
                         )
                         return
-                if restored_at is not None and time.monotonic() - restored_at >= _QUIET_SECONDS:
+                if (
+                    not self._pending_ids
+                    and restored_at is not None
+                    and time.monotonic() - restored_at >= _QUIET_SECONDS
+                ):
                     return
                 if self._active:
                     await asyncio.sleep(_POLL_SECONDS)

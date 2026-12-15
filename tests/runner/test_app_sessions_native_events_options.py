@@ -213,6 +213,7 @@ async def test_events_effort_change_on_native_session_returns_503_when_bridge_no
         "cancel-before-inject",
         "model-cancel-before-inject",
         "cancel-preserves-earlier",
+        "terminal-settings",
     ],
 )
 async def test_effort_switches_share_a_watch_and_skip_a_blocked_guard(
@@ -224,7 +225,13 @@ async def test_effort_switches_share_a_watch_and_skip_a_blocked_guard(
     from filelock import FileLock
 
     from omnigent.harnesses.claude_native import effort_default
+    from omnigent.inner.datamodel import OSEnvSpec, TerminalEnvSpec
+    from omnigent.runner.native.orchestration import (
+        _claude_terminal_launch_cwd,
+        _claude_terminal_launch_env,
+    )
     from tests._helpers.polling import poll_until_async
+    from tests.runner.helpers import make_test_terminal_instance
 
     held_lock = guard_case == "lock-timeout"
     contended_tick = guard_case in ("watch-retries-lock", "watch-retries-many-locks")
@@ -240,6 +247,8 @@ async def test_effort_switches_share_a_watch_and_skip_a_blocked_guard(
         "cancel-preserves-earlier",
     )
     preserve_earlier = guard_case == "cancel-preserves-earlier"
+    monkeypatch.setattr(claude_native_bridge, "_BRIDGE_ROOT", tmp_path / "bridges")
+    monkeypatch.setattr(claude_native_bridge, "_TRUSTED_PARENT", tmp_path)
     monkeypatch.setattr(effort_default, "data_dir", lambda: tmp_path / "state")
     monkeypatch.setattr(effort_default, "_LOCK_TIMEOUT_SECONDS", 0.05)
     monkeypatch.setattr(effort_default, "_POLL_SECONDS", 0.01)
@@ -247,6 +256,23 @@ async def test_effort_switches_share_a_watch_and_skip_a_blocked_guard(
     settings_path = effort_default.claude_user_settings_path()
     settings_path.parent.mkdir()
     settings_path.write_text('{"effortLevel": "medium"}')
+    runner_settings_path = settings_path
+    runner_settings_before = settings_path.read_bytes()
+    if guard_case == "terminal-settings":
+        workspace = tmp_path / "workspace"
+        workspace.mkdir()
+        launch_spec = TerminalEnvSpec(
+            command="env",
+            args=["-C", str(workspace), "CLAUDE_CONFIG_DIR=../terminal-config", "claude"],
+            os_env=OSEnvSpec(type="caller_process", cwd=str(tmp_path)),
+        )
+        settings_path = effort_default.claude_user_settings_path(
+            _claude_terminal_launch_cwd(launch_spec, None),
+            _claude_terminal_launch_env(launch_spec),
+        )
+        assert settings_path.resolve() == tmp_path / "terminal-config" / "settings.json"
+        settings_path.parent.mkdir()
+        settings_path.write_text('{"effortLevel": "medium"}')
     record_path, lock_path = effort_default._record_paths(settings_path)
     submit_lock = FileLock(lock_path, thread_local=False)
     if guard_case == "malformed":
@@ -273,11 +299,14 @@ async def test_effort_switches_share_a_watch_and_skip_a_blocked_guard(
             marker = claude_native_bridge._INJECTION_SUBMIT_EVENT.get()
             assert marker is not None
             marker.set()
-        if submitted_failure:
+        if submitted_failure or guard_case == "terminal-settings":
             submit_lock.acquire(timeout=5)
             marker = claude_native_bridge._INJECTION_SUBMIT_EVENT.get()
             assert marker is not None
             marker.set()
+            if guard_case == "terminal-settings":
+                settings_path.write_text('{"effortLevel": "high"}')
+                return
             if model_switch:
                 settings_path.write_text('{"effortLevel": "medium", "model": "small"}')
                 raise RuntimeError("model confirmation failed after submit")
@@ -296,8 +325,13 @@ async def test_effort_switches_share_a_watch_and_skip_a_blocked_guard(
                 assert finish_begin.wait(5)
 
         monkeypatch.setattr(effort_default.SavedDefaultGuard, "begin", delayed_begin)
-    app, _ = await _build_app_for_spec(_harness_spec("claude-native"))
+    terminals = TerminalRegistry()
     session_ids = [f"guard-{index}" for index in range(2)]
+    for session_id in session_ids:
+        instance = make_test_terminal_instance("claude", "main", tmp_path)
+        instance.claude_user_settings_path = settings_path
+        terminals._by_conversation[session_id] = {("claude", "main"): instance}
+    app, _ = await _build_app_for_spec(_harness_spec("claude-native"), terminal_registry=terminals)
     async with _runner_client(app) as client:
         for session_id in session_ids:
             response = await client.post(
@@ -353,7 +387,7 @@ async def test_effort_switches_share_a_watch_and_skip_a_blocked_guard(
             return
         switches = (
             [(session_ids[0], "high")]
-            if submitted_failure
+            if submitted_failure or guard_case == "terminal-settings"
             else list(zip(session_ids, ("high", "low"), strict=True))
         )
         with FileLock(lock_path) if held_lock else nullcontext():
@@ -371,7 +405,7 @@ async def test_effort_switches_share_a_watch_and_skip_a_blocked_guard(
                 )
             )
         assert [response.status_code for response in responses] == (
-            [503] if submitted_failure else [204, 204]
+            [503] if submitted_failure else [204] * len(switches)
         )
         assert sorted(commands) == (
             ["/model claude-opus-4-7"] * len(switches)
@@ -411,11 +445,18 @@ async def test_effort_switches_share_a_watch_and_skip_a_blocked_guard(
                     ]
                     assert retries == [logging.WARNING] + [logging.DEBUG] * (len(retries) - 1)
                     assert not watches[0].done()
-            if submitted_failure:
+            if submitted_failure or guard_case == "terminal-settings":
                 submit_lock.release()
-            if contended_tick or submitted_failure:
+            if contended_tick:
+                await poll_until_async(
+                    lambda: json.loads(settings_path.read_text()) == {"effortLevel": "medium"}
+                )
+                settings_path.write_text('{"effortLevel": "low"}')
+            if contended_tick or submitted_failure or guard_case == "terminal-settings":
                 await asyncio.wait_for(asyncio.shield(watches[0]), timeout=5)
                 assert json.loads(settings_path.read_text()) == {"effortLevel": "medium"}
+                if guard_case == "terminal-settings":
+                    assert runner_settings_path.read_bytes() == runner_settings_before
         finally:
             submit_lock.release()
             for task in watches:

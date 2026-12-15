@@ -11,6 +11,7 @@ import pytest
 
 from omnigent.harnesses.claude_native import effort_default
 from omnigent.harnesses.claude_native.effort_default import SavedDefaultGuard
+from tests._helpers.polling import poll_until_async
 
 
 @pytest.fixture(autouse=True)
@@ -135,6 +136,34 @@ def test_overlapping_switches_share_the_original_default(
     assert json.loads(path.read_text()) == {"effortLevel": "medium"}
     second.end()
     assert not list(tmp_path.glob("claude-defaults/*.json"))
+
+
+@pytest.mark.asyncio
+async def test_takeover_waits_for_a_delayed_switch_after_restoring_another(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(effort_default, "_POLL_SECONDS", 0.01)
+    path = tmp_path / "settings.json"
+    path.write_text('{"effortLevel": "medium"}')
+    first, second = SavedDefaultGuard("high", path), SavedDefaultGuard("low", path)
+    first.begin()
+    second.begin()
+    second.take_over(first)
+    first.end()
+    path.write_text('{"effortLevel": "low"}')
+    watch = asyncio.create_task(second.watch())
+    try:
+        await poll_until_async(lambda: json.loads(path.read_text())["effortLevel"] == "medium")
+        # The older command remains queued beyond the previous any-restore quiet window.
+        await asyncio.sleep(3.1)
+        assert not watch.done()
+        path.write_text('{"effortLevel": "high"}')
+        await asyncio.wait_for(asyncio.shield(watch), timeout=5)
+        assert json.loads(path.read_text()) == {"effortLevel": "medium"}
+        assert not second._record_path.exists()
+    finally:
+        watch.cancel()
+        await asyncio.gather(watch, return_exceptions=True)
 
 
 @pytest.mark.parametrize("unsafe", ["mode", "owner", "mode-after-open"])
