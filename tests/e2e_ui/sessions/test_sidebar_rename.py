@@ -121,9 +121,22 @@ def test_rename_row_never_repaints_the_old_title(
     expect(edit).to_be_visible()
 
     page.evaluate(_FRAME_SAMPLER, session_id)
+    # The sampler only records on animation frames; if the rename commits
+    # before the first frame fires, no sample ever sees the editor. Make
+    # sure it has observed the open editor before committing.
+    page.wait_for_function("() => (window.__renameSamples || []).some((sample) => sample.editing)")
     edit.fill(new_title)
     edit.press("Enter")
     expect(link).to_contain_text(new_title)
+    # Keep sampling until at least one frame after the editor closed, so
+    # the stale-title scan below always has post-commit frames to inspect.
+    page.wait_for_function(
+        """() => {
+          const samples = window.__renameSamples || [];
+          const lastEditing = samples.map((sample) => sample.editing).lastIndexOf(true);
+          return lastEditing !== -1 && samples.length > lastEditing + 1;
+        }"""
+    )
 
     samples = page.evaluate(
         "() => { cancelAnimationFrame(window.__renameRaf); return window.__renameSamples; }"

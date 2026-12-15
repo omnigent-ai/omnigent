@@ -153,9 +153,10 @@ function onAttempt(attempt: number, outcome: "begun" | "failed"): void {
   setSpaceSessionStarting(spaceId, true);
 }
 
-function adopt(spaceId: string, sessionId: string, fullScreen: boolean) {
+// Resolves once this try at linking them has ended, whether it linked them or not.
+function adopt(spaceId: string, sessionId: string, fullScreen: boolean): Promise<void> {
   const pair = `${spaceId}\n${sessionId}`;
-  if (adopted.has(pair)) return;
+  if (adopted.has(pair)) return Promise.resolve();
   adopted.add(pair);
   if (starting?.spaceId === spaceId) starting = null;
   unbuilt.delete(spaceId);
@@ -170,25 +171,34 @@ function adopt(spaceId: string, sessionId: string, fullScreen: boolean) {
       accepted: acceptedFirstInput(sessionId),
     });
   }
-  adoptStartedSpaceSession(spaceId, sessionId)
-    .then(() => {
-      madeFor.delete(sessionId);
-      const waiting = awaitingInput.get(sessionId);
-      if (waiting !== undefined) waiting.linked = true;
-      acknowledgeIfReady(sessionId);
-      const key = spaceRailKey(spaceId);
-      // Started beside a full screen space: it stays full screen, the sidebar as it was.
-      if (fullScreen) requestSpaceRailTab(sessionId, key, { maximize: true, keepSidebar: true });
-      else requestSpaceRailTab(sessionId, key);
-    })
-    // The session still runs; the space stays on its own page until a later visit to the
-    // session links it again.
-    .catch(() => {
-      adopted.delete(pair);
-      awaitingInput.delete(sessionId);
-      setSpaceSessionStarting(spaceId, false);
-      if (fullScreen) noteSpaceStartFailed(spaceId);
-    });
+  return (
+    adoptStartedSpaceSession(spaceId, sessionId)
+      .then(() => {
+        madeFor.delete(sessionId);
+        const waiting = awaitingInput.get(sessionId);
+        if (waiting !== undefined) waiting.linked = true;
+        acknowledgeIfReady(sessionId);
+        const key = spaceRailKey(spaceId);
+        // Started beside a space: keep its full-screen or docked mode.
+        requestSpaceRailTab(sessionId, key, { maximize: fullScreen });
+      })
+      // The session still runs; the space stays on its own page until a later visit to the
+      // session links it again.
+      .catch(() => {
+        adopted.delete(pair);
+        awaitingInput.delete(sessionId);
+        setSpaceSessionStarting(spaceId, false);
+        if (fullScreen) noteSpaceStartFailed(spaceId);
+      })
+  );
+}
+
+/**
+ * Makes a session created to build `spaceId` the space's session, shown beside it. A link that
+ * fails is tried again when the session next shows. Resolves once this try has ended.
+ */
+export function adoptSpaceBuildSession(spaceId: string, sessionId: string): Promise<void> {
+  return adopt(spaceId, sessionId, false);
 }
 
 // The first message of a session made for a space was accepted, with `text`.
@@ -225,7 +235,7 @@ function onCreated(
   const claim = attempts.get(attempt);
   if (claim === undefined) return;
   attempts.delete(attempt);
-  adopt(claim.spaceId, sessionId, claim.fullScreen);
+  void adopt(claim.spaceId, sessionId, claim.fullScreen);
 }
 
 export function useAdoptStartedSpaceSession(): void {
@@ -264,7 +274,7 @@ export function useAdoptStartedSpaceSession(): void {
     const made = madeFor.get(sessionId);
     if (made !== undefined) {
       // A link that failed earlier: try it again now the session shows.
-      adopt(made.spaceId, sessionId, made.fullScreen);
+      void adopt(made.spaceId, sessionId, made.fullScreen);
       return;
     }
     const spaceId = marked ?? starting?.spaceId ?? null;

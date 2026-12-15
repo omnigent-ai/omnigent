@@ -1,6 +1,12 @@
 """Tool wire contracts, native discovery, and uncertain delivery handling."""
 
+import asyncio
+import errno
 import json
+import socket
+import struct
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import uuid4
 
@@ -8,7 +14,9 @@ import httpx
 import pytest
 
 from omnigent.host.frames import CAP_LONG_SESSION_MESSAGES, HOST_CAPABILITIES
+from omnigent.runner import tool_dispatch
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+from omnigent.runner.session_message import execute_message_tool
 from omnigent.runner.tool_dispatch import build_native_relay_tool_schemas, execute_tool
 from omnigent.session_host import SessionRoutingTransport
 from omnigent.spec.types import AgentSpec
@@ -16,6 +24,7 @@ from omnigent.tools.builtins.session_message import (
     LEGACY_SESSION_MESSAGE_MAX_CHARS,
     SESSION_MESSAGE_MAX_CHARS,
 )
+from omnigent.util import http_retry
 
 
 @pytest.mark.parametrize("spec", [AgentSpec(spec_version=1), None])
@@ -35,6 +44,76 @@ def test_hosts_advertise_long_session_messages():
     # Automation forms allow long instructions only on hosts with this token.
     assert SESSION_MESSAGE_MAX_CHARS == 32_000
     assert CAP_LONG_SESSION_MESSAGES in HOST_CAPABILITIES
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("alias", ["lead", "orchestrator"])
+@pytest.mark.parametrize("registered", [False, True])
+async def test_message_alias_is_resolved_by_server_and_preserves_unsupported_result(
+    alias, registered
+):
+    requests = []
+    invalid = "Provide a valid session_id (UUID or numeric managed ID)"
+
+    def respond(request):
+        requests.append(request)
+        if registered:
+            return httpx.Response(202, json={"queued": True})
+        return httpx.Response(400, json={"error": {"code": "invalid_input", "message": invalid}})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(respond), base_url="http://server"
+    ) as client:
+        result = json.loads(
+            await execute_tool(
+                tool_name="sys_session_message",
+                arguments=json.dumps({"session_id": alias, "message": "Slack request"}),
+                server_client=client,
+                conversation_id="manager",
+            )
+        )
+    assert [str(request.url) for request in requests] == [
+        f"http://server/v1/sessions/{alias}/events"
+    ]
+    assert requests[0].headers[ORCHESTRATION_SOURCE_HEADER] == "manager"
+    assert result == (
+        {"queued": True} if registered else {"error": invalid, "delivery": "refused"}
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("alias", ["lead", "orchestrator"])
+async def test_alias_routing_refusal_retries_without_caching_a_destination(alias):
+    from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
+
+    requests = []
+
+    def respond(request):
+        requests.append((str(request.url), request.headers.get(OMNIGENT_SLICE_KEY_HEADER)))
+        if len(requests) % 2:
+            return httpx.Response(
+                400, json={"error": {"code": "wrong_replica", "slice_key": "router-host"}}
+            )
+        return httpx.Response(202, json={"queued": True})
+
+    async with httpx.AsyncClient(
+        transport=SessionRoutingTransport(transport=httpx.MockTransport(respond)),
+        base_url="http://server",
+    ) as client:
+        for _ in range(2):
+            result = json.loads(
+                await execute_tool(
+                    tool_name="sys_session_message",
+                    arguments=json.dumps({"session_id": alias, "message": "Slack request"}),
+                    server_client=client,
+                    conversation_id="manager",
+                )
+            )
+            assert result == {"queued": True}
+    assert requests == [
+        (f"http://server/v1/sessions/{alias}/events", key)
+        for key in (None, "router-host", None, "router-host")
+    ]
 
 
 def test_create_schema_exposes_project_name_and_permission_mode():
@@ -420,7 +499,7 @@ async def test_managed_creation_respects_current_host_policy_before_posting():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "failure", ["timeout", "non_json", "null", "list", "empty", "non_bool", 408, 429, 503]
+    "failure", ["timeout", "non_json", "null", "list", "empty", "non_bool", 408, 503]
 )
 @pytest.mark.parametrize("after_routing", [False, True])
 async def test_message_timeout_is_not_retried(failure, after_routing):
@@ -514,7 +593,7 @@ async def test_same_host_first_task_failure_returns_created_session(status, monk
 )
 @pytest.mark.parametrize(
     "failure",
-    ["timeout", "non_json", "null", "list", "missing_id", "invalid_id", 408, 429, 503],
+    ["timeout", "non_json", "null", "list", "missing_id", "invalid_id", 408, 503],
 )
 async def test_independent_creation_uncertain_result_is_not_retried(
     placement, reserves_host, failure
@@ -575,6 +654,53 @@ async def test_independent_creation_uncertain_result_is_not_retried(
     assert len(requests) == 1
     # A create outwaits a slow server before calling the result uncertain.
     assert requests[0].extensions["timeout"]["read"] == 120.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("placement", ["child", "same_host", "managed"])
+@pytest.mark.parametrize("persistent", [False, True])
+async def test_rate_limited_create_waits_out_the_limit(placement, persistent, monkeypatch):
+    # A rate limiter refuses before the server takes the create, so re-sending can't
+    # make a second session.
+    clock = SimpleNamespace(now=0.0, pauses=[])
+
+    async def pause(seconds):
+        clock.pauses.append(seconds)
+        clock.now += seconds
+
+    monkeypatch.setattr(tool_dispatch, "_create_retry_clock", lambda: clock.now)
+    monkeypatch.setattr(tool_dispatch, "_create_retry_sleep", pause)
+    monkeypatch.setattr(http_retry.random, "uniform", lambda low, high: high / 2)
+    creates = []
+
+    def respond(request):
+        if request.url.path == "/v1/info":
+            return httpx.Response(200, json={"sibling_sessions": True})
+        creates.append(request)
+        if persistent or len(creates) == 1:
+            return httpx.Response(429, headers={"Retry-After": "2"})
+        return httpx.Response(201, json={"id": "conv_new", "status": "created"})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(respond), base_url="http://server"
+    ) as client:
+        result = json.loads(
+            await execute_tool(
+                tool_name="sys_session_create",
+                arguments=json.dumps({"agent_id": "worker", "placement": placement}),
+                server_client=client,
+                conversation_id=uuid4().hex,
+            )
+        )
+    assert 2 <= clock.pauses[0] <= 2.5
+    if persistent:
+        assert result["error"].startswith("Session creation was rate limited and not accepted")
+        assert "no session was created" in result["error"]
+        assert len(creates) == len(clock.pauses) + 1
+        assert clock.now < 60
+    else:
+        assert result.get("conversation_id") == "conv_new"
+        assert len(creates) == 2
 
 
 @pytest.mark.asyncio
@@ -1510,7 +1636,9 @@ async def test_pr_link_routes_to_target_and_requires_capability(
         assert "unavailable" in result["error"]
         assert not posts
         return
-    assert result == {"prs": []}
+    url = "https://github.com/example/repo/pull/1"
+    linked = {"linked": url} if action == "attach" else {"unlinked": url}
+    assert result == {**linked, "linked_count": 0}
     assert len(delivered) == 1
     # The first attempt uses the runner's key. A refusal re-resolves the host, and a
     # legacy replica takes the unkeyed retry.
@@ -1561,3 +1689,217 @@ async def test_pr_link_uncertain_delivery_is_not_retried(failure):
         )
     assert len(posts) == 1
     assert ("refused" if failure == "forbidden" else "could not be confirmed") in result["error"]
+
+
+@pytest.mark.parametrize(
+    ("failure", "persistent", "hint", "outcome"),
+    [
+        ("unreachable", False, None, "queued"),
+        ("refused", False, None, "queued"),
+        ("host_offline", False, None, "queued"),
+        ("host_offline", False, "2", "queued"),
+        ("host_offline", False, "600", "refused"),
+        ("unreachable", True, None, "refused"),
+        ("refused", True, None, "refused"),
+        ("host_offline", True, None, "refused"),
+        ("runner_capability_mismatch", False, None, "refused"),
+        # A rate limiter refuses before the server takes the message.
+        ("429", False, "2", "queued"),
+        ("429", True, "2", "refused"),
+        ("storage_unavailable", False, None, "unconfirmed"),
+        ("runner_unavailable", False, None, "unconfirmed"),
+        ("malformed_503", False, None, "unconfirmed"),
+        ("timeout", False, None, "unconfirmed"),
+        ("reset", False, None, "unconfirmed"),
+        ("500", False, None, "unconfirmed"),
+        ("403", False, None, "refused"),
+    ],
+)
+async def test_peer_send_outage_grid(failure, persistent, hint, outcome, monkeypatch):
+    # Real HTTP failures distinguish safe retries from duplicate deliveries after lost replies.
+    async with _outage_server(monkeypatch, failure, persistent, hint) as state:
+
+        async def short_read(request):
+            request.extensions["timeout"]["read"] = 0.05
+
+        async with httpx.AsyncClient(
+            base_url=state.url, trust_env=False, event_hooks={"request": [short_read]}
+        ) as client:
+            result = json.loads(
+                await execute_message_tool(
+                    {"session_id": uuid4().hex, "message": "Work"}, client, "manager"
+                )
+            )
+        assert ("queued" if result.get("queued") else result["delivery"]) == outcome
+        assert len(state.delivered) <= 1
+        if failure == "host_offline":
+            assert all(state.hold_headers)
+        assert state.delivered == (["Work"] if outcome in ("queued", "unconfirmed") else [])
+        retried = outcome == "queued" or persistent
+        assert bool(state.pauses) == retried
+        assert state.now < 60
+        if hint == "2" and state.pauses:
+            assert 2 <= state.pauses[0] <= 2.5
+        if outcome == "unconfirmed" or failure == "403" or hint == "600":
+            assert state.requests == 1
+        elif failure in ("host_offline", "runner_capability_mismatch", "429"):
+            assert state.requests == len(state.pauses) + 1
+        elif failure == "unreachable":
+            assert state.connect_failures == (len(state.pauses) + 1 if persistent else 1)
+
+
+@asynccontextmanager
+async def _outage_server(monkeypatch, failure, persistent, hint):
+    """A minimal HTTP peer with a virtual retry clock and real socket failures."""
+    state = SimpleNamespace(
+        now=0.0, pauses=[], requests=0, delivered=[], connect_failures=0, hold_headers=[]
+    )
+    release = asyncio.Event()
+    handlers = set()
+
+    async def handle(reader, writer):
+        handlers.add(asyncio.current_task())
+        try:
+            headers = (await reader.readuntil(b"\r\n\r\n")).decode().split("\r\n")
+            state.hold_headers.append(
+                "x-omnigent-hold-when-host-offline: on" in [line.lower() for line in headers]
+            )
+            length = next(
+                (
+                    int(line.split(":", 1)[1])
+                    for line in headers
+                    if line.lower().startswith("content-length:")
+                ),
+                0,
+            )
+            body = await reader.readexactly(length)
+            state.requests += 1
+            fails = persistent or state.requests == 1
+            fault = failure if fails else "ok"
+            if body and fault not in ("host_offline", "runner_capability_mismatch", "403", "429"):
+                state.delivered.append(json.loads(body)["data"]["message"])
+            if fault == "timeout":
+                await release.wait()
+                return
+            if fault == "reset":
+                writer.get_extra_info("socket").setsockopt(
+                    socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0)
+                )
+                writer.transport.abort()
+                return
+            status = int(fault) if fault.isdigit() else 200
+            response_body = b'{"queued": true}'
+            if fault in (
+                "host_offline",
+                "runner_capability_mismatch",
+                "storage_unavailable",
+                "runner_unavailable",
+            ):
+                status = 503
+                response_body = json.dumps(
+                    {"error": {"code": fault, "message": "Unavailable"}}
+                ).encode()
+            if fault == "malformed_503":
+                status, response_body = 503, b'{"error": ["runner_unavailable"]}'
+            retry_after = f"Retry-After: {hint}\r\n" if hint else ""
+            writer.write(
+                (
+                    f"HTTP/1.1 {status} Result\r\nContent-Length: {len(response_body)}\r\n"
+                    f"Connection: close\r\n{retry_after}\r\n"
+                ).encode()
+                + response_body
+            )
+            await writer.drain()
+        finally:
+            writer.close()
+            handlers.discard(asyncio.current_task())
+
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    address = listener.getsockname()
+    state.url = f"http://127.0.0.1:{address[1]}"
+    server = None
+    connect = socket.socket.connect
+
+    def connect_with_outage(sock, target):
+        if (
+            target == address
+            and failure == "unreachable"
+            and (persistent or state.connect_failures == 0)
+        ):
+            state.connect_failures += 1
+            raise OSError(errno.ENETUNREACH, "Network is unreachable")
+        return connect(sock, target)
+
+    async def pause(seconds):
+        nonlocal server
+        state.pauses.append(seconds)
+        state.now += seconds
+        if failure == "refused" and not persistent and server is None:
+            server = await asyncio.start_server(handle, sock=listener)
+
+    monkeypatch.setattr(http_retry, "_clock", lambda: state.now, raising=False)
+    monkeypatch.setattr(http_retry, "_sleep", pause, raising=False)
+    monkeypatch.setattr(http_retry.random, "uniform", lambda low, high: high / 2)
+    monkeypatch.setattr(socket.socket, "connect", connect_with_outage)
+    try:
+        if failure != "refused":
+            server = await asyncio.start_server(handle, sock=listener)
+        yield state
+    finally:
+        release.set()
+        if server:
+            server.close()
+            await server.wait_closed()
+        else:
+            listener.close()
+        if handlers:
+            await asyncio.gather(*handlers)
+
+
+_LINKED_PR = "https://github.com/example/repo/pull/1"
+_OTHER_PR = "https://github.com/example/repo/pull/2"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {
+            "reply": "association",
+            "selected_pr_url": _LINKED_PR,
+            "prs": [{"url": _LINKED_PR, "title": "Fix", "state": "OPEN"}, {"url": _OTHER_PR}],
+        },
+        {
+            "selected_pr_url": _LINKED_PR,
+            "prs": [{"url": _LINKED_PR, "title": "Fix"}, {"url": _OTHER_PR}],
+            "pr": {"title": "Fix", "state": "OPEN", "body": "x" * 100_000, "comments": []},
+        },
+    ],
+    ids=["new_server", "old_server_full_panel"],
+)
+async def test_pr_link_tool_answers_with_a_short_summary(answer: dict[str, object]) -> None:
+    """The agent gets the PR, its title and state and the count, not the whole panel."""
+    from omnigent.runner.session_link_pr import execute_link_pr_tool
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/info":
+            return httpx.Response(200, json={"scripted_sessions": True})
+        return httpx.Response(200, json=answer)
+
+    source = uuid4().hex
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(respond), base_url="http://server"
+    ) as client:
+        linked = await execute_link_pr_tool({"url": _LINKED_PR}, client, source)
+        unlinked = await execute_link_pr_tool(
+            {"url": _OTHER_PR, "action": "remove"}, client, source
+        )
+    assert json.loads(linked) == {
+        "linked": _LINKED_PR,
+        "title": "Fix",
+        "state": "OPEN",
+        "linked_count": 2,
+    }
+    assert json.loads(unlinked) == {"unlinked": _OTHER_PR, "linked_count": 2}
+    assert len(linked) < 200

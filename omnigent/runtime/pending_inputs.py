@@ -304,7 +304,10 @@ class _Entry:
     :param origin: What sent the message when no human typed it, e.g. ``"loop"``
         for a ``/loop`` run. Restored onto the committed item like ``created_by``.
     :param created_at: ``time.monotonic()`` timestamp at record time,
-        used only for TTL eviction.
+        used only for TTL eviction. A runner's hold report renews it.
+    :param delivery_held_at: ``time.monotonic()`` timestamp of the runner's
+        latest report that it still holds this input before handing it to the
+        agent, e.g. while Codex is starting. ``None`` when it never reported one.
     :param held: ``True`` while a persist in progress has drained this entry
         with ``hold=True``: it keeps its slot and order, other drains skip
         it, and cap eviction leaves it alone until :func:`restore` (the
@@ -339,6 +342,7 @@ class _Entry:
     native_turn_id: str | None = None
     lifecycle_response_id: str | None = None
     retired: bool = False
+    delivery_held_at: float | None = None
 
 
 # Per-conversation mapping conversation_id → {pending_id: entry}. The
@@ -587,18 +591,7 @@ def mark_lifecycle(
     lifecycle_response_id: str | None = None,
 ) -> str | None:
     """Attach one identity-linked runner lifecycle edge to a queued input."""
-    identity = {
-        key: value
-        for key, value in {
-            "input_stable_id": stable_id,
-            "pending_id": pending_id,
-            "delivery_attempt_id": delivery_attempt_id,
-        }.items()
-        if value is not None
-    }
-    if input_attributes(identity) != identity or stage not in _DELIVERY_STAGES:
-        return None
-    if stable_id is None and (pending_id is None or delivery_attempt_id is None):
+    if stage not in _DELIVERY_STAGES:
         return None
     if cause_class is not None and cause_class not in _CAUSE_CLASSES:
         cause_class = None
@@ -611,34 +604,85 @@ def mark_lifecycle(
     ):
         lifecycle_response_id = None
     with _lock:
-        _evict_stale_locked(conversation_id, _now())
-        for entry in _pending.get(conversation_id, {}).values():
-            if stable_id is not None and entry.stable_id != stable_id:
-                continue
-            if pending_id is not None and entry.pending_id != pending_id:
-                continue
-            if (
-                delivery_attempt_id is not None
-                and entry.delivery_attempt_id != delivery_attempt_id
-            ):
-                continue
-            entry.last_delivery_stage = stage
-            if _shell_command_text(entry.content) and stage in {
-                "native_turn_failed",
-                "native_turn_cancelled",
-                "native_turn_incomplete",
-                "rejected_before_handoff",
-            }:
-                entry.retired = True
-            if cause_class is not None:
-                entry.cause_class = cause_class
-            if reason_code is not None:
-                entry.reason_code = reason_code
-            if native_turn_id is not None:
-                entry.native_turn_id = native_turn_id
-            if lifecycle_response_id is not None:
-                entry.lifecycle_response_id = lifecycle_response_id
-            return entry.pending_id
+        entry = _identified_entry_locked(
+            conversation_id, stable_id, pending_id, delivery_attempt_id
+        )
+        if entry is None:
+            return None
+        entry.last_delivery_stage = stage
+        if _shell_command_text(entry.content) and stage in {
+            "native_turn_failed",
+            "native_turn_cancelled",
+            "native_turn_incomplete",
+            "rejected_before_handoff",
+        }:
+            entry.retired = True
+        if cause_class is not None:
+            entry.cause_class = cause_class
+        if reason_code is not None:
+            entry.reason_code = reason_code
+        if native_turn_id is not None:
+            entry.native_turn_id = native_turn_id
+        if lifecycle_response_id is not None:
+            entry.lifecycle_response_id = lifecycle_response_id
+        return entry.pending_id
+
+
+def mark_delivery_held(
+    conversation_id: str,
+    stable_id: str | None = None,
+    *,
+    pending_id: str | None = None,
+    delivery_attempt_id: str | None = None,
+) -> str | None:
+    """Renew a queued input's lease while its runner holds it before handing it to the agent."""
+    with _lock:
+        entry = _identified_entry_locked(
+            conversation_id, stable_id, pending_id, delivery_attempt_id
+        )
+        if entry is None:
+            return None
+        entry.created_at = entry.delivery_held_at = _now()
+        return entry.pending_id
+
+
+def seconds_since_delivery_held(conversation_id: str, pending_id: str) -> float | None:
+    """How long ago the runner last reported holding this input, or ``None`` if it never did."""
+    with _lock:
+        entry = _pending.get(conversation_id, {}).get(pending_id)
+        held_at = entry.delivery_held_at if entry is not None else None
+    return None if held_at is None else _now() - held_at
+
+
+def _identified_entry_locked(
+    conversation_id: str,
+    stable_id: str | None,
+    pending_id: str | None,
+    delivery_attempt_id: str | None,
+) -> _Entry | None:
+    """Find the queued input an identity-linked runner event names. Caller holds :data:`_lock`."""
+    identity = {
+        key: value
+        for key, value in {
+            "input_stable_id": stable_id,
+            "pending_id": pending_id,
+            "delivery_attempt_id": delivery_attempt_id,
+        }.items()
+        if value is not None
+    }
+    if input_attributes(identity) != identity:
+        return None
+    if stable_id is None and (pending_id is None or delivery_attempt_id is None):
+        return None
+    _evict_stale_locked(conversation_id, _now())
+    for entry in _pending.get(conversation_id, {}).values():
+        if stable_id is not None and entry.stable_id != stable_id:
+            continue
+        if pending_id is not None and entry.pending_id != pending_id:
+            continue
+        if delivery_attempt_id is not None and entry.delivery_attempt_id != delivery_attempt_id:
+            continue
+        return entry
     return None
 
 
@@ -674,7 +718,9 @@ def classify_missing_native_record(entry: DrainedInput) -> DrainedInput:
     return replace(entry, cause_class="unknown", reason_code=reason_code)
 
 
-def resolve(conversation_id: str, pending_id: str) -> DrainedInput | None:
+def resolve(
+    conversation_id: str, pending_id: str, *, delivery_attempt_id: str | None = None
+) -> DrainedInput | None:
     """
     Drop a pending entry by id and return it.
 
@@ -687,13 +733,19 @@ def resolve(conversation_id: str, pending_id: str) -> DrainedInput | None:
         ``"conv_abc123"``.
     :param pending_id: The id returned by :func:`record`, e.g.
         ``"pending_a1b2c3"``.
+    :param delivery_attempt_id: When supplied, remove only this delivery attempt.
     :returns: The dropped entry, or ``None`` when no entry had that id.
     """
     with _lock:
         entries = _pending.get(conversation_id)
         if entries is None:
             return None
-        entry = entries.pop(pending_id, None)
+        entry = entries.get(pending_id)
+        if delivery_attempt_id is not None and (
+            entry is None or entry.delivery_attempt_id != delivery_attempt_id
+        ):
+            return None
+        entries.pop(pending_id, None)
         if not entries:
             _pending.pop(conversation_id, None)
         return _drained_input(entry) if entry is not None else None
@@ -898,6 +950,7 @@ def resolve_matching_text(
     hold: bool = False,
     shell_command: bool = False,
     claude_commands: bool = False,
+    report_ambiguity: bool = False,
 ) -> MatchedDrain:
     """
     Drain through the first pending entry whose text matches ``text``.
@@ -924,6 +977,8 @@ def resolve_matching_text(
     :param claude_commands: The session runs Claude Code, so its own commands
         (``!`` shell commands and bare exit words) are not known lost either
         when a later match jumps over them; see :func:`_is_command_entry`.
+    :param report_ambiguity: Mark duplicate normalized matches in ``match_method``
+        without changing normal queue consumption. This is checked under the queue lock.
     :param hold: Keep the matched and skipped entries in place, marked held,
         instead of removing them; the caller settles each with
         :func:`release` or :func:`restore`. Entries already held are skipped.
@@ -983,6 +1038,19 @@ def resolve_matching_text(
             match_index = _prefer_live(marker_matches, interrupted)
         if match_index is None:
             return MatchedDrain(matched=None, skipped=[])
+        if report_ambiguity:
+            matches = 0
+            for _pid, entry in candidates:
+                plain = _collapse_whitespace(_content_text(entry.content))
+                attachments = _attachment_count(entry.content)
+                if plain == exact_needle or (
+                    attachments
+                    and plain
+                    and _collapse_whitespace(_strip_generated_markers(text, attachments)) == plain
+                ):
+                    matches += 1
+            if matches > 1:
+                match_method = f"ambiguous_{match_method}"
         # Bound one drain's work: report at most a cap's worth of skipped
         # entries (oldest first) and leave the rest queued for later drains, so
         # a queue that overflowed after a rolled-back append never yields an

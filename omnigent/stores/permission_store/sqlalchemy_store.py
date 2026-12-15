@@ -37,9 +37,11 @@ from omnigent.db.db_models import (
 from omnigent.db.enum_codecs import encode_scheduled_task_state
 from omnigent.db.utils import (
     NamedManagedSessionMaker,
+    SchemaPolicy,
     get_or_create_engine,
     make_named_managed_session_maker,
     run_write_transaction,
+    schema_options,
 )
 from omnigent.entities import (
     Account,
@@ -49,6 +51,7 @@ from omnigent.entities import (
     WorkflowPermission,
 )
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.slack_trigger import manager_marker_policy
 from omnigent.server import session_sharing
 from omnigent.server.auth import (
     LEVEL_OWNER,
@@ -282,7 +285,9 @@ def _lock_live_scheduled_task(session: Session, scheduled_task_id: str, grantee:
     is compared in SQL, so a variant the column's collation matches is refused too.
     """
     row = session.execute(
-        select(SqlScheduledTask.state, SqlScheduledTask.user_id == grantee)
+        select(
+            SqlScheduledTask.state, SqlScheduledTask.user_id == grantee, SqlScheduledTask.prompt
+        )
         .where(
             SqlScheduledTask.workspace_id == current_workspace_id(),
             SqlScheduledTask.id == scheduled_task_id,
@@ -296,6 +301,7 @@ def _lock_live_scheduled_task(session: Session, scheduled_task_id: str, grantee:
             "An automation's owner cannot be granted access to it.",
             code=ErrorCode.INVALID_INPUT,
         )
+    manager_marker_policy(row[2], "share")
 
 
 def _lock_workflow(session: Session, workflow_id: str, grantee: str) -> None:
@@ -666,14 +672,14 @@ class SqlAlchemyPermissionStore(PermissionStore):
     # Grants deleted per transaction; tests shrink it to span several batches.
     _cleanup_batch_size = 100
 
-    def __init__(self, storage_location: str) -> None:
+    def __init__(self, storage_location: str, *, schema_policy: SchemaPolicy = "create") -> None:
         """Initialize the SQLAlchemy permission store.
 
         :param storage_location: SQLAlchemy database URI,
             e.g. ``"sqlite:///omnigent.db"``.
         """
         super().__init__(storage_location)
-        self._engine = get_or_create_engine(storage_location)
+        self._engine = get_or_create_engine(storage_location, **schema_options(schema_policy))
         self._session = make_named_managed_session_maker(
             self._engine,
             query_name_prefix="omnigent.permission_store",
@@ -1054,6 +1060,14 @@ class SqlAlchemyPermissionStore(PermissionStore):
             row = session.get(SqlUser, (current_workspace_id(), user_id))
             return _to_account(row) if row is not None and row.deleted_at is None else None
 
+    def validate_account_authority(self, user_id: str | None) -> None:
+        """Validate the captured actor under the same account lock as grant writes."""
+        run_write_transaction(
+            self._session_immediate,
+            "validate_account_authority",
+            lambda session: require_active_account(session, user_id),
+        )
+
     def deleted_accounts(self, user_ids: Sequence[str]) -> set[str]:
         """Return the given IDs a deleted account's key matches. See base class.
 
@@ -1136,8 +1150,15 @@ class SqlAlchemyPermissionStore(PermissionStore):
     def user_exists(self, user_id: str) -> bool:
         """Check for a user row. See base class for contract."""
         with self._session("select_user_exists") as session:
-            row = session.get(SqlUser, (current_workspace_id(), user_id))
-            return row is not None and row.deleted_at is None
+            return session.execute(
+                select(
+                    exists().where(
+                        SqlUser.workspace_id == current_workspace_id(),
+                        SqlUser.id == user_id,
+                        SqlUser.deleted_at.is_(None),
+                    )
+                )
+            ).scalar_one()
 
     def list_users(self, *, limit: int = 1000) -> list[Account]:
         """List every real user row. See base class for contract."""
@@ -1160,8 +1181,15 @@ class SqlAlchemyPermissionStore(PermissionStore):
     def is_admin(self, user_id: str) -> bool:
         """Check the admin flag. See base class for contract."""
         with self._session("select_user_admin_status") as session:
-            row = session.get(SqlUser, (current_workspace_id(), user_id))
-            return row is not None and row.deleted_at is None and row.is_admin
+            return bool(
+                session.execute(
+                    select(SqlUser.is_admin).where(
+                        SqlUser.workspace_id == current_workspace_id(),
+                        SqlUser.id == user_id,
+                        SqlUser.deleted_at.is_(None),
+                    )
+                ).scalar_one_or_none()
+            )
 
     def set_admin(self, user_id: str, is_admin: bool) -> None:
         """Set the admin flag on an existing user. See base class for contract."""
@@ -1213,13 +1241,31 @@ class SqlAlchemyPermissionStore(PermissionStore):
             return None
         if effective_admin(self.is_admin(user_id)):
             return LEVEL_OWNER
-        grant = self.get(user_id, conversation_id)
-        public_grant = self.get(RESERVED_USER_PUBLIC, conversation_id)
+        if type(self).get is not SqlAlchemyPermissionStore.get:
+            # Deployment stores may translate ids or add policy in their lookup.
+            grant = self.get(user_id, conversation_id)
+            public_grant = self.get(RESERVED_USER_PUBLIC, conversation_id)
+            user_level = grant.level if grant is not None else None
+            public_level = public_grant.level if public_grant is not None else None
+        else:
+            # Scalar probes preserve database collation semantics for principal ids.
+            probes = [
+                select(SqlSessionPermission.level)
+                .where(
+                    SqlSessionPermission.workspace_id == current_workspace_id(),
+                    SqlSessionPermission.user_id == principal,
+                    SqlSessionPermission.conversation_id == conversation_id,
+                )
+                .scalar_subquery()
+                for principal in (user_id, RESERVED_USER_PUBLIC)
+            ]
+            with self._session("get_permission_level") as session:
+                user_level, public_level = session.execute(select(*probes)).one()
         levels = [
             level
             for level in (
-                grant.level if grant is not None else None,
-                effective_public_level(public_grant.level if public_grant else None),
+                user_level,
+                effective_public_level(public_level),
             )
             if level is not None
         ]

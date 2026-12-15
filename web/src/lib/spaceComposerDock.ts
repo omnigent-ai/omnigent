@@ -110,7 +110,9 @@ export function spaceDraftLabel(quotes: number): string {
   return `Draft · ${quotes} ${quotes === 1 ? "quote" : "quotes"}`;
 }
 
-const MARGIN = 8;
+/** The gap the popover keeps from the space's edges. */
+export const SPACE_COMPOSER_MARGIN = 8;
+const MARGIN = SPACE_COMPOSER_MARGIN;
 
 /**
  * Where the composer popover goes in the space's `area` (its size, in its own coordinates):
@@ -137,4 +139,58 @@ export function spaceComposerPosition(
   const top =
     below + size.height + MARGIN <= area.height ? below : above >= MARGIN ? above : maxTop;
   return { left, top: clamp(top, MARGIN, maxTop) };
+}
+
+/** The heights the composer's scrolling regions get, so the whole popover fits. */
+export interface SpaceComposerScrollBudget {
+  input: number;
+  attachments: number;
+}
+
+const MIN_INPUT_HEIGHT = 48;
+const MIN_EDITOR_HEIGHT = 24;
+const MIN_ATTACHMENTS_HEIGHT = 40;
+// Attachments get at most this share of the room when both can't fit.
+const ATTACHMENTS_SHARE = 0.4;
+
+/** The heights of one of the composer's scrolling regions: as shown, and its content's. */
+export interface SpaceComposerRegion {
+  shown: number;
+  content: number;
+}
+
+/**
+ * Caps for the composer's input (quotes and text) and attachment regions, so a popover of
+ * `frameHeight` fits in `available` with its Send row in view. The rest of the popover keeps its
+ * height. The caps follow the regions' content heights, not their capped ones, so applying them
+ * changes nothing the next time they're measured.
+ */
+export function spaceComposerScrollBudget(
+  available: number,
+  frameHeight: number,
+  input: SpaceComposerRegion,
+  attachments: SpaceComposerRegion,
+): SpaceComposerScrollBudget {
+  const room = available - (frameHeight - input.shown - attachments.shown);
+  // Everything fits: nothing needs to scroll.
+  if (input.content + attachments.content <= room) return { input: room, attachments: room };
+  let attachmentsCap = Math.min(
+    attachments.content,
+    Math.max(MIN_ATTACHMENTS_HEIGHT, Math.round(room * ATTACHMENTS_SHARE)),
+  );
+  let inputCap = Math.max(MIN_INPUT_HEIGHT, room - attachmentsCap);
+  // A short draft leaves the rest of the room to the attachments.
+  if (input.content < inputCap) {
+    inputCap = input.content;
+    attachmentsCap = Math.max(MIN_ATTACHMENTS_HEIGHT, room - input.content);
+  }
+  return { input: inputCap, attachments: attachmentsCap };
+}
+
+/**
+ * The cap for the composer's editor in an input region capped at `inputCap`: what the region's
+ * padding and quote cards (`chrome`) leave, so a full editor doesn't push the region past its cap.
+ */
+export function spaceComposerEditorCap(inputCap: number, chrome: number): number {
+  return Math.max(MIN_EDITOR_HEIGHT, inputCap - chrome);
 }

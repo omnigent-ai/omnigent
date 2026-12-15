@@ -17,6 +17,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 
 import omnigent.harnesses.claude_native.forwarder as forwarder
 from omnigent.harnesses.claude_native import bridge
+from tests.harnesses.claude_native.forwarder._support import _ForwarderClock
 
 
 def test_usage_from_status_state_surfaces_cumulative_cost() -> None:
@@ -1054,3 +1055,112 @@ async def test_forward_session_cost_keeps_a_cost_that_needs_no_seed(
     )
     baseline = bridge.read_resume_cost_baseline(bridge_dir)
     assert baseline is not None and baseline.restored is restored
+
+
+def _server_error(status: int) -> httpx.HTTPStatusError:
+    return httpx.HTTPStatusError(
+        "error",
+        request=httpx.Request("POST", "http://ap/v1/sessions/conv_parent/events"),
+        response=httpx.Response(status, json={"detail": "error"}),
+    )
+
+
+async def test_a_failed_cost_post_ends_a_healthy_stretch(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A pending cost retry that fails during a stuck event's backoff shows the server is in
+    trouble, so the stretch around it doesn't count toward that event's retry budget."""
+    clock = _ForwarderClock()
+    monkeypatch.setattr(forwarder, "time", clock)
+    forwarder._reset_forward_health()
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    parent = tmp_path / "sess.jsonl"
+    parent.write_text("parent", encoding="utf-8")
+    monkeypatch.setattr(
+        forwarder, "read_claude_context_state", lambda _bridge: {"total_cost_usd": 0.01}
+    )
+    monkeypatch.setattr(forwarder, "_session_cost_estimate", lambda **_kwargs: 0.01)
+    cost_posts: list[object] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        cost_posts.append(json.loads(request.content))
+        return httpx.Response(503, json={"detail": "Service Unavailable"})
+
+    tracker = forwarder._PostRetryTracker(transient_budget_s=10.0)
+    stuck = _server_error(500)
+    assert tracker.record_failure("item:stuck", stuck, session_id="conv_parent").exhausted is False
+    for _ in range(9):  # other posts get through: 8 s of the 10 s budget
+        clock.now += 1.0
+        tracker.clear("other")
+    clock.now += 1.0
+    assert tracker.record_failure("item:stuck", stuck, session_id="conv_parent").exhausted is False
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://ap"
+    ) as client:
+        clock.now += 1.0
+        tracker.clear("other")
+        clock.now += 2.0
+        await forwarder._forward_session_cost(
+            client=client,
+            session_id="conv_parent",
+            bridge_dir=bridge_dir,
+            parent_transcript_path=parent,
+            subagent_state=forwarder.SubagentForwardState(subagents={}),
+            dedupe=forwarder._ForwardDedupeState(),
+            cost_cache={},
+        )
+        clock.now += 2.0
+        tracker.clear("other")
+    clock.now += 1.0
+    decision = tracker.record_failure("item:stuck", stuck, session_id="conv_parent")
+    forwarder._reset_forward_health()
+
+    assert cost_posts, "the cost post wasn't attempted, so the test didn't run"
+    assert decision.exhausted is False
+
+
+async def test_a_sub_agent_model_report_that_keeps_failing_is_retried_until_it_lands(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A sub-agent's model report that keeps failing while other posts get through isn't
+    marked posted: it's retried, and lands once the server recovers."""
+    clock = _ForwarderClock()
+    monkeypatch.setattr(forwarder, "time", clock)
+    forwarder._reset_forward_health()
+    healthy = False
+    reports: list[object] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        reports.append(json.loads(request.content))
+        if healthy:
+            return httpx.Response(200, json={})
+        return httpx.Response(503, json={"detail": "Service Unavailable"})
+
+    tracker = forwarder._PostRetryTracker(
+        base_delay_s=0.0, max_delay_s=0.0, transient_budget_s=0.5
+    )
+    entry = forwarder.SubagentEntry(
+        subagent_id="aaa", child_conversation_id="conv_child", observed_model="claude-haiku-4-5"
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://ap"
+    ) as client:
+        for _ in range(3):
+            entry = await forwarder._post_subagent_model_if_new(
+                client, entry=entry, parent_session_id="conv_parent", retry_tracker=tracker
+            )
+            # Other posts get through for the next second, so the budget runs.
+            tracker.clear("other")
+            clock.now += 1.0
+            tracker.clear("other")
+            clock.now += 1.0
+        assert entry.posted_model is None, "the model was marked posted without being delivered"
+        healthy = True
+        entry = await forwarder._post_subagent_model_if_new(
+            client, entry=entry, parent_session_id="conv_parent", retry_tracker=tracker
+        )
+    forwarder._reset_forward_health()
+
+    assert len(reports) == 4
+    assert entry.posted_model == "claude-haiku-4-5"

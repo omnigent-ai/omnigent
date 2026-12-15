@@ -1,9 +1,11 @@
 // What linking a pull request to a session knows: the session's PRs and their host, the
 // provider's wording, why linking can't happen now, and the suggestions and typed-link preview
-// a picker shows. The Link a PR picker reads it; nothing here links.
+// a picker shows. The Link a PR picker and the empty list's inline field read it; nothing here
+// links.
 
 import { type ReactNode, useMemo } from "react";
 
+import type { QuickPickInputError, QuickPickItem } from "@/components/ui/quick-pick";
 import type { Conversation } from "@/hooks/useConversations";
 import { useSessionHostOffline } from "@/hooks/useAttachSessionPullRequest";
 import { usePullRequestPreview } from "@/hooks/usePullRequestPreview";
@@ -29,7 +31,11 @@ import {
 import { usePullRequestAttachStore } from "@/store/pullRequestAttach";
 import { useSessionPullRequestIntentStore } from "@/store/sessionPullRequestIntents";
 
-import { type AttachPullRequestContext, workspaceRemoteEvidence } from "../attachPullRequestItems";
+import {
+  type AttachPullRequestContext,
+  attachPullRequestFromInput,
+  workspaceRemoteEvidence,
+} from "../attachPullRequestItems";
 import { linkNeedsHostReason } from "../linkPullRequestAvailability";
 
 export interface AttachPullRequestContextOptions {
@@ -41,6 +47,8 @@ export interface AttachPullRequestContextOptions {
   conversations?: readonly Conversation[];
   /** Offer GitHub's suggestions; on by default. */
   suggestions?: boolean;
+  /** Look up a typed link's PR before linking it, to show it; on by default. */
+  preview?: boolean;
 }
 
 export interface AttachPullRequestContextResult {
@@ -52,6 +60,12 @@ export interface AttachPullRequestContextResult {
   unavailableReason: string | null;
   preview: ReturnType<typeof usePullRequestPreview>;
   suggestions: ReturnType<typeof usePullRequestSuggestions>;
+  /** The PR typed input names, why it can't be linked, or null while there's nothing yet. */
+  resolveInput: (input: string) => QuickPickItem<string> | QuickPickInputError | null;
+}
+
+function withIcon<Result>(result: Result, icon: ReactNode): Result {
+  return result && typeof result === "object" && "id" in result ? { ...result, icon } : result;
 }
 
 export function useAttachPullRequestContext(
@@ -61,6 +75,7 @@ export function useAttachPullRequestContext(
     draft,
     conversations,
     suggestions: offerSuggestions = true,
+    preview: offerPreview = true,
   }: AttachPullRequestContextOptions,
 ): AttachPullRequestContextResult {
   const attempt = usePullRequestAttachStore((state) => state.attempts[sessionId]);
@@ -121,7 +136,7 @@ export function useAttachPullRequestContext(
   );
   const loadedSuggestions = suggestions.status === "ready" ? suggestions.suggestions : null;
   // A typed link the host looks up shows the PR before linking.
-  const preview = usePullRequestPreview(draft, open, sessionId);
+  const preview = usePullRequestPreview(draft, open && offerPreview, sessionId);
   const previewed = preview.status === "ready" ? preview.preview : null;
 
   const intents = useSessionPullRequestIntentStore((store) => store.bySession[sessionId]);
@@ -175,5 +190,9 @@ export function useAttachPullRequestContext(
 
   const ProviderIcon = copy.Icon;
   const icon = useMemo(() => <ProviderIcon className="size-4" aria-hidden />, [ProviderIcon]);
-  return { context, copy, icon, unavailableReason, preview, suggestions };
+  const resolveInput = (input: string): QuickPickItem<string> | QuickPickInputError | null =>
+    unavailableReason
+      ? { error: unavailableReason }
+      : withIcon(attachPullRequestFromInput(input, context), icon);
+  return { context, copy, icon, unavailableReason, preview, suggestions, resolveInput };
 }

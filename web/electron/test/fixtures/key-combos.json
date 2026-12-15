@@ -1,0 +1,251 @@
+{
+  "_comment": "Cases the host-owned Chrome's Python port must answer as the desktop app does; checked by web/electron/test/hostChromeParity.test.js and tests/runner/test_chrome_browser_agent_parity.py. Regenerate from the desktop's functions when its behavior changes on purpose.",
+  "key_combos": [
+    {
+      "combo": "Enter",
+      "platform": "linux",
+      "parsed": {
+        "modifiers": [],
+        "key": "Enter",
+        "code": "Enter",
+        "keyCode": 13,
+        "text": "\r"
+      }
+    },
+    {
+      "combo": "enter",
+      "platform": "linux",
+      "parsed": {
+        "modifiers": [],
+        "key": "Enter",
+        "code": "Enter",
+        "keyCode": 13,
+        "text": "\r"
+      }
+    },
+    {
+      "combo": "Tab",
+      "platform": "linux",
+      "parsed": {
+        "modifiers": [],
+        "key": "Tab",
+        "code": "Tab",
+        "keyCode": 9
+      }
+    },
+    {
+      "combo": "Shift+Tab",
+      "platform": "linux",
+      "parsed": {
+        "modifiers": ["Shift"],
+        "key": "Tab",
+        "code": "Tab",
+        "keyCode": 9
+      }
+    },
+    {
+      "combo": "Control+a",
+      "platform": "linux",
+      "parsed": {
+        "modifiers": ["Control"],
+        "key": "a",
+        "code": "KeyA",
+        "keyCode": 65,
+        "text": "a"
+      }
+    },
+    {
+      "combo": "ctrl+Shift+A",
+      "platform": "linux",
+      "parsed": {
+        "modifiers": ["Control", "Shift"],
+        "key": "A",
+        "code": "KeyA",
+        "keyCode": 65,
+        "text": "A"
+      }
+    },
+    {
+      "combo": "ControlOrMeta+c",
+      "platform": "linux",
+      "parsed": {
+        "modifiers": ["Control"],
+        "key": "c",
+        "code": "KeyC",
+        "keyCode": 67,
+        "text": "c"
+      }
+    },
+    {
+      "combo": "ControlOrMeta+c",
+      "platform": "darwin",
+      "parsed": {
+        "modifiers": ["Meta"],
+        "key": "c",
+        "code": "KeyC",
+        "keyCode": 67,
+        "text": "c"
+      }
+    },
+    {
+      "combo": "Shift+1",
+      "platform": "linux",
+      "parsed": {
+        "modifiers": ["Shift"],
+        "key": "!",
+        "code": "Digit1",
+        "keyCode": 49,
+        "text": "!"
+      }
+    },
+    {
+      "combo": "Shift+/",
+      "platform": "linux",
+      "parsed": {
+        "modifiers": ["Shift"],
+        "key": "?",
+        "code": "Slash",
+        "keyCode": 191,
+        "text": "?"
+      }
+    },
+    {
+      "combo": "a",
+      "platform": "linux",
+      "parsed": {
+        "modifiers": [],
+        "key": "a",
+        "code": "KeyA",
+        "keyCode": 65,
+        "text": "a"
+      }
+    },
+    {
+      "combo": "Z",
+      "platform": "linux",
+      "parsed": {
+        "modifiers": [],
+        "key": "Z",
+        "code": "KeyZ",
+        "keyCode": 90,
+        "text": "Z"
+      }
+    },
+    {
+      "combo": "7",
+      "platform": "linux",
+      "parsed": {
+        "modifiers": [],
+        "key": "7",
+        "code": "Digit7",
+        "keyCode": 55,
+        "text": "7"
+      }
+    },
+    {
+      "combo": "Escape",
+      "platform": "linux",
+      "parsed": {
+        "modifiers": [],
+        "key": "Escape",
+        "code": "Escape",
+        "keyCode": 27
+      }
+    },
+    {
+      "combo": "esc",
+      "platform": "linux",
+      "parsed": {
+        "modifiers": [],
+        "key": "Escape",
+        "code": "Escape",
+        "keyCode": 27
+      }
+    },
+    {
+      "combo": "space",
+      "platform": "linux",
+      "parsed": {
+        "modifiers": [],
+        "key": " ",
+        "code": "Space",
+        "keyCode": 32,
+        "text": " "
+      }
+    },
+    {
+      "combo": "F5",
+      "platform": "linux",
+      "parsed": {
+        "modifiers": [],
+        "key": "F5",
+        "code": "F5",
+        "keyCode": 116
+      }
+    },
+    {
+      "combo": "+",
+      "platform": "linux",
+      "parsed": {
+        "modifiers": [],
+        "key": "+",
+        "code": "",
+        "keyCode": 0,
+        "text": "+"
+      }
+    },
+    {
+      "combo": "Shift++",
+      "platform": "linux",
+      "parsed": {
+        "modifiers": ["Shift"],
+        "key": "+",
+        "code": "",
+        "keyCode": 0,
+        "text": "+"
+      }
+    },
+    {
+      "combo": "Alt+Option+x",
+      "platform": "linux",
+      "parsed": {
+        "modifiers": ["Alt"],
+        "key": "x",
+        "code": "KeyX",
+        "keyCode": 88,
+        "text": "x"
+      }
+    },
+    {
+      "combo": "é",
+      "platform": "linux",
+      "parsed": {
+        "modifiers": [],
+        "key": "é",
+        "code": "",
+        "keyCode": 0,
+        "text": "é"
+      }
+    },
+    {
+      "combo": "Meta+",
+      "platform": "linux",
+      "error": "key \"Meta+\" is missing the key after its modifiers"
+    },
+    {
+      "combo": "Bogus+x",
+      "platform": "linux",
+      "error": "unknown modifier \"Bogus\" in key \"Bogus+x\""
+    },
+    {
+      "combo": "NoSuchKey",
+      "platform": "linux",
+      "error": "unknown key \"NoSuchKey\"; use a key name like Enter or a single character"
+    },
+    {
+      "combo": "",
+      "platform": "linux",
+      "error": "key must be a non-empty string of at most 64 characters"
+    }
+  ]
+}

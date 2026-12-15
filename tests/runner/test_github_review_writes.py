@@ -22,9 +22,14 @@ from omnigent.runner.pull_request_errors import (
     InvalidPullRequestInput,
     PullRequestChangedError,
     PullRequestError,
+    RateLimitedError,
     UnknownOutcomeError,
 )
 from omnigent.runner.session_prs import PullRequestRef
+
+# The real write path, before FakeGitHub stands in for it.
+_REAL_GH = github._gh
+_REAL_PR_JSON_WRITE = github._pr_json_write
 
 TOKEN = "ghp_example_token_value"
 # The token lookup FakeGitHub replaces, for tests of how an action picks its account.
@@ -1438,6 +1443,41 @@ def test_a_draft_outside_the_viewers_pending_review_is_refused_with_nothing_sent
                 pending_review_id="R_1",
             )
     assert _draft_writes(fake) == []
+
+
+@pytest.mark.parametrize("action", ["update", "delete"])
+def test_a_rate_limited_ownership_read_says_so_with_nothing_sent(
+    fake: FakeGitHub, monkeypatch: pytest.MonkeyPatch, action: str
+) -> None:
+    fake.pending = _own_pending(_DRAFT)
+    # The real write path and its classification run; only the gh process is faked.
+    monkeypatch.setattr(github, "_pr_json_write", _REAL_PR_JSON_WRITE)
+    monkeypatch.setattr(github, "_gh", _REAL_GH)
+    sent: list[str] = []
+
+    def rate_limited(argv: list[str], **_: object) -> tuple[int, str, str]:
+        with open(argv[argv.index("--input") + 1], encoding="utf-8") as payload:
+            sent.append(json.load(payload)["query"])
+        errors = [{"type": "RATE_LIMITED", "message": "API rate limit exceeded"}]
+        return 1, json.dumps({"data": None, "errors": errors}), "GraphQL: API rate limit exceeded"
+
+    monkeypatch.setattr(github, "_run", rate_limited)
+    common = {"session_id": SESSION, "pr_url": PR_URL, "comment_node_id": "PRRC_draft"}
+    with pytest.raises(RateLimitedError) as limited:
+        if action == "update":
+            pr_actions.update_pending_review_comment(
+                "/workspace",
+                pending_review_id="R_1",
+                body="New text",
+                expected_body_sha256=_DRAFT_SHA,
+                **common,
+            )
+        else:
+            pr_actions.delete_pending_review_comment(
+                "/workspace", pending_review_id="R_1", **common
+            )
+    assert limited.value.reason == "rate_limited"
+    assert sent and not any("mutation" in query for query in sent)
 
 
 def test_a_draft_in_the_viewers_pending_review_is_deleted(fake: FakeGitHub) -> None:
