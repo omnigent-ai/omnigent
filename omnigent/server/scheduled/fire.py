@@ -2447,16 +2447,20 @@ async def _permission_mode_launch_options(
     return options
 
 
-async def _spec_reasoning_effort(deps: FireDeps, task: ScheduledTask) -> str | None:
+async def _spec_reasoning_effort(
+    deps: FireDeps, task: ScheduledTask, agent: Any | None = None
+) -> str | None:
     """Read ``executor.reasoning_effort`` from the task's agent spec.
 
     A task with no explicit effort inherits the spec default; a load failure
     uses the harness default. The spec value is validated at load time.
+    *agent* is the task's agent row when the caller already read it.
     """
     if deps.agent_cache is None:
         return None
     try:
-        agent = await asyncio.to_thread(deps.agent_store.get, task.agent_id)
+        if agent is None:
+            agent = await asyncio.to_thread(deps.agent_store.get, task.agent_id)
         if agent is None or getattr(agent, "bundle_location", None) is None:
             return None
         loaded = await asyncio.to_thread(
@@ -2476,7 +2480,9 @@ async def _spec_reasoning_effort(deps: FireDeps, task: ScheduledTask) -> str | N
         return None
 
 
-async def _presentation_labels(deps: FireDeps, task: ScheduledTask) -> dict[str, str]:
+async def _presentation_labels(
+    deps: FireDeps, task: ScheduledTask, agent: Any | None = None
+) -> dict[str, str]:
     """Resolve the terminal-first presentation labels for a fired session.
 
     The interactive New Chat path stamps ``omnigent.ui = "terminal"`` (plus the
@@ -2495,13 +2501,15 @@ async def _presentation_labels(deps: FireDeps, task: ScheduledTask) -> dict[str,
       a terminal), mirroring ``_repl_terminal_ui_labels``.
 
     Fail-safe: any resolution error omits the labels rather than guessing, so
-    the session falls back to Chat-only rather than breaking the fire.
+    the session falls back to Chat-only rather than breaking the fire. *agent*
+    is the task's agent row when the caller already read it.
     """
     from omnigent.native.native_coding_agents import native_coding_agent_for_agent_name
     from omnigent.server.routes.sessions import _repl_terminal_ui_labels
 
     try:
-        agent = await asyncio.to_thread(deps.agent_store.get, task.agent_id)
+        if agent is None:
+            agent = await asyncio.to_thread(deps.agent_store.get, task.agent_id)
         if agent is None:
             return {}
         # Native-wrapper labels come solely from the agent name, so they resolve
@@ -2839,7 +2847,7 @@ async def _create_session_resources(
             )
         reasoning_effort = task.reasoning_effort
         if reasoning_effort is None:
-            reasoning_effort = await _spec_reasoning_effort(deps, task)
+            reasoning_effort = await _spec_reasoning_effort(deps, task, task_agent)
         if task.model_override is not None or reasoning_effort is not None:
             updated: Conversation | None = await asyncio.to_thread(
                 deps.conversation_store.update_conversation,
@@ -2851,7 +2859,7 @@ async def _create_session_resources(
                 conv = updated
         # Mirror the interactive path's terminal labels after reloading overrides
         # so the returned conversation carries the Chat/Terminal presentation.
-        labels = await _presentation_labels(deps, task)
+        labels = await _presentation_labels(deps, task, task_agent)
         if labels:
             await asyncio.to_thread(deps.conversation_store.set_labels, conv.id, labels)
             conv.labels.update(labels)

@@ -3493,10 +3493,12 @@ async def test_tightened_policy_refuses_clear_before_forwarding(
     assert forwarded == [], forwarded
 
 
+@pytest.mark.parametrize("permission_mode", ["default", None])
 async def test_scheduled_create_with_permission_mode_reads_agent_no_more_than_unrestricted(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, permission_mode: str | None
 ) -> None:
-    """A scheduled run with a saved permission mode reads its agent once under a policy too."""
+    """A scheduled run, with or without a saved permission mode, reads its agent no more often
+    under a policy than unrestricted."""
     from omnigent.runtime import get_agent_cache, get_conversation_store
     from omnigent.server.scheduled.fire import (
         FireDeps,
@@ -3516,12 +3518,12 @@ async def test_scheduled_create_with_permission_mode_reads_agent_no_more_than_un
                 "prompt": "ping",
                 "rrule": "FREQ=DAILY;BYHOUR=9;BYMINUTE=0",
                 "agent_id": agents["claude-native-ui"],
-                "permission_mode": "default",
+                **({"permission_mode": permission_mode} if permission_mode else {}),
             },
         )
         assert created.status_code in (200, 201), created.text
     task = app.state.scheduled_task_store.get(created.json()["id"])
-    assert task is not None and task.permission_mode == "default"
+    assert task is not None and task.permission_mode == permission_mode
     deps = FireDeps(
         scheduled_task_store=app.state.scheduled_task_store,
         agent_store=app.state.agent_store,
@@ -3538,7 +3540,8 @@ async def test_scheduled_create_with_permission_mode_reads_agent_no_more_than_un
     async def _agent_reads_for_one_run() -> int:
         reads.clear()
         conv = await _create_session_resources(deps, task, labels={}, workflow=None)
-        assert conv.terminal_launch_args == ["--permission-mode", "default"], conv
+        if permission_mode:
+            assert conv.terminal_launch_args == ["--permission-mode", permission_mode], conv
         return reads.count(task.agent_id)
 
     unrestricted = await _agent_reads_for_one_run()
