@@ -948,6 +948,22 @@ def test_an_event_in_the_slow_lane_retries_soon_once_another_post_gets_through(
     assert tracker.retry_delay_s("line") is None
 
 
+def test_a_woken_child_retry_no_longer_holds_back_its_transcript(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A sub-agent's ordered backlog waits on any pending ``subagent_item:`` retry; once a post
+    is confirmed, that wait ends at the plain backoff too, not the slow lane's."""
+    now, tracker = _budget_tracker(monkeypatch)
+    key = "subagent_item:agent-1:line-1"
+    tracker.record_failure(key, _FAILED, session_id="conv_retry")
+    now[0] += 61.0
+    assert tracker.record_failure(key, _FAILED, session_id="conv_retry").delay_s >= 225.0
+    now[0] += 31.0
+    assert tracker.has_pending_retry_prefix("subagent_item:agent-1:")
+    tracker.clear("other")
+    assert not tracker.has_pending_retry_prefix("subagent_item:agent-1:")
+
+
 def test_another_posts_rate_limit_wait_does_not_count(monkeypatch: pytest.MonkeyPatch) -> None:
     """A 429 on another post holds the session's posts back, and that wait doesn't count
     toward this event's budget."""

@@ -236,11 +236,8 @@ _HTTP_POST_RETRY_MAX_DELAY_S = 30.0
 # limit in between. So one stuck event stops looping, and no part of an outage counts.
 _HTTP_POST_RETRY_BUDGET_S = 1800.0
 _HTTP_POST_RETRY_BUDGET_ENV = "OMNIGENT_NATIVE_POST_RETRY_BUDGET_S"
-# Once an event has failed for the retry budget in wall time, each retry with no healthy time
-# since the last waits this long, give or take a quarter, until it lands or the budget of healthy
-# time gives it up. In an idle session no healthy time accrues, so a stuck event would otherwise
-# retry at the backoff cap forever; the slow lane bounds that load and, unlike giving up, loses
-# nothing in an outage. While other posts get through, the backoff cap keeps that budget's pace.
+# Past the budget in wall time, a transient failure with no healthy time since the last waits
+# this long, give or take a quarter, and is never dropped for it.
 _HTTP_POST_IDLE_RETRY_S = 300.0
 _HTTP_POST_IDLE_RETRY_ENV = "OMNIGENT_NATIVE_POST_IDLE_RETRY_S"
 _HTTP_POST_IDLE_RETRY_JITTER = 0.25
@@ -1213,6 +1210,18 @@ class _PostRetryDecision:
     budget_exhausted: bool = False
 
 
+def _retry_due_at(entry: _PostRetryEntry) -> float:
+    """Return the monotonic time *entry*'s next retry is due."""
+    if (
+        entry.slow_since_posts is not None
+        and entry.slow_since_posts != _forward_health.confirmed_posts
+    ):
+        # Another post got through since this one moved to the slow lane, as when an outage
+        # lifts: it retries at its plain backoff rather than wait out the lane.
+        return entry.backoff_attempt_at
+    return entry.next_attempt_at
+
+
 def _post_idle_retry_s() -> float:
     """Return the slow lane's retry interval, from ``OMNIGENT_NATIVE_POST_IDLE_RETRY_S`` if set."""
     raw = os.environ.get(_HTTP_POST_IDLE_RETRY_ENV)
@@ -1300,15 +1309,7 @@ class _PostRetryTracker:
         remaining = 0.0 if self._rate_limit_gate is None else self._rate_limit_gate.remaining_s()
         entry = self._entries.get(key)
         if entry is not None:
-            attempt_at = entry.next_attempt_at
-            if (
-                entry.slow_since_posts is not None
-                and entry.slow_since_posts != _forward_health.confirmed_posts
-            ):
-                # Another post got through since this one moved to the slow lane, as when an
-                # outage lifts: it retries at its plain backoff rather than wait out the lane.
-                attempt_at = entry.backoff_attempt_at
-            remaining = max(remaining, attempt_at - time.monotonic())
+            remaining = max(remaining, _retry_due_at(entry) - time.monotonic())
         if remaining <= 0:
             return None
         return remaining
@@ -1321,7 +1322,7 @@ class _PostRetryTracker:
         """Return whether a retry under ``prefix`` is waiting for backoff."""
         now = time.monotonic()
         return any(
-            key.startswith(prefix) and entry.next_attempt_at > now
+            key.startswith(prefix) and _retry_due_at(entry) > now
             for key, entry in self._entries.items()
         )
 
