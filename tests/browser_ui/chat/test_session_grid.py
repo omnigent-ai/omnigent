@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 from playwright.sync_api import Page, WebSocketRoute, expect
 
+from tests._helpers.sidebar import session_actions_panel
 from tests.browser_ui.chat.session_contract import chat_session_handle, list_payload, message_item
 from tests.browser_ui.conftest import BrowserContract
 from tests.browser_ui.files.test_file_line_navigation import BrowserSession, _mock_markdown_files
@@ -663,7 +664,8 @@ def test_grid_mobile_entry_points(
         if width < 1181:
             row.click(button="right")
         else:
-            row.get_by_test_id("conversation-actions").click()
+            row.hover()
+            session_actions_panel(page).get_by_test_id("conversation-actions").click()
         expect(page.get_by_role("menu")).to_be_visible()
         expect(page.get_by_role("menuitem", name="Open in grid", exact=True)).to_have_count(
             int(desktop)

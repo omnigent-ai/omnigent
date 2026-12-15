@@ -39,6 +39,8 @@ import uuid
 import httpx
 from playwright.sync_api import Locator, Page, Route, expect
 
+from tests._helpers.sidebar import session_actions_panel
+
 
 def _row(page: Page, session_id: str) -> Locator:
     """Locate the sidebar row (``<li>``) for *session_id* by its href."""
@@ -55,7 +57,7 @@ def _confirm_delete(page: Page, row: Locator) -> None:
     :param row: The sidebar ``<li>`` to delete.
     """
     row.hover()
-    row.get_by_test_id("conversation-actions").click()
+    session_actions_panel(page).get_by_test_id("conversation-actions").click()
     page.get_by_test_id("delete-conversation").click()
     dialog = page.get_by_role("dialog")
     expect(dialog).to_be_visible()

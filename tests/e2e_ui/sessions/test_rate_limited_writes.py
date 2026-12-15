@@ -123,12 +123,10 @@ def test_rate_limited_rename_goes_through_on_its_own(
     base_url, session_id = seeded_session
     new_title = f"renamed-under-limit-{uuid4().hex[:6]}"
     page.goto(f"{base_url}/c/{session_id}")
-    expect(page.get_by_role("button", name="Conversation actions").last).to_be_visible(
-        timeout=_TIMEOUT_MS
-    )
+    expect(page.get_by_test_id("header-conversation-actions")).to_be_visible(timeout=_TIMEOUT_MS)
     refused, delivered = _throttle(page, f"**/v1/sessions/{session_id}", "PATCH", refusals=2)
 
-    page.get_by_role("button", name="Conversation actions").last.click()
+    page.get_by_test_id("header-conversation-actions").click()
     page.get_by_role("menuitem", name="Rename").first.click()
     title_box = page.locator("input:focus, textarea:focus").first
     title_box.fill(new_title)
@@ -164,14 +162,12 @@ def test_rate_limited_rename_lands_after_a_sustained_platform_limit(
     base_url, session_id = seeded_session
     new_title = f"renamed-after-long-limit-{uuid4().hex[:6]}"
     page.goto(f"{base_url}/c/{session_id}")
-    expect(page.get_by_role("button", name="Conversation actions").last).to_be_visible(
-        timeout=_TIMEOUT_MS
-    )
+    expect(page.get_by_test_id("header-conversation-actions")).to_be_visible(timeout=_TIMEOUT_MS)
     refused, delivered = _throttle_for(
         page, f"**/v1/sessions/{session_id}", "PATCH", _SUSTAINED_LIMIT_S
     )
 
-    page.get_by_role("button", name="Conversation actions").last.click()
+    page.get_by_test_id("header-conversation-actions").click()
     page.get_by_role("menuitem", name="Rename").first.click()
     title_box = page.locator("input:focus, textarea:focus").first
     title_box.fill(new_title)

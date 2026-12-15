@@ -27,6 +27,8 @@ import uuid
 import httpx
 from playwright.sync_api import Locator, Page, expect
 
+from tests._helpers.sidebar import session_actions_panel
+
 
 def _set_title(base_url: str, session_id: str, title: str) -> None:
     """Give a session a title via ``PATCH /v1/sessions/{id}``.
@@ -82,7 +84,7 @@ def _pin_and_wait(page: Page, row: Locator, session_id: str) -> None:
     with page.expect_response(
         lambda r: r.request.method == "PATCH" and r.url.endswith(f"/v1/sessions/{session_id}")
     ) as patch_info:
-        row.get_by_test_id("quick-pin-conversation").click()
+        session_actions_panel(page).get_by_test_id("quick-pin-conversation").click()
     assert patch_info.value.ok, patch_info.value.status
 
 
@@ -122,7 +124,7 @@ def test_unpin_moves_session_back_to_recent(
         .filter(has=page.locator(f'a[href="/c/{session_id}"]'))
     )
     pinned_row.hover()
-    unpin_button = pinned_row.get_by_test_id("quick-pin-conversation")
+    unpin_button = session_actions_panel(page).get_by_test_id("quick-pin-conversation")
     expect(unpin_button).to_have_attribute("aria-label", "Unpin conversation")
     unpin_button.click()
 

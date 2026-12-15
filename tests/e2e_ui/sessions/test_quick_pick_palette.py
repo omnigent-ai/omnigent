@@ -40,6 +40,7 @@ from tests._helpers.compat import (
 )
 from tests._helpers.live_server import isolated_local_server
 from tests._helpers.polling import poll_until
+from tests._helpers.sidebar import session_actions_panel
 from tests.e2e_ui._claude_sdk_session import create_claude_sdk_session
 from tests.e2e_ui._quick_pick_palette import (
     enable_quick_pick_palette,
@@ -373,7 +374,7 @@ def test_quick_pick_marks_all_read_and_filters_the_inbox(
         return matches
 
     row.hover()
-    row.get_by_test_id("conversation-actions").click()
+    session_actions_panel(page).get_by_test_id("conversation-actions").click()
     # The dot lights at once; wait for the server's copy, so leaving the page can't cancel it.
     with page.expect_response(read_state_put(True), timeout=10_000):
         page.get_by_test_id("mark-unread-conversation").click()
