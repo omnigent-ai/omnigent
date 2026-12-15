@@ -917,7 +917,8 @@ async def _untracked_names(repository: GitRepository, deadline: Deadline) -> byt
 
     git reads its untracked cache only for a whole-tree status in the default
     untracked mode, so that lists them first; it reports a new directory once,
-    as ``dir/``, and only those directories are then listed file by file.
+    as ``dir/``, and only those directories are then listed file by file. A
+    workspace that is itself new is listed whole.
     """
     status = await repository.run(
         [
@@ -937,18 +938,22 @@ async def _untracked_names(repository: GitRepository, deadline: Deadline) -> byt
     prefix = os.fsencode(repository.prefix)
     names: list[bytes] = []
     directories: list[bytes] = []
+    workspace_is_new = False
     for record in status.split(b"\0"):
         # Porcelain names are relative to the top, whatever the working directory.
         if not record.startswith(b"?? ") or not record[3:].startswith(prefix):
             continue
         name = record[3 + len(prefix) :]
-        if not name.endswith(b"/"):
+        if not name:
+            # A workspace git hasn't seen yet is reported as itself, ``?? <prefix>``.
+            workspace_is_new = True
+        elif not name.endswith(b"/"):
             names.append(name)
         elif is_inside(os.fsdecode(name[:-1])):
             directories.append(name)
-    if not directories:
+    if not directories and not workspace_is_new:
         return b"".join(name + b"\0" for name in names)
-    if len(directories) > _MAXIMUM_EXPANDED_DIRECTORIES:
+    if workspace_is_new or len(directories) > _MAXIMUM_EXPANDED_DIRECTORIES:
         pathspecs = ["."]
         names = []
     else:

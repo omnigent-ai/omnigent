@@ -590,6 +590,9 @@ async def test_new_directories_list_each_untracked_file(
     _write(workspace / "new dir" / "ünï" / "x" / "f g.txt", "deep\n")
     _write(workspace / "new dir" / "second.txt", "second\n")
     _write(workspace / "other" / "third.txt", "third\n")
+    # Names that are pathspec magic unless Git reads pathspecs literally.
+    _write(workspace / ":(glob)x" / "magic.txt", "magic\n")
+    _write(workspace / "star*" / "wild.txt", "wild\n")
     if below_top:
         _write(root / "elsewhere" / "skip.txt", "outside the workspace\n")
     monkeypatch.setattr(
@@ -600,12 +603,30 @@ async def test_new_directories_list_each_untracked_file(
 
     assert _unavailable_problem(response) is None
     assert _paths(response) == [
+        ":(glob)x/magic.txt",
         "new dir/second.txt",
         "new dir/ünï/x/f g.txt",
         "other/third.txt",
+        "star*/wild.txt",
         "top.txt",
     ]
     assert all(entry.status == CHANGE_STATUS_ADDED for entry in response.files)
+
+
+@pytest.mark.parametrize("workspace_name", ["newproj", "newa/newb"])
+async def test_a_workspace_git_has_not_seen_lists_every_file_in_it(
+    tmp_path: Path, workspace_name: str
+) -> None:
+    """git reports such a workspace as one ``?? <workspace>/``, the workspace itself."""
+    root = _repository(tmp_path / "repo")
+    workspace = root / workspace_name
+    _write(workspace / "a.txt", "a\n")
+    _write(workspace / "d" / "b.txt", "b\n")
+
+    response = await _changes(workspace)
+
+    assert _unavailable_problem(response) is None
+    assert _paths(response) == ["a.txt", "d/b.txt"]
 
 
 async def test_a_nested_repository_makes_the_comparison_unavailable(tmp_path: Path) -> None:
