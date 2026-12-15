@@ -36,6 +36,7 @@ import {
   followsSharedRetry,
   isRetryableRequestError,
   narrowSharedRetry,
+  queryRetryDelay,
 } from "@/lib/queryRetry";
 import { listDirectoryViaWorkspaceApi, searchFilesViaWorkspaceApi } from "@/lib/workspaceApi";
 import { isTempConvId } from "@/lib/tempConversationId";
@@ -251,7 +252,9 @@ export function useRunnerOfflineRetry(
     if (!othersShared) return runnerOffline;
     return deferToSharedRetry((failureCount, error) => {
       if (error instanceof RunnerOfflineError) return runnerOffline(failureCount, error);
-      // Off, the flag keeps today's answer: no retry.
+      // A refusal answers the same way every time, so it shows at once.
+      if (error instanceof PathUnreachableError) return false;
+      // Flag off: other failures surface without a retry.
       return transientReadRetriesEnabled() ? undefined : false;
     });
   }, [othersShared]);
@@ -697,7 +700,11 @@ export function useWorkspaceAllFiles(
       serveable !== false &&
       environmentQuery.data?.available === true,
     retry,
-    retryDelay: runnerOfflineRetryDelay,
+    // Other failures wait as the shared rule's do, honouring Retry-After.
+    retryDelay: (failureCount, error) =>
+      error instanceof RunnerOfflineError
+        ? runnerOfflineRetryDelay(failureCount)
+        : queryRetryDelay(failureCount, error),
     // Keep the tree warm on revisits: within staleTime a return to a
     // previously-loaded conversation/location paints its cached tree with no
     // loading flash. Freshness on turn-completion is still handled by

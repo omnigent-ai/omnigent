@@ -131,6 +131,9 @@ export function narrowSharedRetry(
  * rest (`own` returns `undefined`) to {@link shouldRetryQuery}. Its reads that gave
  * up on a transient failure are re-read by the recovery pass too.
  *
+ * The pass re-reads any transient failure that gave up, so `own` should decide only
+ * failures that aren't transient (`isTransientRequestError`).
+ *
  * @param own - This query's decision for a failure, or `undefined` for the shared rule's.
  */
 export function deferToSharedRetry(
