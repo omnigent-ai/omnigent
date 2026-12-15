@@ -5,7 +5,8 @@ HTTP boundaries faked:
 
 * **Transcript detection** — reading pending tool calls out of the chat
   ``store.db`` (incl. binary checkpoint frames), suppressing resolved/auto-run
-  calls, and the stable elicitation-id format.
+  calls, folding only newly appended rows between polls, and the stable
+  elicitation-id format.
 * **Supervisor** — surfacing a settled pending call, the debounce that drops
   auto-approved calls, the TUI-resolved release, and the yolo auto-accept path
   that sends ``y`` without parking a web card — including every way that path
@@ -192,9 +193,20 @@ def _write_store(path: Path, blobs: list[bytes]) -> None:
     con = _sqlite3.connect(str(path))
     try:
         con.execute("CREATE TABLE blobs (id TEXT, data BLOB)")
+        con.commit()
+    finally:
+        con.close()
+    _append_blobs(path, blobs)
+
+
+def _append_blobs(path: Path, blobs: list[bytes]) -> None:
+    """Append raw blobs to a store created by :func:`_write_store`."""
+    con = _sqlite3.connect(str(path))
+    try:
+        (count,) = con.execute("SELECT COUNT(*) FROM blobs").fetchone()
         con.executemany(
             "INSERT INTO blobs (id, data) VALUES (?, ?)",
-            [(f"blob{i}", data) for i, data in enumerate(blobs)],
+            [(f"blob{count + i}", data) for i, data in enumerate(blobs)],
         )
         con.commit()
     finally:
@@ -349,6 +361,136 @@ def test_read_pending_detects_multiple_distinct_gated_calls(tmp_path: Path) -> N
     assert names == ["Delete", "Write"]
 
 
+def _pending_ids(store: Path, scan: cnp.CursorPendingScan) -> list[str]:
+    return [call.tool_call_id for call in read_cursor_pending_tool_calls(store, scan)]
+
+
+def test_read_pending_scan_folds_appended_rows_like_a_full_read(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Folding new rows in small batches across polls matches rereading the store."""
+    monkeypatch.setattr(cnp, "_PENDING_SCAN_BATCH_ROWS", 2)
+    store = tmp_path / "store.db"
+    _write_store(store, [b'{"role":"user","content":"<user_query>go</user_query>"}'])
+    delete = _pending_tool_call_obj("call_d\nfc", "Delete", {"path": "/a"})
+    write = _pending_tool_call_obj("call_w\nfc", "Write", {"path": "/b"})
+    write_committed = {"role": "assistant", "content": write["content"]}
+    steps = [
+        ([_framed(delete), b"noise", _framed(write), b"noise"], ["call_d\nfc", "call_w\nfc"]),
+        ([_json.dumps(_tool_result_obj("call_d\nfc")).encode("utf-8")], ["call_w\nfc"]),
+        # A marker frame written after the result must not revive the call.
+        ([_framed(delete)], ["call_w\nfc"]),
+        ([_json.dumps(write_committed).encode("utf-8")], []),
+    ]
+    scan = cnp.CursorPendingScan()
+    assert _pending_ids(store, scan) == []
+    for blobs, expected in steps:
+        _append_blobs(store, blobs)
+        assert _pending_ids(store, scan) == expected
+        assert read_cursor_pending_tool_calls(store, scan) == read_cursor_pending_tool_calls(store)
+    assert scan.last_rowid == 8
+
+
+@pytest.mark.parametrize("change", ["replaced_file", "rows_removed", "file_missing"])
+def test_read_pending_scan_starts_over_when_the_store_changes(
+    change: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A replaced or shrunken store is reread from its first row once a read completes."""
+    store = tmp_path / "store.db"
+    old_call = _framed(_pending_tool_call_obj("call_old\nfc", "Delete", {"path": "/a"}))
+    new_call = _framed(_pending_tool_call_obj("call_new\nfc", "Write", {"path": "/b"}))
+    _write_store(store, [old_call, b"noise", b"noise"])
+    scan = cnp.CursorPendingScan()
+    assert _pending_ids(store, scan) == ["call_old\nfc"]
+
+    expected = ["call_new\nfc"]
+    while_rebuilding = ["call_old\nfc"]
+    if change == "replaced_file":
+        # More rows than before, so only the file identity reveals the swap.
+        replacement = tmp_path / "replacement.db"
+        _write_store(replacement, [new_call, b"noise", b"noise", b"noise"])
+        replacement.replace(store)
+    elif change == "rows_removed":
+        con = _sqlite3.connect(str(store))
+        try:
+            con.execute("DELETE FROM blobs")
+            con.commit()
+        finally:
+            con.close()
+        _append_blobs(store, [new_call])
+    else:
+        store.unlink()
+        expected = while_rebuilding = []
+
+    reads = _ObservedStore(monkeypatch)
+    # MAX(rowid) succeeds; the first batch and the fallback connection fail.
+    reads.statements_left = 1
+    assert _pending_ids(store, scan) == while_rebuilding
+    reads.statements_left = None
+    assert _pending_ids(store, scan) == expected
+
+
+class _ObservedStore:
+    """Wrap ``sqlite3.connect`` to count blob payloads fetched and fail statements on demand."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.read_only_opens = 0
+        self.blobs_fetched = 0
+        self.statements_left: int | None = None
+        connect = _sqlite3.connect
+
+        def open_store(database: str, *args: object, **kwargs: object) -> _ObservedConnection:
+            if "mode=ro" in database:
+                self.read_only_opens += 1
+            return _ObservedConnection(self, connect(database, *args, **kwargs))
+
+        monkeypatch.setattr(_sqlite3, "connect", open_store)
+
+
+class _ObservedConnection:
+    def __init__(self, store: _ObservedStore, con: _sqlite3.Connection) -> None:
+        self._store = store
+        self._con = con
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._con, name)
+
+    def execute(self, sql: str, params: tuple[object, ...] = ()) -> SimpleNamespace:
+        if self._store.statements_left is not None:
+            if self._store.statements_left <= 0:
+                raise _sqlite3.OperationalError("disk I/O error")
+            self._store.statements_left -= 1
+        rows = self._con.execute(sql, params).fetchall()
+        self._store.blobs_fetched += sum(isinstance(value, bytes) for row in rows for value in row)
+        return SimpleNamespace(fetchall=lambda: rows, fetchone=lambda: rows[0] if rows else None)
+
+
+def test_read_pending_scan_reports_only_reads_that_reach_the_end(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A read that fails partway reports the last complete result until a read finishes."""
+    monkeypatch.setattr(cnp, "_PENDING_SCAN_BATCH_ROWS", 2)
+    store = tmp_path / "store.db"
+    _write_store(
+        store, [_framed(_pending_tool_call_obj("call_live\nfc", "Delete", {"path": "/a"}))]
+    )
+    scan = cnp.CursorPendingScan()
+    assert _pending_ids(store, scan) == ["call_live\nfc"]
+
+    done_call = _framed(_pending_tool_call_obj("call_done\nfc", "Write", {"path": "/b"}))
+    done_result = _json.dumps(_tool_result_obj("call_done\nfc")).encode("utf-8")
+    _append_blobs(store, [done_call, b"noise", done_result])
+    reads = _ObservedStore(monkeypatch)
+    # MAX(rowid) and the first batch succeed; the next batch and the fallback connection fail.
+    reads.statements_left = 2
+    assert _pending_ids(store, scan) == ["call_live\nfc"]
+    assert _pending_ids(store, scan) == ["call_live\nfc"]
+
+    reads.statements_left = None
+    assert _pending_ids(store, scan) == ["call_live\nfc"]
+    assert reads.blobs_fetched == 3
+
+
 def test_tool_call_elicitation_id_is_stable_and_scoped(tmp_path: Path) -> None:
     """The id is deterministic per (session, toolCallId) and embeds the session."""
     a = cursor_tool_call_elicitation_id("conv_x", "call_1\nfc")
@@ -370,7 +512,9 @@ async def test_supervise_transcript_parks_new_call_then_releases_on_resolve(
 
     monkeypatch.setattr(cnp, "_discover_store", lambda *_a, **_k: tmp_path / "store.db")
     (tmp_path / "store.db").write_bytes(b"")  # exists() check
-    monkeypatch.setattr(cnp, "read_cursor_pending_tool_calls", lambda _s: list(pending_now))
+    monkeypatch.setattr(
+        cnp, "read_cursor_pending_tool_calls", lambda _store, _scan: list(pending_now)
+    )
     # Keystroke + park boundaries faked.
     monkeypatch.setattr(cnp, "send_cursor_pane_keys", lambda *_a, **_k: None)
 
@@ -508,7 +652,9 @@ async def test_supervise_transcript_debounces_autoapproved_call(
 
     monkeypatch.setattr(cnp, "_discover_store", lambda *_a, **_k: tmp_path / "store.db")
     (tmp_path / "store.db").write_bytes(b"")
-    monkeypatch.setattr(cnp, "read_cursor_pending_tool_calls", lambda _s: list(pending_now))
+    monkeypatch.setattr(
+        cnp, "read_cursor_pending_tool_calls", lambda _store, _scan: list(pending_now)
+    )
     monkeypatch.setattr(cnp, "send_cursor_pane_keys", lambda *_a, **_k: None)
 
     class _Resp:
@@ -625,7 +771,7 @@ def _install_supervisor_fakes(
 
     monkeypatch.setattr(cnp, "_discover_store", lambda *_a, **_k: tmp_path / "store.db")
     (tmp_path / "store.db").write_bytes(b"")
-    monkeypatch.setattr(cnp, "read_cursor_pending_tool_calls", lambda _s: list(pending))
+    monkeypatch.setattr(cnp, "read_cursor_pending_tool_calls", lambda _store, _scan: list(pending))
     monkeypatch.setattr(cnp, "capture_cursor_pane", lambda _bridge: pane)
 
     async def _fake_send(_bridge: Path, _session: str, *keys: str) -> bool:
@@ -691,6 +837,33 @@ def _hook_posts(posts: list[tuple[str, dict]]) -> list[tuple[str, dict]]:
     return [(u, j) for u, j in posts if "hooks/cursor-permission-request" in u]
 
 
+async def test_supervise_transcript_fetches_each_store_row_once(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Idle polls fetch no stored blob again, and a gate appended later still surfaces."""
+    posts, _keys_sent = _install_supervisor_fakes(monkeypatch, tmp_path, pending=[], pane=None)
+    monkeypatch.setattr(cnp, "read_cursor_pending_tool_calls", read_cursor_pending_tool_calls)
+    store = tmp_path / "store.db"
+    _write_store(store, [_json.dumps(_tool_result_obj(f"call_{i}")).encode() for i in range(20)])
+    reads = _ObservedStore(monkeypatch)
+    task = _start_supervisor(tmp_path, session_id="conv_idle", auto_accept_approvals=False)
+    try:
+        assert await _wait_for(lambda: reads.read_only_opens >= 5)
+        assert reads.blobs_fetched == 20
+
+        _append_blobs(
+            store, [_framed(_pending_tool_call_obj("call_gate\nfc", "Delete", {"path": "/x"}))]
+        )
+        assert await _wait_for(lambda: bool(_hook_posts(posts)))
+    finally:
+        await _stop(task)
+
+    assert reads.blobs_fetched == 21
+    assert _hook_posts(posts)[0][1]["elicitation_id"] == cursor_tool_call_elicitation_id(
+        "conv_idle", "call_gate\nfc"
+    )
+
+
 async def test_supervise_transcript_yolo_auto_accepts_without_card(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -732,7 +905,7 @@ async def test_supervise_transcript_yolo_waits_through_stale_pending_burst(
     )
     polls = 0
 
-    def read_pending(_store: Path) -> list[CursorPendingToolCall]:
+    def read_pending(_store: Path, _scan: cnp.CursorPendingScan) -> list[CursorPendingToolCall]:
         nonlocal polls
         polls += 1
         return pending if polls <= 6 else []
@@ -770,7 +943,7 @@ async def test_supervise_transcript_yolo_times_out_then_surfaces_card(
     polls = 0
     sent_at: list[float] = []
 
-    def read_pending(_store: Path) -> list[CursorPendingToolCall]:
+    def read_pending(_store: Path, _scan: cnp.CursorPendingScan) -> list[CursorPendingToolCall]:
         nonlocal polls
         polls += 1
         return pending_now
