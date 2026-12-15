@@ -328,9 +328,10 @@ export class SpacePushHub {
   }
 
   private connect(channel: Channel): void {
+    // A retry that fired is spent, even when it connects nothing: a later subscriber may connect.
+    channel.retryTimer = null;
     if (channel.refused || channel.subscribers.size === 0) return;
     if (channel.replacedRevision === channel.revisionId) return;
-    channel.retryTimer = null;
     // A reconnect uses the owner key learned since the last socket, not the one it opened with.
     const learned = this.routingKeyOf(channel.appId);
     if (learned !== undefined) channel.routingKey = learned;

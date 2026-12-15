@@ -373,10 +373,8 @@ def _parse_subscribe(message: dict[str, Any]) -> tuple[str, list[tuple[str, int]
     collections = message.get("collections")
     if not isinstance(revision_id, str) or not 1 <= len(revision_id) <= 128:
         raise _Close(1008)
-    if (
-        not isinstance(collections, list)
-        or not 1 <= len(collections) <= SPACE_UPDATES_MAX_COLLECTIONS
-    ):
+    # An empty set is valid: a page subscribes when it opens, before it watches anything.
+    if not isinstance(collections, list) or len(collections) > SPACE_UPDATES_MAX_COLLECTIONS:
         raise _Close(1008)
     parsed: list[tuple[str, int]] = []
     for item in collections:
@@ -2767,6 +2765,14 @@ def create_spaces_router(
                 # Taken with the batch: a shared re-read below runs under it, whatever later
                 # replace the socket that started the re-read makes.
                 batch_revision = state["revision_id"]
+                if any(
+                    event["collection"] in state["names"]
+                    and event.get("revision", batch_revision) != batch_revision
+                    for event in batch
+                ):
+                    # Written under another revision than this socket's, which a republish may
+                    # have withdrawn read from: reconnect, to be checked against the published one.
+                    raise _Close(CLOSE_MOVED)
                 frames, overflowed = await asyncio.to_thread(
                     _frames_for, batch, state["names"], cursor.space.incarnation
                 )

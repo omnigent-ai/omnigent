@@ -3211,6 +3211,9 @@ class SpaceService:
                 "id": record_id,
                 "version": version,
                 "deleted": deleted,
+                # The revision the write was authorized under; a socket subscribed under another
+                # one is re-checked instead of being sent the change.
+                "revision": revision["id"],
             }
             try:
                 publisher(space.id, scope, change, self.viewer.key)

@@ -239,12 +239,8 @@ class SpaceUpdateHub:
         return bool(self._by_space.get(space_id))
 
     def reconnect_space(self, space_id: str) -> None:
-        """Close every socket on *space_id* with 4409 so each re-subscribes and is re-checked.
-
-        Used when any access to the space changes, including through a group, and when a commit
-        on it cannot be pushed: the hub indexes sockets by user, so it cannot tell which ones a
-        change reaches. Any thread.
-        """
+        """Reconnect this space's current subscribers: close each with 4409, so it re-subscribes
+        and is re-checked. Any thread."""
         self._to_loop(self._close_space, space_id, CLOSE_MOVED, False)
 
     def reconnect_space_registered_before(self, space_id: str, before: float) -> None:

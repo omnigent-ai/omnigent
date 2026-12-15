@@ -481,6 +481,18 @@ describe("SpacePushHub", () => {
     expect(opened).toHaveLength(4);
     lastSocket().open();
     expect(lastSocket().subscribes().at(-1)).toMatchObject({ revision_id: "r2" });
+
+    // A close refusing r2 arrives after r4 joined, so a retry is scheduled; a stale r2 frame joins
+    // before it fires, so the retry connects nothing. A later r4 frame still connects.
+    hub.subscribe("app-1", { revisionId: "r4", hidden: false }, listenerLog().listener);
+    lastSocket().drop(4412, "r2");
+    hub.subscribe("app-1", { revisionId: "r2", hidden: false }, listenerLog().listener);
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(opened).toHaveLength(4);
+    hub.subscribe("app-1", { revisionId: "r4", hidden: false }, listenerLog().listener);
+    expect(opened).toHaveLength(5);
+    lastSocket().open();
+    expect(lastSocket().subscribes().at(-1)).toMatchObject({ revision_id: "r4" });
   });
 
   it("ends push on a revoked frame, passing a resync to the frames and reconnecting nothing", async () => {
