@@ -1742,9 +1742,10 @@ class _SessionsChatReplAdapter:
         # One approval prompt at a time: the terminal has a single approval
         # slot, and a second prompt would decline the one still open.
         self._elicitation_lock = asyncio.Lock()
-        # Id of the open prompt for this session's own ASK; a snapshot that no
-        # longer lists it settles it, since its resolved event was missed.
-        self._prompting_elicitation_id: str | None = None
+        # Approval handlers queued for or holding the prompt: elicitation id ->
+        # the session whose stream delivered it. That session's snapshot lists
+        # the prompt (its own or a descendant's) until it is resolved.
+        self._awaiting_elicitations: dict[str, str] = {}
         self._recover_task: asyncio.Task[None] | None = None
         self._recover_lock = asyncio.Lock()
         self._bind_lock = asyncio.Lock()
@@ -2900,26 +2901,27 @@ class _SessionsChatReplAdapter:
         """
         if self._session_id is None or self._on_event is None:
             return
-        # Open before the read, so the read lists it unless it was resolved.
-        prompting = self._prompting_elicitation_id
+        session_id = self._session_id
+        # Delivered on this session's stream before the read, so the read
+        # lists each one unless it was resolved.
+        awaiting = {e for e, sid in self._awaiting_elicitations.items() if sid == session_id}
         pending = await self._read_pending_elicitations(opened)
-        if pending is None:
+        if pending is None or self._session_id != session_id:
             return
-        if (
-            prompting is not None
-            and prompting == self._prompting_elicitation_id
-            and all(raw.get("elicitation_id") != prompting for raw in pending)
-        ):
-            # Resolved while the stream was down: settle the open prompt as
-            # its lost resolved event would, so later prompts aren't stuck
-            # behind it (a URL-mode prompt can't be answered here).
+        listed = {raw.get("elicitation_id") for raw in pending}
+        for elicitation_id in awaiting - listed:
+            if self._awaiting_elicitations.get(elicitation_id) != session_id:
+                continue
+            # Resolved while the stream was down: settle it as its lost
+            # resolved event would, so prompts behind it aren't stuck (a
+            # URL-mode prompt can't be answered here).
             from omnigent.server.schemas import ElicitationResolvedEvent
 
-            self._shown_elicitation_ids.discard(prompting)
-            self._resolved_elicitation_ids.add(prompting)
+            self._shown_elicitation_ids.discard(elicitation_id)
+            self._resolved_elicitation_ids.add(elicitation_id)
             self._on_event(
                 ElicitationResolvedEvent(
-                    type="response.elicitation_resolved", elicitation_id=prompting
+                    type="response.elicitation_resolved", elicitation_id=elicitation_id
                 )
             )
         self._show_pending_elicitations(pending)
@@ -3249,62 +3251,65 @@ class _SessionsChatReplAdapter:
         from omnigent_client._tool_handler import ElicitationRequestCtx
 
         elicitation_id = getattr(event, "elicitation_id", "")
-        # Wait for any open approval prompt to be answered first.
-        async with self._elicitation_lock:
-            if elicitation_id in self._resolved_elicitation_ids:
-                # Answered elsewhere while it waited its turn.
-                return
-            hook = self._hooks.on_elicitation_request
-            if hook is None:
-                action = "decline"
-            else:
-                ctx = ElicitationRequestCtx(
-                    elicitation_id=elicitation_id,
-                    message=getattr(event, "message", ""),
-                    requested_schema=getattr(event, "requested_schema", {}),
-                    mode=getattr(event, "mode", "form"),
-                    phase=getattr(event, "phase", ""),
-                    policy_name=getattr(event, "policy_name", ""),
-                    content_preview=getattr(event, "content_preview", ""),
-                    response_id=self._current_response_id or "",
-                    url=getattr(event, "url", None),
-                )
-                # A mirrored child prompt isn't in this session's snapshot.
-                if not getattr(event, "target_session_id", None):
-                    self._prompting_elicitation_id = elicitation_id or None
-                try:
-                    result = hook(ctx)
-                    if inspect.isawaitable(result):
-                        result = await result
-                    action = "accept" if result else "decline"
-                except Exception:  # noqa: BLE001
+        if elicitation_id and self._session_id is not None:
+            self._awaiting_elicitations[elicitation_id] = self._session_id
+        try:
+            # Wait for any open approval prompt to be answered first.
+            async with self._elicitation_lock:
+                if elicitation_id in self._resolved_elicitation_ids:
+                    # Answered elsewhere while it waited its turn.
+                    return
+                hook = self._hooks.on_elicitation_request
+                if hook is None:
                     action = "decline"
-                finally:
-                    self._prompting_elicitation_id = None
-            # Build the resolve payload. For accept with a requestedSchema,
-            # populate ``content`` from the schema so the MCP server receives
-            # the form data it expects. Simple schemas (boolean, enum) are
-            # auto-filled; complex schemas that require free-form user input
-            # fall back to decline with a message to use the web UI.
-            resolve_payload: dict[str, object] = {"action": action}
-            if action == "accept":
-                schema = getattr(event, "requested_schema", None) or {}
-                content = _build_elicitation_content_from_schema(schema)
-                if content is not None:
-                    resolve_payload["content"] = content
-                elif schema.get("properties"):
-                    # Never leave the elicitation unresolved: any failure
-                    # while prompting (or a user abort) declines, so the
-                    # agent turn doesn't hang waiting on a verdict that the
-                    # background task would otherwise never POST.
+                else:
+                    ctx = ElicitationRequestCtx(
+                        elicitation_id=elicitation_id,
+                        message=getattr(event, "message", ""),
+                        requested_schema=getattr(event, "requested_schema", {}),
+                        mode=getattr(event, "mode", "form"),
+                        phase=getattr(event, "phase", ""),
+                        policy_name=getattr(event, "policy_name", ""),
+                        content_preview=getattr(event, "content_preview", ""),
+                        response_id=self._current_response_id or "",
+                        url=getattr(event, "url", None),
+                    )
                     try:
-                        prompted = await self._prompt_schema_fields(schema)
+                        result = hook(ctx)
+                        if inspect.isawaitable(result):
+                            result = await result
+                        action = "accept" if result else "decline"
                     except Exception:  # noqa: BLE001
-                        prompted = None
-                    if prompted is not None:
-                        resolve_payload["content"] = prompted
-                    else:
-                        resolve_payload["action"] = "decline"
+                        action = "decline"
+                # Build the resolve payload. For accept with a requestedSchema,
+                # populate ``content`` from the schema so the MCP server receives
+                # the form data it expects. Simple schemas (boolean, enum) are
+                # auto-filled; complex schemas that require free-form user input
+                # fall back to decline with a message to use the web UI.
+                resolve_payload: dict[str, object] = {"action": action}
+                if action == "accept":
+                    schema = getattr(event, "requested_schema", None) or {}
+                    content = _build_elicitation_content_from_schema(schema)
+                    if content is not None:
+                        resolve_payload["content"] = content
+                    elif schema.get("properties"):
+                        # Never leave the elicitation unresolved: any failure
+                        # while prompting (or a user abort) declines, so the
+                        # agent turn doesn't hang waiting on a verdict that the
+                        # background task would otherwise never POST.
+                        try:
+                            prompted = await self._prompt_schema_fields(schema)
+                        except Exception:  # noqa: BLE001
+                            prompted = None
+                        if prompted is not None:
+                            resolve_payload["content"] = prompted
+                        else:
+                            resolve_payload["action"] = "decline"
+        finally:
+            self._awaiting_elicitations.pop(elicitation_id, None)
+        if elicitation_id in self._resolved_elicitation_ids:
+            # Settled elsewhere while it was open; there is no verdict to send.
+            return
 
         # URL-based elicitation: deliver the verdict to the elicitation's
         # dedicated resolve URL rather than as an in-band ``approval`` event.

@@ -259,15 +259,13 @@ async def test_approval_answered_elsewhere_while_queued_is_not_shown() -> None:
     assert [c.args[1] for c in resolve.await_args_list] == ["elic_a", "elic_c"]
 
 
-async def test_url_approval_resolved_in_the_gap_does_not_block_the_next() -> None:
-    # A URL-mode prompt can't be answered here; its resolved event was lost
-    # with the stream, so only the reconnect's snapshot can release it.
+def _with_real_prompt(
+    get: AsyncMock,
+) -> tuple[repl_mod._SessionsChatReplAdapter, repl_mod._ApprovalState, AsyncMock, list[Any]]:
+    """An adapter on ``conv_1`` with the real prompt hook, routing events as run_repl does."""
     state = repl_mod._ApprovalState()
     fmt = SimpleNamespace(warning="yellow", muted="dim", accent="cyan")
     hook = repl_mod._make_elicitation_prompt(Mock(), fmt, state, server_url="http://srv")
-    url_a = _elicitation("elic_a")
-    url_a["params"] |= {"mode": "url", "url": "/oauth/authorize"}
-    get = AsyncMock(return_value=_snapshot("elic_a"))
     adapter = _adapter(Mock(), get)
     adapter._hooks = StreamHooks(on_elicitation_request=hook)
     resolve = AsyncMock(return_value=None)
@@ -275,7 +273,6 @@ async def test_url_approval_resolved_in_the_gap_does_not_block_the_next() -> Non
     tasks: list[asyncio.Task[None]] = []
 
     def on_event(ev: object) -> None:
-        # As run_repl routes them.
         if isinstance(ev, ElicitationResolvedEvent):
             state.resolve_elsewhere(ev.elicitation_id, ev.action)
         elif isinstance(ev, ElicitationRequestEvent):
@@ -283,7 +280,27 @@ async def test_url_approval_resolved_in_the_gap_does_not_block_the_next() -> Non
             tasks.append(asyncio.create_task(adapter._handle_elicitation("conv_1", sdk_event)))
 
     adapter._on_event = on_event
-    adapter._show_pending_elicitations([url_a])
+    return adapter, state, resolve, tasks
+
+
+def _url_elicitation(elicitation_id: str, target_session_id: str | None = None) -> dict[str, Any]:
+    raw = _elicitation(elicitation_id)
+    raw["params"] |= {"mode": "url", "url": "/oauth/authorize"}
+    if target_session_id is not None:
+        raw["params"]["target_session_id"] = target_session_id
+    return raw
+
+
+@pytest.mark.parametrize("target", [None, "conv_child"], ids=["own", "mirrored-child"])
+async def test_url_approval_resolved_in_the_gap_does_not_block_the_next(
+    target: str | None,
+) -> None:
+    # A URL-mode prompt can't be answered here; its resolved event was lost
+    # with the stream, so only the reconnect's snapshot can release it. A
+    # child's prompt mirrored onto this stream is in this session's snapshot too.
+    get = AsyncMock(return_value=_snapshot("elic_a"))
+    adapter, state, resolve, tasks = _with_real_prompt(get)
+    adapter._show_pending_elicitations([_url_elicitation("elic_a", target)])
     await poll_until_async(lambda: state._current_elicitation_id == "elic_a")
 
     # A failed read, an older server's snapshot without the field, or one
@@ -306,7 +323,44 @@ async def test_url_approval_resolved_in_the_gap_does_not_block_the_next() -> Non
     state.resolve_verdict(repl_mod._ApprovalVerdict.APPROVE_ONCE)
     await asyncio.gather(*tasks)
 
-    assert resolve.await_args.args[1:] == ("elic_b", {"action": "accept"})
+    # No verdict is sent for A, which was settled elsewhere.
+    assert [c.args[1:] for c in resolve.await_args_list] == [("elic_b", {"action": "accept"})]
+
+
+async def test_viewing_another_session_neither_settles_nor_answers_an_open_prompt() -> None:
+    get = AsyncMock(return_value=_snapshot("elic_a"))
+    adapter, state, resolve, tasks = _with_real_prompt(get)
+    adapter._show_pending_elicitations([_elicitation("elic_a")])
+    await poll_until_async(lambda: state._current_elicitation_id == "elic_a")
+
+    # Viewing a child: its snapshot doesn't cover the parent's prompt.
+    adapter._session_id = "conv_child"
+    get.return_value = _snapshot()
+    await adapter.show_pending_elicitations()
+
+    assert state._current_elicitation_id == "elic_a"
+    resolve.assert_not_awaited()
+    state.resolve_verdict(repl_mod._ApprovalVerdict.APPROVE_ONCE)
+    await asyncio.gather(*tasks)
+    assert [c.args[1:] for c in resolve.await_args_list] == [("elic_a", {"action": "accept"})]
+
+
+async def test_queued_approval_resolved_in_the_gap_is_not_shown() -> None:
+    # A is open, URL prompt B waits behind it; B is resolved elsewhere while
+    # the stream is down, so only the reconnect's snapshot says so.
+    get = AsyncMock()
+    adapter, state, resolve, tasks = _with_real_prompt(get)
+    adapter._show_pending_elicitations([_elicitation("elic_a"), _url_elicitation("elic_b")])
+    await poll_until_async(lambda: state._current_elicitation_id == "elic_a" and len(tasks) == 2)
+
+    get.return_value = _snapshot("elic_a", "elic_c")
+    await adapter.show_pending_elicitations()
+    state.resolve_verdict(repl_mod._ApprovalVerdict.APPROVE_ONCE)
+    await poll_until_async(lambda: state._current_elicitation_id == "elic_c")
+    state.resolve_verdict(repl_mod._ApprovalVerdict.APPROVE_ONCE)
+    await asyncio.gather(*tasks)
+
+    assert [c.args[1] for c in resolve.await_args_list] == ["elic_a", "elic_c"]
 
 
 def test_session_snapshot_exposes_pending_elicitations() -> None:
