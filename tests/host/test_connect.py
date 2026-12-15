@@ -6878,6 +6878,7 @@ def test_build_runner_env_allowlists_host_env_and_strips_secrets(tmp_path: Path)
         "SOME_RANDOM_VAR": "x",
         "OMNIGENT_CLAUDE_SDK_NO_SANDBOX": "1",
         "OMNIGENT_CLAUDE_CONFIG_EDIT_GUARD_ENABLED": "0",
+        "OMNIGENT_GOOSE_APPROVAL_GUARD": "0",
         "OMNIGENT_CLAUDE_CODE_ENTRYPOINT": "gateway-client",
         "KUBECONFIG": "/home/alice/.kube/config",
         "SSH_AUTH_SOCK": "/private/tmp/com.apple.launchd.7Qk/Listeners",
@@ -6942,6 +6943,7 @@ def test_build_runner_env_allowlists_host_env_and_strips_secrets(tmp_path: Path)
     # ``OMNIGENT_RUNNER_ENV_PASSTHROUGH=OMNIGENT_CLAUDE_SDK_NO_SANDBOX``.
     assert env["OMNIGENT_CLAUDE_SDK_NO_SANDBOX"] == "1"
     assert env["OMNIGENT_CLAUDE_CONFIG_EDIT_GUARD_ENABLED"] == "0"
+    assert env["OMNIGENT_GOOSE_APPROVAL_GUARD"] == "0"
     # The claude-sdk harness sends this as the Claude CLI entrypoint.
     assert env["OMNIGENT_CLAUDE_CODE_ENTRYPOINT"] == "gateway-client"
     # The executor must read the same MCP sign-in status file the host lists.
