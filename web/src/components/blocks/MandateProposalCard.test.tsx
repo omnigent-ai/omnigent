@@ -10,6 +10,9 @@ import { LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ } from "@/lib/permissionsApi";
 import type { RenderItem } from "@/lib/renderItems";
 import { BlockRenderer } from "./BlockRenderer";
 
+const copyTextMock = vi.hoisted(() => vi.fn(async (_text: string) => undefined));
+vi.mock("@/lib/clipboard", () => ({ copyText: copyTextMock }));
+
 // A Factory Lead's reply points to its proposal with a fenced block, against a fake server.
 const PROJECT_ID = "0123456789abcdef0123456789abcdef";
 const PROJECT = `/v1/projects/${PROJECT_ID}`;
@@ -261,6 +264,16 @@ describe("the mandate proposal card", () => {
     expect(within(card()).getByRole("region", { name: "Proposed mandate" })).toBeVisible();
   });
 
+  it("shows no lost-edit note after saving an edit itself", async () => {
+    serve();
+    renderTranscript([proposalReply()]);
+    await statusOf("Waiting for review");
+    fireEvent.click(within(card()).getByRole("button", { name: "Edit" }));
+    fireEvent.click(within(card()).getByRole("button", { name: "Save as mandate" }));
+    await statusOf("Accepted");
+    expect(within(card()).queryByRole("status")).toBeNull();
+  });
+
   it("saves an edit as the mandate in one accept, and points to the saved version", async () => {
     const server = serve();
     renderTranscript([proposalReply()]);
@@ -332,11 +345,14 @@ describe("the mandate proposal card", () => {
     expect(within(card()).getByRole("button", { name: "Accept" })).toBeVisible();
   });
 
-  it("closes an edit, with no Save, once a newer proposal replaces it", async () => {
+  it("closes an edit once a newer proposal replaces it, and keeps the draft to copy", async () => {
     const server = serve();
     const { client } = renderTranscript([proposalReply()]);
     await statusOf("Waiting for review");
     fireEvent.click(within(card()).getByRole("button", { name: "Edit" }));
+    fireEvent.change(within(card()).getByRole("textbox", { name: "Edited mandate" }), {
+      target: { value: "## Goals\nShip twice a day." },
+    });
     server.proposals.push({
       id: NEWER,
       text: "## Goals\nShip hourly.",
@@ -349,6 +365,12 @@ describe("the mandate proposal card", () => {
     await statusOf("Replaced by a newer proposal");
     expect(within(card()).queryByRole("textbox", { name: "Edited mandate" })).toBeNull();
     expect(within(card()).queryByRole("button", { name: "Save as mandate" })).toBeNull();
+    expect(within(card()).getByRole("status")).toHaveTextContent(
+      "A newer proposal replaced this one while you were editing. Your edits weren’t saved.",
+    );
+    fireEvent.click(within(card()).getByRole("button", { name: "Copy your edits" }));
+    expect(await within(card()).findByRole("button", { name: "Copied" })).toBeVisible();
+    expect(copyTextMock).toHaveBeenCalledWith("## Goals\nShip twice a day.");
   });
 
   it("stays accepted when a list read from before the accept lands after it", async () => {
@@ -391,6 +413,9 @@ describe("the mandate proposal card", () => {
     );
     await statusOf("Dismissed");
     expect(within(card()).queryByRole("textbox", { name: "Edited mandate" })).toBeNull();
+    expect(within(card()).getByRole("status")).toHaveTextContent(
+      "This proposal was resolved elsewhere while you were editing.",
+    );
   });
 
   it("lets the owner accept whatever their level reads", async () => {

@@ -4,7 +4,7 @@
 
 import { type ReactNode, useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ChevronRightIcon, ScrollTextIcon } from "lucide-react";
+import { CheckIcon, ChevronRightIcon, CopyIcon, ScrollTextIcon } from "lucide-react";
 import { FenceCardContext } from "@/components/ai-elements/message";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
@@ -22,6 +22,7 @@ import {
   type MandateProposalState,
   type MandateProposalStatus,
 } from "@/lib/factoryApi";
+import { copyText } from "@/lib/clipboard";
 import { countHiddenCharacters } from "@/lib/hiddenCharacters";
 import { isRetryableRequestError } from "@/lib/queryRetry";
 import { ApiError } from "@/lib/sessionsApi";
@@ -29,6 +30,7 @@ import { Link } from "@/lib/routing";
 import { cn } from "@/lib/utils";
 import { teamAccess } from "@/projectHome/FactoryTeamDialog";
 import { projectHomePath } from "@/projectHome/projectHomeNavigation";
+import { useCopyFeedback } from "@/pullRequestCommitHistory/useCopyFeedback";
 import { TextLineDiff } from "@/projectHome/TextLineDiff";
 import { MANDATE_PREVIEW_CLASS, mandateTooLarge, sameMandate } from "@/projectHome/mandateText";
 import { FilePathAwareMessageResponse } from "./ChatMarkdown";
@@ -136,6 +138,13 @@ export function MandateProposalCard({
   // Only a waiting proposal takes an edit: one replaced or resolved mid-edit closes it.
   const editing = editingOpen && cardState === "pending";
   const [draft, setDraft] = useState("");
+  // An edit closed that way keeps its draft to copy, so nothing typed is lost.
+  const [lostDraft, setLostDraft] = useState<{ text: string; replaced: boolean } | null>(null);
+  if (editingOpen && cardState !== null && cardState !== "pending") {
+    setEditing(false);
+    setLostDraft({ text: draft, replaced: cardState === "replaced" });
+  }
+  const draftCopy = useCopyFeedback();
 
   const settle = async (next: MandateProposalState, proposed: string) => {
     if (tracked === null) return;
@@ -277,6 +286,32 @@ export function MandateProposalCard({
             )}
           </CollapsibleContent>
         </Collapsible>
+      )}
+      {lostDraft !== null && (
+        <div role="status" className="flex flex-wrap items-center gap-x-2 gap-y-1 text-sm">
+          <span className="text-muted-foreground">
+            {lostDraft.replaced
+              ? "A newer proposal replaced this one while you were editing. Your edits weren’t saved."
+              : "This proposal was resolved elsewhere while you were editing. Your edits weren’t saved."}
+          </span>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            onClick={() => draftCopy.copy(() => copyText(lostDraft.text))}
+          >
+            {draftCopy.stateOf() === "copied" ? (
+              <CheckIcon aria-hidden />
+            ) : (
+              <CopyIcon aria-hidden />
+            )}
+            {draftCopy.stateOf() === "copied"
+              ? "Copied"
+              : draftCopy.stateOf() === "failed"
+                ? "Couldn’t copy"
+                : "Copy your edits"}
+          </Button>
+        </div>
       )}
       {editing && tooLarge && (
         <p className="text-sm text-destructive">Too long for a mandate. Shorten it to save.</p>
