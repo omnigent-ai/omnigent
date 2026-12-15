@@ -1282,3 +1282,48 @@ def test_workspace_and_grant_reject_unresolved_components(tmp_path: Path) -> Non
     with pytest.raises(ValueError, match="outside its working directory"):
         _resolve_grant(workspace, "./docs/document.txt")
     assert _resolve_grant(workspace, "./readme.txt") == workspace / "readme.txt"
+
+
+def test_file_readers_refuse_unresolved_components(tmp_path: Path) -> None:
+    from omnigent.inner.loader import _read_contained_file as loader_read
+    from omnigent.spec.parser import _read_contained_file as parser_read
+    from omnigent.tools.builtins.read_skill_file import _read_file_safely
+    from omnigent.tools.builtins.upload_file import safe_resolve
+
+    _, workspace = _workspace_with_unresolved_symlink(tmp_path)
+    with pytest.raises(ValueError, match="resolves through a symlink loop"):
+        safe_resolve("docs/document.txt", workspace)
+    assert safe_resolve("readme.txt", workspace) == workspace / "readme.txt"
+    assert _read_file_safely(workspace, "docs/document.txt") == (
+        "Error: path resolves through a symlink loop"
+    )
+    assert _read_file_safely(workspace, "readme.txt") == "readme"
+    for read in (loader_read, parser_read):
+        assert read(workspace, "docs/document.txt") is None
+        assert read(workspace, "readme.txt") == "readme"
+
+
+@pytest.mark.parametrize("use_alias", [False, True], ids=["workspace", "symlinked_alias"])
+def test_file_readers_accept_resolved_symlinks(tmp_path: Path, use_alias: bool) -> None:
+    from omnigent.inner.loader import _read_contained_file as loader_read
+    from omnigent.spec.parser import _read_contained_file as parser_read
+    from omnigent.tools.builtins.read_skill_file import _read_file_safely
+    from omnigent.tools.builtins.upload_file import safe_resolve
+
+    workspace = tmp_path / "project"
+    (workspace / "guides").mkdir(parents=True)
+    (workspace / "readme.txt").write_text("readme")
+    (workspace / "guides" / "setup.txt").write_text("setup")
+    (workspace / "file-link").symlink_to("readme.txt")
+    (workspace / "docs").symlink_to("guides")
+    alias = tmp_path / "alias"
+    alias.symlink_to(workspace)
+    root = alias if use_alias else workspace
+    for name, target, content in (
+        ("file-link", workspace / "readme.txt", "readme"),
+        ("docs/setup.txt", workspace / "guides" / "setup.txt", "setup"),
+    ):
+        assert safe_resolve(name, root) == target
+        assert _read_file_safely(root, name) == content
+        assert parser_read(root, name) == content
+        assert loader_read(root, name) == content
