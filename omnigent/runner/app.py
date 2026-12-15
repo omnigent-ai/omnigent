@@ -7804,6 +7804,14 @@ def create_runner_app(
                 )
                 return lifecycle_event
 
+            if (
+                _session_harness_name(conv_id) == "antigravity-native"
+                and conv_id in _interrupted_sessions
+            ):
+                # A Stop the runner took before agy got the message keeps it from being typed.
+                if _owns_live_turn():
+                    _on_proxy_stream_end(conv_id, cancelled=True)
+                return
             acceptance_request = (
                 _subagent_work.begin_subagent_child_acceptance(conv_id)
                 if _session_harness_name(conv_id) == _CODEX_NATIVE_HARNESS

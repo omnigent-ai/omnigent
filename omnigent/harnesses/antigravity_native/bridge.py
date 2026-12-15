@@ -2753,7 +2753,12 @@ def _raise_if_agy_trust_prompt(
 
 
 def _wait_for_agy_prompt_ready(
-    bridge_dir: Path, socket_path: str, tmux_target: str, *, timeout_s: float
+    bridge_dir: Path,
+    socket_path: str,
+    tmux_target: str,
+    *,
+    timeout_s: float,
+    stop: threading.Event | None = None,
 ) -> None:
     """
     Best-effort wait until agy's input box is mounted.
@@ -2772,11 +2777,12 @@ def _wait_for_agy_prompt_ready(
     :param socket_path: tmux server socket path.
     :param tmux_target: tmux pane target.
     :param timeout_s: Maximum seconds to wait for a footer to render.
+    :param stop: Set when the turn is interrupted, which ends the wait at once.
     :returns: None.
     :raises RuntimeError: When agy is waiting on its workspace-trust menu.
     """
     deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
+    while time.monotonic() < deadline and not (stop is not None and stop.is_set()):
         pane = _capture_pane(socket_path, tmux_target)
         if pane is None:
             time.sleep(_TMUX_POLL_INTERVAL_S)
@@ -2836,6 +2842,7 @@ def _submit_and_verify(
     draft_seen: bool = False,
     extra_needles: tuple[str, ...] = (),
     pasted: str = "",
+    stop: threading.Event | None = None,
 ) -> None:
     """
     Submit the pasted draft (Enter idle, Alt+M mid-turn), verifying by composer state.
@@ -2866,8 +2873,11 @@ def _submit_and_verify(
     :param socket_path: tmux server socket path.
     :param tmux_target: tmux pane target.
     :param pasted: First line of the pasted message, see :func:`_agy_prompt_row_at`.
+    :param stop: Set when the turn is interrupted; checked before each submit key.
     :returns: None.
     :raises AgyMessageNotSentError: When delivery stops before the first submit key.
+    :raises AgyDeliveryStoppedError: When *stop* is set before the first submit key.
+    :raises AgyDeliveryStoppedAfterSubmitError: When *stop* is set before a later one.
     :raises RuntimeError: When agy's trust menu or another screen without its input box
         is up or the pane cannot be read before a key, the agy TUI exits mid-submit, or
         the visible draft remains in the composer after :data:`_MAX_SUBMIT_ATTEMPTS`
@@ -2904,6 +2914,7 @@ def _submit_and_verify(
                 "agy never showed the pasted message in its input box, so it was not sent; "
                 "check the Terminal, clear agy's input box, then resend"
             )
+        _raise_if_stopped(stop)
     # Mid-turn steer: send the draft into the running turn with Alt+M (see the docstring).
     if running:
         _type_first_submit_key(bridge_dir, socket_path, tmux_target, _AGY_STEER_KEY)
@@ -2918,6 +2929,7 @@ def _submit_and_verify(
         ):
             return
         # An agy build without Alt+M leaves the draft in place; Enter at least queues it.
+        _raise_if_stopped(stop, submitted=True)
         pane = _pane_before_typing(
             bridge_dir,
             socket_path,
@@ -2946,6 +2958,7 @@ def _submit_and_verify(
                 "restart the session"
             )
         if attempt:
+            _raise_if_stopped(stop, submitted=True)
             pane = _pane_before_typing(
                 bridge_dir,
                 socket_path,
@@ -3049,8 +3062,9 @@ def _paste_and_submit(
     :param socket_path: tmux server socket path.
     :param tmux_target: tmux pane target.
     :param content: User text to deliver. Must be non-empty.
-    :param stop: Set when the turn is interrupted; checked before the paste and the
-        submit. A stop after the paste leaves the draft in agy's input box.
+    :param stop: Set when the turn is interrupted; checked before the paste, while it
+        renders, and before each submit key. A stop after the paste leaves the draft in
+        agy's input box.
     :returns: None.
     :raises AgyMessageNotSentError: When delivery stops before the submit key.
     :raises AgyDeliveryStoppedError: When *stop* is set before the submit.
@@ -3060,8 +3074,7 @@ def _paste_and_submit(
     """
     with _before_submit():
         _raise_if_stopped(stop)
-        draft = _paste_draft(bridge_dir, socket_path, tmux_target, content=content)
-        _raise_if_stopped(stop)
+        draft = _paste_draft(bridge_dir, socket_path, tmux_target, content=content, stop=stop)
     _submit_and_verify(
         bridge_dir,
         socket_path,
@@ -3071,6 +3084,7 @@ def _paste_and_submit(
         draft_seen=draft.draft_seen,
         extra_needles=draft.extra_needles,
         pasted=draft.pasted,
+        stop=stop,
     )
 
 
@@ -3198,6 +3212,7 @@ def _paste_draft(
     tmux_target: str,
     *,
     content: str,
+    stop: threading.Event | None = None,
 ) -> _PastedDraft:
     """
     Paste *content* into agy's empty input box through a tmux buffer, without submitting it.
@@ -3206,8 +3221,10 @@ def _paste_draft(
     :param socket_path: tmux server socket path.
     :param tmux_target: tmux pane target.
     :param content: User text to paste. Must be non-empty.
+    :param stop: Set when the turn is interrupted; checked while the paste renders.
     :returns: The pasted draft.
     :raises AgyMessageNotSentError: When agy's input box still holds an earlier draft.
+    :raises AgyDeliveryStoppedError: When *stop* is set while the paste renders.
     :raises RuntimeError: When the pane cannot be read, shows agy's workspace-trust
         menu or no composer, a tmux command fails, or the pasted draft never renders.
     """
@@ -3261,6 +3278,7 @@ def _paste_draft(
     last_commit_pane = ""
     commit_deadline = time.monotonic() + _PASTE_COMMIT_TIMEOUT_S
     while time.monotonic() < commit_deadline:
+        _raise_if_stopped(stop)
         commit_pane = _capture_pane(socket_path, tmux_target)
         last_commit_pane = commit_pane or last_commit_pane
         if commit_pane is not None and _draft_in_input_region(
@@ -3320,8 +3338,9 @@ def inject_user_message_via_tui(
         (``tmux.json`` advertised, then the input box mounted) so the worst case
         is one ``timeout_s``, not two stacked. Does NOT cover the
         account-verification re-delivery budget.
-    :param stop: Set when the turn is interrupted; checked before each paste, each
-        submit, and each re-delivery, so a pending stop keeps the message unsent.
+    :param stop: Set when the turn is interrupted; checked while waiting for agy's input
+        box, before each paste, each submit key, and each re-delivery, so a pending stop
+        keeps the message unsent.
     :returns: None.
     :raises AgyMessageNotSentError: When delivery stops before any submit key reached
         agy, e.g. on its workspace-trust menu, so agy cannot have recorded the message.
@@ -3355,6 +3374,7 @@ def inject_user_message_via_tui(
             socket_path,
             tmux_target,
             timeout_s=max(0.0, deadline - time.monotonic()),
+            stop=stop,
         )
     # Deliver, then re-deliver for as long as agy keeps answering with its
     # account-verification notice (see ``_account_verification_rejected``). The
@@ -3384,7 +3404,7 @@ def inject_user_message_via_tui(
             "agy rejected the turn while verifying the account; re-delivering in %.0fs",
             _VERIFY_RETRY_INTERVAL_S,
         )
-        time.sleep(_VERIFY_RETRY_INTERVAL_S)
+        (stop or threading.Event()).wait(_VERIFY_RETRY_INTERVAL_S)
 
 
 def send_interaction_keys_via_tui(
