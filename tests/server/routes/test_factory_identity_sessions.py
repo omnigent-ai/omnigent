@@ -4407,8 +4407,10 @@ async def test_unfiled_creator_permission_inheritance_reuses_resolved_lineage(
     worker = conversations.get_conversation(created.json()["id"])
     assert worker is not None
     assert worker.terminal_launch_args == expected_args
-    # Ownership and snapshot checks remain; inheritance reuses the scoped lineage.
-    assert len(ancestor_reads) == 23, ancestor_reads
+    # Ownership and snapshot checks remain; inheritance reuses the scoped lineage. One
+    # read is the launcher's root, for an automation's policies: a server with an
+    # automation store already reads it to share the launch, and this one has none.
+    assert len(ancestor_reads) == 24, ancestor_reads
 
 
 @pytest.mark.parametrize("native", [False, True])
