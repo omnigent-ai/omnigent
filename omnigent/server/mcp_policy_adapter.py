@@ -129,7 +129,9 @@ class McpPolicyAdapter:
             self.conversation_store,
             ancestry=ancestry,
         )
-        conv = await asyncio.to_thread(self.conversation_store.get_conversation, session_id)
+        conv = ancestry.get(session_id)
+        if conv is None:
+            conv = await asyncio.to_thread(self.conversation_store.get_conversation, session_id)
         if conv is None or conv.archived:
             raise HTTPException(404, "MCP session is unavailable")
         if service_id == FACTORY_MCP_SERVICE:
