@@ -97,6 +97,8 @@ _READ_CHUNK_BYTES = 64 * 1024
 _MAXIMUM_EXPANDED_DIRECTORIES = 1000
 # Paths per `numstat` call, by total length.
 _ARGUMENT_BATCH_BYTES = 64 * 1024
+# Directory names one expanding ``ls-files`` may carry, by total length.
+_MAXIMUM_EXPANDED_BYTES = _ARGUMENT_BATCH_BYTES
 _MODE_SYMLINK = 0o120000
 _MODE_SUBMODULE = 0o160000
 _STATUS_BY_LETTER = {
@@ -932,7 +934,8 @@ async def _untracked_names(repository: GitRepository, deadline: Deadline) -> byt
         ],
         deadline=deadline,
         stdout_bytes=LISTING_OUTPUT_BYTES,
-        # Read the index's cache as it is; --no-optional-locks keeps it unwritten.
+        # Read the index's cache as it is; run's --no-optional-locks and the fixed
+        # GIT_OPTIONAL_LOCKS=0 keep it unwritten.
         configuration=("core.untrackedCache=keep",),
     )
     prefix = os.fsencode(repository.prefix)
@@ -953,7 +956,13 @@ async def _untracked_names(repository: GitRepository, deadline: Deadline) -> byt
             directories.append(name)
     if not directories and not workspace_is_new:
         return b"".join(name + b"\0" for name in names)
-    if workspace_is_new or len(directories) > _MAXIMUM_EXPANDED_DIRECTORIES:
+    if (
+        workspace_is_new
+        or len(directories) > _MAXIMUM_EXPANDED_DIRECTORIES
+        or sum(len(directory) + 1 for directory in directories) > _MAXIMUM_EXPANDED_BYTES
+        # Such a name stays off the command line; the workspace listing counts it.
+        or not all(_is_utf8(directory) for directory in directories)
+    ):
         pathspecs = ["."]
         names = []
     else:

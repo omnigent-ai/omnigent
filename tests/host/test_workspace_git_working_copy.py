@@ -571,15 +571,35 @@ async def test_untracked_files_come_from_gits_untracked_cache(
     assert _untracked_cache_was_read(trace)
 
 
-@pytest.mark.parametrize("expansion_cap", [1000, 1])
+def _others_pathspecs(trace: Path) -> list[list[str]]:
+    """The pathspecs of each traced ``ls-files --others`` child."""
+    events = [json.loads(line) for line in trace.read_text().splitlines() if line.strip()]
+    return [
+        event["argv"][event["argv"].index("--") + 1 :]
+        for event in events
+        if event["event"] == "start" and "--others" in event["argv"]
+    ]
+
+
+@pytest.mark.parametrize(
+    ("expansion_cap", "byte_budget", "named"),
+    [(1000, 64 * 1024, True), (1, 64 * 1024, False), (1000, 8, False)],
+    ids=["named", "past-the-count", "past-the-bytes"],
+)
 @pytest.mark.parametrize("below_top", [False, True], ids=["top", "subdirectory"])
 async def test_new_directories_list_each_untracked_file(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, expansion_cap: int, below_top: bool
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    expansion_cap: int,
+    byte_budget: int,
+    named: bool,
+    below_top: bool,
 ) -> None:
     """Files in brand-new directories are listed one by one, wherever the workspace is.
 
     git's default untracked mode reports such a directory once, as ``dir/``; the
-    listing expands it, or past the cap lists the whole workspace's untracked files.
+    listing names those directories to ``ls-files``, or, past the count or the
+    argument bytes, lists the whole workspace's untracked files.
     """
     root = _repository(tmp_path / "repo")
     workspace = root / "w s" if below_top else root
@@ -595,9 +615,10 @@ async def test_new_directories_list_each_untracked_file(
     _write(workspace / "star*" / "wild.txt", "wild\n")
     if below_top:
         _write(root / "elsewhere" / "skip.txt", "outside the workspace\n")
-    monkeypatch.setattr(
-        working_copy, "_MAXIMUM_EXPANDED_DIRECTORIES", expansion_cap, raising=False
-    )
+    monkeypatch.setattr(working_copy, "_MAXIMUM_EXPANDED_DIRECTORIES", expansion_cap)
+    monkeypatch.setattr(working_copy, "_MAXIMUM_EXPANDED_BYTES", byte_budget, raising=False)
+    trace = tmp_path / "trace.jsonl"
+    monkeypatch.setitem(runner.test_environment, "GIT_TRACE2_EVENT", str(trace))
 
     response = await _changes(workspace)
 
@@ -611,6 +632,32 @@ async def test_new_directories_list_each_untracked_file(
         "top.txt",
     ]
     assert all(entry.status == CHANGE_STATUS_ADDED for entry in response.files)
+    # Naming the directories is what saves the whole-workspace walk.
+    expected = [":(glob)x/", "new dir/", "other/", "star*/"] if named else ["."]
+    assert [sorted(pathspecs) for pathspecs in _others_pathspecs(trace)] == [expected]
+
+
+async def test_a_new_directory_whose_name_is_not_utf8_is_counted_not_listed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its name never goes on a command line; the workspace listing counts it, as before."""
+    root = _repository(tmp_path / "repo")
+    try:
+        bad = root / os.fsdecode(b"bad-\xff")
+        bad.mkdir()
+    except OSError:
+        pytest.skip("this filesystem refuses names that aren't UTF-8")
+    (bad / "a.txt").write_text("x\n")
+    _write(root / "new" / "good.txt", "x\n")
+    trace = tmp_path / "trace.jsonl"
+    monkeypatch.setitem(runner.test_environment, "GIT_TRACE2_EVENT", str(trace))
+
+    response = await _changes(root)
+
+    assert _unavailable_problem(response) is None
+    assert _paths(response) == ["new/good.txt"]
+    assert response.unrepresentable_names == 1
+    assert _others_pathspecs(trace) == [["."]]
 
 
 @pytest.mark.parametrize("workspace_name", ["newproj", "newa/newb"])
