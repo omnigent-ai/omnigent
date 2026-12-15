@@ -612,11 +612,20 @@ class _RecordingServerClient(NullServerClient):
 
     def __init__(self) -> None:
         self.posts: list[tuple[str, dict[str, Any]]] = []
+        self.refused_notice_id: str | None = None
 
     async def post(self, url: str, **kwargs: Any) -> NullServerClient._Response:
         """Record the POST, then answer it like :class:`NullServerClient`."""
         body = kwargs.get("json")
         if isinstance(body, dict):
+            data = body.get("data", {})
+            if (
+                body.get("type") == "external_conversation_item"
+                and data.get("item_type") == "error"
+                and self.refused_notice_id is None
+            ):
+                self.refused_notice_id = data["source_id"]
+                httpx.Response(503, request=httpx.Request("POST", url)).raise_for_status()
             self.posts.append((url, body))
         return await super().post(url, **kwargs)
 
@@ -674,6 +683,11 @@ async def test_unconfirmed_steer_leaves_a_notice_in_the_transcript(unconfirmed: 
         assert notices() == []
         return
     [notice] = notices()
+    assert server_client.refused_notice_id
+    assert any(
+        body.get("data", {}).get("source_id") == server_client.refused_notice_id
+        for _, body in server_client.posts
+    )
     assert notice["code"] == "native_steer_delivery_unconfirmed"
     assert notice["remediation"] == (
         "Check the native terminal for the message before sending it again."

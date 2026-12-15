@@ -254,6 +254,7 @@ from omnigent.session_event_batch import MAX_SESSION_EVENT_REQUEST_BYTES
 from omnigent.spec.skill_sources import resolve_session_skills
 from omnigent.spec.types import AgentSpec, LocalToolInfo, SkillSpec
 from omnigent.util.dedicated_executor import DedicatedExecutor
+from omnigent.util.http_retry import clearly_unaccepted, retry_unaccepted
 from omnigent.util.json_types import JsonObject as _JsonObject
 
 _logger = logging.getLogger(__name__)
@@ -4652,17 +4653,33 @@ def create_runner_app(
 
     async def _post_unconfirmed_steer_notice(conv_id: str) -> None:
         """Append the notice for a steer the harness may not have taken to the transcript."""
-        try:
+        # The server deduplicates external items by source_id across attempts.
+        source_id = f"unconfirmed-steer:{uuid.uuid4().hex}"
+
+        async def send(timeout: float) -> None:
             resp = await server_client.post(
                 f"/v1/sessions/{conv_id}/events",
                 json={
                     "type": "external_conversation_item",
-                    "data": {"item_type": "error", "item_data": dict(_UNCONFIRMED_STEER_NOTICE)},
+                    "data": {
+                        "source_id": source_id,
+                        "item_type": "error",
+                        "item_data": dict(_UNCONFIRMED_STEER_NOTICE),
+                    },
                 },
-                timeout=10.0,
+                timeout=timeout,
             )
             resp.raise_for_status()
-        except (httpx.HTTPError, RuntimeError):
+
+        def retryable(error: httpx.HTTPError) -> bool:
+            return clearly_unaccepted(error) or (
+                isinstance(error, httpx.HTTPStatusError)
+                and error.response.status_code in (429, 502, 503, 504)
+            )
+
+        try:
+            await retry_unaccepted(send, budget=10.0, retryable=retryable)
+        except (httpx.HTTPError, RuntimeError, TimeoutError):
             _logger.warning(
                 "Failed to post the unconfirmed-steer notice for %s",
                 conv_id,
