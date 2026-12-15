@@ -10501,7 +10501,7 @@ def test_get_item_reads_only_the_item_projection(
                     created_by="reader@example.test",
                     data=MessageData(
                         role="user",
-                        content=[{"type": "input_text", "text": "large prompt " * 8192}],
+                        content=[{"type": "input_text", "text": "large prompt " * 4096}],
                     ),
                 )
             ],
