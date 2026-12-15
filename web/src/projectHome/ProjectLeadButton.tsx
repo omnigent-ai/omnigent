@@ -129,6 +129,13 @@ export function toastLeadStartError(
   }
 }
 
+/** Keeps a live Lead toast's message but drops its action, once the board it opens is gone. */
+export function dropLeadToastAction(projectId: string): void {
+  const options = leadRequestToast(projectId);
+  const live = toast.getToasts().find((shown) => shown.id === options.id);
+  if (live && "action" in live && live.action) toast.error(live.title, options);
+}
+
 /**
  * Answers a board link that asks for the Lead's chat: it opens beside the board once a fresh
  * roster read names the Lead's session. While the Lead's session starts it waits, unless the

@@ -169,6 +169,7 @@ import {
 import { useFinishedFold } from "./useFinishedFold";
 import { useFactoryLead } from "./useFactoryLead";
 import {
+  dropLeadToastAction,
   isProjectSessionPanelOpen,
   toastLeadStartError,
   useProjectLeadRequest,
@@ -306,13 +307,20 @@ function FactoryProjectHome({
   const connectHostNow = async () => {
     if (!ownsProject) {
       const listed = await queryClient
-        .refetchQueries({ queryKey: ["projects"], exact: true }, { cancelRefetch: false })
+        .refetchQueries(
+          { queryKey: ["projects"], exact: true },
+          { cancelRefetch: false, throwOnError: true },
+        )
         .then(
           () => queryClient.getQueryData<ProjectSummary[]>(["projects"]) ?? [],
-          () => [],
+          () => null,
         );
+      if (listed === null) {
+        toast.error("Couldn’t check who owns this project. Try again.");
+        return;
+      }
       if (!listed.some((project) => project.id === projectId)) {
-        toast.info("Only the project’s owner can choose its host.");
+        toast.info("Only the project’s owner can choose its host. Ask them to connect one.");
         return;
       }
       setOwnerConfirmed(true);
@@ -329,9 +337,21 @@ function FactoryProjectHome({
       ? connectHost
       : undefined;
   useProjectLeadRequest(projectId, onConnectHost);
+  // The toast outlives the board, but its action opens the board's dialogs, so once the board is
+  // gone the toast keeps its message without the action.
+  const boardMounted = useRef(true);
+  useEffect(() => {
+    boardMounted.current = true;
+    return () => {
+      boardMounted.current = false;
+      dropLeadToastAction(projectId);
+    };
+  }, [projectId]);
   // A Set up click reports a failed start as the board stands when it fails, even if it's gone.
   const reportSetupFailure = useStableCallback((error: unknown) =>
-    toastLeadStartError(projectId, error, { onConnectHost }),
+    toastLeadStartError(projectId, error, {
+      onConnectHost: boardMounted.current ? onConnectHost : undefined,
+    }),
   );
   const sessionPanelIdentity =
     identities.data?.data.find(

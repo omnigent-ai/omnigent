@@ -6233,6 +6233,54 @@ describe("Set up my project", () => {
     expect(sendSlashCommand).not.toHaveBeenCalled();
   });
 
+  it("says why the Lead didn't start, without the action, after the viewer left", async () => {
+    const error = vi.spyOn(toast, "error");
+    let failStart: (() => void) | undefined;
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      betaAvailable: true,
+      override: (method, path) => {
+        if (
+          method === "POST" &&
+          path === `/v1/projects/${PROJECT_ID}/identities/orchestrator/session`
+        )
+          return new Promise<Reply>((resolve) => {
+            failStart = () =>
+              resolve([
+                400,
+                {
+                  error: {
+                    code: "factory_role_agent_required",
+                    message: "Connect a host to start the Lead",
+                  },
+                },
+              ]);
+          });
+        return serveLeadSession(null)(method, path);
+      },
+    });
+    renderHome(true);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Set up my project" }));
+    await waitFor(() => expect(failStart).toBeTypeOf("function"));
+    fireEvent.click(screen.getByRole("link", { name: "Leave project" }));
+    expect(await screen.findByText("Elsewhere")).toBeInTheDocument();
+    await act(async () => failStart!());
+
+    // No board is left to open a dialog on, so the toast only says why.
+    await waitFor(() =>
+      expect(error).toHaveBeenCalledWith("Connect a host to start the Lead", {
+        id: `project-lead-request-${PROJECT_ID}`,
+        action: undefined,
+      }),
+    );
+    expect(error).not.toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ action: expect.anything() }),
+    );
+  });
+
   it("says why the Lead didn't start as the board stands once the start fails", async () => {
     const error = vi.spyOn(toast, "error");
     let failStart: (() => void) | undefined;
@@ -6538,7 +6586,7 @@ describe("Factory team session panel", () => {
     if (dialog === null) {
       await waitFor(() =>
         expect(info).toHaveBeenCalledExactlyOnceWith(
-          "Only the project’s owner can choose its host.",
+          "Only the project’s owner can choose its host. Ask them to connect one.",
         ),
       );
       expect(screen.queryByRole("dialog")).toBeNull();
@@ -6550,6 +6598,96 @@ describe("Factory team session panel", () => {
         ? within(opened).getByTestId("project-settings-host")
         : within(opened).getByText(/Run this on the machine the Lead should use/),
     ).toBeVisible();
+  });
+
+  it("keeps why the Lead didn't start, without its action, once the viewer leaves", async () => {
+    toast.dismiss();
+    const error = vi.spyOn(toast, "error");
+    serve({
+      owned: true,
+      level: LEVEL_MANAGE,
+      betaAvailable: true,
+      override: (method, path) =>
+        method === "POST" && path === `/v1/projects/${PROJECT_ID}/identities/orchestrator/session`
+          ? [
+              400,
+              {
+                error: {
+                  code: "factory_role_agent_required",
+                  message: "Connect a host to start the Lead",
+                },
+              },
+            ]
+          : serveLeadSession(null)(method, path),
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const start = renderHook(() => useStartFactoryLead(), {
+      wrapper: ({ children }) => (
+        <QueryClientProvider client={client}>{children}</QueryClientProvider>
+      ),
+    });
+    act(() => start.result.current.mutate(PROJECT_ID));
+    renderHome(true, "/projects/Payments?lead=open", { client });
+    expect(await screen.findByRole("tabpanel", { name: "Team" })).toBeVisible();
+    expect(error).toHaveBeenLastCalledWith(
+      "The Lead needs a host to run on.",
+      expect.objectContaining({ action: expect.objectContaining({ label: "Connect a host" }) }),
+    );
+
+    // The action opens this board's dialogs, so it goes with the board; the message stays.
+    fireEvent.click(screen.getByRole("link", { name: "Leave project" }));
+    expect(await screen.findByText("Elsewhere")).toBeInTheDocument();
+    expect(error).toHaveBeenLastCalledWith("The Lead needs a host to run on.", {
+      id: `project-lead-request-${PROJECT_ID}`,
+      action: undefined,
+    });
+  });
+
+  it("says the owner check failed when a click can't read the projects list", async () => {
+    const error = vi.spyOn(toast, "error");
+    const info = vi.spyOn(toast, "info");
+    let projectReads = 0;
+    serve({
+      owned: false,
+      level: LEVEL_MANAGE,
+      betaAvailable: true,
+      override: (method, path) => {
+        // The board's first read lists no project of the viewer's; the click's own read fails.
+        if (path === "/v1/sessions/projects")
+          return projectReads++ === 0 ? [200, []] : [500, { error: { code: "internal" } }];
+        if (
+          method === "POST" &&
+          path === `/v1/projects/${PROJECT_ID}/identities/orchestrator/session`
+        )
+          return [
+            400,
+            {
+              error: {
+                code: "factory_role_agent_required",
+                message: "Connect a host to start the Lead",
+              },
+            },
+          ];
+        return serveLeadSession(null)(method, path);
+      },
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const start = renderHook(() => useStartFactoryLead(), {
+      wrapper: ({ children }) => (
+        <QueryClientProvider client={client}>{children}</QueryClientProvider>
+      ),
+    });
+    act(() => start.result.current.mutate(PROJECT_ID));
+    renderHome(true, "/projects/Payments?lead=open", { client });
+    expect(await screen.findByRole("tabpanel", { name: "Team" })).toBeVisible();
+    const action = error.mock.lastCall?.[1]?.action as unknown as { onClick: () => void };
+    act(() => action.onClick());
+
+    await waitFor(() =>
+      expect(error).toHaveBeenLastCalledWith("Couldn’t check who owns this project. Try again."),
+    );
+    expect(info).not.toHaveBeenCalled();
+    expect(screen.queryByRole("dialog")).toBeNull();
   });
 
   it("decides Connect a host on click, from a fresh read of a new project's owner", async () => {
