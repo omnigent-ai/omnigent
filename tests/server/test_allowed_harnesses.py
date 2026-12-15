@@ -4300,3 +4300,91 @@ async def test_tightened_policy_refuses_side_chat_recovery_that_would_launch_dis
         answering.cancel()
         await asyncio.gather(answering, return_exceptions=True)
         await runner.aclose()
+
+
+async def test_tightened_policy_keeps_stop_controls_on_a_live_runner(tmp_path: Path) -> None:
+    """Pausing or clearing a goal reaches a live codex runner when the allowlist excludes it.
+
+    Stop controls end work, so the session's live runner must still receive them after
+    the allowlist is tightened to claude-native. Setting or resuming a goal can relaunch
+    and initialize the harness, so it is refused before any goal event reaches the runner.
+    """
+    import json
+
+    from omnigent._wrapper_labels import CODEX_NATIVE_WRAPPER_VALUE, WRAPPER_LABEL_KEY
+    from omnigent.runtime import get_conversation_store, get_runner_client, set_runner_client
+
+    state: dict[str, Any] = {"allowed": None}
+    app = _build_app(tmp_path, allowed_harnesses=lambda: state["allowed"])
+    goal_events: list[dict[str, Any]] = []
+
+    def _runner_handler(request: httpx.Request) -> httpx.Response:
+        if not request.url.path.endswith("/events"):
+            return httpx.Response(200, json={})
+        event = json.loads(request.content)
+        goal_events.append(event)
+        if event["type"] == "goal_clear":
+            return httpx.Response(200, json={"cleared": True})
+        status = event.get("status", "active")
+        return httpx.Response(
+            200,
+            json={
+                "goal": {
+                    "thread_id": "thr_1",
+                    "objective": "keep tests green",
+                    "status": status,
+                    "tokens_used": 0,
+                    "time_used_seconds": 0,
+                }
+            },
+        )
+
+    runner = httpx.AsyncClient(
+        transport=httpx.MockTransport(_runner_handler), base_url="http://runner"
+    )
+    previous = get_runner_client()
+    set_runner_client(runner)
+    store = get_conversation_store()
+    transport = httpx.ASGITransport(app=app)
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            agents = {a["name"]: a["id"] for a in (await client.get("/v1/agents")).json()["data"]}
+            created = await client.post(
+                "/v1/sessions", json={"agent_id": agents["codex-native-ui"]}
+            )
+            assert created.status_code == 201, created.text
+            session_id = created.json()["id"]
+            conv = store.get_conversation(session_id)
+            assert conv is not None
+            assert conv.labels.get(WRAPPER_LABEL_KEY) == CODEX_NATIVE_WRAPPER_VALUE
+
+            state["allowed"] = ["claude-native"]
+
+            paused = await client.patch(
+                f"/v1/sessions/{session_id}/codex_goal/status", json={"status": "paused"}
+            )
+            assert paused.status_code < 300, paused.text
+            assert goal_events[-1] == {"type": "goal_status", "status": "paused"}
+
+            cleared = await client.delete(f"/v1/sessions/{session_id}/codex_goal")
+            assert cleared.status_code < 300, cleared.text
+            assert goal_events[-1]["type"] == "goal_clear"
+
+            delivered = list(goal_events)
+            refused_set = await client.put(
+                f"/v1/sessions/{session_id}/codex_goal",
+                json={"objective": "keep tests green"},
+            )
+            assert refused_set.status_code == 400, refused_set.text
+            assert "is not allowed" in refused_set.text and "codex-native" in refused_set.text
+
+            refused_resume = await client.patch(
+                f"/v1/sessions/{session_id}/codex_goal/status", json={"status": "active"}
+            )
+            assert refused_resume.status_code == 400, refused_resume.text
+            assert "is not allowed" in refused_resume.text
+            assert "codex-native" in refused_resume.text
+            assert goal_events == delivered
+    finally:
+        set_runner_client(previous)
+        await runner.aclose()

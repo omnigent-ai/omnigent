@@ -414,12 +414,18 @@ async def _forward_codex_goal_event(
     :returns: Runner forward result, or ``None`` if no runner could be
         reached.
     """
-    is_read = event.get("type") == "goal_get"
-    if not is_read:
-        from omnigent.server.routes._sessions.helpers import require_session_harness_admitted
+    from omnigent.server.routes._sessions.helpers import require_session_harness_admitted
 
-        # A goal change can relaunch and initialize the session's harness, so it is
-        # admitted against the deployment's allowlist before any runner work.
+    event_type = event.get("type")
+    is_read = event_type == "goal_get"
+    # Pausing or clearing a goal stops work, so it still reaches a live runner when the
+    # allowlist now excludes the session; only a relaunch for it needs admission.
+    stops_work = event_type == "goal_clear" or (
+        event_type == "goal_status" and event.get("status") == "paused"
+    )
+    if not is_read and not stops_work:
+        # Setting or resuming a goal can relaunch and initialize the session's harness,
+        # so it is admitted against the deployment's allowlist before any runner work.
         await require_session_harness_admitted(request, conv)
     deadline = asyncio.timeout(
         _CODEX_GOAL_READ_TIMEOUT_SECONDS if is_read else _CODEX_GOAL_MUTATION_TIMEOUT_SECONDS
@@ -435,6 +441,8 @@ async def _forward_codex_goal_event(
                 return runner_result
             if is_read:
                 return None
+            if stops_work:
+                await require_session_harness_admitted(request, conv)
             runner_client = await _launch_runner_for_codex_goal(
                 session_id=session_id,
                 conv=conv,
