@@ -72,7 +72,7 @@ import asyncio
 import contextlib
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Any, Final
 
 from fastapi import APIRouter, Query, WebSocket, WebSocketDisconnect, WebSocketException
@@ -80,6 +80,10 @@ from starlette import status
 
 from omnigent.debug_logging import debug_event, set_current_user_id
 from omnigent.errors import OmnigentError
+from omnigent.runner.transports.ws_tunnel.registry import (
+    WS_BACKLOG_OVERFLOW_CODE,
+    WS_BACKLOG_OVERFLOW_REASON,
+)
 from omnigent.runtime import (
     get_runner_ws_factory,
     get_terminal_registry,
@@ -91,6 +95,7 @@ from omnigent.server._runner_ws_tunnel import (
 )
 from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, AuthProvider
 from omnigent.server.routes._auth_helpers import require_access
+from omnigent.server.websocket_protocol import TRANSPORT_ABORT_EXTENSION
 from omnigent.stores import ConversationStore
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.terminals.control_bridge import bridge_tmux_control_to_websocket
@@ -242,6 +247,7 @@ def create_terminal_attach_router(
                 )
                 return
             relay_side = "server"
+            abort_viewer: Callable[[], None] | None = None
             close_code = _WS_CLOSE_RUNNER_DROPPED
             close_reason = "terminal attach relay ended"
             log_level = logging.WARNING
@@ -271,14 +277,23 @@ def create_terminal_attach_router(
                 close_code = _browser_close_code(closed.code)
                 close_reason = closed.reason or ""
                 log_level = logging.INFO if closed.code is not None else logging.WARNING
+                if isinstance(closed, _ViewerFellBehind):
+                    abort_viewer = _transport_abort(websocket)
             except Exception:  # noqa: BLE001
                 close_reason = "runner attach proxy failed"
             finally:
-                with contextlib.suppress(RuntimeError, WebSocketDisconnect):
-                    await websocket.close(
-                        code=close_code,
-                        reason=close_reason,
-                    )
+                if abort_viewer is not None:
+                    # A close frame would reach the viewer only after everything already
+                    # buffered for it; reset the connection so it re-dials (1006) and
+                    # repaints the current screen instead of replaying the backlog.
+                    abort_viewer()
+                    close_code = 1006
+                else:
+                    with contextlib.suppress(RuntimeError, WebSocketDisconnect):
+                        await websocket.close(
+                            code=close_code,
+                            reason=close_reason,
+                        )
                 _logger.log(
                     log_level,
                     "terminal attach relay ended for session %s "
@@ -477,6 +492,22 @@ class _RunnerWSClosed(Exception):
         self.side = side
 
 
+class _ViewerFellBehind(_RunnerWSClosed):
+    """The viewer fell too far behind the pane's output; the server dropped its backlog."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            WS_BACKLOG_OVERFLOW_CODE, WS_BACKLOG_OVERFLOW_REASON, side="runner-to-client"
+        )
+
+
+def _transport_abort(websocket: WebSocket) -> Callable[[], None] | None:
+    """The server's hook for resetting *websocket*'s connection, when it offers one."""
+    extension = (websocket.scope.get("extensions") or {}).get(TRANSPORT_ABORT_EXTENSION)
+    abort = extension.get("abort") if isinstance(extension, dict) else None
+    return abort if callable(abort) else None
+
+
 async def _shuttle_ws_frames(
     browser_ws: WebSocket,
     runner_ws: object,
@@ -535,12 +566,24 @@ async def _shuttle_ws_frames(
             else:
                 await browser_ws.send_text(msg)
 
+    async def _viewer_fell_behind(wait: Callable[[], Awaitable[None]]) -> None:
+        # The tunnel channel dropped this viewer's backlog. End now rather than when the
+        # blocked send to a frozen viewer finally returns.
+        await wait()
+        raise _ViewerFellBehind()
+
     tasks = {
         asyncio.create_task(_browser_to_runner()): "client-to-runner",
         asyncio.create_task(_runner_to_browser()): "runner-to-client",
     }
+    wait_backlog_overflow = getattr(runner_ws, "wait_backlog_overflow", None)
+    if callable(wait_backlog_overflow):
+        tasks[asyncio.create_task(_viewer_fell_behind(wait_backlog_overflow))] = "runner-to-client"
     try:
         done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for task in done:
+            if isinstance(exc := task.exception(), _ViewerFellBehind):
+                raise exc
         for task in done:
             exc = task.exception()
             if isinstance(exc, ConnectionClosed):

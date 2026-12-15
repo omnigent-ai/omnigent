@@ -5,6 +5,10 @@ with zlib's default level. A terminal attach socket carries the pane's output to
 each viewer separately, so the server compresses every viewer's copy on its event
 loop. zlib level 1 takes a fraction of that CPU, for somewhat larger frames. Every
 other route keeps uvicorn's negotiation unchanged.
+
+Terminal attach sockets also get an ASGI scope extension,
+:data:`TRANSPORT_ABORT_EXTENSION`, that lets the route drop a viewer's connection
+together with the output already buffered for it (see ``terminal_attach``).
 """
 
 from __future__ import annotations
@@ -25,8 +29,28 @@ _TERMINAL_ATTACH_EXTENSIONS: Final[Sequence[ServerExtensionFactory]] = (
 )
 
 
+# ASGI scope extension on terminal attach sockets: ``{"abort": callable}``. Calling it
+# resets the connection at once, discarding output still buffered for the viewer,
+# where a close frame would queue behind all of it.
+TRANSPORT_ABORT_EXTENSION: Final[str] = "omnigent.websocket.abort"
+
+
 class OmnigentWebSocketProtocol(WebSocketProtocol):
     """Compress terminal attach output at zlib level 1; leave every other route as uvicorn does."""
+
+    async def run_asgi(self) -> None:
+        """Run the app, offering terminal attach routes a way to abort the connection."""
+        scope = getattr(self, "scope", None)
+        if scope is not None and _TERMINAL_ATTACH_PATH.search(scope.get("path", "")):
+            scope.setdefault("extensions", {})[TRANSPORT_ABORT_EXTENSION] = {
+                "abort": self._abort_transport
+            }
+        await super().run_asgi()
+
+    def _abort_transport(self) -> None:
+        transport = self.transport
+        if transport is not None and not transport.is_closing():
+            transport.abort()
 
     def process_extensions(  # type: ignore[override]
         self,

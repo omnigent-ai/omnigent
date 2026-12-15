@@ -997,3 +997,109 @@ def test_a_runner_send_failure_closes_the_live_attach(app: FastAPI) -> None:
             receive_json_before(ws, time.monotonic() + budget(5.0))
 
     assert closed.value.code == 1011
+
+
+class _FloodingRunnerWSConn(_FakeRunnerWSConn):
+    """A runner channel streaming pane output until the tunnel reports the viewer fell behind.
+
+    ``wait_backlog_overflow`` returns ``overflow_after_s`` after the first frame, standing
+    in for the tunnel channel's byte bound (which fills on its own, whether or not the
+    relay is still taking frames).
+    """
+
+    def __init__(self, *, overflow_after_s: float) -> None:
+        super().__init__()
+        self.handed = 0
+        self._overflow_after_s = overflow_after_s
+        self._started = asyncio.Event()
+
+    async def recv(self) -> bytes | str:
+        await asyncio.sleep(0)
+        self._started.set()
+        self.handed += 1
+        return b"y\r\n" * 21_000
+
+    async def wait_backlog_overflow(self) -> None:
+        await self._started.wait()
+        await asyncio.sleep(self._overflow_after_s)
+
+
+@contextlib.contextmanager
+def _served_like_the_launchers(app: FastAPI) -> Iterator[int]:
+    """Serve *app* through uvicorn with the launchers' WebSocket protocol; yield the port."""
+    import threading
+
+    import uvicorn
+
+    from omnigent.util.tunnel_limits import uvicorn_tunnel_kwargs
+
+    server = uvicorn.Server(
+        uvicorn.Config(
+            app,
+            host="127.0.0.1",
+            port=0,
+            log_level="warning",
+            lifespan="off",
+            **uvicorn_tunnel_kwargs(),
+        )
+    )
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + budget(15.0)
+    while not server.started:
+        if not thread.is_alive() or time.monotonic() > deadline:
+            raise RuntimeError("uvicorn did not start")
+        time.sleep(0.05)
+    try:
+        yield server.servers[0].sockets[0].getsockname()[1]
+    finally:
+        server.should_exit = True
+        thread.join(timeout=10)
+
+
+async def test_a_frozen_viewer_that_fell_behind_is_reset_not_closed_behind_its_backlog(
+    app: FastAPI,
+) -> None:
+    """The relay resets a frozen viewer at once, discarding output already buffered for it.
+
+    A close frame would queue behind everything the kernel and the deflate stream
+    still hold for the viewer, so a viewer coming back would replay all of it first.
+    """
+    from websockets.asyncio.client import connect
+    from websockets.exceptions import ConnectionClosed
+
+    conn = _FloodingRunnerWSConn(overflow_after_s=1.0)
+    set_runner_ws_factory(_FakeRunnerWSFactory(conn))
+
+    with _served_like_the_launchers(app) as port:
+        url = f"ws://127.0.0.1:{port}/v1/sessions/conv_ws/resources/terminals/terminal_bash_s1/attach"
+        async with connect(url, max_size=None, max_queue=1) as ws:
+            # Frozen past the overflow: the relay's send to this viewer is blocked.
+            await asyncio.sleep(2.0)
+            resumed = time.monotonic()
+            with pytest.raises(ConnectionClosed) as closed:
+                while True:
+                    await asyncio.wait_for(ws.recv(), timeout=budget(10.0))
+            ended_after = time.monotonic() - resumed
+
+    # A reset: no close frame, so the client reports 1006 and re-dials at once.
+    assert closed.value.rcvd is None, f"got a close frame {closed.value.rcvd} behind the backlog"
+    assert ended_after < budget(2.0), (
+        f"the reset reached the viewer only after {ended_after:.1f} s"
+    )
+
+
+def test_without_the_reset_hook_a_viewer_that_fell_behind_gets_a_1013_close(app: FastAPI) -> None:
+    """A server without the reset hook ends the attach with 1013, which clients re-dial on."""
+    conn = _FloodingRunnerWSConn(overflow_after_s=0.2)
+    set_runner_ws_factory(_FakeRunnerWSFactory(conn))
+
+    with TestClient(app).websocket_connect(
+        "/v1/sessions/conv_ws/resources/terminals/terminal_bash_s1/attach"
+    ) as ws:
+        with pytest.raises(WebSocketDisconnect) as closed:
+            deadline = time.monotonic() + budget(10.0)
+            while time.monotonic() < deadline:
+                ws.receive_bytes()
+
+    assert closed.value.code == 1013

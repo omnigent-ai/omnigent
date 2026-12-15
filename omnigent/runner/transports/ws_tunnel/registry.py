@@ -218,11 +218,58 @@ class WSChannelState:
         the new generation.
     :param inbound_queue: Channel inbound items; see
         :data:`WSInboundItem`.
+    :param max_buffered_bytes: Most payload bytes the queue may hold
+        before the consumer counts as too far behind, e.g. ``8 MiB``;
+        ``None`` for no bound. Past it the backlog is dropped, the
+        queue gets a ``("close", (1013, ...))`` item and ``overflowed``
+        is set; later frames are dropped.
+    :param buffered_bytes: Payload bytes currently queued; the consumer
+        subtracts what it pops (see :func:`ws_item_size`).
+    :param overflowed: Set once the bound is passed.
     """
 
     loop: asyncio.AbstractEventLoop
     session: RunnerSession
     inbound_queue: asyncio.Queue[WSInboundItem] = field(default_factory=asyncio.Queue)
+    max_buffered_bytes: int | None = None
+    buffered_bytes: int = 0
+    overflowed: asyncio.Event = field(default_factory=asyncio.Event)
+
+
+# Close a bounded channel's consumer gets when it falls ``max_buffered_bytes`` behind.
+# 1013 ("try again later") is a close the web terminal re-dials on, and a fresh attach
+# repaints the pane's current screen, so nothing visible is lost.
+WS_BACKLOG_OVERFLOW_CODE = 1013
+WS_BACKLOG_OVERFLOW_REASON = "viewer fell too far behind the terminal output; reattach"
+
+
+def ws_item_size(item: WSInboundItem) -> int:
+    """Payload bytes of one inbound item, as counted against ``max_buffered_bytes``."""
+    if item is None or item[0] == "close":
+        return 0
+    payload = item[1]
+    return len(payload) if isinstance(payload, (bytes, bytearray, str)) else 0
+
+
+def _deliver_ws_item(channel: WSChannelState, item: WSInboundItem) -> None:
+    """Queue *item* on its channel, on the channel's loop, within its byte bound."""
+    if channel.overflowed.is_set():
+        return
+    size = ws_item_size(item)
+    limit = channel.max_buffered_bytes
+    if limit is not None and size and channel.buffered_bytes + size > limit:
+        # The consumer can't keep up (a frozen or slow viewer). Holding more only grows
+        # this process; drop the backlog and end the channel so the viewer resyncs.
+        while not channel.inbound_queue.empty():
+            channel.inbound_queue.get_nowait()
+        channel.buffered_bytes = 0
+        channel.overflowed.set()
+        channel.inbound_queue.put_nowait(
+            ("close", (WS_BACKLOG_OVERFLOW_CODE, WS_BACKLOG_OVERFLOW_REASON))
+        )
+        return
+    channel.buffered_bytes += size
+    channel.inbound_queue.put_nowait(item)
 
 
 @dataclass
@@ -746,6 +793,7 @@ class TunnelRegistry:
         ch_id: str,
         *,
         session: RunnerSession | None = None,
+        max_buffered_bytes: int | None = None,
     ) -> WSChannelState:
         """Allocate a per-channel state for a tunneled WS attach.
 
@@ -756,6 +804,8 @@ class TunnelRegistry:
             session for ``runner_id`` is this object — guards
             against the runner reconnecting between callsite
             decisions.
+        :param max_buffered_bytes: Bound on the channel's queued
+            payload bytes; see :class:`WSChannelState`.
         :returns: A fresh :class:`WSChannelState` registered on the
             session.
         :raises KeyError: If the runner is offline or ``session``
@@ -769,7 +819,9 @@ class TunnelRegistry:
                 raise KeyError(runner_id)
             if ch_id in current.ws_channels:
                 raise ValueError(f"ws ch_id {ch_id!r} already open on runner {runner_id!r}")
-            state = WSChannelState(loop=loop, session=current)
+            state = WSChannelState(
+                loop=loop, session=current, max_buffered_bytes=max_buffered_bytes
+            )
             current.ws_channels[ch_id] = state
             return state
 
@@ -811,6 +863,9 @@ class TunnelRegistry:
             channel = current.ws_channels.get(frame.ch_id)
             if channel is None:
                 return False
+        if channel.overflowed.is_set():
+            # The consumer is being torn down; don't decode what it will drop.
+            return True
 
         item: WSInboundItem
         if isinstance(frame, WSCloseFrame):
@@ -838,9 +893,7 @@ class TunnelRegistry:
                 )
                 return False
 
-        return _call_channel_soon_threadsafe(
-            channel, lambda: channel.inbound_queue.put_nowait(item)
-        )
+        return _call_channel_soon_threadsafe(channel, partial(_deliver_ws_item, channel, item))
 
     async def send_text(
         self,

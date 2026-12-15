@@ -72,3 +72,49 @@ async def test_compression_turned_off_stays_off_for_terminals() -> None:
         "/v1/sessions/conv_abc/resources/terminals/terminal_bash_s1/attach", deflate=False
     )
     assert (header, extensions) == (None, [])
+
+
+@pytest.mark.parametrize(
+    ("path", "offered"),
+    [
+        ("/v1/sessions/conv_abc/resources/terminals/terminal_bash_s1/attach", True),
+        ("/v1/runners/runner_1/tunnel", False),
+        ("/v1/sessions/conv_abc/resources/chrome_browser/attach", False),
+    ],
+)
+async def test_only_terminal_attach_sockets_offer_the_reset_hook(
+    monkeypatch: pytest.MonkeyPatch, path: str, offered: bool
+) -> None:
+    """Terminal attach scopes carry the reset hook; it aborts that socket's transport."""
+    from uvicorn.protocols.websockets.websockets_impl import WebSocketProtocol
+
+    from omnigent.server.websocket_protocol import TRANSPORT_ABORT_EXTENSION
+
+    seen: list[dict[str, object]] = []
+
+    async def run_app(self: WebSocketProtocol) -> None:
+        seen.append(dict(self.scope["extensions"]))  # type: ignore[arg-type]
+
+    monkeypatch.setattr(WebSocketProtocol, "run_asgi", run_app)
+    config = uvicorn.Config(_app, **uvicorn_tunnel_kwargs())
+    config.load()
+    protocol = config.ws_protocol_class(config=config, server_state=ServerState(), app_state={})
+    protocol.scope = {"path": path, "extensions": {"websocket.http.response": {}}}  # type: ignore[typeddict-item]
+
+    class _Transport:
+        aborted = False
+
+        def is_closing(self) -> bool:
+            return self.aborted
+
+        def abort(self) -> None:
+            self.aborted = True
+
+    transport = _Transport()
+    protocol.transport = transport  # type: ignore[assignment]
+    await protocol.run_asgi()
+
+    assert (TRANSPORT_ABORT_EXTENSION in seen[0]) is offered
+    if offered:
+        seen[0][TRANSPORT_ABORT_EXTENSION]["abort"]()  # type: ignore[index]
+        assert transport.aborted
