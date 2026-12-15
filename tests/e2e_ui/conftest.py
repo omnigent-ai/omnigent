@@ -49,7 +49,7 @@ import warnings
 from collections.abc import Callable, Generator, Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from urllib.parse import parse_qs, urlsplit
 
 import filelock
@@ -65,6 +65,7 @@ from playwright.sync_api import (
     expect,
 )
 
+from omnigent.process_logging import PROCESS_LOG_FILE_ENV_VAR
 from tests._helpers.compat import (
     COMPAT_SERVER_VERSION_ENV,
     apply_runner_env,
@@ -1170,6 +1171,8 @@ def live_server(
         # at that directory so it serves the HEAD bundle instead of whatever
         # stale (or absent) bundle ships in its own site-packages.
         "OMNIGENT_WEB_UI_DIST": str(_BUILD_OUTPUT),
+        # Product logs go to this file, not stdio, unless stderr is a terminal.
+        PROCESS_LOG_FILE_ENV_VAR: str(server_tmp / "server-process.log"),
     }
     # In normal runs, prepend the worktree so the server imports from the
     # checked-out source. In compat mode (OMNIGENT_COMPAT_SERVER_PYTHON set),
@@ -1255,6 +1258,7 @@ def live_server(
         # these the openai SDK falls back to real OpenAI, which fails.
         "OPENAI_BASE_URL": f"{mock_url}/v1",
         "OPENAI_API_KEY": "mock-key",
+        PROCESS_LOG_FILE_ENV_VAR: str(server_tmp / "runner-process.log"),
     }
     runner_proc = subprocess.Popen(
         [runner_executable(), "-m", "omnigent.runner._entry"],
@@ -1334,6 +1338,9 @@ def live_server(
     # Exposed so a test can seed a committed transcript straight into the
     # store (see :func:`seed_committed_turn`) instead of driving the LLM.
     _server_state["database_uri"] = f"sqlite:///{db_path}"
+    # Failure artifacts read this generation's logs and any respawned runner's.
+    _server_state["log_dir"] = server_tmp
+    _server_state["respawn_log_dirs"] = []
 
     def _restart_server() -> None:
         """Replace only the server process, preserving its runner and database."""
@@ -1535,6 +1542,7 @@ def _ensure_runner_online(
     binding_token = str(_server_state["binding_token"])
     mock_url = str(_server_state.get("mock_llm_url", ""))
     runner_tmp = tmp_path_factory.mktemp("e2e_ui_respawn_runner")
+    cast(list[Path], _server_state.setdefault("respawn_log_dirs", [])).append(runner_tmp)
     log_path = runner_tmp / "runner.log"
     log_handle = open(log_path, "w")  # noqa: SIM115 — fd dup'd into child; closed below
     env = {
@@ -1544,6 +1552,7 @@ def _ensure_runner_online(
         "OMNIGENT_RUNNER_TUNNEL_BINDING_TOKEN": binding_token,
         "OMNIGENT_RUNNER_PARENT_PID": str(os.getpid()),
         "RUNNER_SERVER_URL": base_url,
+        PROCESS_LOG_FILE_ENV_VAR: str(runner_tmp / "runner-process.log"),
         # Mirror the live_server runner's mock-LLM routing so the
         # respawned runner's harness also hits the mock.
         **(
@@ -2472,6 +2481,98 @@ def _stop_recorded_context(item: pytest.Item) -> None:
             )
 
 
+_FAILURE_LOG_TAIL_BYTES = 2 * 1024 * 1024
+
+
+@dataclass(frozen=True)
+class _SharedServerFailureContext:
+    """Where a test's failure evidence goes, and which respawned runners are its own."""
+
+    output_dir: Path
+    respawn_dirs_before: int
+
+
+_FAILURE_CONTEXT_KEY = pytest.StashKey[_SharedServerFailureContext]()
+
+
+@pytest.fixture(autouse=True)
+def _shared_server_failure_context(request: pytest.FixtureRequest, output_path: str) -> None:
+    """Record the test's Playwright output dir and how many runners respawned before it."""
+    request.node.stash[_FAILURE_CONTEXT_KEY] = _SharedServerFailureContext(
+        output_dir=Path(output_path),
+        respawn_dirs_before=len(_respawn_log_dirs()),
+    )
+
+
+def _respawn_log_dirs() -> list[Path]:
+    return cast(list[Path], _server_state.get("respawn_log_dirs", []))
+
+
+def _write_log_tail(target: Path, source: Path) -> None:
+    """Copy the last ``_FAILURE_LOG_TAIL_BYTES`` of ``source``, starting at a whole line."""
+    try:
+        with source.open("rb") as handle:
+            offset = max(0, handle.seek(0, os.SEEK_END) - _FAILURE_LOG_TAIL_BYTES)
+            handle.seek(offset)
+            if offset:
+                handle.readline()
+            target.write_bytes(handle.read())
+    except OSError as exc:
+        target.write_text(f"could not read {source}: {exc}\n")
+
+
+def _bounded_json_or_text(response: httpx.Response) -> object:
+    if len(response.content) > _FAILURE_LOG_TAIL_BYTES:
+        return response.text[:_FAILURE_LOG_TAIL_BYTES]
+    try:
+        return response.json()
+    except ValueError:
+        return response.text
+
+
+def _write_session_status(target: Path, base_url: str, session_id: str) -> None:
+    """Snapshot the session, its runner's status and /health as the server reports them now."""
+    runner_id = str(_server_state.get("runner_id", ""))
+    endpoints = {
+        "session": (f"{base_url}/v1/sessions/{session_id}", None),
+        "runner_status": (f"{base_url}/v1/runners/{runner_id}/status", None),
+        "health": (f"{base_url}/health", {"session_id": session_id}),
+    }
+    snapshot: dict[str, object] = {"session_id": session_id, "runner_id": runner_id}
+    for name, (url, params) in endpoints.items():
+        try:
+            response = httpx.get(url, params=params, timeout=5)
+        except httpx.HTTPError as exc:
+            snapshot[name] = {"error": f"{type(exc).__name__}: {exc}"}
+            continue
+        snapshot[name] = {
+            "status_code": response.status_code,
+            "body": _bounded_json_or_text(response),
+        }
+    target.write_text(json.dumps(snapshot, indent=2, sort_keys=True, default=str) + "\n")
+
+
+def _write_shared_server_failure_artifacts(item: pytest.Item) -> None:
+    """Copy this test's shared-server logs and session status into its Playwright output dir."""
+    context = item.stash.get(_FAILURE_CONTEXT_KEY, None)
+    shared_log_dir = _server_state.get("log_dir")
+    if context is None or shared_log_dir is None or "live_server" not in item.fixturenames:
+        return
+    context.output_dir.mkdir(parents=True, exist_ok=True)
+    log_dirs = [("shared", cast(Path, shared_log_dir))]
+    log_dirs += [
+        (f"respawn-{index}", log_dir)
+        for index, log_dir in enumerate(_respawn_log_dirs()[context.respawn_dirs_before :], 1)
+    ]
+    for prefix, log_dir in log_dirs:
+        for source in sorted(log_dir.glob("*.log")):
+            _write_log_tail(context.output_dir / f"{prefix}-{source.name}", source)
+    native_session = item.funcargs.get("native_claude_mock_session")
+    if native_session is not None:
+        base_url, session_id = native_session
+        _write_session_status(context.output_dir / "session-status.json", base_url, session_id)
+
+
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_makereport(
     item: pytest.Item, call: pytest.CallInfo[None]
@@ -2492,6 +2593,8 @@ def pytest_runtest_makereport(
     ) and report.skipped:
         report.outcome = "failed"
         report.longrepr = f"Selected sidecar test skipped: {report.longrepr}"
+    if call.when == "call" and report.failed:
+        _write_shared_server_failure_artifacts(item)
     if call.when == "call" and _recording_requested(item):
         _stop_recorded_context(item)
 
