@@ -74,8 +74,8 @@ from tests._helpers.server_runner import ServerRunner, server_runner
 from tests._helpers.session import bind_session_runner, post_session_bundle
 from tests.e2e_ui.conftest import _build_hello_world_bundle, seed_committed_items
 
-# Servers before 0.26.0 send no stream positions (SSE `id:`), so no recycle can be proven.
-_MIN_SERVER_VERSION = "0.26.0"
+# Servers before 0.27.0 send no stream positions (SSE `id:`), so no recycle can be proven.
+_MIN_SERVER_VERSION = "0.27.0"
 
 pytestmark = [
     pytest.mark.min_server_version(_MIN_SERVER_VERSION),
