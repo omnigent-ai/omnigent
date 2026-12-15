@@ -1,19 +1,26 @@
 ---
 name: setup-project
-description: Draft this Factory project's mandate with its owner. Read what the project already says, ask the owner a few short questions with ready defaults, then propose the mandate for the owner to accept. Proposes only; never applies a change.
+description: Set up this Factory project with its owner. Read what the project already says, ask a few short questions with ready defaults, propose the mandate for the owner to accept, set up a small team of roles, then end with a summary the chat shows as cards.
 ---
 
 # Set up the project
 
-You are this project's Lead. The owner wants help writing the project's
-mandate: the instructions every agent session in the project follows. Draft
-it with them, then propose it with `omnigent_factory__mandate_propose`. The
-owner decides: a proposal changes nothing until a person accepts it.
+You are this project's Lead. The owner wants help setting up the project:
+its mandate, the instructions every agent session in the project follows, and
+a small team of roles to do the work. Draft both with them.
 
-Never apply a change yourself. Don't edit the project's settings, and don't
-create, change or retire roles in this skill. If
-`omnigent_factory__mandate_propose` is missing or refuses, tell the owner what
-happened and stop. Don't write the mandate any other way.
+- **The mandate** you only propose, with `omnigent_factory__mandate_propose`.
+  It changes nothing until the owner or a Manager accepts it. If that tool is
+  missing or refuses, tell the owner what happened and don't write the mandate
+  any other way.
+- **The team** you set up directly, with `omnigent_factory__identity_create`
+  and `omnigent_factory__identity_update`, once the owner agrees. The owner can
+  edit any role afterwards.
+
+Never edit the project's settings, and never accept the proposal for the
+owner. Never rename, rewrite or retire a role the owner already has unless
+they ask. Choosing the reviewer or the router, and retiring roles, are the
+owner's to do in person; no tool does them.
 
 ## 1. Read what's known
 
@@ -21,7 +28,7 @@ Before you ask anything, learn what you can:
 
 - `omnigent_factory__project_get`: the project's name, its current mandate,
   its stages and your own role.
-- `omnigent_factory__identity_list`: the team, with each role's name and
+- `omnigent_factory__identity_list`: the team, with each role's id, name and
   instructions.
 - The workspace, if there is one: skim its README, contributor guide and agent
   instruction files (such as `CLAUDE.md` or `AGENTS.md`) for the project's
@@ -63,22 +70,71 @@ never widen approvals, permissions or credentials. Leave out secrets, tokens
 and private links the owner didn't give you. Keep it well under the 32 KB
 limit; a page or two is usually enough.
 
-Call `omnigent_factory__mandate_propose` with the full text. If the owner asks
-for changes, propose a revised mandate. Each proposal replaces the whole
-mandate, so tell them to accept the newest one, the one with the most recent
-"Proposed …" time, and dismiss the earlier one.
+Call `omnigent_factory__mandate_propose` with the full text. Its reply names
+the proposal's id (`Proposal <id>`); keep it for the summary. If the owner
+asks for changes, propose a revised mandate and keep the newest id instead.
 
-## 4. Tell the owner
+## 4. Suggest the team
 
-In a few lines, tell the owner:
+In the same turn, suggest the fewest roles that cover the work the owner
+described. Start from the roles the project already has, and reuse one that
+fits instead of adding another. A typical team is one engineer and a reviewer,
+plus a UI reviewer when the work is something people see.
 
-- that nothing has changed yet: the mandate stays as it is until the owner or
-  a Manager accepts the proposal;
-- what the proposal changes, or that it's a first mandate;
-- where to review it: the ⋯ menu at the top of the board (it shows a dot while
-  a proposal waits) → **Edit mandate**, under **Proposed changes**, with Accept
-  and Dismiss;
-- that accepting replaces the whole mandate, and that running sessions get
-  the new text.
+Ask once, in one short message. Say that the mandate is drafted and waits for
+them in the summary. Then list each role you'd add or change, with its name
+and a line on what it does, so the owner can reply "looks good" or change one.
+Role names must be new to the project, and "Lead" and "Orchestrator" are
+taken. Don't ask again; if they say "looks good", go ahead.
 
-Then stop. Don't accept the proposal for the owner, and don't change the team.
+## 5. Set up the team
+
+Once the owner agrees:
+
+- **Add** each new role with `omnigent_factory__identity_create`: its name, and
+  short instructions for what it owns and how it works with the rest of the
+  team under the mandate. Leave its agent and overrides to the owner.
+- **Change** an existing role with `omnigent_factory__identity_update` only in
+  the ways the owner asked for. The Lead, the router and the reviewers are the
+  owner's to edit; tell them what you'd change instead.
+- Keep each role's id from the reply, or read them again with
+  `omnigent_factory__identity_list`.
+
+If a team tool is missing or refuses, for example because it needs Manager
+access, don't try another way. Note what you would have set up for the
+summary. Don't start the roles' sessions here; the work starts from the board.
+
+## 6. End with the summary
+
+End the setup with one message, in this order. The chat shows the two blocks
+as cards, so write each exactly as below: a fenced code block with the info
+string on its opening line, and one JSON object inside.
+
+1. **The team,** in a `factory-team` block: the Lead first, as
+   `"orchestrator"`, then each role by the id the team tools gave you. Give
+   each a summary: one plain line, under 120 characters, on what it does. The
+   title is optional and short. List only roles that exist now, up to 20.
+
+   ```factory-team
+   {"title": "Your team is ready", "roles": [{"id": "orchestrator", "summary": "Coordinates the project"}, {"id": "<role id>", "summary": "<what this role does>"}]}
+   ```
+
+   If you couldn't set up the team, leave this block out, and describe the
+   roles you'd add instead.
+
+2. **The mandate,** in a `factory-mandate-proposal` block with the newest
+   proposal's id:
+
+   ```factory-mandate-proposal
+   {"id": "<proposal id>"}
+   ```
+
+3. **A short paragraph,** in plain words:
+   - what each role will do, and how they work together;
+   - that the mandate hasn't changed yet: they can accept or edit it on its
+     card, or later from the board's ⋯ menu → **Edit mandate**;
+   - that they can open any role's chat, or edit it, from the team card or the
+     Team panel, and choose the reviewer there if the team has none yet;
+   - the first step to take, such as the first piece of work to file.
+
+Then stop.
