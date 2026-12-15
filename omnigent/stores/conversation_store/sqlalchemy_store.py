@@ -8662,6 +8662,12 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
             if cutoff_position is not None:
                 items_query = items_query.where(SqlConversationItem.position <= cutoff_position)
+            if session.get_bind().dialect.driver == "mysqldb":
+                # mysqlclient's buffered cursor keeps the whole native result while it
+                # builds the rows, about doubling a long history's peak memory; streamed,
+                # the read peaks at the rows' own size. PyMySQL builds rows as it reads,
+                # so it keeps its default cursor.
+                items_query = items_query.execution_options(stream_results=True)
             source_items = session.execute(items_query).scalars().all() if copy_items else []
             # The fork carries the journal its history wrote: all of it, or for a
             # truncated fork what was written by its last copied item. A side chat
