@@ -99,7 +99,7 @@ from omnigent.factory.slack_manager_fire import (
     skip_disabled_manager_fire,
 )
 from omnigent.factory.slack_trigger import factory_target, manager_marker_policy
-from omnigent.inner._subprocess_lifecycle import to_thread_joined
+from omnigent.inner._subprocess_lifecycle import await_joined, to_thread_joined
 from omnigent.mcp_selection import mcp_selection_revision
 from omnigent.native.permission_modes import (
     APPROVAL_SKIPPING_PERMISSION_MODES,
@@ -1670,19 +1670,26 @@ async def _continue_session(
             )
         # A retry wakes the same session, which the server refuses while it backs off.
         progress.retry_would_repeat = _relaunch_backing_off(deps, session_id)
-        if (
-            _is_unreachable_session(exc)
-            and await _ends_unreachable_streak(deps, task, recorder.run_id)
-            # Paused before the run records it, so no run claims a pause that didn't happen.
-            and await _pause_for_unreachable_session(deps, task)
+        if _is_unreachable_session(exc) and await _ends_unreachable_streak(
+            deps, task, recorder.run_id
         ):
-            await recorder.finish(
-                "failed",
-                conversation_id=session_id,
-                error=_unreachable_pause_reason(deps, task, conv),
-                error_code=UNREACHABLE_PAUSED_ERROR_CODE,
-            )
-            return
+
+            async def pause_and_record() -> bool:
+                # Paused before the run records it, so no run claims a pause that didn't happen.
+                if not await _pause_for_unreachable_session(deps, task, recorder.run_id):
+                    return False
+                await recorder.finish(
+                    "failed",
+                    conversation_id=session_id,
+                    error=_unreachable_pause_reason(deps, task, conv),
+                    error_code=UNREACHABLE_PAUSED_ERROR_CODE,
+                )
+                return True
+
+            # One unit through cancellation: a pause that commits always gets the run
+            # that ends its streak, so a resumed automation doesn't pause again at once.
+            if await await_joined(pause_and_record()):
+                return
         await recorder.finish("failed", conversation_id=session_id, **_launch_failure(exc))
         return
     else:
@@ -1796,12 +1803,14 @@ async def _ends_unreachable_streak(deps: FireDeps, task: ScheduledTask, run_id: 
         return False
 
 
-async def _pause_for_unreachable_session(deps: FireDeps, task: ScheduledTask) -> bool:
+async def _pause_for_unreachable_session(deps: FireDeps, task: ScheduledTask, run_id: str) -> bool:
     """Pause *task*, whose continued session stays unreachable; return whether it paused.
 
     Every later run would fail the same way until the session can run again. A task
     paused, completed or pointed at another session or execution target while this
     run dispatched is left as it is, so an owner's fix isn't undone by a stale run.
+    The streak is checked again while the task is locked: a run ends only under that
+    lock, so one that delivered its prompt since the first check keeps the task active.
     """
     claimed_target = (task.session_mode, task.session_id, task.execution_target)
 
@@ -1810,6 +1819,10 @@ async def _pause_for_unreachable_session(deps: FireDeps, task: ScheduledTask) ->
         if current.state != "active" or current_target != claimed_target:
             raise OmnigentError(
                 "The automation changed after this run was claimed", code=ErrorCode.CONFLICT
+            )
+        if not _earlier_runs_unreachable(deps, current, run_id):
+            raise OmnigentError(
+                "Another run ended the automation's failures", code=ErrorCode.CONFLICT
             )
 
     try:

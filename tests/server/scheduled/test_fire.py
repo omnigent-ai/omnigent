@@ -4706,6 +4706,59 @@ def test_auto_pause_reads_every_run_of_the_oldest_counted_second(db_uri: str, ca
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("delivered_meanwhile", [False, True])
+async def test_auto_pause_rechecks_the_streak_while_the_task_is_locked(
+    db_uri: str, delivered_meanwhile: bool
+) -> None:
+    """A run that delivered its prompt after the first check keeps the automation active.
+
+    A run ends only while holding the task's lock, which the pause also takes, so the
+    check under that lock sees every run that ended before the pause.
+    """
+    from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
+
+    session_id = uuid.uuid4().hex
+    tasks = SqlAlchemyScheduledTaskStore(db_uri)
+    task = tasks.create(
+        uuid.uuid4().hex,
+        "Keep going",
+        "continue",
+        "FREQ=HOURLY",
+        "alice@example.com",
+        uuid.uuid4().hex,
+        "UTC",
+        session_mode="continue",
+        session_id=session_id,
+    )
+    base = 1_800_000_000
+    for index in range(9):
+        tasks.create_run(
+            f"{index:032x}",
+            task.id,
+            "failed",
+            base + index,
+            conversation_id=session_id,
+            error_code="launch_failed",
+        )
+    current = f"{999:032x}"
+    tasks.create_run(current, task.id, "starting", base + 60, conversation_id=session_id)
+    deps = SimpleNamespace(scheduled_task_store=tasks)
+    assert fire_mod._earlier_runs_unreachable(deps, task, current)  # type: ignore[arg-type]
+    if delivered_meanwhile:
+        # A Run now that reached the session finished between the check and the pause.
+        tasks.create_run(
+            f"{998:032x}", task.id, "succeeded", base + 61, conversation_id=session_id
+        )
+
+    paused = await fire_mod._pause_for_unreachable_session(deps, task, current)  # type: ignore[arg-type]
+
+    assert paused is not delivered_meanwhile
+    stored = tasks.get(task.id)
+    assert stored is not None
+    assert stored.state == ("active" if delivered_meanwhile else "paused")
+
+
+@pytest.mark.asyncio
 async def test_auto_pause_counts_only_runs_into_the_session_it_continues_now() -> None:
     """Failures into a session the automation continued before don't count toward a pause."""
     conv_store = _ExistingConversationStore(_continued_session())
@@ -4815,6 +4868,16 @@ async def test_a_cancelled_fire_waits_for_its_auto_pause_write() -> None:
     assert [update for update in store.updates if update.get("state") == "paused"] == [
         {"id": "task_1", "state": "paused"}
     ]
+    # The cancelled fire still recorded the run that ends its streak, so the next
+    # failure after the owner resumes the automation doesn't pause it again at once.
+    assert (store.runs[-1]["status"], store.runs[-1]["error_code"]) == (
+        "failed",
+        "session_unreachable_paused",
+    )
+    await build_on_fire(deps, launch_dispatch=_launch)(0, "task_1")
+    await _drain()
+    assert (store.runs[-1]["status"], store.runs[-1]["error_code"]) == ("failed", "launch_failed")
+    assert len([update for update in store.updates if update.get("state") == "paused"]) == 1
 
 
 @pytest.mark.asyncio
@@ -4826,7 +4889,8 @@ async def test_a_cancelled_fire_waits_for_its_auto_pause_write() -> None:
         ("serving_capacity", "delivered", 0),
         ("serving_capacity", "rate_limited", 0),
         ("serving_capacity", "unexpected", 0),
-        ("serving_capacity", "unreachable", 1),
+        # The first check, then again under the task's lock before the pause.
+        ("serving_capacity", "unreachable", 2),
     ],
     ids=["flag_off", "flag_named_off", "delivered", "rate_limited", "unexpected", "unreachable"],
 )
