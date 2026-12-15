@@ -11,8 +11,8 @@ import { copyText } from "@/lib/clipboard";
 import { absoluteWorkspacePath } from "@/lib/composerContext";
 import { resolveChatFilePath } from "@/hooks/useWorkspaceChangedFiles";
 import { splitWorkspaceFileCitation } from "@/components/ai-elements/streamdown-security";
-import { useWorkspacePaths } from "../FileViewerContext";
-import { useOpenInActions } from "../OpenInMenu";
+import { useFileViewer, useWorkspacePaths } from "../FileViewerContext";
+import { useRebasePath } from "@/lib/routing";
 import {
   DropdownMenuAtPoint,
   DropdownMenuContent,
@@ -21,12 +21,15 @@ import {
 import { outputFilePathAtOffset } from "./outputFilePath";
 import { FileCommandMenuItem } from "./FileCommandMenuItem";
 import { type FileCommandTarget, useFileCommandTarget } from "./target";
-import { useFileCommandsForTarget } from "./useFileCommands";
-import { useFileActionHostMounted } from "./fileActionStore";
+import { requestFileAction, useFileActionHostMounted } from "./fileActionStore";
+import { fileCommands, type FileCommandId } from "./model";
+import { fileCommandFacts, useFileCommandEnvironment } from "./useFileCommandFacts";
+import { runFileAction } from "./runFileAction";
 
 /** A path menu for plain chat text and tool output, resolved only on right-click. */
 export function useOutputFilePathMenu() {
   const { root, home } = useWorkspacePaths();
+  const openFile = useFileViewer();
   const [selected, setSelected] = useState<{ path: string; x: number; y: number } | null>(null);
   const onContextMenu = (event: MouseEvent<HTMLElement>) => {
     if (event.defaultPrevented || !(event.target instanceof Element)) return;
@@ -71,14 +74,27 @@ export function useOutputFilePathMenu() {
     event.stopPropagation();
     setSelected({ path, x: event.clientX, y: event.clientY });
   };
-  const citedPath = selected ? splitWorkspaceFileCitation(selected.path).path : "";
+  const citation = selected ? splitWorkspaceFileCitation(selected.path) : null;
+  const citedPath = citation?.path ?? "";
   const targetPath = selected ? (resolveChatFilePath(citedPath, root, home)?.path ?? null) : null;
   const copyPath =
     targetPath === null ? citedPath : (absoluteWorkspacePath(targetPath, root) ?? targetPath);
+  const onOpen =
+    openFile && targetPath
+      ? () => {
+          if (citation?.line == null) openFile(targetPath);
+          else
+            openFile(targetPath, {
+              line: citation.line,
+              ...(citation.column ? { column: citation.column } : {}),
+              ...(citation.endLine ? { endLine: citation.endLine } : {}),
+            });
+        }
+      : null;
   const menu = selected && (
     <DropdownMenuAtPoint point={selected} onClose={() => setSelected(null)}>
       <DropdownMenuContent onClick={(event) => event.stopPropagation()}>
-        <OutputPathMenuItems path={targetPath} copyPath={copyPath} />
+        <OutputPathMenuItems path={targetPath} copyPath={copyPath} onOpen={onOpen} />
       </DropdownMenuContent>
     </DropdownMenuAtPoint>
   );
@@ -86,22 +102,26 @@ export function useOutputFilePathMenu() {
 }
 
 /** Mounted only for the path under the pointer, so output at rest derives no file actions. */
-function OutputPathMenuItems({ path, copyPath }: { path: string | null; copyPath: string }) {
-  const hostMounted = useFileActionHostMounted();
+function OutputPathMenuItems({
+  path,
+  copyPath,
+  onOpen,
+}: {
+  path: string | null;
+  copyPath: string;
+  onOpen: (() => void) | null;
+}) {
   const target = useFileCommandTarget(path);
-  return hostMounted && target ? (
-    <FileLinkMenuItems target={target} onOpen={null} Item={DropdownMenuItem} />
+  return target ? (
+    <FileLinkMenuItems target={target} onOpen={onOpen} Item={DropdownMenuItem} />
   ) : (
-    <>
-      <CopyPathItem path={copyPath} Item={DropdownMenuItem} />
-      <EditorMenuItems path={path} directory={false} Item={DropdownMenuItem} />
-    </>
+    <CopyPathItem path={copyPath} Item={DropdownMenuItem} />
   );
 }
 
 /**
- * A file link's right-click menu: the shared file actions for a resolved path where a host runs
- * them, as with the tabs sidebar; otherwise it offers copying and the existing editor actions.
+ * A file link's right-click menu uses the shared file actions for a resolved path.
+ * A path the resolver rejects can still be copied as cited.
  */
 export function FilePathContextMenu({
   copyPath,
@@ -117,13 +137,8 @@ export function FilePathContextMenu({
   onOpen: (() => void) | null;
   children: ReactElement;
 }) {
-  const hostMounted = useFileActionHostMounted();
-  if (!hostMounted || targetPath === null) {
-    return (
-      <CopyPathMenu path={copyPath} targetPath={targetPath} directory={directory}>
-        {children}
-      </CopyPathMenu>
-    );
+  if (targetPath === null) {
+    return <CopyPathMenu path={copyPath}>{children}</CopyPathMenu>;
   }
   return (
     <FileCommandsMenu path={targetPath} directory={directory} onOpen={onOpen}>
@@ -133,46 +148,15 @@ export function FilePathContextMenu({
 }
 
 /** Right-click menu that copies the path a file link names. */
-function CopyPathMenu({
-  path,
-  targetPath,
-  directory,
-  children,
-}: {
-  path: string;
-  targetPath: string | null;
-  directory: boolean;
-  children: ReactElement;
-}) {
+function CopyPathMenu({ path, children }: { path: string; children: ReactElement }) {
   return (
     <ContextMenu>
       <ContextMenuTrigger asChild>{children}</ContextMenuTrigger>
       <ContextMenuContent onClick={(event) => event.stopPropagation()}>
         <CopyPathItem path={path} Item={ContextMenuItem} />
-        <EditorMenuItems path={targetPath} directory={directory} Item={ContextMenuItem} />
       </ContextMenuContent>
     </ContextMenu>
   );
-}
-
-/** The existing editor actions also work where the tabs sidebar's action host isn't mounted. */
-function EditorMenuItems({
-  path,
-  directory,
-  Item,
-}: {
-  path: string | null;
-  directory: boolean;
-  Item: typeof ContextMenuItem | typeof DropdownMenuItem;
-}) {
-  const actions = useOpenInActions(path, directory);
-  return actions
-    .filter((action) => action.key !== "reveal")
-    .map((action) => (
-      <Item key={action.key} onSelect={action.onSelect}>
-        {action.icon}Open in {action.label}
-      </Item>
-    ));
 }
 
 function CopyPathItem({
@@ -231,8 +215,24 @@ function FileLinkMenuItems({
   onOpen: (() => void) | null;
   Item?: typeof ContextMenuItem | typeof DropdownMenuItem;
 }) {
-  // Opening from the menu keeps the link's cited line.
-  const { commands, run } = useFileCommandsForTarget(target, { onOpen });
+  const hostMounted = useFileActionHostMounted();
+  const rebasePath = useRebasePath();
+  const environment = useFileCommandEnvironment(target.hostId, target.conversationId);
+  const commands = fileCommands(
+    fileCommandFacts(target, environment, { openable: onOpen !== null }),
+  );
+  const run = (id: FileCommandId) => {
+    if (id === "open") onOpen?.();
+    else if (
+      id !== "open-in-new-tab" &&
+      id !== "open-as-root" &&
+      id !== "open-on-code-host" &&
+      id !== "copy-previous-path"
+    ) {
+      if (hostMounted) requestFileAction(target, id);
+      else runFileAction({ target, command: id, linkState: "" }, environment, rebasePath);
+    }
+  };
   return commands.map((command) => (
     <FileCommandMenuItem key={command.id} command={command} onRun={run} Item={Item} />
   ));
