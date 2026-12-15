@@ -59,6 +59,7 @@ from .sandbox import (
     cleanup_private_tmpdir,
     create_private_tmpdir,
     get_backend,
+    has_unresolved_symlink,
     reachable_roots,
     resolve_sandbox,
     set_sandbox_env,
@@ -1705,8 +1706,8 @@ def _handle_helper_request(
         raw_path = request.get("path")
         if not isinstance(raw_path, str) or not raw_path.strip():
             return {"error": "path must be a non-empty string"}
-        path = _resolve_path(cwd, raw_path)
         try:
+            path = _resolve_path(cwd, raw_path)
             _assert_within_reach(cwd, sandbox, path, need_write=False)
             _assert_read_allowed(sandbox, path, cwd)
         except PermissionError as exc:
@@ -1740,8 +1741,8 @@ def _handle_helper_request(
         raw_path = request.get("path")
         if not isinstance(raw_path, str) or not raw_path.strip():
             return {"error": "path must be a non-empty string"}
-        path = _resolve_path(cwd, raw_path)
         try:
+            path = _resolve_path(cwd, raw_path)
             _assert_within_reach(cwd, sandbox, path, need_write=True)
             _assert_write_allowed(sandbox, path)
         except PermissionError as exc:
@@ -1761,8 +1762,8 @@ def _handle_helper_request(
         raw_path = request.get("path")
         if not isinstance(raw_path, str) or not raw_path.strip():
             return {"error": "path must be a non-empty string"}
-        path = _resolve_path(cwd, raw_path)
         try:
+            path = _resolve_path(cwd, raw_path)
             _assert_within_reach(cwd, sandbox, path, need_write=True)
             _assert_read_allowed(sandbox, path, cwd)
             _assert_write_allowed(sandbox, path)
@@ -1813,10 +1814,19 @@ def _handle_helper_request(
 
 
 def _resolve_path(cwd: Path, path: str) -> Path:
+    """Resolve *path* against *cwd*, refusing a result that still contains a symlink.
+
+    :raises PermissionError: When resolution stopped at a symlink loop and left
+        a link in the result, which a later open would follow unchecked.
+    """
     candidate = Path(path)
     if not candidate.is_absolute():
         candidate = cwd / candidate
-    return candidate.resolve(strict=False)
+    resolved = candidate.resolve(strict=False)
+    if has_unresolved_symlink(str(resolved)):
+        # Not the resolved path: it names where an outward symlink points.
+        raise PermissionError(f"Path {path!r} could not be resolved inside the environment root")
+    return resolved
 
 
 def _assert_within_cwd(cwd: Path, resolved: Path) -> None:
@@ -1983,9 +1993,9 @@ def _delete_impl(cwd: Path, sandbox: SandboxPolicy, raw_path: str, *, recursive:
             "error": f"Path {raw_path!r} does not name a deletable entry",
             "code": "invalid_path",
         }
-    parent = _resolve_path(cwd, parent_raw or ".")
-    entry = parent / name
     try:
+        parent = _resolve_path(cwd, parent_raw or ".")
+        entry = parent / name
         _assert_within_reach(cwd, sandbox, entry, need_write=True)
     except PermissionError:
         # Not str(exc): that names where an outward symlink points.

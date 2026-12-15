@@ -1214,3 +1214,71 @@ def test_close_stops_the_helper_and_releases_its_spawner_thread(
         assert not thread.is_alive()
     os_env.close()
     assert asyncio.run(os_env.shell("true")) == {"error": "OS environment helper is closed"}
+
+
+def _workspace_with_unresolved_symlink(tmp_path: Path) -> tuple[Path, Path]:
+    home = tmp_path / "home"
+    workspace = home / "project"
+    workspace.mkdir(parents=True)
+    (home / "document.txt").write_text("original")
+    (workspace / "readme.txt").write_text("readme")
+    (workspace / "loop").symlink_to("loop")
+    (workspace / "parent").symlink_to("..")
+    (workspace / "docs").symlink_to("loop/../parent")
+    return home, workspace.resolve()
+
+
+def test_contained_realpath_checks_resolved_components(tmp_path: Path) -> None:
+    from omnigent.inner.sandbox import (
+        contained_realpath,
+        containment_prefix,
+        has_unresolved_symlink,
+    )
+
+    _, workspace = _workspace_with_unresolved_symlink(tmp_path)
+    prefix = containment_prefix(workspace)
+    assert contained_realpath(str(workspace / "docs" / "document.txt"), prefix) is None
+    assert contained_realpath(str(workspace / "loop"), prefix) is None
+    assert contained_realpath(str(workspace / "readme.txt"), prefix) == str(
+        workspace / "readme.txt"
+    )
+    assert has_unresolved_symlink(str(workspace / "parent" / "document.txt"))
+    assert has_unresolved_symlink(str(workspace / "parent"))
+    assert not has_unresolved_symlink(str(workspace / "readme.txt"))
+    assert not has_unresolved_symlink(str(workspace / "missing" / "file"))
+
+
+def test_file_operations_refuse_unresolved_components(tmp_path: Path) -> None:
+    home, workspace = _workspace_with_unresolved_symlink(tmp_path)
+
+    def request(**kwargs: object) -> dict[str, object]:
+        return _handle_helper_request(
+            request=kwargs, cwd=workspace, shell_path="/bin/sh", sandbox=_inactive_policy()
+        )
+
+    for operation in (
+        {"op": "read", "path": "docs/document.txt"},
+        {"op": "write", "path": "docs/document.txt", "content": "changed"},
+        {"op": "edit", "path": "docs/document.txt", "oldText": "original", "newText": "changed"},
+    ):
+        assert "error" in request(**operation)
+    assert request(op="delete", path="docs/document.txt").get("code") == "invalid_path"
+    assert (home / "document.txt").read_text() == "original"
+    assert "readme" in str(request(op="read", path="readme.txt").get("content"))
+    assert "error" not in request(op="write", path="notes.txt", content="hi")
+    assert (workspace / "notes.txt").read_text() == "hi"
+    assert "error" not in request(op="delete", path="docs")
+    assert not (workspace / "docs").is_symlink()
+
+
+def test_workspace_and_grant_reject_unresolved_components(tmp_path: Path) -> None:
+    from omnigent.inner.bwrap_sandbox import _resolve_grant
+    from omnigent.workspace_fs import WorkspaceReaderError, _resolve_workspace_path
+
+    _, workspace = _workspace_with_unresolved_symlink(tmp_path)
+    with pytest.raises(WorkspaceReaderError):
+        _resolve_workspace_path(workspace, "docs/document.txt")
+    assert _resolve_workspace_path(workspace, "readme.txt") == workspace / "readme.txt"
+    with pytest.raises(ValueError, match="outside its working directory"):
+        _resolve_grant(workspace, "./docs/document.txt")
+    assert _resolve_grant(workspace, "./readme.txt") == workspace / "readme.txt"

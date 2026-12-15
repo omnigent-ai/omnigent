@@ -46,6 +46,7 @@ from typing import NotRequired, TypeAlias, TypedDict, cast
 
 from omnigent.entities.environment_filesystem import FilesystemEntry, InvalidPath
 from omnigent.entities.pagination import PagedList, paginate_in_memory
+from omnigent.inner.sandbox import has_unresolved_symlink
 from omnigent.runner import github_review_fields as review_fields
 from omnigent.runner import pr_resource
 from omnigent.runner.environment_filesystem import (
@@ -238,6 +239,10 @@ def _resolve_workspace_path(root: Path, path: str) -> Path:
         raise WorkspaceReaderError(
             400, "invalid_path", f"Path {path!r} escapes the workspace root"
         ) from exc
+    if has_unresolved_symlink(str(full)):
+        raise WorkspaceReaderError(
+            400, "invalid_path", f"Path {path!r} escapes the workspace root"
+        )
     return full
 
 
