@@ -155,7 +155,11 @@ def test_prompt_references_readable_guidance_from_checkout(
         "client retries that can make an outage worse (see Transient-error retries)",
         "the Event-loop safety rules and the Transient-error retries rules",
         "don't re-flag a call a lint reports",
-        "has no overall time or attempt budget, ignores the server's Retry-After",
+        "a bounded operation (a request, lookup or wait that a caller blocks on) "
+        "that has no overall time or attempt budget",
+        "a hand-rolled reconnect loop for a long-lived connection",
+        "Such a loop needs no deadline: retrying forever with capped backoff is correct",
+        "ignoring the server's Retry-After",
         "with no idempotency key the server dedupes on",
         "after an administrator ban",
     ):

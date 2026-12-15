@@ -771,22 +771,30 @@ jobs:
           lint where `dev/lint/` has it, block a server call that bypasses them;
           don't re-flag a call a lint reports or one that carries a lint opt-out
           with a reason. These judgment cases are blocking:
-          1. a hand-rolled retry, poll or reconnect loop around a server call,
-             socket or stream that has no overall time or attempt budget, ignores
-             the server's Retry-After (or a close reason's retry hint), or resets
-             its backoff to the fastest rate while failures continue;
-          2. a write that isn't idempotent (a POST, or a PATCH that appends) re-sent
+          1. a hand-rolled retry or poll loop around a bounded operation (a
+             request, lookup or wait that a caller blocks on) that has no overall
+             time or attempt budget;
+          2. a hand-rolled reconnect loop for a long-lived connection (a runner or
+             host tunnel, a web socket, a stream meant to outlive an outage) that
+             doesn't stop on cancel or shutdown or has no backoff cap. Such a loop
+             needs no deadline: retrying forever with capped backoff is correct;
+          3. either kind of loop ignoring the server's Retry-After (or a close
+             reason's retry hint), or resetting its backoff to the fastest rate
+             while failures continue. A reset after a connection stayed up, or on
+             a close the server sends to ask for a prompt reconnect, is fine;
+          4. a write that isn't idempotent (a POST, or a PATCH that appends) re-sent
              after a 502, 503, 504, a reset or a read timeout, with no idempotency
              key the server dedupes on and no proof the request was never sent (a
              connect failure, `clearly_unaccepted`). Re-sending after a 429 is fine;
-          3. retrying, refreshing credentials or signing in again after an
+          5. retrying, refreshing credentials or signing in again after an
              administrator ban (the 403 that `server_rejection` recognizes), which
              is terminal.
           Cite the loop or call, the missing budget, Retry-After, backoff or key,
           and suggest the fix: for a missing budget, an explicit deadline or
-          attempt cap, `wait_out_rate_limits(budget_s=...)` or
-          `send_waiting_out_rate_limits`; for timing, `retry_wait_seconds`; for the
-          web, its helper.
+          attempt cap (for 429s, `wait_out_rate_limits(budget_s=...)` or
+          `send_waiting_out_rate_limits`); for a reconnect loop, a cancel or
+          shutdown exit and a backoff cap; for timing, `retry_wait_seconds`; for
+          the web, its helper.
           Server-side code, tests, and probes or startup checks meant to fail fast
           are out of scope; a fixed delay without jitter is non-blocking.
 
