@@ -14,6 +14,8 @@ import json
 import sqlite3
 from pathlib import Path
 
+import pytest
+
 from omnigent.harnesses.devin_native.subagents import (
     SUBAGENT_ROOT_PREFIX,
     chain_index_for_report,
@@ -110,6 +112,145 @@ class TestReconstruct:
 
     def test_unknown_task_is_empty(self) -> None:
         assert reconstruct_transcript_nodes(_NODES, "no such task") == []
+
+    @pytest.mark.parametrize(
+        ("records", "expected_ids"),
+        [
+            pytest.param([], [], id="empty"),
+            pytest.param(
+                [
+                    (1, None, "user", "task"),
+                    (9, 1, "assistant", "first"),
+                    (8, 1, "assistant", "second"),
+                ],
+                [[1, 9]],
+                id="equal-length-leaves-keep-input-order",
+            ),
+            pytest.param(
+                [
+                    (1, None, "user", "task"),
+                    (2, 1, "assistant", "working"),
+                    (3, 2, "user", "task"),
+                    (4, 3, "assistant", "done"),
+                ],
+                [[1, 2, 3, 4]],
+                id="first-matching-task-wins",
+            ),
+            pytest.param(
+                [
+                    (4, 3, "assistant", "second"),
+                    (2, 1, "assistant", "first"),
+                    (3, None, "user", "task"),
+                    (1, None, "user", "task"),
+                ],
+                [[3, 4], [1, 2]],
+                id="parents-can-follow-children",
+            ),
+            pytest.param(
+                [(1, 99, "user", "task"), (2, 1, "assistant", "done")],
+                [[1, 2]],
+                id="missing-parent",
+            ),
+            pytest.param(
+                [
+                    (1, None, "user", "task"),
+                    (2, 1, "assistant", "done"),
+                    (3, 1, "system", ""),
+                    (4, 3, "assistant", "   "),
+                ],
+                [],
+                id="do-not-fall-back-to-a-shorter-answered-chain",
+            ),
+            pytest.param(
+                [
+                    (1, 2, "user", "task"),
+                    (2, 1, "user", "task"),
+                    (3, 1, "assistant", "first"),
+                    (4, 2, "assistant", "second"),
+                ],
+                [[1, 2, 4], [2, 1, 3]],
+                id="cycle-exits-have-different-task-roots",
+            ),
+            pytest.param(
+                [(1, 1, "user", "task"), (2, 1, "assistant", "done")],
+                [[1, 2]],
+                id="self-cycle",
+            ),
+            pytest.param(
+                [(1, 2, "user", "task"), (2, 1, "assistant", "done")],
+                [],
+                id="cycle-without-a-leaf",
+            ),
+            pytest.param(
+                [
+                    (1, None, "user", "task"),
+                    (2, 1, "assistant", "old"),
+                    (2, 1, "assistant", "replacement"),
+                ],
+                [[1, 2]],
+                id="duplicate-node-id",
+            ),
+        ],
+    )
+    def test_preserves_forest_selection(
+        self,
+        records: list[tuple[int, int | None, str, str]],
+        expected_ids: list[list[int]],
+    ) -> None:
+        nodes = [_node(*record) for record in records]
+        chains = reconstruct_transcript_chains(nodes, "task")
+        assert [[node["node_id"] for node in chain] for chain in chains] == expected_ids
+        latest_by_id = {node["node_id"]: node for node in nodes}
+        assert all(node is latest_by_id[node["node_id"]] for chain in chains for node in chain)
+
+    @pytest.mark.parametrize("distinct_roots", [False, True], ids=["one-root", "distinct-roots"])
+    def test_shared_ancestors_are_read_a_linear_number_of_times(
+        self, distinct_roots: bool
+    ) -> None:
+        parent_reads = 0
+
+        class ParentReadNode(dict[str, object]):
+            def __getitem__(self, key: str) -> object:
+                nonlocal parent_reads
+                if key == "parent_node_id":
+                    parent_reads += 1
+                return super().__getitem__(key)
+
+        depth = 128
+        leaf_count = 256
+        if distinct_roots:
+            nodes = [_node(0, None, "system", "instructions")]
+            nodes.extend(
+                _node(index, index - 1, "system", "context") for index in range(1, depth + 1)
+            )
+            for index in range(depth + 1, depth + 2 * leaf_count, 2):
+                nodes.extend(
+                    [
+                        _node(index, depth, "user", "task"),
+                        _node(index + 1, index, "assistant", "done"),
+                    ]
+                )
+            expected_ids = [
+                [index, index + 1] for index in range(depth + 1, depth + 2 * leaf_count, 2)
+            ]
+        else:
+            nodes = [
+                _node(0, None, "user", "task"),
+                *(
+                    _node(index, index - 1, "assistant", "working")
+                    for index in range(1, depth + 1)
+                ),
+                *(
+                    _node(index, depth, "assistant", "done")
+                    for index in range(depth + 1, depth + leaf_count + 1)
+                ),
+            ]
+            expected_ids = [list(range(depth + 2))]
+        counted_nodes = [ParentReadNode(node) for node in nodes]
+        chains = reconstruct_transcript_chains(counted_nodes, "task")
+
+        assert [[node["node_id"] for node in chain] for chain in chains] == expected_ids
+        assert parent_reads <= 5 * len(nodes)
 
 
 class TestTranscriptItems:
