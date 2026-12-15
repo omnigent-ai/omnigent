@@ -120,6 +120,7 @@ from omnigent.stores.conversation_store import (
     _INSTANCE_SCOPED_LABEL_KEYS,
     _SANDBOX_REPO_LABEL_KEY,
     ARCHIVED_AT_LABEL_KEY,
+    AUTO_COMPACT_WINDOW_LABEL_KEY,
     CREATED_BY_SESSION_LABEL_KEY,
     FACTORY_STOPPED_BY_LABEL_KEY,
     FAMILY_PIN_LABEL_PREFIX,
@@ -5723,7 +5724,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     text(f"SET LOCAL statement_timeout = {int(_SEARCH_STATEMENT_TIMEOUT_MS)}")
                 )
 
-            stmt = select(SqlConversation).where(
+            stmt = select(*_row_columns(SqlConversation)).where(
                 SqlConversation.workspace_id == current_workspace_id()
             )
 
@@ -5957,7 +5958,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 sort_fn(sort_col),
                 sort_fn(self._tiebreaker_col),  # insertion-order tiebreaker for timestamp ties
             ).limit(limit + 1)
-            rows = list(session.execute(stmt).scalars().all())
+            rows = list(session.execute(stmt).all())
             has_more = len(rows) > limit
             if has_more:
                 rows = rows[:limit]
@@ -5983,20 +5984,14 @@ class SqlAlchemyConversationStore(ConversationStore):
         meta_by_id: dict[str, SqlConversationMetadata] = {}
         if row_ids:
             with self._session("list_conversations") as meta_sess:
-                meta_rows = (
-                    meta_sess.execute(
-                        select(SqlConversationMetadata).where(
-                            SqlConversationMetadata.workspace_id == current_workspace_id(),
-                            SqlConversationMetadata.id.in_(row_ids),
-                        )
-                    )
-                    .scalars()
-                    .all()
-                )
-                # Access .id inside the session to avoid DetachedInstanceError.
-                meta_by_id = {m.id: m for m in meta_rows}
+                meta_rows = meta_sess.execute(
+                    _SELECT_METADATA_ROWS,
+                    {"workspace_id": current_workspace_id(), "conversation_ids": row_ids},
+                ).all()
+                meta_by_id = {m.id: cast(SqlConversationMetadata, m) for m in meta_rows}
                 convs = [
-                    _to_conversation(r, meta_by_id.get(r.id), labels) for r, labels in ap_entities
+                    _to_conversation(cast(SqlConversation, r), meta_by_id.get(r.id), labels)
+                    for r, labels in ap_entities
                 ]
         else:
             convs = []
@@ -6250,13 +6245,13 @@ class SqlAlchemyConversationStore(ConversationStore):
     @staticmethod
     def _apply_cursor(
         session: Session,
-        stmt: Select[tuple[SqlConversation]],
+        stmt: Select[Any],
         cursor_id: str,
         sort_col: QueryableAttribute[Any],
         is_desc: bool,
         tiebreaker_col: ColumnElement[Any],
         forward: bool,
-    ) -> Select[tuple[SqlConversation]]:
+    ) -> Select[Any]:
         """
         Add a cursor-based WHERE clause to the query.
 
@@ -8949,7 +8944,12 @@ class SqlAlchemyConversationStore(ConversationStore):
                 key: value
                 for key, value in source_labels.items()
                 if not key.startswith(PROFILE_LABEL_PREFIX)
-                if key not in {PROJECT_IDENTITY_LABEL_KEY, PROJECT_IDENTITY_PENDING_LABEL_KEY}
+                if key
+                not in {
+                    PROJECT_IDENTITY_LABEL_KEY,
+                    PROJECT_IDENTITY_PENDING_LABEL_KEY,
+                    AUTO_COMPACT_WINDOW_LABEL_KEY,
+                }
                 if key
                 not in (
                     _INSTANCE_SCOPED_LABEL_KEYS

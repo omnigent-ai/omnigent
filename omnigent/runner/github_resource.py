@@ -55,7 +55,9 @@ Design notes:
 from __future__ import annotations
 
 import base64
+import copy
 import functools
+import hashlib
 import json
 import logging
 import os
@@ -65,7 +67,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from collections import Counter
+from collections import Counter, OrderedDict
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -560,6 +562,8 @@ def _forget_gh_accounts() -> None:
     """Drop the cached listing, so the next read asks ``gh``; for tests."""
     global _accounts_listed, _accounts_refreshes, _accounts_refreshed, _accounts_refreshed_at
     global _accounts_refreshed_budget
+    with _kept_conversations_lock:
+        _kept_conversations.clear()
     with _accounts_lock:
         _accounts_listed = None
         _accounts_refreshes = 0
@@ -1561,6 +1565,13 @@ def conversation_changed(pr_url: str) -> None:
         for url in expired:
             del _CHANGED_CONVERSATIONS[url]
         _CHANGED_CONVERSATIONS[pr_url] = now
+    # Edits and reactions don't move updatedAt, so a kept copy would bring the old one back,
+    # and a read already under way mustn't keep its answer from before the change.
+    global _conversation_generation
+    with _kept_conversations_lock:
+        _conversation_generation += 1
+        for key in [key for key in _kept_conversations if key[0] == pr_url]:
+            del _kept_conversations[key]
 
 
 def _conversation_changed_recently(pr_url: str) -> bool:
@@ -1595,6 +1606,86 @@ def _refresh_conversation(
     comments_listed = data.get("comments")
     refresh_comments = isinstance(comments_listed, list) and len(comments_listed) >= _MAX_COMMENTS
     cached = not refresh_comments and not _conversation_changed_recently(reference.url)
+    # With github_read_budget on, an unchanged PR's last conversation stands for a while.
+    updated_at = data.get("updatedAt")
+    reuse = (
+        cached
+        and isinstance(updated_at, str)
+        and bool(updated_at)
+        and pr_resource.github_read_budget_on()
+    )
+    # Comments carry the viewer's rights and reactions, so each copy is one account's, read
+    # as that account: gh's active one is pinned by its token when none is given, and nothing
+    # is kept when gh can't name it. A sandbox has one identity and reads without a token.
+    sandbox = token is None and _in_sandbox()
+    if reuse and token is None and not sandbox:
+        token = _gh_active_token(cwd, reference.host)
+        reuse = token is not None
+    kept_key = (reference.url, hashlib.sha256(token.encode()).hexdigest() if token else "")
+    conversation = _kept_conversation(kept_key, updated_at) if reuse else None
+    if conversation is None:
+        with _kept_conversations_lock:
+            generation = _conversation_generation
+        # What's kept is GitHub's answer now, never gh's cached one from before a change.
+        conversation = _read_conversation(
+            reference, host=host, cached=cached and not reuse, cwd=cwd, token=token
+        )
+        if conversation is None:
+            return
+        if reuse:
+            _keep_conversation(kept_key, str(updated_at), conversation, generation)
+    data["timelineItems"] = conversation.get("timelineItems")
+    comments = conversation.get("comments")
+    latest = comments.get("nodes") if isinstance(comments, dict) else None
+    if not isinstance(latest, list):
+        return
+    # A busy PR's latest comments come from this uncached read; gh's are fresher otherwise.
+    data["comments"] = (
+        latest if refresh_comments else _with_comment_rights(comments_listed, latest)
+    )
+
+
+# With github_read_budget on, a PR's conversation is read again only once its ``updatedAt``
+# moves (a comment, review or push), or this long after the read it reuses.
+_CONVERSATION_REUSE_SECONDS = 300.0
+_CONVERSATION_REUSE_LIMIT = 256
+_conversation_clock = time.monotonic
+_kept_conversations_lock = threading.Lock()
+# By (PR url, the account token's digest): (updatedAt, read at, conversation).
+_kept_conversations: OrderedDict[tuple[str, str], tuple[str, float, dict[str, Any]]] = (
+    OrderedDict()
+)
+# Counts the host's own conversation changes, so a read that overlapped one isn't kept.
+_conversation_generation = 0
+
+
+def _kept_conversation(key: tuple[str, str], updated_at: object) -> dict[str, Any] | None:
+    """The conversation last read for *key*, while the PR's ``updatedAt`` hasn't moved."""
+    with _kept_conversations_lock:
+        kept = _kept_conversations.get(key)
+    if kept is None or kept[0] != updated_at:
+        return None
+    if _conversation_clock() - kept[1] >= _CONVERSATION_REUSE_SECONDS:
+        return None
+    return copy.deepcopy(kept[2])
+
+
+def _keep_conversation(
+    key: tuple[str, str], updated_at: str, conversation: dict[str, Any], generation: int
+) -> None:
+    with _kept_conversations_lock:
+        if generation != _conversation_generation:
+            return
+        _kept_conversations[key] = (updated_at, _conversation_clock(), copy.deepcopy(conversation))
+        _kept_conversations.move_to_end(key)
+        while len(_kept_conversations) > _CONVERSATION_REUSE_LIMIT:
+            _kept_conversations.popitem(last=False)
+
+
+def _read_conversation(
+    reference: PullRequestRef, *, host: list[str], cached: bool, cwd: str, token: str | None
+) -> dict[str, Any] | None:
+    """The PR's latest comments and timeline from GitHub, or ``None`` when the read failed."""
     owner, name = reference.repository.split("/", 1)
     query = """query($owner: String!, $name: String!, $number: Int!) {
       repository(owner: $owner, name: $name) {
@@ -1644,22 +1735,12 @@ def _refresh_conversation(
         token=token,
     )
     if rc != 0:
-        return
+        return None
     try:
         conversation = json.loads(out)["data"]["repository"]["pullRequest"]
     except (ValueError, KeyError, TypeError):
-        return
-    if not isinstance(conversation, dict):
-        return
-    data["timelineItems"] = conversation.get("timelineItems")
-    comments = conversation.get("comments")
-    latest = comments.get("nodes") if isinstance(comments, dict) else None
-    if not isinstance(latest, list):
-        return
-    # A busy PR's latest comments come from this uncached read; gh's are fresher otherwise.
-    data["comments"] = (
-        latest if refresh_comments else _with_comment_rights(comments_listed, latest)
-    )
+        return None
+    return conversation if isinstance(conversation, dict) else None
 
 
 def _checks_fields(data: dict[str, Any]) -> dict[str, Any]:

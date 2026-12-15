@@ -423,8 +423,7 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   Without it, the button starts macOS Dictation in the message box on a Mac,
   which then uses its own Dictation controls, and is absent elsewhere.
 - `send-shortcut`: Enter or Mod+Enter, chosen in settings; only one gesture sends.
-  Shift+Enter and Alt/Option+Enter insert a newline in both composers. The
-  Inbox reply box follows the same shortcut.
+  Shift+Enter and Alt/Option+Enter insert a newline in both composers.
 - `blocked-start`: hovering or focusing disabled Start explains the missing
   setup. Clicking, tapping, or trying to submit pins that explanation until
   dismissed or the missing setup is completed.
@@ -718,6 +717,10 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
 
 **New-session composer** (landing page, or New session):
 
+- Open the full-page New session with no project: the brand logo sits above a
+  time-of-day greeting. With Factory available, choose an idea card under
+  **Build your Agent Factory**: it replaces the draft and focuses the composer
+  without sending (`web/src/shell/NewChatDialog.linkedPrompt.test.tsx`).
 - **Add nested agent** opens this composer scoped to the source session, with
   that session's sandbox preselected. See [sibling entry points](sessions.md#how-to-get-to-it-user-pov).
   If creation is rejected, the same composer restores the prompt and attachments.
