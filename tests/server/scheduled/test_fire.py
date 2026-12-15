@@ -6696,3 +6696,37 @@ def test_a_continued_full_access_genie_session_refuses_an_ask_automation() -> No
 
     assert problem is not None
     assert problem[1] == "permission_mode_not_allowed"
+
+
+@pytest.mark.parametrize(
+    ("launch_args", "refused"),
+    [
+        # An unflagged Genie session runs with full access, so an asking automation is refused.
+        (None, True),
+        (["--genie-permission-mode", "full-access"], True),
+        (
+            [
+                "--genie-permission-mode",
+                "full-access",
+                "--genie-permission-mode",
+                "approve-for-me",
+            ],
+            False,
+        ),
+        (["--genie-permission-mode", "ask-for-approval"], False),
+    ],
+)
+def test_an_asking_automation_refuses_a_genie_session_that_runs_with_full_access(
+    launch_args: list[str] | None, refused: bool
+) -> None:
+    conv = _FakeConversation(
+        id="conv-genie",
+        agent_id="ag_1",
+        terminal_launch_args=launch_args,
+        harness_override="genie",
+    )
+    task = _task(permission_mode="ask-for-approval")
+
+    problem = fire_mod.check_continued_session(task, conv, host_store=None, permission_store=None)
+
+    assert (problem is not None and problem[1] == "permission_mode_not_allowed") is refused

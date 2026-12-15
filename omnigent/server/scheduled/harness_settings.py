@@ -341,10 +341,10 @@ def creator_session_launch_options(
     """The creator's permission mode for a session that *creator* starts.
 
     A session another session starts can do without asking what its creator can.
-    ``None`` keeps the new session's agent default: the harness isn't Claude Code or
-    Codex, the two run different harnesses, the creator's mode cannot be told, or it
-    skips approval and the new session runs off the creator's host, where the user
-    never chose that mode.
+    ``None`` keeps the new session's agent default: the harness isn't Claude Code,
+    Codex or Genie, the two run different harnesses, the creator's mode cannot be told,
+    or it skips approval and the new session runs Genie or runs off the creator's host,
+    where the user never chose that mode.
 
     :param creator: The session that starts the new one.
     :param harness: The new session's harness, e.g. ``"codex-native"``.
@@ -361,6 +361,9 @@ def creator_session_launch_options(
         return None
     mode = session_permission_mode(creator, harness)
     if mode is None or (mode in APPROVAL_SKIPPING_PERMISSION_MODES and not on_creator_host):
+        return None
+    if harness == "genie" and mode in APPROVAL_SKIPPING_PERMISSION_MODES:
+        # An agent-created Genie session asks instead (see genie_agent_created_launch_args).
         return None
     return permission_mode_launch_options(harness, mode)
 

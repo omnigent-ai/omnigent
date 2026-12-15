@@ -10,7 +10,9 @@ from omnigent.native.permission_modes import (
     PERMISSION_MODE_CONCEPTS,
     automatic_review_launch_args,
     created_session_launch_args,
+    genie_agent_created_launch_args,
     genie_permission_mode_from_launch_args,
+    genie_session_permission_mode,
     inherited_permission_mode,
     manual_review_launch_args,
     without_codex_permission_args,
@@ -181,8 +183,11 @@ def test_genie_vocabulary_is_genies_permission_rows() -> None:
     [
         (["--genie-permission-mode", "ask-for-approval"], "ask-for-approval"),
         (["--genie-permission-mode", "approve-for-me"], "approve-for-me"),
-        (["--genie-permission-mode", "bypass"], None),
-        (["--genie-permission-mode"], None),
+        (["--genie-permission-mode=approve-for-me"], "approve-for-me"),
+        # A flag with a value Omnigent doesn't know asks, rather than naming no mode.
+        (["--genie-permission-mode", "bypass"], "ask-for-approval"),
+        (["--genie-permission-mode=full"], "ask-for-approval"),
+        (["--genie-permission-mode"], "ask-for-approval"),
         (["--sandbox", "read-only"], None),
         ([], None),
         (None, None),
@@ -250,7 +255,11 @@ def test_without_codex_permission_args(args: list[str] | None, expected: list[st
                 "--genie-permission-mode",
                 "bogus",
             ],
-            None,
+            "ask-for-approval",
+        ),
+        (
+            ["--genie-permission-mode", "full-access", "--genie-permission-mode=approve-for-me"],
+            "approve-for-me",
         ),
         (
             [
@@ -276,3 +285,42 @@ def test_genie_mode_takes_the_last_flag_before_the_prompt_separator(
 
     assert genie_permission_mode_from_launch_args(args) == expected
     assert _launch_permission_mode(session, "genie") == expected
+
+
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        # Unflagged: created before Genie had modes, or by a client that sends none.
+        (None, "full-access"),
+        ([], "full-access"),
+        (["--", "--genie-permission-mode", "ask-for-approval"], "full-access"),
+        (["--genie-permission-mode", "approve-for-me"], "approve-for-me"),
+        (["--genie-permission-mode", "bypass"], "ask-for-approval"),
+    ],
+)
+def test_an_unflagged_genie_session_runs_with_full_access(
+    args: list[str] | None, expected: str
+) -> None:
+    assert genie_session_permission_mode(args) == expected
+
+
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        (None, ["--genie-permission-mode", "ask-for-approval"]),
+        (
+            ["--", "prompt"],
+            ["--genie-permission-mode", "ask-for-approval", "--", "prompt"],
+        ),
+        # A mode chosen or inherited before stays.
+        (
+            ["--genie-permission-mode", "approve-for-me"],
+            ["--genie-permission-mode", "approve-for-me"],
+        ),
+        (["--genie-permission-mode=approve-for-me"], ["--genie-permission-mode=approve-for-me"]),
+    ],
+)
+def test_an_agent_created_genie_session_asks_unless_it_names_a_mode(
+    args: list[str] | None, expected: list[str]
+) -> None:
+    assert genie_agent_created_launch_args(args) == expected

@@ -6491,6 +6491,35 @@ describe("NewChatLandingScreen", () => {
     );
   });
 
+  it("seeds the remembered Genie mode when a restored Codex draft switches to Genie", () => {
+    mockAgents([
+      ...DEFAULT_LANDING_AGENTS,
+      testAgent("g1", "genie", { display_name: "Genie", harness: "genie" }),
+    ]);
+    localStorage.setItem(LAST_AGENT_KEY, "a2");
+    writeHarnessOption("genie", { mode: "approve-for-me" });
+    // Codex shares Genie's mode values, so this draft must not stand in for a Genie one.
+    landingDrafts.set(null, {
+      draft: {
+        project: "",
+        message: "",
+        pickedAgentId: "a2",
+        approvalMode: "full-access",
+        mcpRegistryServices: [],
+      },
+      revision: 0,
+    } as unknown as ReturnType<typeof landingDrafts.get> & object);
+    try {
+      renderLanding();
+      selectUnconfiguredAgent("g1");
+      expect(screen.getByTestId("new-chat-landing-permission-chip")).toHaveAccessibleName(
+        "Permission mode: Approve for me",
+      );
+    } finally {
+      landingDrafts.delete(null);
+    }
+  });
+
   it("remembers the Genie mode a start launched with, even one from a restored draft", async () => {
     authenticatedFetchMock.mockResolvedValue({
       ok: true,

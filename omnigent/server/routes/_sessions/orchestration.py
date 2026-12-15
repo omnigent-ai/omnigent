@@ -15173,6 +15173,17 @@ async def _create_session_from_existing_agent(
             spec=own_spec,
         )
 
+    # An unflagged Genie session runs with full access, which only a person picks, so a
+    # Genie session another session or an automation starts asks unless it names a mode.
+    if selected_harness == "genie" and (
+        body.parent_session_id is not None
+        or created_by is not None
+        or created_by_scheduled_task_id is not None
+    ):
+        from omnigent.native.permission_modes import genie_agent_created_launch_args
+
+        validated_launch_args = genie_agent_created_launch_args(validated_launch_args)
+
     # No Factory role's session, the Lead's included, and no Factory child that inherits
     # its creator's mode runs in a mode that skips approval, even when the owner asks for
     # it in person. Auto is as hands-off as a role's session gets.
@@ -15867,6 +15878,11 @@ def _create_session_from_bundle(
             terminal_launch_args = _inherited_parent_permission_launch_args(
                 parent, _spec_harness(spec), spec
             )
+        if _spec_harness(spec) == "genie":
+            from omnigent.native.permission_modes import genie_agent_created_launch_args
+
+            # A child never runs Genie unflagged, which means full access.
+            terminal_launch_args = genie_agent_created_launch_args(terminal_launch_args)
         metadata = metadata.model_copy(update={"terminal_launch_args": terminal_launch_args})
     elif metadata.terminal_launch_args is None:
         # Top-level bundle create (the ``omnigent run <dir>`` shape): honor the

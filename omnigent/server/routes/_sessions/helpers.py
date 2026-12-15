@@ -12375,15 +12375,16 @@ _SPEC_PERMISSION_KEYS = ("permission_mode", "exec_mode", "yolo")
 
 def _session_live_permission_mode(conv: Conversation) -> tuple[str, str] | None:
     """
-    The harness and permission mode a Claude Code session is running in now.
+    The harness and permission mode a Claude Code or Genie session is running in now.
 
-    The mode label tracks switches made after launch, so it wins over the launch
-    flags it may have replaced. Other harnesses, Codex included, report nothing:
-    their recorded mode can go stale or be left to config, so it isn't passed on.
+    Claude Code's mode label tracks switches made after launch, so it wins over the
+    launch flags it may have replaced. Genie's mode is its launch flag. Other harnesses,
+    Codex included, report nothing: their recorded mode can go stale or be left to
+    config, so it isn't passed on.
 
     :param conv: The session row, e.g. a sub-agent's parent.
     :returns: ``(harness, mode)``, e.g. ``("claude-native", "auto")``, or ``None``
-        when the session isn't a Claude Code session with a known mode.
+        when the session isn't a Claude Code or flagged Genie session with a known mode.
     """
     from omnigent.harnesses.claude_native.bridge import claude_launch_permission_mode
     from omnigent.native.permission_modes import genie_permission_mode_from_launch_args

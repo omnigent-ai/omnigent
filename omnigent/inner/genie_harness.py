@@ -41,6 +41,10 @@ from omnigent.inner.datamodel import OSEnvSpec
 from omnigent.inner.executor import Executor
 from omnigent.inner.genie_executor import GenieExecutor
 from omnigent.inner.os_env_serialization import resolve_harness_os_env
+from omnigent.native.permission_modes import (
+    GENIE_PERMISSION_MODE_ENV,
+    GENIE_UNFLAGGED_PERMISSION_MODE,
+)
 from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
 from omnigent.spec.types import RetryPolicy
 
@@ -57,7 +61,6 @@ _ENV_SKILLS_FILTER = "HARNESS_GENIE_SKILLS_FILTER"
 _ENV_BUNDLE_DIR = "HARNESS_GENIE_BUNDLE_DIR"
 _ENV_SKILLS_DIR = "HARNESS_GENIE_SKILLS_DIR"
 _ENV_AGENT_NAME = "HARNESS_GENIE_AGENT_NAME"
-_ENV_PERMISSION_MODE = "HARNESS_GENIE_PERMISSION_MODE"
 
 
 def _resolve_os_env() -> OSEnvSpec:
@@ -120,7 +123,10 @@ def _build_genie_executor() -> Executor:
     return GenieExecutor(
         cwd=os.environ.get(_ENV_CWD) or os.environ.get("OMNIGENT_RUNNER_WORKSPACE") or None,
         os_env=_resolve_os_env(),
-        permission_mode=os.environ.get(_ENV_PERMISSION_MODE, "").strip() or "ask-for-approval",
+        permission_mode=(
+            os.environ.get(GENIE_PERMISSION_MODE_ENV, "").strip()
+            or GENIE_UNFLAGGED_PERMISSION_MODE
+        ),
         codex_path=resolve_harness_path("genie"),
         enable_web_search=_parse_truthy(_ENV_ENABLE_WEB_SEARCH, default=True),
         disable_native_tools=_parse_truthy(_ENV_DISABLE_NATIVE_TOOLS, default=False),

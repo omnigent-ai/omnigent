@@ -22,11 +22,12 @@ def test_the_spawn_env_has_no_genie_mode_without_one() -> None:
     env = _build_spawn_env_from_spec(_make_spec(harness="genie"), "genie")
 
     assert env is not None
-    # Set empty, not absent: an ambient value in os.environ must not reach the harness.
+    # Set empty, not absent: an ambient value in os.environ must not reach the harness,
+    # which then runs in the unflagged mode.
     assert env["HARNESS_GENIE_PERMISSION_MODE"] == ""
 
 
-def test_the_spawn_env_drops_and_logs_an_unknown_genie_mode(caplog) -> None:
+def test_the_spawn_env_asks_for_an_unknown_genie_mode_and_logs_it(caplog) -> None:
     import logging
 
     from omnigent.runner.app import _build_spawn_env_from_spec
@@ -37,5 +38,5 @@ def test_the_spawn_env_drops_and_logs_an_unknown_genie_mode(caplog) -> None:
         )
 
     assert env is not None
-    assert env["HARNESS_GENIE_PERMISSION_MODE"] == ""
+    assert env["HARNESS_GENIE_PERMISSION_MODE"] == "ask-for-approval"
     assert "bypass" in caplog.text

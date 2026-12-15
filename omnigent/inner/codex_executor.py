@@ -3350,11 +3350,9 @@ class _CodexAppServerSession:
         ) = None
         # The sandbox policy of the running turn, which a thread's mode can narrow but not widen.
         self.policy_sandbox: str | None = None
-        # Called once the app server is up; Genie starts its reviewer check here.
-        self.after_start: Callable[[_CodexAppServerSession], object] | None = None
-        # Called when the session closes; Genie cancels a reviewer check still pending.
+        # Called when the session closes; Genie drops its reviewer check here.
         self.on_close: Callable[[_CodexAppServerSession], object] | None = None
-        # Genie's reviewer check, started once per app server and kept for later threads.
+        # Genie's reviewer check, started once per app server and shared by its threads.
         self.auto_review_check: asyncio.Task[bool] | None = None
         self._base_codex_config_overrides = tuple(codex_config_overrides or ())
         self._codex_config_overrides = list(self._base_codex_config_overrides)
@@ -3461,9 +3459,6 @@ class _CodexAppServerSession:
         except BaseException:
             await self.close()
             raise
-        else:
-            if self.after_start is not None:
-                self.after_start(self)
         finally:
             self._starting = False
             # Startup owns the signer across worker replacement. Hand EOF cleanup

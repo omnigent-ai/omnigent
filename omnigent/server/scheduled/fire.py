@@ -103,6 +103,7 @@ from omnigent.mcp_selection import mcp_selection_revision
 from omnigent.native.permission_modes import (
     APPROVAL_SKIPPING_PERMISSION_MODES,
     PERMISSION_LAUNCH_ARGS,
+    genie_session_permission_mode,
 )
 from omnigent.scheduled_context import current_scheduled_run
 from omnigent.server.auth import (
@@ -1820,7 +1821,13 @@ def session_approval_skipping_mode(
     from omnigent.server.routes._sessions.helpers import _resolve_harness
 
     launch_args = getattr(conv, "terminal_launch_args", None) or ()
-    harness = _resolve_harness(conv, agents_by_id=agents_by_id) if launch_args else None
+    harness = _resolve_harness(conv, agents_by_id=agents_by_id)
+    if harness == "genie":
+        # An unflagged Genie session runs with full access, so it counts as skipping.
+        genie_mode = genie_session_permission_mode(launch_args)
+        return genie_mode if genie_mode in APPROVAL_SKIPPING_PERMISSION_MODES else None
+    if not launch_args:
+        return None
     return _launch_args_approval_skipping_mode(launch_args, harness=harness)
 
 
@@ -2413,12 +2420,15 @@ async def _permission_mode_launch_options(
     deps: FireDeps, task: ScheduledTask
 ) -> tuple[list[str] | None, dict[str, str]]:
     """Translate a saved mode, failing if its harness or launch options cannot be resolved."""
+    agent: Any = None
+    agent_read = False
     if task.source_session_id is not None:
         source = await asyncio.to_thread(
             deps.conversation_store.get_conversation, task.source_session_id
         )
         if source is not None:
             agent = await asyncio.to_thread(deps.agent_store.get, task.agent_id)
+            agent_read = True
             try:
                 role_options = await role_source_launch_options(
                     source, agent, task.permission_mode, deps.agent_cache
@@ -2429,10 +2439,12 @@ async def _permission_mode_launch_options(
                 ) from exc
             if role_options is not None:
                 return role_options
-    agent = await asyncio.to_thread(deps.agent_store.get, task.agent_id)
+    if not agent_read:
+        agent = await asyncio.to_thread(deps.agent_store.get, task.agent_id)
     harness = await scheduled_agent_harness(agent, deps.agent_cache)
     if task.permission_mode is None:
-        # Nobody watches an automation's turns, so an unset Genie mode asks nothing.
+        # Nobody watches an automation's runs, so a Genie one with no saved mode lets
+        # Genie's reviewer approve, rather than run unflagged with full access.
         if harness == "genie":
             return list(PERMISSION_LAUNCH_ARGS["genie"]["approve-for-me"]), {}
         return None, {}

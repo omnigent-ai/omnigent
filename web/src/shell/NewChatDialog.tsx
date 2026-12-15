@@ -4174,22 +4174,30 @@ function NewChatLandingContent({
   );
   const supportsPermissionMode = nativeAgentHasCapability(selectedAgent, "permissionMode");
   const supportsDevinMode = nativeAgentHasCapability(selectedAgent, "devinMode");
+  // Genie's picker shows wherever the summary has a Permission row; a hidden pick isn't sent.
+  const geniePermissionPickable =
+    isGenieAgent && !(sandboxHasModelCatalog && selectedNativeHarness === null);
   const supportsApprovalMode =
-    nativeAgentHasCapability(selectedAgent, "approvalMode") || isGenieAgent;
-  // A restored draft's Genie mode is already the initial state; only the first Genie run keeps it.
-  const restoredGenieModeRef = useRef(
+    nativeAgentHasCapability(selectedAgent, "approvalMode") || geniePermissionPickable;
+  // The agent and harness the Genie mode was last seeded for. A restored Genie draft starts
+  // seeded for its own agent, so its mode stays; Codex drafts share the same mode values.
+  const genieSeededForRef = useRef<string | null>(
     GENIE_PERMISSION_MODES.some((mode) => mode.value === restoredDraft?.approvalMode)
-      ? restoredDraft?.approvalMode
+      ? `${restoredDraft?.pickedAgentId ?? ""}|${pickedHarness ?? ""}`
       : null,
   );
   const readRememberedRef = useRef(readRememberedHarnessOptions);
   readRememberedRef.current = readRememberedHarnessOptions;
+  const selectedAgentId = selectedAgent?.id;
   useEffect(() => {
-    if (!isGenieAgent) return;
-    if (restoredGenieModeRef.current != null) {
-      restoredGenieModeRef.current = null;
+    if (!isGenieAgent) {
+      genieSeededForRef.current = null;
       return;
     }
+    if (selectedAgentId === undefined) return;
+    const seedKey = `${selectedAgentId}|${pickedHarness ?? ""}`;
+    if (genieSeededForRef.current === seedKey) return;
+    genieSeededForRef.current = seedKey;
     const remembered = readRememberedRef.current("genie").mode;
     setApprovalMode(
       GENIE_PERMISSION_MODES.some((mode) => mode.value === remembered)
@@ -4197,7 +4205,7 @@ function NewChatLandingContent({
         : GENIE_DEFAULT_PERMISSION_MODE,
     );
     setBypassSandbox(false);
-  }, [isGenieAgent]);
+  }, [isGenieAgent, selectedAgentId, pickedHarness]);
   const supportsCursorMode = nativeAgentHasCapability(selectedAgent, "cursorMode");
   const supportsDevinPermission = nativeAgentHasCapability(selectedAgent, "devinPermission");
   const supportsAgySkipPermissions = nativeAgentHasCapability(selectedAgent, "skipPermissions");
@@ -6741,7 +6749,7 @@ function NewChatLandingContent({
       const nativeLabels = nativeWrapperLabelsForAgent(agent);
       const agentSupportsPermissionMode = nativeAgentHasCapability(agent, "permissionMode");
       const agentSupportsApprovalMode =
-        nativeAgentHasCapability(agent, "approvalMode") || isGenieAgent;
+        nativeAgentHasCapability(agent, "approvalMode") || geniePermissionPickable;
       const agentSupportsCursorMode = nativeAgentHasCapability(agent, "cursorMode");
       const agentSupportsAgySkip = nativeAgentHasCapability(agent, "skipPermissions");
       const agentSupportsDevinPermission = nativeAgentHasCapability(agent, "devinPermission");
