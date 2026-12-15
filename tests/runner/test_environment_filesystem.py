@@ -427,6 +427,32 @@ async def test_write_file(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        (b"{not json", "Request body must be a JSON object: "),
+        (b"[1, 2]", "Request body must be a JSON object."),
+    ],
+    ids=["not_json", "not_an_object"],
+)
+async def test_write_file_refuses_a_body_that_is_not_a_json_object(
+    client: httpx.AsyncClient, workspace: Path, body: bytes, message: str
+) -> None:
+    """A server forwards a large write unparsed, so the runner answers a bad one with a 400."""
+    resp = await client.put(
+        f"/v1/sessions/conv_test/resources/environments"
+        f"/{DEFAULT_ENVIRONMENT_ID}/filesystem/bad.txt",
+        content=body,
+        headers={"content-type": "application/json"},
+    )
+    assert resp.status_code == 400, resp.text
+    error = resp.json()["error"]
+    assert error["code"] == "invalid_input"
+    assert error["message"].startswith(message)
+    assert not (workspace / "bad.txt").exists()
+
+
+@pytest.mark.asyncio
 async def test_edit_file(
     client: httpx.AsyncClient,
     workspace: Path,
