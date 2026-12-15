@@ -141,7 +141,7 @@ def _add_stale_subscriber(conversation_id: str) -> Any:
     stale_loop = asyncio.new_event_loop()
     stale_subscriber = session_stream._Subscriber(stale_loop, topic)
     stale_loop.close()
-    topic.subscribers.add(stale_subscriber)
+    topic.subscribers = frozenset({stale_subscriber})
     return stale_subscriber
 
 
@@ -185,18 +185,19 @@ def test_publish_to_only_a_closed_loop_retires_the_topic() -> None:
 
 
 def test_schedule_delivery_does_not_count_already_removed_subscriber() -> None:
-    """A slot removed after a publisher snapshot is no longer deliverable."""
+    """A slot removed after a publisher took the subscriber set is no longer deliverable."""
     loop = asyncio.new_event_loop()
     topic = session_stream._Topic()
     subscriber = session_stream._Subscriber(loop, topic)
+    topic.subscribers = frozenset({subscriber})
     try:
-        with topic.lock:
-            wake: list[Any] = []
-            assert not session_stream._deliver_locked(
-                topic, subscriber, (1, {"type": "event"}), wake
-            )
+        claimed = session_stream._claim(topic, positioned=True)
+        assert claimed is not None
+        ticket, seq, subscribers = claimed
+        session_stream._discard(topic, subscriber)
+        assert session_stream._deliver(topic, subscribers, ticket, (seq, {"type": "event"})) == 0
         assert not subscriber.pending
-        assert not wake
+        assert not subscriber.notified
     finally:
         loop.close()
 
@@ -697,6 +698,99 @@ async def test_publishes_wait_only_on_their_own_conversations_lock() -> None:
     finally:
         await busy.aclose()
         await quiet.aclose()
+
+
+@pytest.mark.asyncio
+async def test_the_loop_joins_consumes_and_publishes_during_a_held_worker_broadcast(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A worker broadcasting to many populated mailboxes holds no lock the event loop waits on.
+
+    The worker is held after numbering its event, before delivering it to any of
+    its subscribers. Meanwhile, on the loop, a populated subscriber consumes, a
+    new viewer joins and a loop-side publish goes through, all promptly. Released,
+    every subscriber receives the held event, then the loop's, in position order;
+    the new viewer receives only the loop's.
+    """
+    monkeypatch.setattr(session_stream, "_SUBSCRIBER_QUEUE_MAX_EVENTS", 100_000)
+    conv_id = "conv_held_broadcast"
+    loop = asyncio.get_running_loop()
+    viewers, positions = [], []
+    for _ in range(20):
+        at = session_stream.StreamPosition()
+        viewers.append(
+            session_stream.subscribe(conv_id, ready_event={"type": "test.ready"}, position=at)
+        )
+        positions.append(at)
+    joiner_at = session_stream.StreamPosition()
+    joiner = session_stream.subscribe(
+        conv_id, ready_event={"type": "test.ready"}, position=joiner_at
+    )
+    for viewer in viewers:
+        await anext(viewer)
+    _, start_seq = _token_and_seq(positions[0])
+    backlog = 50
+    for index in range(backlog):
+        session_stream.publish(conv_id, {"type": "test.backlog", "i": index})
+
+    worker_ids: list[int] = []
+    held, release = threading.Event(), threading.Event()
+    is_closed = loop.is_closed
+
+    def held_is_closed() -> bool:
+        # The first per-subscriber step of the worker's delivery: nothing delivered yet.
+        if threading.get_ident() in worker_ids and not held.is_set():
+            held.set()
+            release.wait(timeout=10.0)
+        return is_closed()
+
+    monkeypatch.setattr(loop, "is_closed", held_is_closed)
+
+    def worker_publish() -> None:
+        worker_ids.append(threading.get_ident())
+        session_stream.publish(conv_id, {"type": "test.held"})
+
+    worker = threading.Thread(target=worker_publish)
+    watchdog = threading.Timer(10.0, release.set)
+    watchdog.start()
+    try:
+        worker.start()
+        assert await asyncio.to_thread(held.wait, 5.0)
+        started = time.monotonic()
+        first = await asyncio.wait_for(anext(viewers[0]), timeout=1.0)
+        assert first == {"type": "test.backlog", "i": 0}
+        assert await asyncio.wait_for(anext(joiner), timeout=1.0) == {"type": "test.ready"}
+        assert session_stream.publish(conv_id, {"type": "test.loop"}) == len(viewers) + 1
+        elapsed = time.monotonic() - started
+        assert not release.is_set() and worker.is_alive(), "the worker must still be held"
+        assert elapsed < 1.0, f"loop-side work waited {elapsed:.2f}s on the held broadcast"
+        release.set()
+        worker.join(timeout=5.0)
+        assert not worker.is_alive()
+
+        held_seq = start_seq + backlog + 1
+        _, joined_seq = _token_and_seq(joiner_at)
+        assert joined_seq == held_seq, "the joiner joins after the numbered, undelivered event"
+        assert await asyncio.wait_for(anext(joiner), timeout=1.0) == {"type": "test.loop"}
+        assert _token_and_seq(joiner_at)[1] == held_seq + 1
+        for viewer_index, (viewer, at) in enumerate(zip(viewers, positions, strict=True)):
+            remaining = backlog - 1 if viewer_index == 0 else backlog
+            received = [
+                await asyncio.wait_for(anext(viewer), timeout=1.0) for _ in range(remaining)
+            ]
+            assert [e["i"] for e in received] == list(range(backlog - remaining, backlog))
+            assert await asyncio.wait_for(anext(viewer), timeout=1.0) == {"type": "test.held"}
+            assert _token_and_seq(at)[1] == held_seq
+            assert await asyncio.wait_for(anext(viewer), timeout=1.0) == {"type": "test.loop"}
+            assert _token_and_seq(at)[1] == held_seq + 1
+    finally:
+        release.set()
+        watchdog.cancel()
+        worker.join(timeout=5.0)
+        for viewer in viewers:
+            await viewer.aclose()
+        await joiner.aclose()
 
 
 @pytest.mark.asyncio

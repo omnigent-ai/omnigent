@@ -48,7 +48,6 @@ import logging
 import math
 import secrets
 import threading
-from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Any
@@ -86,17 +85,15 @@ class SubscriberOverflowError(RuntimeError):
 #: holding two streams of one session can receive twice is harmless.
 VIEWER_SCOPED_EVENT_TYPES = frozenset({"session.child_session.updated"})
 
-# Guards the conversation → topic map. Each topic has its own lock for its
-# subscribers, its count and their mailboxes, so publishes to one
-# conversation never wait on another's. Neither lock is taken while the
-# other is held, and a topic's lock is held only for list and deque
-# bookkeeping: consumer wakeups are scheduled after it is released, because
-# the event loop takes it to subscribe and to consume.
+# Guards the conversation → topic map; never held with a topic lock.
 _lock = threading.Lock()
 
 # A mailbox item: an event with its sequence number (``None`` for an event
 # without a stream position), or a terminal sentinel.
 _Item = tuple[int | None, dict[str, Any]] | object
+
+# ``_Subscriber.pending`` has no item under the ticket it needs next.
+_MISSING = object()
 
 
 @dataclass(eq=False)
@@ -104,126 +101,175 @@ class _Topic:
     """
     One conversation's live subscribers, and how many events they have been sent.
 
+    A publisher holds ``lock`` only to number its item and take the subscriber
+    set, and delivers into each subscriber's own mailbox after releasing it, so
+    the event loop never waits on a broadcast to join, leave or consume. Items
+    are numbered in one order for every subscriber, and each consumer takes its
+    items in that order, so concurrent broadcasts can't reorder a subscriber's
+    stream.
+
     :param token: Random per topic, so positions from different topics never
         compare: a conversation whose last subscriber left starts a new topic.
-    :param lock: Guards ``subscribers``, ``seq``, ``closed`` and every subscriber's
-        mailbox.
-    :param subscribers: The subscribers' mailboxes.
+    :param lock: Guards ``subscribers``, ``seq``, ``ticket`` and ``closed``.
+    :param subscribers: The subscribers' mailboxes. Replaced, never changed in
+        place, so a publisher takes it without copying.
     :param seq: Sequence number of the last event sent to them; ``0`` before any.
+    :param ticket: Number of the last item handed out, positioned or not,
+        including end-of-stream sentinels; ``0`` before any.
     :param closed: Set when the last subscriber left; a closed topic takes no more
         subscribers or events, and is dropped from the map.
     """
 
     token: str = field(default_factory=lambda: secrets.token_hex(8))
     lock: threading.Lock = field(default_factory=threading.Lock)
-    subscribers: set[_Subscriber] = field(default_factory=set)
+    subscribers: frozenset[_Subscriber] = frozenset()
     seq: int = 0
+    ticket: int = 0
     closed: bool = False
 
 
 @dataclass(eq=False)
 class _Subscriber:
-    """A bounded mailbox shared by producer threads and one async consumer."""
+    """
+    A bounded mailbox shared by producer threads and one async consumer.
+
+    :param next_ticket: The topic ticket this consumer takes next: one past the
+        topic's ticket when it joined. Every later item reaches the mailbox, but
+        concurrent publishers may store them out of order; the consumer still
+        takes them in ticket order.
+    :param lock: Guards ``pending``, ``next_ticket``, ``notified``, ``overflowed``
+        and ``left``. Held only for one store or one take.
+    """
 
     loop: asyncio.AbstractEventLoop
     topic: _Topic
-    pending: deque[_Item] = field(default_factory=deque)
+    next_ticket: int = 1
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    pending: dict[int, _Item] = field(default_factory=dict)
     ready: asyncio.Event = field(default_factory=asyncio.Event)
     notified: bool = False
     overflowed: bool = False
+    left: bool = False
 
-    def enqueue(self, item: _Item) -> bool:
+    def enqueue(self, ticket: int, item: _Item) -> tuple[bool, bool]:
         """
-        Append under ``topic.lock``; retain at most one loop wakeup per backlog.
+        Store *item* under *ticket*; retain at most one loop wakeup per backlog.
 
-        :returns: Whether this append started a backlog, in which case the caller
-            calls :meth:`wake` once it has released ``topic.lock``.
+        Past :data:`_SUBSCRIBER_QUEUE_MAX_EVENTS` waiting items, the backlog is
+        replaced by one overflow signal, which the consumer takes next.
+
+        :returns: Whether the item was taken (``False`` once the slot has left),
+            and whether this store started a backlog, in which case the caller
+            calls :meth:`wake`.
         """
-        if self.overflowed:
-            return False
-        if len(self.pending) >= _SUBSCRIBER_QUEUE_MAX_EVENTS:
-            self.pending.clear()
-            self.pending.append(_OVERFLOW)
-            self.overflowed = True
-        else:
-            self.pending.append(item)
-        if self.notified:
-            return False
-        self.notified = True
-        return True
+        with self.lock:
+            if self.left:
+                return False, False
+            if not self.overflowed:
+                if len(self.pending) >= _SUBSCRIBER_QUEUE_MAX_EVENTS:
+                    self.pending.clear()
+                    self.pending[self.next_ticket] = _OVERFLOW
+                    self.overflowed = True
+                else:
+                    self.pending[ticket] = item
+            if self.notified:
+                return True, False
+            self.notified = True
+            return True, True
 
     def wake(self) -> None:
         """
-        Schedule the consumer's wakeup; call it without ``topic.lock`` held.
+        Schedule the consumer's wakeup; call it without ``lock`` held.
 
-        Only the producer whose append started the backlog calls this, so
-        ``ready`` is never set over an empty mailbox: the consumer resets
-        ``notified`` only when it drains the mailbox, and it can't start on
-        this backlog before this wakeup runs.
+        A wakeup can lag its store, or come for an item ahead of the one the
+        consumer needs next; :meth:`receive` then waits again, and the store of
+        the item it needs wakes it.
 
         :raises RuntimeError: If the subscriber's loop has closed.
         """
         self.loop.call_soon_threadsafe(self.ready.set)
 
+    def leave(self) -> None:
+        """Take no more items, and drop the ones waiting."""
+        with self.lock:
+            self.left = True
+            self.pending.clear()
+
     async def receive(self) -> _Item:
-        """Wait for a producer notification and consume the oldest item."""
-        await self.ready.wait()
-        with self.topic.lock:
-            item = self.pending.popleft()
-            if not self.pending:
-                self.ready.clear()
-                self.notified = False
-            return item
+        """Wait for a producer notification and consume the next item in ticket order."""
+        while True:
+            await self.ready.wait()
+            with self.lock:
+                item = self.pending.pop(self.next_ticket, _MISSING)
+                if item is not _MISSING:
+                    self.next_ticket += 1
+                if self.next_ticket not in self.pending:
+                    # The next store sees ``notified`` cleared and wakes us.
+                    self.ready.clear()
+                    self.notified = False
+            if item is not _MISSING:
+                return item
 
 
 _subscribers: WorkspaceScopedCache[str, _Topic] = WorkspaceScopedCache()
 
 
-def _discard_locked(topic: _Topic, subscriber: _Subscriber) -> None:
-    """Drop a slot; the topic's last one retires it. The caller holds ``topic.lock``."""
-    topic.subscribers.discard(subscriber)
-    if not topic.subscribers:
-        topic.closed = True
+def _discard(topic: _Topic, subscriber: _Subscriber) -> None:
+    """Drop a slot; the topic's last one retires it. Takes ``topic.lock``."""
+    with topic.lock:
+        if subscriber in topic.subscribers:
+            topic.subscribers = topic.subscribers - {subscriber}
+            if not topic.subscribers:
+                topic.closed = True
+    subscriber.leave()
 
 
-def _deliver_locked(
-    topic: _Topic, subscriber: _Subscriber, item: _Item, wake: list[_Subscriber]
-) -> bool:
+def _claim(
+    topic: _Topic, *, positioned: bool
+) -> tuple[int, int | None, frozenset[_Subscriber]] | None:
     """
-    Enqueue one item, dropping a slot whose loop has closed. The caller holds ``topic.lock``.
+    Number the next item for *topic*'s subscribers, under ``topic.lock``.
 
-    :param wake: Collects the subscribers the caller must wake with
-        :func:`_wake` once it has released ``topic.lock``.
-    :returns: Whether the item was enqueued: ``False`` for a slot no longer
-        subscribed, or one whose loop has closed.
+    :param positioned: Whether the item takes the next stream position.
+    :returns: Its ticket, its sequence number (``None`` when not positioned) and
+        the subscribers to deliver it to; ``None`` when the topic has retired.
     """
-    # A slot removed after the caller's snapshot must not count as a live recipient.
-    if subscriber not in topic.subscribers:
-        return False
-    if subscriber.loop.is_closed():
-        _discard_locked(topic, subscriber)
-        return False
-    if subscriber.enqueue(item):
-        wake.append(subscriber)
-    return True
+    with topic.lock:
+        if topic.closed:
+            return None
+        topic.ticket += 1
+        seq: int | None = None
+        if positioned:
+            topic.seq += 1
+            seq = topic.seq
+        return topic.ticket, seq, topic.subscribers
 
 
-def _wake(topic: _Topic, wake: list[_Subscriber]) -> int:
+def _deliver(topic: _Topic, subscribers: Iterable[_Subscriber], ticket: int, item: _Item) -> int:
     """
-    Wake consumers after a delivery, without ``topic.lock`` held.
+    Store one numbered item in each mailbox and wake its consumer; hold no topic lock.
 
-    :returns: How many couldn't be woken because their loop closed since the
-        delivery; those slots are dropped.
+    A slot whose loop has closed is dropped.
+
+    :returns: How many slots took the item: not ones that left after the
+        item was numbered, nor ones whose loop has closed.
     """
-    failed = 0
-    for subscriber in wake:
-        try:
-            subscriber.wake()
-        except RuntimeError:
-            failed += 1
-            with topic.lock:
-                _discard_locked(topic, subscriber)
-    return failed
+    delivered = 0
+    for subscriber in subscribers:
+        if subscriber.loop.is_closed():
+            _discard(topic, subscriber)
+            continue
+        taken, wake = subscriber.enqueue(ticket, item)
+        if not taken:
+            continue
+        if wake:
+            try:
+                subscriber.wake()
+            except RuntimeError:
+                _discard(topic, subscriber)
+                continue
+        delivered += 1
+    return delivered
 
 
 def _drop_if_closed(conversation_id: str, topic: _Topic) -> None:
@@ -486,11 +532,11 @@ def publish(conversation_id: str, event: dict[str, Any]) -> int:
     ``conversation_id`` (typical between turns when nothing is
     listening).
 
-    The event's position is assigned and the event is enqueued for every
-    subscriber in one hold of the conversation's own lock, the lock a new
-    subscriber registers under. So each subscriber receives a conversation's
-    events in position order, and every event after the position a subscriber
-    joined at reaches it.
+    The event's position is assigned, and its subscribers taken, in one short
+    hold of the conversation's own lock, the lock a new subscriber registers
+    under; it is delivered after that lock is released. So each subscriber
+    receives a conversation's events in position order, and every event after
+    the position a subscriber joined at reaches it.
 
     :param conversation_id: The conversation to publish to,
         e.g. ``"conv_abc123"``.
@@ -528,25 +574,16 @@ def publish(conversation_id: str, event: dict[str, Any]) -> int:
         return 0
     positioned = live_event.get("type") not in VIEWER_SCOPED_EVENT_TYPES
     while (topic := _current_topic(conversation_id)) is not None:
-        scheduled = 0
-        wake: list[_Subscriber] = []
-        with topic.lock:
-            # A topic whose last subscriber left after the lookup takes no
-            # events; a new subscriber may have started the next one.
-            retired = topic.closed
-            if not retired:
-                if positioned:
-                    topic.seq += 1
-                    item: _Item = (topic.seq, live_event)
-                else:
-                    item = (None, live_event)
-                for subscriber in list(topic.subscribers):
-                    if _deliver_locked(topic, subscriber, item, wake):
-                        scheduled += 1
-        scheduled -= _wake(topic, wake)
+        claimed = _claim(topic, positioned=positioned)
+        if claimed is None:
+            # The topic's last subscriber left after the lookup; a new
+            # subscriber may have started the next one.
+            _drop_if_closed(conversation_id, topic)
+            continue
+        ticket, seq, subscribers = claimed
+        scheduled = _deliver(topic, subscribers, ticket, (seq, live_event))
         _drop_if_closed(conversation_id, topic)
-        if not retired:
-            return scheduled
+        return scheduled
     return 0
 
 
@@ -586,11 +623,10 @@ def close(conversation_id: str) -> None:
     topic = _current_topic(conversation_id)
     if topic is None:
         return
-    wake: list[_Subscriber] = []
-    with topic.lock:
-        for subscriber in list(topic.subscribers):
-            _deliver_locked(topic, subscriber, _DONE, wake)
-    _wake(topic, wake)
+    claimed = _claim(topic, positioned=False)
+    if claimed is not None:
+        ticket, _, subscribers = claimed
+        _deliver(topic, subscribers, ticket, _DONE)
     _drop_if_closed(conversation_id, topic)
 
 
@@ -611,11 +647,14 @@ def shutdown_all() -> None:
         # whole backing rather than the current workspace's slice.
         topics = list(_subscribers.all_values())
     for topic in topics:
-        with topic.lock:
-            wake = [subscriber for subscriber in topic.subscribers if subscriber.enqueue(_DONE)]
-        for subscriber in wake:
-            with contextlib.suppress(RuntimeError):
-                subscriber.wake()
+        claimed = _claim(topic, positioned=False)
+        if claimed is None:
+            continue
+        ticket, _, subscribers = claimed
+        for subscriber in subscribers:
+            if subscriber.enqueue(ticket, _DONE)[1]:
+                with contextlib.suppress(RuntimeError):
+                    subscriber.wake()
 
 
 @dataclass
@@ -815,14 +854,13 @@ def _join(conversation_id: str, loop: asyncio.AbstractEventLoop) -> tuple[_Subsc
                 _subscribers[conversation_id] = topic
         with topic.lock:
             if not topic.closed:
-                entry = _Subscriber(loop, topic)
-                topic.subscribers.add(entry)
+                entry = _Subscriber(loop, topic, next_ticket=topic.ticket + 1)
+                topic.subscribers = topic.subscribers | {entry}
                 return entry, topic.seq
 
 
 def _leave(conversation_id: str, entry: _Subscriber) -> None:
     """Unregister a mailbox; the conversation's last one retires its topic."""
     topic = entry.topic
-    with topic.lock:
-        _discard_locked(topic, entry)
+    _discard(topic, entry)
     _drop_if_closed(conversation_id, topic)
