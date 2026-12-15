@@ -5830,13 +5830,18 @@ describe("Set up my project", () => {
     ["a team with a role", true, LEVEL_EDIT, true, "", [{ id: "builder", name: "Builder" }], false],
     ["a project without the beta", true, LEVEL_EDIT, false, "", [], false],
     ["a project with a mandate proposal waiting", true, LEVEL_EDIT, true, "", [], false],
+    // It can only be dismissed, so nothing waits to be accepted.
+    ["a project whose only proposal was replaced", true, LEVEL_EDIT, true, "", [], true],
   ] as const)(
     "shows it to %s only while the project needs setup",
     async (_case, owned, level, betaAvailable, mandate, roles, shown) => {
       const roster = serveRoster(...roles);
-      const proposals = _case.includes("proposal")
-        ? [{ id: "p1", text: "Ship daily.", source_session_id: "lead-1", updated_at: 1 }]
-        : [];
+      const waiting = { id: "p1", text: "Ship daily.", source_session_id: "lead-1", updated_at: 1 };
+      const proposals = _case.includes("replaced")
+        ? [{ ...waiting, replaced: true }]
+        : _case.includes("proposal")
+          ? [waiting]
+          : [];
       serve({
         owned,
         level,
