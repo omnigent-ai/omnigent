@@ -19,7 +19,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import NoReturn
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
@@ -4786,8 +4786,7 @@ async def _send_operands(text: str | None, keys: str) -> list[tuple[str, ...]]:
     instance.running = True
     instance.wake_idle_watcher = Mock()
     instance._tmux = fake_tmux  # type: ignore[method-assign]
-    with patch("omnigent.inner.terminal.asyncio.sleep", new=AsyncMock()):
-        result = await instance.send(text, keys=keys)
+    result = await instance.send(text, keys=keys)
     assert result == {"status": "sent"}, result
     return calls
 
@@ -4796,9 +4795,9 @@ def test_tmux_literal_arg_escapes_only_a_trailing_semicolon() -> None:
     """A trailing ``;`` is escaped so tmux does not end the command at it."""
     from omnigent.inner.terminal import _tmux_literal_arg
 
-    assert _tmux_literal_arg("ls;") == "ls\;"
-    assert _tmux_literal_arg(";") == "\;"
-    assert _tmux_literal_arg("a\;") == "a\\\;"
+    assert _tmux_literal_arg("ls;") == r"ls\;"
+    assert _tmux_literal_arg(";") == r"\;"
+    assert _tmux_literal_arg(r"a\;") == r"a\\;"
     for value in ("", "echo hi", "a;b", "-N 5", "#(id)", "Enter"):
         assert _tmux_literal_arg(value) == value, value
 
@@ -4817,7 +4816,7 @@ async def test_send_types_option_like_text_as_a_single_operand() -> None:
 async def test_send_presses_option_like_key_names_as_operands() -> None:
     """Key names that look like tmux options are operands after ``--``, not options."""
     calls = await _send_operands(None, keys="-N ; Enter")
-    assert [_operand_after_marker(call) for call in calls] == ["-N", "\;", "Enter"]
+    assert [_operand_after_marker(call) for call in calls] == ["-N", r"\;", "Enter"]
 
 
 async def test_send_chunks_each_carry_the_end_of_options_marker() -> None:
@@ -4829,5 +4828,5 @@ async def test_send_chunks_each_carry_the_end_of_options_marker() -> None:
     text = "a" * (_SEND_KEYS_LITERAL_CHARS_PER_CALL - 1) + ";" + "-b"
     calls = await _send_operands(text, keys="Enter")
     operands = [_operand_after_marker(call) for call in calls]
-    assert operands[0] == "a" * (_SEND_KEYS_LITERAL_CHARS_PER_CALL - 1) + "\;"
+    assert operands[0] == "a" * (_SEND_KEYS_LITERAL_CHARS_PER_CALL - 1) + r"\;"
     assert operands[1:] == ["-b", "Enter"]

@@ -102,7 +102,12 @@ def _proc_mount_options(mountinfo: Path | None = None) -> dict[str, str] | None:
             continue
         if mount_parts[4] != "/proc" or fs_parts[0] != "proc":
             continue
-        return dict(option.partition("=")[::2] for option in fs_parts[2].split(",") if option)
+        options: dict[str, str] = {}
+        for option in fs_parts[2].split(","):
+            if option:
+                key, _, value = option.partition("=")
+                options[key] = value
+        return options
     return None
 
 

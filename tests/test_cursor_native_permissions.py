@@ -1430,7 +1430,7 @@ def test_literal_pane_text_cleans_control_characters() -> None:
         ("plain answer", "plain answer"),
         ("two\nlines\r\nand\ttab", "two lines and tab"),
         ("bell\x07 esc\x1b[0m del\x7f c1\x9b", "bell esc[0m del c1"),
-        ("ends with;", "ends with\;"),
+        ("ends with;", r"ends with\;"),
         # Format-job text stays text: -l -- types it literally.
         ("#(MARK)", "#(MARK)"),
     ]
