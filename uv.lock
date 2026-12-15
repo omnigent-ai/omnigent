@@ -3758,7 +3758,7 @@ test = [
 
 [[package]]
 name = "omnigent-a2ui"
-version = "0.26.0.dev0"
+version = "0.27.0.dev0"
 source = { editable = "integrations/a2ui" }
 
 [[package]]
