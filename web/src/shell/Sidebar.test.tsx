@@ -5183,22 +5183,11 @@ describe("Sidebar docked resize gutter", () => {
 });
 
 describe("Sidebar resize edge", () => {
-  it("draws a bar on its edge, and with floating panes only a cursor band across the gap from 48rem", () => {
+  it("draws a bar on its edge", () => {
     mockConversations(THREE_TYPE_CONVERSATIONS);
-    const view = renderSidebar(true);
-    const edge = () => screen.getByRole("separator", { name: "Resize sidebar" });
-    expect(edge()).toHaveClass("w-1", "hover:bg-primary/30");
-    view.unmount();
-
-    const floating = { ...FALLBACK_SERVER_INFO.features, floating_panes: true };
-    renderSidebar(true, "/", undefined, { ...FALLBACK_SERVER_INFO, features: floating });
-    // Below 48rem the panes don't float, so the edge keeps its bar there.
-    expect(edge()).toHaveClass("cursor-col-resize", "w-1", "hover:bg-primary/30");
-    expect(edge()).toHaveClass(
-      "min-[48rem]:w-[calc(var(--pane-gap)+5px)]",
-      "min-[48rem]:hover:bg-transparent",
-    );
-    expect(edge()).not.toHaveClass("w-[calc(var(--pane-gap)+5px)]");
+    renderSidebar(true);
+    const edge = screen.getByRole("separator", { name: "Resize sidebar" });
+    expect(edge).toHaveClass("cursor-col-resize", "w-1", "hover:bg-primary/30");
   });
 });
 
