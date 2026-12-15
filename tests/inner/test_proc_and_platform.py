@@ -1508,3 +1508,28 @@ def test_claude_bridge_accepts_long_path_when_tempdir_is_short_alias(tmp_path: P
     )
     assert result.returncode == 0, result.stderr
     assert target.is_dir()
+
+
+def test_refresh_process_tree_reports_only_new_descendants(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The census loop backs off on a quiet tree, so the signal must be exact."""
+
+    class _Process:
+        pid = 4242
+        returncode = None
+
+    snapshots = [
+        {4242: 1.0},
+        {4242: 1.0},
+        {4242: 1.0, 4243: 2.0},
+        {4242: 1.0, 4243: 2.0},
+    ]
+    monkeypatch.setattr(_proc, "_snapshot_identities", lambda pid: snapshots.pop(0))
+
+    process = _Process()
+    assert _proc.refresh_process_tree(process) is True
+    assert _proc.refresh_process_tree(process) is False
+    assert _proc.refresh_process_tree(process) is True
+    assert _proc.refresh_process_tree(process) is False
+    _proc._remember_identities(process, {}, remove=True)
