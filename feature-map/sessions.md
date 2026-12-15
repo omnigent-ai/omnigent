@@ -911,6 +911,8 @@ the header menu), and each place is a separate entry point.
   While proposals wait, the owner and Managers see their count on the menu's
   **Edit mandate** and on Rules → Mandate's **Edit mandate**, and a dot on ⋯; the
   count re-reads every minute and clears as each one is accepted or dismissed.
+  A proposal a newer one from its session replaced isn't counted, as it can only be
+  dismissed.
   When the Lead proposes one, its reply carries a `factory-mandate-proposal` block
   (`{"id": …}`, format in `web/src/lib/factoryFences.ts`) that its chat draws as a
   **Mandate proposal** card. The card loads the text by id from the session's own

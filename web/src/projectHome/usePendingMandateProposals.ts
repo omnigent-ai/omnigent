@@ -2,6 +2,7 @@
 
 import { useQuery } from "@tanstack/react-query";
 import { factoryKeys, listMandateProposals } from "@/lib/factoryApi";
+import { isReplacedProposal } from "@/lib/mandateProposals";
 import { isLastingRefusal, isRetryableRequestError } from "@/lib/queryRetry";
 
 /** Proposals arrive from agents with no live event, so the count re-reads this often. */
@@ -22,6 +23,7 @@ export function usePendingMandateProposals(
 /**
  * The waiting count, and whether it's known yet: a first read still on its way, or failing for
  * now, leaves it unknown. A lasting refusal, such as a server without the routes, counts none.
+ * A replaced proposal can only be dismissed, so it isn't counted, though the dialog lists it.
  */
 export function usePendingMandateProposalsState(
   projectId: string | null,
@@ -41,8 +43,9 @@ export function usePendingMandateProposalsState(
   });
   // A lasting refusal leaves nothing to count, even proposals read before it.
   if (!enabled || isLastingRefusal(proposals.error)) return { count: 0, known: true };
+  const items = proposals.data?.items ?? [];
   return {
-    count: proposals.data?.items.length ?? 0,
+    count: items.filter((item) => !isReplacedProposal(item, items)).length,
     known: proposals.data !== undefined,
   };
 }

@@ -14,8 +14,8 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-/** Answers each proposals read with `status(read)`, one proposal when it's 200. */
-function serve(status: (read: number) => number) {
+/** Answers each proposals read with `status(read)`, and *items* when it's 200. */
+function serve(status: (read: number) => number, items: object[] = [{ id: "proposal-1" }]) {
   let reads = 0;
   vi.stubGlobal(
     "fetch",
@@ -24,7 +24,7 @@ function serve(status: (read: number) => number) {
       const code = status(reads);
       const body =
         code === 200
-          ? { items: [{ id: "proposal-1" }], next_cursor: null }
+          ? { items, next_cursor: null }
           : { error: { code: "unavailable", message: "Unavailable" } };
       return new Response(JSON.stringify(body), {
         status: code,
@@ -57,6 +57,21 @@ function renderCount(gate: Partial<Gate> = {}) {
 }
 
 const advance = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
+
+it("leaves out a proposal its session replaced, which can only be dismissed", async () => {
+  // A numeric session id, as some deployments write them.
+  const proposal = { text: "Ship daily.", source_session_id: "9007199254740993" };
+  serve(
+    () => 200,
+    [
+      { ...proposal, id: "earlier", updated_at: 1, replaced: true },
+      { ...proposal, id: "newer", updated_at: 2, replaced: false },
+    ],
+  );
+  const count = renderCount();
+  await advance(1_000);
+  expect(count.result.current).toBe(1);
+});
 
 it("re-reads the count every minute", async () => {
   const reads = serve(() => 200);
