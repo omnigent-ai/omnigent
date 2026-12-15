@@ -324,9 +324,11 @@ _MCP_PROTOCOL_VERSION = "2024-11-05"
 # on its MCP stdout. Standard MCP notification — unrelated to the
 # experimental Claude Channels feature that this module no longer
 # uses.
-# Match Claude's default until an explicit evaluate-policy timeout is configured.
-# If that timeout changes, use this same constant for it and the deadline.
-_CLAUDE_POLICY_HOOK_TIMEOUT_S = 600.0
+# Command-hook timeout for hooks that wait on a human verdict. Claude Code
+# treats a timed-out hook as non-blocking, so a shorter value lets the tool run.
+_VERDICT_HOOK_TIMEOUT_S = 86400
+# The evaluate-policy hook's timeout; its relay and deadline derive from this too.
+_CLAUDE_POLICY_HOOK_TIMEOUT_S = float(_VERDICT_HOOK_TIMEOUT_S)
 TOOLS_CHANGED_READY_TIMEOUT_S = 30.0
 _TOOLS_CHANGED_POST_TIMEOUT_S = 10.0
 # The control POST carries an empty JSON object; anything larger is not ours.
@@ -346,9 +348,6 @@ _MCP_CALL_CANCEL_EVENT: ContextVar[threading.Event | None] = ContextVar(
 _TOOL_RELAY_POST_TIMEOUT_S = _TOOL_CALL_TIMEOUT_S + 30.0
 # Backstop per-request threads above any expected client tool-call fan-out.
 _MAX_CONCURRENT_MCP_REQUESTS = 64
-# Command-hook timeout for hooks that wait on a human verdict. Claude Code
-# treats a timed-out hook as non-blocking, so a shorter value lets the tool run.
-_VERDICT_HOOK_TIMEOUT_S = 86400
 # Web-UI → Claude input now flows through tmux send-keys, not
 # Claude's experimental Channels MCP capability. The runner writes
 # ``tmux.json`` after the Claude terminal launches; the harness

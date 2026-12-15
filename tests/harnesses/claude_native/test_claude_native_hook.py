@@ -23,6 +23,7 @@ import pytest
 from omnigent._platform import stable_user_id
 from omnigent.harnesses.claude_native import hook as claude_native_hook
 from omnigent.harnesses.claude_native.bridge import (
+    _CLAUDE_POLICY_HOOK_TIMEOUT_S,
     OBSERVER_HOOK_STDERR_FILE,
     ClaudeNativeHookInterpreterMismatchError,
     approval_wait_is_fresh,
@@ -1876,7 +1877,7 @@ def test_build_hook_settings_policy_hooks_wait_for_a_human_verdict(
         if "evaluate-policy" in hook.get("command", "")
     ]
     assert len(policy_hooks) >= 4  # PreToolUse, PostToolUse, PostToolUseFailure, UserPromptSubmit
-    assert {hook.get("timeout") for hook in policy_hooks} == {86400}
+    assert {hook.get("timeout") for hook in policy_hooks} == {_CLAUDE_POLICY_HOOK_TIMEOUT_S}
 
 
 def test_build_hook_settings_captures_observer_stderr(tmp_path: Path) -> None:
@@ -2930,7 +2931,9 @@ def test_generated_policy_command_delivers_its_verdict_through_the_fast_exit(
             clock_dir = tmp_path / "clock"
             clock_dir.mkdir()
             date = clock_dir / "date"
-            date.write_text(f"#!/bin/sh\necho {int(time.time()) - 539}\n")
+            date.write_text(
+                f"#!/bin/sh\necho {int(time.time() - _CLAUDE_POLICY_HOOK_TIMEOUT_S) + 61}\n"
+            )
             date.chmod(0o755)
             env["PATH"] = str(clock_dir) + os.pathsep + env["PATH"]
         process = subprocess.Popen(
