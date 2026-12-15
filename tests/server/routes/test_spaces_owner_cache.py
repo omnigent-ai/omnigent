@@ -12,6 +12,7 @@ import os
 import re
 import threading
 import time
+from collections import Counter
 from collections.abc import Awaitable, Callable, Iterable, Iterator
 from pathlib import Path
 from types import SimpleNamespace
@@ -4029,6 +4030,14 @@ def test_a_republish_without_read_ends_the_old_sockets(
         assert published.status_code == 200, published.text
         return published.json()
 
+    reconnects: list[str] = []
+    original_reconnect = SpaceUpdateHub.reconnect_space
+
+    def reconnecting(self: SpaceUpdateHub, space_id: str) -> None:
+        reconnects.append(space_id)
+        original_reconnect(self, space_id)
+
+    monkeypatch.setattr(SpaceUpdateHub, "reconnect_space", reconnecting)
     with _one_loop_client(stores, tmp_path, features="spaces,space_owner_cache") as client:
         created = client.post("/v1/spaces", json={"name": "Board"}, headers=_as(ALICE))
         assert created.status_code == 201, created.text
@@ -4072,9 +4081,13 @@ def test_a_republish_without_read_ends_the_old_sockets(
             else:
                 assert socket.receive_json()["type"] == "snapshot"
 
+            reconnects.clear()
             r2 = publish_revision(
                 client, space, write_only, r1["version"], republish, while_held=while_held
             )
+            # The commit reconnects the sockets once; only the retry, a replay, does so again.
+            retried = republish == "fails-after-its-commit-then-is-retried"
+            assert reconnects == [space["id"]] * (2 if retried else 1)
             if republish == "succeeds-while-a-snapshot-load-is-held":
                 # Another socket of the viewer asks for the same R1 set after the republish: it
                 # is refused, rather than joining the load still held from before it.
@@ -4160,25 +4173,41 @@ def test_an_agent_connection_is_refused_while_the_owner_s_own_socket_works(
     assert read.json()["result"]["value"] == {"title": "Ship"}
 
 
+@pytest.mark.parametrize("single_process", [True, False], ids=["attested", "unattested"])
 def test_a_socket_admission_reads_the_viewers_registration_once(
-    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    stores: SimpleNamespace,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    single_process: bool,
 ) -> None:
     # The identity check and the access check of one admission share one registration read;
     # the checks around a snapshot stay fresh, run only after the subscribe, and the socket
-    # admitted this way gets its snapshot.
+    # admitted this way gets its snapshot. Each check (admission, before the load and after it)
+    # resolves the space once, also when the provider leaves the space uncached.
+    from omnigent.spaces.service import SpaceService
+
     registered = threading.Event()
     at_registration: list[int] = []
+    resolving: list[SpaceService] = []  # held, so each service keeps a distinct id
     original_subscribe = SpaceUpdateHub.subscribe
+    original_resolve = SpaceService._resolve_uncached
 
     def registering(self: SpaceUpdateHub, *args: Any, **keywords: Any) -> Any:
         at_registration.append(len(statements))
         registered.set()
         return original_subscribe(self, *args, **keywords)
 
+    def resolved(self: SpaceService, app_id: str) -> Any:
+        resolving.append(self)
+        return original_resolve(self, app_id)
+
     monkeypatch.setattr(SpaceUpdateHub, "subscribe", registering)
-    with _one_loop_client(stores, tmp_path, features="spaces,space_owner_cache") as client:
+    with _one_loop_client(
+        stores, tmp_path, features="spaces,space_owner_cache", single_process=single_process
+    ) as client:
         space = _published_sync(client)
         record = _create(client, space, "Ship", "c1")
+        monkeypatch.setattr(SpaceService, "_resolve_uncached", resolved)
         with (
             recorded_statements(stores.db_uri) as statements,
             client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket,
@@ -4192,6 +4221,8 @@ def test_a_socket_admission_reads_the_viewers_registration_once(
     admission = statements[: at_registration[0]]
     registration_reads = [sql for sql in admission if "users.created_at" in sql]
     assert len(registration_reads) == 1, admission
+    per_check = Counter(id(service) for service in resolving)
+    assert sorted(per_check.values()) == [1, 1, 1], per_check
 
 
 def test_a_socket_being_denied_pins_no_stream_capacity(

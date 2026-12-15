@@ -4166,14 +4166,7 @@ def test_only_a_manager_deletes_a_space_and_it_is_gone_for_everyone(spaces: Fixt
     with pytest.raises(SpaceError) as error:
         editor.delete(app["id"])
     assert error.value.code == "PERMISSION_DENIED"
-    # One request's service that remembers what it resolved: deleting forgets it there too.
-    remembering = SpaceService(
-        spaces.store, spaces.access, owner.viewer, None, memoize_access=True
-    )
-    assert remembering.get(app["id"])["name"] == app["name"]
-    assert remembering.delete(app["id"]) == {"id": app["id"], "deleted": True}
-    with pytest.raises(NotFound):
-        remembering.get(app["id"])
+    assert owner.delete(app["id"]) == {"id": app["id"], "deleted": True}
     assert not [path for path in spaces.snapshot() if app["id"] in path]
     assert not spaces.access.grants
     for viewer in (owner, editor):

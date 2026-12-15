@@ -1908,10 +1908,11 @@ def create_spaces_router(
             request,
             lambda service: service.publish(app_id, body, outcome=outcome, from_agent=from_agent),
         )
-        # A replay reconnects them too, so retrying a publish repairs any close a failure missed.
-        hub.reconnect_space(app_id)
-        # A replay of an earlier identical publish publishes nothing new.
-        if outcome.created:
+        if not outcome.created:
+            # A replay publishes nothing new but reconnects them too, so retrying a publish
+            # repairs any close a failure missed.
+            hub.reconnect_space(app_id)
+        else:
             kind = "first" if body.get("if_version") is None else "republish"
             note(space_publish_kind=kind)
             _emit_space_event(
@@ -2369,8 +2370,8 @@ def create_spaces_router(
             return service
 
         def still_reads() -> bool:
-            # A fresh, unmemoized resolution each time: a revoke, or a publication that withdrew
-            # the revision or its data.read, between the checks must be seen.
+            # A new service each time, so a revoke, or a publication that withdrew the revision
+            # or its data.read, between the checks is seen; within one check it resolves once.
             service = SpaceService(
                 space_store,
                 space_access,
@@ -2378,6 +2379,7 @@ def create_spaces_router(
                 None,
                 _display_names,
                 cache=cache,
+                memoize_access=True,
                 cached_space=app_id,
             )
             if not service.can_read(app_id):

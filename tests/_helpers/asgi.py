@@ -25,7 +25,9 @@ def cancel_request_task(
 
     The app's routes and its loop-owned state live on the TestClient's portal loop, so
     the request runs there; cancelling the caller's task reproduces a client that
-    disconnects mid-request. *release* is set and the task joined however this ends.
+    disconnects mid-request. *release* is set however this ends. The call returns once
+    the task's future reports the cancellation, which can come before the task's own cleanup
+    and before work it handed to a thread ends, so callers wait for the outcomes they assert.
     """
 
     async def send() -> None:
@@ -40,6 +42,6 @@ def cancel_request_task(
         client.portal.call(handle.cancel)
     finally:
         release.set()
-        # The cancelled request ends as cancelled; any other failure is the app's, and raised.
+        # A cancelled future answers at once; any other failure is the app's, and raised.
         with contextlib.suppress(concurrent.futures.CancelledError):
             handle.result(10)

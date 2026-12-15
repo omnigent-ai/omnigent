@@ -40,70 +40,56 @@ def test_short_pages_are_followed_up_to_the_requested_limit(spaces: Fixture) -> 
     assert third["id"] not in {record["id"] for record in records}
 
 
-def test_deleted_history_is_walked_to_the_live_records(spaces: Fixture) -> None:
+def _board_after_deleted_history(
+    spaces: Fixture, monkeypatch: pytest.MonkeyPatch, deleted: int
+) -> tuple[SpaceService, dict, dict]:
+    """A board whose live record follows *deleted* deleted entries, listed two entries per
+    page by the scan budget, and that record."""
     from omnigent.spaces import service as service_module
 
-    original = service_module._DATA_STORE_LIMITS
-    service_module._DATA_STORE_LIMITS = dataclass_replace(original, max_scan_per_list=2)
-    try:
-        service = spaces.service()
-        app = publish_board(service)
-        gone = [
-            rpc(service, app, "create", value={"title": f"Gone {n}"}, operation_id=f"g{n}")
-            for n in range(6)
-        ]
-        stays = rpc(service, app, "create", value={"title": "Stays"}, operation_id="c9")
-        for number, record in enumerate(gone):
-            rpc(
-                service,
-                app,
-                "delete",
-                id=record["id"],
-                if_version=record["version"],
-                operation_id=f"d{number}",
-            )
-        records = _records(service, app, "cards", 10)
-    finally:
-        service_module._DATA_STORE_LIMITS = original
+    monkeypatch.setattr(
+        service_module,
+        "_DATA_STORE_LIMITS",
+        dataclass_replace(service_module._DATA_STORE_LIMITS, max_scan_per_list=2),
+    )
+    service = spaces.service()
+    app = publish_board(service)
+    for number in range(deleted):
+        record = rpc(
+            service, app, "create", value={"title": f"Gone {number}"}, operation_id=f"g{number}"
+        )
+        rpc(
+            service,
+            app,
+            "delete",
+            id=record["id"],
+            if_version=record["version"],
+            operation_id=f"d{number}",
+        )
+    stays = rpc(service, app, "create", value={"title": "Stays"}, operation_id="c9")
+    return service, app, stays
+
+
+def test_deleted_history_is_walked_to_the_live_records(
+    spaces: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service, app, stays = _board_after_deleted_history(spaces, monkeypatch, deleted=6)
 
     # Six deleted entries span three scan-budget pages; the walk follows them all.
-    assert records == [{"id": stays["id"], "version": stays["version"]}]
+    assert _records(service, app, "cards", 10) == [
+        {"id": stays["id"], "version": stays["version"]}
+    ]
 
 
-def test_the_walk_stops_at_its_page_budget_and_reports_it(spaces: Fixture) -> None:
+def test_the_walk_stops_at_its_page_budget_and_reports_it(
+    spaces: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from omnigent.server import spaces as spaces_routes
-    from omnigent.spaces import service as service_module
+    from omnigent.stores.space_store import CapacityExceeded
 
-    original_limits = service_module._DATA_STORE_LIMITS
-    service_module._DATA_STORE_LIMITS = dataclass_replace(original_limits, max_scan_per_list=2)
-    monkeypatched = pytest.MonkeyPatch()
-    monkeypatched.setattr(spaces_routes, "SPACE_UPDATES_MAX_SNAPSHOT_LIST_PAGES", 5)
-    try:
-        service = spaces.service()
-        app = publish_board(service)
-        for number in range(12):
-            record = rpc(
-                service,
-                app,
-                "create",
-                value={"title": f"Gone {number}"},
-                operation_id=f"g{number}",
-            )
-            rpc(
-                service,
-                app,
-                "delete",
-                id=record["id"],
-                if_version=record["version"],
-                operation_id=f"d{number}",
-            )
-        rpc(service, app, "create", value={"title": "Stays"}, operation_id="c9")
-        from omnigent.stores.space_store import CapacityExceeded as WalkBudget
+    monkeypatch.setattr(spaces_routes, "SPACE_UPDATES_MAX_SNAPSHOT_LIST_PAGES", 5)
+    service, app, _stays = _board_after_deleted_history(spaces, monkeypatch, deleted=12)
 
-        with pytest.raises(WalkBudget) as reported:
-            _records(service, app, "cards", 10)
-    finally:
-        service_module._DATA_STORE_LIMITS = original_limits
-        monkeypatched.undo()
-
-    assert isinstance(reported.value, WalkBudget)
+    # Twelve deleted entries take six pages before the live record: past the walk's five.
+    with pytest.raises(CapacityExceeded):
+        _records(service, app, "cards", 10)
