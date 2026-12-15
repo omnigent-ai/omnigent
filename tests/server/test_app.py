@@ -11,7 +11,7 @@ import asyncio
 import logging
 import os
 import sys
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
@@ -82,6 +82,15 @@ def test_server_version_reads_version_constant() -> None:
     assert server_app._server_version() == VERSION
 
 
+@pytest.fixture
+def restore_switch_interval() -> Iterator[None]:
+    """Put the interpreter's switch interval back, whatever the code under test did to it."""
+    original = sys.getswitchinterval()
+    yield
+    sys.setswitchinterval(original)
+
+
+@pytest.mark.usefixtures("restore_switch_interval")
 @pytest.mark.parametrize("setting", ["fast", "nan", "0.09", "5.1"])
 def test_switch_interval_setting_outside_its_range_is_reported_and_ignored(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, setting: str
@@ -99,6 +108,7 @@ def test_switch_interval_setting_outside_its_range_is_reported_and_ignored(
     assert repr(setting) in message
 
 
+@pytest.mark.usefixtures("restore_switch_interval")
 @pytest.mark.parametrize("setting", [None, " "])
 def test_unset_or_blank_switch_interval_setting_changes_nothing(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, setting: str | None

@@ -256,11 +256,11 @@ async def test_lifespan_releases_startup_heap_when_it_fails_after_freezing(
     from omnigent.runtime import get_terminal_registry
 
     monkeypatch.delenv("OMNIGENT_SERVER_GC_FREEZE", raising=False)
+    switch_interval_before = sys.getswitchinterval()
     if failure == "serving":
         monkeypatch.setenv("OMNIGENT_SERVER_GIL_SWITCH_INTERVAL_MS", "0.5")
-    switch_interval_before = sys.getswitchinterval()
-    # Put it back even if the server does not, so a regression cannot leak into later tests.
-    request.addfinalizer(lambda: sys.setswitchinterval(switch_interval_before))
+        # Put it back even if the server does not, so a regression cannot leak into later tests.
+        request.addfinalizer(lambda: sys.setswitchinterval(switch_interval_before))
     registry = get_terminal_registry()
     real_shutdown = registry.shutdown
 
