@@ -7944,7 +7944,7 @@ function NewChatLandingContent({
     <NewSessionFactory
       onChooseIdea={(prompt) => {
         setMessage(prompt);
-        clearTaggedMentionsRef.current();
+        resetTaggedMentionsRef.current();
         linkSpaceRef.current = undefined;
         keptLinkedRef.current = null;
         forgetKeptLinkedPrompt(siblingSourceId, null);

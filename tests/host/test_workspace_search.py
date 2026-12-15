@@ -316,6 +316,74 @@ async def test_fuzzy_results_keep_to_the_path_scopes_and_globs(tmp_path: Path) -
     assert _paths(globbed) == ["docs/workspace.md"]
 
 
+@pytest.mark.parametrize(
+    ("base", "expected_tracked", "expected_untracked"),
+    [
+        ("src", ["a.txt", "deep/b.txt"], ["deep/new.txt", "new-a.txt", "new-z.txt"]),
+        ("src/deep", ["b.txt"], ["new.txt"]),
+        ("missing", [], []),
+    ],
+)
+def test_a_scoped_corpus_checks_only_the_tracked_paths_beneath_it(
+    tmp_path: Path,
+    base: str,
+    expected_tracked: list[str],
+    expected_untracked: list[str],
+) -> None:
+    checked = 0
+
+    class CountedPath(str):
+        def startswith(
+            self, prefix: str | tuple[str, ...], start: int = 0, end: int | None = None
+        ) -> bool:
+            nonlocal checked
+            checked += 1
+            return super().startswith(prefix, start, end)
+
+    tracked = sorted(
+        CountedPath(path)
+        for path in [
+            *(f"aaa/{index:04}.txt" for index in range(4096)),
+            "src",
+            "src-other/outside.txt",
+            "src/a.txt",
+            "src/deep/b.txt",
+            "srcx/outside.txt",
+            *(f"zzz/{index:04}.txt" for index in range(4096)),
+        ]
+    )
+    listing = files_module.FileListing(
+        tracked=tracked,
+        untracked=[
+            "src/new-z.txt",
+            "src/a.txt",  # staged since the untracked listing
+            "src/deep/new.txt",
+            "src-other/outside.txt",
+            "src/new-a.txt",
+        ],
+        incomplete=False,
+    )
+    search = workspace_search._FuzzySearch(
+        root=tmp_path,
+        base=base,
+        scope=DirectoryScope((), ()),
+        query="",
+        limit=10,
+        include=[],
+        exclude=[],
+        include_git_ignored=False,
+        listing=listing,
+        source=FILE_SEARCH_SOURCE_WORKING_TREE,
+        in_scope=lambda path: True,
+        describe_link=lambda *args: pytest.fail("Corpora must not read metadata"),
+    )
+
+    corpora = workspace_search._git_corpora(search)
+
+    assert [corpus.paths for corpus in corpora] == [expected_tracked, expected_untracked]
+    assert checked <= len(expected_tracked) + 1
+
+
 async def test_fuzzy_mode_skips_deleted_files_and_never_describes_outside_links(
     tmp_path: Path,
 ) -> None:

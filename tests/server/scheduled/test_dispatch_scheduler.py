@@ -3887,9 +3887,7 @@ async def test_a_wake_claims_pending_runs_without_a_full_poll(
     assert run.status == "starting"
 
 
-async def test_a_wake_queued_before_triggers_were_turned_off_reads_nothing(
-    store, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_a_wake_queued_before_triggers_were_turned_off_reads_nothing(store) -> None:
     from omnigent.server.scheduled import session_triggers
 
     clock = FakeClock(1_800_000_000)
@@ -3903,40 +3901,34 @@ async def test_a_wake_queued_before_triggers_were_turned_off_reads_nothing(
         pending_reads.append(None)
         return list_pending(*args, **kwargs)
 
+    store.list_pending_runs = counting_list_pending
     fire = AsyncMock()
     scheduler = PersistentTaskScheduler(
         store, fire, AsyncMock(), now=clock.now, poll_seconds=3_600
     )
-    poll_finished = asyncio.Event()
-    wake_started = asyncio.Event()
-    wake_finished = asyncio.Event()
-    poll_once = scheduler.poll_once
-    claim_pending_once = scheduler._claim_pending_once
+    wake_pass = scheduler._claim_pending_once
+    wake_pass_queued, wake_pass_done = asyncio.Event(), asyncio.Event()
 
-    async def observed_poll() -> None:
-        await poll_once()
-        poll_finished.set()
+    async def observed_wake_pass():
+        wake_pass_queued.set()
+        await wake_pass()
+        wake_pass_done.set()
 
-    async def observed_wake() -> None:
-        wake_started.set()
-        await claim_pending_once()
-        wake_finished.set()
-
-    monkeypatch.setattr(scheduler, "poll_once", observed_poll)
-    monkeypatch.setattr(scheduler, "_claim_pending_once", observed_wake)
+    scheduler._claim_pending_once = observed_wake_pass
     try:
         await scheduler.start()
-        # The first poll runs at start; the next is an hour away.
-        await asyncio.wait_for(poll_finished.wait(), 10)
-        _record_events(store, task, ["s1"], int(clock.now()))
-        store.list_pending_runs = counting_list_pending
+        # The first poll runs at start and reads pending runs under the lock; the next
+        # is an hour away.
+        await poll_until_async(lambda: pending_reads)
         # A poll holds the lock while an event wakes the scheduler, and triggers are
         # turned off before the wake's pass gets it.
         async with scheduler._poll_lock:
+            pending_reads.clear()
+            _record_events(store, task, ["s1"], int(clock.now()))
             await asyncio.to_thread(scheduler.wake)
-            await asyncio.wait_for(wake_started.wait(), 10)
+            await asyncio.wait_for(wake_pass_queued.wait(), 10)
             enabled = False
-        await asyncio.wait_for(wake_finished.wait(), 10)
+        await asyncio.wait_for(wake_pass_done.wait(), 10)
         assert pending_reads == []
         fire.assert_not_awaited()
     finally:
