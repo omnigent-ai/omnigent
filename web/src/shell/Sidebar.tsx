@@ -7357,6 +7357,8 @@ function ConversationRowImpl({
       menuOpenRef.current = false;
       setMenuOpen(false);
     }
+    // The panel's context menu unmounts without calling its close handler.
+    contextMenuOpen.current = false;
   }, [
     isMobile,
     isEditing,
@@ -8204,6 +8206,8 @@ function ConversationRowImpl({
       onPointerEnter={(event) => {
         if (event.pointerType === "touch" || isMobile) return;
         pointerOnRow.current = true;
+        // Back on its own row from the panel: keep the panel and its running delay.
+        if (narrowActions && pointerFlyout && flyoutOpen) return;
         if (
           !menuOpen &&
           !contextMenuOpen.current &&
@@ -8214,7 +8218,6 @@ function ConversationRowImpl({
           if (narrowActions) {
             // The panel opens at once; the shared skim swap carries over the
             // previous flyout's expansion, else the details follow the delay.
-            // A previous row's open menu refuses the swap, keeping its panel.
             const expanded = closeOpenSessionFlyout !== null && openSessionFlyoutExpanded;
             // A previous row's open menu refuses the swap, keeping its panel.
             if (closeOpenSessionFlyout?.() === false) return;

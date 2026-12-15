@@ -1482,13 +1482,15 @@ describe("narrow session action panel", () => {
       expect(screen.queryByTestId(detailsId)).toBeNull();
       act(() => vi.advanceTimersByTime(delay - 1));
       expect(screen.queryByTestId(detailsId)).toBeNull();
-      // The delay keeps running while the pointer crosses onto the panel.
+      // The delay keeps running while the pointer crosses onto the panel and back.
       fireEvent.pointerLeave(link, { pointerType: "mouse", relatedTarget: panel });
       fireEvent.pointerEnter(panel, { pointerType: "mouse", relatedTarget: link });
+      fireEvent.pointerLeave(panel, { pointerType: "mouse", relatedTarget: link });
+      fireEvent.pointerEnter(link, { pointerType: "mouse", relatedTarget: panel });
       act(() => vi.advanceTimersByTime(1));
       expect(screen.getByTestId("session-actions-panel")).toBe(panel);
       expect(within(panel).getByTestId(detailsId)).toHaveTextContent("My Session");
-      fireEvent.pointerLeave(panel, { pointerType: "mouse", relatedTarget: document.body });
+      fireEvent.pointerLeave(link, { pointerType: "mouse", relatedTarget: document.body });
       act(() => vi.advanceTimersByTime(150));
       expect(screen.queryByTestId("session-actions-panel")).toBeNull();
       fireEvent.pointerEnter(link, { pointerType: "mouse" });
@@ -1621,19 +1623,27 @@ describe("narrow session action panel", () => {
     },
   );
 
-  it("leaves no inline menu open when a band change re-bands a held panel", () => {
-    renderSidebar();
-    const link = screen.getByRole("link", { name: "My Session" });
-    const row = within(link.closest("li")!);
-    vi.useFakeTimers();
-    const panel = hoverIntoActionsPanel(link);
-    openActionsPanelMore(panel);
-    setSidebarWidth(400);
-    expect(screen.queryByTestId("session-actions-panel")).toBeNull();
-    expect(screen.queryByRole("menu")).toBeNull();
-    expect(row.getByTestId("conversation-actions")).toHaveAttribute("aria-expanded", "false");
-    expect(link).not.toHaveClass("md:pr-20");
-  });
+  it.each(["more", "context menu"] as const)(
+    "leaves no menu open when a band change re-bands a panel held by its %s",
+    (menu) => {
+      renderSidebar();
+      const link = screen.getByRole("link", { name: "My Session" });
+      const row = within(link.closest("li")!);
+      vi.useFakeTimers();
+      const panel = hoverIntoActionsPanel(link);
+      if (menu === "more") openActionsPanelMore(panel);
+      else fireEvent.contextMenu(within(panel).getByTestId("conversation-actions"));
+      setSidebarWidth(400);
+      expect(screen.queryByTestId("session-actions-panel")).toBeNull();
+      expect(screen.queryByRole("menu")).toBeNull();
+      expect(row.getByTestId("conversation-actions")).toHaveAttribute("aria-expanded", "false");
+      expect(link).not.toHaveClass("md:pr-20");
+      // Back in the narrow band, the row opens its panel again.
+      setSidebarWidth(320);
+      fireEvent.pointerEnter(link, { pointerType: "mouse" });
+      expect(screen.getByTestId("session-actions-panel")).toBeInTheDocument();
+    },
+  );
   it("releases the panel after Mark unread closes More away from the row", async () => {
     renderSidebar();
     const link = screen.getByRole("link", { name: "My Session" });
