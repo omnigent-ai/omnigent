@@ -329,6 +329,10 @@ function MemorySettings({ server, viewer, searchAvailable }: MemorySettingsProps
           <label className="flex flex-col gap-1 text-sm">
             {searchAvailable ? "Search memories" : "Path prefix"}
             <input
+              {...settingsControlProps(
+                MANAGED_MEMORY_ENTRY,
+                searchAvailable ? "search" : "pathPrefix",
+              )}
               className="rounded border border-input bg-background px-2 py-1"
               value={prefixInput}
               onChange={(event) => {
@@ -345,7 +349,13 @@ function MemorySettings({ server, viewer, searchAvailable }: MemorySettingsProps
             />
           </label>
           {!searchAvailable && (
-            <Button type="submit" variant="outline" size="sm" disabled={busy}>
+            <Button
+              {...settingsControlProps(MANAGED_MEMORY_ENTRY, "filter")}
+              type="submit"
+              variant="outline"
+              size="sm"
+              disabled={busy}
+            >
               Filter
             </Button>
           )}

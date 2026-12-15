@@ -735,13 +735,13 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     routes: [
       { url: "/v1/settings/managed-memory", body: { enabled: true } },
       {
-        url: "/v1/memory/entries",
+        url: "/v1/memory/entries?page_size=25",
         body: { entries: [{ path: "memory-a", description: "A memory" }], next_page_token: null },
       },
       { url: "/v1/memory/entry?path=memory-a", status: 500, body: {} },
     ],
     ready: ["A memory", "Use managed memory"],
-    states: { "managed-memory": ["loaded", "preference-loaded"] },
+    states: { "managed-memory": ["loaded", "preference-loaded", "path-filter"] },
     actions: [
       {
         name: "delete memories",
@@ -757,7 +757,9 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
         name: "memory detail error",
         open: () => userEvent.click(screen.getByRole("button", { name: "View memory" })),
         witness: "Could not load memory.",
-        states: { "managed-memory": ["loaded", "detail-error", "preference-loaded"] },
+        states: {
+          "managed-memory": ["loaded", "detail-error", "preference-loaded", "path-filter"],
+        },
         close: () => userEvent.click(screen.getByRole("button", { name: "View memory" })),
       },
     ],
@@ -767,13 +769,27 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     scenario: "web memory list error",
     info: { memory: true },
     routes: [
-      { url: "/v1/memory/entries", status: 500, body: {} },
+      { url: "/v1/memory/entries?page_size=25", status: 500, body: {} },
       { url: "/v1/settings/managed-memory", status: 500, body: {} },
     ],
     ready: ["Could not load memories."],
     states: {
-      "managed-memory": ["error", "preference-error"],
+      "managed-memory": ["error", "preference-error", "path-filter"],
     },
+  },
+  {
+    section: "managed-memory",
+    scenario: "web memory search",
+    info: { memory: true, memory_search: true },
+    routes: [
+      { url: "/v1/settings/managed-memory", body: { enabled: true } },
+      {
+        url: "/v1/memory/entries?page_size=25",
+        body: { entries: [], next_page_token: null },
+      },
+    ],
+    ready: ["Search memories", "Use managed memory"],
+    states: { "managed-memory": ["loaded", "preference-loaded", "search"] },
   },
   {
     section: "general",

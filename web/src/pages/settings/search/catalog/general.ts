@@ -234,6 +234,9 @@ export const MANAGED_MEMORY_ENTRY = settingsEntry({
   parts: {
     toggle: "Use managed memory",
     retryPreference: "Retry loading memory setting",
+    pathPrefix: "Path prefix",
+    filter: "Filter",
+    search: "Search memories",
     selectPage: "Select all on this page",
     previous: "Previous page",
     next: "Next page",
@@ -245,6 +248,9 @@ export const MANAGED_MEMORY_ENTRY = settingsEntry({
   presence: {
     toggle: { states: ["preference-loaded"] },
     retryPreference: { states: ["preference-error"] },
+    pathPrefix: { states: ["path-filter"] },
+    filter: { states: ["path-filter"] },
+    search: { states: ["search"] },
     previous: { states: ["loaded"] },
     next: { states: ["loaded"] },
     selectPage: { states: ["loaded"] },
