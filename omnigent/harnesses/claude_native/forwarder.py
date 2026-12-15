@@ -9,6 +9,7 @@ import hashlib
 import json
 import logging
 import os
+import random
 import tempfile
 import threading
 import time
@@ -235,6 +236,14 @@ _HTTP_POST_RETRY_MAX_DELAY_S = 30.0
 # limit in between. So one stuck event stops looping, and no part of an outage counts.
 _HTTP_POST_RETRY_BUDGET_S = 1800.0
 _HTTP_POST_RETRY_BUDGET_ENV = "OMNIGENT_NATIVE_POST_RETRY_BUDGET_S"
+# Once an event has failed for the retry budget in wall time, each retry with no healthy time
+# since the last waits this long, give or take a quarter, until it lands or the budget of healthy
+# time gives it up. In an idle session no healthy time accrues, so a stuck event would otherwise
+# retry at the backoff cap forever; the slow lane bounds that load and, unlike giving up, loses
+# nothing in an outage. While other posts get through, the backoff cap keeps that budget's pace.
+_HTTP_POST_IDLE_RETRY_S = 300.0
+_HTTP_POST_IDLE_RETRY_ENV = "OMNIGENT_NATIVE_POST_IDLE_RETRY_S"
+_HTTP_POST_IDLE_RETRY_JITTER = 0.25
 # Clamp the backoff exponent: during an outage ``attempts`` is unbounded, and ``2 ** attempts``
 # overflows float past ~1025 attempts before the delay cap applies. The cap is reached at
 # attempt 6 with the defaults, so 32 leaves the schedule unchanged.
@@ -495,12 +504,14 @@ class _ForwardHealth:
         failed or rate-limited post between them.
     :param healthy_since: Monotonic time of the last confirmed post with no failure since,
         or ``None``.
+    :param confirmed_posts: Posts the server has confirmed.
     """
 
     consecutive_failures: int = 0
     degraded_logged: bool = False
     healthy_s: float = 0.0
     healthy_since: float | None = None
+    confirmed_posts: int = 0
 
 
 # After this many consecutive post failures, sync is treated as degraded and
@@ -540,6 +551,7 @@ def _note_confirmed_delivery() -> None:
     """Record that the server confirmed a post: forwarding was healthy since the previous one
     unless a post failed or was rate limited in between, or the gap was too long to tell."""
     now = time.monotonic()
+    _forward_health.confirmed_posts += 1
     since = _forward_health.healthy_since
     if since is not None and now - since <= _HEALTHY_GAP_MAX_S:
         _forward_health.healthy_s += now - since
@@ -1160,12 +1172,23 @@ class _PostRetryEntry:
     :param healthy_seen: :attr:`_ForwardHealth.healthy_s` at this event's latest failure, or
         ``None`` before its first failure and after a 429.
     :param stuck_s: Seconds this event kept failing while other posts got through.
+    :param failing_since: Monotonic time of this event's first failure since its last 429, or
+        ``None``.
+    :param slowed: Whether the event has moved to the slow lane.
+    :param slow_since_posts: :attr:`_ForwardHealth.confirmed_posts` when the event's latest
+        wait was a slow-lane one, or ``None``; once another post is confirmed, the event is
+        due at :attr:`backoff_attempt_at` instead.
+    :param backoff_attempt_at: Monotonic time the event would retry at its plain backoff.
     """
 
     attempts: int = 0
     next_attempt_at: float = 0.0
     healthy_seen: float | None = None
     stuck_s: float = 0.0
+    failing_since: float | None = None
+    slowed: bool = False
+    slow_since_posts: int | None = None
+    backoff_attempt_at: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -1190,6 +1213,16 @@ class _PostRetryDecision:
     budget_exhausted: bool = False
 
 
+def _post_idle_retry_s() -> float:
+    """Return the slow lane's retry interval, from ``OMNIGENT_NATIVE_POST_IDLE_RETRY_S`` if set."""
+    raw = os.environ.get(_HTTP_POST_IDLE_RETRY_ENV)
+    try:
+        interval = float(raw) if raw else _HTTP_POST_IDLE_RETRY_S
+    except ValueError:
+        return _HTTP_POST_IDLE_RETRY_S
+    return interval if interval > 0 else _HTTP_POST_IDLE_RETRY_S
+
+
 class _PostRetryTracker:
     """
     Track bounded retries and backoff for Omnigent event posts.
@@ -1199,8 +1232,9 @@ class _PostRetryTracker:
     cursor. Transient HTTP/network failures keep retrying with
     backoff so Omnigent outages do not silently drop transcript data.
     One event that keeps failing for the retry budget while other posts get
-    through is given up the same way, so it can't loop at the backoff cap
-    forever.
+    through is given up the same way. One that has failed for the budget in
+    wall time, as in an idle session where nothing else posts, retries in a
+    slow lane instead of at the backoff cap, until it lands.
 
     This is not a :mod:`tenacity` wrapper because retry attempts must
     be interleaved with durable cursor writes and the forwarder's poll
@@ -1217,6 +1251,7 @@ class _PostRetryTracker:
         max_delay_s: float = _HTTP_POST_RETRY_MAX_DELAY_S,
         rate_limit_gate: RateLimitGate | None = None,
         transient_budget_s: float | None = None,
+        idle_retry_s: float | None = None,
     ) -> None:
         """
         Initialize an empty retry tracker.
@@ -1232,12 +1267,15 @@ class _PostRetryTracker:
         :param transient_budget_s: Seconds one event may keep failing transiently while
             other posts get through, e.g. ``1800.0``. Defaults to
             :data:`_HTTP_POST_RETRY_BUDGET_S`, or ``OMNIGENT_NATIVE_POST_RETRY_BUDGET_S``.
+        :param idle_retry_s: Slow-lane retry interval in seconds, e.g. ``300.0``. Defaults to
+            :data:`_HTTP_POST_IDLE_RETRY_S`, or ``OMNIGENT_NATIVE_POST_IDLE_RETRY_S``.
         :returns: None.
         """
         self._rate_limit_gate = rate_limit_gate
         self._transient_budget_s = (
             _post_retry_budget_s() if transient_budget_s is None else transient_budget_s
         )
+        self._idle_retry_s = _post_idle_retry_s() if idle_retry_s is None else idle_retry_s
         self._max_permanent_attempts = max(1, max_permanent_attempts)
         self._max_not_confirmed_attempts = max(1, max_not_confirmed_attempts)
         self._base_delay_s = max(0.0, base_delay_s)
@@ -1262,7 +1300,15 @@ class _PostRetryTracker:
         remaining = 0.0 if self._rate_limit_gate is None else self._rate_limit_gate.remaining_s()
         entry = self._entries.get(key)
         if entry is not None:
-            remaining = max(remaining, entry.next_attempt_at - time.monotonic())
+            attempt_at = entry.next_attempt_at
+            if (
+                entry.slow_since_posts is not None
+                and entry.slow_since_posts != _forward_health.confirmed_posts
+            ):
+                # Another post got through since this one moved to the slow lane, as when an
+                # outage lifts: it retries at its plain backoff rather than wait out the lane.
+                attempt_at = entry.backoff_attempt_at
+            remaining = max(remaining, attempt_at - time.monotonic())
         if remaining <= 0:
             return None
         return remaining
@@ -1349,11 +1395,17 @@ class _PostRetryTracker:
         permanent = _is_permanent_http_error(exc)
         not_confirmed = _is_subagent_delivery_not_confirmed(exc)
         status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
+        now = time.monotonic()
+        # No post got through healthily since this event's last failure, as in an idle session.
+        idle = entry.healthy_seen is not None and _forward_health.healthy_s == entry.healthy_seen
         if status == 429:
             # A rate limit isn't specific to this event: neither the stretch up to it nor
             # the wait after it counts toward the budget.
             entry.healthy_seen = None
+            entry.failing_since = None
         else:
+            if entry.failing_since is None:
+                entry.failing_since = now
             if entry.healthy_seen is not None and not permanent:
                 # Only healthy forwarding since this event last failed counts toward its
                 # budget, so no part of an outage or a rate limit's wait ever does.
@@ -1398,6 +1450,30 @@ class _PostRetryTracker:
         # Honor a rate limit's Retry-After and jitter every wait, so sessions
         # limited together don't retry together.
         delay_s = max(retry_wait_seconds(response, backoff=backoff_s), rate_limit_wait)
+        entry.backoff_attempt_at = time.monotonic() + delay_s
+        entry.slow_since_posts = None
+        if (
+            give_up_after_budget
+            and not permanent
+            and idle
+            and entry.failing_since is not None
+            and now - entry.failing_since >= self._transient_budget_s
+        ):
+            # Failing this long while nothing else gets through accrues no healthy time to
+            # give it up with: retry it seldom rather than at the cap, but never drop it.
+            jitter = random.uniform(-_HTTP_POST_IDLE_RETRY_JITTER, _HTTP_POST_IDLE_RETRY_JITTER)
+            delay_s = max(delay_s, self._idle_retry_s * (1 + jitter))
+            entry.slow_since_posts = _forward_health.confirmed_posts
+            if not entry.slowed:
+                entry.slowed = True
+                _logger.warning(
+                    "Omnigent post %s for session %s has failed for %.0f s; retrying it "
+                    "about every %.0f s until it lands",
+                    key,
+                    session_id,
+                    now - entry.failing_since,
+                    self._idle_retry_s,
+                )
         entry.next_attempt_at = time.monotonic() + delay_s
         return _PostRetryDecision(
             attempts=entry.attempts,
