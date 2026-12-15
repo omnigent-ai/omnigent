@@ -5842,7 +5842,10 @@ describe("Factory team session panel", () => {
     await waitFor(() =>
       expect(error).toHaveBeenCalledWith("Couldn’t open Lead chat. Try again.", expect.anything()),
     );
-    expect(screen.getByTestId("location")).toHaveTextContent(/^\/projects\/Payments$/);
+    // The request is dropped from the address a render after the toast.
+    await waitFor(() =>
+      expect(screen.getByTestId("location")).toHaveTextContent(/^\/projects\/Payments$/),
+    );
     expect(screen.queryByRole("complementary", { name: "Lead chat" })).toBeNull();
   });
 
