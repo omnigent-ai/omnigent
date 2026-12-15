@@ -32,10 +32,12 @@ from omnigent.factory.stall import (
     assignee_role,
     genuine_activity,
     needs_link,
+    parse_wait,
     positive_minutes,
     stall_rules,
     stall_watched,
     system_event,
+    untimed_wait_watched,
 )
 from omnigent.factory.ticket_outputs import linked_pull_requests
 from omnigent.factory.ticket_store import EventActor, PendingNotification, ScanEvent, Ticket
@@ -74,23 +76,6 @@ def reminder_id(
 
 async def _public_credential(_user_id: str | None) -> tuple[str, str | None]:
     return github_pr_status.PUBLIC_SCOPE, None
-
-
-def parse_wait(ticket: Ticket) -> tuple[str, float, str] | None:
-    """Read a waiting timestamp with an explicit timezone and its optional note."""
-    for label in ticket.labels:
-        if label["key"] != "waiting":
-            continue
-        raw = label.get("value", "")
-        when, _, note = raw.strip().partition(" ")
-        try:
-            parsed = datetime.fromisoformat(when)
-            # Never guess the setter's timezone; retain ambiguous waits for correction.
-            if parsed.tzinfo is not None:
-                return raw, parsed.timestamp(), note.strip()
-        except (ValueError, OverflowError):
-            pass
-    return None
 
 
 def _label_snapshot(event: ScanEvent) -> list[Any] | None:
@@ -276,7 +261,7 @@ class BoardScan:
                     ceiling = f"{first.created_at}:{first.id}"
                 invalid_waits += sum(
                     any(label["key"] == "waiting" for label in ticket.labels)
-                    and parse_wait(ticket) is None
+                    and parse_wait(ticket.labels) is None
                     and not stall_watched(
                         ticket.labels,
                         ticket.stage_id,
@@ -294,8 +279,8 @@ class BoardScan:
                     else {
                         ticket.id
                         for ticket in page.items
-                        if self._untimed_wait_candidate(
-                            ticket, board[0].id, rules.watched, roles.names
+                        if untimed_wait_watched(
+                            ticket.labels, ticket.stage_id, board[0].id, rules.watched, roles.names
                         )
                     }
                 )
@@ -329,14 +314,18 @@ class BoardScan:
                                 roles.names,
                                 linked=ticket.id in linked,
                                 prose_wait_ok=(
-                                    ticket.stage_id == board[0].id and parse_wait(ticket) is None
+                                    ticket.stage_id == board[0].id
+                                    and parse_wait(ticket.labels) is None
                                 ),
                             )
                             or self._triage_candidate(ticket, initial.id if initial else None)
                             or ticket.id in untimed
                         )
                     )
-                    or ((wait := parse_wait(ticket)) is not None and wait[1] <= self._clock())
+                    or (
+                        (wait := parse_wait(ticket.labels)) is not None
+                        and wait[1] <= self._clock()
+                    )
                 ]
                 activity = (
                     await asyncio.to_thread(
@@ -359,7 +348,7 @@ class BoardScan:
                     )
                     if any(event.payload_unreadable for event in events):
                         unreadable_tickets.append(ticket.number)
-                    wait = parse_wait(ticket)
+                    wait = parse_wait(ticket.labels)
                     if wait is not None:
                         if attempts >= 10:
                             break
@@ -835,20 +824,6 @@ class BoardScan:
         if session is None or session.labels.get(PROJECT_IDENTITY_LABEL_KEY) != role_id:
             return None
         return session
-
-    @staticmethod
-    def _untimed_wait_candidate(
-        ticket: Ticket, first_stage: str, watched: Mapping[str, str], role_names: Mapping[str, str]
-    ) -> bool:
-        """A role's wait past the first stage that no ISO time can time; it stays quiet a day."""
-        return (
-            ticket.stage_id != first_stage
-            and ticket.stage_id in watched
-            and assignee_role(ticket.labels) in role_names
-            and any(label["key"] == "waiting" for label in ticket.labels)
-            and parse_wait(ticket) is None
-            and not any(label["key"] == "needs-human" for label in ticket.labels)
-        )
 
     @staticmethod
     def _triage_candidate(ticket: Ticket, initial: str | None) -> bool:

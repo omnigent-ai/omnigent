@@ -612,21 +612,43 @@ async def test_stall_reminder_reaches_the_live_role_then_one_router_follow_up(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("wait", "silent_hours", "expected"),
-    [("untimed", 25, "stalled"), ("untimed", 23, "quiet"), ("timed", 25, "due")],
-    ids=["untimed-25h", "untimed-23h", "timed-due"],
+    [
+        ("untimed", 25, "stalled"),
+        ("untimed", 23, "quiet"),
+        ("timed", 25, "due"),
+        ("needs-human", 25, "quiet"),
+        ("person", 25, "quiet"),
+    ],
+    ids=["untimed-25h", "untimed-23h", "timed-due", "needs-human-25h", "person-25h"],
 )
 async def test_untimed_wait_stalls_only_after_a_day_of_silence(
     scan_board, wait, silent_hours, expected
 ):
     # An untimed wait in a working stage stays quiet for a day, then the stall path reminds the
-    # role. A timed wait still reaches its setter when due, and never as a stall.
+    # role. A timed wait still reaches its setter when due, and never as a stall. needs-human
+    # and a person's ticket never take the untimed path.
     board, clock = scan_board
     project = board.project()
     role = board.role(project, "Engineer")
-    ticket = _ticket(board, project, role, stage_id="in_progress")
+    person = wait == "person"
+    ticket = _ticket(board, project, None if person else role, stage_id="in_progress")
     value = "tomorrow Check the schema"
     if wait == "timed":
         value = datetime.fromtimestamp(clock() + 3600, UTC).isoformat() + " Check the schema"
+    if person:
+        tickets.update_ticket(
+            board.factory,
+            board.person(project),
+            ticket["id"],
+            add_labels=[{"key": "assignee", "value": "someone@example.com"}],
+        )
+    if wait == "needs-human":
+        tickets.update_ticket(
+            board.factory,
+            board.person(project),
+            ticket["id"],
+            add_labels=[{"key": "needs-human", "value": "question"}],
+        )
     tickets.update_ticket(
         board.factory,
         board.agent(project, role.active_session_id),
