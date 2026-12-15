@@ -678,9 +678,9 @@ def create_spaces_router(
     # The generation of each acquisition still held. Catch-up does not clear it, so a write is
     # refused only once the acquisition it was admitted under is lost.
     held_generation: dict[str, int] = {}
-    # The stamp of each space's last ownership notification, set on the notifying thread once the
-    # change is queued, so a write's fence sees a loss or acquisition the loop has not applied
-    # yet. Stamps come from one counter and never repeat; an applied loss removes its own.
+    # The stamp of each space's last ownership notification. Stamped on the notifying thread
+    # before the change is queued, so admitted writes observe ownership changes the loop has not
+    # applied. Stamps come from one counter and never repeat; an applied loss removes its own.
     ownership_stamps: dict[str, int] = {}
     stamps = itertools.count(1)
     # Fenced requests in flight per space (see _admitted). Only the event loop touches this.

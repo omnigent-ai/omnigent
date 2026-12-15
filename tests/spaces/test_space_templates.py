@@ -15,6 +15,7 @@ from omnigent.stores.space_store import (
     InvalidInput,
     NotFound,
 )
+from tests._helpers.file_access import posix_path
 from tests.spaces.conftest import READ, Fixture, person
 
 COLLECTIONS = {
@@ -889,7 +890,7 @@ def test_a_rename_whose_settings_write_fails_leaves_the_name_where_it_was(
     def refuse_settings_commit(real):  # type: ignore[no-untyped-def]
         # The settings are written first; the filesystem refuses that commit, so nothing else runs.
         def commit(source, target, *args, **kwargs):  # type: ignore[no-untyped-def]
-            if "/settings/current/" in os.fspath(target) and "Second name" in Path(
+            if "/settings/current/" in posix_path(target) and "Second name" in Path(
                 source
             ).read_text(errors="replace"):
                 raise OSError("synthetic failure at the filesystem commit of the settings")

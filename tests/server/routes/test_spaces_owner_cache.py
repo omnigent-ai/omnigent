@@ -29,7 +29,7 @@ from omnigent.server.auth import LEVEL_OWNER
 from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.spaces.ownership import SpaceOwnership
 from omnigent.stores.space_store.cache import SpaceCache
-from tests._helpers.file_access import record_file_access
+from tests._helpers.file_access import posix_path, record_file_access
 from tests._helpers.polling import poll_until_async
 from tests._helpers.statements import is_write_statement, recorded_statements
 from tests.server.routes import test_spaces_routes as spaces_routes_tests
@@ -54,14 +54,6 @@ _ROUTING_KEY = re.compile(r"[0-9a-f]{32}")
 
 
 _TOKEN = "runner-binding-token"
-
-
-def _posix(path: Any) -> str:
-    """*path* with ``/`` separators, so a fault predicate matches on every platform; a file
-    descriptor, which names no path, as its number."""
-    if not isinstance(path, (str, bytes, os.PathLike)):
-        return str(path)
-    return Path(os.fsdecode(path)).as_posix()
 
 
 def _shifted_clock(monkeypatch: pytest.MonkeyPatch, *, process_wide: bool = False) -> list[float]:
@@ -815,7 +807,11 @@ async def test_a_write_started_with_the_feature_off_bars_cached_serving_after_it
     resume_after_commit = threading.Event()
 
     def held_link(source, target, *args, **kwargs):  # type: ignore[no-untyped-def]
-        if armed["on"] and "/data/cards/" in _posix(target) and "/.creates/" not in _posix(target):
+        if (
+            armed["on"]
+            and "/data/cards/" in posix_path(target)
+            and "/.creates/" not in posix_path(target)
+        ):
             armed["on"] = False
             entered.set()
             resume_commit.wait(10)
@@ -900,7 +896,7 @@ async def test_a_read_during_a_fallback_write_held_at_commit_is_not_admitted_to_
     real_link = os.link
 
     def held_link(source, target, *args, **kwargs):  # type: ignore[no-untyped-def]
-        if armed["on"] and "/data/cards/" in _posix(target):
+        if armed["on"] and "/data/cards/" in posix_path(target):
             armed["on"] = False
             entered.set()
             resume_commit.wait(10)
@@ -1065,7 +1061,7 @@ async def test_an_uncached_rpc_bars_cached_serving_only_until_its_body_shows_a_r
     reading, finish_reading = threading.Event(), threading.Event()
 
     def held_store_read(file: Any, *args: Any, **keywords: Any) -> Any:
-        if hold["armed"] and "/data/cards/" in _posix(file):
+        if hold["armed"] and "/data/cards/" in posix_path(file):
             hold["armed"] = False
             reading.set()
             finish_reading.wait(10)
@@ -1585,7 +1581,7 @@ async def test_a_request_for_one_space_reads_and_repairs_no_other_owner_s_space(
     written: list[str] = []
 
     def replace(source: Any, target: Any, *args: Any, **keywords: Any) -> None:
-        if failing["on"] and _posix(target).endswith("/space.json"):
+        if failing["on"] and posix_path(target).endswith("/space.json"):
             failing["on"] = False
             raise OSError("synthetic failure writing the metadata")
         written.append(os.fspath(target))
@@ -1727,7 +1723,7 @@ async def test_a_cached_read_never_admits_a_value_an_uncached_rename_is_still_re
     def replace_in_steps(source, target, *args, **kwargs):  # type: ignore[no-untyped-def]
         # The rename's metadata commit (the replace onto space.json): held before it, and again
         # after it has committed, so the rename is still in flight while reads run.
-        if armed["on"] and _posix(target).endswith("/space.json"):
+        if armed["on"] and posix_path(target).endswith("/space.json"):
             armed["on"] = False
             started.set()
             commit_gate.wait(10)
@@ -2068,7 +2064,7 @@ async def test_a_space_made_by_a_copy_reads_as_made_once_its_request_answers(
     holding, release = threading.Event(), threading.Event()
 
     def held_link(source: Any, target: Any, *args: Any, **keywords: Any) -> None:
-        if armed["on"] and "/state/publication/current/" in _posix(target):
+        if armed["on"] and "/state/publication/current/" in posix_path(target):
             armed["on"] = False
             holding.set()  # the new space's publication commit is held at the filesystem
             release.wait(10)
@@ -2350,7 +2346,7 @@ async def test_repeated_cancellation_of_an_uncached_request_still_lets_cached_se
 
     def open_stalls_once(file, mode="r", *args, **kwargs):  # type: ignore[no-untyped-def]
         # The first data-file read after the stall starts is held before the store opens the file.
-        if stalling["on"] and "b" in mode and "/data/" in _posix(file):
+        if stalling["on"] and "b" in mode and "/data/" in posix_path(file):
             stalling["on"] = False
             stalled.set()
             release.wait(10)
