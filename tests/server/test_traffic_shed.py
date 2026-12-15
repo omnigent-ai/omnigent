@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
+import threading
 from pathlib import Path
+from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
@@ -79,6 +82,9 @@ def _scope(
         (_scope("/v1/sessions", query=b"unrelated=search_query=hello"), "interactive_read"),
         (_scope("/v1/sessions", query=b"search_query="), "interactive_read"),
         (_scope("/v1/sessions", query=b"search_query=a&search_query="), "interactive_read"),
+        # Over the parse bound: a long query that could name it counts as a search.
+        (_scope("/v1/sessions", query=b"limit=20&x=" + b"%41" * 1400), "background"),
+        (_scope("/v1/sessions", query=b"limit=20&x=" + b"a" * 5000), "interactive_read"),
         (
             _scope("/v1/sessions/s1/hooks/permission-request", method="POST", user_agent=SDK),
             "control",
@@ -180,6 +186,13 @@ def _write(path: Path, text: str, mtime_ns: int) -> None:
     os.utime(path, ns=(mtime_ns, mtime_ns))
 
 
+def _checked(source: object) -> TrafficShedPolicy:
+    """Run any due override-file check, as the middleware does, then read the policy."""
+    assert isinstance(source, traffic_shed._OverrideFileSource)
+    asyncio.run(source.refresh())
+    return source()
+
+
 def test_override_file_adds_classes_and_is_checked_at_most_once_a_second(
     tmp_path: Path, clock: _Clock
 ) -> None:
@@ -188,20 +201,20 @@ def test_override_file_adds_classes_and_is_checked_at_most_once_a_second(
         {"traffic_shed": {"classes": ["background"], "override_file": str(override)}}
     )
     assert callable(source)
-    assert source().classes == {"background"}  # no file yet
+    assert _checked(source).classes == {"background"}  # no file yet
 
     _write(override, "automated  # scripts first\n\nnot-a-class\n", 1_000)
-    assert source().classes == {"background"}  # inside the check interval
+    assert _checked(source).classes == {"background"}  # inside the check interval
     clock.now += 1.0
-    assert source().classes == {"background", "automated"}
+    assert _checked(source).classes == {"background", "automated"}
 
     _write(override, "", 2_000)
     clock.now += 1.0
-    assert source().classes == {"background"}
+    assert _checked(source).classes == {"background"}
 
     override.unlink()
     clock.now += 1.0
-    assert source().classes == {"background"}
+    assert _checked(source).classes == {"background"}
 
 
 def test_unreadable_override_revision_is_retried(
@@ -211,24 +224,24 @@ def test_unreadable_override_revision_is_retried(
     _write(override, "automated\n", 1_000)
     source = traffic_shed_from_config({"traffic_shed": {"override_file": str(override)}})
     assert callable(source)
-    assert source().classes == {"automated"}
+    assert _checked(source).classes == {"automated"}
 
     # The operator empties the file while it is briefly unreadable.
     _write(override, "", 2_000)
-    original = Path.read_text
+    original = Path.open
     unreadable = {"on": True}
 
-    def flaky_read(path: Path, *args: object, **kwargs: object) -> str:
+    def flaky_open(path: Path, *args: Any, **kwargs: Any) -> Any:
         if unreadable["on"]:
             raise PermissionError("busy")
-        return original(path, *args, **kwargs)  # type: ignore[arg-type]
+        return original(path, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "read_text", flaky_read)
+    monkeypatch.setattr(Path, "open", flaky_open)
     clock.now += 1.0
-    assert source().classes == {"automated"}  # keeps the last good policy
+    assert _checked(source).classes == {"automated"}  # keeps the last good policy
     unreadable["on"] = False
     clock.now += 1.0
-    assert source().classes == frozenset()  # retried without another mtime change
+    assert _checked(source).classes == frozenset()  # retried without another mtime change
 
 
 def test_undecodable_override_revision_keeps_the_last_good_policy(
@@ -240,14 +253,14 @@ def test_undecodable_override_revision_keeps_the_last_good_policy(
         {"traffic_shed": {"classes": ["background"], "override_file": str(override)}}
     )
     assert callable(source)
-    assert source().classes == {"background", "automated"}
+    assert _checked(source).classes == {"background", "automated"}
     override.write_bytes(b"\xff\xfe not utf-8")
     os.utime(override, ns=(2_000, 2_000))
     clock.now += 1.0
-    assert source().classes == {"background", "automated"}
+    assert _checked(source).classes == {"background", "automated"}
     _write(override, "", 3_000)
     clock.now += 1.0
-    assert source().classes == {"background"}
+    assert _checked(source).classes == {"background"}
 
 
 def test_override_file_is_not_reread_while_unchanged(
@@ -257,19 +270,84 @@ def test_override_file_is_not_reread_while_unchanged(
     _write(override, "automated\n", 1_000)
     source = traffic_shed_from_config({"traffic_shed": {"override_file": str(override)}})
     assert callable(source)
-    assert source().classes == {"automated"}
+    assert _checked(source).classes == {"automated"}
     reads: list[Path] = []
-    original = Path.read_text
+    original = Path.open
 
-    def counting_read(path: Path, *args: object, **kwargs: object) -> str:
+    def counting_open(path: Path, *args: Any, **kwargs: Any) -> Any:
         reads.append(path)
-        return original(path, *args, **kwargs)  # type: ignore[arg-type]
+        return original(path, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "read_text", counting_read)
+    monkeypatch.setattr(Path, "open", counting_open)
     for _ in range(3):
         clock.now += 1.0
-        assert source().classes == {"automated"}
+        assert _checked(source).classes == {"automated"}
     assert reads == []
+
+
+def test_override_file_is_checked_in_a_worker_thread(
+    tmp_path: Path, clock: _Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    override = tmp_path / "shed"
+    _write(override, "automated\n", 1_000)
+    source = traffic_shed_from_config({"traffic_shed": {"override_file": str(override)}})
+    assert isinstance(source, traffic_shed._OverrideFileSource)
+    io_threads: list[threading.Thread] = []
+    original_stat, original_open = Path.stat, Path.open
+
+    def recording_stat(path: Path, *args: Any, **kwargs: Any) -> Any:
+        if path == override:
+            io_threads.append(threading.current_thread())
+        return original_stat(path, *args, **kwargs)
+
+    def recording_open(path: Path, *args: Any, **kwargs: Any) -> Any:
+        io_threads.append(threading.current_thread())
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", recording_stat)
+    monkeypatch.setattr(Path, "open", recording_open)
+    assert source().classes == frozenset()  # calling the source does no I/O
+    assert io_threads == []
+
+    async def refresh_from_the_loop() -> threading.Thread:
+        await source.refresh()
+        return threading.current_thread()
+
+    loop_thread = asyncio.run(refresh_from_the_loop())
+    assert source().classes == {"automated"}
+    assert len(io_threads) == 2  # one stat, one read
+    assert all(thread is not loop_thread for thread in io_threads)
+
+
+def test_oversized_override_revision_keeps_the_last_good_policy(
+    tmp_path: Path, clock: _Clock
+) -> None:
+    override = tmp_path / "shed"
+    _write(override, "automated\n", 1_000)
+    source = traffic_shed_from_config({"traffic_shed": {"override_file": str(override)}})
+    assert _checked(source).classes == {"automated"}
+    _write(override, "background\n" + "#" * traffic_shed._MAX_OVERRIDE_BYTES, 2_000)
+    clock.now += 1.0
+    assert _checked(source).classes == {"automated"}
+    _write(override, "background\n", 3_000)
+    clock.now += 1.0
+    assert _checked(source).classes == {"background"}
+
+
+def test_exempt_requests_never_wait_on_the_override_check(
+    tmp_path: Path, clock: _Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    override = tmp_path / "shed"
+    _write(override, "automated\n", 1_000)
+    source = traffic_shed_from_config({"traffic_shed": {"override_file": str(override)}})
+    assert isinstance(source, traffic_shed._OverrideFileSource)
+    checks: list[None] = []
+    monkeypatch.setattr(source, "_check", lambda: checks.append(None))
+    with _client(source) as client:
+        client.get("/v1/info")
+        assert checks == []
+        client.get("/v1/sessions/s1", headers={"User-Agent": SDK})
+        assert len(checks) == 1
 
 
 def _client(source: object) -> TestClient:

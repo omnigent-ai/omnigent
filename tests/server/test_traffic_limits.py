@@ -348,6 +348,28 @@ def test_oversized_text_closes_with_message_too_big(clock: _Clock) -> None:
     }
 
 
+def test_frame_size_is_measured_without_encoding_large_text_on_the_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    offloaded: list[int] = []
+    original = asyncio.to_thread
+
+    async def recording_to_thread(func: object, /, *args: object) -> object:
+        offloaded.append(1)
+        return await original(func, *args)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(traffic_limits.asyncio, "to_thread", recording_to_thread)
+    measure = traffic_limits._utf8_length
+    on_loop_max = traffic_limits._MEASURE_ON_LOOP_MAX_CHARS
+    # ASCII is measured from the string's flag; short non-ASCII on the loop.
+    assert asyncio.run(measure("x" * (on_loop_max * 8))) == on_loop_max * 8
+    assert asyncio.run(measure("é" * on_loop_max)) == on_loop_max * 2
+    assert offloaded == []
+    # Longer non-ASCII text is measured in a worker thread.
+    assert asyncio.run(measure("é" * (on_loop_max + 1))) == (on_loop_max + 1) * 2
+    assert offloaded == [1]
+
+
 def test_oversized_bytes_close_with_message_too_big(clock: _Clock) -> None:
     limits = _limits(sessions_updates=WebSocketMessageLimit(max_message_bytes=8))
     with _app(limits, []).websocket_connect("/v1/sessions/updates") as ws:

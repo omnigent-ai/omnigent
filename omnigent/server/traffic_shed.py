@@ -39,6 +39,7 @@ callable returning one; a callable is read on every request, so keep it cheap.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -75,6 +76,10 @@ DEFAULT_RETRY_AFTER_S = 30
 _MAX_RETRY_AFTER_S = 3600
 # Seconds between checks of an override file, and between shed log lines per class.
 _OVERRIDE_CHECK_INTERVAL_S = 1.0
+# Larger override files are refused, so reading and parsing one stays small.
+_MAX_OVERRIDE_BYTES = 4096
+# Longer queries are classified as searches without parsing them.
+_MAX_CLASSIFIED_QUERY_BYTES = 4096
 _LOG_INTERVAL_S = 10.0
 
 # This module's clock, patchable in tests without freezing the event loop's.
@@ -108,6 +113,9 @@ def _is_search(query_string: bytes) -> bool:
     # Skip decoding a query that can't name the parameter, even percent-encoded.
     if b"search" not in query_string and b"%" not in query_string:
         return False
+    # Bound the parse; a session list with an over-long query counts as a search.
+    if len(query_string) > _MAX_CLASSIFIED_QUERY_BYTES:
+        return True
     values = [
         value
         for name, value in parse_qsl(query_string.decode("latin-1"), keep_blank_values=True)
@@ -180,6 +188,11 @@ class _OverrideFileSource:
     The file holds one class per line (``#`` starts a comment). It is checked at
     most once per :data:`_OVERRIDE_CHECK_INTERVAL_S` and re-read only when its
     modification time changes; a missing file sheds only the static classes.
+
+    Calling the source returns the last loaded policy and does no I/O. The request
+    that finds a check due awaits :meth:`refresh`, which stats and reads the file in
+    a worker thread; one check runs at a time, and it publishes its result from
+    that thread, so a cancelled request can't leave a second check racing it.
     """
 
     def __init__(self, base: TrafficShedPolicy, path: Path) -> None:
@@ -188,34 +201,62 @@ class _OverrideFileSource:
         self._policy = base
         self._mtime_ns: int | None = None
         self._next_check = 0.0
+        self._checking = False
 
     def __call__(self) -> TrafficShedPolicy:
-        now = _monotonic()
-        if now < self._next_check:
-            return self._policy
-        self._next_check = now + _OVERRIDE_CHECK_INTERVAL_S
+        return self._policy
+
+    def refresh_due(self) -> bool:
+        """Whether a file check is due and none is running."""
+        return not self._checking and _monotonic() >= self._next_check
+
+    async def refresh(self) -> None:
+        """Check the file off the event loop if a check is due."""
+        if not self.refresh_due():
+            return
+        self._checking = True
+        self._next_check = _monotonic() + _OVERRIDE_CHECK_INTERVAL_S
+        await asyncio.to_thread(self._check)
+
+    def _check(self) -> None:
+        try:
+            self._load()
+        except Exception:  # a broken check keeps the last policy
+            _logger.warning("traffic shed override check failed: %s", self._path, exc_info=True)
+        finally:
+            self._checking = False
+
+    def _load(self) -> None:
         try:
             mtime_ns = self._path.stat().st_mtime_ns
         except FileNotFoundError:
             self._mtime_ns = None
             self._policy = self._base
-            return self._policy
+            return
         except OSError:
             _logger.warning("traffic shed override file unreadable: %s", self._path, exc_info=True)
-            return self._policy
+            return
         if mtime_ns != self._mtime_ns:
             policy = self._read()
             # An unreadable revision is retried at the next check.
             if policy is not None:
                 self._mtime_ns = mtime_ns
                 self._policy = policy
-        return self._policy
 
     def _read(self) -> TrafficShedPolicy | None:
         try:
-            text = self._path.read_text(encoding="utf-8")
+            with self._path.open("rb") as file:
+                data = file.read(_MAX_OVERRIDE_BYTES + 1)
+            text = data.decode("utf-8")
         except (OSError, UnicodeDecodeError):
             _logger.warning("traffic shed override file unreadable: %s", self._path, exc_info=True)
+            return None
+        if len(data) > _MAX_OVERRIDE_BYTES:
+            _logger.warning(
+                "traffic shed override file %s is over %d bytes; keeping the last policy",
+                self._path,
+                _MAX_OVERRIDE_BYTES,
+            )
             return None
         named = {line.split("#", 1)[0].strip().lower() for line in text.splitlines()}
         named.discard("")
@@ -309,6 +350,14 @@ class TrafficShedMiddleware:
         if scope["type"] not in ("http", "websocket"):
             await self._app(scope, receive, send)
             return
+        source = self._source
+        # Exempt traffic (health, /v1/info) never waits on the file check.
+        if (
+            isinstance(source, _OverrideFileSource)
+            and source.refresh_due()
+            and traffic_class(scope) is not None
+        ):
+            await source.refresh()
         policy = self._policy()
         traffic = traffic_class(scope) if policy.classes else None
         if traffic is None or traffic not in policy.classes:

@@ -48,6 +48,7 @@ per new connection, so a change applies to new connections without a restart.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import math
@@ -289,6 +290,20 @@ def _close_reason(code: str, limit: str, **extra: int) -> str:
     return json.dumps({"code": code, "limit": limit, **extra}, separators=(",", ":"))
 
 
+# Non-ASCII frames up to this many characters are measured on the event loop
+# (at most 4x this in bytes); longer ones are measured in a worker thread.
+_MEASURE_ON_LOOP_MAX_CHARS = 16_384
+
+
+async def _utf8_length(text: str) -> int:
+    """UTF-8 length of *text*, measured off the event loop when that would be large."""
+    if text.isascii():  # a flag on the string, so no scan
+        return len(text)
+    if len(text) <= _MEASURE_ON_LOOP_MAX_CHARS:
+        return len(text.encode("utf-8"))
+    return await asyncio.to_thread(lambda: len(text.encode("utf-8")))
+
+
 class _ConnectionBudget:
     """Inbound frame accounting for one connection."""
 
@@ -299,7 +314,7 @@ class _ConnectionBudget:
         self._tokens = float(limit.bucket_size)
         self._last = _monotonic()
 
-    def refusal(self, message: Message) -> tuple[int, str] | None:
+    async def refusal(self, message: Message) -> tuple[int, str] | None:
         """Return ``(close_code, reason)`` if *message* breaks a limit, else ``None``."""
         limit = self._limit
         if limit.max_message_bytes is not None:
@@ -309,7 +324,7 @@ class _ConnectionBudget:
                 # string is refused without encoding it.
                 oversized = len(text) > limit.max_message_bytes or (
                     len(text) * 4 > limit.max_message_bytes
-                    and len(text.encode("utf-8")) > limit.max_message_bytes
+                    and await _utf8_length(text) > limit.max_message_bytes
                 )
             else:
                 oversized = len(message.get("bytes") or b"") > limit.max_message_bytes
@@ -490,7 +505,7 @@ class WebSocketMessageLimitsMiddleware:
             message = await receive()
             if message["type"] != "websocket.receive":
                 return message
-            refusal = budget.refusal(message)
+            refusal = await budget.refusal(message)
             if refusal is None:
                 return message
             closed_code, reason = refusal
