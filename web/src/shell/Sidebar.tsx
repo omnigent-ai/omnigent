@@ -8656,12 +8656,16 @@ function ConversationRowImpl({
     >
       <ContextMenuTrigger asChild>
         <div
+          data-testid={inPanel ? undefined : "conversation-row-controls"}
           className={cn(
             "flex items-center gap-0.5",
             !inPanel && "-translate-y-1/2 absolute right-1",
             !inPanel && overlayTop,
             !inPanel && "group-has-[[data-session-shortcut-hint]]:hidden",
-            !inPanel && narrowActions && "md:pointer-events-none",
+            !inPanel && "md:pointer-events-none",
+            !inPanel &&
+              !narrowActions &&
+              "md:group-hover:pointer-events-auto md:group-has-[:focus-visible]:pointer-events-auto md:group-has-[[data-testid=conversation-actions][aria-expanded=true]]:pointer-events-auto",
           )}
         >
           {/* Archived rows omit the pin entirely: pinning is meaningless there
