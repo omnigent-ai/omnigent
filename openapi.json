@@ -8922,6 +8922,11 @@
             "title": "Memory",
             "type": "boolean"
           },
+          "memory_search": {
+            "default": false,
+            "title": "Memory Search",
+            "type": "boolean"
+          },
           "move_to_managed_sandbox": {
             "default": false,
             "title": "Move To Managed Sandbox",

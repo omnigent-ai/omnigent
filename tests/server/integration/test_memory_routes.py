@@ -235,10 +235,12 @@ async def test_without_a_permission_store_tool_calls_are_refused(
     assert (await _write(auth_client, ALICE, "/a", "x")).status_code == 200
 
 
-async def test_info_advertises_memory(auth_client: httpx.AsyncClient):
+@pytest.mark.parametrize("memory_backend", ["sqlalchemy", "hindsight"])
+async def test_info_advertises_memory(auth_client: httpx.AsyncClient, memory_backend: str):
     info = await auth_client.get("/v1/info", headers=ALICE)
 
     assert info.json()["memory"] is True
+    assert info.json()["memory_search"] is (memory_backend == "hindsight")
 
 
 async def test_by_default_the_routes_and_the_capability_are_off(
@@ -248,6 +250,7 @@ async def test_by_default_the_routes_and_the_capability_are_off(
 
     assert (await auth_client.get("/v1/memory/entries", headers=ALICE)).status_code == 404
     assert (await auth_client.get("/v1/info", headers=ALICE)).json()["memory"] is False
+    assert (await auth_client.get("/v1/info", headers=ALICE)).json()["memory_search"] is False
 
 
 _JSON = {"content-type": "application/json"}

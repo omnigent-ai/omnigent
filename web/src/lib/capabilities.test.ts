@@ -78,6 +78,15 @@ it.each([
   expect((await probe(body)).memory).toBe(expected);
 });
 
+it.each([
+  [{ memory_search: true }, true],
+  [{ memory_search: false }, false],
+  [{ memory_search: "true" }, false],
+  [{}, false],
+])("parses the memory search capability fail closed for %j", async (body, expected) => {
+  expect((await probe(body)).memory_search).toBe(expected);
+});
+
 describe("sandboxProviderOptions", () => {
   it("yields one entry per configured provider, in order", () => {
     // The order the operator configured is the order the user sees.

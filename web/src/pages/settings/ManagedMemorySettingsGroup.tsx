@@ -58,15 +58,23 @@ export function ManagedMemorySettingsGroup() {
   const viewer = useViewerId();
   const server = getOmnigentServerIdentity() ?? `mount:${getOmnigentHostGeneration()}`;
   if (info === "loading" || info.memory !== true || !viewer) return null;
-  return <MemorySettings key={`${server}:${viewer}`} server={server} viewer={viewer} />;
+  return (
+    <MemorySettings
+      key={`${server}:${viewer}`}
+      server={server}
+      viewer={viewer}
+      searchAvailable={info.memory_search === true}
+    />
+  );
 }
 
 export interface MemorySettingsProps {
   server: string;
   viewer: string;
+  searchAvailable: boolean;
 }
 
-function MemorySettings({ server, viewer }: MemorySettingsProps) {
+function MemorySettings({ server, viewer, searchAvailable }: MemorySettingsProps) {
   const client = useQueryClient();
   const [tokens, setTokens] = useState<(string | null)[]>([null]);
   const [pageIndex, setPageIndex] = useState(0);
@@ -84,6 +92,16 @@ function MemorySettings({ server, viewer }: MemorySettingsProps) {
       active.current = false;
     };
   }, []);
+  useEffect(() => {
+    if (!searchAvailable) return;
+    const next = prefixInput.trim();
+    if (!next) {
+      setPrefix("");
+      return;
+    }
+    const timer = setTimeout(() => setPrefix(next), 400);
+    return () => clearTimeout(timer);
+  }, [prefixInput, searchAvailable]);
 
   const baseKey = ["managed-memory", server, viewer];
   const preferenceKey = [...baseKey, "preference"];
@@ -107,9 +125,24 @@ function MemorySettings({ server, viewer }: MemorySettingsProps) {
       ),
     onSuccess: (saved) => client.setQueryData(preferenceKey, saved),
   });
+  const searching = searchAvailable && prefix !== "" && !prefix.startsWith("/");
+  const settled = !searchAvailable || prefixInput.trim() === prefix;
   const page = useQuery({
-    queryKey: [...baseKey, "page", prefix, tokens[pageIndex]],
+    queryKey: [...baseKey, "page", searching ? "search" : "list", prefix, tokens[pageIndex]],
+    enabled: settled,
     queryFn: async ({ signal }) => {
+      if (searching) {
+        const result = await readResponse<{ hits: { entry: MemoryEntry; score: number }[] }>(
+          await authenticatedFetch("/v1/memory/search", {
+            method: "POST",
+            retryRateLimited: true,
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ query: prefix, limit: 25 }),
+            signal,
+          }),
+        );
+        return { entries: result.hits.map((hit) => hit.entry), next_page_token: null };
+      }
       const params = new URLSearchParams({ page_size: "25" });
       if (prefix) params.set("prefix", prefix);
       const token = tokens[pageIndex];
@@ -290,25 +323,35 @@ function MemorySettings({ server, viewer }: MemorySettingsProps) {
             setTokens([null]);
             setPageIndex(0);
             setViewed(null);
-            setPrefix(prefixInput.trim());
+            if (!searchAvailable) setPrefix(prefixInput.trim());
           }}
         >
           <label className="flex flex-col gap-1 text-sm">
-            Path prefix
+            {searchAvailable ? "Search memories" : "Path prefix"}
             <input
               className="rounded border border-input bg-background px-2 py-1"
               value={prefixInput}
-              onChange={(event) => setPrefixInput(event.target.value)}
-              placeholder="/projects"
+              onChange={(event) => {
+                setPrefixInput(event.target.value);
+                if (searchAvailable) {
+                  setTokens([null]);
+                  setPageIndex(0);
+                  setViewed(null);
+                }
+              }}
+              placeholder={searchAvailable ? "Search or enter /path" : "/projects"}
+              maxLength={searchAvailable ? 1000 : undefined}
               disabled={busy}
             />
           </label>
-          <Button type="submit" variant="outline" size="sm" disabled={busy}>
-            Filter
-          </Button>
+          {!searchAvailable && (
+            <Button type="submit" variant="outline" size="sm" disabled={busy}>
+              Filter
+            </Button>
+          )}
         </form>
-        {page.isPending && <p className="mt-4 text-sm">Loading memories...</p>}
-        {page.isError && (
+        {(!settled || page.isPending) && <p className="mt-4 text-sm">Loading memories...</p>}
+        {settled && page.isError && (
           <div className="mt-4 text-sm" role="alert">
             Could not load memories.{" "}
             <Button
@@ -321,8 +364,9 @@ function MemorySettings({ server, viewer }: MemorySettingsProps) {
             </Button>
           </div>
         )}
-        {page.data && (
+        {settled && page.data && (
           <div className="mt-4">
+            {searching && <p className="mb-2 text-sm text-muted-foreground">Top matches</p>}
             <div className="flex flex-wrap items-center gap-3">
               <label className="flex items-center gap-2 text-sm">
                 <input
@@ -418,33 +462,35 @@ function MemorySettings({ server, viewer }: MemorySettingsProps) {
                 </div>
               ))}
             </SettingsDataRegion>
-            <div className="mt-3 flex flex-wrap gap-2">
-              <Button
-                variant="outline"
-                size="sm"
-                {...settingsControlProps(MANAGED_MEMORY_ENTRY, "previous")}
-                disabled={pageIndex === 0 || busy}
-                onClick={() => {
-                  setViewed(null);
-                  setPageIndex(pageIndex - 1);
-                }}
-              >
-                Previous
-              </Button>
-              <Button
-                variant="outline"
-                size="sm"
-                {...settingsControlProps(MANAGED_MEMORY_ENTRY, "next")}
-                disabled={!page.data.next_page_token || busy}
-                onClick={() => {
-                  setViewed(null);
-                  setTokens([...tokens.slice(0, pageIndex + 1), page.data.next_page_token]);
-                  setPageIndex(pageIndex + 1);
-                }}
-              >
-                Next
-              </Button>
-            </div>
+            {!searching && (
+              <div className="mt-3 flex flex-wrap gap-2">
+                <Button
+                  variant="outline"
+                  size="sm"
+                  {...settingsControlProps(MANAGED_MEMORY_ENTRY, "previous")}
+                  disabled={pageIndex === 0 || busy}
+                  onClick={() => {
+                    setViewed(null);
+                    setPageIndex(pageIndex - 1);
+                  }}
+                >
+                  Previous
+                </Button>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  {...settingsControlProps(MANAGED_MEMORY_ENTRY, "next")}
+                  disabled={!page.data.next_page_token || busy}
+                  onClick={() => {
+                    setViewed(null);
+                    setTokens([...tokens.slice(0, pageIndex + 1), page.data.next_page_token]);
+                    setPageIndex(pageIndex + 1);
+                  }}
+                >
+                  Next
+                </Button>
+              </div>
+            )}
           </div>
         )}
         {message && (

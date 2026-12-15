@@ -20,12 +20,17 @@ afterEach(() => {
 function mount(
   enabled: boolean | "loading",
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } }),
+  searchAvailable = false,
 ) {
   return render(
     <QueryClientProvider client={client}>
       <MemoryRouter>
         <CapabilitiesProvider
-          info={enabled === "loading" ? "loading" : { ...FALLBACK_SERVER_INFO, memory: enabled }}
+          info={
+            enabled === "loading"
+              ? "loading"
+              : { ...FALLBACK_SERVER_INFO, memory: enabled, memory_search: searchAvailable }
+          }
         >
           <ManagedMemorySettingsGroup />
         </CapabilitiesProvider>
@@ -165,6 +170,117 @@ it("filters by path prefix, resets pagination, and keeps selections", async () =
   fireEvent.click(screen.getByRole("button", { name: "Filter" }));
   await screen.findByText("/other");
   expect(screen.getByRole("checkbox", { name: "Select /other" })).toBeChecked();
+});
+
+it("debounces search, discards stale results, and returns to paged browsing", async () => {
+  let finishOld!: (response: Response) => void;
+  const requests: string[] = [];
+  vi.mocked(authenticatedFetch).mockImplementation(async (input, init) => {
+    const url = new URL(String(input), "https://example.test");
+    if (url.pathname === "/v1/settings/managed-memory") return Response.json({ enabled: true });
+    if (url.pathname === "/v1/memory/search") {
+      const body = JSON.parse(String(init?.body)) as { query: string; limit: number };
+      expect(body.limit).toBe(25);
+      requests.push(body.query);
+      if (body.query === "old") {
+        return new Promise<Response>((resolve) => {
+          finishOld = resolve;
+        });
+      }
+      return Response.json({
+        hits: [{ entry: { path: "/match", description: "Ranked result" }, score: 0.9 }],
+      });
+    }
+    const prefix = url.searchParams.get("prefix");
+    const nextPage = url.searchParams.has("page_token");
+    return Response.json({
+      entries: [
+        {
+          path: prefix ? (nextPage ? "/projects/next" : "/projects/note") : "/browse",
+          description: null,
+        },
+      ],
+      next_page_token: prefix && !nextPage ? "next" : null,
+    });
+  });
+  mount(true, undefined, true);
+  await screen.findByText("/browse");
+  const input = screen.getByLabelText("Search memories");
+  fireEvent.change(input, { target: { value: "ol" } });
+  fireEvent.change(input, { target: { value: "old" } });
+  await waitFor(() => expect(requests).toEqual(["old"]));
+  fireEvent.change(input, { target: { value: "new" } });
+  expect(screen.queryByText("/browse")).toBeNull();
+  await act(async () =>
+    finishOld(Response.json({ hits: [{ entry: { path: "/stale" }, score: 1 }] })),
+  );
+  expect(await screen.findByText("/match")).toBeVisible();
+  expect(screen.getByText("Top matches")).toBeVisible();
+  expect(screen.queryByText("/stale")).toBeNull();
+  expect(screen.queryByRole("button", { name: "Next page" })).toBeNull();
+  fireEvent.click(screen.getByRole("checkbox", { name: "Select /match" }));
+  fireEvent.change(input, { target: { value: "/projects" } });
+  expect(await screen.findByText("/projects/note")).toBeVisible();
+  expect(screen.getByRole("button", { name: "Next page" })).toBeEnabled();
+  expect(screen.getByText("1 selected across pages")).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Next page" }));
+  expect(await screen.findByText("/projects/next")).toBeVisible();
+  fireEvent.change(input, { target: { value: "" } });
+  expect(await screen.findByText("/browse")).toBeVisible();
+  expect(requests).toEqual(["old", "new"]);
+});
+
+it("retries a failed ranked search", async () => {
+  let fail = true;
+  vi.mocked(authenticatedFetch).mockImplementation(async (input) => {
+    if (String(input) === "/v1/settings/managed-memory") return Response.json({ enabled: true });
+    if (String(input) === "/v1/memory/search") {
+      return fail
+        ? new Response(null, { status: 500 })
+        : Response.json({ hits: [{ entry: { path: "/match" }, score: 1 }] });
+    }
+    return Response.json({ entries: [], next_page_token: null });
+  });
+  mount(true, undefined, true);
+  fireEvent.change(screen.getByLabelText("Search memories"), { target: { value: "topic" } });
+  expect(await screen.findByText(/Could not load memories/)).toBeVisible();
+  fail = false;
+  fireEvent.click(screen.getByRole("button", { name: "Retry loading memories" }));
+  expect(await screen.findByText("/match")).toBeVisible();
+});
+
+it("views and retries deleting selected search matches", async () => {
+  let fail = true;
+  vi.mocked(authenticatedFetch).mockImplementation(async (input) => {
+    const url = new URL(String(input), "https://example.test");
+    if (url.pathname === "/v1/settings/managed-memory") return Response.json({ enabled: true });
+    if (url.pathname === "/v1/memory/search") {
+      return Response.json({
+        hits: [{ entry: { path: "/match", description: "Match" }, score: 1 }],
+      });
+    }
+    if (url.pathname === "/v1/memory/entry") {
+      return Response.json({ path: "/match", content: "Full memory", description: "Match" });
+    }
+    if (url.pathname === "/v1/memory/entries:batchDelete") {
+      return Response.json({ results: [{ path: "/match", status: fail ? "failed" : "deleted" }] });
+    }
+    return Response.json({ entries: [], next_page_token: null });
+  });
+  mount(true, undefined, true);
+  fireEvent.change(screen.getByLabelText("Search memories"), { target: { value: "topic" } });
+  await screen.findByText("Match");
+  fireEvent.click(screen.getByRole("button", { name: "View memory" }));
+  expect(await screen.findByText("Full memory")).toBeVisible();
+  fireEvent.click(screen.getByRole("checkbox", { name: "Select /match" }));
+  fireEvent.click(screen.getByRole("button", { name: "Delete selected memories" }));
+  fireEvent.click(screen.getByRole("button", { name: "Delete memories" }));
+  expect(await screen.findByText(/1 could not be deleted/)).toBeVisible();
+  expect(screen.getByRole("checkbox", { name: "Select /match" })).toBeChecked();
+  fail = false;
+  fireEvent.click(screen.getByRole("button", { name: "Delete selected memories" }));
+  fireEvent.click(screen.getByRole("button", { name: "Delete memories" }));
+  expect(await screen.findByText("1 removed or already absent.")).toBeVisible();
 });
 
 it("hides the toggle on older servers but keeps memory management", async () => {
