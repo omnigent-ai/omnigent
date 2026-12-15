@@ -9,7 +9,8 @@ unusable until someone lists it. Tools are listed two ways:
 
   - ``agent``: the agent's own planning, task-list, subagent, skill and
     tool-lookup tools. A harness's tools for messaging other agents on the
-    machine are not in it: list them by name to allow them.
+    machine are not in it, and neither are native Codex's tools for starting
+    agents: list them by name to allow them.
   - ``files_and_shell``: file, shell and terminal tools. A harness's tools for
     reading MCP resources are not in it: they reach any configured MCP server.
   - ``web``: web search and fetch.
@@ -89,9 +90,19 @@ _AGENT_TOOLS = frozenset(
     }
 )
 # File and shell tools that ``OS_TOOLS`` leaves out because nothing asks about them:
-# reading a background shell's output or stopping it, and Codex's file tools.
+# reading a background shell's output or stopping it, and native Codex's own names
+# for running a command, typing into it, and its file tools.
 _MORE_FILE_AND_SHELL_TOOLS = frozenset(
-    {"BashOutput", "KillShell", "LS", "NotebookRead", "apply_patch", "view_image"}
+    {
+        "BashOutput",
+        "KillShell",
+        "LS",
+        "NotebookRead",
+        "apply_patch",
+        "exec_command",
+        "view_image",
+        "write_stdin",
+    }
 )
 # Tools ``OS_TOOLS`` asks about that read any configured MCP server's resources,
 # under no server's tool name. They are not file or shell tools.

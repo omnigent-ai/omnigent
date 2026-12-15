@@ -40,6 +40,9 @@ def _decision(tool: str, **policy_arguments: Any) -> str:
         ("files_and_shell", "sys_os_shell"),
         ("files_and_shell", "mcp__omnigent__sys_os_read"),
         ("files_and_shell", "apply_patch"),
+        # What native Codex's hook reports for its shell.
+        ("files_and_shell", "exec_command"),
+        ("files_and_shell", "write_stdin"),
         ("web", "WebFetch"),
         ("web", "web_search"),
         ("slack", "mcp__slack__slack_read_api_call"),
@@ -82,6 +85,8 @@ def test_a_group_allows_its_tools_and_no_other_group_does(group: str, tool: str)
         # does not see, and readers of any configured MCP server's resources.
         "SendMessage",
         "ListAgents",
+        "spawn_agent",
+        "mcp__other__exec_command",
         "opencode_read_mcp_resource",
         "opencode_list_mcp_resources",
         "a_tool_added_next_year",

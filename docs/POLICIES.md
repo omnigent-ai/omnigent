@@ -564,8 +564,8 @@ Denies every tool that is not listed, so an MCP server or a tool added later sta
 
 | Group | Tools |
 |-------|-------|
-| `agent` | The agent's own planning, task-list, subagent, skill and tool-lookup tools, such as `TodoWrite`, `ToolSearch` and `load_skill`. Not a harness's tools for messaging other agents on the machine, such as `SendMessage` |
-| `files_and_shell` | Every harness's file, shell and terminal tools, such as `Bash`, `Read`, `sys_os_shell` and `sys_terminal_send`. Not a harness's readers of MCP resources, which reach any configured server |
+| `agent` | The agent's own planning, task-list, subagent, skill and tool-lookup tools, such as `TodoWrite`, `ToolSearch` and `load_skill`. Not a harness's tools for messaging other agents on the machine, such as `SendMessage`, or native Codex's tools for starting agents |
+| `files_and_shell` | Every harness's file, shell and terminal tools, such as `Bash`, `Read`, `exec_command`, `sys_os_shell` and `sys_terminal_send`. Not a harness's readers of MCP resources, which reach any configured server |
 | `web` | Web search and fetch |
 | `slack` | The Slack MCP tools `slack_policy` knows (the API-call tools, their batch forms and the two reference tools), bare or on a server named `slack`. No other name that starts with `slack_` |
 | `sessions` | `sys_session_create`, `sys_session_message`, `sys_session_get_info`, `sys_session_get_history` and `sys_session_list` |
