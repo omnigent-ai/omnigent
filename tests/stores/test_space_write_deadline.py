@@ -70,21 +70,12 @@ def _tree(root: Path) -> list[str]:
     return sorted(str(path.relative_to(root)) for path in root.rglob("*"))
 
 
-@pytest.mark.parametrize(
-    ("write", "refusal"),
-    [
-        ("mkdirs", "past-its-deadline"),
-        ("document-create", "past-its-deadline"),
-        ("document-create", "ownership-lost"),
-        ("delete_tree", "past-its-deadline"),
-        ("delete", "past-its-deadline"),
-    ],
-)
-def test_a_refused_write_changes_nothing_in_the_store_not_even_a_directory(
-    tmp_path: Path, write: str, refusal: str
+@pytest.mark.parametrize("refusal", ["past-its-deadline", "ownership-lost"])
+def test_a_refused_document_create_changes_nothing_in_the_store_not_even_a_directory(
+    tmp_path: Path, refusal: str
 ) -> None:
-    # The fence refuses each change, a directory included: a document create claims capacity in
-    # a directory before it writes its record, and a delete prepares the trash before it moves.
+    # A document create claims capacity in a directory before it writes its record: the fence
+    # refuses that directory too, so nothing in the store changes.
     from omnigent.spaces.documents import ImmutableDocumentStore, StoreLimits
 
     root = tmp_path / "spaces"
@@ -99,15 +90,8 @@ def test_a_refused_write_changes_nothing_in_the_store_not_even_a_directory(
     )
 
     with pytest.raises(WriteDeadlineExceeded), fence:
-        if write == "mkdirs":
-            files.mkdirs("data/.capacity/cards")
-        elif write == "document-create":
-            documents = ImmutableDocumentStore(files, "state", limits=StoreLimits())
-            documents.create("settings", "current", {"a": 1}, "o1", "alice@example.com")
-        elif write == "delete_tree":
-            files.delete_tree("data/cards")
-        else:
-            store.delete(space.id)
+        documents = ImmutableDocumentStore(files, "state", limits=StoreLimits())
+        documents.create("settings", "current", {"a": 1}, "o1", "alice@example.com")
 
     assert _tree(root) == before
 
@@ -115,7 +99,12 @@ def test_a_refused_write_changes_nothing_in_the_store_not_even_a_directory(
 def test_a_deadline_that_passes_while_a_directory_is_made_stops_before_the_next_one(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # Past its deadline from the start, mkdirs makes no directory at all; one whose deadline
+    # passes while a level is made stops before the next.
     files = _files(tmp_path)
+    with pytest.raises(WriteDeadlineExceeded), write_fence(-1.0):
+        files.mkdirs("data/.capacity/cards")
+    assert _tree(tmp_path / "space") == []
     clock = [1000.0]
     monkeypatch.setattr(deadline_module, "time", SimpleNamespace(monotonic=lambda: clock[0]))
     real_mkdir = os.mkdir
@@ -137,14 +126,27 @@ def test_a_deadline_that_passes_while_a_directory_is_made_stops_before_the_next_
 def test_a_fence_that_expires_while_a_delete_waits_moves_nothing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, primitive: str
 ) -> None:
-    # The fence is valid when the delete starts and expires while the filesystem prepares the
-    # trash directory, after every earlier wait. The check made just before the move must still
-    # refuse it.
-    store = LocalSpaceStore(str(tmp_path / "spaces"))
+    # Past its deadline from the start, the delete changes nothing, not even the trash. One whose
+    # fence is valid when it starts and expires while the filesystem prepares the trash directory,
+    # after every earlier wait, is still refused by the check made just before the move.
+    root = tmp_path / "spaces"
+    store = LocalSpaceStore(str(root))
     space = store.create("alice@example.com", "Board")
     files = store.space_files(space.id)
     files.mkdirs("data/cards")
     files.create_json("data/cards/one.json", {"title": "Ship"})
+
+    def delete() -> None:
+        if primitive == "delete":
+            store.delete(space.id)
+        else:
+            files.delete_tree("data/cards")
+
+    before = _tree(root)
+    with pytest.raises(WriteDeadlineExceeded), write_fence(-1.0):
+        delete()
+    assert _tree(root) == before
+
     clock = [1000.0]
     monkeypatch.setattr(deadline_module, "time", SimpleNamespace(monotonic=lambda: clock[0]))
     real_mkdir = os.mkdir
@@ -156,10 +158,7 @@ def test_a_fence_that_expires_while_a_delete_waits_moves_nothing(
 
     monkeypatch.setattr(os, "mkdir", slow_mkdir)
     with pytest.raises(WriteDeadlineExceeded), write_fence(5.0, admitted_at=1000.0):
-        if primitive == "delete":
-            store.delete(space.id)
-        else:
-            files.delete_tree("data/cards")
+        delete()
 
     assert clock[0] == 1010.0  # the deadline passed at the trash directory, as intended
     assert store.get(space.id) is not None

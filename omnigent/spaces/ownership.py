@@ -24,8 +24,10 @@ exclusive access to the space storage.
    cache epoch. Do not enable it when several processes share one local store.
 2. A multi-process provider attests only while every process that could write Spaces data runs
    the write fence. It withdraws the attestation before any writer without the fence can run,
-   including during a rollback. A withdrawal stops cached serving in each process at its next
-   request; cached serving resumes only after the warm-up that follows re-attestation.
+   including during a rollback, and reports a new, higher cache epoch before it attests again:
+   a process that saw no request while attestation was withdrawn cannot tell it was, and the
+   new epoch drops what it cached. A withdrawal stops cached serving in each process at its
+   next request; cached serving resumes only after the warm-up that follows re-attestation.
 3. To roll back, turn the flag off and wait for the drain to end (the epoch reaches 0). During the
    drain, new requests are served uncached, while ownership refusals and write fencing stay on;
    the cache is dropped only when the drain ends. A process with the flag off writes without the
@@ -120,6 +122,9 @@ class SpaceOwnership(ABC):
         thread. It is True only while no writer without the fence can commit, including during a
         rollback. When it turns False, this process stops serving from its cache at the next
         request; cached serving resumes only after the warm-up that follows it turns True.
+        A provider reports a new, higher :meth:`cache_epoch` before it turns True again: a
+        process that served no request while it was False never saw it so, and only the new
+        epoch makes that process drop what it cached before.
 
         A request that makes a space (a create, a copy, a template use) is fenced only by its
         deadline, or by the source space's ownership, and drops only its own process's cache of

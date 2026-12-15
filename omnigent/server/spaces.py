@@ -1041,11 +1041,8 @@ def create_spaces_router(
     attested_seen: list[bool | None] = [None]
     # Set when attestation comes back: the next request drops everything cached before it.
     attestation_returned: list[bool] = [False]
-    # Acquisition state is owned by the event loop: no lock is shared with a worker thread. Other
-    # threads only queue a change and wake the loop (see ``_post``). It is outside the cache's
-    # byte budget: an entry or two per space this process holds and per request in flight, each
-    # removed when the space is lost or the request ends.
-    # One generation per acquisition: a catch-up retires only the one it started for.
+    # Loop-owned; notifier threads only queue changes. Keep state only for held spaces or active
+    # requests, and retire only the generation a catch-up started for.
     acquired_at: dict[str, tuple[int, float]] = {}
     # The generation of each acquisition still held. Catch-up does not clear it, so a write is
     # refused only once the acquisition it was admitted under is lost.

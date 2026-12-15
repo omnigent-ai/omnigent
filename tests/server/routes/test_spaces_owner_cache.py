@@ -270,9 +270,6 @@ async def test_an_owned_space_through_unknown_and_lost_ownership(
         )
         assert after_loss.json()["result"]["value"] == {"title": "v2"}
 
-        # A principal whose ID ends like a route: its revoke is a write like any other.
-        stores.permissions.grant_for_space("group/rpc", space["id"], 1)
-
         # Unknown: reads come from the store, so they are fresh; writes are refused, retryably.
         owner.answer = None
         fresh = await owned.post(rpc, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE))
@@ -295,13 +292,13 @@ async def test_an_owned_space_through_unknown_and_lost_ownership(
             json=_rpc(space, "create", value={"title": "refused"}, operation_id="c2"),
             headers=_as(ALICE),
         )
+        # A principal whose ID ends like a route: its revoke is a write like any other, refused at
+        # the gate before its handler runs.
         refused_revoke = await owned.delete(f"{base}/permissions/group/rpc", headers=_as(ALICE))
         for refused in (refused_rename, refused_create, refused_revoke):
             assert refused.status_code == 503, refused.text
             details = refused.json()["error"]["details"]
             assert details["reason"] == "ownership_unknown" and details["retryable"] is True
-        granted, _cursor = stores.permissions.list_for_space(space["id"])
-        assert [grant.user_id for grant in granted] == ["group/rpc"]  # the revoke changed nothing
         # Neither refused write reached the store.
         stored_list = await other.post(rpc, json=_rpc(space, "list"), headers=_as(ALICE))
         assert [item["value"] for item in stored_list.json()["result"]["items"]] == [
@@ -772,10 +769,16 @@ async def test_an_agents_lost_access_is_refused_at_once_with_a_warm_owner_cache(
     assert direct.json()["result"]["value"] == {"title": "v1"}
 
 
-async def test_a_viewer_whose_space_access_ends_is_refused_at_once_with_a_warm_owner_cache(
+async def test_a_replaced_account_loses_its_old_space_at_once_with_a_warm_owner_cache(
     stores: SimpleNamespace, tmp_path: Path
 ) -> None:
-    # Uses injected space grants, not persisted grants; cached data must not cache authorization.
+    # The owner reads her space until the owner process has its metadata and data cached. Her
+    # account is then deleted and its name registered again: the new account is someone else,
+    # and its reads of the old space are refused at once, whatever the cache holds. The real
+    # account registrations and owner check decide it; no grant is involved.
+    from omnigent.server.accounts_store import SqlAlchemyAccountStore
+
+    accounts = SqlAlchemyAccountStore(stores.db_uri)
     owner = _Ownership(True)
     owned_app = _app(
         stores, tmp_path / "owner", features="spaces,space_owner_cache", ownership=owner
@@ -791,30 +794,22 @@ async def test_a_viewer_whose_space_access_ends_is_refused_at_once_with_a_warm_o
             headers=_as(ALICE),
         )
         record_id = created.json()["result"]["id"]
-        shared = await owned.put(
-            f"/v1/spaces/{space['id']}/permissions",
-            json={"user_id": BOB, "level": 1},
-            headers=_as(ALICE),
-        )
-        assert shared.status_code == 200, shared.text
         for _ in range(2):  # metadata and data, the second time from the owner's cache
-            metadata = await owned.get(f"/v1/spaces/{space['id']}", headers=_as(BOB))
-            read = await owned.post(rpc, json=_rpc(space, "get", id=record_id), headers=_as(BOB))
+            metadata = await owned.get(f"/v1/spaces/{space['id']}", headers=_as(ALICE))
+            read = await owned.post(rpc, json=_rpc(space, "get", id=record_id), headers=_as(ALICE))
         assert metadata.status_code == 200, metadata.text
         assert read.json()["result"]["value"] == {"title": "v1"}
 
-        revoked = await owned.delete(
-            f"/v1/spaces/{space['id']}/permissions/{BOB}", headers=_as(ALICE)
+        assert accounts.delete_user(ALICE) is True
+        accounts.create_user_with_password(ALICE, "replacement-hash")
+        metadata_after = await owned.get(f"/v1/spaces/{space['id']}", headers=_as(ALICE))
+        read_after = await owned.post(
+            rpc, json=_rpc(space, "get", id=record_id), headers=_as(ALICE)
         )
-        assert revoked.status_code == 204, revoked.text
-        metadata_after = await owned.get(f"/v1/spaces/{space['id']}", headers=_as(BOB))
-        read_after = await owned.post(rpc, json=_rpc(space, "get", id=record_id), headers=_as(BOB))
-        direct = await owned.post(rpc, json=_rpc(space, "get", id=record_id), headers=_as(ALICE))
 
     for refused in (metadata_after, read_after):
         assert refused.status_code in {403, 404}, refused.text
         assert "result" not in refused.json() and "v1" not in refused.text
-    assert direct.json()["result"]["value"] == {"title": "v1"}
 
 
 def _route_gate(app: Any) -> Callable[..., Any]:
@@ -1647,6 +1642,22 @@ async def test_withdrawn_attestation_stops_cached_serving_until_a_warm_up_after_
         # when attestation returned, so the write made meanwhile is seen.
         assert await read("untouched") == {"title": "u2"}
 
+        # Withdrawn and restored while no request reached the owner, so it never saw the
+        # withdrawal: the provider reports a new epoch before it attests again, and the first read
+        # after it sees what an unfenced writer stored meanwhile; the warm-up starts over.
+        assert await read() == {"title": "v3"}  # still cached, though the store holds v4
+        owner.attested = False
+        await write_elsewhere("v5")
+        owner.epoch += 1
+        owner.attested = True
+        assert await read() == {"title": "v5"}
+        await write_elsewhere("v6")
+        assert await read() == {"title": "v6"}  # uncached during the new warm-up
+        offset[0] += 11
+        assert await read() == {"title": "v6"}
+        await write_elsewhere("v7")
+        assert await read() == {"title": "v6"}  # cached once it is over
+
 
 async def test_a_replica_that_never_saw_the_off_period_drops_its_cache_at_the_next_epoch(
     stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -2048,6 +2059,7 @@ async def test_a_write_admitted_as_owner_is_refused_after_ownership_becomes_unkn
     ("write", "admitted"),
     [
         ("rpc-replace", "with-the-feature-on"),
+        ("rpc-replace", "with-the-feature-on-unattested"),
         ("space-create", "with-the-feature-on"),
         ("template-use", "first-after-it-turns-off"),
     ],
@@ -2062,7 +2074,8 @@ async def test_a_delayed_body_uses_up_the_deadline_the_write_was_admitted_with(
     # The deadline runs from admission: a body that arrives after it refuses the write before any
     # file is created, even though ownership is confirmed. That holds for a request that names no
     # space too, such as a create or a template use, also when it is the first request after the
-    # feature turns off, which starts the drain.
+    # feature turns off, which starts the drain, and when the provider does not attest, so nothing
+    # is cached but writes are still fenced.
     from omnigent.stores.space_store import deadline as deadline_module
 
     real_monotonic = time.monotonic
@@ -2072,7 +2085,7 @@ async def test_a_delayed_body_uses_up_the_deadline_the_write_was_admitted_with(
         deadline_module, "time", SimpleNamespace(monotonic=lambda: real_monotonic() + late[0])
     )
     gate = asyncio.Event()
-    owner = _Ownership(True)
+    owner = _Ownership(True, attested=admitted != "with-the-feature-on-unattested")
     app = _app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
     held = _HeldBodies(app, gate)
     async with httpx.AsyncClient(

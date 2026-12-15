@@ -56,16 +56,6 @@ def _write_behind_the_cache(scope: LocalSpaceFiles, path: str, value: dict | str
     scope._resolve(path).write_text(text)
 
 
-def test_a_cached_value_cannot_be_changed_by_its_caller(scope: LocalSpaceFiles) -> None:
-    _write(scope, "data/cards/one.json", {"title": "Ship", "tags": {"color": "red"}})
-    files = _cache().files(scope, SPACE, SHARED)
-    files.read_json("data/cards/one.json")["title"] = "changed by caller"
-    # A shallow copy would still share this nested dictionary with the cache.
-    files.read_json("data/cards/one.json")["tags"]["color"] = "changed by caller"
-
-    assert files.read_json("data/cards/one.json") == {"title": "Ship", "tags": {"color": "red"}}
-
-
 OWNER_MUTATIONS = [
     # (owner write, what the cache and the store then answer, the listings both then hold)
     pytest.param(
@@ -823,6 +813,7 @@ def test_a_batched_read_answers_hits_from_memory_and_sends_only_misses_to_the_st
     _write(scope, "data/cards/a.json", {"name": "a"})
     _write(scope, "data/cards/b.json", {"name": "b"})
     _write(scope, "data/cards/broken.json", {"name": "broken"})
+    _write(scope, "data/tags/one.json", {"title": "Ship", "tags": {"color": "red"}})
     scope.mkdirs("data/notes")
     cache = _cache()
     files = cache.files(scope, SPACE, SHARED)
@@ -857,6 +848,11 @@ def test_a_batched_read_answers_hits_from_memory_and_sends_only_misses_to_the_st
     assert isinstance(mixed[1].error, InvalidInput)
     assert [mixed[0].value, mixed[2].value] == [{"name": "B"}, {"name": "a"}]
     assert opened == []  # both valid paths answer from memory
+    # A caller that changes what it was given changes nothing the cache holds, from the read
+    # that fills it or from a hit, nested values included (a shallow copy would share them).
+    files.read_json_batch(["data/tags/one.json"])[0].value["title"] = "changed by caller"
+    files.read_json_batch(["data/tags/one.json"])[0].value["tags"]["color"] = "changed by caller"
+    assert files.read_json("data/tags/one.json") == {"title": "Ship", "tags": {"color": "red"}}
 
     # Listings are batched the same way, and a listing answered by the batch is cached.
     listed_now = files.list_paths_batch(["data/cards", "data/notes"])
