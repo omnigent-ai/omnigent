@@ -23,7 +23,6 @@ defines the full public interface.
 
 from __future__ import annotations
 
-import contextlib
 import copy
 import dataclasses
 import fnmatch
@@ -34,14 +33,9 @@ import subprocess
 import threading
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Awaitable, Callable, Collection, Iterator
+from collections.abc import Awaitable, Callable, Collection
 from pathlib import Path
 from typing import Any
-
-try:
-    import fcntl
-except ImportError:  # pragma: no cover - Windows has no flock.
-    fcntl = None  # type: ignore[assignment]
 
 _logger = logging.getLogger(__name__)
 
@@ -168,15 +162,6 @@ def _verbose_status_reason(returncode: int, stderr: str) -> str:
     if problem is not GitProblem.FAILED:
         reason = f"{reason}: {problem.value}"
     return _with_verbose_stderr(reason, stderr)
-
-
-# Git roots whose ``core.untrackedCache`` we've already enabled this process, so
-# the one-shot config write doesn't repeat.  The host fallback path builds a
-# fresh registry per fs request (unlike the runner, which caches per session),
-# so without this guard every request would re-spawn the ``git config``.
-# custom-lint: disable-next=workspace-scoped-cache -- keyed by git-root filesystem path
-_untracked_cache_enabled: set[str] = set()
-_untracked_cache_lock = threading.Lock()
 
 
 class GitStatusUnavailable(RuntimeError):
@@ -521,33 +506,6 @@ def _is_readable_git_repo(git_root: Path) -> bool:
         # ValueError: an undecodable link or a NUL in its path; RuntimeError: a
         # symlink loop while resolving it, on Python before 3.13.
         return False
-
-
-@contextlib.contextmanager
-def _untracked_cache_repo_lock(git_root: Path) -> Iterator[None]:
-    """Serialize the optional untracked-cache setup across runner processes."""
-    if fcntl is None:
-        yield
-        return
-    fd: int | None = None
-    lock_path = _git_common_dir(git_root) / "omnigent-untracked-cache.lock"
-    try:
-        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-        fcntl.flock(fd, fcntl.LOCK_EX)
-    except OSError:
-        _logger.debug("could not lock untracked-cache setup for %s", git_root, exc_info=True)
-        if fd is not None:
-            with contextlib.suppress(OSError):
-                os.close(fd)
-            fd = None
-    try:
-        yield
-    finally:
-        if fd is not None:
-            with contextlib.suppress(OSError):
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            with contextlib.suppress(OSError):
-                os.close(fd)
 
 
 def _normalize_path(path: str, cwd: Path) -> str | None:
@@ -1244,10 +1202,8 @@ class AgentEditFilesystemRegistry(FilesystemRegistry):
 class GitFilesystemRegistry(FilesystemRegistry):
     """Filesystem registry backed by ``git status`` and ``git show``.
 
-    Used when the workspace is inside a git repository. :meth:`start` launches
-    optional untracked-cache setup in a daemon thread; change queries remain
-    correct before it completes. :meth:`list_changed_files` and
-    :meth:`get_changed_file` always reflect the current working-tree state.
+    The registry does not write the repository's Git configuration. Change
+    queries reflect the current working-tree state.
 
     :param watch_path: The workspace directory, e.g.
         ``Path("/home/user/project")``.
@@ -1266,140 +1222,11 @@ class GitFilesystemRegistry(FilesystemRegistry):
         super().__init__(watch_path)
         self._git_root = git_root
         self._run_git_command = run_git
-        self._optimization_start_lock = threading.Lock()
-        self._optimization_started = False
         self._last_changes: list[str] | None = None
 
     @property
     def git_root(self) -> Path:
         return self._git_root
-
-    def start(self) -> None:
-        """Start optional Git performance setup without blocking the caller."""
-        with self._optimization_start_lock:
-            if self._optimization_started:
-                return
-            self._optimization_started = True
-        threading.Thread(
-            target=self._enable_untracked_cache,
-            name="omnigent-git-untracked-cache",
-            daemon=True,
-        ).start()
-
-    def _enable_untracked_cache(self) -> None:
-        """Best-effort ``core.untrackedCache=true`` on this repo.
-
-        The untracked cache (upstream git ≥ 2.8) records untracked file/dir
-        mtimes in the index so ``git status --untracked-files=all`` skips
-        re-stat'ing every untracked path — the dominant cost on large repos.
-        Runs at most once per git-root per process (guarded by
-        :data:`_untracked_cache_enabled`) so the host fallback path — which
-        builds a fresh registry per fs request — doesn't re-spawn the config
-        write each time.
-
-        Gated on ``git update-index --test-untracked-cache`` (git's own
-        recommended probe): on filesystems with unreliable directory mtimes the
-        cache can return stale results — a newly-untracked file could then be
-        missing from the changed-files panel.  We only enable when the probe
-        passes.  The probe can also fail on a filesystem that works, because
-        git compares directory times in whole seconds; the cache then stays off
-        until the next process probes again.  Failures anywhere (old git,
-        read-only .git, unsupported filesystem) are ignored since the setting
-        is a pure speedup with no behavioral effect.
-        """
-        root_key = str(self._git_root.resolve())
-        with _untracked_cache_lock:
-            if root_key in _untracked_cache_enabled:
-                return
-            _untracked_cache_enabled.add(root_key)
-        with _untracked_cache_repo_lock(self._git_root):
-            if self._untracked_cache_is_enabled():
-                return
-            self._probe_and_enable_untracked_cache()
-
-    def _untracked_cache_is_enabled(self) -> bool:
-        """Return whether the shared repository config already enables the cache."""
-        started_at = time.perf_counter()
-        try:
-            result = subprocess.run(
-                ["git", "config", "--bool", "--get", "core.untrackedCache"],
-                cwd=str(self._git_root),
-                capture_output=True,
-                timeout=_git_timeout_seconds(),
-            )
-        except (subprocess.TimeoutExpired, OSError):
-            _logger.info(
-                "git untracked-cache config check failed: git_root=%s elapsed_ms=%.1f",
-                self._git_root,
-                (time.perf_counter() - started_at) * 1000,
-            )
-            return False
-        enabled = result.returncode == 0 and result.stdout.strip().lower() == b"true"
-        _logger.info(
-            "git untracked-cache config checked: git_root=%s elapsed_ms=%.1f enabled=%s",
-            self._git_root,
-            (time.perf_counter() - started_at) * 1000,
-            enabled,
-        )
-        return enabled
-
-    def _probe_and_enable_untracked_cache(self) -> None:
-        """Probe filesystem support and enable the optional Git index extension."""
-        probe_started_at = time.perf_counter()
-        try:
-            probe = subprocess.run(
-                # A hook-based fsmonitor would run here with this process's
-                # privileges; the probe does not need it.
-                ["git", "-c", "core.fsmonitor=false", "update-index", "--test-untracked-cache"],
-                cwd=str(self._git_root),
-                env=_anchored_git_env(),
-                capture_output=True,
-                timeout=_git_timeout_seconds(),
-            )
-        except (subprocess.TimeoutExpired, OSError):
-            _logger.info(
-                "git untracked-cache probe failed: git_root=%s elapsed_ms=%.1f",
-                self._git_root,
-                (time.perf_counter() - probe_started_at) * 1000,
-            )
-            return
-        _logger.info(
-            "git untracked-cache probe completed: git_root=%s elapsed_ms=%.1f returncode=%d",
-            self._git_root,
-            (time.perf_counter() - probe_started_at) * 1000,
-            probe.returncode,
-        )
-        if probe.returncode != 0:
-            # The last line of git's output says which check failed.
-            reason = (probe.stderr or b"").decode(errors="replace").strip().rpartition("\n")[2]
-            _logger.info(
-                "git untracked-cache probe reported no support: git_root=%s reason=%s",
-                self._git_root,
-                reason,
-            )
-            return
-
-        config_started_at = time.perf_counter()
-        try:
-            config = subprocess.run(
-                ["git", "config", "core.untrackedCache", "true"],
-                cwd=str(self._git_root),
-                capture_output=True,
-                timeout=_git_timeout_seconds(),
-            )
-        except (subprocess.TimeoutExpired, OSError):
-            _logger.info(
-                "git untracked-cache config failed: git_root=%s elapsed_ms=%.1f",
-                self._git_root,
-                (time.perf_counter() - config_started_at) * 1000,
-            )
-            return
-        _logger.info(
-            "git untracked-cache config completed: git_root=%s elapsed_ms=%.1f returncode=%d",
-            self._git_root,
-            (time.perf_counter() - config_started_at) * 1000,
-            config.returncode,
-        )
 
     def list_tracked_files(self, subdir: str = "") -> list[str] | None:
         """Return every path in git's index under *subdir*, relative to it.
