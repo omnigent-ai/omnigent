@@ -26,7 +26,7 @@
   "web/src/hooks/useHostReviewerSearch.ts": 1,
   "web/src/hooks/useHostSshTarget.ts": 1,
   "web/src/hooks/useHostWorktrees.ts": 1,
-  "web/src/hooks/useHosts.ts": 12,
+  "web/src/hooks/useHosts.ts": 10,
   "web/src/hooks/useMcpServerTools.ts": 2,
   "web/src/hooks/useOpenSessionRow.ts": 1,
   "web/src/hooks/usePolicies.ts": 2,

@@ -485,9 +485,13 @@ it.each(["live", "draft", "nested-draft"] as const)(
     const draft = mode !== "live";
     const source = { ...parent, hostId: "host", codexModelOptions: [] };
     cache.setQueryData(["session", "parent"], source);
+    // The host catalog loads only once the host list shows the host online.
+    const hosts = [{ host_id: "host", name: "Host", owner: "me", status: "online" }];
     const fetch = vi
       .spyOn(identity, "authenticatedFetch")
-      .mockResolvedValue(new Response(JSON.stringify({ models }), { status: 200 }));
+      .mockImplementation(async (url) =>
+        Response.json(url === "/v1/hosts" ? { hosts } : { models }, { status: 200 }),
+      );
     const onChange = vi.fn();
     const session = draft
       ? {
