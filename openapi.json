@@ -303,6 +303,20 @@
       "AgentDetailObject": {
         "description": "Agent summary with caller ownership for management actions.",
         "properties": {
+          "allowed_harnesses": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Allowed Harnesses"
+          },
           "builtin": {
             "default": false,
             "title": "Builtin",
@@ -554,6 +568,21 @@
       "AgentObject": {
         "description": "API representation of a registered agent.",
         "properties": {
+          "allowed_harnesses": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Canonical harnesses the spec's `executor.config.allowed_harnesses` lists, e.g. `[\"claude-sdk\", \"genie\"]`. The new-session picker offers only these (plus the declared harness) as the agent's harness choices, and session create rejects any other `harness_override`. `None` when the spec declares no list or cannot be loaded.",
+            "title": "Allowed Harnesses"
+          },
           "builtin": {
             "default": false,
             "description": "Whether this is a server-*seeded* built-in agent (deterministic, name-derived id) as opposed to an operator/user-registered template (random id, e.g. via `omnigent server --agent`) or a session-scoped upload. The Web UI's new-session picker uses this to decide whether a same-named `omnigent run` upload may shadow the catalog entry: seeded built-ins are protected, while a user-registered template is superseded by a newer same-named upload. Always `False` for session-scoped agents.",
