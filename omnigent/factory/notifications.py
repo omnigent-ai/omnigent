@@ -290,20 +290,6 @@ def _routine_stage(settings: Mapping[str, Any], stage_id: object) -> bool:
     return order.index(stage.id) <= order.index(review.id)
 
 
-def _assignee_value(labels: Iterable[Mapping[str, Any]]) -> object:
-    """The assignee label's value in *labels*, or ``None`` without one."""
-    return next(
-        (label.get("value") for label in labels if label.get("key") == ASSIGNEE_LABEL), None
-    )
-
-
-def _label_moves(before: Sequence[Mapping[str, Any]], after: Sequence[Mapping[str, Any]]) -> bool:
-    """Whether a needs-human label was added or removed, or the assignee changed."""
-    needs_before = needs_human(before) is not None
-    needs_after = needs_human(after) is not None
-    return needs_before != needs_after or _assignee_value(before) != _assignee_value(after)
-
-
 class _HopRoles:
     """The project's roles, read at most once in one planning hop."""
 
@@ -369,6 +355,8 @@ class FactoryNotifications:
         self._latest_delivery: dict[str, bool | None] = {}
         self._candidate_cursors: OrderedDict[tuple[int, str], str] = OrderedDict()
         self._relays: dict[tuple[int, str, str], deque[tuple[str, float]]] = {}
+        # Each project's roles, loaded once per delivery pass.
+        self._pass_roles: dict[str, _HopRoles] = {}
         self._loop: asyncio.AbstractEventLoop | None = None
         self._wake = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
@@ -511,6 +499,7 @@ class FactoryNotifications:
         """
         again = False
         exhausted: set[int] = set()
+        self._pass_roles.clear()
         self._attempted_batches.clear()
         for _ in range(PAGES_PER_PASS):
             if not await self._background_open():
@@ -685,8 +674,16 @@ class FactoryNotifications:
             if settled and state == NOTIFICATION_SKIPPED:
                 _record_outcome("skipped")
 
-    def _router(self, project: Project) -> Conversation | None:
-        roles = self._roles(project)
+    def _pass_roles_for(self, project: Project) -> _HopRoles:
+        """The project's roles for this delivery pass, loaded at most once."""
+        if project.id not in self._pass_roles:
+            self._pass_roles[project.id] = _HopRoles(lambda: self._roles(project))
+        return self._pass_roles[project.id]
+
+    def _router(
+        self, project: Project, load_roles: _HopRoles | None = None
+    ) -> Conversation | None:
+        roles = (load_roles or self._pass_roles_for(project))()
         chosen = effective_router(factory_settings(project.config), list(roles))
         return self._role_session(project, roles.get(chosen or ""))
 
@@ -702,7 +699,9 @@ class FactoryNotifications:
         window, immediate = self._digest_window(event)
         return immediate or self._clock() >= (event.created_at // window + 1) * window
 
-    async def _digest_events(self, project: Project, events: list[TicketEvent]) -> bool:
+    async def _digest_events(
+        self, project: Project, events: list[TicketEvent], load_roles: _HopRoles | None = None
+    ) -> bool:
         groups: dict[tuple[str | None, int, int], list[TicketEvent]] = {}
         creation_comments: dict[str, str | None] = {}
         again = False
@@ -747,7 +746,7 @@ class FactoryNotifications:
             if await asyncio.to_thread(turn_level, self._runtime, project, actor) is None:
                 await self._settle_all(group, NOTIFICATION_SKIPPED)
                 continue
-            router = await asyncio.to_thread(self._router, project)
+            router = await asyncio.to_thread(self._router, project, load_roles)
             if router is None:
                 again = True
                 continue
@@ -998,7 +997,9 @@ class FactoryNotifications:
             expired_id, _ = self._retry_at.popitem(last=False)
             self._latest_delivery.pop(expired_id, None)
 
-    async def _event(self, project: Project, event: TicketEvent) -> int | None:
+    async def _event(
+        self, project: Project, event: TicketEvent, load_roles: _HopRoles | None = None
+    ) -> int | None:
         """Deliver *event*; its new state, or ``None`` while nobody could take it."""
         if self._clock() - event.created_at >= PENDING_MAX_AGE_SECONDS:
             return await self._expired_handoff(project, event)
@@ -1007,7 +1008,8 @@ class FactoryNotifications:
             if coalesced:
                 # The reservation now owns both events, including their settlement.
                 return None
-        plan = await asyncio.to_thread(self._plan, project, event)
+        roles = load_roles or self._pass_roles_for(project)
+        plan = await asyncio.to_thread(self._plan, project, event, roles)
         if isinstance(plan, int):
             return plan
         actor = TurnActor(event.actor.user_id)
@@ -1228,7 +1230,9 @@ class FactoryNotifications:
 
     # ── Planning, on a worker thread ────────────────────────────────────────
 
-    def _plan(self, project: Project, event: TicketEvent) -> _Plan | int:
+    def _plan(
+        self, project: Project, event: TicketEvent, load_roles: _HopRoles | None = None
+    ) -> _Plan | int:
         if event.kind == "output" and _agent_authored(event):
             return NOTIFICATION_SKIPPED
         if event.kind not in ("comment", "updated"):
@@ -1238,18 +1242,18 @@ class FactoryNotifications:
             return NOTIFICATION_SKIPPED
         if event.kind == "comment" and event.actor.session_id is None:
             return self._person_comment(project, ticket, event)
-        load_roles = _HopRoles(lambda: self._roles(project))
+        load_roles = load_roles or self._pass_roles_for(project)
         plan = self._review(project, ticket, event, load_roles)
         if (
             isinstance(plan, int)
             and plan == NOTIFICATION_DIGEST_PENDING
-            and self._routine_agent_event(project, ticket, event, load_roles)
+            and self._routine_agent_event(project, event, load_roles)
         ):
             return NOTIFICATION_SKIPPED
         return plan
 
     def _routine_agent_event(
-        self, project: Project, ticket: Ticket, event: TicketEvent, load_roles: _HopRoles
+        self, project: Project, event: TicketEvent, load_roles: _HopRoles
     ) -> bool:
         """Whether an agent's *event* is routine, so the router isn't woken for it.
 
@@ -1268,10 +1272,9 @@ class FactoryNotifications:
         changes = payload.get("changes")
         if event.kind != "updated" or not isinstance(changes, dict):
             return False
-        if "labels" in changes:
-            before = self._previous_labels(project, ticket, event)
-            if before is None or _label_moves(before, changes["labels"] or ()):
-                return False
+        # Written with the edit, so a missing marker (an older server's event) wakes the router.
+        if "labels" in changes and not event.label_routine:
+            return False
         if "stage_id" in changes:
             return _routine_stage(factory_settings(project.config), changes["stage_id"])
         return True
@@ -1285,19 +1288,6 @@ class FactoryNotifications:
         roles = load_roles()
         router_id = effective_router(factory_settings(project.config), list(roles))
         return router_id in mentioned_roles(text, {role.id: role.name for role in roles.values()})
-
-    def _previous_labels(
-        self, project: Project, ticket: Ticket, event: TicketEvent
-    ) -> list[Mapping[str, Any]] | None:
-        """The labels the ticket recorded before *event*, from its bounded recent history,
-        or ``None`` when no earlier label change is on record."""
-        for earlier in self._runtime.tickets.recent_events(
-            project.id, ticket.id, "updated", before=event.position
-        ):
-            changes = earlier.payload.get("changes")
-            if isinstance(changes, dict) and "labels" in changes:
-                return list(changes["labels"] or ())
-        return None
 
     def _roles(self, project: Project) -> dict[str, ProjectIdentity]:
         retired = retired_identities(factory_settings(project.config))

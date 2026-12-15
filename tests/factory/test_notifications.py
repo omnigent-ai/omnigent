@@ -1297,11 +1297,11 @@ async def test_listed_reviewers_are_left_out_of_the_worker_relay(board: _Board) 
     board.comment(project, ticket, "Second opinion: @Lead looks fine.", by=also_listed)
     with recorded_statements(engines=[sa.Engine]) as statements:
         await board.worker.run_pass()
-    # The mention wakes the router by digest. One role listing serves the planning hop, and
-    # one more serves the digest's router lookup; the planning hop doesn't list roles again.
+    # The mention wakes the router by digest. One role listing serves the whole pass, the
+    # planning hop and the digest's router lookup alike.
     assert board.states(project, ticket)[1] == NOTIFICATION_DIGEST_PENDING
     role_listings = [sql for sql in statements if "ORDER BY project_identities.created_at" in sql]
-    assert len(role_listings) == 2
+    assert len(role_listings) == 1
     # The first reviewer's reply goes to the worker, not to the other reviewer, even
     # though the other reviewer commented last.
     board.comment(project, ticket, "One blocking finding.", by=reviewing)
@@ -2858,6 +2858,8 @@ _WOKEN = {"now": (True, True, True), "window": (False, False, True), "never": (F
         ("scanner stall reminder", "window"),
         ("person files a ticket", "now"),
         ("agent mentions the router", "window"),
+        ("agent label edit", "never"),
+        ("agent label edit without the marker", "window"),
         ("agent assignee change", "window"),
         ("agent clears needs-human", "window"),
     ],
@@ -2889,6 +2891,15 @@ async def test_only_people_needs_human_and_escalations_wake_the_router(
         ),
         "agent mentions the router": lambda: comment(text="@Lead please look."),
         "agent assignee change": lambda: update(add_labels=[{"key": "assignee", "value": "Lead"}]),
+        "agent label edit": lambda: update(add_labels=[{"key": "area", "value": "login"}]),
+        # An edit written by an older server carries no marker, so it wakes as it did before.
+        "agent label edit without the marker": lambda: factory.tickets.append_event(
+            project.id,
+            ticket,
+            kind="updated",
+            actor=EventActor(user_id=OWNER, session_id=worker),
+            payload={"changes": {"labels": [{"key": "area", "value": "login"}]}},
+        ),
         "agent clears needs-human": lambda: update(remove_labels=["needs-human"]),
         "scanner stall reminder": lambda: factory.tickets.append_scan_reminder(
             factory.tickets.get_ticket(project.id, ticket),
@@ -2910,6 +2921,51 @@ async def test_only_people_needs_human_and_escalations_wake_the_router(
         assert bool(board.sent.turns) is woken
     if expected == "window":
         assert board.sent.to() == [router]
+
+
+@pytest.mark.asyncio
+async def test_routine_label_edit_reads_no_history_and_roles_load_once_per_pass(
+    board: _Board, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A label edit's delivery reads no event history, and two mentions share one role listing."""
+    clock = [_WAKE_START]
+    monkeypatch.setattr(ticket_store, "now_epoch", lambda: clock[0])
+    monkeypatch.setattr(board.worker, "_clock", lambda: clock[0])
+    project = board.project()
+    board.lead(project)
+    worker = board.session(project)
+    first, second = board.ticket(project, worker), board.ticket(project, worker)
+    agent = board.agent(project, worker)
+    clock[0] += notifications.BACKGROUND_DIGEST_SECONDS
+    await board.worker.run_pass()
+    history_reads = []
+    original = board.factory.tickets.recent_events
+
+    def counting(*args: Any, **kwargs: Any) -> Any:
+        history_reads.append(args)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(board.factory.tickets, "recent_events", counting)
+    tickets.update_ticket(
+        board.factory, agent, first, add_labels=[{"key": "area", "value": "login"}]
+    )
+    await board.worker.run_pass()
+    assert history_reads == []
+    assert board.states(project, first, "updated")[-1] == NOTIFICATION_SKIPPED
+    # The marker is read by the worker only; the event's payload shows nothing new.
+    (edit,) = [
+        e
+        for e in board.factory.tickets.list_events(project.id, first).items
+        if e.kind == "updated"
+    ][-1:]
+    assert edit.label_routine is True and "label_routine" not in edit.payload
+
+    tickets.comment_on_ticket(board.factory, agent, first, text="Hi @Lead.")
+    tickets.comment_on_ticket(board.factory, agent, second, text="Hi @Lead, too.")
+    with recorded_statements(engines=[sa.Engine]) as statements:
+        await board.worker.run_pass()
+    role_listings = [sql for sql in statements if "ORDER BY project_identities.created_at" in sql]
+    assert len(role_listings) == 1
 
 
 @pytest.mark.asyncio
