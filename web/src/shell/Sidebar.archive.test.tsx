@@ -1,4 +1,8 @@
-import { setSidebarWidth } from "@/test/sidebarTestHelpers";
+import {
+  hoverIntoActionsPanel,
+  openActionsPanelMore,
+  setSidebarWidth,
+} from "@/test/sidebarTestHelpers";
 import { conversationPage } from "@/test/sidebarMockHelpers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -297,10 +301,7 @@ describe("archive running-session prompt", () => {
     vi.useFakeTimers();
     try {
       const link = screen.getByRole("link", { name: "My Session" });
-      fireEvent.pointerEnter(link, { pointerType: "mouse" });
-      const panel = screen.getByTestId("session-actions-panel");
-      fireEvent.pointerLeave(link, { pointerType: "mouse", relatedTarget: panel });
-      fireEvent.pointerEnter(panel, { pointerType: "mouse", relatedTarget: link });
+      const panel = hoverIntoActionsPanel(link);
       fireEvent.click(within(panel).getByTestId("quick-archive-conversation"));
       const dialog = screen.getByTestId("archive-running-dialog");
       fireEvent.pointerLeave(panel, { pointerType: "mouse", relatedTarget: dialog });
@@ -323,10 +324,7 @@ describe("archive running-session prompt", () => {
     vi.useFakeTimers();
     try {
       const link = screen.getByRole("link", { name: "My Session" });
-      fireEvent.pointerEnter(link, { pointerType: "mouse" });
-      const panel = screen.getByTestId("session-actions-panel");
-      fireEvent.pointerLeave(link, { pointerType: "mouse", relatedTarget: panel });
-      fireEvent.pointerEnter(panel, { pointerType: "mouse", relatedTarget: link });
+      const panel = hoverIntoActionsPanel(link);
       const archive = within(panel).getByTestId("quick-archive-conversation");
       act(() => archive.focus());
       fireEvent.click(archive);
@@ -353,18 +351,8 @@ describe("archive running-session prompt", () => {
       try {
         const link = screen.getByRole("link", { name: "My Session" });
         const focusLink = vi.spyOn(link, "focus");
-        fireEvent.pointerEnter(link, { pointerType: "mouse" });
-        const panel = screen.getByTestId("session-actions-panel");
-        fireEvent.pointerLeave(link, { pointerType: "mouse", relatedTarget: panel });
-        fireEvent.pointerEnter(panel, { pointerType: "mouse", relatedTarget: link });
-        fireEvent.pointerDown(within(panel).getByTestId("conversation-actions"), {
-          button: 0,
-          pointerType: "mouse",
-        });
-        fireEvent.pointerLeave(panel, {
-          pointerType: "mouse",
-          relatedTarget: screen.getByRole("menu"),
-        });
+        const panel = hoverIntoActionsPanel(link);
+        openActionsPanelMore(panel);
         fireEvent.click(screen.getByTestId("archive-conversation"));
         await act(() => vi.advanceTimersByTimeAsync(0));
         const dialog = screen.getByTestId(dialogId);

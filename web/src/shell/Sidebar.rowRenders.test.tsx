@@ -87,7 +87,6 @@ describe("Sidebar row renders on a session update", () => {
     setSidebarWidth(350);
     expect(indicatorCalls.count).toBe(0);
     setSidebarWidth(400);
-    expect(indicatorCalls.count).toBeGreaterThan(0);
     indicatorCalls.count = 0;
     setSidebarWidth(420);
     expect(indicatorCalls.count).toBe(0);

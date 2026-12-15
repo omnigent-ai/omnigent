@@ -17,9 +17,11 @@ import httpx
 import pytest
 from playwright.sync_api import Browser, Locator, Page, expect
 
+from tests._helpers.polling import poll_until
 from tests._helpers.session import post_session_bundle
 from tests._helpers.sidebar import session_actions_panel
 from tests.e2e_ui.conftest import _build_hello_world_bundle
+from tests.e2e_ui.sessions._sidebar_helpers import patch_session
 
 
 def _set_title(base_url: str, session_id: str, title: str) -> None:
@@ -181,6 +183,48 @@ def test_session_row_uses_full_title_width_until_actions_are_revealed(
     expect(inline_pin).to_have_css("pointer-events", "auto")
     expect(panel).to_have_count(0)
     page.clock.resume()
+
+    patch_session(
+        base_url,
+        session_id,
+        labels={
+            "omnigent.muted": "1",
+            "omnigent.pinned": str(int(datetime.now(UTC).timestamp() * 1000)),
+        },
+    )
+    poll_until(
+        lambda: any(
+            item["id"] == session_id
+            for item in httpx.get(
+                f"{base_url}/v1/sessions",
+                params={"pinned": "true", "visibility": "all"},
+                timeout=10.0,
+            ).json()["data"]
+        )
+    )
+    page.reload()
+    expect(link).to_be_visible(timeout=30_000)
+    badge = row.locator(
+        '[data-testid="conversation-muted-icon"], [data-testid="session-state-badge"]'
+    ).locator("xpath=..")
+    expect(badge).to_have_count(1)
+    row.hover()
+    expect(badge).to_have_css("opacity", "1")
+
+    link.focus()
+    page.keyboard.press("Tab")
+    expect(inline_pin).to_be_focused()
+    expect(badge).to_have_css("opacity", "0")
+    inline_pin.evaluate("element => element.blur()")
+    expect(badge).to_have_css("opacity", "1")
+
+    modifier = page.evaluate("""() => /Mac|iPhone|iPad|iPod/i.test(
+      navigator.userAgentData?.platform ?? navigator.platform ?? navigator.userAgent ?? ''
+    ) ? 'Meta' : 'Control'""")
+    page.keyboard.down(modifier)
+    expect(row.locator("[data-session-shortcut-hint]")).to_be_visible()
+    expect(badge).to_have_css("opacity", "0")
+    page.keyboard.up(modifier)
 
 
 def test_collapsing_sessions_keeps_the_sidebar_row_width(

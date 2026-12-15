@@ -1,6 +1,6 @@
 /** Standard mounted Sidebar with a fresh query cache for each test; `setOpen` rerenders it. */
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, render } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { BrowserRouter, MemoryRouter, Route, Routes } from "react-router-dom";
 import { getBasePath } from "@/lib/basePath";
@@ -20,6 +20,24 @@ export function setSidebarWidth(width: number) {
     writePanelSizePreference("sidebarWidthPx", width);
     resetSidebarWidthStoreForTesting();
   });
+}
+
+export function hoverIntoActionsPanel(link: HTMLElement) {
+  fireEvent.pointerEnter(link, { pointerType: "mouse" });
+  const panel = screen.getByTestId("session-actions-panel");
+  fireEvent.pointerLeave(link, { pointerType: "mouse", relatedTarget: panel });
+  fireEvent.pointerEnter(panel, { pointerType: "mouse", relatedTarget: link });
+  return panel;
+}
+
+export function openActionsPanelMore(panel: HTMLElement) {
+  fireEvent.pointerDown(within(panel).getByTestId("conversation-actions"), {
+    button: 0,
+    pointerType: "mouse",
+  });
+  const menu = screen.getByRole("menu");
+  fireEvent.pointerLeave(panel, { pointerType: "mouse", relatedTarget: menu });
+  return menu;
 }
 
 /**
