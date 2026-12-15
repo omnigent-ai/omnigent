@@ -68,6 +68,19 @@ def _ask_on_request(event: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _deny_on_request(event: dict[str, Any]) -> dict[str, Any]:
+    """
+    Policy that denies every REQUEST-phase event outright, with no approval gate.
+
+    :param event: V0 event dict.
+    :returns: DENY with a reason.
+    """
+    return {
+        "result": "DENY",
+        "reason": "Prompt is blocked by admin policy.",
+    }
+
+
 # ── Helpers ──────────────────────────────────────────────────────
 
 OWNER = "owner@example.com"
@@ -433,55 +446,62 @@ async def test_request_phase_skips_gate_when_web_prompt_pending(
     assert gate_ran["called"] is False, "dedup must skip the gate when a web prompt is pending"
 
 
-async def test_request_phase_gate_runs_once_heartbeats_renewed_a_web_prompt_past_its_ttl(
+@pytest.mark.parametrize(
+    "renewal, expected_result",
+    [
+        # A runner-held input is still queued behind a slow Codex startup, so it stays exempt.
+        pytest.param("held", "POLICY_ACTION_ALLOW", id="held-past-ttl-exempt"),
+        # Heartbeats keep the entry visible but must not exempt a later TUI prompt.
+        pytest.param("heartbeat", "POLICY_ACTION_DENY", id="heartbeat-only-gated"),
+    ],
+)
+async def test_request_phase_dedup_recency_follows_record_or_runner_hold(
+    renewal: str,
+    expected_result: str,
     auth_client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
     db_uri: str,
 ) -> None:
     """
-    Heartbeat renewal keeps a queued web prompt visible but not exempting.
+    The request-phase dedup exempts a web prompt by record time or runner hold, not heartbeats.
 
-    A running turn's heartbeats renew a queued entry's lease, so it stays in the
-    snapshot. The request-phase dedup counts from the record time, so a prompt
-    typed in the TUI after :data:`pending_inputs._TTL_S` still reaches the gate.
+    Each row keeps the queued entry 800 s past its record time, two steps of
+    :data:`pending_inputs._TTL_S` * 2 / 3. A runner hold report refreshes the
+    dedup clock; a heartbeat renewal only keeps the entry visible. A real DENY
+    policy shows the outcome: exempt prompts return ALLOW, gated ones DENY.
     """
     from omnigent.runtime import pending_inputs
 
     clock = [1000.0]
     monkeypatch.setattr(pending_inputs, "_now", lambda: clock[0])
-    held: dict[str, Any] = {}
-
-    async def _hold_and_decline(_request: Any, **kwargs: Any) -> bool:
-        held["phase"] = kwargs["phase"]
-        return False  # declined
-
-    monkeypatch.setattr(
-        "omnigent.server.routes.sessions._hold_native_ask_gate",
-        _hold_and_decline,
-    )
-    ask_policy = FunctionPolicySpec(
-        name="admin__ask",
+    deny_policy = FunctionPolicySpec(
+        name="admin__deny",
         on=None,
-        function=FunctionRef(path=f"{__name__}._ask_on_request"),
+        function=FunctionRef(path=f"{__name__}._deny_on_request"),
     )
     original_caps = get_caps()
     monkeypatch.setattr(
         "omnigent.server.routes.sessions.get_caps",
         lambda: RuntimeCaps(
             execution_timeout=original_caps.execution_timeout,
-            default_policies=[ask_policy],
+            default_policies=[deny_policy],
         ),
     )
 
     agent = await create_test_agent(auth_client, user=OWNER)
     session_id = await _create_session_as(auth_client, OWNER, agent["id"])
 
-    queued = pending_inputs.record(session_id, [{"type": "input_text", "text": "delete prod"}])
+    stable_id = "a" * 32
+    queued = pending_inputs.record(
+        session_id, [{"type": "input_text", "text": "delete prod"}], stable_id=stable_id
+    )
     try:
-        # Two heartbeats, each inside the lease, leave the entry 800 s past its record.
-        for _heartbeat in range(2):
+        for _step in range(2):
             clock[0] += pending_inputs._TTL_S * 2 / 3
-            pending_inputs.renew_queued(session_id)
+            if renewal == "held":
+                assert pending_inputs.mark_delivery_held(session_id, stable_id) == queued
+            else:
+                pending_inputs.renew_queued(session_id)
         assert [entry["pending_id"] for entry in pending_inputs.snapshot_for(session_id)] == [
             queued
         ]
@@ -494,9 +514,7 @@ async def test_request_phase_gate_runs_once_heartbeats_renewed_a_web_prompt_past
         pending_inputs.reset_for_tests()
 
     assert resp.status_code == 200, resp.text
-    # The renewed web entry no longer skips the gate: the TUI prompt was gated and declined.
-    assert held.get("phase") == Phase.REQUEST
-    assert resp.json()["result"] == "POLICY_ACTION_DENY"
+    assert resp.json()["result"] == expected_result
 
 
 async def test_request_phase_gate_runs_when_the_only_queued_web_prompt_was_interrupted(

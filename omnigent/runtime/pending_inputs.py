@@ -308,7 +308,7 @@ class _Entry:
         for TTL eviction and snapshot visibility. Runner hold reports and
         heartbeats renew it.
     :param recorded_at: ``time.monotonic()`` timestamp of the original record,
-        never renewed. The request-phase policy dedup counts from it.
+        never renewed. The request-phase policy dedup counts from it or a later hold.
     :param delivery_held_at: ``time.monotonic()`` timestamp of the runner's
         latest report that it still holds this input before handing it to the
         agent, e.g. while Codex is starting. ``None`` when it never reported one.
@@ -1130,21 +1130,29 @@ def has_recent_web_input(conversation_id: str) -> bool:
     Report whether a web prompt recorded within the TTL is still awaiting its mirror.
 
     The request-phase policy hook reads this to skip re-gating a prompt the web
-    composer already gated. It counts from each entry's record time, not its
-    renewed lease, so heartbeats keep an entry in the snapshot without extending
-    the window that exempts a later prompt.
+    composer already gated. It counts from the record time, or from the latest
+    runner hold report if later, so a runner still holding the input keeps it
+    exempt. Heartbeat renewal does not move this clock.
 
     :param conversation_id: Conversation/session id, e.g. ``"conv_abc123"``.
-    :returns: ``True`` iff an entry recorded within :data:`_TTL_S` is live and
-        not cancelled by interrupting (see :func:`mark_interrupted`).
+    :returns: ``True`` iff an entry whose record or hold time is within
+        :data:`_TTL_S` is live and not cancelled by interrupting (see
+        :func:`mark_interrupted`).
     """
     with _lock:
         now = _now()
         _evict_stale_locked(conversation_id, now)
         return any(
-            not entry.interrupted and now - entry.recorded_at <= _TTL_S
+            not entry.interrupted and now - _policy_clock(entry) <= _TTL_S
             for _pending_id, entry in _active_entries(_pending.get(conversation_id, {}), now)
         )
+
+
+def _policy_clock(entry: _Entry) -> float:
+    """Latest of the record time and the runner's most recent hold report."""
+    if entry.delivery_held_at is None:
+        return entry.recorded_at
+    return max(entry.recorded_at, entry.delivery_held_at)
 
 
 def snapshot_for(conversation_id: str) -> list[dict[str, Any]]:
