@@ -129,6 +129,14 @@ async def test_an_owned_space_through_unknown_and_lost_ownership(
             return "f" * 32
 
     owner = _Keyed(True)
+
+    def failing(space_id: str) -> None:
+        raise RuntimeError("synthetic listener failure")
+
+    # Listeners ahead of the server's: one fails, and one that would end the ownership is
+    # unsubscribed before any change. Neither may change what the server makes of a loss.
+    owner.on_lost(failing)
+    owner.on_lost(lambda _space_id: setattr(owner, "answer", False))()
     owner_app = _app(
         stores, tmp_path / "owner", features="spaces,space_owner_cache", ownership=owner
     )
@@ -208,7 +216,7 @@ async def test_an_owned_space_through_unknown_and_lost_ownership(
         assert renamed.status_code == 200, renamed.text
 
         # A loss notification drops what the owner cached before any answer changes: while
-        # ownership still reads as held, the next read is fresh.
+        # ownership still reads as held, the next read is fresh, past the failing listener.
         cached = await owned.post(
             rpc, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
         )
@@ -662,10 +670,7 @@ async def test_a_catch_up_cancelled_before_its_job_starts_still_releases_its_res
 async def test_an_agents_lost_access_is_refused_at_once_with_a_warm_owner_cache(
     stores: SimpleNamespace, tmp_path: Path
 ) -> None:
-    # The owner's agent reads her space through her private session until the owner has it
-    # cached. Then her grant on the session is revoked in the real session permission store: the
-    # next read must be refused just as an owner without the cache refuses it. The cache keeps
-    # space data, never an authorization decision.
+    # Revoking session access in the real permission store must also deny warm-cache reads.
     owner = _Ownership(True)
     owned_app = _app(
         stores, tmp_path / "owner", features="spaces,space_owner_cache", ownership=owner
@@ -719,11 +724,7 @@ async def test_an_agents_lost_access_is_refused_at_once_with_a_warm_owner_cache(
 async def test_a_viewer_whose_space_access_ends_is_refused_at_once_with_a_warm_owner_cache(
     stores: SimpleNamespace, tmp_path: Path
 ) -> None:
-    # Injected-provider contract coverage, not coverage of persisted space grants: OSS has no
-    # provider that keeps space grants yet, so the test grant store injects them. A viewer reads
-    # the space until the owner has its metadata and data cached; once the provider no longer
-    # grants him the space, his next reads are refused, while the owner still reads. The cache
-    # answers for space data, never for who may read it.
+    # Uses injected space grants, not persisted grants; cached data must not cache authorization.
     owner = _Ownership(True)
     owned_app = _app(
         stores, tmp_path / "owner", features="spaces,space_owner_cache", ownership=owner

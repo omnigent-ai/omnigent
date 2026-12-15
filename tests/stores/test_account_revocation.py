@@ -2752,6 +2752,7 @@ def test_a_viewer_write_that_lands_after_deletion_is_still_cleaned_up(
             old_alice.service.rpc(
                 app["id"], app["published_revision"], "data.v1.create", late_write
             )
+        assert clock[0] == 1060.0  # the deadline passed after the record's link, as intended
     monkeypatch.undo()
 
     from omnigent.spaces.accounts import DeletedAccountSpaces
