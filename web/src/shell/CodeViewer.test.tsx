@@ -12,6 +12,7 @@ import {
   HTML_PREVIEW_SANDBOX,
   MAX_COMMENTABLE_PREVIEW_MARKDOWN_BYTES,
   MAX_RICH_MARKDOWN_BYTES,
+  isMarkdownTooLargeForRichView,
 } from "./codeViewerHelpers";
 import { BRIDGE_MSG } from "./htmlCommentBridge";
 import { connectHtmlPreviewBridge, requestedScrollRestore } from "@/test/htmlPreviewBridge";
@@ -1544,7 +1545,8 @@ describe("explicit Preview above the comment limit", () => {
 });
 
 describe("large Markdown source fallback", () => {
-  const large = "# Large heading\n\n" + "a".repeat(MAX_RICH_MARKDOWN_BYTES + 1);
+  // A fenced body crosses the limit without a megabyte of inline Markdown parsing.
+  const large = "# Large heading\n\n~~~\n" + "a".repeat(MAX_RICH_MARKDOWN_BYTES + 1) + "\n~~~";
 
   it("edits in Monaco from source mode", async () => {
     vi.mocked(highlightCode).mockClear();
@@ -1558,17 +1560,19 @@ describe("large Markdown source fallback", () => {
   it("renders the preview, whose edit hint opens source", async () => {
     vi.mocked(highlightCode).mockClear();
     const onRequestEditMode = vi.fn();
+    const markdownSourceFallback = isMarkdownTooLargeForRichView("markdown", large);
+    expect(markdownSourceFallback).toBe(true);
     renderViewer(large, true, "large.md", {
       viewMode: "preview",
-      markdownSourceFallback: true,
+      markdownSourceFallback,
       onRequestEditMode,
     });
     expect(await screen.findByRole("heading", { name: "Large heading" })).toBeVisible();
     expect(screen.queryByTestId("monaco-editor-stub")).not.toBeInTheDocument();
     expect(highlightCode).not.toHaveBeenCalled();
-    expect(document.querySelector(".markdown-preview")?.className).toContain(
-      "content-visibility:auto",
-    );
+    const preview = document.querySelector(".markdown-preview");
+    expect(preview?.textContent?.length).toBeGreaterThan(MAX_RICH_MARKDOWN_BYTES);
+    expect(preview?.className).toContain("content-visibility:auto");
     fireEvent.click(screen.getByRole("button", { name: /switch to edit mode/i }));
     expect(onRequestEditMode).toHaveBeenCalledOnce();
   });
