@@ -35,7 +35,6 @@ from omnigent.inner.datamodel import (
     WritePathSpec,
 )
 from omnigent.native import _native_forwarder_health as native_forwarder_health
-from omnigent.native import native_terminal
 from omnigent.policies.registry import (
     LOCAL_SINGLE_USER_HEADER,
     POLICY_MODULES_HEADER,
@@ -3914,6 +3913,30 @@ def _spec_bundle(name: str) -> bytes:
     return buf.getvalue()
 
 
+@pytest.mark.parametrize(
+    ("header", "allowed"),
+    [(None, True), ("false", True), ("true", False), (" TRUE ", False), ("unexpected", False)],
+)
+async def test_resolve_agent_spec_requires_an_unredacted_bundle(
+    tmp_path: Path, header: str | None, allowed: bool
+) -> None:
+    headers = {} if header is None else {"X-Agent-Bundle-Redacted": header}
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _: httpx.Response(200, content=_spec_bundle("runner-agent"), headers=headers)
+        ),
+        base_url="http://server.test",
+    ) as client:
+        cache = _AgentSpecCache(tmp_path / "cache")
+        if allowed:
+            resolved = await _resolve_agent_spec_from_server(client, cache, "agent", "session")
+            assert resolved is not None and resolved.spec.name == "runner-agent"
+        else:
+            with pytest.raises(RuntimeError, match="redacted agent bundle"):
+                await _resolve_agent_spec_from_server(client, cache, "agent", "session")
+            assert not (tmp_path / "cache").exists()
+
+
 @pytest.mark.parametrize("cached", [False, True])
 async def test_resolve_agent_spec_keeps_loop_responsive_during_bundle_load(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cached: bool
@@ -4331,15 +4354,16 @@ async def test_resolve_agent_spec_from_server_retries_a_throttled_fetch(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A rate-limited fetch is retried inside the server's init timeout, not failed.
+    """A rate-limited fetch waits the limit out, then loads the spec.
 
     :param tmp_path: Temporary spec cache root.
-    :param monkeypatch: Pytest patch fixture for the retry sleep.
+    :param monkeypatch: Pytest patch fixture for the retry sleep and its jitter.
     :returns: None.
     """
     responses = [
         httpx.Response(429, headers={"Retry-After": "30"}),
-        httpx.Response(429),
+        httpx.Response(429, headers={"Retry-After": "1"}),
+        httpx.Response(429, headers={"Retry-After": "1"}),
         httpx.Response(200, content=_spec_bundle("throttled-agent")),
     ]
     sleeps: list[float] = []
@@ -4347,7 +4371,8 @@ async def test_resolve_agent_spec_from_server_retries_a_throttled_fetch(
     async def _fake_sleep(delay: float) -> None:
         sleeps.append(delay)
 
-    monkeypatch.setattr(native_terminal, "_sleep", _fake_sleep)
+    monkeypatch.setattr(http_retry.random, "random", lambda: 0.0)
+    monkeypatch.setattr(http_retry, "_sleep", _fake_sleep)
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda _request: responses.pop(0)),
         base_url="http://server.test",
@@ -4357,8 +4382,8 @@ async def test_resolve_agent_spec_from_server_retries_a_throttled_fetch(
         )
 
     assert spec is not None and spec.name == "throttled-agent"
-    # The 30s hint is capped so the retries fit the server's 10s init wait.
-    assert sleeps == [2.0, 1.0]
+    # The 30 s hint is waited in full, and a repeated 1 s hint still lets the backoff grow.
+    assert sleeps == [30.0, 1.0, 2.0]
 
 
 @pytest.mark.asyncio
@@ -4366,24 +4391,28 @@ async def test_resolve_agent_spec_from_server_raises_when_throttling_persists(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A fetch still throttled after the retries fails as before, naming the 429.
+    """A fetch still rate limited when its minute of waiting runs out fails, naming the 429.
 
     :param tmp_path: Temporary spec cache root.
-    :param monkeypatch: Pytest patch fixture for the retry sleep.
+    :param monkeypatch: Pytest patch fixture for the retry clock, sleep and jitter.
     :returns: None.
     """
     attempts = 0
+    now = [0.0]
     sleeps: list[float] = []
 
     def _handler(_request: httpx.Request) -> httpx.Response:
         nonlocal attempts
         attempts += 1
-        return httpx.Response(429)
+        return httpx.Response(429, headers={"Retry-After": "1"})
 
     async def _fake_sleep(delay: float) -> None:
         sleeps.append(delay)
+        now[0] += delay
 
-    monkeypatch.setattr(native_terminal, "_sleep", _fake_sleep)
+    monkeypatch.setattr(http_retry.random, "random", lambda: 0.0)
+    monkeypatch.setattr(http_retry, "_clock", lambda: now[0])
+    monkeypatch.setattr(http_retry, "_sleep", _fake_sleep)
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(_handler),
         base_url="http://server.test",
@@ -4393,8 +4422,10 @@ async def test_resolve_agent_spec_from_server_raises_when_throttling_persists(
                 client, _AgentSpecCache(tmp_path), "ag_throttled", session_id="conv_test"
             )
 
-    assert attempts == 4
-    assert sleeps == [0.5, 1.0, 2.0]
+    # The backoff grows past the 1 s hint. The next 30 s step, from 32 s in, would end
+    # past the minute, so it is cut to 28 s for a last fetch as the minute ends.
+    assert sleeps == [1.0, 1.0, 2.0, 4.0, 8.0, 16.0, 28.0]
+    assert attempts == 8
 
 
 @pytest.mark.asyncio

@@ -43,6 +43,7 @@
 //     deduping by item id.
 
 import { startVisibleInterval } from "@/lib/visibleInterval";
+import { isSupersededWrite } from "@/lib/supersededWrite";
 import { getCachedServerInfo, reducedUiPollingEnabled } from "@/lib/capabilities";
 import type { InfiniteData, QueryClient } from "@tanstack/react-query";
 import { create } from "zustand";
@@ -127,6 +128,7 @@ import {
 } from "@/lib/rateLimitedRetry";
 import { isRetryableRequestError, queryRetryDelay } from "@/lib/queryRetry";
 import { conversationRegistry, type ConversationEntry } from "./conversationRegistry";
+import type { LaunchNote } from "./launchNotes";
 import {
   createInitialConversationState,
   hasUnsentWorkToCarry,
@@ -143,7 +145,11 @@ import {
   type SseStreamResult,
 } from "@/lib/sse";
 import { clearSseLog, pushSseEvent } from "@/lib/sseEventLog";
-import { childSessionsQueryKey, type ChildSessionInfo } from "@/hooks/useChildSessions";
+import {
+  childSessionsQueryKey,
+  refreshChildSessions,
+  type ChildSessionInfo,
+} from "@/hooks/useChildSessions";
 import { applyJournalEntry } from "@/hooks/useSessionJournal";
 import { isFirstPlan } from "@/lib/sessionJournal";
 import { showTasksTabBesideChat } from "@/store/sessionTasksActions";
@@ -749,6 +755,8 @@ export interface PendingUserMessage {
   stillSending?: boolean;
   /** Replayed from the snapshot's `pending_inputs`: the session accepted it, though this page didn't post it. */
   replayed?: boolean;
+  /** Still pending after a turn-end edge, so the agent has not taken it yet. */
+  outlivedTurn?: boolean;
   /**
    * The server's pending-input id from the accepted POST. The bubble keeps
    * `tempId` as its React key, so this is its only link to the entry a
@@ -1571,12 +1579,15 @@ export interface ChatActions {
    * ``expectConfirmation`` marks the pick pending until the harness's own
    * report (or a not-applied error) settles it — pass it for sessions
    * whose chip renders the reported model (claude-/codex-native).
-   * ``sessionId`` targets that session instead of the active one.
+   * ``sessionId`` targets that session instead of the active one. Resolves
+   * ``false`` when the pick didn't stick (a newer pick replaced it while it waited
+   * out a rate limit, or the session isn't loaded), so a caller's follow-up steps
+   * for it don't run.
    */
   setModel: (
     model: string | null,
     opts?: { expectConfirmation?: boolean; sessionId?: string },
-  ) => Promise<void>;
+  ) => Promise<boolean>;
   /**
    * Set the active session's cost-control switch — optimistic local
    * flip, then PATCH; the server's canonical value (or a rollback on
@@ -2570,8 +2581,6 @@ export interface PendingInitialPrompt {
    *  first message. Skill invocations don't carry files (same as the
    *  in-session composer's slash-command path). */
   files?: File[];
-  /** The bubble `showHandedOffPrompt` already shows for this prompt, which its send takes over. */
-  pendingTempId?: string;
 }
 
 // First-message handoff from NewChatDialog to ChatPage, keyed by the
@@ -2664,53 +2673,9 @@ export function returnPendingInitialPrompt(
   ]);
 }
 
-/**
- * Show a first message handed to this page (a floating-panel launch) on its session at once, as
- * New Chat's optimistic bubble, with Working, and queue it for ChatPage to send under that bubble.
- * Only while the page's URL names the session.
- */
-export function showHandedOffPrompt(conversationId: string, prompt: PendingInitialPrompt): void {
-  // Switch before the route commits so the page's first paint is this session.
-  void useChatStore.getState().switchTo(conversationId);
-  pendingSeq += 1;
-  const pendingTempId = `pend_${pendingSeq}`;
-  setterFor(conversationId)((s) => ({
-    pendingUserMessages: [
-      ...s.pendingUserMessages,
-      initialDraftBubble(pendingTempId, prompt.text, prompt.files),
-    ],
-  }));
-  setPendingInitialPrompt(conversationId, { ...prompt, pendingTempId });
-}
-
-/**
- * Send a prompt `showHandedOffPrompt` showed under its bubble, as New Chat's hydrate does; nothing
- * once Stop has taken it back. A skill's bubble gives way to the one `sendSlashCommand` shows.
- */
-export function sendHandedOffPrompt(
-  conversationId: string,
-  prompt: PendingInitialPrompt,
-  agentId: string,
-): void {
-  const tempId = prompt.pendingTempId;
-  const shown = setterForState(conversationId)?.pendingUserMessages.some(
-    (p) => p.tempId === tempId && p.initialDraft,
-  );
-  if (!shown) return;
-  const store = useChatStore.getState();
-  if (prompt.skill) {
-    setterFor(conversationId)((s) => ({
-      pendingUserMessages: s.pendingUserMessages.filter((p) => p.tempId !== tempId),
-    }));
-    void store.sendSlashCommand(prompt.skill.name, prompt.skill.args, agentId, {
-      pinnedConversationId: conversationId,
-    });
-    return;
-  }
-  void store.send(prompt.text, agentId, prompt.files ?? [], {
-    pinnedConversationId: conversationId,
-    reusePendingTempId: tempId,
-  });
+/** A launch note's bubble, built from the note each time it renders; the store never holds it. */
+export function launchNoteBubble(note: LaunchNote): PendingUserMessage {
+  return initialDraftBubble(`note_${note.stableId}`, note.text, note.files);
 }
 
 const HARNESS_CATALOG_QUERY = {
@@ -4850,10 +4815,13 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         pick.confirm(effort);
       } catch (err) {
         // Adopt the server's settled effort, not an earlier unconfirmed pick; keep a newer pick.
+        // A newer write that replaced this one while it waited out a rate limit may have come
+        // from outside the store, so this runs then too.
         const settled = await settledSessionSetting(conversationId, "reasoningEffort", pick);
         setterFor(conversationId)((s) =>
           s.sessionReasoningEffort === effort ? { sessionReasoningEffort: settled } : {},
         );
+        if (isSupersededWrite(err)) return;
         throw err;
       } finally {
         pick.done();
@@ -4864,7 +4832,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
   setModel: async (model, opts) => {
     const sessionId = opts?.sessionId;
     const target = sessionId === undefined ? get() : setterForState(sessionId);
-    if (target === null) return;
+    if (target === null) return false;
     const conversationId = sessionId ?? target.conversationId;
     const previous = target.sessionModelOverride;
     (sessionId === undefined ? setActive : setterFor(sessionId))({ sessionModelOverride: model });
@@ -4894,8 +4862,10 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         session = await updateSession(conversationId, { modelOverride: model });
         pick.confirm(session.modelOverride ?? null);
       } catch (err) {
-        // Nothing will confirm a refused ask; adopt the server's settled model unless
-        // a newer pick replaced it.
+        // Nothing will confirm a refused ask; adopt the server's settled model unless a newer
+        // pick replaced it. A newer write that replaced this one while it waited out a rate
+        // limit may have come from outside the store (a host switch clears the model), so
+        // this runs then too.
         const settled = await settledSessionSetting(conversationId, "modelOverride", pick);
         setterFor(conversationId)((s) => ({
           ...(expectConfirmation && s.pendingModelChange === model
@@ -4903,6 +4873,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
             : {}),
           ...(s.sessionModelOverride === model ? { sessionModelOverride: settled } : {}),
         }));
+        if (isSupersededWrite(err)) return false;
         throw err;
       } finally {
         pick.done();
@@ -4914,6 +4885,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       // even if the user has since switched away.
       setterFor(conversationId)({ sessionModelOverride: canonical });
     }
+    return true;
   },
 
   setCostControlMode: async (mode, sessionId) => {
@@ -4951,13 +4923,24 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         ...(clearModel ? { sessionModelOverride: session.modelOverride ?? null } : {}),
       });
     } catch (err) {
-      // Roll back so neither control claims a state the server never persisted.
-      // A disposed entry makes this a no-op, which is the only case worth
-      // skipping — there is no state left to correct.
-      patchSet({
-        costControlModeOverride: previous,
-        ...(clearModel ? { sessionModelOverride: previousModel } : {}),
-      });
+      // The server holds whatever landed: this change (a retry in flight can land after a
+      // newer write replaced it), a newer write, or neither. Show its routing, and the model
+      // this one cleared, wherever this one's pick is still on screen; a newer pick keeps its
+      // own. Without the server's values, assume this one didn't land.
+      const settled = await serverSettingAfter(conversationId, (session) => session, null);
+      patchSet((s) => ({
+        ...(s.costControlModeOverride === mode
+          ? {
+              costControlModeOverride: settled
+                ? (settled.costControlModeOverride ?? null)
+                : previous,
+            }
+          : {}),
+        ...(clearModel && s.sessionModelOverride === null
+          ? { sessionModelOverride: settled ? (settled.modelOverride ?? null) : previousModel }
+          : {}),
+      }));
+      if (isSupersededWrite(err)) return;
       throw err;
     }
   },
@@ -4977,7 +4960,18 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       const session = await updateSession(conversationId, { subagentRoutingOverride: mode });
       patchSet({ subagentRoutingOverride: session.subagentRoutingOverride ?? null });
     } catch (err) {
-      patchSet({ subagentRoutingOverride: previous });
+      // Show what the server holds, not an earlier pick that may never have landed, unless a
+      // newer pick is on screen. A newer write that replaced this one may also have come from
+      // elsewhere.
+      const settled = await serverSettingAfter(
+        conversationId,
+        (session) => session.subagentRoutingOverride ?? null,
+        previous,
+      );
+      patchSet((s) =>
+        s.subagentRoutingOverride === mode ? { subagentRoutingOverride: settled } : {},
+      );
+      if (isSupersededWrite(err)) return;
       throw err;
     }
   },
@@ -5016,7 +5010,16 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       const session = await updateSession(conversationId, { codexPlanMode: enabled });
       patchSet({ codexPlanMode: codexPlanModeFromSession(session) });
     } catch (err) {
-      patchSet({ codexPlanMode: previous });
+      // Show what the server holds, not an earlier pick that may never have landed, unless a
+      // newer pick is on screen. A newer write that replaced this one may also have come from
+      // elsewhere.
+      const settled = await serverSettingAfter(
+        conversationId,
+        (session) => codexPlanModeFromSession(session),
+        previous,
+      );
+      patchSet((s) => (s.codexPlanMode === enabled ? { codexPlanMode: settled } : {}));
+      if (isSupersededWrite(err)) return;
       throw err;
     }
   },
@@ -5034,7 +5037,16 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       const session = await updateSession(conversationId, { claudePermissionMode: mode });
       patchSet({ claudePermissionMode: claudePermissionModeFromSession(session) ?? "" });
     } catch (err) {
-      patchSet({ claudePermissionMode: previous });
+      // Show what the server holds, not an earlier pick that may never have landed, unless a
+      // newer pick is on screen. A newer write that replaced this one may also have come from
+      // elsewhere.
+      const settled = await serverSettingAfter(
+        conversationId,
+        (session) => claudePermissionModeFromSession(session) ?? "",
+        previous,
+      );
+      patchSet((s) => (s.claudePermissionMode === mode ? { claudePermissionMode: settled } : {}));
+      if (isSupersededWrite(err)) return;
       throw err;
     }
   },
@@ -5052,7 +5064,16 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       const session = await updateSession(conversationId, { codexApprovalMode: mode });
       patchSet({ codexApprovalMode: codexApprovalModeFromSession(session) ?? "" });
     } catch (err) {
-      patchSet({ codexApprovalMode: previous });
+      // Show what the server holds, not an earlier pick that may never have landed, unless a
+      // newer pick is on screen. A newer write that replaced this one may also have come from
+      // elsewhere.
+      const settled = await serverSettingAfter(
+        conversationId,
+        (session) => codexApprovalModeFromSession(session) ?? "",
+        previous,
+      );
+      patchSet((s) => (s.codexApprovalMode === mode ? { codexApprovalMode: settled } : {}));
+      if (isSupersededWrite(err)) return;
       throw err;
     }
   },
@@ -5929,6 +5950,26 @@ async function settledSessionSetting(
     return value;
   } catch {
     return pick.confirmed();
+  }
+}
+
+/**
+ * What a live setting holds on the server after a change of it failed or a newer write
+ * replaced it. The server may hold that change, a newer one, or neither, so a value the
+ * store remembered from before the change could be a pick that never landed.
+ *
+ * @param read - The setting, from the session.
+ * @param fallback - What to show when the session can't be read.
+ */
+async function serverSettingAfter<T>(
+  conversationId: string,
+  read: (session: Session) => T,
+  fallback: T,
+): Promise<T> {
+  try {
+    return read(await getSessionSlim(conversationId));
+  } catch {
+    return fallback;
   }
 }
 
@@ -10606,6 +10647,27 @@ function contentKeyOf(content: MessageContentBlock[]): string {
  *
  * No-op for events outside the `session.*` family.
  */
+/** A send the server saved: sent with a pending id, or replayed from the snapshot. */
+function isSavedSend(p: PendingUserMessage): boolean {
+  return p.pendingId !== undefined || p.replayed === true;
+}
+
+/**
+ * Drops the saved copy of an origin-bearing message whose consumed event names no entry.
+ * Matches the oldest saved entry with the same origin and content; human input is never touched.
+ */
+function withoutSavedEcho(
+  pending: PendingUserMessage[],
+  origin: string,
+  content: MessageContentBlock[],
+): PendingUserMessage[] {
+  const key = contentKeyOf(content);
+  const index = pending.findIndex(
+    (p) => isSavedSend(p) && p.origin === origin && contentKeyOf(p.content) === key,
+  );
+  return index === -1 ? pending : pending.filter((_, i) => i !== index);
+}
+
 export function handleSessionEvent(event: StreamEvent, streamConversationId?: string): void {
   // Routing is by DELIVERING STREAM, not by event payload: several events
   // (`session.input.consumed`, `session.interrupted`, `session.resource.created`)
@@ -11160,9 +11222,19 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
           //
           // A held first message (`initialDraft`) is not sent yet, so no turn
           // edge settles it; only Stop takes it back.
-          if (!s.isNativeTerminalSession && s.pendingUserMessages.some((p) => !p.initialDraft)) {
-            patch.pendingUserMessages = s.pendingUserMessages.filter((p) => p.initialDraft);
-          }
+          // A send the server saved (sent with a pending id, or replayed from a reload) stays
+          // until its consumed event or a failed-input receipt settles it, past a turn end.
+          const keepsBubble = (p: PendingUserMessage) =>
+            p.initialDraft ||
+            (isSavedSend(p) &&
+              !s.failedInputs.some((input) => input.pendingId === (p.pendingId ?? p.tempId)));
+          const survivors = s.isNativeTerminalSession
+            ? s.pendingUserMessages
+            : s.pendingUserMessages.filter(keepsBubble);
+          if (survivors.length !== s.pendingUserMessages.length || survivors.some((p) => p.posted))
+            patch.pendingUserMessages = survivors.map((p) =>
+              p.posted === true ? { ...p, outlivedTurn: true } : p,
+            );
         }
         // Surface terminal-native failures carried only by session status.
         // Deduplicate repeated status edges for one response, but preserve the
@@ -11410,6 +11482,10 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
             };
           }
           if (settledShell) return {};
+          if (origin !== undefined && eventContent !== null) {
+            const pending = withoutSavedEcho(s.pendingUserMessages, origin, eventContent);
+            return pending === s.pendingUserMessages ? {} : { pendingUserMessages: pending };
+          }
           // FIFO-head fallback — same marker guard as the promote path below. A
           // mirrored system marker (the vendor CLI's own `[Request interrupted
           // by user]` record) is synthesized by the CLI, owns no pending entry,
@@ -11499,6 +11575,10 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
         //    event payload fresh.
         if (eventContent === null) return {};
         return {
+          pendingUserMessages:
+            origin !== undefined
+              ? withoutSavedEcho(s.pendingUserMessages, origin, eventContent)
+              : s.pendingUserMessages,
           blocks: [
             ...s.blocks,
             committedUserBlock(
@@ -11563,6 +11643,16 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
       // the responses-API path emits. Sets the active response's
       // state to `cancelled`; the response_end branch of the pump
       // becomes a no-op when it sees the existing terminal state.
+      // Stop deletes the saved sends the agent has not taken, with no
+      // receipt, so drop their bubbles here (as the Stop tab does).
+      applyToConversation((s) => {
+        if (s.isNativeTerminalSession || !s.pendingUserMessages.some(isSavedSend)) return {};
+        return {
+          pendingUserMessages: s.pendingUserMessages.filter(
+            (p) => p.initialDraft || !isSavedSend(p),
+          ),
+        };
+      });
       if (event.responseId !== undefined) {
         const interruptedResponseId = event.responseId;
         applyToConversation((s) => {
@@ -11601,10 +11691,8 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
       // Sub-agent spawn signal. Invalidate the parent's child-sessions
       // query so the execution-log panel re-fetches and renders the
       // new child without waiting for the next poll or manual refresh.
-      if (event.conversationId) {
-        queryClient?.invalidateQueries({
-          queryKey: childSessionsQueryKey(event.conversationId),
-        });
+      if (event.conversationId && queryClient) {
+        refreshChildSessions(queryClient, event.conversationId);
       }
       return;
     case "session_superseded":

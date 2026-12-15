@@ -21,7 +21,7 @@ import {
   resetDesignTools,
 } from "@/components/BrowserPane/designTools/core/designToolsStore";
 import type * as SetupApiModule from "./chromeBrowserSetupApi";
-import { PAGE_AWAY_GRACE_MS } from "./ChromeBrowserDrawTools";
+import { PAGE_AWAY_GRACE_MS } from "./ChromeBrowserDesignTools";
 import {
   cancelChromeBrowserSetup,
   chromeBrowserMenuOptions,
@@ -532,6 +532,59 @@ describe("ChromeBrowserPane", () => {
 
     expect(screen.queryByTestId("draw-layer")).toBeNull();
     expect(screen.getByText("The page changed, so the tool closed.")).toBeInTheDocument();
+  });
+
+  it("annotates the live page with the host's hit tests, on a host that answers them", async () => {
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await act(async () => {
+      socket().receiveJson({ type: "ready", read_only: false, design_ops: ["hit_test"] });
+      socket().receiveJson(STATE);
+    });
+    await drawOnFrame();
+    await act(async () =>
+      fireEvent.click(screen.getByRole("button", { name: "Annotate an element" })),
+    );
+    const layer = screen.getByTestId("annotate-layer");
+
+    // Hovering asks the host what's under the pointer, in the page's pixels (the 1280x800
+    // page is shown at half size), though the open tool holds the page's own input.
+    await act(async () => fireEvent.pointerMove(layer, { clientX: 130, clientY: 82 }));
+    expect(socket().sentOfType("design")).toEqual([
+      { type: "design", id: "d1", op: "hit_test", x: 240, y: 124 },
+    ]);
+    await act(async () => {
+      socket().receiveJson({
+        type: "design_result",
+        id: "d1",
+        result: JSON.stringify({
+          element: { tag: "button", text: "Save" },
+          rect: { x: 200, y: 100, width: 160, height: 48 },
+          key: "e7",
+        }),
+      });
+    });
+    expect(screen.getByText('button "Save"').parentElement).toHaveStyle({
+      left: "100px",
+      top: "50px",
+    });
+    // The wheel over it scrolls Chrome; nothing else of the user's reaches the page.
+    await act(async () => fireEvent.wheel(layer, { clientX: 130, clientY: 82, deltaY: 40 }));
+    expect(socket().sentOfType("mouse")).toEqual([
+      expect.objectContaining({ event: "wheel", x: 240, y: 124, delta_y: 80 }),
+    ]);
+  });
+
+  it.each([
+    ["a host that doesn't answer hit tests", { read_only: false }],
+    ["a view-only viewer", { read_only: true, design_ops: ["hit_test"] }],
+  ])("offers no Annotate to %s", async (_who, ready) => {
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await act(async () => {
+      socket().receiveJson({ type: "ready", ...ready });
+      socket().receiveJson(STATE);
+    });
+    await drawOnFrame();
+    expect(screen.queryByRole("button", { name: "Annotate an element" })).toBeNull();
   });
 
   it("lets go of a button and key held when Draw opens, and sends nothing when they're released", async () => {

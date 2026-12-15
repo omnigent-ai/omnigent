@@ -10,6 +10,7 @@ import { Button } from "@/components/ui/button";
 import { writeErrorMessage, type IdentityPage, type TicketAsk } from "@/lib/factoryApi";
 import { cn } from "@/lib/utils";
 import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
+import type { LoadedTicketPullRequests } from "./FactoryTicketPullRequests";
 import { TicketMarkdown } from "./FactoryTicketMarkdown";
 import { rolesBySession } from "./FactoryTicketRoles";
 import {
@@ -24,6 +25,7 @@ import {
 import { personLabel } from "./factoryTicketLabels";
 
 const QUESTION_REASON = "question";
+const NO_PULL_REQUESTS: LoadedTicketPullRequests = { urls: [], complete: false };
 /** The server keeps at most this many code points of a question (`ASK_QUESTION_MAX_CHARS`). */
 const STORED_QUESTION_LIMIT = 500;
 
@@ -41,24 +43,29 @@ function FoldedQuestion({
   stored,
   whole,
   cut,
+  reachesStoredEnd = true,
   render,
 }: {
   stored: string;
   whole: string | null;
   /** Whether the server's copy reached its limit, so the question may continue. */
   cut: boolean;
-  render: (text: string) => ReactNode;
+  /** Whether the shown stem kept the stored copy's final line. */
+  reachesStoredEnd?: boolean;
+  render: (text: string, incompleteAt: number | undefined) => ReactNode;
 }) {
   const [expanded, setExpanded] = useState(false);
   const contentId = useId();
   const more = whole !== null ? whole !== stored : cut;
   const shown =
     expanded && whole !== null ? whole : more && !expanded && stored ? `${stored}…` : stored;
+  const incompleteAt =
+    cut && reachesStoredEnd && !(expanded && whole !== null) ? stored.length : undefined;
   return (
     <div className="flex flex-col items-start gap-1">
       {/* Remounts on each toggle, so the longer text doesn't linger after Show less. */}
       <div id={contentId} key={expanded ? "whole" : "stored"} className="w-full min-w-0">
-        {render(shown)}
+        {render(shown, incompleteAt)}
         {expanded && whole === null && (
           <p className="mt-1 text-xs text-muted-foreground">
             The rest of this question hasn’t loaded here. See the full ask below.
@@ -123,8 +130,10 @@ export function FactoryTicketDecision({
   onReply,
   askText = null,
   onShowAsk,
+  linkedPullRequests = NO_PULL_REQUESTS,
 }: {
   ask: TicketAsk;
+  linkedPullRequests?: LoadedTicketPullRequests;
   viewerId: string | null;
   identities: IdentityPage | undefined;
   /** Whether the viewer may comment, which is how an answer is posted. */
@@ -169,7 +178,11 @@ export function FactoryTicketDecision({
             stored={question}
             whole={askText}
             cut={cut}
-            render={(text) => <p className="text-sm whitespace-pre-wrap">{text}</p>}
+            render={(text, incompleteAt) => (
+              <TicketMarkdown linkedPullRequests={linkedPullRequests} incompleteAt={incompleteAt}>
+                {text}
+              </TicketMarkdown>
+            )}
           />
         )}
         {!isQuestion && <p className="text-sm">Required sign-off: {ask.reason}</p>}
@@ -226,9 +239,14 @@ export function FactoryTicketDecision({
         stored={stem}
         whole={wholeStem}
         cut={cut}
-        render={(text) =>
+        reachesStoredEnd={stem.split("\n").at(-1)?.trim() === question.split("\n").at(-1)?.trim()}
+        render={(text, incompleteAt) =>
           text ? (
-            <TicketMarkdown className="rounded-md border border-brand-accent/20 bg-background/60 p-3 text-[15px] font-medium">
+            <TicketMarkdown
+              linkedPullRequests={linkedPullRequests}
+              incompleteAt={incompleteAt}
+              className="rounded-md border border-brand-accent/20 bg-background/60 p-3 text-[15px] font-medium"
+            >
               {text}
             </TicketMarkdown>
           ) : (

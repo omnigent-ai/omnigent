@@ -41,7 +41,7 @@ from omnigent.entities.session_resources import (
     DEFAULT_ENVIRONMENT_ID,
     session_resource_view_to_dict,
 )
-from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
+from omnigent.errors import ErrorCode, OmnigentError, RateLimitedError, WrongReplicaError
 from omnigent.host.frames import PullRequestVouch
 from omnigent.host.workspace_tokens import mint_token
 from omnigent.inner._subprocess_lifecycle import await_joined, to_thread_joined
@@ -51,6 +51,10 @@ from omnigent.native.native_coding_agents import (
 )
 from omnigent.runner.routing import RunnerRouter, routing_host_id, routing_host_session
 from omnigent.runner.session_prs import ASSOCIATION_REPLY
+from omnigent.runner.transports.ws_tunnel.frames import (
+    BODY_CHUNK_MAX_BYTES,
+    CAP_REQUEST_BODY_CHUNKS,
+)
 from omnigent.runtime.policies.approval import _ELICITATION_MODE
 from omnigent.server import session_pull_requests as server_prs
 from omnigent.server._elicitation_registry import (
@@ -115,6 +119,7 @@ from omnigent.server.routes._sessions.helpers import (
     _ancestor_session_ids,
     _attachment_disposition,
     _await_settled_managed_launch,
+    _clear_model_options_hold,
     _enforce_filesystem_attachment_policy,
     _file_content_etag,
     _filesystem_attachment_policy,
@@ -133,6 +138,7 @@ from omnigent.server.routes._sessions.helpers import (
     _require_filesystem_attachment_harness,
     _stored_file_to_resource,
     require_filesystem_attachment_runtime,
+    tunnel_is_local,
 )
 from omnigent.server.routes._sessions.orchestration import (
     ensure_runner_connected,
@@ -525,8 +531,18 @@ async def _json_object_body(request: Request) -> dict[str, Any]:
     :returns: The parsed object.
     :raises HTTPException: 400 when the body is empty, isn't valid JSON or isn't an object.
     """
+    return _parse_json_object(await request.body())
+
+
+def _parse_json_object(raw_body: bytes) -> dict[str, Any]:
+    """Parse a request body that must be a JSON object, refusing anything else.
+
+    :param raw_body: The body as received.
+    :returns: The parsed object.
+    :raises HTTPException: 400 when the body is empty, isn't valid JSON or isn't an object.
+    """
     try:
-        body = await request.json()
+        body = json.loads(raw_body)
     except (ValueError, RecursionError) as exc:  # ValueError: invalid JSON or text encoding
         raise HTTPException(
             status_code=400, detail=f"Request body must be a JSON object: {exc}"
@@ -534,6 +550,25 @@ async def _json_object_body(request: Request) -> dict[str, Any]:
     if not isinstance(body, dict):
         raise HTTPException(status_code=400, detail="Request body must be a JSON object.")
     return body
+
+
+def _runner_takes_chunked_bodies(conversation: Conversation) -> bool:
+    """Whether the session's runner reads large request bodies as raw chunks.
+
+    Asks the router that resource requests go through, so the answer is about the
+    runner the request will reach.
+
+    :param conversation: The session, bound to its runner.
+    :returns: ``False`` for an older runner, or with no router or runner.
+    """
+    from omnigent.runtime import get_runner_router
+
+    router = get_runner_router()
+    return bool(
+        router is not None
+        and conversation.runner_id
+        and router.runner_has_capability(conversation.runner_id, CAP_REQUEST_BODY_CHUNKS)
+    )
 
 
 def register_resources_routes(
@@ -1789,6 +1824,8 @@ def register_resources_routes(
         path: str,
         body: dict[str, Any],
         conversation: Conversation,
+        *,
+        raw_body: bytes | None = None,
     ) -> tuple[int, dict[str, Any]]:
         """Proxy a PUT request to the runner.
 
@@ -1796,8 +1833,12 @@ def register_resources_routes(
         :param path: Runner-relative URL path.
         :param body: JSON body to forward.
         :param conversation: Conversation loaded during authorization.
+        :param raw_body: An unparsed JSON body to forward instead of *body*. A runner
+            that takes chunked bodies gets it as is and refuses a bad one itself; any
+            other runner gets it parsed and re-encoded here, as a small body is.
         :returns: Tuple of (status_code, parsed_json_body).
-        :raises HTTPException: On transport failure or an unreadable runner reply.
+        :raises HTTPException: On transport failure or an unreadable runner reply, or
+            400 when another runner's *raw_body* isn't a JSON object.
         """
         runner_client = await _get_runner_client_for_resource_access(
             session_id,
@@ -1808,12 +1849,26 @@ def register_resources_routes(
                 status_code=502,
                 detail="no runner available for resource access",
             )
+        content: bytes | None = None
+        if raw_body is not None:
+            if _runner_takes_chunked_bodies(conversation):
+                content = raw_body
+            else:
+                body = _parse_json_object(raw_body)
         try:
-            resp = await runner_client.put(
-                path,
-                json=body,
-                timeout=10.0,
-            )
+            if content is not None:
+                resp = await runner_client.put(
+                    path,
+                    content=content,
+                    headers={"content-type": "application/json"},
+                    timeout=10.0,
+                )
+            else:
+                resp = await runner_client.put(
+                    path,
+                    json=body,
+                    timeout=10.0,
+                )
         except (httpx.HTTPError, ConnectionError) as exc:
             raise HTTPException(
                 status_code=502,
@@ -2187,6 +2242,9 @@ def register_resources_routes(
             body,
             conv,
         )
+        if is_native_bootstrap and status < 400:
+            # The native pane is up again, so its catalog is asked for at once.
+            _clear_model_options_hold(session_id)
         timings.mark("runner_launch")
         _logger.info(
             "Terminal create finished",
@@ -2201,11 +2259,18 @@ def register_resources_routes(
         )
         if status >= 400:
             error = payload.get("error", {})
-            # OmnigentError derives http_status from code; pass the runner's code, not a status.
-            raise OmnigentError(
-                error.get("message", f"Terminal launch failed (runner returned HTTP {status})"),
-                code=error.get("code", ErrorCode.INTERNAL_ERROR),
+            message = error.get(
+                "message", f"Terminal launch failed (runner returned HTTP {status})"
             )
+            code = error.get("code", ErrorCode.INTERNAL_ERROR)
+            if code == ErrorCode.RATE_LIMITED:
+                # Pass the limit's own wait on, so the 429 says when to retry.
+                hint = error.get("retry_after_s")
+                raise RateLimitedError(
+                    message, retry_after_s=hint if isinstance(hint, int | float) else None
+                )
+            # OmnigentError derives http_status from code; pass the runner's code, not a status.
+            raise OmnigentError(message, code=code)
         await _publish_and_persist_resource_event_off_loop(
             session_id,
             "session.resource.created",
@@ -3089,6 +3154,7 @@ def register_resources_routes(
         required_level: int = LEVEL_EDIT,
         environment_id: str = "default",
         publish_invalidation: bool = True,
+        raw_body: bytes | None = None,
     ) -> Any:
         """Proxy a filesystem request to the runner.
 
@@ -3108,6 +3174,7 @@ def register_resources_routes(
             mutation should publish ``session.changed_files.invalidated``.
             False for generic shell commands because read-only commands
             are common and cannot be distinguished cheaply here.
+        :param raw_body: A PUT's unparsed body, sent instead of *body*.
         :returns: Parsed JSON response.
         """
         conv = await _validate_session(session_id, request, required_level)
@@ -3132,6 +3199,7 @@ def register_resources_routes(
                 path,
                 body or {},
                 conv,
+                raw_body=raw_body,
             )
         elif method == "PATCH":
             status, payload = await _proxy_patch_to_runner(
@@ -4046,7 +4114,11 @@ def register_resources_routes(
         :param request: JSON body with ``content``.
         :returns: Write result.
         """
-        body = await _json_object_body(request)
+        raw_body = await request.body()
+        # A large file isn't parsed here: a runner that takes chunked bodies gets the
+        # bytes as received and checks them itself (see _proxy_put_to_runner).
+        large = len(raw_body) > BODY_CHUNK_MAX_BYTES
+        body = None if large else _parse_json_object(raw_body)
         _, relative_path = _resolve_browse_path(request, relative_path)
         path = _mutating_runner_path(session_id, environment_id, relative_path)
         return await _proxy_fs_response(
@@ -4057,6 +4129,7 @@ def register_resources_routes(
             request=request,
             environment_id=environment_id,
             required_level=_browse_level(relative_path, within_workspace=LEVEL_EDIT),
+            raw_body=raw_body if large else None,
         )
 
     @router.patch(
@@ -4399,27 +4472,10 @@ def register_resources_routes(
             await _store_unlink(session_id, url)
         return await _with_server_pull_requests(session_id, result, requested_at)
 
-    def _tunnel_is_local(conv: Conversation) -> bool:
-        """Whether this replica holds the session's runner or host tunnel."""
-        from omnigent.runtime import get_runner_router
-
-        routing = get_runner_router()
-        if (
-            conv.runner_id is not None
-            and routing is not None
-            and routing.runner_is_online(conv.runner_id)
-        ):
-            return True
-        return (
-            conv.host_id is not None
-            and host_registry is not None
-            and host_registry.get(conv.host_id) is not None
-        )
-
     async def _refresh_session_pull_requests(session_id: str) -> None:
         """Read a session's PR info from its runner or host, which stores what it reports."""
         conv = await _validate_session(session_id)
-        if not _tunnel_is_local(conv):
+        if not tunnel_is_local(conv, host_registry):
             return
         stored = (
             await asyncio.to_thread(pull_request_store.read, session_id)

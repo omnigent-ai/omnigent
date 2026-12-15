@@ -25,13 +25,17 @@ import urllib.parse
 import uuid
 from collections.abc import Awaitable, Callable, Coroutine, Mapping, MutableMapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
+from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, TypeGuard
 
 from omnigent.util.claude_launch_args import (
     claude_legacy_launch_prompt,
     without_claude_session_id_arg,
 )
-from omnigent.util.http_retry import jittered_retry_delay
+from omnigent.util.http_retry import (
+    jittered_retry_delay,
+    parse_retry_after,
+    wait_out_rate_limits,
+)
 from omnigent.util.json_types import JsonObject as _JsonObject
 
 if TYPE_CHECKING:
@@ -71,6 +75,7 @@ from omnigent.errors import (
     ErrorImpact,
     ErrorPhase,
     OmnigentError,
+    RateLimitedError,
 )
 from omnigent.harness_plugins import native_provider_for_key
 from omnigent.host.harness_startup import (
@@ -121,7 +126,10 @@ from omnigent.runner.resource_registry import (
 from omnigent.runner.session_init_protocol import (
     RunnerSessionInitEnvelope,
 )
-from omnigent.runner.session_instructions import latest_session_instructions
+from omnigent.runner.session_instructions import (
+    latest_session_instructions,
+    latest_session_skills,
+)
 from omnigent.runner.transports.ws_tunnel.event_delivery import RunnerEventDispatcher
 from omnigent.spec.types import AgentSpec
 
@@ -1197,7 +1205,13 @@ _LAUNCH_CONFIG_FETCH_ATTEMPTS = 3
 _LAUNCH_CONFIG_FETCH_BACKOFF_BASE_S = 0.5
 _LAUNCH_CONFIG_FETCH_BACKOFF_CAP_S = 4.0
 _LAUNCH_CONFIG_RETRY_MAX_DELAY_S = 10.0
-_LAUNCH_CONFIG_RETRYABLE_STATUS = frozenset({429, 500, 502, 503, 504})
+_LAUNCH_CONFIG_RETRYABLE_STATUS = frozenset({500, 502, 503, 504})
+# A rate-limited read waits for the limit to lift, honoring Retry-After, for up to
+# this long in all, across the timeout/5xx retries. The server gives the runner 10 s
+# to answer a terminal ensure, and the launch after the read takes a few more seconds.
+_LAUNCH_CONFIG_RATE_LIMIT_BUDGET_S = 5.0
+# The read's clock for that budget; tests replace it to step time.
+_launch_config_clock = time.monotonic
 
 
 def _is_upstream_cancelled_launch_response(response: httpx.Response) -> bool:
@@ -1261,10 +1275,12 @@ async def _fetch_native_launch_snapshot(
 
     Reads ``GET /v1/sessions/<id>`` and returns the parsed snapshot object.
     A transient runner->server condition (a read/connect timeout, or a
-    ``429``/``500``/``502``/``503``/``504``) is retried with bounded exponential
+    ``500``/``502``/``503``/``504``) is retried with bounded exponential
     backoff and jitter, honoring bounded ``Retry-After`` hints, so one blip
     under load does not tear through native terminal
-    launch, ensure, and the next turn. A persistent transient failure, a 5xx,
+    launch, ensure, and the next turn. A ``429`` is waited out for up to
+    ``_LAUNCH_CONFIG_RATE_LIMIT_BUDGET_S`` in all, with its ``Retry-After`` as the
+    floor. A persistent transient failure, a 5xx,
     or a malformed body raises a server-attributed ``OmnigentError`` so
     startup-reliability signals count it as a platform fault.
 
@@ -1275,7 +1291,7 @@ async def _fetch_native_launch_snapshot(
     :returns: The snapshot mapping.
     :raises OmnigentError: Server-attributed (blocking, harness setup) when
         retries are exhausted, the server returns a 5xx, or the body is not a
-        JSON object.
+        JSON object; ``RATE_LIMITED`` when a rate limit outlasts its wait.
     :raises RuntimeError: If the client is missing, or on a client-side 4xx
         or non-transient transport error.
     """
@@ -1284,13 +1300,20 @@ async def _fetch_native_launch_snapshot(
             f"server_client is required for runner-owned {runtime_label} terminals."
         )
     path = f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}"
+    rate_limit_deadline = _launch_config_clock() + _LAUNCH_CONFIG_RATE_LIMIT_BUDGET_S
     resp: httpx.Response | None = None
     for attempt in range(1, _LAUNCH_CONFIG_FETCH_ATTEMPTS + 1):
         last_attempt = attempt == _LAUNCH_CONFIG_FETCH_ATTEMPTS
         resp = None
         try:
-            resp = await server_client.get(
-                path, params=_SESSION_METADATA_PARAMS, timeout=_LAUNCH_CONFIG_FETCH_TIMEOUT_S
+            resp = await wait_out_rate_limits(
+                functools.partial(
+                    server_client.get,
+                    path,
+                    params=_SESSION_METADATA_PARAMS,
+                    timeout=_LAUNCH_CONFIG_FETCH_TIMEOUT_S,
+                ),
+                budget_s=max(0.0, rate_limit_deadline - _launch_config_clock()),
             )
         except httpx.HTTPError as exc:
             transient = _launch_config_fetch_is_transient(exc)
@@ -1309,6 +1332,13 @@ async def _fetch_native_launch_snapshot(
         else:
             if resp.status_code == 200:
                 break
+            if resp.status_code == 429:
+                raise RateLimitedError(
+                    f"Could not fetch {runtime_label} launch config for {session_id!r}: "
+                    "rate limited by the server.",
+                    retry_after_s=parse_retry_after(resp.headers.get("retry-after")),
+                    phase=ErrorPhase.HARNESS_SETUP,
+                )
             retryable_status = (
                 resp.status_code in _LAUNCH_CONFIG_RETRYABLE_STATUS
                 or _is_upstream_cancelled_launch_response(resp)
@@ -5582,6 +5612,7 @@ async def _link_codex_framework_skills(
                     and spec.tool_groups.scheduled_tasks
                     and await server_session_triggers_enabled(server_client)
                 ),
+                session_skills=latest_session_skills(session_id),
             )
         except OSError:
             _logger.warning("Could not link framework skills for %s", session_id, exc_info=True)
@@ -9132,6 +9163,11 @@ def _native_terminal_configuration_message(exc: BaseException) -> str | None:
     return None
 
 
+def _is_rate_limited(exc: BaseException) -> TypeGuard[OmnigentError]:
+    """Whether *exc* is a rate limit that outlasted its wait, which a later retry clears."""
+    return isinstance(exc, OmnigentError) and exc.code == ErrorCode.RATE_LIMITED
+
+
 def _native_terminal_start_error_payload(
     exc: BaseException, runtime_name: str, *, session_id: str
 ) -> dict[str, str]:
@@ -9225,6 +9261,22 @@ def _native_terminal_start_error_payload(
             "code": ErrorCode.SESSION_AGENT_MISSING,
             "error_id": error_id,
             "message": f"{SESSION_AGENT_MISSING_MESSAGE} Error ID: {error_id}.",
+        }
+    if _is_rate_limited(exc):
+        _logger.warning(
+            "Native %s terminal start rate limited; error_id=%s: %s",
+            runtime_name,
+            error_id,
+            exc,
+            extra=extra,
+        )
+        return {
+            "code": ErrorCode.RATE_LIMITED,
+            "error_id": error_id,
+            "message": (
+                f"Native {runtime_name} terminal couldn't start: rate limited by the server. "
+                f"Try again in a minute. Error ID: {error_id}."
+            ),
         }
     _logger.warning(
         "Native %s terminal start failed; error_id=%s: %s",
@@ -9368,19 +9420,25 @@ def _native_terminal_start_error_response(
     :param runtime_name: Human-readable runtime name, e.g. ``"Codex"``.
     :param session_id: Session whose terminal ensure failed.
     :returns: HTTP 412 for configuration errors, the lifecycle status for a removed
-        agent or workspace, else 500,
+        agent or workspace, 429 for a rate limit, else 500,
         with an ``error`` object carrying the real failure message.
     """
     status_code = 500
     if _native_terminal_configuration_message(exc) is not None:
         status_code = 412
-    elif isinstance(exc, OmnigentError) and exc.code in _NATIVE_TERMINAL_LIFECYCLE_ERROR_CODES:
+    elif _is_rate_limited(exc) or (
+        isinstance(exc, OmnigentError) and exc.code in _NATIVE_TERMINAL_LIFECYCLE_ERROR_CODES
+    ):
         status_code = exc.http_status
     error = _native_terminal_start_error_payload(exc, runtime_name, session_id=session_id)
+    body: dict[str, object] = dict(error)
+    if isinstance(exc, RateLimitedError) and exc.retry_after_s is not None:
+        # The server answers with the limit's own Retry-After.
+        body["retry_after_s"] = exc.retry_after_s
     return JSONResponse(
         status_code=status_code,
         content={
-            "error": error,
+            "error": body,
             "failure_context": _native_terminal_start_failure_context(exc, error["error_id"]),
         },
     )
@@ -9465,6 +9523,7 @@ def _ensure_orchestrator_skills_in_bundle(
     *,
     workflows_enabled: bool = False,
     session_triggers_enabled: bool = False,
+    session_skills: frozenset[str] = frozenset(),
 ) -> None:
     """
     Link Omnigent's own skills into a bundle's ``skills/`` dir.
@@ -9484,6 +9543,8 @@ def _ensure_orchestrator_skills_in_bundle(
         The runner has already turned off the memory group when the server has
         no memory.
     :param workflows_enabled: Whether the server advertises workflow tools.
+    :param session_skills: The skills the server offers this session, such as
+        ``setup-project`` for a Factory project's Lead.
     """
     # Anchored on the package root, not a ``.parent`` count off this file:
     # moving this module deeper must not silently break the source path.
@@ -9491,6 +9552,7 @@ def _ensure_orchestrator_skills_in_bundle(
     sources = {"build-omnigent": onboarding_skills / "build-omnigent"}
     from omnigent.spec.skill_sources import (
         FRAMEWORK_SKILLS_DIR,
+        SESSION_FRAMEWORK_SKILLS,
         SESSION_TRIGGER_FRAMEWORK_SKILLS,
         WORKFLOW_FRAMEWORK_SKILLS,
         framework_skill_names,
@@ -9508,6 +9570,7 @@ def _ensure_orchestrator_skills_in_bundle(
         enabled.difference_update(WORKFLOW_FRAMEWORK_SKILLS)
     if not session_triggers_enabled:
         enabled.difference_update(SESSION_TRIGGER_FRAMEWORK_SKILLS)
+    enabled.difference_update(SESSION_FRAMEWORK_SKILLS - session_skills)
     for name, source in sources.items():
         target_dir = bundle_dir / "skills" / name
         try:
@@ -10610,6 +10673,7 @@ async def _auto_create_claude_terminal(
             and spec.tool_groups.scheduled_tasks
             and await server_session_triggers_enabled(server_client)
         ),
+        session_skills=latest_session_skills(session_id),
     )
     claude_auto_memory_env = await _claude_auto_memory_env(agent_spec, server_client)
 
@@ -11968,7 +12032,9 @@ async def _ensure_native_terminal(
                     exc,
                     extra={"session_id": ctx.session_id},
                 )
-            elif _native_terminal_configuration_message(exc) is None:
+            elif _native_terminal_configuration_message(exc) is None and not _is_rate_limited(exc):
+                # A configuration error or a rate limit isn't an ensure defect; the
+                # error response below logs it without a stack.
                 _logger.exception(
                     "%s terminal ensure failed for session=%s",
                     agent.display_name,

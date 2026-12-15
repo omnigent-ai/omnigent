@@ -776,6 +776,38 @@ def test_delayed_terminal_cannot_close_a_new_turn(recovery: Any) -> None:
     assert store.get_session_recovery(conv.id).phase == "active"
 
 
+@pytest.mark.parametrize("repeat", ["stopped", "submitted"])
+def test_an_unchanged_turn_record_writes_nothing(recovery: Any, repeat: str) -> None:
+    store, conv = recovery.store, recovery.conv
+    if repeat == "stopped":
+        # A blocked status (e.g. waiting on an approval) fences the turn first.
+        record_turn(store, conv.id, "old", "turn-1", finished=True)
+    else:
+        active = store.get_session_recovery(conv.id)
+        store.replace_session_recovery(conv.id, active, replace(active, phase="submitted"))
+    before = store.get_session_recovery(conv.id)
+    writes = Mock(wraps=store.replace_session_recovery)
+    store.replace_session_recovery = writes
+    if repeat == "stopped":
+        # The turn's own completion, then an idle status without a response id.
+        record_turn(store, conv.id, "old", "turn-1", finished=True)
+        record_turn(store, conv.id, "old", None, finished=True)
+    else:
+        record_turn(store, conv.id, "old", "turn-1", finished=False)
+    assert writes.call_count == 0
+    assert store.get_session_recovery(conv.id) == before
+
+
+def test_record_turn_reuses_the_callers_session_read(recovery: Any) -> None:
+    store, conv = recovery.store, recovery.conv
+    current = store.get_conversation(conv.id)
+    reads = Mock(wraps=store.get_conversation)
+    store.get_conversation = reads
+    record_turn(store, conv.id, "old", "turn-1", finished=True, conversation=current)
+    assert reads.call_count == 0
+    assert store.get_session_recovery(conv.id).phase == "stopped"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("terminal", [None, "stop", "completion", "old-completion"])
 async def test_native_start_before_input_needs_matching_echo(

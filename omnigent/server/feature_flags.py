@@ -32,6 +32,7 @@ class Feature(StrEnum):
     SESSION_ORCHESTRATION = "session_orchestration"
     SCRIPTED_SESSIONS = "scripted_sessions"
     SIBLING_SESSIONS = "sibling_sessions"
+    SIBLING_ROOM_PRECHECK = "sibling_room_precheck"
     PEER_SESSION_MESSAGING = "peer_session_messaging"
     CODEX_PLAN_AT_LAUNCH = "codex_plan_at_launch"
     USAGE_PAGE = "usage_page"
@@ -97,6 +98,7 @@ class Feature(StrEnum):
     HOST_SAVED_INPUT_SCAN = "host_saved_input_scan"
     SERVING_CAPACITY = "serving_capacity"
     SAVED_MESSAGE_DELIVERY = "saved_message_delivery"
+    TRANSIENT_ERROR_RETRIES = "transient_error_retries"
 
 
 class FeatureIntent(StrEnum):
@@ -199,6 +201,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         owner="server",
         review_by_release="0.24.0",
         default_enabled=True,
+    ),
+    FeatureDefinition(
+        feature=Feature.SIBLING_ROOM_PRECHECK,
+        description=(
+            "Refuse a create into a full session family before storing the session, with "
+            "the error the family join gives"
+        ),
+        owner="server",
+        review_by_release="0.32.0",
+        frontend_visible=False,
+        follows=Feature.SERVING_CAPACITY,
     ),
     FeatureDefinition(
         feature=Feature.PEER_SESSION_MESSAGING,
@@ -670,6 +683,16 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         description=(
             "Capture each checkout's uncommitted work as a commit in a host-private Git store, "
             "and serve the Diffs page's working-copy comparisons from it"
+        ),
+        owner="server",
+        review_by_release="0.32.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.TRANSIENT_ERROR_RETRIES,
+        description=(
+            "In the CLI's and host's SDK client, also ride out 502, 503, 504, a reset or a read "
+            "timeout on reads and idempotent writes, within the 429 retry budget"
         ),
         owner="server",
         review_by_release="0.32.0",

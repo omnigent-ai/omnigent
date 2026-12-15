@@ -237,6 +237,28 @@ export interface OmnigentHostConfig {
      */
     databricksGitCredentials?: ReactNode;
   };
+  /**
+   * Optional embed-only overrides (in seconds) for the SPA's fixed-cadence
+   * polls. An embedding host can inject them so the cadences can be tuned
+   * (e.g. to relieve read-quota pressure on its backend) without a host
+   * release. When omitted (standalone, or a field left unset), each poll keeps
+   * its built-in default. Any non-positive/absent value is ignored by
+   * the consumer in favor of that default.
+   */
+  pollIntervals?: {
+    /** Execution-logs panel `GET /v1/sessions/{id}/items` refetch cadence. */
+    items?: number;
+    /** Subagents-panel `GET /v1/sessions/{id}/child_sessions` refetch cadence. */
+    childSessions?: number;
+    /** Host picker / chat-header badge `GET /v1/hosts` refetch cadence. */
+    hosts?: number;
+    /** Canvas `GET /v1/sessions` refresh cadence. */
+    canvasSessions?: number;
+    /** Canvas pull-request lookup refresh cadence. */
+    canvasPullRequests?: number;
+    /** Canvas failed pull-request lookup retry cadence. */
+    canvasPullRequestRetry?: number;
+  };
 }
 
 let hostConfig: OmnigentHostConfig = {};
@@ -307,6 +329,15 @@ export function isHostRoutingEnabled(): boolean {
  */
 export function getOmnigentUserSearch(): OmnigentHostConfig["searchUsers"] {
   return hostConfig.searchUsers;
+}
+
+/**
+ * The host-provided poll-interval overrides (seconds), or `undefined` when none
+ * are configured (standalone). Consumers apply an individual value only
+ * when it's a positive number, else keep their built-in default.
+ */
+export function getOmnigentPollIntervals(): OmnigentHostConfig["pollIntervals"] {
+  return hostConfig.pollIntervals;
 }
 
 /**

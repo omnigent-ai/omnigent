@@ -328,6 +328,8 @@ export function buildPendingBubbles(
       ...(p.sentMidTurn ? { awaitingAgent: true } : {}),
       ...(p.stillSending && p.posted !== true ? { stillSending: true } : {}),
       ...(p.posted === true ? { accepted: true } : {}),
+      // Saved on the server and not yet taken: replayed from a reload, or still pending past a turn end.
+      ...(p.replayed === true || p.outlivedTurn === true ? { waiting: true } : {}),
       content: p.content,
       ...(author !== null ? { createdBy: author } : {}),
       // Stamped once at send time; absent for snapshot-replayed entries,
@@ -1403,7 +1405,8 @@ function UserBubble({
       )}
       {visibilityToggle}
       <div className="flex max-w-full items-center justify-end gap-3 pt-1 mobile-app:py-0">
-        {awaitingAgent && (
+        {/* A waiting message shows only its delivery note. */}
+        {awaitingAgent && bubble.waiting !== true && (
           <span
             tabIndex={!text && !isMobile ? 0 : undefined}
             className={cn(
@@ -1413,6 +1416,14 @@ function UserBubble({
             data-testid="message-awaiting-agent"
           >
             The agent will read this after its current step
+          </span>
+        )}
+        {bubble.waiting === true && (
+          <span
+            className="max-w-full text-balance text-right text-sm leading-4 text-muted-foreground"
+            data-testid="message-waiting"
+          >
+            Will be delivered when the agent is ready
           </span>
         )}
         <div id={actionsId} className={cn("flex shrink-0 items-center gap-3", visibilityClassName)}>

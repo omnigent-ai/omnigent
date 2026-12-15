@@ -129,10 +129,9 @@ the header menu), and each place is a separate entry point.
   `web/src/canvas/useCanvasHeaderPaletteCommands.test.tsx`,
   `web/src/grid/useGridPaletteCommands.test.tsx`).
   On the Inbox, ⌘K lists under **Inbox** the **Inbox filter** setting (the tabs)
-  and, for each card, what the card itself offers: Open, Open to respond, Mark
-  as read, Reply…, which expands the card and focuses its reply field where the
-  viewer can reply, an automation's Open or Mark failed as read, and an
-  interrupted run's Open or Dismiss. Under
+  and, for each card, what the card itself offers: Open to respond for an
+  approval or question, Open for a file comment, an automation's Open or Mark
+  failed as read, and an interrupted run's Open or Dismiss. Under
   **Sessions**, Mark all as read clears every loaded unread session, and the
   open session's **Conversation** group adds Resume sandbox while its sandbox
   sleeps or failed to wake (`web/src/pages/InboxPage.test.tsx`,
@@ -197,7 +196,11 @@ the header menu), and each place is a separate entry point.
   linked sessions. Details render the description as Markdown and show labels,
   the assignee, the open question (one-click answers for the person it waits on,
   a "Waiting on" line for others), each role's session status and related
-  tickets. **Edit title**, **Edit description** and **Add description** enter the
+  tickets. Both question cards render Markdown with clickable links. A bare `#N`
+  or `owner/repo#N` links to the ticket's own linked pull request when it matches
+  unambiguously, ignoring repository case. Azure DevOps PRs match bare numbers
+  only. Unknown numbers and non-matching repositories stay plain text.
+  **Edit title**, **Edit description** and **Add description** enter the
   chosen field; **Save** keeps refused input for retry. Press **Escape** or choose
   **Cancel** to discard inline edits and keep the comment draft. Inline edits
   resume after closing/reopening the ticket,
@@ -211,8 +214,10 @@ the header menu), and each place is a separate entry point.
   final and work updates, renders comments as Markdown with **Show more** for
   long ones, and folds runs of agent notes until opened or linked to. A long
   question on the ask card folds behind **Show more** and **Show less**, and
-  expands to the whole comment that raised it once that has loaded; **See the
-  full ask** links to, scrolls to and highlights that comment. The comment
+  expands to the whole comment that raised it once that has loaded. Markdown
+  formatting and links work both folded and expanded; following a question link
+  leaves its choices and folding alone. **See the full ask** links to, scrolls
+  to and highlights the comment. The comment
   box suggests the project's roles after "@" (a mention sends the comment to that
   role) and follows the normal composer send-key setting: Enter posts by default,
   Shift+Enter adds a line, and the alternate setting uses Ctrl/Cmd+Enter to post.
@@ -336,6 +341,11 @@ the header menu), and each place is a separate entry point.
   in-page chat panel and shows its pressed state, reusing the panel's URL state.
   It's hidden without an active Lead session.
   `web/src/projectHome/FactoryProjectToolsRail.test.tsx` covers it.
+  A board link with `lead=open`, which a new Factory project's page gets, opens the
+  same chat once a fresh roster read names the Lead's session. It waits while the
+  Lead's session starts, and a panel the viewer opens meanwhile cancels it. A Lead
+  with no session opens Team instead, with a toast giving the start's reason
+  (`web/src/projectHome/FactoryTicketBoard.test.tsx`, "Factory team session panel").
   **Files**, on the same rail (`?tool=files`), opens a closable panel beside the
   board, with a loaded-file count, Upload, a New menu (Folder… and Link…) and
   folder navigation. Old `?view=files` links open it in place, keeping their
@@ -349,7 +359,7 @@ the header menu), and each place is a separate entry point.
   preview raster images, PDFs, Markdown and text or download files; Editors
   upload, move, delete and review them. HTML and SVG offer download only.
   Markdown uses hardened Factory prose: remote images are blocked and raw HTML
-  stays text. **Show source** exposes literal Markdown for text selection and
+  stays text. **View mode → Source** exposes literal Markdown for text selection and
   comments. Ticket → Attachments → **Upload file** accepts the server-supported
   image, PDF, text and code extensions. Large files stay download-only instead
   of allocating a browser preview.
@@ -449,6 +459,9 @@ the header menu), and each place is a separate entry point.
   including for the session being viewed. Its dot appears once the turn is
   idle; approval and error indicators can take precedence. A row showing the
   unread dot offers Mark as read instead. Bulk selection also offers these actions.
+  Unread sessions are not listed in the Inbox and add nothing to its sidebar
+  badge; their approvals and questions still are and do
+  (`tests/e2e_ui/approvals/test_inbox_unread.py`).
   Behind `automations_v2`, an automation's detail page shows the same unread state
   on each run that started a session: a run that succeeds while the page is open
   is marked unread, and opening its session from the run row clears it there and
@@ -479,7 +492,9 @@ the header menu), and each place is a separate entry point.
   creating the project. If setup cannot be confirmed, it keeps the created project
   for retry, including when the open dialog is reopened from ⌘K. Turning the switch
   off creates the project without a Factory request
-  (`web/src/shell/NewProjectButton.test.tsx`).
+  (`web/src/shell/NewProjectButton.test.tsx`). With project pages on, the sidebar
+  then opens a new Factory project's page with its Lead's chat beside the board;
+  other projects only expand (`web/src/shell/Sidebar.newProject.test.tsx`).
 - `project-rename`: the project menu opens a dialog with the name selected;
   typing replaces it without losing characters as the menu closes.
   Double-clicking the folder's name renames it inline instead, like a session
@@ -567,7 +582,7 @@ the header menu), and each place is a separate entry point.
   a server restart. Embedded deployments stay off until their deployment gate allows it.
 - `interrupted-run-inbox`: when a host or runner disconnect stops a top-level
   session's turn (or automatic recovery fails), the Inbox lists a red **Run
-  interrupted** card in place of its unread card, counted in the badge. It stays
+  interrupted** card, counted in the badge. It stays
   after the host reconnects, until the agent produces output, a new turn starts,
   the user stops it, or the viewer dismisses it. **Resume** (editors only) sends the
   same system-tagged continue prompt host recovery uses; an offline host keeps the
@@ -849,8 +864,15 @@ the header menu), and each place is a separate entry point.
   page at every screen size through **Open chat** or **Respond**; browser Back
   returns to the selected ticket. A `?ticket=<ticket-id>&chat=<session-id>` URL opens
   the project side pane; Escape or **Close** returns to the ticket. The link button
-  copies the ticket's URL. Editors use **Edit labels** to add, replace or remove labels and
-  pick the role from **Assignee**. The person an open question waits on answers it
+  copies the ticket's URL. Long labels stay on one line, with the full text on hover or
+  focus. Editors use **+** after the labels to open a checklist with separate key
+  and value columns; long values show their full text on hover. Checking or
+  unchecking adds or removes a label. Arrow keys move between rows; Enter or Space
+  toggles them. **+ New label** opens a required **Key** and optional **Value**,
+  with **Add** and **Cancel**. Enter in either field adds the label; an existing
+  key shows a replacement note. Escape cancels the form first, then closes the
+  picker. The 20-label limit and server permissions for protected labels still
+  apply. They pick the role from **Assignee**. The person an open question waits on answers it
   with one of its choice buttons. Related tickets open in the panel, and file paths
   in the description open in the Lead's session when the viewer can read it.
   Under **Pull requests**, each linked PR opens on its code host and shows its
@@ -1080,7 +1102,7 @@ an idle row shows a muted bell in its trailing status slot, while active status
 indicators and unsent drafts take priority. A muted
 session sends no browser or desktop notifications, shows no unread dot in the
 sidebar, Kanban board, or Canvas, counts toward no app badge, and stays out of
-the Unread status group, the Kanban Unread lane, and the Inbox's Unread list.
+the Unread status group and the Kanban Unread lane.
 It can still be marked read, but not unread: the menus hide Mark as unread,
 bulk Mark as unread skips it, the unread shortcut declines, and its Kanban card
 can't be dragged into Unread. Its approvals
@@ -1260,7 +1282,7 @@ Projects header holds Grouping, Owner, Ordering, Property visibility and a separ
 Status, Harness, Created or Updated grouping, Projects is hidden and the funnel sits in the same spot on the
 first group's header. The Select sessions button sits beside it and selects
 project, Shared and Sessions rows together; the Sessions header keeps only New
-session. Owner defaults to Me; Others shows shared projects and sessions, and selecting both lists all accessible work. Owned folders keep their own management actions; shared projects are read-only links. Hovering a row opens
+session. Owner defaults to Me, which lists only owned projects; a picked Owner is remembered. While someone else's shared Factory project is open, the Projects list shows it temporarily with its owner's name and a trailing people icon button. Its tooltip and accessible name are Show projects shared with you; clicking it selects and remembers both Me and Others without opening the project. Others shows shared projects and sessions, and selecting both lists all accessible work. Owned folders keep their own management actions; shared projects are read-only links. Hovering a row opens
 its tooltip; the repo and PR rows load from the session's GitHub info only once
 the tooltip opens, and fall back to the PR the server stored for the session
 when the live lookup has none, with its age once that state is over five
