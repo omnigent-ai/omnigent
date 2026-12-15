@@ -34,6 +34,7 @@ from omnigent.inner.genie_executor import (
     _find_genie_cli,
 )
 from omnigent.server.schemas import ElicitationRequestParams, ElicitationResult
+from tests._helpers.polling import poll_until_async
 
 # What ``genie`` onboarding writes: a Databricks provider on the genie-cli route
 # and no model (genie's catalog picks it).
@@ -796,25 +797,6 @@ class TestAutoReviewCache:
         assert first["approvalsReviewer"] == second["approvalsReviewer"] == "user"
         assert session._request.await_count == 1
 
-    async def test_the_check_starts_when_the_app_server_starts(self) -> None:
-        session = _CodexAppServerSession(
-            codex_path="/bin/echo", cwd=".", env={}, tool_executor=None
-        )
-        session._request = AsyncMock(  # type: ignore[method-assign]
-            return_value={"result": {"autoReviewAvailable": True}}
-        )
-        ex = _genie_executor(permission_mode="approve-for-me")
-        ex._prepare_app_session(session)
-
-        assert session.after_start is not None
-        session.after_start(session)
-        await asyncio.sleep(0)
-        session._request.assert_awaited_once_with("account/databricks/runStartupCheck", {})
-
-        params = await ex._thread_start_permissions(session)
-        assert params["approvalsReviewer"] == "auto_review"
-        assert session._request.await_count == 1
-
     async def test_cancelling_a_waiting_thread_start_keeps_the_shared_check_running(self) -> None:
         import contextlib
 
@@ -841,51 +823,84 @@ class TestAutoReviewCache:
         release.set()
         assert await check is True
 
-    async def test_closing_the_app_server_cancels_a_pending_reviewer_check(self) -> None:
+    @staticmethod
+    def _session_whose_check(answer: Callable[..., Any]) -> _CodexAppServerSession:
         session = _CodexAppServerSession(
             codex_path="/bin/echo", cwd=".", env={}, tool_executor=None
         )
+        session._request = AsyncMock(side_effect=answer)  # type: ignore[method-assign]
+        return session
+
+    async def test_closing_the_app_server_drops_and_cancels_a_pending_check(self) -> None:
         never_answers = asyncio.Event()
 
         async def _never(*_args: Any) -> dict[str, Any]:
             await never_answers.wait()
             return {}
 
-        session._request = AsyncMock(side_effect=_never)  # type: ignore[method-assign]
+        session = self._session_whose_check(_never)
         ex = _genie_executor(permission_mode="approve-for-me")
         ex._prepare_app_session(session)
-        assert session.after_start is not None
-        session.after_start(session)
-        await asyncio.sleep(0)
-
+        waiter = asyncio.create_task(ex._thread_start_permissions(session))
+        await poll_until_async(lambda: session.auto_review_check is not None, timeout_s=5)
         check = session.auto_review_check
         assert check is not None and not check.done()
+
         assert session.on_close is not None
         session.on_close(session)
-        await asyncio.sleep(0)
-        assert check.cancelled()
 
-    async def test_a_narrowed_policy_never_starts_the_reviewer_check_at_start(
-        self, monkeypatch
-    ) -> None:
-        # Only the process launch is stubbed; start() and its hooks run as they do in production.
-        monkeypatch.setattr(
-            _CodexAppServerSession, "_start_unchecked", AsyncMock(return_value=None)
+        # The waiter wasn't cancelled itself: it falls back to the user, not CancelledError.
+        params = await asyncio.wait_for(waiter, timeout=5)
+        assert params["approvalsReviewer"] == "user"
+        assert check.cancelled()
+        assert session.auto_review_check is None
+
+    async def test_a_restarted_app_server_checks_again(self) -> None:
+        session = self._session_whose_check(
+            AsyncMock(return_value={"result": {"autoReviewAvailable": True}})
         )
-        read_only = OSEnvSpec(sandbox=OSEnvSandboxSpec(type="linux_bwrap"))
-        ex = _genie_executor(permission_mode="approve-for-me", os_env=read_only)
-        session = _CodexAppServerSession(
-            codex_path="/bin/echo", cwd=".", env={}, tool_executor=None
-        )
-        session._request = AsyncMock(  # type: ignore[method-assign]
-            return_value={"result": {"autoReviewAvailable": True}}
-        )
+        ex = _genie_executor(permission_mode="approve-for-me")
         ex._prepare_app_session(session)
 
-        await session.start()
-        await asyncio.sleep(0)
+        await ex._thread_start_permissions(session)
+        assert session.on_close is not None
+        session.on_close(session)
+        await ex._thread_start_permissions(session)
 
-        session._request.assert_not_awaited()
+        assert session._request.await_count == 2
+
+    async def test_an_unexpected_check_failure_falls_back_to_the_user_every_time(self) -> None:
+        session = self._session_whose_check(AssertionError("no stdin"))
+        ex = _genie_executor(permission_mode="approve-for-me")
+
+        first = await ex._thread_start_permissions(session)
+        second = await ex._thread_start_permissions(session)
+
+        assert first["approvalsReviewer"] == second["approvalsReviewer"] == "user"
+        assert session._request.await_count == 1
+
+    async def test_dropping_the_check_from_another_thread_cancels_it_on_its_own_loop(
+        self,
+    ) -> None:
+        never_answers = asyncio.Event()
+
+        async def _never(*_args: Any) -> dict[str, Any]:
+            await never_answers.wait()
+            return {}
+
+        session = self._session_whose_check(_never)
+        ex = _genie_executor(permission_mode="approve-for-me")
+        ex._prepare_app_session(session)
+        waiter = asyncio.create_task(ex._thread_start_permissions(session))
+        await poll_until_async(lambda: session.auto_review_check is not None, timeout_s=5)
+        check = session.auto_review_check
+        assert check is not None and session.on_close is not None
+
+        await asyncio.to_thread(session.on_close, session)
+
+        params = await asyncio.wait_for(waiter, timeout=5)
+        assert params["approvalsReviewer"] == "user"
+        assert check.cancelled()
 
     async def test_the_auto_review_check_runs_once_per_app_session(self) -> None:
         session = _CodexAppServerSession(
@@ -901,3 +916,42 @@ class TestAutoReviewCache:
 
         assert first["approvalsReviewer"] == second["approvalsReviewer"] == "auto_review"
         assert session._request.await_count == 1
+
+
+def test_every_genie_mode_has_thread_start_settings() -> None:
+    from omnigent.inner.genie_executor import _GENIE_THREAD_START_SETTINGS
+    from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
+
+    assert set(_GENIE_THREAD_START_SETTINGS) == set(PERMISSION_LAUNCH_ARGS["genie"])
+
+
+@pytest.mark.parametrize(
+    ("env_value", "expected"),
+    [
+        # The runner sets it empty for a session whose launch args name no mode.
+        (None, {"sandbox": "danger-full-access", "approvalPolicy": "never"}),
+        ("", {"sandbox": "danger-full-access", "approvalPolicy": "never"}),
+        (
+            "ask-for-approval",
+            {
+                "sandbox": "workspace-write",
+                "approvalPolicy": "on-request",
+                "approvalsReviewer": "user",
+            },
+        ),
+    ],
+)
+def test_the_harness_runs_an_unflagged_session_with_full_access(
+    monkeypatch: pytest.MonkeyPatch, env_value: str | None, expected: dict[str, str]
+) -> None:
+    from omnigent.inner import genie_harness
+
+    if env_value is None:
+        monkeypatch.delenv("HARNESS_GENIE_PERMISSION_MODE", raising=False)
+    else:
+        monkeypatch.setenv("HARNESS_GENIE_PERMISSION_MODE", env_value)
+    with patch("omnigent.inner.genie_executor._find_genie_cli", return_value="/usr/bin/genie"):
+        executor = genie_harness._build_genie_executor()
+
+    assert isinstance(executor, GenieExecutor)
+    assert executor._permission_settings == expected

@@ -15,14 +15,15 @@ keeps Omnigent out of those choices:
    few remaining overrides are written into the private ``config.toml``.
 4. **No model or provider**: no gateway, provider, or model override is set,
    and a per-turn model pick is dropped, so genie runs its own default.
-5. **Approvals**: an admin policy can make genie ask before a command, file
-   change, or MCP elicitation even under ``approvalPolicy: never``; those
-   requests are shown as approval cards in the web UI and the answer is sent back.
+5. **Approvals**: the session's permission mode sets genie's sandbox and
+   approval policy at ``thread/start``. Genie's approval requests (and those an
+   admin policy forces) are shown as Genie approval cards in the web UI.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import logging
 import os
@@ -34,10 +35,8 @@ from omnigent.inner.codex_executor import (
     CodexElicitationHandler,
     CodexExecutor,
     _CodexAppServerSession,
-    _sandbox_mode,
 )
 from omnigent.inner.executor import ExecutorConfig, ExecutorEvent, Message, ToolSpec
-from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
 from omnigent.server.schemas import ElicitationRequestParams, ElicitationResult
 
 logger = logging.getLogger(__name__)
@@ -124,7 +123,8 @@ async def _check_auto_review(session: _CodexAppServerSession) -> bool:
         )
     except (TimeoutError, RuntimeError, OSError) as exc:
         logger.warning(
-            "genie: runStartupCheck failed (%s); treating auto-review as unavailable", exc
+            "genie: runStartupCheck failed (%s); treating auto-review as unavailable",
+            str(exc)[:200],
         )
         return False
     result = response.get("result")
@@ -132,16 +132,34 @@ async def _check_auto_review(session: _CodexAppServerSession) -> bool:
 
 
 def _auto_review_check(session: _CodexAppServerSession) -> asyncio.Task[bool]:
-    """The app server's reviewer check, started once; a failed or timed-out answer stays."""
+    """The app server's reviewer check, started once and shared by its threads."""
     if session.auto_review_check is None:
         session.auto_review_check = asyncio.ensure_future(_check_auto_review(session))
     return session.auto_review_check
 
 
-def _cancel_auto_review_check(session: _CodexAppServerSession) -> None:
-    """Cancel a reviewer check still pending when its app server closes."""
-    if session.auto_review_check is not None and not session.auto_review_check.done():
-        session.auto_review_check.cancel()
+async def _auto_review_available(session: _CodexAppServerSession) -> bool:
+    """Wait for the reviewer check; any outcome other than an answer means unavailable."""
+    check = _auto_review_check(session)
+    try:
+        # Shielded: one waiter's cancellation leaves the check for the next thread.
+        return await asyncio.shield(check)
+    except asyncio.CancelledError:
+        if not check.cancelled():
+            raise
+        return False
+    except Exception:
+        logger.warning("genie: the auto-review check failed", exc_info=True)
+        return False
+
+
+def _drop_auto_review_check(session: _CodexAppServerSession) -> None:
+    """Forget the reviewer check when its app server closes, cancelling it if pending."""
+    check, session.auto_review_check = session.auto_review_check, None
+    if check is not None and not check.done():
+        # close() can run off the check's loop; Task.cancel isn't thread-safe.
+        with contextlib.suppress(RuntimeError):
+            check.get_loop().call_soon_threadsafe(check.cancel)
 
 
 def _genie_provenance(params: ElicitationRequestParams) -> ElicitationRequestParams:
@@ -165,7 +183,7 @@ class GenieExecutor(CodexExecutor):
 
     def __init__(self, *, permission_mode: str, **kwargs: Any) -> None:
         """
-        :param permission_mode: The session's mode, a key of ``PERMISSION_LAUNCH_ARGS["genie"]``.
+        :param permission_mode: The session's mode, e.g. ``"ask-for-approval"``.
         """
         # Forced, not defaulted: a caller cannot pick genie's model or provider,
         # or hand the private home to it under codex's env var.
@@ -179,10 +197,10 @@ class GenieExecutor(CodexExecutor):
                 self._env[name] = value
         # Installed by ExecutorAdapter; forwards an approval card to the web UI.
         self._form_elicitation_handler: CodexElicitationHandler | None = None
-        if permission_mode not in PERMISSION_LAUNCH_ARGS["genie"]:
+        if permission_mode not in _GENIE_THREAD_START_SETTINGS:
             raise ValueError(
                 f"unknown genie permission mode {permission_mode!r}; "
-                f"use one of {', '.join(map(repr, PERMISSION_LAUNCH_ARGS['genie']))}"
+                f"use one of {', '.join(map(repr, _GENIE_THREAD_START_SETTINGS))}"
             )
         self._permission_settings = dict(_GENIE_THREAD_START_SETTINGS[permission_mode])
 
@@ -193,12 +211,7 @@ class GenieExecutor(CodexExecutor):
 
     def _prepare_app_session(self, session: _CodexAppServerSession) -> None:
         session.thread_start_settings = self._thread_start_permissions
-        session.on_close = _cancel_auto_review_check
-        # Under a read-only or workspace-write policy the reviewer is dropped, so no check.
-        reviewer_kept = _sandbox_mode(self._os_env_spec) == "danger-full-access"
-        if self._permission_settings.get("approvalsReviewer") == "auto_review" and reviewer_kept:
-            # Start the reviewer check as soon as the app server is up, not at thread start.
-            session.after_start = _auto_review_check
+        session.on_close = _drop_auto_review_check
 
     async def _thread_start_permissions(self, session: _CodexAppServerSession) -> dict[str, str]:
         """Sandbox and approval params for this session's ``thread/start``.
@@ -215,9 +228,8 @@ class GenieExecutor(CodexExecutor):
             settings["sandbox"] = _narrower_sandbox(settings["sandbox"], policy_sandbox)
             settings["approvalPolicy"] = "never"
             settings.pop("approvalsReviewer", None)
-        # Shielded: cancelling this waiter must not cancel the check the next thread shares.
-        if settings.get("approvalsReviewer") == "auto_review" and not await asyncio.shield(
-            _auto_review_check(session)
+        if settings.get("approvalsReviewer") == "auto_review" and not await _auto_review_available(
+            session
         ):
             logger.warning("genie: auto-review unavailable; approvals go to the user")
             settings["approvalsReviewer"] = "user"

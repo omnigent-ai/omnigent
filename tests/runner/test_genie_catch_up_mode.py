@@ -1,4 +1,4 @@
-"""A Genie session's reconnect catch-up turn spawns the harness in the session's own mode."""
+"""A Genie turn with no mode of its own (catch-up, crash recovery) runs in the session's mode."""
 
 from __future__ import annotations
 
@@ -8,32 +8,66 @@ from typing import Any
 import pytest
 
 from omnigent.runner.app import create_runner_app
+from omnigent.runner.session_init_protocol import build_runner_session_init_payload
 from tests.runner.conftest import _FakeProcessManager
 from tests.runner.test_suppress_recovery_turn import (
+    AGENT_ID,
     SESSION_ID,
     _CatchUpServerClient,
+    _HistoryServerClient,
     _runner_client,
     _ScriptedHarnessClient,
-    _session_init_payload,
     _sse,
 )
 from tests.runtime.test_provider_spawn_env import _make_spec
 
 
-class _GenieLaunchArgsServerClient(_CatchUpServerClient):
-    """A session whose launch args select Full Access, with one missed user item."""
+class _RecordingServerClient(_CatchUpServerClient):
+    """The catch-up fake, recording which URLs the runner reads."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.get_urls: list[str] = []
 
     async def get(self, url: str, **kwargs: Any) -> _CatchUpServerClient._Resp:
-        if url.rstrip("/") == f"/v1/sessions/{SESSION_ID}":
-            return self._Resp({"terminal_launch_args": ["--genie-permission-mode", "full-access"]})
+        self.get_urls.append(url)
         return await super().get(url, **kwargs)
 
 
+def _init_payload(launch_args: list[str] | None) -> dict[str, Any]:
+    """A session init whose snapshot carries *launch_args*."""
+    from omnigent.entities import Conversation
+
+    conv = Conversation(
+        id=SESSION_ID,
+        agent_id=AGENT_ID,
+        runner_id="runner_test",
+        created_at=0,
+        updated_at=0,
+        root_conversation_id=SESSION_ID,
+        terminal_launch_args=launch_args,
+    )
+    return build_runner_session_init_payload(
+        conv, server_version="0.0.0-test", suppress_recovery_turn=True
+    )
+
+
 @pytest.mark.asyncio
-async def test_catch_up_turn_spawns_genie_in_the_session_launch_arg_mode() -> None:
+@pytest.mark.parametrize(
+    ("launch_args", "expected"),
+    [
+        (["--genie-permission-mode", "ask-for-approval"], "ask-for-approval"),
+        (["--genie-permission-mode", "approve-for-me"], "approve-for-me"),
+        # Unflagged: a session from before Genie had modes keeps running with full access.
+        (None, "full-access"),
+    ],
+)
+async def test_a_catch_up_turn_spawns_genie_in_the_sessions_mode(
+    launch_args: list[str] | None, expected: str
+) -> None:
     from omnigent.runner.app import _session_histories_ref
 
-    server_client = _GenieLaunchArgsServerClient()
+    server_client = _RecordingServerClient()
     spec = _make_spec(harness="genie")
     sse_frames = [
         _sse({"type": "response.created", "response": {"id": "resp_1"}}),
@@ -52,9 +86,7 @@ async def test_catch_up_turn_spawns_genie_in_the_session_launch_arg_mode() -> No
     )
 
     async with _runner_client(app) as client:
-        init_resp = await client.post(
-            "/v1/sessions", json=_session_init_payload(suppress_recovery_turn=True)
-        )
+        init_resp = await client.post("/v1/sessions", json=_init_payload(launch_args))
         assert init_resp.status_code == 201, init_resp.text
 
         _session_histories_ref[SESSION_ID] = []
@@ -72,4 +104,43 @@ async def test_catch_up_turn_spawns_genie_in_the_session_launch_arg_mode() -> No
     assert len(pm.get_client_calls) > spawns_before_catch_up, "catch-up turn spawned no harness"
     _conv, _harness, env = pm.get_client_calls[-1]
     assert env is not None
-    assert env["HARNESS_GENIE_PERMISSION_MODE"] == "full-access"
+    assert env["HARNESS_GENIE_PERMISSION_MODE"] == expected
+    # The mode comes from init: catch-up makes no session read of its own.
+    assert not any(
+        url.rstrip("/") == f"/v1/sessions/{SESSION_ID}" for url in server_client.get_urls
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_crash_recovery_turn_spawns_genie_in_the_sessions_mode() -> None:
+    """Init's recovery turn from history carries no mode, so it takes the snapshot's."""
+    spec = _make_spec(harness="genie")
+    sse_frames = [
+        _sse({"type": "response.created", "response": {"id": "resp_1"}}),
+        _sse({"type": "response.completed", "response": {"id": "resp_1"}}),
+    ]
+    pm = _FakeProcessManager(_ScriptedHarnessClient(sse_frames))
+
+    async def _resolver(agent_id: str, session_id: str | None = None) -> Any:
+        del agent_id, session_id
+        return spec
+
+    app = create_runner_app(
+        process_manager=pm,  # type: ignore[arg-type]
+        spec_resolver=_resolver,
+        server_client=_HistoryServerClient(),  # type: ignore[arg-type]
+    )
+    payload = _init_payload(["--genie-permission-mode", "ask-for-approval"])
+    payload["session_init"]["suppress_recovery_turn"] = False
+
+    async with _runner_client(app) as client:
+        init_resp = await client.post("/v1/sessions", json=payload)
+        assert init_resp.status_code == 201, init_resp.text
+        for _ in range(100):
+            if pm.get_client_calls:
+                break
+            await asyncio.sleep(0.01)
+
+    assert pm.get_client_calls, "the recovery turn spawned no harness"
+    modes = {env["HARNESS_GENIE_PERMISSION_MODE"] for _conv, _harness, env in pm.get_client_calls}
+    assert modes == {"ask-for-approval"}

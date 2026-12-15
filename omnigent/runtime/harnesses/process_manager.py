@@ -46,7 +46,11 @@ from omnigent.inner import _proc
 from omnigent.inner._subprocess_lifecycle import await_cleanup_task, close_subprocess_transport
 from omnigent.inner.agent_env import strip_desktop_session_env
 from omnigent.native.owner_claim import owner_is_gone, read_owner_claim, write_owner_claim
-from omnigent.native.permission_modes import CLAUDE_PREAPPROVED_MODES, claude_sdk_permission_mode
+from omnigent.native.permission_modes import (
+    CLAUDE_PREAPPROVED_MODES,
+    GENIE_PERMISSION_MODE_ENV,
+    claude_sdk_permission_mode,
+)
 from omnigent.runner.identity import strip_runner_auth_secrets
 from omnigent.runtime.harnesses import _HARNESS_MODULES
 from omnigent.runtime.harnesses._harness_zygote_client import (
@@ -531,7 +535,7 @@ def _permission_mode_env_key(harness: str) -> str | None:
 
     :param harness: Canonical harness name, e.g. ``"genie"``.
     """
-    return "HARNESS_GENIE_PERMISSION_MODE" if harness == "genie" else None
+    return GENIE_PERMISSION_MODE_ENV if harness == "genie" else None
 
 
 def _model_env_key(harness: str) -> str:
