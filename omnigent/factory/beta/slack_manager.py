@@ -697,8 +697,8 @@ def retire_manager(
 ) -> RetirementAction:
     """Return the retirement audit outcome; keep owner edits as conflicts.
 
-    :param history_to_scheduler: Leave the run history past one page to the scheduler's
-        deleted-task purge, with grant cleanup and its outcome unchanged.
+    :param history_to_scheduler: A started scheduler's deleted-task purge takes the run
+        history past one page; otherwise it is drained inline. Grant cleanup is unchanged.
     """
     try:
         return stop_manager(

@@ -1,4 +1,6 @@
 import { createComment, type Comment } from "./useComments";
+import { githubReadBudgetEnabled } from "@/lib/capabilities";
+import { SELECTED_PULL_REQUEST_BUDGET_POLL_MS, pacedPollInterval } from "@/lib/pullRequestPolling";
 import { requestLocalReviewContext } from "@/lib/localReviewContext";
 import { createStoredChoicePreference } from "@/lib/storedChoicePreference";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
@@ -749,8 +751,22 @@ function pullRequestInfoQueryOptions(
       ? (query) => {
           const info = query.state.data;
           if (options.poll === "linked") return computeLinkedPullRequestPollInterval(info);
-          if (options.poll === "list") return computePullRequestPollInterval(info, true);
-          return info?.tracking_available ? 10_000 : computePullRequestPollInterval(info);
+          const budget = githubReadBudgetEnabled();
+          const tracking = options.poll === true && info?.tracking_available === true;
+          const interval =
+            options.poll === "list"
+              ? computePullRequestPollInterval(info, true)
+              : tracking
+                ? budget
+                  ? SELECTED_PULL_REQUEST_BUDGET_POLL_MS
+                  : 10_000
+                : computePullRequestPollInterval(info);
+          // With the read budget on, the panel's polls pause in an unfocused window, and the
+          // open PR's 30 s tracking read slows in an idle one, as on the new page. A stopped
+          // poll stays stopped: the pacer's retry of an unanswered read isn't pacing.
+          return budget && interval !== false
+            ? pacedPollInterval(query, interval, null, { idlePaced: tracking })
+            : interval;
         }
       : false,
     refetchIntervalInBackground: false,
