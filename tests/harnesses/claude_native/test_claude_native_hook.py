@@ -1745,14 +1745,12 @@ def test_permission_request_hook_never_re_posts_a_rate_limited_question_early(
     """
     A question whose held poll was lost is never re-sent before the limit allows.
 
-    The limit's Retry-After is honored up to the 60 s interactive cap. Not even to
-    claim a stored answer as its answer window ends: once the limit's Retry-After
-    outlasts the window, the hook moves the question to chat instead.
+    Not even to claim a stored answer as its answer window ends: once the limit's
+    Retry-After outlasts the window, the hook moves the question to chat instead.
     """
     held = claude_native_hook._PERMISSION_HELD_POLL_FLOOR_S + 1.0
     window_s = PRE_RESOLVED_ELICITATION_TTL_S - claude_native_hook._QUESTION_ANSWER_WINDOW_MARGIN_S
-    cap_s = claude_native_hook._PERMISSION_MAX_RETRY_AFTER_S
-    # Longer than the cap, so each wait is the cap, until the hint outlasts the window.
+    # Three refusals fit the window; a fourth would have to go out early.
     retry_after_s = round(window_s * 0.4)
     client = _run_scripted_permission_hook(
         tmp_path,
@@ -1764,11 +1762,8 @@ def test_permission_request_hook_never_re_posts_a_rate_limited_question_early(
     _assert_chat_fallback(capsys.readouterr().out)
     refused = client.calls[1:]
     gaps = [later - earlier for earlier, later in itertools.pairwise(refused)]
-    assert retry_after_s > cap_s
-    assert len(refused) >= 3 and all(cap_s <= gap <= cap_s * 1.2 for gap in gaps), refused
+    assert len(refused) == 3 and all(gap >= retry_after_s for gap in gaps), refused
     assert refused[-1] < held + window_s
-    # The last refusal's hint outlasted the window, so the question went to chat.
-    assert refused[-1] + retry_after_s > held + window_s
 
 
 def test_permission_request_hook_answers_a_question_before_claudes_hook_timeout(
@@ -3755,14 +3750,14 @@ def test_reattach_waits_out_a_rate_limit_and_re_posts_the_same_elicitation(
     assert len({body["_omnigent_elicitation_id"] for body in client.bodies}) == 1
 
 
-@pytest.mark.parametrize("kind", ["429:600", "5xx:600", "5xx:3600"])
-def test_reattach_caps_a_huge_retry_after_at_the_interactive_cap(
+@pytest.mark.parametrize("kind", ["5xx:600", "5xx:3600"])
+def test_reattach_caps_a_huge_503_retry_after_at_the_interactive_cap(
     monkeypatch: pytest.MonkeyPatch, kind: str
 ) -> None:
-    """A Retry-After far past the 60 s interactive cap holds the prompt at most the cap.
+    """A 503 Retry-After far past the 60 s interactive cap holds the prompt at most the cap.
 
-    Policy caps an interactive call's hint at 60 s (plus up to 20% spread) even
-    though the human-answer window is a day long.
+    Policy caps an interactive call's 5xx hint at 60 s (plus up to 20% spread) even
+    though the human-answer window is a day long. A 429's hint is honored in full.
     """
     client = _scripted_client(
         script=[(kind, 0.0), (kind, 0.0), ("ok", 0.0)],
