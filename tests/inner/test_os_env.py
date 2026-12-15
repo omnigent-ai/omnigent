@@ -810,6 +810,11 @@ def test_git_reads_preserve_filters_inside_the_session_sandbox(
         )
         assert not (workspace / "fsmonitor-ran").exists()
         assert (repo / ".git/index").read_bytes() == index
+        (repo / "added").write_text("new\n")
+        listed = os_env.run_git(["ls-files", "--others", "--exclude-standard"], repo, 5)
+        assert listed.returncode == 0 and listed.stdout == b"added\n", listed.stderr
+        assert not (workspace / "fsmonitor-ran").exists()
+        assert (repo / ".git/index").read_bytes() == index
         (repo / "file").write_text("different\n")
         assert (
             os_env.run_git(["diff", "--numstat", "HEAD", "--", "file"], repo, 5).stdout
@@ -876,6 +881,37 @@ def test_git_read_timeout_survives_helper_transport(
             os_env.run_git(["config", "core.worktree", "/outside"], tmp_path, 1)
     finally:
         os_env.close()
+
+
+@pytest.mark.parametrize(
+    "subcommand",
+    [
+        "config",
+        "update-index",
+        "add",
+        "rm",
+        "checkout",
+        "reset",
+        "clean",
+        "commit",
+        "fetch",
+        "gc",
+        "worktree",
+        "rev-parse",
+        "-c",
+        "--git-dir=/outside",
+    ],
+)
+def test_git_reads_reject_every_other_subcommand(tmp_path: Path, subcommand: str) -> None:
+    """Only the read-only status, diff, show and ls-files reach git through the helper."""
+    result = _handle_helper_request(
+        request={"op": "git", "argv": [subcommand], "cwd": str(tmp_path), "timeout": 1},
+        cwd=tmp_path,
+        shell_path="/bin/sh",
+        sandbox=_inactive_policy(),
+    )
+
+    assert result == {"error": "Invalid Git read request"}
 
 
 def test_git_read_deadline_includes_waiting_for_the_helper(tmp_path: Path) -> None:

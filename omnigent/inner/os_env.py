@@ -1650,7 +1650,8 @@ def _handle_helper_request(
             not isinstance(args, list)
             or not args
             or not all(isinstance(arg, str) for arg in args)
-            or args[0] not in {"status", "diff", "show"}
+            # Read-only subcommands the changed-files view needs; all run with fsmonitor off.
+            or args[0] not in {"status", "diff", "show", "ls-files"}
             or not isinstance(target, str)
             or not isinstance(timeout, (int, float))
             or timeout <= 0
