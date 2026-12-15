@@ -358,7 +358,10 @@ from omnigent.server.schemas import (
     SupersessionReason,
     ToolOutputDeltaEvent,
 )
-from omnigent.server.session_instructions import with_session_instructions
+from omnigent.server.session_instructions import (
+    current_session_skills,
+    with_session_instructions,
+)
 from omnigent.server.session_metadata_logging import harness_attributes
 from omnigent.server.session_provenance import with_execution_source
 from omnigent.server.startup_inputs import ManagedStartupInputs, StartupInputContext
@@ -9473,6 +9476,7 @@ async def _resolve_skill_meta_text_via_runner(
     runner_client: httpx.AsyncClient,
     *,
     legacy_name: str | None = None,
+    session_skills: list[str] | None = None,
 ) -> str:
     """
     Resolve a skill's hidden ``<skill>`` meta text on the bound runner.
@@ -9494,6 +9498,9 @@ async def _resolve_skill_meta_text_via_runner(
         for directory ``review``. Retried once when the runner rejects
         ``skill_name`` but lists this name, as runners from before
         directory-name invocation do.
+    :param session_skills: The skills a feature offers this session alone right
+        now, e.g. ``["setup-project"]``, which the runner saves before resolving.
+        ``None`` leaves the runner's saved offer as it is.
     :returns: The hidden ``<skill>`` meta text for a single
         ``input_text`` block.
     :raises OmnigentError: If the skill is not exposed for the session
@@ -9503,7 +9510,8 @@ async def _resolve_skill_meta_text_via_runner(
     try:
         resp = await runner_client.post(
             f"/v1/sessions/{session_id}/skills/resolve",
-            json={"name": skill_name, "arguments": arguments},
+            json={"name": skill_name, "arguments": arguments}
+            | ({} if session_skills is None else {"session_skills": session_skills}),
             timeout=10.0,
         )
     except (httpx.HTTPError, ConnectionError) as exc:
@@ -9609,12 +9617,20 @@ async def _dispatch_skill_slash_command_to_runner(
     import uuid
 
     skill_name, arguments = _parse_skill_slash_command(body)
+    from omnigent.spec.skill_sources import SESSION_FRAMEWORK_SKILLS
+
     meta_text = await _resolve_skill_meta_text_via_runner(
         session_id,
         skill_name,
         arguments,
         runner_client,
         legacy_name=(legacy_skill_names or {}).get(skill_name),
+        # The menu offers these live, so their invocation carries the same live offer.
+        session_skills=(
+            sorted(await asyncio.to_thread(current_session_skills, conv))
+            if skill_name in SESSION_FRAMEWORK_SKILLS
+            else None
+        ),
     )
     if startup_input is not None and not await startup_input.claim(
         conversation_store, session_id, conversation=conv
