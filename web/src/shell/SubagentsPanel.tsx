@@ -512,10 +512,9 @@ function SubagentRow({
   // De-emphasize settled rows (done/idle) so working/failed agents dominate
   // — but never the row the user is currently viewing.
   const dim = !isActive && SETTLED_STATE[status.activity];
-  // This child's own sub-agents, rendered as the next tree level.
-  // Disabled (null id) at the depth cap; below it, requested only for a
-  // row the tree listing shows with sub-agents, not once per row.
-  // Where that listing can't say, a row asks once it nears the viewport.
+  // This child's own sub-agents, the next tree level: off at the depth cap,
+  // and requested only when the tree listing shows the row has some, or, when
+  // that listing can't say, once the row nears the viewport.
   const rowRef = useRef<HTMLLIElement>(null);
   const nearViewport = useHasBeenNearViewport(rowRef);
   const { children: grandchildren } = useChildSessions(

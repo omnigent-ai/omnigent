@@ -124,26 +124,27 @@ describe("useChildSessions", () => {
 });
 
 describe("a child list held for a tree row without sub-agents", () => {
-  it("is not requested until its first sub-agent is pushed, then stays live", async () => {
-    // WHY: a tree view asking every row for its children sent one request per
-    // row; a row without sub-agents now waits for the push that names one.
-    vi.mocked(authenticatedFetch).mockImplementation(
-      async () => new Response(JSON.stringify({ data: [{ id: "conv_child", busy: false }] })),
-    );
+  const oneChild = async () =>
+    new Response(JSON.stringify({ data: [{ id: "conv_child", busy: false }] }));
+  const held = (client: QueryClient) =>
+    renderHook(() => useChildSessions("conv_parent", undefined, { fetchWhenEmpty: false }), {
+      wrapper: ({ children }: PropsWithChildren) => (
+        <QueryClientProvider client={client}>{children}</QueryClientProvider>
+      ),
+    });
+
+  it("is not requested until a push names its first sub-agent, then stays live", async () => {
+    vi.mocked(authenticatedFetch).mockImplementation(oneChild);
     const client = new QueryClient();
-    const { result } = renderHook(
-      () => useChildSessions("conv_parent", undefined, { fetchWhenEmpty: false }),
-      {
-        wrapper: ({ children }: PropsWithChildren) => (
-          <QueryClientProvider client={client}>{children}</QueryClientProvider>
-        ),
-      },
-    );
-    // A push for a list no row holds marks it stale without requesting it.
+    const { result, rerender } = held(client);
+    // A push for a list no row holds requests nothing.
     act(() => refreshChildSessions(client, "conv_elsewhere"));
     await act(async () => {});
-    expect(result.current.children).toEqual([]);
     expect(authenticatedFetch).not.toHaveBeenCalled();
+    // Tree views compare lists by identity, so a list without rows keeps one.
+    const empty = result.current.children;
+    rerender();
+    expect(result.current.children).toBe(empty);
 
     act(() => refreshChildSessions(client, "conv_parent"));
     await waitFor(() => expect(result.current.children.map((c) => c.id)).toEqual(["conv_child"]));
@@ -152,6 +153,18 @@ describe("a child list held for a tree row without sub-agents", () => {
     // With a row in it, the list refetches on a later push like any other.
     act(() => refreshChildSessions(client, "conv_parent"));
     await waitFor(() => expect(authenticatedFetch).toHaveBeenCalledTimes(2));
+  });
+
+  it("is requested on mount when the push arrived before its row was drawn", async () => {
+    // A sub-agent can spawn its own before the list that adds its row has loaded.
+    vi.mocked(authenticatedFetch).mockImplementation(oneChild);
+    const client = new QueryClient();
+    refreshChildSessions(client, "conv_parent");
+    expect(authenticatedFetch).not.toHaveBeenCalled();
+
+    const { result } = held(client);
+
+    await waitFor(() => expect(result.current.children.map((c) => c.id)).toEqual(["conv_child"]));
   });
 });
 

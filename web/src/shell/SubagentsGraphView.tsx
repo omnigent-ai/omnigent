@@ -115,10 +115,9 @@ function ChildCollector({
   onCollected: (parentId: string, children: ChildSessionInfo[]) => void;
 }) {
   // Requested only for a node the tree listing shows with sub-agents, not once per node.
-  // shortcut: a node an incomplete listing leaves out shows no sub-agents here, unlike a
-  // list row; probe nodes on screen if graphs of over a thousand sub-agents need them.
+  // An incomplete listing can't say, so every node asks, as there is no viewport to follow.
   const { children } = useChildSessions(depth < MAX_TREE_DEPTH ? parentId : null, treePollMs(), {
-    fetchWhenEmpty: subAgentParents.ids.has(parentId),
+    fetchWhenEmpty: subAgentParents.incomplete || subAgentParents.ids.has(parentId),
   });
 
   useEffect(() => {

@@ -42,11 +42,32 @@ vi.mock("@/hooks/useSessionDescendants", async (importOriginal) => ({
   useSubAgentParents: vi.fn(),
 }));
 
-// Whether a row has come near the viewport; tests set what it returns.
-const nearViewport = vi.hoisted(() => ({ current: false }));
-vi.mock("@/lib/pullRequestReferences/nearViewport", () => ({
-  useHasBeenNearViewport: () => nearViewport.current,
-}));
+// The page shares one viewport observer, built on first use, so a controllable one is
+// installed before any row mounts. Nothing is near the viewport until a test says so.
+const viewport = vi.hoisted(() => {
+  const observers = new Set<IntersectionObserverCallback>();
+  class Viewport {
+    constructor(callback: IntersectionObserverCallback) {
+      observers.add(callback);
+    }
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+    takeRecords() {
+      return [];
+    }
+    root = null;
+    rootMargin = "";
+    thresholds = [];
+  }
+  globalThis.IntersectionObserver = Viewport as unknown as typeof IntersectionObserver;
+  return {
+    near(target: Element) {
+      const entry = { target, isIntersecting: true } as IntersectionObserverEntry;
+      for (const observer of observers) observer([entry], {} as IntersectionObserver);
+    },
+  };
+});
 
 // The panel reads costs through this hook; tests set what it returns.
 const agentCosts = vi.hoisted(() => ({ current: undefined as AgentCosts | undefined }));
@@ -170,7 +191,6 @@ beforeEach(() => {
   useChildSessionsMock.mockReset();
   useSubAgentParentsMock.mockReset();
   useSubAgentParentsMock.mockReturnValue({ ids: new Set(), incomplete: false });
-  nearViewport.current = false;
   useSessionMock.mockReset();
   // Default: parent's status is idle. Tests override per-case.
   useSessionMock.mockReturnValue({
@@ -822,39 +842,88 @@ describe("SubagentsPanel", () => {
     expect(useChildSessionsMock).not.toHaveBeenCalledWith("conv_root", expect.any(Number));
   });
 
-  it("requests a row's sub-agents only when the tree listing shows it has some", () => {
-    // WHY: a request per row made opening a parent of thousands of sub-agents
-    // send thousands of requests, nearly all for rows with none.
-    useSubAgentParentsMock.mockReturnValue({ ids: new Set(["c2"]), incomplete: false });
-    mockChildTree({ conv_root: [childInfo({ id: "c1" }), childInfo({ id: "c2" })] });
-    // On screen, but the listing is complete: c1 is known to have none.
-    nearViewport.current = true;
+  /**
+   * The panel on the real hooks against a fake server holding `tree` (each session's
+   * sub-agents). `listing` answers the tree listing: every descendant with its depth and
+   * parent, or an HTTP status that fails it.
+   */
+  async function renderOnServer(tree: Record<string, string[]>, listing: "tree" | number) {
+    const actual = await vi.importActual<typeof UseChildSessionsModule>("@/hooks/useChildSessions");
+    useChildSessionsMock.mockImplementation(actual.useChildSessions);
+    const descendants = await vi.importActual<typeof UseSessionDescendantsModule>(
+      "@/hooks/useSessionDescendants",
+    );
+    useSubAgentParentsMock.mockImplementation(descendants.useSubAgentParents);
+    const requested: string[] = [];
+    vi.stubGlobal("fetch", async (url: string) => {
+      requested.push(url);
+      const sessionId = url.split("/")[3];
+      const rows = (parentId: string, depth: number): object[] =>
+        (tree[parentId] ?? []).flatMap((id) => [
+          { id, busy: false, depth, parent_session_id: parentId },
+          ...rows(id, depth + 1),
+        ]);
+      if (!url.includes("descendants=true")) {
+        const data = (tree[sessionId] ?? []).map((id) => ({ id, busy: false }));
+        return new Response(JSON.stringify({ object: "list", data }));
+      }
+      if (listing !== "tree") return new Response("{}", { status: listing });
+      // Breadth-first, as the server lists a tree.
+      const data = rows(sessionId, 1).sort((a, b) => (a as Row).depth - (b as Row).depth);
+      return new Response(JSON.stringify({ object: "list", data }));
+    });
+    const view = render(
+      <QueryClientProvider client={new QueryClient()}>
+        <MemoryRouter>
+          <SubagentsPanel conversationId="conv_root" rootSessionId="conv_root" />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    return { ...view, requested };
+  }
+  interface Row {
+    depth: number;
+  }
+  const C1_LIST = "/v1/sessions/c1/child_sessions";
 
-    renderPanel({ rootSessionId: "conv_root" });
+  it("draws nested sub-agents from one tree listing, without asking the rows that have none", async () => {
+    // A request per row made a parent of thousands of sub-agents send thousands
+    // of requests on open, nearly all for rows with none.
+    try {
+      const { container, requested } = await renderOnServer(
+        { conv_root: ["c1", "c2"], c2: ["g1"] },
+        "tree",
+      );
 
-    expect(useSubAgentParentsMock).toHaveBeenCalledWith("conv_root");
-    expect(useChildSessionsMock).toHaveBeenCalledWith("c1", undefined, { fetchWhenEmpty: false });
-    expect(useChildSessionsMock).toHaveBeenCalledWith("c2", undefined, { fetchWhenEmpty: true });
+      await waitFor(() => childRow(container, "g1"));
+      expect(requested.filter((url) => url.includes("descendants=true"))).toHaveLength(1);
+      expect(requested).not.toContain(C1_LIST);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
-  it.each([false, true])(
-    "asks a row the tree listing left out only once it nears the viewport (near: %s)",
-    (near) => {
-      // WHY: a tree too large for one listing must not fall back to a request
-      // per row, nor hide the sub-agents of the rows a person scrolls to.
-      useSubAgentParentsMock.mockReturnValue({ ids: new Set(), incomplete: true });
-      mockChildTree({ conv_root: [childInfo({ id: "c1" })] });
-      nearViewport.current = near;
+  it("asks a row a failed tree listing left out once the row nears the viewport", async () => {
+    // Without the listing, neither a request per row nor hiding the sub-agents of
+    // the rows a person scrolls to is acceptable.
+    try {
+      const { container, requested } = await renderOnServer({ conv_root: ["c1"], c1: ["g1"] }, 500);
+      await waitFor(() => childRow(container, "c1"));
+      await waitFor(() => expect(requested.join(" ")).toContain("descendants=true"));
+      await act(async () => {});
+      expect(requested).not.toContain(C1_LIST);
 
-      renderPanel({ rootSessionId: "conv_root" });
+      act(() => viewport.near(childRow(container, "c1").closest("li") as HTMLElement));
 
-      expect(useChildSessionsMock).toHaveBeenCalledWith("c1", undefined, { fetchWhenEmpty: near });
-    },
-  );
+      await waitFor(() => childRow(container, "g1"));
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 
   it("polls every child list at a host-supplied interval", async () => {
     // A host value is the only way the tree polls, so its next poll shows a
-    // grandchild whose push was missed.
+    // sub-agent spawned since, under a row that had none, whose push was missed.
     vi.useFakeTimers({ shouldAdvanceTime: true });
     setOmnigentHostConfig({ pollIntervals: { childSessions: 30 } });
     const actual = await vi.importActual<typeof UseChildSessionsModule>("@/hooks/useChildSessions");
@@ -865,10 +934,8 @@ describe("SubagentsPanel", () => {
     useSubAgentParentsMock.mockImplementation(tree.useSubAgentParents);
     const client = new QueryClient();
     client.setQueryData(childSessionsQueryKey("conv_root"), [childInfo({ id: "c1" })]);
-    client.setQueryData(childSessionsQueryKey("c1"), []);
-    client.setQueryData(childSessionsQueryKey("g1"), []);
-    // Each list's next poll answers with the server's current children.
-    const lists: Record<string, string[]> = { conv_root: ["c1"], c1: ["g1"] };
+    // Each read answers with the server's current children.
+    const lists: Record<string, string[]> = { conv_root: ["c1"] };
     vi.stubGlobal("fetch", async (url: string) => {
       const data = (lists[url.split("/")[3]] ?? []).map((id) => ({ id, busy: false }));
       return new Response(JSON.stringify({ object: "list", data }));
@@ -884,7 +951,10 @@ describe("SubagentsPanel", () => {
       await waitFor(() => childRow(container, "c1"));
       expect(useChildSessionsMock).toHaveBeenCalledWith("conv_root", 30_000);
       expect(useChildSessionsMock).not.toHaveBeenCalledWith("conv_root");
+      await act(async () => vi.advanceTimersByTimeAsync(1_000));
+      expect(container.querySelector('[data-child-session-id="g1"]')).toBeNull();
 
+      lists.c1 = ["g1"];
       await act(async () => vi.advanceTimersByTimeAsync(30_000));
       await waitFor(() => childRow(container, "g1"));
     } finally {

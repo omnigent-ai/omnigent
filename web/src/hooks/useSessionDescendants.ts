@@ -232,7 +232,7 @@ async function listSessionDescendants(
  * @param rootId - The viewed session, e.g. `"conv_root"`; `null` disables the query.
  * @param options.enabled - False skips the request, such as while the list is off screen.
  * @param options.pollMs - Refetch interval in milliseconds, paused while the tab is hidden.
- * @param options.refetchOnMount - `"always"` reads the tree again each time the caller mounts.
+ * @param options.origin - What reads the tree, named when a read fails.
  */
 export function useSessionDescendants(
   rootId: string | null,
@@ -240,12 +240,10 @@ export function useSessionDescendants(
     enabled = true,
     pollMs,
     origin = "list",
-    refetchOnMount = true,
   }: {
     enabled?: boolean;
     pollMs?: number | null;
-    origin?: "list" | "open" | "composer";
-    refetchOnMount?: boolean | "always";
+    origin?: "list" | "open" | "composer" | "panel";
   } = {},
 ) {
   const sessionId = isTempConvId(rootId) ? null : rootId;
@@ -277,7 +275,6 @@ export function useSessionDescendants(
     enabled: sessionId !== null && enabled,
     staleTime: 30_000,
     retry: false,
-    refetchOnMount,
     refetchInterval: pollMs ?? false,
   });
 }
@@ -292,16 +289,15 @@ export interface SubAgentParents {
 
 /**
  * The rows of a session's tree that have sub-agents of their own, from one tree listing, so a
- * tree view requests a row's children only when it has some instead of once per row. Read on
- * each mount: a sub-agent spawned under a row while no tree view was open is otherwise unknown
- * to the row. Polls at the host's tree interval, when one is set.
+ * tree view requests a row's children only when it has some instead of once per row. Polls at
+ * the host's tree interval, when one is set.
  *
  * @param rootId - Root of the tree, e.g. `"conv_root"`; `null` disables the listing.
  */
 export function useSubAgentParents(rootId: string | null): SubAgentParents {
   const { data, isError } = useSessionDescendants(rootId, {
-    refetchOnMount: "always",
     pollMs: treePollMs(),
+    origin: "panel",
   });
   return useMemo(
     () => ({

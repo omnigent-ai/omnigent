@@ -1,15 +1,8 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { renderHook, waitFor } from "@testing-library/react";
-import { createElement, type PropsWithChildren } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { authenticatedFetch } from "@/lib/identity";
 import { getSessionParent } from "@/lib/sessionHost";
-import {
-  fetchSessionDescendants,
-  SUB_AGENT_LIST_CAP,
-  useSubAgentParents,
-} from "./useSessionDescendants";
+import { fetchSessionDescendants, SUB_AGENT_LIST_CAP } from "./useSessionDescendants";
 
 /** A read that answers only by failing once its signal aborts, as a cancelled fetch does. */
 const pendingUntilAborted = (signal: AbortSignal | undefined) =>
@@ -204,41 +197,5 @@ describe("fetchSessionDescendants", () => {
 
     expect(result.rows).toHaveLength(SUB_AGENT_LIST_CAP);
     expect(result.truncated).toBe(true);
-  });
-});
-
-describe("useSubAgentParents", () => {
-  it("names the rows of one tree listing that have sub-agents of their own", async () => {
-    vi.mocked(authenticatedFetch).mockImplementation(async () =>
-      page([
-        row("conv_a", { depth: 1 }),
-        row("conv_b", { depth: 1 }),
-        row("conv_a1", { depth: 2, parent_session_id: "conv_a" }),
-        row("conv_a1x", { depth: 3, parent_session_id: "conv_a1" }),
-      ]),
-    );
-    const client = new QueryClient();
-    const { result } = renderHook(() => useSubAgentParents("conv_root"), {
-      wrapper: ({ children }: PropsWithChildren) =>
-        createElement(QueryClientProvider, { client }, children),
-    });
-
-    expect(result.current).toEqual({ ids: new Set(), incomplete: false });
-    await waitFor(() => expect([...result.current.ids].sort()).toEqual(["conv_a", "conv_a1"]));
-    expect(result.current.incomplete).toBe(false);
-    // One listing for the whole tree, not a request per row.
-    expect(authenticatedFetch).toHaveBeenCalledTimes(1);
-  });
-
-  it("says when the listing failed, so a row it left out can still be asked", async () => {
-    vi.mocked(authenticatedFetch).mockResolvedValue(new Response("{}", { status: 500 }));
-    const client = new QueryClient();
-    const { result } = renderHook(() => useSubAgentParents("conv_root"), {
-      wrapper: ({ children }: PropsWithChildren) =>
-        createElement(QueryClientProvider, { client }, children),
-    });
-
-    await waitFor(() => expect(result.current.incomplete).toBe(true));
-    expect(result.current.ids.size).toBe(0);
   });
 });

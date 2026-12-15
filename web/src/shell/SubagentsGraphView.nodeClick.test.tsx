@@ -177,6 +177,64 @@ describe("SubagentsGraphView node clicks", () => {
     expect([costOf("conv_root"), costOf("conv_child")]).toEqual(["$2.00", null]);
   });
 
+  /** The graph on the real child hook: `lists` is each session's children on the fake server. */
+  function renderOnServer(lists: Record<string, string[]>, incomplete: boolean) {
+    childSessions.real = true;
+    const client = new QueryClient();
+    client.setQueryData(childSessionsQueryKey("conv_root"), [{ ...child, id: "c1" }]);
+    const requested: string[] = [];
+    vi.stubGlobal("fetch", async (url: string) => {
+      requested.push(url);
+      const data = (lists[url.split("/")[3]] ?? []).map((id) => ({ id, busy: false }));
+      return new Response(JSON.stringify({ object: "list", data }));
+    });
+    render(
+      <QueryClientProvider client={client}>
+        <MemoryRouter>
+          <SubagentsGraphView
+            conversationId="conv_root"
+            rootSessionId="conv_root"
+            subAgentParents={{ ids: new Set(), incomplete }}
+          />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    return requested;
+  }
+
+  it("settles on a node whose child list was never requested", async () => {
+    // A list without rows must keep one identity, or the collectors re-render without end.
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const requested = renderOnServer({ c1: ["g1"] }, false);
+      await screen.findByRole("button", { name: "c1" });
+      await act(async () => {
+        await new Promise((resolve) => {
+          setTimeout(resolve, 50);
+        });
+      });
+
+      expect(errors.mock.calls.flat().join(" ")).not.toContain("Maximum update depth");
+      expect(requested).toEqual([]);
+      expect(screen.queryByRole("button", { name: "g1" })).toBeNull();
+    } finally {
+      errors.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("asks every node for its sub-agents when the tree listing is incomplete", async () => {
+    // A failed or capped listing can't say which nodes have sub-agents, and the
+    // graph has no viewport to follow, so it must not draw them as missing.
+    try {
+      renderOnServer({ c1: ["g1"] }, true);
+
+      expect(await screen.findByRole("button", { name: "g1" })).toBeTruthy();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("polls each descendant list at a host-supplied interval", async () => {
     // The graph replaces the list rows, so the lists of nodes with sub-agents
     // must poll, or a grandchild whose push was missed never appears.

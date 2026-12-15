@@ -10,7 +10,7 @@ export type SubAgentReadStage = "descendants" | "member_pull_requests";
  * PR opened in its own place whose sub-agent links the cache hadn't answered for; `composer`, the
  * composer's PR chip, counting the sub-agents' PRs while the list is closed.
  */
-export type SubAgentReadTrigger = "initial" | "refresh" | "open" | "composer";
+export type SubAgentReadTrigger = "initial" | "refresh" | "open" | "composer" | "panel";
 
 /** The closed failure categories. `http` means the server answered with a status. */
 export type SubAgentReadReason = "http" | "network" | "invalid_response" | "other";
