@@ -4195,12 +4195,40 @@ def test_a_republish_without_read_ends_the_old_sockets(
 
 
 def test_a_resubscribe_to_a_revision_a_readable_republish_replaced_waits_for_the_new_one(
-    stores: SimpleNamespace, tmp_path: Path
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # R2 still grants data.read. The old socket is closed by the publication; a page that
-    # resubscribes before it loads R2 names R1 and is told R1 was replaced (4412), which the
-    # client does not take as a refusal for good; once it names R2, it gets its snapshot.
-    with _one_loop_client(stores, tmp_path, features="spaces,space_owner_cache") as client:
+    # resubscribes before it loads R2 names R1 and is told R1 was replaced (4412, naming R1),
+    # which the client does not take as a refusal for good; once it names R2, it gets its
+    # snapshot. A socket that names R1 and then R2 before R1's refusal is decided is answered
+    # for R2, not closed: the later subscribe replaced the first. The provider does not attest,
+    # so the publication is read from storage, where R1's check is held.
+    from starlette.websockets import WebSocket
+
+    armed, holding, release, applied = (threading.Event() for _ in range(4))
+    real_open = io.open
+    original_receive = WebSocket.receive
+    later: dict[str, str] = {}
+
+    def held_publication_read(file: Any, *args: Any, **keywords: Any) -> Any:
+        if armed.is_set() and "/state/publication/" in os.fspath(file) and not holding.is_set():
+            holding.set()  # R1's check, under way
+            release.wait(10)
+        return real_open(file, *args, **keywords)
+
+    async def acknowledged_receive(self: WebSocket) -> Any:
+        # The reader applies a frame before its next await, so a callback scheduled now runs
+        # once the later subscription is in place.
+        message = await original_receive(self)
+        if later and later["revision"] in (message.get("text") or ""):
+            asyncio.get_running_loop().call_soon(applied.set)
+        return message
+
+    monkeypatch.setattr(io, "open", held_publication_read)
+    monkeypatch.setattr(WebSocket, "receive", acknowledged_receive)
+    with _one_loop_client(
+        stores, tmp_path, features="spaces,space_owner_cache", single_process=False
+    ) as client:
         r1 = _published_sync(client)
         record = _create(client, r1, "Ship", "c1")
         with client.websocket_connect(_socket_path(r1), headers=_as(ALICE)) as socket:
@@ -4235,9 +4263,23 @@ def test_a_resubscribe_to_a_revision_a_readable_republish_replaced_waits_for_the
             current.send_json(_subscribe(r2))
             snapshot = current.receive_json()
 
+        later["revision"] = r2["published_revision"]
+        with client.websocket_connect(_socket_path(r2), headers=_as(ALICE)) as both:
+            armed.set()
+            both.send_json(_subscribe(r1))
+            try:
+                assert holding.wait(10)
+                both.send_json(_subscribe(r2))
+                assert applied.wait(10)
+            finally:
+                release.set()
+            answered = both.receive_json()
+
     assert closed.value.code == 4409
-    assert stale.value.code == 4412
-    assert snapshot["collections"]["cards"] == [{"id": record["id"], "version": record["version"]}]
+    assert (stale.value.code, stale.value.reason) == (4412, r1["published_revision"])
+    expected = [{"id": record["id"], "version": record["version"]}]
+    assert snapshot["collections"]["cards"] == expected
+    assert answered["type"] == "snapshot" and answered["collections"]["cards"] == expected
 
 
 def test_an_agent_connection_is_refused_while_the_owner_s_own_socket_works(
@@ -4328,6 +4370,28 @@ async def test_encoding_a_frame_of_the_admitted_size_leaves_the_event_loop_runni
 
     # The loop ticked all through the encode: no stall close to its whole length.
     assert min(shares) < 0.5, shares
+
+
+@pytest.mark.parametrize(
+    ("environment", "expected"),
+    [(None, 1024), ("2", 2), ("4096", 4096), ("4097", None), ("0", None), ("many", None)],
+)
+def test_the_per_space_socket_bound_is_an_integer_up_to_its_limit(
+    monkeypatch: pytest.MonkeyPatch, environment: str | None, expected: int | None
+) -> None:
+    # A revoke's re-check visits up to the bound's number of viewers, so it cannot be set past
+    # a fixed limit; a bad value stops the router from being built.
+    from omnigent.server.spaces import SPACE_MAX_SOCKETS_PER_SPACE_ENV, _max_subscribers_per_space
+
+    if environment is None:
+        monkeypatch.delenv(SPACE_MAX_SOCKETS_PER_SPACE_ENV, raising=False)
+    else:
+        monkeypatch.setenv(SPACE_MAX_SOCKETS_PER_SPACE_ENV, environment)
+    if expected is None:
+        with pytest.raises(ValueError):
+            _max_subscribers_per_space(None)
+    else:
+        assert _max_subscribers_per_space(None) == expected
 
 
 @pytest.mark.parametrize(
@@ -4453,10 +4517,16 @@ def test_a_socket_being_denied_pins_no_stream_capacity(
                     release.set()
                 pending.receive_json()
         assert denied.value.code == 4404
-        # The refused socket left the one slot free.
+        # The refused socket left the one slot free; once it is taken, the configured bound
+        # refuses another authorized socket with 4429.
         with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as owner:
             owner.send_json(_subscribe(space))
             assert owner.receive_json()["type"] == "snapshot"
+            with pytest.raises(WebSocketDisconnect) as over_the_bound:
+                with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as extra:
+                    extra.send_json(_subscribe(space))
+                    extra.receive_json()
+            assert over_the_bound.value.code == 4429
 
         # A denied subscribe for a space the account cannot reach is refused the same way.
         with pytest.raises(WebSocketDisconnect) as refused:
@@ -4949,27 +5019,6 @@ def test_a_socket_closes_with_4409_at_its_lifetime_bound(
                 socket.receive_json()
 
     assert closed.value.code == 4409
-
-
-def test_the_per_space_socket_bound_is_configurable_and_closes_with_4429(
-    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("OMNIGENT_SPACES_MAX_SOCKETS_PER_SPACE", "2")
-    with _one_loop_client(stores, tmp_path, features="spaces,space_owner_cache") as client:
-        space = _published_sync(client)
-        with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as first:
-            first.send_json(_subscribe(space))
-            assert first.receive_json()["type"] == "snapshot"
-            with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as second:
-                second.send_json(_subscribe(space))
-                assert second.receive_json()["type"] == "snapshot"
-                with pytest.raises(WebSocketDisconnect) as refused:
-                    with client.websocket_connect(
-                        _socket_path(space), headers=_as(ALICE)
-                    ) as third:
-                        third.send_json(_subscribe(space))
-                        third.receive_json()
-                assert refused.value.code == 4429
 
 
 @pytest.mark.parametrize("ending", ["completes", "refused-by-its-fence"])

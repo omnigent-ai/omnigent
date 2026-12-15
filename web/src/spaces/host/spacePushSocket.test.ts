@@ -20,7 +20,7 @@ const KEY_B = "fedcba9876543210fedcba9876543210";
 class FakeSocket implements SpacePushSocket {
   onopen: ((event: unknown) => void) | null = null;
   onmessage: ((event: { data: unknown }) => void) | null = null;
-  onclose: ((event: { code: number }) => void) | null = null;
+  onclose: ((event: { code: number; reason?: string }) => void) | null = null;
   onerror: ((event: unknown) => void) | null = null;
   readonly sent: Record<string, unknown>[] = [];
   readonly closes: number[] = [];
@@ -37,8 +37,8 @@ class FakeSocket implements SpacePushSocket {
   receive(frame: unknown): void {
     this.onmessage?.({ data: JSON.stringify(frame) });
   }
-  drop(code: number): void {
-    this.onclose?.({ code });
+  drop(code: number, reason?: string): void {
+    this.onclose?.({ code, reason });
   }
   /** The subscribes this socket sent, most recent last. */
   subscribes(): Record<string, unknown>[] {
@@ -449,7 +449,7 @@ describe("SpacePushHub", () => {
     hub.subscribe("app-1", { revisionId: "r1", hidden: false }, log.listener);
     lastSocket().open();
     lastSocket().receive({ type: "snapshot", collections: {} });
-    lastSocket().drop(4412);
+    lastSocket().drop(4412, "r1");
 
     expect(log.live.at(-1)).toBe(false);
     await vi.advanceTimersByTimeAsync(120_000);
@@ -461,6 +461,15 @@ describe("SpacePushHub", () => {
     expect(opened).toHaveLength(2);
     lastSocket().open();
     expect(lastSocket().subscribes().at(-1)).toMatchObject({ revision_id: "r2" });
+
+    // A frame of r3 subscribes on the open socket before the close refusing r2 arrives: the close
+    // names r2, so the channel, already on r3, reconnects with it.
+    hub.subscribe("app-1", { revisionId: "r3", hidden: false }, listenerLog().listener);
+    lastSocket().drop(4412, "r2");
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(opened).toHaveLength(3);
+    lastSocket().open();
+    expect(lastSocket().subscribes().at(-1)).toMatchObject({ revision_id: "r3" });
   });
 
   it("ends push on a revoked frame, passing a resync to the frames and reconnecting nothing", async () => {

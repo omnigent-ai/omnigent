@@ -35,7 +35,7 @@ export type SpacePushFrame =
 export interface SpacePushSocket {
   onopen: ((event: unknown) => void) | null;
   onmessage: ((event: { data: unknown }) => void) | null;
-  onclose: ((event: { code: number }) => void) | null;
+  onclose: ((event: { code: number; reason?: string }) => void) | null;
   onerror: ((event: unknown) => void) | null;
   send: (data: string) => void;
   close: (code?: number) => void;
@@ -64,7 +64,8 @@ export const PARK_AFTER_HIDDEN_MS = 5 * 60_000;
 export const SPACE_MOVED_CLOSE_CODE = 4409;
 /**
  * The server closes a socket with 4412 when its subscribe named a revision that another
- * publication replaced: push waits until a frame subscribes with another revision.
+ * publication replaced, and names that revision as the close reason: push waits until a frame
+ * subscribes with another revision.
  */
 export const SPACE_REVISION_REPLACED_CLOSE_CODE = 4412;
 /** A connection that stays up this long counts as healthy for the reconnect backoff. */
@@ -355,7 +356,7 @@ export class SpacePushHub {
     };
     socket.onclose = (event) => {
       if (channel.socket !== socket) return;
-      this.lose(channel, event.code);
+      this.lose(channel, event.code, event.reason);
     };
     socket.onerror = () => {
       // A failure is followed by a close, which decides the retry.
@@ -414,7 +415,7 @@ export class SpacePushHub {
   }
 
   /** The socket ended without the hub asking: retry, unless the code refuses push for good. */
-  private lose(channel: Channel, code: number): void {
+  private lose(channel: Channel, code: number, reason?: string): void {
     // A connection that stayed up for a while counts as healthy, so its failures start the backoff over.
     if (channel.openedAt !== null && Date.now() - channel.openedAt >= HEALTHY_CONNECTION_MS) {
       channel.failures = 0;
@@ -432,9 +433,14 @@ export class SpacePushHub {
       return;
     }
     if (code === SPACE_REVISION_REPLACED_CLOSE_CODE) {
-      // Retrying with this revision would be refused again; a frame with the published one
-      // reconnects (see connect).
-      channel.replacedRevision = channel.revisionId;
+      // Retrying with the revision the close names would be refused again; a frame with the
+      // published one reconnects (see connect). One may already have moved the channel past it,
+      // while the close was on its way: then it reconnects now.
+      channel.replacedRevision = reason || channel.revisionId;
+      const movedOn = channel.replacedRevision !== channel.revisionId;
+      if (movedOn && channel.subscribers.size > 0 && !channel.parked) {
+        this.scheduleRetry(channel);
+      }
       return;
     }
     if (channel.subscribers.size === 0 || channel.parked) return;

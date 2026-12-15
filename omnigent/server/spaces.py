@@ -907,6 +907,8 @@ SPACE_OWNER_CACHE_MAX_AGE_SECONDS = 60.0
 # subscribe. Set by ``OMNIGENT_SPACES_MAX_SOCKETS_PER_SPACE`` unless the router is given a value.
 SPACE_MAX_SOCKETS_PER_SPACE_ENV = "OMNIGENT_SPACES_MAX_SOCKETS_PER_SPACE"
 SPACE_MAX_SOCKETS_PER_SPACE_DEFAULT = 1024
+# The most the bound may be set to: a revoke's re-check visits up to that many viewers.
+SPACE_MAX_SOCKETS_PER_SPACE_LIMIT = 4096
 
 
 def _socket_lifetime_seconds(configured: float | None) -> float:
@@ -934,7 +936,8 @@ def _socket_lifetime_seconds(configured: float | None) -> float:
 
 
 def _max_subscribers_per_space(configured: int | None) -> int:
-    """The per-space socket bound: the given value, else the environment's, else the default."""
+    """The per-space socket bound: the given value, else the environment's, else the default.
+    At most :data:`SPACE_MAX_SOCKETS_PER_SPACE_LIMIT`."""
     if configured is not None:
         value: object = configured
     else:
@@ -945,8 +948,11 @@ def _max_subscribers_per_space(configured: int | None) -> int:
             value = int(raw)
         except ValueError:
             raise ValueError(f"{SPACE_MAX_SOCKETS_PER_SPACE_ENV} must be an integer") from None
-    if type(value) is not int or value < 1:
-        raise ValueError("the per-space socket bound must be a positive integer")
+    if type(value) is not int or not 1 <= value <= SPACE_MAX_SOCKETS_PER_SPACE_LIMIT:
+        raise ValueError(
+            "the per-space socket bound must be an integer from 1 to "
+            f"{SPACE_MAX_SOCKETS_PER_SPACE_LIMIT}"
+        )
     return value
 
 
@@ -2644,8 +2650,11 @@ def create_spaces_router(
             try:
                 cursor, encoded = await raced(load())
             except FrontendRevisionChanged:
-                # Readable, under another publication: the page reloads it, then subscribes.
-                raise _Close(CLOSE_REVISION_REPLACED) from None
+                if state["generation"] != generation:
+                    return  # a later subscribe replaced this one, and its snapshot follows
+                # Readable, under another publication: the page reloads it, then subscribes. The
+                # close names the revision replaced, so a client already past it reconnects.
+                raise _Close(CLOSE_REVISION_REPLACED, revision_id) from None
             except (NotFound, SpaceError, Conflict):
                 # The space or its published revision is gone, or the revision does not approve
                 # data.read; the client resubscribes.

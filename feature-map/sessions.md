@@ -816,8 +816,18 @@ the header menu), and each place is a separate entry point.
   with 4404 while the feature is off or the space is gone, and close with
   `revoked` then 4403 when the viewer's access ends; 4429 refuses a socket past
   the viewer's or the space's cap, where the panel falls back to re-reading on
-  its own. With the feature off, sockets are refused at connect and the panel
+  its own. A subscribe naming a revision a republish replaced closes with 4412,
+  naming that revision; the panel subscribes again once it shows the published
+  one. With the feature off, sockets are refused at connect and the panel
   polls its collections as before.
+  To drive it, run the server with `OMNIGENT_FEATURES` including `spaces` and
+  `space_owner_cache` (cached reads also need the `owner_cache_single_process`
+  setting), show a published space beside a session, and watch its `updates`
+  socket in the browser's network panel while records change; publish another
+  revision to see the panel reconnect and resubscribe with it. The socket cases
+  in `tests/server/routes/test_spaces_owner_cache.py` and
+  `web/src/spaces/host/spacePushSocket.test.ts` drive each close code without a
+  browser.
 
 - For an opted-in Factory project on a ticket-capable server, open
   `/projects/<project-name>`. An owned project takes precedence; otherwise the
