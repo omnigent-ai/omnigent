@@ -2091,6 +2091,11 @@ def claude_global_config_path(
     return _claude_joined_path(base, config_dir or home_value, f".claude{suffix}.json")
 
 
+# Claude Code stops asking "Try the new fullscreen renderer?" at this many
+# impressions; answering "Not now" sets the count to it.
+_CLAUDE_FULLSCREEN_UPSELL_CAP = 3
+
+
 def ensure_claude_workspace_trusted(
     workspace: Path,
     env: Mapping[str, str] | None = None,
@@ -2107,8 +2112,9 @@ def ensure_claude_workspace_trusted(
     per-directory "Do you trust the files in this folder?" dialog gated
     by ``projects["<abs cwd>"].hasTrustDialogAccepted``, an "Adding a new
     directory" question (2.1.326+) for each ``--add-dir`` gated by the same
-    key, and a "Make auto mode your default permission mode?" question gated
-    by ``hasSeenAutoDefaultNudge``. None fires a
+    key, a "Make auto mode your default permission mode?" question gated
+    by ``hasSeenAutoDefaultNudge``, and a "Try the new fullscreen renderer?"
+    question (2.1.347+) gated by ``fullscreenUpsellSeenCount``. None fires a
     ``PermissionRequest`` hook, so on a host-spawned (web-UI-driven)
     session there is nobody at the terminal to answer them: Claude hangs
     and the web UI shows nothing. This is acute with
@@ -2179,6 +2185,11 @@ def ensure_claude_workspace_trusted(
     # user's own settings pin another default. Declining it sets only this key.
     if data.get("hasSeenAutoDefaultNudge") is not True:
         data["hasSeenAutoDefaultNudge"] = True
+        changed = True
+    # Fullscreen-renderer question; a higher count the user reached is kept.
+    upsell_seen = data.get("fullscreenUpsellSeenCount")
+    if not isinstance(upsell_seen, int) or upsell_seen < _CLAUDE_FULLSCREEN_UPSELL_CAP:
+        data["fullscreenUpsellSeenCount"] = _CLAUDE_FULLSCREEN_UPSELL_CAP
         changed = True
 
     # Per-directory trust gate. Claude keys its ``projects`` map by the

@@ -11203,6 +11203,8 @@ def test_ensure_trusted_creates_config_when_missing(
     # Declined auto-mode default question — without this Claude asks "Make
     # auto mode your default permission mode?" when settings pin another mode.
     assert data["hasSeenAutoDefaultNudge"] is True
+    # Declined "Try the new fullscreen renderer?" question (Claude Code 2.1.347+).
+    assert data["fullscreenUpsellSeenCount"] == 3
     # Per-directory trust gate, keyed by the RESOLVED absolute path —
     # without this Claude shows "Do you trust the files in this folder?".
     assert data["projects"][str(workspace.resolve())]["hasTrustDialogAccepted"] is True
@@ -11216,7 +11218,7 @@ def test_ensure_trusted_declines_auto_default_question_for_onboarded_user(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
-    An onboarded, trusted config gains only the auto-mode default answer.
+    An onboarded, trusted config gains only the declined startup answers.
 
     Claude Code asks "Make auto mode your default permission mode?" at
     startup until this key is set, and its pre-selected "Yes" rewrites the
@@ -11229,13 +11231,18 @@ def test_ensure_trusted_declines_auto_default_question_for_onboarded_user(
     existing = {
         "oauthAccount": {"emailAddress": "user@example.com"},
         "hasCompletedOnboarding": True,
+        "fullscreenUpsellSeenCount": 1,
         "projects": {str(workspace.resolve()): {"hasTrustDialogAccepted": True}},
     }
     config_path.write_text(json.dumps(existing))
 
     ensure_claude_workspace_trusted(workspace)
 
-    assert json.loads(config_path.read_text()) == {**existing, "hasSeenAutoDefaultNudge": True}
+    assert json.loads(config_path.read_text()) == {
+        **existing,
+        "hasSeenAutoDefaultNudge": True,
+        "fullscreenUpsellSeenCount": 3,
+    }
 
 
 def test_ensure_trusted_preserves_existing_state(
@@ -11303,6 +11310,7 @@ def test_ensure_trusted_idempotent_does_not_rewrite(
     already = {
         "hasCompletedOnboarding": True,
         "hasSeenAutoDefaultNudge": True,
+        "fullscreenUpsellSeenCount": 3,
         "projects": {
             str(workspace.resolve()): {"hasTrustDialogAccepted": True},
             str(added_dir.resolve()): {"hasTrustDialogAccepted": True},
