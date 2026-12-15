@@ -303,25 +303,29 @@ interface TaskMenuItemProps {
   "data-testid"?: string;
 }
 
-// The wrapper owns hover for disabled controls. Restricted watcher actions stay
-// in the menu's focus order with aria-disabled so keyboard users can read why.
-function DisabledTaskMenuItem({
+// Keep the wrapper and Item mounted while the binding loads so focus survives.
+// Restricted watcher actions stay focusable so keyboard users can read why.
+function TaskMenuItem({
   Item,
   reason,
   testId,
   explainOnActivation = false,
+  onSelect,
+  variant,
   children,
 }: {
   Item: ComponentType<TaskMenuItemProps>;
-  reason: string;
+  reason?: string;
   testId: string;
   explainOnActivation?: boolean;
+  onSelect?: TaskMenuItemProps["onSelect"];
+  variant?: TaskMenuItemProps["variant"];
   children: ReactNode;
 }) {
   const [open, setOpen] = useState(false);
   const reasonId = useId();
   return (
-    <Tooltip open={explainOnActivation ? open : undefined} onOpenChange={setOpen}>
+    <Tooltip open={!!reason && open} onOpenChange={(value) => setOpen(!!reason && value)}>
       <TooltipTrigger asChild>
         <div
           onClick={
@@ -334,7 +338,7 @@ function DisabledTaskMenuItem({
           }
         >
           <Item
-            disabled={!explainOnActivation}
+            disabled={!!reason && !explainOnActivation}
             {...(explainOnActivation ? { "aria-disabled": true } : {})}
             aria-describedby={explainOnActivation && open ? reasonId : undefined}
             className={explainOnActivation ? "cursor-default opacity-50" : undefined}
@@ -344,17 +348,20 @@ function DisabledTaskMenuItem({
                     event.preventDefault();
                     setOpen(true);
                   }
-                : undefined
+                : onSelect
             }
+            variant={reason ? undefined : variant}
             data-testid={testId}
           >
             {children}
           </Item>
         </div>
       </TooltipTrigger>
-      <TooltipContent id={reasonId} side="left">
-        {reason}
-      </TooltipContent>
+      {reason && (
+        <TooltipContent id={reasonId} side="left">
+          {reason}
+        </TooltipContent>
+      )}
     </Tooltip>
   );
 }
@@ -405,24 +412,26 @@ function TaskMenuItems({
     children: ReactNode,
     variant?: TaskMenuItemProps["variant"],
   ) {
-    if (readOnly || (testId === "task-run-now" ? !watcherCanRun : watcherRestricted)) {
-      return (
-        <DisabledTaskMenuItem
-          Item={Item}
-          reason={watcherRestricted ? FACTORY_WATCHER_SETTINGS_MESSAGE : ownerOnlyReason}
-          testId={testId}
-          explainOnActivation={
-            watcherRestricted && ["task-edit", "task-delete", "task-pause-toggle"].includes(testId)
-          }
-        >
-          {children}
-        </DisabledTaskMenuItem>
-      );
-    }
+    const restricted = readOnly || (testId === "task-run-now" ? !watcherCanRun : watcherRestricted);
     return (
-      <Item variant={variant} onSelect={onSelect} data-testid={testId}>
+      <TaskMenuItem
+        Item={Item}
+        reason={
+          restricted
+            ? watcherRestricted
+              ? FACTORY_WATCHER_SETTINGS_MESSAGE
+              : ownerOnlyReason
+            : undefined
+        }
+        testId={testId}
+        explainOnActivation={
+          watcherRestricted && ["task-edit", "task-delete", "task-pause-toggle"].includes(testId)
+        }
+        onSelect={onSelect}
+        variant={variant}
+      >
         {children}
-      </Item>
+      </TaskMenuItem>
     );
   }
   const share = (
@@ -460,19 +469,19 @@ function TaskMenuItems({
         </>,
       )}
       {readOnly || watcherRestricted ? (
-        <DisabledTaskMenuItem
+        <TaskMenuItem
           Item={Item}
           reason={watcherRestricted ? FACTORY_WATCHER_SETTINGS_MESSAGE : OWNER_ONLY_REASONS.share}
           testId="task-share"
         >
           {share}
-        </DisabledTaskMenuItem>
+        </TaskMenuItem>
       ) : (
         onShare &&
         (shareDisabledReason ? (
-          <DisabledTaskMenuItem Item={Item} reason={shareDisabledReason} testId="task-share">
+          <TaskMenuItem Item={Item} reason={shareDisabledReason} testId="task-share">
             {share}
-          </DisabledTaskMenuItem>
+          </TaskMenuItem>
         ) : (
           <Item
             onSelect={() => {
