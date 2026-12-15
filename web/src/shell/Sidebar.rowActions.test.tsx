@@ -1109,6 +1109,36 @@ describe("quick-archive owner gate", () => {
 });
 
 describe("session row hover flyout", () => {
+  it("still swaps flyouts after an inline More item closes the menu itself", async () => {
+    mockConversations([CONV, { ...CONV, id: "conv_2", title: "Other Session" }]);
+    renderSidebar();
+    vi.useFakeTimers();
+    try {
+      const first = screen.getByRole("link", { name: /My Session/ });
+      const second = screen.getByRole("link", { name: /Other Session/ });
+      // Mark unread closes the menu through the row's setter, not Radix's onOpenChange.
+      fireEvent.pointerDown(within(first.closest("li")!).getByTestId("conversation-actions"), {
+        button: 0,
+        pointerType: "mouse",
+      });
+      fireEvent.pointerUp(document);
+      fireEvent.click(screen.getByTestId("mark-unread-conversation"));
+      await act(() => vi.advanceTimersByTimeAsync(0));
+      expect(screen.queryByRole("menu")).toBeNull();
+
+      fireEvent.pointerEnter(first, { pointerType: "mouse" });
+      act(() => vi.advanceTimersByTime(1000));
+      fireEvent.pointerLeave(first, { pointerType: "mouse", relatedTarget: second });
+      fireEvent.pointerEnter(second, { pointerType: "mouse", relatedTarget: first });
+      act(() => vi.advanceTimersByTime(0));
+      const flyouts = screen.getAllByTestId("session-tooltip-content");
+      expect(flyouts).toHaveLength(1);
+      expect(flyouts[0]).toHaveTextContent("Other Session");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("swaps straight to the next row's flyout while one is open", () => {
     mockConversations([CONV, { ...CONV, id: "conv_2", title: "Other Session" }]);
     renderSidebar();
@@ -1644,6 +1674,24 @@ describe("narrow session action panel", () => {
       expect(screen.getByTestId("session-actions-panel")).toBeInTheDocument();
     },
   );
+  it("releases the panel after a More pick once the pointer moved into the menu", async () => {
+    renderSidebar();
+    const link = screen.getByRole("link", { name: "My Session" });
+    vi.useFakeTimers();
+    const panel = hoverIntoActionsPanel(link);
+    fireEvent.pointerDown(within(panel).getByTestId("conversation-actions"), {
+      button: 0,
+      pointerType: "mouse",
+    });
+    const item = screen.getByTestId("mark-unread-conversation");
+    // The menu is portaled out of the panel's DOM but sits inside it in React's tree.
+    fireEvent.pointerLeave(panel, { pointerType: "mouse", relatedTarget: item });
+    fireEvent.pointerEnter(item, { pointerType: "mouse", relatedTarget: panel });
+    fireEvent.click(item);
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    expect(screen.queryByTestId("session-actions-panel")).toBeNull();
+  });
+
   it("releases the panel after Mark unread closes More away from the row", async () => {
     renderSidebar();
     const link = screen.getByRole("link", { name: "My Session" });

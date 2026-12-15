@@ -52,6 +52,12 @@ def test_mark_unread_lights_the_dot_and_persists_across_reload(
     row.hover()
     session_actions_panel(page).get_by_test_id("conversation-actions").click()
     page.get_by_test_id("mark-unread-conversation").click()
+    # The pick leaves the pointer in the menu, outside the panel; once the menu
+    # closes and the pointer moves over the chat, the panel must not linger.
+    viewport = page.viewport_size
+    assert viewport is not None
+    page.mouse.move(viewport["width"] - 40, viewport["height"] / 2, steps=4)
+    expect(session_actions_panel(page)).to_have_count(0)
 
     # The dot lights immediately (optimistic mirror write), even though this
     # is the session you're currently viewing.

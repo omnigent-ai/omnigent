@@ -7305,6 +7305,25 @@ function ConversationRowImpl({
   const previousRowMode = useRef("");
   const pointerOnRow = useRef(false);
   const pointerOnPanel = useRef(false);
+  const [panelElement, setPanelElement] = useState<HTMLDivElement | null>(null);
+  // Native pointer events: React counts the panel's portaled menus as inside it,
+  // so moving from the panel into a menu would never register as leaving it.
+  useEffect(() => {
+    if (!panelElement) return;
+    const enter = () => {
+      pointerOnPanel.current = true;
+    };
+    const leave = () => {
+      pointerOnPanel.current = false;
+    };
+    panelElement.addEventListener("pointerenter", enter);
+    panelElement.addEventListener("pointerleave", leave);
+    return () => {
+      panelElement.removeEventListener("pointerenter", enter);
+      panelElement.removeEventListener("pointerleave", leave);
+      pointerOnPanel.current = false;
+    };
+  }, [panelElement]);
   const flyoutId = useId();
   const hoverOpenTimer = useRef<number | null>(null);
   const pointerDown = useRef(false);
@@ -7358,7 +7377,7 @@ function ConversationRowImpl({
       setMenuOpen(false);
     }
     // The panel's context menu unmounts without calling its close handler.
-    contextMenuOpen.current = false;
+    if (pointerFlyout) contextMenuOpen.current = false;
   }, [
     isMobile,
     isEditing,
@@ -8017,7 +8036,6 @@ function ConversationRowImpl({
     contextMenuOpen.current = open;
     if (!open && narrowActions && pointerFlyout) closePointerFlyout();
   };
-  // Classes for one copy of the actions: the panel's, or the inline one.
   // `md:inline-flex` (not `md:block`) keeps the Button's flex icon centering.
   const rowActionVisibility = (inPanel: boolean) => {
     if (inPanel) return "inline-flex";
@@ -8027,7 +8045,6 @@ function ConversationRowImpl({
         "md:opacity-0 md:group-hover:opacity-100",
         "md:group-has-[:focus-visible]:opacity-100 md:group-has-[[data-testid=conversation-actions][aria-expanded=true]]:opacity-100",
       );
-    // Never show both copies: the inline set stays hidden while the panel is open.
     if (pointerFlyout) return "hidden md:inline-flex md:opacity-0 md:pointer-events-none";
     return cn(
       "hidden md:inline-flex md:opacity-0",
@@ -8181,7 +8198,7 @@ function ConversationRowImpl({
             >
               <ConversationMenuItems
                 components={dropdownBundle}
-                setMenuOpen={inPanel ? setActionsMenuOpen : setMenuOpen}
+                setMenuOpen={setActionsMenuOpen}
                 {...menuItemProps}
               />
             </DropdownMenuContent>
@@ -8445,23 +8462,20 @@ function ConversationRowImpl({
         <HoverCardTrigger asChild>{rowContents}</HoverCardTrigger>
         {narrowActions && pointerFlyout ? (
           <HoverCardContent
+            asChild
             side="right"
             align="start"
             sideOffset={0}
             data-testid="session-actions-panel"
-            onPointerEnter={() => {
-              pointerOnPanel.current = true;
-            }}
-            onPointerLeave={() => {
-              pointerOnPanel.current = false;
-            }}
             className={cn(
               "menu-surface w-fit p-1.5 ring-0 data-open:animate-none",
               flyoutExpanded && "w-72",
             )}
           >
-            {renderRowActions(true)}
-            {flyoutExpanded && flyoutDetails}
+            <div ref={setPanelElement}>
+              {renderRowActions(true)}
+              {flyoutExpanded && flyoutDetails}
+            </div>
           </HoverCardContent>
         ) : (
           flyoutDetails
