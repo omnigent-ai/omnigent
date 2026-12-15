@@ -5858,6 +5858,7 @@ async def _auto_create_codex_terminal(
         from omnigent.models.codex_model_vocabulary import (
             codex_reachable_model_slug,
             codex_spawn_model,
+            has_qualified_codex_namesake,
         )
         from omnigent.models.model_catalog_store import default_row
 
@@ -5899,6 +5900,11 @@ async def _auto_create_codex_terminal(
                     session_id,
                     extra={"session_id": session_id},
                 )
+            elif reachable is None and has_qualified_codex_namesake(pick, _launch_models.rows):
+                # A catalog can expose the same leaf under another namespace.
+                # Let the gateway accept or reject the original route. Never
+                # redirect to the namesake or silently choose the default.
+                _logger.info("Keeping explicit Codex pick with a qualified namesake: %s", pick)
             elif reachable is None:
                 # Re-resolve so provider overrides cannot retain the old model.
                 listed = _launch_models.rows

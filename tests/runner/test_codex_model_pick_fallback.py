@@ -983,3 +983,31 @@ async def test_newer_pick_survives_reset_after_slow_fallback_launch(
     assert harness.snapshot["model_override"] == new_pick
     assert harness.resets == [{"expected_model_override": _RETIRED_PICK}]
     assert harness.builds[0]["model"] == _PROVIDER_DEFAULT
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("profile", [True, False])
+@pytest.mark.parametrize("same_name", [True, False])
+async def test_qualified_model_pick_validation(
+    codex_launch_harness: _LaunchHarness, profile: bool, same_name: bool
+) -> None:
+    """A different namespace cannot authorize redirecting a pick to that deployment."""
+    harness = codex_launch_harness
+    pick = "system.ai.gpt-6-1-sol"
+    offered = "my_catalog.my_schema.gpt-6-1-sol" if same_name else "system.ai.gpt-5-6-sol"
+    harness.snapshot["model_override"] = pick
+    harness.routing["databricks_profile"] = profile
+    harness.workspace_models.return_value = (offered,)
+    harness.seed_catalog([{"id": offered, "isDefault": True}])
+
+    await harness.launch()
+
+    if same_name:
+        assert harness.resets == []
+        assert harness.notices == []
+        assert harness.builds[0]["model"] == pick
+    else:
+        assert harness.resets == [{"expected_model_override": pick}]
+        assert harness.notices == [
+            _unavailable_notice(pick, "gpt-5.6-sol" if profile else _PROVIDER_DEFAULT)
+        ]

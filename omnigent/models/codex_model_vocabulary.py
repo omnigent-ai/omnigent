@@ -158,6 +158,20 @@ def clamp_spawn_effort(effort: str | None, model: str | None) -> str | None:
     return EXTENDED_MODEL_DEFAULT_EFFORT.get(bare, effort)
 
 
+def has_qualified_codex_namesake(model: str, options: Iterable[Mapping[str, object]]) -> bool:
+    """A same-name service elsewhere makes a system pick ambiguous, not interchangeable."""
+    if not model.startswith(_MODEL_ROUTE_PREFIX):
+        return False
+    leaf = model.removeprefix(_MODEL_ROUTE_PREFIX)
+    for option in options:
+        for value in (option.get("id"), option.get("model")):
+            if isinstance(value, str):
+                parts = value.split(".")
+                if len(parts) == 3 and all(parts) and parts[2] == leaf:
+                    return True
+    return False
+
+
 def codex_reachable_model_slug(
     model: str,
     options: Iterable[Mapping[str, Any]],  # type: ignore[explicit-any]  # raw model/list rows

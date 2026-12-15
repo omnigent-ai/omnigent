@@ -12,6 +12,7 @@ from omnigent.models.codex_model_vocabulary import (
     codex_reachable_model_slug,
     codex_spawn_model,
     comparable_model_id,
+    has_qualified_codex_namesake,
 )
 from omnigent.util.reasoning_effort import clamp_effort_for_model
 
@@ -160,3 +161,16 @@ def test_catalog_prefixes_match_the_routing_defaults() -> None:
     from omnigent.server.smart_routing import MODEL_ID_PREFIXES
 
     assert _CATALOG_PREFIXES == MODEL_ID_PREFIXES
+
+
+def test_qualified_namesake_is_not_a_routing_alias() -> None:
+    pick = "system.ai.gpt-6-1-sol"
+    rows = [{"id": "custom", "model": "my_catalog.my_schema.gpt-6-1-sol"}]
+    assert has_qualified_codex_namesake(pick, rows)
+    assert not has_qualified_codex_namesake("system.ai.gpt-6-2-sol", rows)
+    assert not has_qualified_codex_namesake("other.schema.gpt-6-1-sol", rows)
+    assert codex_reachable_model_slug(pick, rows) is None
+    assert (
+        codex_reachable_model_slug(pick, [{"id": "databricks-gpt-6-1-sol"}])
+        == "databricks-gpt-6-1-sol"
+    )
