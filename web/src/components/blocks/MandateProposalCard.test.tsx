@@ -47,6 +47,7 @@ function serve({
   editedAccepts = true,
   mandate = "## Goals\nShip weekly.",
   sessions = [] as (string | null)[],
+  listRefused = false,
 } = {}) {
   const state = {
     mandate,
@@ -81,7 +82,9 @@ function serve({
       if (url.pathname === "/v1/factory/shared-projects")
         return json({ data: [{ id: PROJECT_ID, name: "Payments" }], next_cursor: null });
       if (url.pathname === proposals && method === "GET")
-        return json({ items: state.proposals, next_cursor: null });
+        return listRefused
+          ? json({ error: { code: "forbidden", message: "No access" } }, 403)
+          : json({ items: state.proposals, next_cursor: null });
       const action = new RegExp(`^${proposals}/([^/]+)(?:/(accept|accept-edited|dismiss))?$`).exec(
         url.pathname,
       );
@@ -163,6 +166,16 @@ describe("a factory-mandate-proposal block", () => {
     const { view } = renderTranscript([reply(text)]);
     await waitFor(() => expect(codeBlocks(view.container)).toHaveLength(1));
     expect(screen.queryByRole("region", { name: "Mandate proposal" })).toBeNull();
+  });
+
+  it("falls back to code when the pending list can't be read", async () => {
+    const server = serve({ listRefused: true });
+    const { view } = renderTranscript([proposalReply()]);
+    await waitFor(() => expect(codeBlocks(view.container)).toHaveLength(1));
+    expect(screen.queryByRole("region", { name: "Mandate proposal" })).toBeNull();
+    expect(server.requests.map((request) => request.path)).not.toContain(
+      `${PROJECT}/factory/mandate-proposals/${PROPOSAL}`,
+    );
   });
 
   it("leaves an id unknown to this project as code", async () => {

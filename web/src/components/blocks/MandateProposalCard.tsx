@@ -174,9 +174,13 @@ export function MandateProposalCard({
   });
 
   // Nothing to show here: another session, another project, Factory off or an unknown id.
+  // A disabled read stays pending, so the state read only counts while it fetches: a failed
+  // list never enables it, and the block falls back to code.
   const loading =
     projectLoading ||
-    (tracked !== null && (proposals.isPending || (listed === undefined && status.isPending)));
+    (tracked !== null &&
+      (proposals.isPending ||
+        (listed === undefined && status.isPending && status.fetchStatus !== "idle")));
   if (cardState === null && !loading) return fallback;
 
   // Once resolved, the proposed text folds away: an edited accept saved something else.
