@@ -19,7 +19,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import NoReturn
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 import pytest
@@ -3871,7 +3871,7 @@ async def test_send_chunks_long_literal_text_under_tmux_command_cap(
         # Every chunk repeats the full literal-mode flag prefix — a chunk
         # missing ``-l`` would be interpreted as tmux key names instead
         # of literal text.
-        assert contains_subsequence(call, ["send-keys", "-l", "-t", "main"])
+        assert contains_subsequence(call, ["send-keys", "-l", "-t", "main", "--"])
         chunk = call[-1]
         # 1,024 chars pack to at most ~4KB on tmux's wire protocol —
         # the margin under the 16KB cap this chunking exists to respect.
@@ -3883,7 +3883,7 @@ async def test_send_chunks_long_literal_text_under_tmux_command_cap(
     # Character-exact reassembly across chunk boundaries: the pane must
     # receive the same stream a single invocation would have carried.
     assert "".join(chunks) == text
-    assert contains_subsequence(enter_call, ["send-keys", "-t", "main", "Enter"])
+    assert contains_subsequence(enter_call, ["send-keys", "-t", "main", "--", "Enter"])
 
 
 def test_idle_detector_honors_short_threshold_override() -> None:
@@ -4760,3 +4760,74 @@ async def test_read_join_wrapped_asks_tmux_to_join_wrapped_rows(tmp_path: Path) 
     assert calls[1] == ("capture-pane", "-t", instance.tmux_target, "-p", "-J")
     assert plain["screen"] == joined["screen"]
     assert "https://signin.example.com/device?user_code=ABCDEFGH" in joined["screen"]
+
+
+def _operand_after_marker(call: tuple[str, ...]) -> str:
+    """The operand after ``--``; fails if the call has no ``--`` or more than one operand."""
+    assert call[0] == "send-keys", call
+    marker = call.index("--")
+    assert len(call) == marker + 2, call
+    return call[marker + 1]
+
+
+async def _send_operands(text: str | None, keys: str) -> list[tuple[str, ...]]:
+    """Run ``send`` on a bare instance and return every tmux argv it issued."""
+    calls: list[tuple[str, ...]] = []
+
+    async def fake_tmux(*args: str) -> None:
+        calls.append(args)
+
+    instance = TerminalInstance(
+        name="operands",
+        session_key="main",
+        socket_path=Path("/tmp") / "tmux.sock",
+        private_dir=Path("/tmp") / "private",
+    )
+    instance.running = True
+    instance.wake_idle_watcher = Mock()
+    instance._tmux = fake_tmux  # type: ignore[method-assign]
+    with patch("omnigent.inner.terminal.asyncio.sleep", new=AsyncMock()):
+        result = await instance.send(text, keys=keys)
+    assert result == {"status": "sent"}, result
+    return calls
+
+
+def test_tmux_literal_arg_escapes_only_a_trailing_semicolon() -> None:
+    """A trailing ``;`` is escaped so tmux does not end the command at it."""
+    from omnigent.inner.terminal import _tmux_literal_arg
+
+    assert _tmux_literal_arg("ls;") == "ls\;"
+    assert _tmux_literal_arg(";") == "\;"
+    assert _tmux_literal_arg("a\;") == "a\\\;"
+    for value in ("", "echo hi", "a;b", "-N 5", "#(id)", "Enter"):
+        assert _tmux_literal_arg(value) == value, value
+
+
+async def test_send_types_option_like_text_as_a_single_operand() -> None:
+    """Text that looks like tmux options reaches the pane literally after ``--``."""
+    from omnigent.inner.terminal import _tmux_literal_arg
+
+    for text in ("-N 2 -X", "-t other", "x;"):
+        calls = await _send_operands(text, keys="")
+        assert len(calls) == 1, text
+        assert calls[0][:5] == ("send-keys", "-l", "-t", "main", "--"), text
+        assert _operand_after_marker(calls[0]) == _tmux_literal_arg(text), text
+
+
+async def test_send_presses_option_like_key_names_as_operands() -> None:
+    """Key names that look like tmux options are operands after ``--``, not options."""
+    calls = await _send_operands(None, keys="-N ; Enter")
+    assert [_operand_after_marker(call) for call in calls] == ["-N", "\;", "Enter"]
+
+
+async def test_send_chunks_each_carry_the_end_of_options_marker() -> None:
+    """Every chunk of long literal text, and each key name, follows a ``--``."""
+    from omnigent.inner.terminal import (
+        _SEND_KEYS_LITERAL_CHARS_PER_CALL,
+    )
+
+    text = "a" * (_SEND_KEYS_LITERAL_CHARS_PER_CALL - 1) + ";" + "-b"
+    calls = await _send_operands(text, keys="Enter")
+    operands = [_operand_after_marker(call) for call in calls]
+    assert operands[0] == "a" * (_SEND_KEYS_LITERAL_CHARS_PER_CALL - 1) + "\;"
+    assert operands[1:] == ["-b", "Enter"]
