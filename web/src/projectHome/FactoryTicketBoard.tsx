@@ -45,6 +45,7 @@ import { useViewerId } from "@/hooks/useViewerId";
 import { useElementWidth } from "@/hooks/useElementWidth";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useInertRef } from "@/hooks/useInertRef";
+import { useStableCallback } from "@/hooks/useStableCallback";
 import { useResizablePanel } from "@/hooks/useResizablePanel";
 import { isKeyOwningOverlayOpen, isTextEntry } from "@/lib/hotkeys";
 import {
@@ -205,7 +206,7 @@ export function FactoryProjectGate({
   composer?: ReactNode;
   overlayClearance?: string;
 }) {
-  const { projectId, owner, ownerPending, pending, error, retry } = useFactoryProject(projectName);
+  const { projectId, owner, pending, error, retry } = useFactoryProject(projectName);
   if (pending) {
     return (
       <FactoryBoardPlaceholder composer={composer}>
@@ -236,7 +237,6 @@ export function FactoryProjectGate({
     <FactoryProjectHome
       key={projectId}
       owner={owner}
-      ownerPending={ownerPending}
       projectId={projectId}
       projectName={projectName}
       searchQuery={searchQuery}
@@ -248,7 +248,6 @@ export function FactoryProjectGate({
 
 function FactoryProjectHome({
   owner,
-  ownerPending,
   projectId,
   projectName,
   searchQuery,
@@ -256,7 +255,6 @@ function FactoryProjectHome({
   overlayClearance,
 }: {
   owner: boolean;
-  ownerPending: boolean;
   projectId: string;
   projectName: string;
   searchQuery: string;
@@ -295,14 +293,23 @@ function FactoryProjectHome({
   >(null);
   // The owner sets the Lead's host in Project settings, which lists online hosts only, so with
   // none online the action shows how to connect one instead. A dialog opened meanwhile stays.
-  const connectHost = useCallback(() => {
+  // Ownership is read on click, since a new project's owner may not be known when a start fails.
+  const connectHost = useStableCallback(() => {
+    if (!owner) {
+      toast.info("Only the project’s owner can choose its host.");
+      return;
+    }
     void fetchHostsNow(queryClient)
       .then((hosts) => withoutSandboxHosts(hosts).some((host) => host.status === "online"))
       .catch(() => true)
       .then((online) => setRulesDialog((open) => open ?? (online ? "settings" : "connect-host")));
-  }, [queryClient]);
-  const onConnectHost = owner && settings.data?.beta_available === true ? connectHost : undefined;
-  useProjectLeadRequest(projectId, { onConnectHost, ownerPending });
+  });
+  const onConnectHost =
+    settings.data?.beta_available === true &&
+    teamAccess(owner, settings.data.permission_level).canManage
+      ? connectHost
+      : undefined;
+  useProjectLeadRequest(projectId, onConnectHost);
   const sessionPanelIdentity =
     identities.data?.data.find(
       (identity) =>
@@ -841,7 +848,11 @@ function FactoryProjectHome({
               // With the Lead's chat open, the prompt moves into it, so one shows at a time.
               setupPrompt={
                 setupVisible && !sessionPanelIdentity?.is_lead ? (
-                  <FactorySetupProject projectId={projectId} placement="board" />
+                  <FactorySetupProject
+                    projectId={projectId}
+                    placement="board"
+                    onConnectHost={onConnectHost}
+                  />
                 ) : null
               }
               viewerId={viewerId}
@@ -949,13 +960,7 @@ function FactoryProjectHome({
         </CardStatusProvider>
         {composer}
       </div>
-      {setupEligible && (
-        <FactorySetupProjectSender
-          projectId={projectId}
-          onConnectHost={onConnectHost}
-          ownerPending={ownerPending}
-        />
-      )}
+      {setupEligible && <FactorySetupProjectSender projectId={projectId} />}
       {sessionPanelId !== null && sessionPanelIdentity !== null && (
         <aside
           id="project-session-panel"
@@ -980,7 +985,11 @@ function FactoryProjectHome({
             panelTitle={sessionPanelIdentity.name}
             notice={
               setupVisible && sessionPanelIdentity.is_lead && leadTranscriptEmpty ? (
-                <FactorySetupProject projectId={projectId} placement="chat" />
+                <FactorySetupProject
+                  projectId={projectId}
+                  placement="chat"
+                  onConnectHost={onConnectHost}
+                />
               ) : undefined
             }
             onClose={closeSessionPanel}

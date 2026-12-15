@@ -5,7 +5,7 @@ import { Button } from "@/components/ui/button";
 import { useConversationEntryState } from "@/hooks/useConversationEntryState";
 import { useSession } from "@/hooks/useSession";
 import { useSkills } from "@/hooks/useSkills";
-import { roleStartNeedsHost, type ProjectIdentity } from "@/lib/factoryApi";
+import type { ProjectIdentity } from "@/lib/factoryApi";
 import { isNativeTerminalSession } from "@/lib/nativeCodingAgents";
 import { cn } from "@/lib/utils";
 import { useNavigate, useSearchParams } from "@/lib/routing";
@@ -37,11 +37,9 @@ interface SetupRun {
   target: string | null;
   /** The command went out, so the prompt has done its job for this page session. */
   sent: boolean;
-  /** Why the Lead couldn't start for the last click, until the sender says so. */
-  failure: { error: unknown } | null;
 }
 
-const IDLE_RUN: SetupRun = { target: null, sent: false, failure: null };
+const IDLE_RUN: SetupRun = { target: null, sent: false };
 
 /**
  * One run per project, shared by the prompt above the board and the one in the Lead's chat, so
@@ -111,9 +109,12 @@ export function useLeadTranscriptEmpty(sessionId: string | null): boolean {
 export function FactorySetupProject({
   projectId,
   placement,
+  onConnectHost,
 }: {
   projectId: string;
   placement: "board" | "chat";
+  /** The start failure toast's action when no host is online for the Lead. */
+  onConnectHost?: () => void;
 }) {
   const leadSession = useFactoryLeadSession();
   const starting = useFactoryLeadStart(projectId).starting;
@@ -129,9 +130,8 @@ export function FactorySetupProject({
     try {
       update(projectId, { target: (await leadSession.mutateAsync(projectId)).session_id });
     } catch (error) {
-      // The sender says why, as the board stands then. The Lead request also opens Team, unless
-      // the viewer moved on, and its toast shares the sender's id.
-      update(projectId, { failure: { error } });
+      // The Lead request also opens Team, unless the viewer moved on; its toast shares this id.
+      toastLeadStartError(projectId, error, { onConnectHost });
     }
   }
 
@@ -154,27 +154,10 @@ export function FactorySetupProject({
   );
 }
 
-/**
- * Sends a setup run's command once a click names its Lead session, or says why the Lead couldn't
- * start, offering *onConnectHost* once *ownerPending* settles; mounted once per board.
- */
-export function FactorySetupProjectSender({
-  projectId,
-  onConnectHost,
-  ownerPending = false,
-}: {
-  projectId: string;
-  onConnectHost?: () => void;
-  ownerPending?: boolean;
-}) {
-  const { target, failure } = useSetupRun(projectId);
+/** Sends a setup run's command once a click names its Lead session; mounted once per board. */
+export function FactorySetupProjectSender({ projectId }: { projectId: string }) {
+  const target = useSetupRun(projectId).target;
   const update = useSetupRuns((state) => state.update);
-  useEffect(() => {
-    // Whether the toast offers Connect a host turns on ownership, which may still be resolving.
-    if (failure === null || (ownerPending && roleStartNeedsHost(failure.error))) return;
-    update(projectId, { failure: null });
-    toastLeadStartError(projectId, failure.error, { onConnectHost });
-  }, [failure, onConnectHost, ownerPending, projectId, update]);
   const sent = useCallback(
     () => update(projectId, { target: null, sent: true }),
     [projectId, update],
