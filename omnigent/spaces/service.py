@@ -979,13 +979,17 @@ class SpaceService:
 
     def _forget_deleted(self, space_id: str, *, gone: bool = True) -> None:
         """Drop the owner cache's state for a space this request deleted, and what this service
-        resolved for it. *gone* also reports the deletion, ending the space's push sockets."""
+        resolved for it. With *gone*, through the request's *on_gone* hook (the routes wire it to
+        drop the owner cache and end the space's push sockets); else through its own cache."""
         self.__dict__.get("_resolved", {}).pop(space_id, None)
         self.__dict__.get("_publications", {}).pop(space_id, None)
-        if self._cache is not None:
-            self._cache.drop_space(space_id)
+        revisions = self.__dict__.get("_revisions", {})
+        for key in [key for key in revisions if key[0] == space_id]:
+            del revisions[key]
         if gone and self._on_gone is not None:
             self._on_gone(space_id)
+        elif self._cache is not None:
+            self._cache.drop_space(space_id)
 
     def _cache_for(self, space_id: str) -> SpaceCache | None:
         """The owner cache, for the space the request was admitted for only: another space this

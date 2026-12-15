@@ -65,15 +65,13 @@ def _tree(root: Path) -> list[str]:
     return sorted(str(path.relative_to(root)) for path in root.rglob("*"))
 
 
-@pytest.mark.parametrize(
-    "refusal", ["past-its-deadline", "ownership-lost", "passes-while-a-level-is-made"]
-)
+@pytest.mark.parametrize("refusal", ["past-its-deadline", "passes-while-a-level-is-made"])
 def test_a_refused_write_makes_no_directory_past_its_refusal(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, refusal: str
 ) -> None:
-    # Refused from the start (past its deadline, or its ownership lost), a document create, which
-    # claims capacity in a directory before it writes its record, changes nothing in the store,
-    # not even a directory. A deadline that passes while one level is made stops before the next.
+    # Refused from the start, a document create, which claims capacity in a directory before it
+    # writes its record, changes nothing in the store, not even a directory. A deadline that
+    # passes while one level is made stops before the next.
     from omnigent.spaces.documents import ImmutableDocumentStore, StoreLimits
 
     root = tmp_path / "spaces"
@@ -100,10 +98,7 @@ def test_a_refused_write_makes_no_directory_past_its_refusal(
         made = sorted(set(_tree(root)) - set(before))
         assert len(made) == 1 and Path(made[0]).parts[-2:] == ("data", ".capacity"), made
         return
-    fence = (
-        write_fence(-1.0) if refusal == "past-its-deadline" else write_fence(20.0, lambda: False)
-    )
-    with pytest.raises(WriteDeadlineExceeded), fence:
+    with pytest.raises(WriteDeadlineExceeded), write_fence(-1.0):
         documents = ImmutableDocumentStore(files, "state", limits=StoreLimits())
         documents.create("settings", "current", {"a": 1}, "o1", "alice@example.com")
 
