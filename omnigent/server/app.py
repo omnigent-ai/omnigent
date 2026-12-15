@@ -7375,7 +7375,7 @@ class _SPAStaticFiles(StaticFiles):
         # (mtime_ns, size) they were compressed from so an edited file is
         # recompressed. Bounded by the files in the build directory.
         self._gzip_cache: dict[str, tuple[int, int, bytes]] = {}
-        self._gzip_inflight: dict[str, asyncio.Future[bytes]] = {}
+        self._gzip_inflight: dict[tuple[str, int, int], asyncio.Future[bytes]] = {}
         index_file = Path(self.directory) / "index.html"  # type: ignore[arg-type]
         if index_file.is_file():
             html = _rewrite_web_ui_index(index_file.read_text(encoding="utf-8"), base_path)
@@ -7394,7 +7394,7 @@ class _SPAStaticFiles(StaticFiles):
         if self._index_etag is not None and if_none_match == self._index_etag:
             return Response(status_code=304, headers={"etag": self._index_etag})
         headers = {"etag": self._index_etag} if self._index_etag else {}
-        if self._index_html_gzip is not None and _accepts_gzip(scope):
+        if self._index_html_gzip is not None and _accepts_gzip(scope) and not _has_range(scope):
             headers.update(_GZIP_HEADERS)
             return Response(self._index_html_gzip, media_type="text/html", headers=headers)
         return Response(self._index_html, media_type="text/html", headers=headers)
@@ -7425,7 +7425,7 @@ class _SPAStaticFiles(StaticFiles):
             or scope.get("method") != "GET"
             or stat_result.st_size < _WEB_UI_GZIP_MINIMUM_SIZE
             or not _accepts_gzip(scope)
-            or any(key.lower() == b"range" for key, _value in scope["headers"])
+            or _has_range(scope)
         ):
             return response
         body = await self._gzip_file(
@@ -7455,15 +7455,18 @@ class _SPAStaticFiles(StaticFiles):
         cached = self._gzip_cache.get(path)
         if cached is not None and cached[:2] == (mtime_ns, size):
             return cached[2]
-        task = self._gzip_inflight.get(path)
+        # Keyed by version too, so a request never awaits bytes compressed
+        # from a different version of the file than the one it stat'ed.
+        key = (path, mtime_ns, size)
+        task = self._gzip_inflight.get(key)
         if task is None:
             # A task of its own, so a cancelled request doesn't cancel the
             # compression other requests for the same file are waiting on.
             task = asyncio.ensure_future(asyncio.to_thread(_gzip_web_ui_file, path))
-            self._gzip_inflight[path] = task
+            self._gzip_inflight[key] = task
 
             def _finish(done: asyncio.Future[bytes]) -> None:
-                self._gzip_inflight.pop(path, None)
+                self._gzip_inflight.pop(key, None)
                 if not done.cancelled() and done.exception() is None:
                     self._gzip_cache[path] = (mtime_ns, size, done.result())
 
@@ -7551,6 +7554,11 @@ def _accepts_gzip(scope: Scope) -> bool:
         b"",
     )
     return b"gzip" in accept_encoding
+
+
+def _has_range(scope: Scope) -> bool:
+    """Return whether the request carries a ``Range`` header, which is served unencoded."""
+    return any(k.lower() == b"range" for k, _v in scope.get("headers", []))
 
 
 def _gzip_web_ui_bytes(body: bytes) -> bytes:

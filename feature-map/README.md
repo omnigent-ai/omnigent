@@ -259,6 +259,7 @@ map an area, remove it here in the same change.
 - Onboarding and host import review: `tests/e2e_ui/onboarding/` (the import
   review modal's link to Harnesses and provider profile selection/clone flows are mapped)
 - Visual snapshots: `tests/e2e_ui/visual/`
+- Web UI static asset serving: `tests/e2e_ui/static_assets/`
 
 **CLI commands:**
 
