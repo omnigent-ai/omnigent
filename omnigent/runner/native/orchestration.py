@@ -9663,6 +9663,8 @@ def _routed_spawn_launch_args(
 class _ClaudeSessionLaunchMetadata:
     """Persisted values consumed by Claude terminal launch."""
 
+    #: The session's labels, read on the no-envelope path, for the identity-gated window.
+    labels: dict[str, str] | None = None
     reasoning_effort: str | None = None
     model_override: str | None = None
     terminal_launch_args: list[str] | None = None
@@ -9774,6 +9776,7 @@ async def _load_legacy_claude_launch_metadata(
         labels={str(key): str(value) for key, value in labels.items()},
     )
     metadata = _ClaudeSessionLaunchMetadata(
+        labels={str(key): str(value) for key, value in labels.items()},
         routing_enabled=routing_class.routing_enabled,
         auto_harness=routing_class.auto_harness,
         turn_routing=routing_class.turn_routing,
@@ -10776,22 +10779,10 @@ async def _auto_create_claude_terminal(
         if offer_claim is not None:
             release_claude_memory_import_offer(*offer_claim)
 
-    claude_labels = session_init.snapshot.labels if session_init is not None else None
-    # An off request needs no identity proof, since it can only remove a window.
-    if claude_labels is None and auto_compact_window is not None:
-        try:
-            fetched = await _fetch_native_launch_snapshot(
-                server_client=server_client,
-                session_id=session_id,
-                runtime_label="Claude",
-            )
-            claude_labels = fetched.get("labels")
-        except OmnigentError:
-            _logger.warning(
-                "Could not read session %s's labels; launching Claude without the window",
-                session_id,
-                exc_info=True,
-            )
+    # The labels come from the init envelope, or from the launch metadata's own read.
+    claude_labels = (
+        session_init.snapshot.labels if session_init is not None else launch_metadata.labels
+    )
     claude_window = auto_compact_window_for_launch(
         claude_labels,
         requested_window=auto_compact_window,
