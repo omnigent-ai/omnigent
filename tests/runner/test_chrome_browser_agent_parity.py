@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shutil
+import subprocess
 import threading
 from importlib.resources import files
 from pathlib import Path
@@ -25,6 +27,7 @@ from omnigent.runner.agent_navigation_policy import (
 )
 from omnigent.runner.chrome_browser_agent import page_script_builders_js
 from omnigent.runner.chrome_browser_agent_input import BrowserActionError, parse_key_combo
+from omnigent.runner.chrome_browser_design import design_script_builders_js
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _ELECTRON_SRC = _REPO_ROOT / "web/electron/src"
@@ -42,6 +45,39 @@ def test_the_packaged_page_script_builders_are_the_desktop_apps(name: str) -> No
         f"copy web/electron/src/{name} to omnigent/resources/chrome_browser/"
     )
     assert "buildAgentActionScript" in page_script_builders_js()
+
+
+def test_the_packaged_design_tools_page_scripts_are_the_desktop_apps() -> None:
+    name = "designToolsPage.mjs"
+    packaged = files("omnigent.resources.chrome_browser").joinpath(name).read_text()
+    assert packaged == (_ELECTRON_SRC / name).read_text(), (
+        f"copy web/electron/src/{name} to omnigent/resources/chrome_browser/"
+    )
+
+
+def test_the_design_tools_loader_builds_scripts_from_the_desktops_parts(tmp_path: Path) -> None:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed")
+    check = tmp_path / "check.mjs"
+    module = json.dumps((_ELECTRON_SRC / "designToolsPage.mjs").as_uri())
+    check.write_text(
+        f"const desktop = await import({module});\n"
+        f"{design_script_builders_js()};\n"
+        "const tools = globalThis.__omnigentDesignScripts;\n"
+        "const built = [tools.hitTest(12.5, 34), tools.components('e7'), tools.componentProbe];\n"
+        # Each is one script that parses, and the hit test is the desktop's describe and keys.
+        "for (const script of built) new Function(`return ${script}`);\n"
+        "console.log(JSON.stringify([\n"
+        "  built[0].includes(desktop.DESCRIBE_JS) && built[0].includes(desktop.KEY_JS),\n"
+        "  built[1].includes('\"e7\"'),\n"
+        "]));\n",
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        [node, str(check)], capture_output=True, text=True, timeout=30, check=True
+    )
+    assert json.loads(result.stdout) == [True, True]
 
 
 def test_internal_addresses_match_the_desktop() -> None:

@@ -17,9 +17,9 @@ from omnigent.db.account_authority import (
     target_account_scope,
 )
 from omnigent.db.db_models import current_workspace_id, workspace_scope
-from omnigent.entities import Conversation
+from omnigent.entities import Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory.project_settings import factory_settings
+from omnigent.factory.project_settings import factory_enabled
 from omnigent.planes.api import (
     RoleSessionReply,
     RoleSessionRequest,
@@ -51,6 +51,9 @@ _ROLE_CREATE_FIELDS = frozenset(
         "cost_control_mode_override",
         "subagent_routing_override",
         "mcp_registry_services",
+        "host_type",
+        "sandbox_provider",
+        "workspaces",
     }
 )
 
@@ -379,7 +382,7 @@ class InProcessRoleSessions:
             if projects is not None
             else None
         )
-        if project is None or factory_settings(project.config).get("enabled") is not True:
+        if project is None or not factory_enabled(project.config):
             raise OmnigentError(
                 "Role session creation is unavailable", code=ErrorCode.RUNNER_UNAVAILABLE
             )
@@ -427,7 +430,7 @@ class InProcessRoleSessions:
                                 code=ErrorCode.RUNNER_UNAVAILABLE,
                             )
                     entry = _RoleStart(request)
-                    entry.task = asyncio.create_task(self._create(request))
+                    entry.task = asyncio.create_task(self._create(request, project))
                     self._starts[key] = entry
                     entry.task.add_done_callback(
                         lambda done, slot=entry: self._finished(key, slot, done)
@@ -490,7 +493,7 @@ class InProcessRoleSessions:
                 else:
                     entry.completed_at = time.monotonic()
 
-    async def _create(self, request: RoleSessionRequest) -> RoleSessionReply:
+    async def _create(self, request: RoleSessionRequest, project: Project) -> RoleSessionReply:
         if not request.fields.get("agent_id"):
             raise OmnigentError(
                 "agent_id is required to start this role", code=ErrorCode.INVALID_INPUT
@@ -520,6 +523,7 @@ class InProcessRoleSessions:
                 (b"x-omnigent-browser-agent-tools", request.browser_agent_tools.encode("ascii"))
             )
         context = Request({"type": "http", "app": self._app, "headers": headers})
+        context.state.role_project = project
         session = await self._app.state.session_create(
             context,
             request.user_id,

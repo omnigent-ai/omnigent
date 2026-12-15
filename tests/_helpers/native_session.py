@@ -84,12 +84,14 @@ def create_native_session(
     metadata: Mapping[str, Any] | None = None,
     model: str | None = None,
     instructions: str | None = None,
+    tool_groups: Mapping[str, bool] | None = None,
     headers: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Create an unbound wrapper session with caller metadata; return its response.
 
     Only Codex/Kiro materializers accept a model. Workspace, launch arguments,
-    and extra labels belong in metadata. Binding and cleanup stay with callers.
+    and extra labels belong in metadata. *tool_groups*, e.g. ``{"files": True}``,
+    replaces the wrapper spec's ``tool_groups``. Binding and cleanup stay with callers.
     """
     if model is not None and harness not in {"codex", "kiro"}:
         raise ValueError(f"The {harness} wrapper materializer does not accept a model")
@@ -133,11 +135,14 @@ def create_native_session(
             wrapper = HERMES_NATIVE_WRAPPER_VALUE
         else:
             raise ValueError(f"Unsupported native harness: {harness}")
-        if instructions is None:
+        if instructions is None and tool_groups is None:
             data = spec.read_bytes()
         else:
             document = yaml.safe_load(spec.read_text())
-            document["prompt"] = instructions
+            if instructions is not None:
+                document["prompt"] = instructions
+            if tool_groups is not None:
+                document["tool_groups"] = dict(tool_groups)
             data = yaml.safe_dump(document, sort_keys=False).encode()
 
     payload = dict(metadata) if metadata is not None else {}

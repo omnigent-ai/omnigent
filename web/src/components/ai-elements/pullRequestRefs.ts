@@ -22,6 +22,8 @@ export interface PullRequestRef {
 // extension (`#4242.md`); Han, kana and Hangul may border one outside a path segment.
 // A captured prefix replaces lookbehind for Safari < 16.4.
 const UNSPACED_SCRIPT = "\\p{scx=Han}\\p{scx=Hiragana}\\p{scx=Katakana}\\p{scx=Hangul}";
+// Reference boundaries inspect up to two characters beyond the number.
+const REFERENCE_LOOKAHEAD_CHARACTERS = 2;
 // `PR 12`, `pull requests 12, 34 and 56`, within one line. A number after the word must
 // stand alone: `PR 1.5`, `PR 1,234`, `PR 12/7` and `PR 12-3` stay text.
 const WORD_NUMBER_END = `(?!(?![${UNSPACED_SCRIPT}])[\\p{L}\\p{N}\\p{M}_]|#|[.,:/\\\\\u2013\u2014-][\\p{L}\\p{N}\\p{M}_])`;
@@ -80,10 +82,17 @@ const SOURCE_TOKEN =
   /\\#|&#0{0,5}35;|&#[xX]0{0,4}23;|&num;|\\[!-/:-@[-`{-~]|&#\d{1,7};|&#[xX][\dA-Fa-f]{1,6};|#/g;
 const ESCAPED_HASH = /^(?:\\#|&#0{0,5}35;|&#[xX]0{0,4}23;|&num;)$/;
 
+export interface PullRequestRefOptions {
+  /** Repository-shaped references are checked against an explicit allowlist by the caller. */
+  allowRepositoryPaths?: boolean;
+  /** Source offset where the server may have cut a reference short. */
+  incompleteAt?: number;
+}
+
 /** Remark plugin parking every pull request reference in a text node on a fragment link. */
-export function remarkPullRequestRefs() {
+export function remarkPullRequestRefs(options: PullRequestRefOptions = {}) {
   return (tree: MarkdownNode, file?: { value?: unknown }) =>
-    linkifyChildren(tree, typeof file?.value === "string" ? file.value : undefined);
+    linkifyChildren(tree, typeof file?.value === "string" ? file.value : undefined, options);
 }
 
 /**
@@ -108,7 +117,11 @@ function escapedHashes(node: MarkdownNode, source: string | undefined): boolean[
     : Array.from({ length: hashes }, () => true);
 }
 
-function linkifyChildren(node: MarkdownNode, source?: string): void {
+function linkifyChildren(
+  node: MarkdownNode,
+  source: string | undefined,
+  options: PullRequestRefOptions,
+): void {
   if (!node.children || LINK_NODE_TYPES.has(node.type)) return;
   const openOpaqueTags = new Map<string, number>();
   node.children = node.children.flatMap((child) => {
@@ -122,9 +135,19 @@ function linkifyChildren(node: MarkdownNode, source?: string): void {
     }
     if ([...openOpaqueTags.values()].some((open) => open > 0)) return [child];
     if (child.type === "text" && typeof child.value === "string") {
-      return splitPullRequestRefs(child.value, escapedHashes(child, source));
+      const end = child.position?.end.offset;
+      const incompleteAt = options.incompleteAt;
+      return splitPullRequestRefs(child.value, escapedHashes(child, source), {
+        ...options,
+        incompleteAt:
+          end !== undefined &&
+          incompleteAt !== undefined &&
+          end >= incompleteAt - REFERENCE_LOOKAHEAD_CHARACTERS
+            ? child.value.length - (end - incompleteAt)
+            : undefined,
+      });
     }
-    linkifyChildren(child, source);
+    linkifyChildren(child, source, options);
     return [child];
   });
 }
@@ -136,6 +159,7 @@ function linkifyChildren(node: MarkdownNode, source?: string): void {
 export function splitPullRequestRefs(
   text: string,
   escaped: readonly boolean[] | null = null,
+  options: PullRequestRefOptions = {},
 ): MarkdownNode[] {
   if (!MAY_HOLD_REF.test(text)) return [{ type: "text", value: text }];
   const nodes: MarkdownNode[] = [];
@@ -144,6 +168,12 @@ export function splitPullRequestRefs(
   let hashesBefore = 0;
   let scanned = 0;
   const park = (start: number, value: string, href: string) => {
+    if (
+      options.incompleteAt !== undefined &&
+      start + value.length >= options.incompleteAt - REFERENCE_LOOKAHEAD_CHARACTERS
+    ) {
+      return;
+    }
     if (start > last) nodes.push({ type: "text", value: text.slice(last, start) });
     nodes.push({
       type: "link",
@@ -177,8 +207,7 @@ export function splitPullRequestRefs(
     const valid = explicit
       ? PULL_REQUEST_NUMBER.test(number) &&
         isGitHubRepo(`${owner}/${repo}`) &&
-        !FILE_EXTENSION.test(repo) &&
-        !NON_OWNER.test(owner)
+        (options.allowRepositoryPaths || (!FILE_EXTENSION.test(repo) && !NON_OWNER.test(owner)))
       : PULL_REQUEST_NUMBER.test(number);
     if (!valid || followsPathSegment(text, match.index, prefix)) continue;
     if (escaped) {

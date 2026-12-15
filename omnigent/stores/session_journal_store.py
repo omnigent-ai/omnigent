@@ -24,7 +24,7 @@ from collections.abc import Mapping, Sequence
 from itertools import batched
 from typing import Any, TypeVar
 
-from sqlalchemy import Select, delete, func, select, tuple_, update
+from sqlalchemy import Row, Select, delete, func, select, tuple_, update
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -208,7 +208,7 @@ class SessionJournalStore:
                 )
         return stored
 
-    def _entries(self, rows: Sequence[SqlSessionJournalEntry]) -> list[JournalEntry]:
+    def _entries(self, rows: Sequence[SqlSessionJournalEntry | Row[Any]]) -> list[JournalEntry]:
         """Decode rows into entries, their contents in one batch."""
         contents = self._decode_contents([row.content for row in rows]) if rows else []
         return [
@@ -686,7 +686,7 @@ class SessionJournalStore:
         before_id = _entry_id(before, "before") if before is not None else None
         ascending = order == "asc"
         position = SqlSessionJournalEntry.position
-        stmt = select(SqlSessionJournalEntry).where(
+        stmt = select(SqlSessionJournalEntry.__table__).where(
             SqlSessionJournalEntry.workspace_id == current_workspace_id(),
             SqlSessionJournalEntry.conversation_id == conversation_id,
         )
@@ -703,7 +703,7 @@ class SessionJournalStore:
                 stmt = stmt.where(position < cut if ascending else position > cut)
             stmt = stmt.order_by(position.asc() if ascending else position.desc())
             stmt = _using(stmt, _page_index(kind=kind is not None, step=step is not None))
-            rows = list(session.execute(stmt.limit(limit + 1)).scalars())
+            rows = session.execute(stmt.limit(limit + 1)).all()
         return JournalPage(entries=self._entries(rows[:limit]), has_more=len(rows) > limit)
 
     def current_plan(self, conversation_id: str) -> JournalEntry | None:

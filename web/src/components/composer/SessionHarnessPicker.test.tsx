@@ -109,7 +109,7 @@ it("keeps the same picker when a new chat's draft becomes a session and gains a 
 it("with a ⌘K source, offers Model and Reasoning Effort that change the session as the menu does", async () => {
   useChatStore.setState({ conversationId: "active", llmModel: "opus" });
   const store = useChatStore.getState();
-  const setModel = vi.spyOn(store, "setModel").mockResolvedValue();
+  const setModel = vi.spyOn(store, "setModel").mockResolvedValue(true);
   const setEffort = vi.spyOn(store, "setEffort").mockResolvedValue();
   const setCostControlMode = vi.spyOn(store, "setCostControlMode").mockResolvedValue();
   renderOpenSessionPicker("composer:active");
@@ -132,6 +132,31 @@ it("with a ⌘K source, offers Model and Reasoning Effort that change the sessio
   await waitFor(() => expect(setEffort).toHaveBeenCalledWith("high"));
 });
 
+it("skips a model change's follow-up steps when a newer pick replaced it", async () => {
+  // Routing is on, so a landed model pick would go on to turn it off.
+  useChatStore.setState({
+    conversationId: "active",
+    llmModel: "opus",
+    costControlModeOverride: "on",
+  });
+  const store = useChatStore.getState();
+  // The pick waited out a rate limit, and a newer one replaced it.
+  const setModel = vi.spyOn(store, "setModel").mockResolvedValue(false);
+  const setCostControlMode = vi.spyOn(store, "setCostControlMode").mockResolvedValue();
+  renderOpenSessionPicker("composer:active");
+
+  const model = expectSetting(registeredPaletteCommands(), "Model", {
+    choices: ["Smart Routing", "Opus", "Sonnet"],
+  });
+  await act(async () => chooseSettingValue(model, "Sonnet"));
+  await waitFor(() =>
+    expect(setModel).toHaveBeenCalledWith("sonnet", { expectConfirmation: true }),
+  );
+  await act(async () => {});
+  // The newer pick owns routing and effort; this one doesn't touch them.
+  expect(setCostControlMode).not.toHaveBeenCalled();
+});
+
 it("shows and changes the given session, not the active conversation", async () => {
   useChatStore.setState({ conversationId: "active", llmModel: "opus" });
   conversationRegistry.acquire("cell").setState({
@@ -140,7 +165,7 @@ it("shows and changes the given session, not the active conversation", async () 
     costControlModeOverride: "on",
   });
   const store = useChatStore.getState();
-  const setModel = vi.spyOn(store, "setModel").mockResolvedValue();
+  const setModel = vi.spyOn(store, "setModel").mockResolvedValue(true);
   const setEffort = vi.spyOn(store, "setEffort").mockResolvedValue();
   const setCostControlMode = vi.spyOn(store, "setCostControlMode").mockResolvedValue();
   render(
