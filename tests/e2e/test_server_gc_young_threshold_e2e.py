@@ -10,13 +10,14 @@ bringing the next full collection closer.
 
 This boots two real ``omnigent server`` processes on SQLite, one with
 ``OMNIGENT_SERVER_GC_YOUNG_THRESHOLD`` unset (the default) and one with it set to
-``20000``, seeds each with the same sessions through the API, and sends each the same
-fixed mix of requests (session list, session reads, item pages, appended items, host
-list) at the same concurrency. A test-owned ``gc.callbacks`` probe, installed by the
-bootstrap before the CLI runs and identical on every branch, counts in the server:
-collections per generation, and for each generation-1 collection the objects promoted
-(young objects at its start minus the objects it collected). The window is bracketed
-by ``gc.collect(1)``, so objects still alive at its end are counted as promoted too.
+``20000``, seeds each with the same sessions through the API (each gets the same
+appended items), and sends each the same fixed mix of reads (session list, session
+reads, item pages, host list) at the same concurrency. A test-owned ``gc.callbacks``
+probe, installed by the bootstrap before the CLI runs and identical on every branch,
+counts in the server: collections per generation, and for each generation-1 collection
+the survivors it moves into generation 2 (young objects at its start minus the objects
+it collected), which is what counts toward the next full collection. The window is
+bracketed by ``gc.collect(1)``, so objects still alive at its end are counted too.
 
 Promotions are a count of objects, not a time, so the comparison holds on a loaded
 machine. With the threshold raised, the server must promote less than a tenth as many
