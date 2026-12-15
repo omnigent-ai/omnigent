@@ -831,7 +831,9 @@ export function ApprovalCard({
           componentId="approval.approve_allow_edits"
         >
           <CheckIcon className="mr-1 size-3.5" />
-          Accept & allow all edits
+          {hasPermissionDirectories
+            ? "Accept all edits & allow directories"
+            : "Accept & allow all edits"}
         </Button>
       )}
       {!hasPermissionDirectories && rememberTarget && (

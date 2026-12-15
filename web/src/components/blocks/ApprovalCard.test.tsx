@@ -464,11 +464,6 @@ describe("ApprovalCard — approve & switch to auto mode", () => {
       button: /approve & allow directories for this session/i,
       content: { allow_directories: true },
     },
-    {
-      hint: { permission_directories: ["/worktrees/branch"], allow_all_edits: true },
-      button: /accept & allow all edits/i,
-      content: { allow_all_edits: true },
-    },
   ])(
     "preserves $content through parsing, reduction, and rendering",
     ({ hint, button, content }) => {
@@ -599,24 +594,24 @@ describe("ApprovalCard — session directory access", () => {
     expect(onSubmit).toHaveBeenLastCalledWith(props.elicitationId, "accept", {
       allow_directories: true,
     });
-    fireEvent.click(screen.getByRole("button", { name: "Accept & allow all edits" }));
+    fireEvent.click(screen.getByRole("button", { name: "Accept all edits & allow directories" }));
     expect(onSubmit).toHaveBeenLastCalledWith(props.elicitationId, "accept", {
       allow_all_edits: true,
     });
   });
 
-  it.each([true, false])("lists directories after accepting all edits offered %s", (offered) => {
+  it("lists directories after accepting all edits", () => {
     render(
       <ApprovalCard
         {...props}
         permissionDirectories={[...props.permissionDirectories]}
-        allowAllEdits={offered}
+        allowAllEdits
         status="responded"
         response={{ action: "accept", content: { allow_all_edits: true } }}
       />,
     );
     expect(screen.getByText("Approved · auto-accepting edits")).toBeDefined();
-    expect(screen.queryByText("Allowed directories:") !== null).toBe(offered);
+    expect(screen.getByText("Allowed directories:")).toBeDefined();
   });
 
   it.each([

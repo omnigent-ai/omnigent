@@ -413,9 +413,9 @@ continues with the answer and the session no longer needs a response.
 Claude directory requests show the exact directories in Chat, Inbox, and the
 standalone page. Approve once, reject, or allow those directories for the
 session; the directory choice preserves the current permission mode. When Claude
-also offers to accept edits from Manual mode, Chat and Inbox add "Accept & allow
-all edits", which grants those directories and switches the session to accept
-edits, so later edits there stop prompting.
+also offers to accept edits from Manual mode, Chat and Inbox add "Accept all
+edits & allow directories", which grants those directories and switches the
+session to accept edits, so later edits there stop prompting.
 
 **Skill contents:** Settings → Harnesses → configured harness card (or gear),
 then Skills → a skill, or Plugins → a plugin → a skill. Back returns to the

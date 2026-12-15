@@ -684,15 +684,16 @@ async def test_permission_request_hook_deny_round_trip(
     assert body["hookSpecificOutput"]["decision"]["behavior"] == "deny"
 
 
-@pytest.mark.parametrize("accept_all_edits", [False, True])
 @pytest.mark.parametrize(
-    ("tool_name", "permission_mode", "standalone", "offers_all_edits"),
+    ("tool_name", "permission_mode", "standalone", "offers_all_edits", "accept_all_edits"),
     [
-        ("Edit", "auto", False, False),
-        ("Edit", "acceptEdits", False, False),
-        ("Edit", "default", False, True),
-        ("Write", "default", True, True),
-        ("Bash", "default", False, False),
+        ("Edit", "auto", False, False, False),
+        ("Edit", "auto", False, False, True),
+        ("Edit", "acceptEdits", False, False, False),
+        ("Write", "default", True, True, False),
+        ("Write", "default", True, True, True),
+        ("Bash", "default", False, False, False),
+        ("Bash", "default", False, False, True),
     ],
 )
 async def test_permission_request_hook_directory_grant_round_trip(

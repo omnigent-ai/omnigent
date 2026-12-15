@@ -470,12 +470,8 @@ def register_hooks_routes(
             and _allow_auto_mode_eligible(tool_name, permission_mode)
         ):
             extras["allow_auto_mode"] = True
-        # Edit tools → "Accept & allow all edits" (switches the session to
-        # acceptEdits via setMode). Stamped only for edit-tool prompts
-        # under a still-prompting mode — see _allow_all_edits_eligible.
-        # On a directory prompt it also grants the offered directories — see
-        # _allow_directory_edits_eligible. The verdict site re-checks the same
-        # predicates before honoring it.
+        # Edit tools under a still-prompting mode → switch the session to acceptEdits;
+        # a directory prompt also grants its directories. Re-checked at verdict.
         if is_claude and (
             _allow_directory_edits_eligible(tool_name, permission_mode, permission_suggestions)
             if permission_directories

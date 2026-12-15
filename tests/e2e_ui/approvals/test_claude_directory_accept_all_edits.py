@@ -95,7 +95,7 @@ def test_accept_all_edits_on_directory_prompt_stops_later_prompts(
     if os.environ.get("OMNIGENT_E2E_RECORD_DIR"):
         # Hold the offered directory and actions on screen before choosing one.
         page.wait_for_timeout(2_000)
-    card.get_by_role("button", name="Accept & allow all edits").click()
+    card.get_by_role("button", name="Accept all edits & allow directories").click()
 
     expect(page.get_by_text(completion)).to_be_visible(timeout=90_000)
     expect(page.locator(_PENDING_CARD)).to_have_count(0)
