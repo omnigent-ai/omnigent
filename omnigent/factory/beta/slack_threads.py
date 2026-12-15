@@ -186,12 +186,13 @@ def slot_tool(call: BetaToolCall) -> str:
         )
     if result.status != "reserved":
         raise BetaStoreError("Duplicate Slack reply or previously attempted post; do not post")
-    output = {
+    output: dict[str, str | int] = {
         "channel_id": destination.channel_id,
         "thread_ts": destination.thread_ts,
         "reservation": reservation,
-        "attempt": result.attempt,
     }
+    if result.attempt:
+        output["attempt"] = result.attempt
     if instructions:
         output["reply_instructions"] = instructions
     return json.dumps(output)
@@ -204,8 +205,9 @@ def record_tool(call: BetaToolCall) -> str:
         body = ReplyRecord.model_validate(call.arguments)
     except ValidationError as exc:
         raise BetaStoreError(
-            "Give reservation, attempt, ok, and slack_ts for success; for a retryable refusal, "
-            "give ok=false, refused_before_send=true and nonnegative retry_after seconds"
+            "Give reservation, attempt only if the slot returned one, ok, and slack_ts for "
+            "success; for a retryable refusal, give ok=false, refused_before_send=true and "
+            "nonnegative retry_after seconds"
         ) from exc
     changed = record_reply_outcome(
         call.runtime.beta,

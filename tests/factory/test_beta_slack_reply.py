@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from typing import Any
 
 import pytest
 
@@ -13,6 +14,31 @@ from tests.factory._beta_helpers import FakeClock
 pytestmark = pytest.mark.usefixtures("_beta_registry")
 
 CHANNEL, THREAD, DIGEST = "C0123ABC", "1700000000.000100", "a" * 64
+
+
+def test_reopened_reply_is_fenced_against_legacy_outcome_writers(
+    store: SqlAlchemyBetaFactoryStore, project: str
+) -> None:
+    assert slack_reply.reserve_reply(
+        store, project, "legacy-writer", DIGEST, CHANNEL, THREAD
+    ) == slack_reply.ReplyReservation("reserved")
+    assert slack_reply.record_reply_outcome(
+        store, project, "legacy-writer", "refused_before_send", retry_after=0
+    )
+    assert slack_reply.reserve_reply(
+        store, project, "legacy-writer", DIGEST, CHANNEL, THREAD
+    ) == slack_reply.ReplyReservation("reserved", attempt=1)
+    reopened = store.get_doc(project, "slack_msg", "r:legacy-writer")
+    assert reopened is not None
+
+    def legacy_outcome(payload: dict[str, Any]) -> dict[str, Any] | None:
+        if payload.get("v") != 1 or payload.get("status") != "pending":
+            return None
+        return {**payload, "status": "posted", "slack_ts": "1700000001.000100"}
+
+    assert not store.update_doc(project, "slack_msg", "r:legacy-writer", legacy_outcome)
+    assert store.get_doc(project, "slack_msg", "r:legacy-writer") == reopened
+    assert reopened.payload["v"] == 2
 
 
 @pytest.mark.parametrize("thread_ts", [None, THREAD], ids=["top-level", "thread"])
@@ -40,7 +66,6 @@ def test_reply_destinations_have_independent_hourly_limits_and_stable_keys(
         "thread_ts": destination,
         "status": "pending",
         "reserved_at": reserved_at,
-        "attempt": 0,
     }
     if thread_ts is not None:
         assert marker.encode() == b"h0500000:C0123ABC:1700000000.000100:reply-0"
@@ -144,7 +169,7 @@ def test_only_refused_before_send_can_reopen_after_its_wait(
                 project,
                 reply_id,
                 outcome,
-                attempt=original.payload["attempt"],
+                attempt=original.payload.get("attempt", 0),
                 slack_ts="1700000001.000100" if outcome == "posted" else None,
                 retry_after=0 if outcome == "refused_before_send" else None,
             )
@@ -166,13 +191,18 @@ def test_only_refused_before_send_can_reopen_after_its_wait(
     assert slack_reply.reserve_reply(
         store, project, reply_id, DIGEST, CHANNEL, THREAD
     ) == slack_reply.ReplyReservation("rate_limited", retry_after=3600 - int(clock.now) % 3600)
-    clock.now += 3600
+    clock.now += 86400
     assert slack_reply.reserve_reply(
         store, project, reply_id, DIGEST, CHANNEL, THREAD
     ) == slack_reply.ReplyReservation("reserved", attempt=2)
     reopened = store.get_doc(project, "slack_msg", f"r:{reply_id}")
     assert reopened is not None and reopened.expires_day == original.expires_day
-    assert reopened.payload == {**original.payload, "reserved_at": int(clock.now), "attempt": 2}
+    assert reopened.payload == {
+        **original.payload,
+        "v": 2,
+        "reserved_at": int(clock.now),
+        "attempt": 2,
+    }
     timestamp = "1700000001.000100" if terminal == "posted" else None
     assert slack_reply.record_reply_outcome(
         store, project, reply_id, terminal, slack_ts=timestamp, attempt=2

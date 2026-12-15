@@ -79,18 +79,19 @@ def reserve_reply(
     hour = now // 3600
     prefix = f"h{hour:07d}:"
     fingerprint = {"digest": digest, "channel_id": channel_id, "thread_ts": destination}
-    payload = {"v": 1, **fingerprint, "status": "pending", "reserved_at": now, "attempt": 0}
+    payload = {"v": 1, **fingerprint, "status": "pending", "reserved_at": now}
 
     def reopen(current: dict[str, Any]) -> dict[str, Any] | None:
         if (
-            current.get("v") == 1
+            current.get("v") in (1, 2)
             and current.get("status") == "refused_before_send"
             and type(current.get("retry_at")) is int
             and current["retry_at"] <= now
             and type(current.get("attempt", 0)) is int
             and all(current.get(key) == value for key, value in fingerprint.items())
         ):
-            return {**payload, "attempt": current.get("attempt", 0) + 1}
+            # Legacy outcome writers only accept v=1 pending records.
+            return {**payload, "v": 2, "attempt": current.get("attempt", 0) + 1}
         return None
 
     reservation = store.reserve_doc(
@@ -116,7 +117,7 @@ def reserve_reply(
     attempt = payload.get("attempt", 0)
     if any(payload.get(key) != value for key, value in fingerprint.items()):
         return ReplyReservation("conflict")
-    if payload.get("v") != 1:
+    if payload.get("v") not in (1, 2):
         return ReplyReservation("unconfirmed")
     status = payload.get("status")
     if status == "pending":
@@ -182,7 +183,7 @@ def record_reply_outcome(
         f"r:{reply_id}",
         change,
         matches=lambda payload: (
-            payload.get("v") == 1
+            payload.get("v") in (1, 2)
             and payload.get("status") == "pending"
             and payload.get("attempt", 0) == attempt
         ),

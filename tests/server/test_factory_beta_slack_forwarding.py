@@ -592,7 +592,6 @@ async def test_slack_reply_instructions_in_forward_and_slot(
         "channel_id": "C0FORWARD",
         "thread_ts": "1700000000.000100",
         "reservation": "a06ea99b69af7267ed2d4dd2931a2a49dbc5e8f7b2ee346ff7365ff61dbc1f83",
-        "attempt": 0,
     }
     if instructions:
         expected_slot["reply_instructions"] = instructions
@@ -1141,10 +1140,19 @@ async def test_ticket_thread_reports_find_saved_labels_and_enforce_posting_limit
     manager: Any, reply_permalink: bool
 ) -> None:
     """Saved labels and caller roles must be rechecked when reserving, not just when filed."""
+    from pydantic import BaseModel, ConfigDict, Field, StrictBool
+
     from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
     from omnigent.factory.instructions import FactoryInstructionsProvider
     from tests.factory._beta_helpers import FakeClock
     from tests.server.test_factory_tools import _call, _with_tools
+
+    class LegacyReplyRecord(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+
+        reservation: str = Field(pattern=r"^[0-9a-f]{64}$")
+        ok: StrictBool
+        slack_ts: str | None = Field(default=None, max_length=32)
 
     env = manager
     clock = FakeClock()
@@ -1243,14 +1251,22 @@ async def test_ticket_thread_reports_find_saved_labels_and_enforce_posting_limit
         assert (slot["channel_id"], slot["thread_ts"]) == ("C0FORWARD", "1700000000.000100")
         posts.append((slot["channel_id"], slot["thread_ts"], message))
         clock.now += 5
+        record_body: dict[str, Any] = {
+            "reservation": slot["reservation"],
+            "ok": True,
+            "slack_ts": f"1700000001.{number:06d}",
+        }
+        if number == 0:
+            assert slot["attempt"] == 1
+            record_body["attempt"] = slot["attempt"]
+        else:
+            assert "attempt" not in slot
+            LegacyReplyRecord.model_validate(record_body)
         failed, recorded = await _call(
             env.client,
             headers,
             "slack_thread_reply_record",
-            reservation=slot["reservation"],
-            attempt=slot["attempt"],
-            ok=True,
-            slack_ts=f"1700000001.{number:06d}",
+            **record_body,
         )
         assert not failed and recorded == {"recorded": True}, recorded
         if number == 0:
