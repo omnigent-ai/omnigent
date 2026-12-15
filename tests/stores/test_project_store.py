@@ -20,6 +20,7 @@ from omnigent.db.db_models import (
     SqlProject,
     SqlProjectShare,
     SqlProjectTicketCounter,
+    workspace_scope,
 )
 from omnigent.db.query_context import current_query_name
 from omnigent.db.utils import create_small_pool_engine, run_write_transaction
@@ -620,6 +621,52 @@ def test_list_scoped_to_owner(store: SqlAlchemyProjectStore) -> None:
 def test_list_empty(store: SqlAlchemyProjectStore) -> None:
     """``list`` returns an empty list when the owner has no projects."""
     assert store.list(user_id="alice@example.com") == []
+
+
+@pytest.mark.parametrize("owner", [None, "owner@example.test"])
+def test_list_page_cursor_skips_config(
+    store: SqlAlchemyProjectStore, monkeypatch: pytest.MonkeyPatch, owner: str | None
+) -> None:
+    """A cursor needs only its timestamp and exact owner, not its compressed config."""
+    monkeypatch.setattr(project_store_module, "now_epoch", lambda: 0)
+    project_ids = [f"{index:032x}" for index in range(1, 7)]
+    cursor_config = {"notes": "cursor settings " * 3000}
+    with workspace_scope(11):
+        projects = [
+            store.create(
+                project_id,
+                f"Project {index}",
+                owner,
+                cursor_config if index == 1 else {"icon": "folder"},
+            )
+            for index, project_id in enumerate(project_ids[:4])
+        ]
+        store.create(project_ids[4], "Other owner", "other@example.test")
+    with workspace_scope(12):
+        store.create(project_ids[5], "Other workspace", owner)
+
+    with workspace_scope(11):
+        assert store.list_page(user_id=owner, limit=2) == (projects[:2], True)
+        with recorded_statements(engines=[store._engine]) as statements:
+            page = store.list_page(user_id=owner, limit=1, after_id=project_ids[1])
+        assert page == (projects[2:3], True)
+        reads = [sql for sql in statements if sql.lstrip().startswith("SELECT")]
+        assert len(reads) == 2
+        assert reads[0].split("FROM")[0].strip() == (
+            "SELECT projects.created_at, projects.user_id"
+        )
+        assert "projects.config" in reads[1]
+        assert store.list_page(user_id=owner, limit=2, after_id=project_ids[2]) == (
+            projects[3:],
+            False,
+        )
+        assert store.list_page(user_id=owner, limit=2, after_id=project_ids[3]) == ([], False)
+        for invalid_cursor in ("0" * 32, project_ids[4], project_ids[5]):
+            with pytest.raises(ValueError, match="after must be the id of one of your projects"):
+                store.list_page(user_id=owner, limit=1, after_id=invalid_cursor)
+        if owner is not None:
+            with pytest.raises(ValueError, match="after must be the id of one of your projects"):
+                store.list_page(user_id=owner.upper(), limit=1, after_id=project_ids[1])
 
 
 # ── single-user (None owner) vs multi-user isolation ────────────────────────
