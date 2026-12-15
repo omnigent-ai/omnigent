@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Coroutine
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Query, Request, Response
 from fastapi.routing import APIRoute
@@ -23,7 +23,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
-from omnigent.server.feature_flags import Feature, deployment_gate_enabled
+from omnigent.server.feature_flags import Feature
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.session_orchestration import require_private_bound_source
 from omnigent.stores.conversation_store import ConversationStore
@@ -101,6 +101,23 @@ class MemoryDeleteResponse(BaseModel):
     deleted: bool
 
 
+class MemoryBatchDeleteRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    paths: list[Annotated[str, Field(max_length=MAX_PATH_LENGTH)]] = Field(
+        min_length=1, max_length=MAX_PAGE_SIZE
+    )
+
+
+class MemoryBatchDeleteResult(BaseModel):
+    path: str
+    status: Literal["deleted", "missing", "failed"]
+
+
+class MemoryBatchDeleteResponse(BaseModel):
+    results: list[MemoryBatchDeleteResult]
+
+
 def _entry_response(entry: MemoryEntry) -> MemoryEntryResponse:
     """Drop the actor: it is always the caller."""
     return MemoryEntryResponse(
@@ -140,15 +157,6 @@ class _MemoryRoute(APIRoute):
         return memory_handler
 
 
-async def memory_preference_enabled(request: Request) -> bool:
-    async_gate = getattr(request.app.state, "managed_memory_opt_out_async", None)
-    if async_gate is not None:
-        return await async_gate()
-    return deployment_gate_enabled(
-        getattr(request.app.state, "managed_memory_opt_out", False), "managed_memory_opt_out"
-    )
-
-
 class _MemoryPreferenceRoute(APIRoute):
     def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
         handler = super().get_route_handler()
@@ -156,7 +164,7 @@ class _MemoryPreferenceRoute(APIRoute):
         async def preference_handler(request: Request) -> Response:
             if not request.app.state.feature_flags.enabled(Feature.MEMORY):
                 raise OmnigentError("Memory is disabled", code=ErrorCode.NOT_FOUND)
-            if not await memory_preference_enabled(request):
+            if getattr(request.app.state, "user_settings_store", None) is None:
                 raise OmnigentError("Memory setting is unavailable", code=ErrorCode.NOT_FOUND)
             return await handler(request)
 
@@ -186,11 +194,7 @@ def create_memory_router(
 
     async def resolve_actor(request: Request) -> MemoryActor:
         agent_call = bool((request.headers.get(ORCHESTRATION_SOURCE_HEADER) or "").strip())
-        check_preference = (
-            agent_call
-            and user_settings_store is not None
-            and await memory_preference_enabled(request)
-        )
+        check_preference = agent_call and user_settings_store is not None
         return await asyncio.to_thread(checked_actor, request, agent_call, check_preference)
 
     def checked_actor(request: Request, agent_call: bool, check_preference: bool) -> MemoryActor:
@@ -240,6 +244,16 @@ def create_memory_router(
         actor = await resolve_actor(request)
         return MemoryDeleteResponse(
             deleted=await asyncio.to_thread(memory_store.delete, actor, path)
+        )
+
+    @router.post("/memory/entries:batchDelete", response_model=MemoryBatchDeleteResponse)
+    async def batch_delete_entries(
+        request: Request, body: MemoryBatchDeleteRequest
+    ) -> MemoryBatchDeleteResponse:
+        actor = await resolve_actor(request)
+        results = await asyncio.to_thread(memory_store.delete_many, actor, body.paths)
+        return MemoryBatchDeleteResponse(
+            results=[MemoryBatchDeleteResult(path=path, status=status) for path, status in results]
         )
 
     @router.get("/memory/entries", response_model=MemoryEntryList)

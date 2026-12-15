@@ -138,6 +138,35 @@ async def test_users_cannot_see_each_others_memory(auth_client: httpx.AsyncClien
         await auth_client.delete("/v1/memory/entry", params={"path": "/secret"}, headers=BOB)
     ).json() == {"deleted": False}
 
+    batch = await auth_client.post(
+        "/v1/memory/entries:batchDelete", json={"paths": ["/secret"]}, headers=BOB
+    )
+    assert batch.json() == {"results": [{"path": "/secret", "status": "missing"}]}
+    assert (
+        await auth_client.get("/v1/memory/entry", params={"path": "/secret"}, headers=ALICE)
+    ).status_code == 200
+
+
+async def test_batch_delete_reports_each_outcome_and_bounds_input(auth_client: httpx.AsyncClient):
+    await _write(auth_client, ALICE, "/present", "x")
+    result = await auth_client.post(
+        "/v1/memory/entries:batchDelete",
+        json={"paths": ["/present", "/missing", "relative"]},
+        headers=ALICE,
+    )
+    assert result.json() == {
+        "results": [
+            {"path": "/present", "status": "deleted"},
+            {"path": "/missing", "status": "missing"},
+            {"path": "relative", "status": "failed"},
+        ]
+    }
+    for paths in ([], ["/entry"] * 101):
+        response = await auth_client.post(
+            "/v1/memory/entries:batchDelete", json={"paths": paths}, headers=ALICE
+        )
+        assert response.status_code == 422
+
 
 async def test_the_actor_cannot_be_supplied_by_the_request(auth_client: httpx.AsyncClient):
     response = await auth_client.put(
@@ -234,6 +263,9 @@ _JSON = {"content-type": "application/json"}
         ),
         pytest.param("PUT", "/v1/memory/entry", {"json": {}}, id="write-without-fields"),
         pytest.param("POST", "/v1/memory/search", {"json": {}}, id="search-without-query"),
+        pytest.param(
+            "POST", "/v1/memory/entries:batchDelete", {"json": {"paths": []}}, id="empty-batch"
+        ),
         pytest.param(
             "PUT",
             "/v1/memory/entry",

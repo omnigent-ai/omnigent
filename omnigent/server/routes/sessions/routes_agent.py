@@ -112,7 +112,6 @@ from omnigent.server.routes._sessions.helpers import (
 from omnigent.server.routes._sessions.orchestration import (
     _handle_mcp_tools_call,
 )
-from omnigent.server.routes.memory import memory_preference_enabled
 from omnigent.server.routes.sessions.routes_permissions import (
     _policy_description,
     _policy_type,
@@ -511,14 +510,13 @@ def register_agent_routes(
         settings_store = getattr(request.app.state, "user_settings_store", None)
         if memory_on and settings_store is not None:
             try:
-                preference_on = await memory_preference_enabled(request)
-                if preference_on:
-                    owner = await session_owner() if permission_store is not None else None
-                    memory_opted_out = (
-                        permission_store is not None and owner is None
-                    ) or not await asyncio.to_thread(
-                        settings_store.get_managed_memory_enabled, user_id=owner
-                    )
+                preference_on = True
+                owner = await session_owner() if permission_store is not None else None
+                memory_opted_out = (
+                    permission_store is not None and owner is None
+                ) or not await asyncio.to_thread(
+                    settings_store.get_managed_memory_enabled, user_id=owner
+                )
             except Exception:
                 _logger.warning(
                     "Memory preference check failed for session %s; disabling memory",

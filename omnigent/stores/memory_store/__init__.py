@@ -25,7 +25,7 @@ import builtins
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from omnigent.errors import ErrorCode, OmnigentError
 
@@ -326,6 +326,19 @@ class MemoryStore(ABC):
         :param path: Absolute path.
         :returns: ``True`` when an entry was deleted.
         """
+
+    def delete_many(
+        self, actor: MemoryActor, paths: builtins.list[str]
+    ) -> builtins.list[tuple[str, Literal["deleted", "missing", "failed"]]]:
+        """Delete entries independently, preserving an outcome for every path."""
+        results: builtins.list[tuple[str, Literal["deleted", "missing", "failed"]]] = []
+        for path in paths:
+            try:
+                status = "deleted" if self.delete(actor, path) else "missing"
+            except Exception:  # noqa: BLE001 -- a backend failure affects only this entry.
+                status = "failed"
+            results.append((path, status))
+        return results
 
 
 def create_memory_store(

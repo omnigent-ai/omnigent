@@ -13,7 +13,7 @@ import posixpath
 import re
 import tarfile
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import AbstractContextManager, asynccontextmanager, suppress
 from dataclasses import dataclass
 from functools import partial
@@ -2531,8 +2531,6 @@ def create_app(
     host_session_recovery: DeploymentGate = False,
     proactive_agent_settings_store: ProactiveAgentSettingsStore | None = None,
     memory_store: MemoryStore | None = None,
-    managed_memory_opt_out: DeploymentGate = False,
-    managed_memory_opt_out_async: Callable[[], Awaitable[bool]] | None = None,
     space_store: SpaceStore | None = None,
     space_access: SpaceAccess | None = None,
     project_access_provider: ProjectAccessProvider | None = None,
@@ -3852,8 +3850,6 @@ def create_app(
     app.state.memory_available = lambda: (
         memory_store is not None and app.state.feature_flags.enabled(Feature.MEMORY)
     )
-    app.state.managed_memory_opt_out = managed_memory_opt_out
-    app.state.managed_memory_opt_out_async = managed_memory_opt_out_async
     app.state.memory_search_available = lambda: (
         app.state.memory_available() and memory_store is not None and memory_store.supports_search
     )

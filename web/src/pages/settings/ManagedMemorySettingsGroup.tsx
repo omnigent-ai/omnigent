@@ -70,6 +70,8 @@ function MemorySettings({ server, viewer }: MemorySettingsProps) {
   const client = useQueryClient();
   const [tokens, setTokens] = useState<(string | null)[]>([null]);
   const [pageIndex, setPageIndex] = useState(0);
+  const [prefixInput, setPrefixInput] = useState("");
+  const [prefix, setPrefix] = useState("");
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
   const [viewed, setViewed] = useState<string | null>(null);
   const [confirm, setConfirm] = useState(false);
@@ -106,13 +108,14 @@ function MemorySettings({ server, viewer }: MemorySettingsProps) {
     onSuccess: (saved) => client.setQueryData(preferenceKey, saved),
   });
   const page = useQuery({
-    queryKey: [...baseKey, "page", tokens[pageIndex]],
+    queryKey: [...baseKey, "page", prefix, tokens[pageIndex]],
     queryFn: async ({ signal }) => {
-      const params = new URLSearchParams();
+      const params = new URLSearchParams({ page_size: "25" });
+      if (prefix) params.set("prefix", prefix);
       const token = tokens[pageIndex];
       if (token) params.set("page_token", token);
       return readResponse<MemoryPage>(
-        await authenticatedFetch(`/v1/memory/entries${token ? `?${params}` : ""}`, { signal }),
+        await authenticatedFetch(`/v1/memory/entries?${params}`, { signal }),
       );
     },
   });
@@ -146,21 +149,71 @@ function MemorySettings({ server, viewer }: MemorySettingsProps) {
     setMessage(null);
     const paths = [...selected];
     const failed: string[] = [];
-    let cursor = 0;
     let succeeded = 0;
-    const worker = async () => {
-      while (active.current && cursor < paths.length) {
-        const path = paths[cursor++];
-        try {
-          // oxlint-disable-next-line no-await-in-loop -- workers bound concurrent deletes.
-          await deleteMemory(path);
-          succeeded++;
-        } catch {
-          failed.push(path);
+    for (let offset = 0; offset < paths.length && active.current; offset += 100) {
+      const chunk = paths.slice(offset, offset + 100);
+      try {
+        // oxlint-disable-next-line no-await-in-loop -- each batch is bounded.
+        const response = await authenticatedFetch("/v1/memory/entries:batchDelete", {
+          method: "POST",
+          retryRateLimited: false,
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ paths: chunk }),
+        });
+        let missingRoute = false;
+        if (response.status === 404 || response.status === 405) {
+          // oxlint-disable-next-line no-await-in-loop -- only an explicit missing route allows fallback.
+          const error = (await response
+            .clone()
+            .json()
+            .catch(() => null)) as {
+            detail?: unknown;
+          } | null;
+          missingRoute =
+            (response.status === 404 && error?.detail === "Not Found") ||
+            (response.status === 405 && error?.detail === "Method Not Allowed");
         }
+        if (missingRoute) {
+          let cursor = 0;
+          const worker = async () => {
+            while (active.current && cursor < chunk.length) {
+              const path = chunk[cursor++];
+              try {
+                // oxlint-disable-next-line no-await-in-loop -- workers bound concurrent deletes.
+                await deleteMemory(path);
+                succeeded++;
+              } catch {
+                failed.push(path);
+              }
+            }
+          };
+          // oxlint-disable-next-line no-await-in-loop -- finish this chunk before the next.
+          await Promise.all(Array.from({ length: Math.min(4, chunk.length) }, worker));
+        } else {
+          // oxlint-disable-next-line no-await-in-loop -- finish this chunk before the next.
+          const body = await readResponse<{
+            results: { path: string; status: "deleted" | "missing" | "failed" }[];
+          }>(response);
+          if (
+            !Array.isArray(body.results) ||
+            body.results.length !== chunk.length ||
+            body.results.some(
+              (result, index) =>
+                result.path !== chunk[index] ||
+                !["deleted", "missing", "failed"].includes(result.status),
+            )
+          ) {
+            throw new Error("Invalid batch delete response");
+          }
+          for (const result of body.results) {
+            if (result.status === "failed") failed.push(result.path);
+            else succeeded++;
+          }
+        }
+      } catch {
+        failed.push(...chunk);
       }
-    };
-    await Promise.all(Array.from({ length: Math.min(4, paths.length) }, worker));
+    }
     if (!active.current) return;
     setSelected(new Set(failed));
     setViewed(null);
@@ -230,6 +283,30 @@ function MemorySettings({ server, viewer }: MemorySettingsProps) {
           To import existing memories, use the /import-memory skill or ask Omnigent to import them
           in a session on a connected, running host with your files.
         </p>
+        <form
+          className="mt-4 flex flex-wrap items-end gap-2"
+          onSubmit={(event) => {
+            event.preventDefault();
+            setTokens([null]);
+            setPageIndex(0);
+            setViewed(null);
+            setPrefix(prefixInput.trim());
+          }}
+        >
+          <label className="flex flex-col gap-1 text-sm">
+            Path prefix
+            <input
+              className="rounded border border-input bg-background px-2 py-1"
+              value={prefixInput}
+              onChange={(event) => setPrefixInput(event.target.value)}
+              placeholder="/projects"
+              disabled={busy}
+            />
+          </label>
+          <Button type="submit" variant="outline" size="sm" disabled={busy}>
+            Filter
+          </Button>
+        </form>
         {page.isPending && <p className="mt-4 text-sm">Loading memories...</p>}
         {page.isError && (
           <div className="mt-4 text-sm" role="alert">

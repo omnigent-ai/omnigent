@@ -79,6 +79,9 @@ it("limits concurrent deletions and stops scheduling them after unmount", async 
   });
   vi.mocked(authenticatedFetch).mockImplementation(async (input, init) => {
     if (String(input) === "/v1/settings/managed-memory") return Response.json({ enabled: true });
+    if (String(input) === "/v1/memory/entries:batchDelete") {
+      return Response.json({ detail: "Not Found" }, { status: 404 });
+    }
     if (init?.method === "DELETE") {
       started++;
       await released;
@@ -102,8 +105,8 @@ it("limits concurrent deletions and stops scheduling them after unmount", async 
   expect(started).toBe(4);
 });
 
-it("navigates a full default-sized page and preserves selections across pages", async () => {
-  const entries = Array.from({ length: 105 }, (_, index) => ({
+it("navigates 25-entry pages and preserves selections across pages", async () => {
+  const entries = Array.from({ length: 30 }, (_, index) => ({
     path: `memory-${String(index).padStart(3, "0")}`,
     description: `Description ${index}`,
   }));
@@ -112,22 +115,22 @@ it("navigates a full default-sized page and preserves selections across pages", 
     if (url.pathname === "/v1/settings/managed-memory") {
       return Response.json({ enabled: true });
     }
-    expect(url.searchParams.has("page_size")).toBe(false);
-    const start = url.searchParams.has("page_token") ? 100 : 0;
+    expect(url.searchParams.get("page_size")).toBe("25");
+    const start = url.searchParams.has("page_token") ? 25 : 0;
     return Response.json({
-      entries: entries.slice(start, start + 100),
+      entries: entries.slice(start, start + 25),
       next_page_token: start === 0 ? "next" : null,
     });
   });
   mount(true);
   expect(await screen.findByText("memory-000")).toBeVisible();
-  expect(screen.getByText("memory-099")).toBeVisible();
+  expect(screen.getByText("memory-024")).toBeVisible();
   expect(screen.getByRole("button", { name: "Previous page" })).toBeDisabled();
   fireEvent.click(screen.getByRole("checkbox", { name: "Select memory-000" }));
   fireEvent.click(screen.getByRole("button", { name: "Next page" }));
-  expect(await screen.findByText("memory-104")).toBeVisible();
+  expect(await screen.findByText("memory-029")).toBeVisible();
   expect(screen.getByRole("button", { name: "Next page" })).toBeDisabled();
-  fireEvent.click(screen.getByRole("checkbox", { name: "Select memory-104" }));
+  fireEvent.click(screen.getByRole("checkbox", { name: "Select memory-029" }));
   expect(screen.getByText("2 selected across pages")).toBeVisible();
   fireEvent.click(screen.getByRole("button", { name: "Previous page" }));
   expect(await screen.findByText("memory-000")).toBeVisible();
@@ -135,7 +138,36 @@ it("navigates a full default-sized page and preserves selections across pages", 
   expect(screen.getByRole("button", { name: "Delete selected memories" })).toBeEnabled();
 });
 
-it("hides the toggle when preference rollout is off but keeps memory management", async () => {
+it("filters by path prefix, resets pagination, and keeps selections", async () => {
+  const requests: URL[] = [];
+  vi.mocked(authenticatedFetch).mockImplementation(async (input) => {
+    const url = new URL(String(input), "https://example.test");
+    if (url.pathname === "/v1/settings/managed-memory") return Response.json({ enabled: true });
+    requests.push(url);
+    const prefix = url.searchParams.get("prefix");
+    return Response.json({
+      entries: [{ path: prefix ? "/projects/note" : "/other", description: null }],
+      next_page_token: prefix || url.searchParams.has("page_token") ? null : "next",
+    });
+  });
+  mount(true);
+  await screen.findByText("/other");
+  fireEvent.click(screen.getByRole("checkbox", { name: "Select /other" }));
+  fireEvent.click(screen.getByRole("button", { name: "Next page" }));
+  await waitFor(() => expect(requests.at(-1)?.searchParams.get("page_token")).toBe("next"));
+  fireEvent.change(screen.getByLabelText("Path prefix"), { target: { value: "/projects" } });
+  fireEvent.click(screen.getByRole("button", { name: "Filter" }));
+  await screen.findByText("/projects/note");
+  expect(requests.at(-1)?.searchParams.get("prefix")).toBe("/projects");
+  expect(requests.at(-1)?.searchParams.has("page_token")).toBe(false);
+  expect(screen.getByText("1 selected across pages")).toBeVisible();
+  fireEvent.change(screen.getByLabelText("Path prefix"), { target: { value: "" } });
+  fireEvent.click(screen.getByRole("button", { name: "Filter" }));
+  await screen.findByText("/other");
+  expect(screen.getByRole("checkbox", { name: "Select /other" })).toBeChecked();
+});
+
+it("hides the toggle on older servers but keeps memory management", async () => {
   let finishPreference!: (response: Response) => void;
   vi.mocked(authenticatedFetch).mockImplementation(async (input) => {
     if (String(input) === "/v1/settings/managed-memory") {
@@ -161,6 +193,16 @@ it("browses pages, loads content on demand, and retries partial deletion", async
     const url = new URL(String(input), "https://example.test");
     if (url.pathname === "/v1/settings/managed-memory") {
       return Response.json({ enabled: true });
+    }
+    if (url.pathname.endsWith("/entries:batchDelete")) {
+      const paths = JSON.parse(String(init?.body)).paths as string[];
+      return Response.json({
+        results: paths.map((path) => {
+          if (path === "b" && failB) return { path, status: "failed" };
+          entries.delete(path);
+          return { path, status: "deleted" };
+        }),
+      });
     }
     if (init?.method === "DELETE") {
       const path = url.searchParams.get("path")!;
@@ -207,6 +249,67 @@ it("browses pages, loads content on demand, and retries partial deletion", async
   fireEvent.click(screen.getByRole("button", { name: "Delete memories" }));
   await waitFor(() => expect(entries.size).toBe(0));
   expect(await screen.findByText("1 removed or already absent.")).toBeTruthy();
+});
+
+it.each(["connection lost", "unknown 404"])(
+  "keeps an ambiguous batch selected without replaying individual deletes (%s)",
+  async (failure) => {
+    vi.mocked(authenticatedFetch).mockImplementation(async (input, init) => {
+      if (String(input) === "/v1/settings/managed-memory") return Response.json({ enabled: true });
+      if (init?.method === "POST") {
+        if (failure === "unknown 404") return Response.json({ detail: "unknown" }, { status: 404 });
+        throw new Error("connection lost");
+      }
+      return Response.json({
+        entries: [{ path: "/saved", description: null }],
+        next_page_token: null,
+      });
+    });
+    mount(true);
+    await screen.findByText("/saved");
+    fireEvent.click(screen.getByRole("checkbox", { name: "Select /saved" }));
+    fireEvent.click(screen.getByRole("button", { name: "Delete selected memories" }));
+    fireEvent.click(screen.getByRole("button", { name: "Delete memories" }));
+    expect(await screen.findByText(/1 could not be deleted/)).toBeVisible();
+    expect(screen.getByRole("checkbox", { name: "Select /saved" })).toBeChecked();
+    expect(
+      vi.mocked(authenticatedFetch).mock.calls.some(([, init]) => init?.method === "DELETE"),
+    ).toBe(false);
+  },
+);
+
+it("splits selections across pages into batches of at most 100", async () => {
+  const entries = Array.from({ length: 101 }, (_, index) => ({
+    path: `/memory-${index}`,
+    description: null,
+  }));
+  const batches: string[][] = [];
+  vi.mocked(authenticatedFetch).mockImplementation(async (input, init) => {
+    const url = new URL(String(input), "https://example.test");
+    if (url.pathname === "/v1/settings/managed-memory") return Response.json({ enabled: true });
+    if (url.pathname.endsWith("/entries:batchDelete")) {
+      const paths = JSON.parse(String(init?.body)).paths as string[];
+      batches.push(paths);
+      return Response.json({ results: paths.map((path) => ({ path, status: "deleted" })) });
+    }
+    const offset = Number(url.searchParams.get("page_token") ?? "0");
+    return Response.json({
+      entries: entries.slice(offset, offset + 25),
+      next_page_token: offset + 25 < entries.length ? String(offset + 25) : null,
+    });
+  });
+  mount(true);
+  for (const offset of [0, 25, 50, 75, 100]) {
+    // oxlint-disable-next-line no-await-in-loop -- each page must render before selection.
+    await screen.findByText(`/memory-${offset}`);
+    fireEvent.click(screen.getByRole("checkbox", { name: "Select all on this page" }));
+    if (offset < 100) fireEvent.click(screen.getByRole("button", { name: "Next page" }));
+  }
+  expect(screen.getByText("101 selected across pages")).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Delete selected memories" }));
+  fireEvent.click(screen.getByRole("button", { name: "Delete memories" }));
+  await waitFor(() => expect(batches.map((batch) => batch.length)).toEqual([100, 1]));
+  expect(await screen.findByText("101 removed or already absent.")).toBeVisible();
 });
 
 it("persists the workspace preference across mounts while keeping management available", async () => {

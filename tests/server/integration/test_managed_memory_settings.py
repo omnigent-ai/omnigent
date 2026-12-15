@@ -95,7 +95,6 @@ def memory_settings_server(tmp_path):
     )
     app.state.memory_available = lambda: gate.on
     app.state.memory_search_available = lambda: False
-    app.state.managed_memory_opt_out = True
     app.state.user_settings_store = settings
 
     @app.middleware("http")
@@ -212,17 +211,10 @@ def test_standalone_cli_wires_memory_preference(tmp_path, monkeypatch):
     assert UserSettingsStore(db_uri).get_managed_memory_enabled(user_id="local") is False
     assert client.get(path).json() == {"enabled": False}
 
-    # Other create_app callers remain opt-out-disabled unless they explicitly wire the gate.
-    factory_kwargs.pop("managed_memory_opt_out")
+    # Other create_app callers use the same memory beta and settings store.
     unwired = create_app(**factory_kwargs)
-    with patch.object(
-        unwired.state.user_settings_store,
-        "get_managed_memory_enabled",
-        side_effect=AssertionError("preference read"),
-    ):
-        unwired_client = TestClient(unwired, raise_server_exceptions=False)
-        assert unwired_client.get(path).status_code == 404
-        assert unwired_client.put(path, json={"enabled": False}).status_code == 404
+    unwired_client = TestClient(unwired, raise_server_exceptions=False)
+    assert unwired_client.get(path).json() == {"enabled": False}
 
 
 @pytest.mark.parametrize("value", ["invalid", "x" * 17])
@@ -257,6 +249,7 @@ def test_memory_choice_requires_auth_and_rejects_caller_supplied_identity(memory
         ("get", "/v1/memory/entry", {"params": {"path": "/note"}}),
         ("put", "/v1/memory/entry", {"json": {"path": "/note", "content": "changed"}}),
         ("delete", "/v1/memory/entry", {"params": {"path": "/note"}}),
+        ("post", "/v1/memory/entries:batchDelete", {"json": {"paths": ["/note"]}}),
         ("post", "/v1/memory/search", {"json": {"query": "note"}}),
     ],
 )
@@ -264,11 +257,6 @@ def test_saved_opt_out_blocks_each_agent_operation(memory_settings_server, metho
     server = memory_settings_server
     http = server.client
 
-    async def enabled():
-        return True
-
-    server.app.state.managed_memory_opt_out = False
-    server.app.state.managed_memory_opt_out_async = enabled
     assert http.put("/v1/settings/managed-memory", json={"enabled": False}).status_code == 200
     with pytest.raises(OmnigentError) as error:
         getattr(http, method)(path, headers=server.runner_headers, **kwargs)
@@ -317,10 +305,6 @@ def test_feature_off_does_not_query_preferences_and_launch_headers_distinguish_o
     assert spec.memory_opted_out is True
     server.gate.on = False
 
-    async def unexpected_rollout_check():
-        raise AssertionError("rollout gate read while memory is off")
-
-    server.app.state.managed_memory_opt_out_async = unexpected_rollout_check
     statements = []
 
     def record(_connection, _cursor, statement, _parameters, _context, _many):
@@ -398,41 +382,24 @@ def test_bundle_only_advertises_usable_preferences_and_survives_errors(memory_se
     assert headers[MEMORY_HEADER] == "1"
     server.app.state.user_settings_store = server.settings
 
-    async def unavailable():
-        raise RuntimeError("unavailable gate")
-
     with patch.object(server.settings, "get_managed_memory_enabled", side_effect=RuntimeError):
         response = server.client.get(path)
         assert response.status_code == 200
         assert response.headers[MEMORY_HEADER] == "0"
         assert response.headers[MEMORY_OPT_OUT_HEADER] == "1"
-    server.app.state.managed_memory_opt_out_async = unavailable
-    response = server.client.get(path)
-    assert response.status_code == 200
-    assert response.headers[MEMORY_HEADER] == "0"
-    assert response.headers[MEMORY_OPT_OUT_HEADER] == "1"
 
 
-@pytest.mark.parametrize("async_gate", [False, True])
-def test_opt_out_rollout_off_skips_preference_queries(memory_settings_server, async_gate):
+def test_missing_settings_store_does_not_query_preferences(memory_settings_server):
     server = memory_settings_server
     http = server.client
     assert http.put("/v1/settings/managed-memory", json={"enabled": False}).status_code == 200
-
-    async def disabled():
-        return False
-
-    if async_gate:
-        server.app.state.managed_memory_opt_out_async = disabled
-    else:
-        server.app.state.managed_memory_opt_out = False
+    server.app.state.user_settings_store = None
     with patch.object(
         server.settings, "get_managed_memory_enabled", side_effect=AssertionError("query")
     ):
         with pytest.raises(OmnigentError) as error:
             http.get("/v1/settings/managed-memory")
         assert error.value.code == ErrorCode.NOT_FOUND
-        assert http.get("/v1/memory/entries", headers=server.runner_headers).status_code == 200
         response = http.get(f"/v1/sessions/{server.session_id}/agent/contents")
         assert response.headers[MEMORY_PREFERENCE_HEADER] == "0"
         assert response.headers[MEMORY_HEADER] == "1"
