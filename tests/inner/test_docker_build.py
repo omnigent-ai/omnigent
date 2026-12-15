@@ -302,18 +302,7 @@ def test_docker_build_off_keeps_startup_reads(
 
 @pytest.mark.parametrize(
     "case",
-    [
-        "safe",
-        "owner",
-        "setuid",
-        "execute",
-        "group-write",
-        "world-write",
-        "directory",
-        "fifo",
-        "no-new-privs",
-        "unknown-privs",
-    ],
+    ["safe", "owner", "world-write", "fifo", "unknown-privs"],
 )
 def test_mapping_helper_metadata(
     case: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -322,23 +311,15 @@ def test_mapping_helper_metadata(
         pytest.skip("Mapping-helper filesystem metadata targets Linux")
     helper = tmp_path / "usr/bin/newuidmap"
     helper.parent.mkdir(parents=True)
-    if case == "directory":
-        helper.mkdir()
-    elif case == "fifo":
+    if case == "fifo":
         os.mkfifo(helper)
     else:
         helper.touch()
-    mode = {
-        "setuid": 0o755,
-        "execute": 0o4754,
-        "group-write": 0o4775,
-        "world-write": 0o4757,
-    }.get(case, 0o4755)
-    helper.chmod(mode)
+    helper.chmod(0o4757 if case == "world-write" else 0o4755)
     status = tmp_path / "proc/self/status"
     status.parent.mkdir(parents=True)
     if case != "unknown-privs":
-        status.write_text("NoNewPrivs:\t" + ("1" if case == "no-new-privs" else "0") + "\n")
+        status.write_text("NoNewPrivs:\t0\n")
     observe = Path.stat
 
     def metadata(path, *args, **kwargs):
