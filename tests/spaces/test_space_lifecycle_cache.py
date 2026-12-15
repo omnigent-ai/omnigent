@@ -14,7 +14,6 @@ from omnigent.spaces.service import SpaceService, SpaceViewer
 from omnigent.stores.space_store import NotFound
 from omnigent.stores.space_store.cache import SpaceCache
 from omnigent.stores.space_store.deadline import WriteDeadlineExceeded, write_fence
-from omnigent.stores.space_store.group_commit import GroupCommit
 from tests.spaces.conftest import Fixture, person
 from tests.spaces.test_space_templates import revision
 
@@ -63,7 +62,7 @@ def test_a_deleted_space_leaves_no_cached_copy_when_its_delete_raises_after_comm
 ) -> None:
     # The owner-index unlink fails after the directory move: the delete has committed, and the
     # owner's cache keeps nothing of the space.
-    owner = _owner_with_cache(spaces, SpaceCache(commit=GroupCommit(linger_seconds=0)))
+    owner = _owner_with_cache(spaces, SpaceCache())
     app = owner().create("Board")
     if not unbuilt:
         created = revision(owner(), app)
@@ -94,7 +93,7 @@ def test_a_discard_checks_the_publication_the_store_holds_not_a_cached_absence(
 ) -> None:
     owner = spaces.service(1)
     app = owner.create("Board")
-    cache = SpaceCache(commit=GroupCommit(linger_seconds=0))
+    cache = SpaceCache()
     cached = SpaceService(spaces.store, spaces.access, SpaceViewer(person(1)), None, cache=cache)
     cached.get(app["id"])  # the cache now answers for the space's publication from memory
 
@@ -112,7 +111,7 @@ def test_a_rename_to_the_cached_name_renames_what_the_store_holds(spaces: Fixtur
     # no-op, so the answer and every later read agree on Alpha.
     other = spaces.service(1)
     app = other.create("Alpha")
-    cache = SpaceCache(commit=GroupCommit(linger_seconds=0))
+    cache = SpaceCache()
     cached = SpaceService(spaces.store, spaces.access, SpaceViewer(person(1)), None, cache=cache)
     assert cached.get(app["id"])["name"] == "Alpha"  # now cached
     other.rename(app["id"], {"name": "Beta"})
@@ -132,7 +131,7 @@ def test_a_creation_whose_write_passes_its_deadline_leaves_no_space(
     # owner's head, the copy's metadata, then its settings), after the space exists. A cached
     # reader warms that space meanwhile. The cleanup, through its rollback path, must leave no
     # space behind, and the reader must not answer for it.
-    cache = SpaceCache(commit=GroupCommit(linger_seconds=0))
+    cache = SpaceCache()
     service = SpaceService(spaces.store, spaces.access, SpaceViewer(person(1)), cache=cache)
     reader = SpaceService(spaces.store, spaces.access, SpaceViewer(person(1)), cache=cache)
     source = None

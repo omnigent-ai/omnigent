@@ -1,14 +1,12 @@
-"""The owner's file cache and group commit: hits, bounds, isolation, writes and in-flight fills."""
+"""The owner's file cache: hits, bounds, isolation, writes and in-flight fills."""
 
 from __future__ import annotations
 
-import concurrent.futures
 import contextlib
 import io
 import json
 import os
 import threading
-import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import SimpleNamespace
@@ -23,7 +21,6 @@ from omnigent.stores.space_store import (
     NotFound,
 )
 from omnigent.stores.space_store.cache import _MISS, SpaceCache
-from omnigent.stores.space_store.group_commit import GroupCommit
 from omnigent.stores.space_store.local import LocalSpaceFiles
 from tests._helpers.file_access import record_file_access
 
@@ -40,10 +37,8 @@ def scope(tmp_path: Path) -> LocalSpaceFiles:
     return LocalSpaceFiles(root, temporary)
 
 
-def _cache(**overrides: object) -> SpaceCache:
-    options: dict = {"commit": GroupCommit(linger_seconds=0)}
-    options.update(overrides)
-    return SpaceCache(**options)
+def _cache(**overrides: Any) -> SpaceCache:
+    return SpaceCache(**overrides)
 
 
 def _write(scope: LocalSpaceFiles, path: str, value: dict) -> None:
@@ -525,24 +520,6 @@ def test_epochs_are_not_kept_for_spaces_that_hold_nothing() -> None:
     assert retained < 1000 * 16, retained
 
 
-def _batch_size(commit: GroupCommit) -> int:
-    """How many callers are admitted to the batch that is open now, leader included."""
-    with commit._lock:  # the batch's admission lock: the only place a follower becomes visible
-        return len(commit._open or [])
-
-
-def _held_linger(monkeypatch: pytest.MonkeyPatch) -> threading.Event:
-    """Hold every batch leader's linger until the returned event is set, so a batch admits
-    exactly the callers a test sends it, however slowly they arrive."""
-    from types import SimpleNamespace
-
-    from omnigent.stores.space_store import group_commit
-
-    over = threading.Event()
-    monkeypatch.setattr(group_commit, "time", SimpleNamespace(sleep=lambda _: over.wait(10)))
-    return over
-
-
 @pytest.mark.parametrize("drop", ["drop_all", "set_epoch", "drop_space"])
 def test_a_cache_wide_or_whole_space_drop_refuses_fills_in_flight_and_frees_entries_off_the_lock(
     scope: LocalSpaceFiles, drop: str
@@ -637,200 +614,6 @@ def test_a_whole_space_drop_of_a_large_space_never_serves_an_entry_it_has_not_ye
     assert not any(old_key in cache._entries for old_key in old_keys)
     assert json.loads(cache.get(fresh)) == {"old": False}  # type: ignore[arg-type]
     assert not cache._space_drops  # the drop's marker is gone once its entries are
-
-
-@pytest.mark.parametrize("store", ["local", "batching"])
-def test_only_a_store_that_batches_its_calls_writes_through_a_batch(
-    scope: LocalSpaceFiles, monkeypatch: pytest.MonkeyPatch, store: str
-) -> None:
-    # While a flush is held, a write over a store that batches its calls (a remote one) joins
-    # the next batch and waits with it; a write over the local store, whose calls are cheap,
-    # never joins one, so it does not wait out a linger.
-    class _Batching(LocalSpaceFiles):
-        batches_reads = True
-
-    inner = scope if store == "local" else _Batching(scope._root, scope._tmp_dir)
-    inner.mkdirs("data/cards")
-    commit = GroupCommit(linger_seconds=2.0)
-    linger_over = _held_linger(monkeypatch)
-    started, release = threading.Event(), threading.Event()
-
-    def holds_the_flush() -> None:
-        started.set()
-        release.wait(10)
-
-    holder = threading.Thread(target=commit.run, args=(holds_the_flush,))
-    holder.start()
-    assert started.wait(10)
-    files = _cache(commit=commit).files(inner, SPACE, SHARED)
-    writer = threading.Thread(
-        target=files.create_json, args=("data/cards/one.json", {"title": "Ship"})
-    )
-    try:
-        writer.start()
-        if store == "local":
-            writer.join(10)
-            assert not writer.is_alive() and _batch_size(commit) == 0
-        else:
-            deadline = time.monotonic() + 10
-            while _batch_size(commit) < 1 and time.monotonic() < deadline:
-                time.sleep(0.001)
-            assert _batch_size(commit) == 1 and writer.is_alive()  # waiting in the batch
-    finally:
-        linger_over.set()
-        release.set()
-        writer.join(10)
-        holder.join(10)
-
-    assert scope.read_json("data/cards/one.json") == {"title": "Ship"}
-
-
-def test_a_batch_fails_only_the_callers_whose_own_write_fails_under_their_own_deadline(
-    scope: LocalSpaceFiles, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # Four writers join one batch behind a held flush: two plain creates, one of a file that
-    # exists, and one made under a fence whose deadline has passed. The pool runs them all, each
-    # under its own caller's fence, and only the conflicting and the expired write fail.
-    from omnigent.stores.space_store.deadline import WriteDeadlineExceeded, write_fence
-
-    scope.mkdirs("data/cards")
-    scope.create_json("data/cards/taken.json", {"by": "earlier"})
-    commit = GroupCommit(linger_seconds=2.0)
-    linger_over = _held_linger(monkeypatch)
-    started = threading.Event()
-    release = threading.Event()
-
-    def holds_the_flush() -> None:
-        started.set()
-        release.wait(10)
-
-    holder = threading.Thread(target=commit.run, args=(holds_the_flush,))
-    holder.start()
-    assert started.wait(10)
-
-    outcomes: dict[str, str] = {}
-    # The two plain creates must run at the same time: the barrier times out (and both fail)
-    # unless the batch runs its members together.
-    together = threading.Barrier(2, timeout=10)
-
-    def submit(name: str, path: str, expired: bool = False) -> None:
-        fence = write_fence(-1.0) if expired else contextlib.nullcontext()
-
-        def operation() -> None:
-            if name in ("one", "two"):
-                together.wait()
-            scope.create_json(path, {"by": name})
-
-        try:
-            with fence:
-                commit.run(operation)
-            outcomes[name] = "written"
-        except Conflict:
-            outcomes[name] = "conflict"
-        except WriteDeadlineExceeded:
-            outcomes[name] = "past-deadline"
-
-    writers = [
-        threading.Thread(target=submit, args=("one", "data/cards/one.json")),
-        threading.Thread(target=submit, args=("taken", "data/cards/taken.json")),
-        threading.Thread(target=submit, args=("late", "data/cards/late.json", True)),
-        threading.Thread(target=submit, args=("two", "data/cards/two.json")),
-    ]
-    for writer in writers:
-        writer.start()
-    # All four are admitted to the batch that waits behind the held flush before it is released.
-    deadline = time.monotonic() + 10
-    while _batch_size(commit) < 4 and time.monotonic() < deadline:
-        time.sleep(0.001)
-    assert _batch_size(commit) == 4
-    linger_over.set()  # the batch closes with all four
-    release.set()
-    for thread in [holder, *writers]:
-        thread.join(timeout=10)
-
-    assert outcomes == {
-        "one": "written",
-        "two": "written",
-        "taken": "conflict",
-        "late": "past-deadline",
-    }
-    assert scope.read_json("data/cards/one.json") == {"by": "one"}
-    assert scope.read_json("data/cards/two.json") == {"by": "two"}
-    assert scope.read_json("data/cards/taken.json") == {"by": "earlier"}
-    with pytest.raises(NotFound):
-        scope.read_json("data/cards/late.json")
-
-
-def test_writes_past_the_batch_bound_run_in_further_batches_and_all_land(
-    scope: LocalSpaceFiles, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # Five writers arrive one at a time while a flush is held, with at most two per batch: the
-    # open batch never holds more than two, a third writer opens the next one, and every write
-    # lands once.
-    scope.mkdirs("data/cards")
-    commit = GroupCommit(linger_seconds=2.0, max_batch=2)
-    linger_over = _held_linger(monkeypatch)
-    started, release = threading.Event(), threading.Event()
-
-    def holds_the_flush() -> None:
-        started.set()
-        release.wait(10)
-
-    holder = threading.Thread(target=commit.run, args=(holds_the_flush,))
-    holder.start()
-    assert started.wait(10)
-
-    def write(index: int) -> None:
-        commit.run(lambda: scope.create_json(f"data/cards/{index}.json", {"n": index}))
-
-    writers: list[threading.Thread] = []
-    open_sizes: list[int] = []
-    for index, expected in enumerate([1, 2, 1, 2, 1]):
-        writer = threading.Thread(target=write, args=(index,))
-        writers.append(writer)
-        writer.start()
-        # This writer is admitted once the open batch, read under the batch's own lock, holds
-        # the number this order of arrivals gives.
-        deadline = time.monotonic() + 10
-        while _batch_size(commit) != expected and time.monotonic() < deadline:
-            time.sleep(0.001)
-        open_sizes.append(_batch_size(commit))
-    linger_over.set()  # every batch closes with the writers it admitted
-    for writer in writers:
-        writer.join(timeout=10)
-    release.set()
-    holder.join(timeout=10)
-
-    assert open_sizes == [1, 2, 1, 2, 1]  # never past the bound; the third writer opened anew
-    assert [scope.read_json(f"data/cards/{index}.json") for index in range(5)] == [
-        {"n": index} for index in range(5)
-    ]
-
-    # Lone writes run their flushes on their own callers' threads, and still share the pool's
-    # bound: six at once, with two workers, never run more than two operations together.
-    bounded = GroupCommit(linger_seconds=0, workers=2)
-    counted = threading.Lock()
-    running, peak = [0], [0]
-
-    def slow_create(index: int) -> None:
-        with counted:
-            running[0] += 1
-            peak[0] = max(peak[0], running[0])
-        time.sleep(0.05)  # long enough for the other callers to arrive meanwhile
-        scope.create_json(f"data/cards/bounded-{index}.json", {"n": index})
-        with counted:
-            running[0] -= 1
-
-    callers = [
-        threading.Thread(target=bounded.run, args=(lambda index=index: slow_create(index),))
-        for index in range(6)
-    ]
-    for caller in callers:
-        caller.start()
-    for caller in callers:
-        caller.join(10)
-    assert peak[0] == 2, peak
-    assert len(scope.list_paths("data/cards")) == 5 + 6
 
 
 @pytest.mark.parametrize("budget", ["per-space", "global"])
@@ -984,36 +767,6 @@ def test_a_subtree_drop_costs_one_recorded_generation_however_many_entries_are_c
     # Entries outside the path, including one whose name only starts with it, are still served.
     assert cache.get((SPACE, SHARED, "cards/8", "f", "record.json")) == held
     assert cache.get((SPACE, SHARED, "cards/70", "f", "record.json")) == held
-
-
-def test_a_submission_failure_settles_every_caller_and_runs_the_submitted_ones(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from omnigent.stores.space_store import group_commit
-    from omnigent.stores.space_store.group_commit import _Slot
-
-    class FailingSecondSubmit(concurrent.futures.ThreadPoolExecutor):
-        """A real thread pool whose second submission fails, as when no thread can start."""
-
-        def __init__(self, *args: Any, **keywords: Any) -> None:
-            super().__init__(*args, **keywords)
-            self.submitted = 0
-
-        def submit(self, function, *args, **keywords):  # type: ignore[no-untyped-def]
-            if self.submitted == 1:
-                raise RuntimeError("no thread could be started")
-            self.submitted += 1
-            return super().submit(function, *args, **keywords)
-
-    monkeypatch.setattr(group_commit, "ThreadPoolExecutor", FailingSecondSubmit)
-    commit = GroupCommit(workers=2)
-    slots = [_Slot(lambda: 1), _Slot(lambda: 2), _Slot(lambda: 3)]
-
-    commit._execute(slots)
-
-    assert all(slot.done.is_set() for slot in slots)
-    assert slots[0].result == 1
-    assert isinstance(slots[1].error, RuntimeError) and isinstance(slots[2].error, RuntimeError)
 
 
 class FakeClock:

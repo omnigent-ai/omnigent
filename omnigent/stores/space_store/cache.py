@@ -34,7 +34,6 @@ from omnigent.stores.space_store import (
     SpaceFiles,
     validate_relative_path,
 )
-from omnigent.stores.space_store.group_commit import GroupCommit
 
 __all__ = [
     "DEFAULT_MAX_AGE_SECONDS",
@@ -183,7 +182,6 @@ class SpaceCache:
     :param max_bytes: Total bytes of cached entries.
     :param per_space_bytes: Bytes one space may hold; a space over it evicts its own oldest
         entries first, so one large space cannot push out every other.
-    :param commit: Group commit for writes; a new one by default.
     :param max_age_seconds: How long an entry may be served after it was filled. An older entry is
         a miss, and the next read refills it through the store's checked read.
     :param clock: Monotonic seconds, for tests; ``time.monotonic`` by default.
@@ -194,7 +192,6 @@ class SpaceCache:
         *,
         max_bytes: int = DEFAULT_MAX_BYTES,
         per_space_bytes: int = DEFAULT_PER_SPACE_BYTES,
-        commit: GroupCommit | None = None,
         max_age_seconds: float = DEFAULT_MAX_AGE_SECONDS,
         clock: Callable[[], float] | None = None,
     ) -> None:
@@ -204,7 +201,6 @@ class SpaceCache:
         self._per_space_bytes = per_space_bytes
         self._max_age = max_age_seconds
         self._now: Callable[[], float] = clock if clock is not None else _monotonic
-        self.commit = commit if commit is not None else GroupCommit()
         self._lock = threading.RLock()
         # Insertion order is LRU order, globally and per space.
         # (size, value, epoch, logical fill order, fill time on the cache clock).
@@ -701,15 +697,10 @@ class CachedSpaceFiles(SpaceFiles):
         path = _checked(path)
         directory, name = _split(path)
         try:
-            if self._inner.batches_reads:
-                # A store whose calls are remote shares them in batches.
-                self._cache.commit.run(lambda: self._inner.create_json(path, value))
-            else:
-                # A local write is cheap: joining a batch would only add its linger.
-                self._inner.create_json(path, value)
+            self._inner.create_json(path, value)
         finally:
             # Drop what this path cached for the file (an absent answer, say) and for its listing,
-            # even if the commit raised after it took effect. Nothing is filled: a fill would need
+            # even if the create raised after it took effect. Nothing is filled: a fill would need
             # an epoch read before the commit, and a delete in between would then be cached.
             self._cache.invalidate(self._space_id, self._scope, directory, name)
             self._cache.invalidate(self._space_id, self._scope, directory, None)

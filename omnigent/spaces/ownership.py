@@ -40,6 +40,11 @@ exclusive access to the space storage.
    write fence and the grace period, this bounds how stale the owner can be after a write it
    missed (from another process, or a former owner's write that paused past the grace) to at
    most the max age.
+7. One writer runs outside the fence: account cleanup (:mod:`omnigent.spaces.accounts`) deletes
+   a deleted account's spaces directly and tells no cache. It runs only after the account's
+   deletion has committed, which detaches its spaces, and removes each space's grants before
+   deleting it. Permission checks are never cached, so no reader is let through to what an
+   owner still holds of such a space, which is left to eviction.
 """
 
 from __future__ import annotations
