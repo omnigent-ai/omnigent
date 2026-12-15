@@ -33,6 +33,7 @@ import asyncio
 import io
 import json
 import os
+import subprocess
 import sys
 import tarfile
 import time
@@ -150,6 +151,17 @@ class PromotionProbe:
             assert time.monotonic() < deadline, "server GC probe did not answer"
             time.sleep(0.02)
         return json.loads(answer.read_text())
+
+
+def _interpreter_thresholds() -> list[int]:
+    """This interpreter's default GC thresholds, read in a fresh process."""
+    out = subprocess.run(
+        [sys.executable, "-c", "import gc; print(list(gc.get_threshold()))"],
+        capture_output=True,
+        check=True,
+        text=True,
+    ).stdout
+    return json.loads(out)
 
 
 def _agent_bundle(name: str) -> bytes:
@@ -340,17 +352,23 @@ def test_every_request_succeeds_and_items_read_back(
 
 
 def test_default_server_keeps_interpreter_thresholds(runs: dict[str, ServerRun]) -> None:
-    """Unset, the server leaves the interpreter's GC thresholds and logs nothing about them."""
+    """Unset, the server keeps the interpreter's GC thresholds and logs nothing about them."""
     run = runs["default"]
-    assert run.threshold[0] == 700, run.report()
+    assert run.threshold == _interpreter_thresholds(), (
+        f"unset, the server changed its GC thresholds; {run.report()}"
+    )
     assert "Server GC thresholds set to" not in run.log_text
 
 
 def test_raised_threshold_is_applied_and_logged_once(runs: dict[str, ServerRun]) -> None:
     """The setting replaces the young threshold, keeps the others, and logs it at startup."""
     run, default = runs["raised"], runs["default"]
-    assert run.threshold == [RAISED_THRESHOLD, *default.threshold[1:]], run.report()
-    assert run.log_text.count("Server GC thresholds set to") == 1, run.log_text[-4000:]
+    expected = [RAISED_THRESHOLD, *default.threshold[1:]]
+    assert run.threshold == expected, (
+        f"young GC threshold not applied: serving with {run.threshold}, expected {expected}"
+    )
+    logged = run.log_text.count("Server GC thresholds set to")
+    assert logged == 1, f"applied thresholds logged {logged} times, expected once"
 
 
 def test_raised_threshold_cuts_promotions_and_full_collections(
