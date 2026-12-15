@@ -114,15 +114,19 @@ def stall_watched(
     roles: Mapping[str, str],
     *,
     linked: bool,
+    prose_wait_ok: bool = False,
 ) -> bool:
     """Whether a reminder can name this ticket if it goes quiet.
 
     :param watched: The stages a reminder watches, by id.
     :param roles: The project's role names by id.
     :param linked: Whether the ticket has at least one linked session.
+    :param prose_wait_ok: Allow a role's initial-stage wait with no parsed timestamp.
     """
-    if stage_id not in watched or _asked_or_waiting(labels):
+    if stage_id not in watched or any(label.get("key") == NEEDS_HUMAN_LABEL for label in labels):
         return False
+    if any(label.get("key") == WAITING_LABEL for label in labels):
+        return prose_wait_ok and assignee_role(labels) in roles
     handled = bool(assignee_person(labels)) and bool(agent_label(labels))
     if assignee_role(labels) in roles or handled:
         return True

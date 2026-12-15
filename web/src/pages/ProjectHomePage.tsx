@@ -1,3 +1,5 @@
+import { useQuery } from "@tanstack/react-query";
+import { getProject, projectByIdKey } from "@/lib/projectsApi";
 import { ProjectFileViewerHost } from "@/projectHome/ProjectFileViewer";
 import { useCallback, useEffect, type KeyboardEvent, type ReactNode } from "react";
 import { PageScroll } from "@/components/PageScroll";
@@ -40,7 +42,15 @@ const SESSION_PANEL_MIN_WIDTH_PX = 360;
 export function ProjectHomePage() {
   const { projectName = "" } = useParams<{ projectName: string }>();
   const isMobile = useIsMobileViewport();
-  const { projectId, canCreateSession, permissionLevel } = useFactoryProject(projectName);
+  const { projectId, canCreateSession, permissionLevel, owner } = useFactoryProject(projectName);
+  // Share the open project's display record with navigation, including its owner.
+  useQuery({
+    queryKey: projectByIdKey(projectId),
+    queryFn: () => getProject(projectId!),
+    enabled: projectId !== null && !owner,
+    staleTime: 30_000,
+    retry: false,
+  });
   const location = useLocation();
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();

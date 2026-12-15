@@ -747,6 +747,8 @@ export interface PendingUserMessage {
   stillSending?: boolean;
   /** Replayed from the snapshot's `pending_inputs`: the session accepted it, though this page didn't post it. */
   replayed?: boolean;
+  /** Still pending after a turn-end edge, so the agent has not taken it yet. */
+  outlivedTurn?: boolean;
   /**
    * The server's pending-input id from the accepted POST. The bubble keeps
    * `tempId` as its React key, so this is its only link to the entry a
@@ -10313,6 +10315,27 @@ function contentKeyOf(content: MessageContentBlock[]): string {
  *
  * No-op for events outside the `session.*` family.
  */
+/** A send the server saved: sent with a pending id, or replayed from the snapshot. */
+function isSavedSend(p: PendingUserMessage): boolean {
+  return p.pendingId !== undefined || p.replayed === true;
+}
+
+/**
+ * Drops the saved copy of an origin-bearing message whose consumed event names no entry.
+ * Matches the oldest saved entry with the same origin and content; human input is never touched.
+ */
+function withoutSavedEcho(
+  pending: PendingUserMessage[],
+  origin: string,
+  content: MessageContentBlock[],
+): PendingUserMessage[] {
+  const key = contentKeyOf(content);
+  const index = pending.findIndex(
+    (p) => isSavedSend(p) && p.origin === origin && contentKeyOf(p.content) === key,
+  );
+  return index === -1 ? pending : pending.filter((_, i) => i !== index);
+}
+
 export function handleSessionEvent(event: StreamEvent, streamConversationId?: string): void {
   // Routing is by DELIVERING STREAM, not by event payload: several events
   // (`session.input.consumed`, `session.interrupted`, `session.resource.created`)
@@ -10867,9 +10890,19 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
           //
           // A held first message (`initialDraft`) is not sent yet, so no turn
           // edge settles it; only Stop takes it back.
-          if (!s.isNativeTerminalSession && s.pendingUserMessages.some((p) => !p.initialDraft)) {
-            patch.pendingUserMessages = s.pendingUserMessages.filter((p) => p.initialDraft);
-          }
+          // A send the server saved (sent with a pending id, or replayed from a reload) stays
+          // until its consumed event or a failed-input receipt settles it, past a turn end.
+          const keepsBubble = (p: PendingUserMessage) =>
+            p.initialDraft ||
+            (isSavedSend(p) &&
+              !s.failedInputs.some((input) => input.pendingId === (p.pendingId ?? p.tempId)));
+          const survivors = s.isNativeTerminalSession
+            ? s.pendingUserMessages
+            : s.pendingUserMessages.filter(keepsBubble);
+          if (survivors.length !== s.pendingUserMessages.length || survivors.some((p) => p.posted))
+            patch.pendingUserMessages = survivors.map((p) =>
+              p.posted === true ? { ...p, outlivedTurn: true } : p,
+            );
         }
         // Surface terminal-native failures carried only by session status.
         // Deduplicate repeated status edges for one response, but preserve the
@@ -11117,6 +11150,10 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
             };
           }
           if (settledShell) return {};
+          if (origin !== undefined && eventContent !== null) {
+            const pending = withoutSavedEcho(s.pendingUserMessages, origin, eventContent);
+            return pending === s.pendingUserMessages ? {} : { pendingUserMessages: pending };
+          }
           // FIFO-head fallback — same marker guard as the promote path below. A
           // mirrored system marker (the vendor CLI's own `[Request interrupted
           // by user]` record) is synthesized by the CLI, owns no pending entry,
@@ -11206,6 +11243,10 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
         //    event payload fresh.
         if (eventContent === null) return {};
         return {
+          pendingUserMessages:
+            origin !== undefined
+              ? withoutSavedEcho(s.pendingUserMessages, origin, eventContent)
+              : s.pendingUserMessages,
           blocks: [
             ...s.blocks,
             committedUserBlock(
@@ -11270,6 +11311,16 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
       // the responses-API path emits. Sets the active response's
       // state to `cancelled`; the response_end branch of the pump
       // becomes a no-op when it sees the existing terminal state.
+      // Stop deletes the saved sends the agent has not taken, with no
+      // receipt, so drop their bubbles here (as the Stop tab does).
+      applyToConversation((s) => {
+        if (s.isNativeTerminalSession || !s.pendingUserMessages.some(isSavedSend)) return {};
+        return {
+          pendingUserMessages: s.pendingUserMessages.filter(
+            (p) => p.initialDraft || !isSavedSend(p),
+          ),
+        };
+      });
       if (event.responseId !== undefined) {
         const interruptedResponseId = event.responseId;
         applyToConversation((s) => {
