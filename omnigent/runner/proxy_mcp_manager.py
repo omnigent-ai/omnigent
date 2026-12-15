@@ -35,6 +35,7 @@ import httpx
 from omnigent.debug_logging import debug_event
 from omnigent.mcp_selection import mcp_service_path
 from omnigent.runner import pending_approvals
+from omnigent.runner.journal_tools import server_feature_enabled
 from omnigent.runner.mcp_execution_registry import (
     MCP_OPERATION_ID_PARAM,
     RUNNER_MCP_EXECUTION_DETACHED_CODE,
@@ -519,10 +520,15 @@ class ProxyMcpManager:
                     response=response,
                     reattach_trigger=trigger,
                 )
+                status_context = (
+                    f" (HTTP {cause.response.status_code})"
+                    if isinstance(cause, httpx.HTTPStatusError)
+                    else ""
+                )
                 raise RuntimeError(
                     f"MCP proxy call for tool {tool_name!r} in session "
                     f"{self._session_id!r} lost its server and no replacement "
-                    f"connected within {_SERVER_RECONNECT_WAIT_S:.0f}s"
+                    f"connected within {_SERVER_RECONNECT_WAIT_S:.0f}s{status_context}"
                 ) from reconnect_exc
 
             reattaching = True
@@ -568,11 +574,19 @@ class ProxyMcpManager:
                 failure_phase = "response_decode"
                 data = _response_json_object(resp)
             except Exception as exc:
-                transport_loss = isinstance(exc, httpx.TransportError) or (
+                gateway_loss = (
                     not managed
                     and self._execution_registry is not None
                     and isinstance(exc, httpx.HTTPStatusError)
                     and _is_gateway_transport_loss(exc.response)
+                )
+                transport_loss = isinstance(exc, httpx.TransportError) or (
+                    gateway_loss
+                    and await server_feature_enabled(
+                        self._omnigent_client,
+                        "mcp_operation_reattach",
+                        keep_last_on_failure=False,
+                    )
                 )
                 if transport_loss:
                     if managed:
@@ -587,11 +601,16 @@ class ProxyMcpManager:
                             "Call was not retried."
                         ) from exc
                     await _wait_to_reattach(request_generation, exc, response=resp)
-                    # Only the JSON-RPC id changes; the leased runner operation
-                    # reuses its in-flight task or retained result.
-                    request_id += 1
-                    payload = cast("_JsonObject", {**payload, "id": request_id})
-                    continue
+                    # Recheck after reconnect: the replacement server may be older.
+                    if not gateway_loss or await server_feature_enabled(
+                        self._omnigent_client,
+                        "mcp_operation_reattach",
+                        keep_last_on_failure=False,
+                    ):
+                        # The leased operation reuses its task or retained result.
+                        request_id += 1
+                        payload = cast("_JsonObject", {**payload, "id": request_id})
+                        continue
                 _record_failure(
                     exc,
                     phase=failure_phase,

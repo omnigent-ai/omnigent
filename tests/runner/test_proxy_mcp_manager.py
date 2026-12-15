@@ -25,6 +25,7 @@ import pytest
 
 from omnigent.runner import mcp_execution_registry as mcp_execution_registry_mod
 from omnigent.runner import pending_approvals, proxy_mcp_manager
+from omnigent.runner.journal_tools import invalidate_server_features
 from omnigent.runner.mcp_execution_registry import (
     MCP_OPERATION_ID_PARAM,
     RUNNER_MCP_EXECUTION_DETACHED_CODE,
@@ -672,7 +673,7 @@ async def test_call_tool_recreates_approval_after_server_reconnect() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("lost_by", ["detached_response", "transport_error", 502, 503, 504])
+@pytest.mark.parametrize("lost_by", ["detached_response", "transport_error", 502])
 @pytest.mark.parametrize("phase", ["before_dispatch", "during_execution", "after_completion"])
 async def test_call_tool_reattaches_expired_execution_after_server_disconnect(
     monkeypatch: pytest.MonkeyPatch,
@@ -695,6 +696,9 @@ async def test_call_tool_reattaches_expired_execution_after_server_disconnect(
             self.external_invocations = 0
 
         async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            if request.method == "GET":
+                assert request.url.path == "/v1/info"
+                return _json_resp({"features": {"mcp_operation_reattach": True}})
             body = json.loads(request.content)
             self.calls.append(_Call(url=str(request.url), body=body))
             operation_id = body["params"][MCP_OPERATION_ID_PARAM]
@@ -735,13 +739,8 @@ async def test_call_tool_reattaches_expired_execution_after_server_disconnect(
             if first_send:
                 if lost_by == "transport_error":
                     raise httpx.ReadError("response lost", request=request)
-                if isinstance(lost_by, int):
-                    # Exercise empty, HTML and non-RPC JSON gateway bodies.
-                    return {
-                        502: httpx.Response(502),
-                        503: httpx.Response(503, text="<html>unavailable</html>"),
-                        504: httpx.Response(504, json={"detail": "gateway timeout"}),
-                    }[lost_by]
+                if lost_by == 502:
+                    return httpx.Response(502)
                 return _json_resp(
                     {
                         "jsonrpc": "2.0",
@@ -925,6 +924,80 @@ async def test_call_tool_network_error_raises() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("capability", "downgrade"), [(False, False), (True, False), (True, True)]
+)
+async def test_gateway_reattach_requires_server_operation_capability(
+    monkeypatch: pytest.MonkeyPatch,
+    capability: bool,
+    downgrade: bool,
+) -> None:
+    registry = McpExecutionRegistry()
+    calls: list[dict[str, Any]] = []
+    reconnects: list[int] = []
+    executions = 0
+
+    async def reconnect(after_generation: int, *, timeout_seconds: float) -> int:
+        reconnects.append(after_generation)
+        if downgrade:
+            invalidate_server_features(client)
+        pending_approvals.notify_server_reconnect()
+        return pending_approvals.current_server_generation()
+
+    async def work() -> McpExecutionResult:
+        nonlocal executions
+        executions += 1
+        return McpExecutionResult(
+            status_code=200,
+            content={"result": {"content": [{"type": "text", "text": "original result"}]}},
+        )
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            assert request.url.path == "/v1/info"
+            supported = capability and not (downgrade and reconnects)
+            return _json_resp({"features": {"mcp_operation_reattach": True} if supported else {}})
+        body = json.loads(request.content)
+        calls.append(body)
+        if capability:
+            result = await registry.execute(
+                session_id="conv_test",
+                operation_id=body["params"][MCP_OPERATION_ID_PARAM],
+                step="initial",
+                params={"name": "github__deploy", "arguments": {}},
+                run=work,
+            )
+        else:
+            # An older server omits operation metadata and cannot deduplicate.
+            result = await work()
+        if len(calls) == 1:
+            return httpx.Response(502)
+        return httpx.Response(result.status_code, json=result.content)
+
+    monkeypatch.setattr(pending_approvals, "wait_for_server_reconnect", reconnect)
+    pending_approvals.reset_for_tests()
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(respond),
+            base_url="http://ap-server",
+        ) as client:
+            manager = ProxyMcpManager("conv_test", client, execution_registry=registry)
+            if capability and not downgrade:
+                assert await manager.call_tool(None, "github__deploy", {}) == "original result"
+            else:
+                with pytest.raises(RuntimeError, match="502") as failure:
+                    await manager.call_tool(None, "github__deploy", {})
+                assert isinstance(failure.value.__cause__, httpx.HTTPStatusError)
+        assert len(calls) == (2 if capability and not downgrade else 1)
+        assert len(reconnects) == (1 if capability else 0)
+        assert executions == 1
+        assert all(call["params"] == calls[0]["params"] for call in calls)
+    finally:
+        await registry.cancel_session("conv_test")
+        pending_approvals.reset_for_tests()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("status", "rpc_body", "retained"),
     [
         (status, rpc_body, retained)
@@ -1103,6 +1176,9 @@ async def test_call_tool_reattach_shares_120_second_budget(
         )
 
     async def respond(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            assert request.url.path == "/v1/info"
+            return _json_resp({"features": {"mcp_operation_reattach": True}})
         body = json.loads(request.content)
         calls.append(body)
         if already_reconnected:
@@ -1123,7 +1199,12 @@ async def test_call_tool_reattach_shares_120_second_budget(
                 return httpx.Response(executed.status_code, json=executed.content)
         if lost_by == "transport_error":
             raise httpx.ReadError("response lost", request=request)
-        return httpx.Response(lost_by)
+        # Keep gateway body classification at this layer of the status grid.
+        return {
+            502: httpx.Response(502),
+            503: httpx.Response(503, text="<html>unavailable</html>"),
+            504: httpx.Response(504, json={"detail": "gateway timeout"}),
+        }[lost_by]
 
     pending_approvals.reset_for_tests()
     try:
@@ -1135,8 +1216,10 @@ async def test_call_tool_reattach_shares_120_second_budget(
             if already_reconnected and not flapping:
                 assert await manager.call_tool(None, "github__deploy", {}) == "original result"
             else:
-                with pytest.raises(RuntimeError, match=r"no replacement.*120s"):
+                with pytest.raises(RuntimeError, match=r"no replacement.*120s") as failure:
                     await manager.call_tool(None, "github__deploy", {})
+                if lost_by == 503:
+                    assert "503" in str(failure.value)
         assert waits == (
             [120.0, 0.0] if already_reconnected else [120.0, 40.0] if repeated else [120.0]
         )
