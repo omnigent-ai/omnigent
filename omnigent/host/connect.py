@@ -946,6 +946,9 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         # Opt-in that puts Git's own message back into workspace git failure
         # details; the runner-side reads honor it too.
         "OMNIGENT_GIT_READS_VERBOSE_ERRORS",
+        # Antigravity's hidepid refusal switch; the runner runs the agy
+        # launch check, so a host-set value must reach it.
+        "OMNIGENT_ANTIGRAVITY_REQUIRE_HIDEPID",
         # Executable selection must survive CLI -> daemon -> runner. The
         # passthrough list is only applied at the second boundary.
         "OMNIGENT_CLAUDE_PATH",
