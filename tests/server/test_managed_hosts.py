@@ -7820,7 +7820,7 @@ def test_failed_launch_stage_logs_a_bounded_single_line_reason(
 
     reason = "sandbox launch failed: quota\nexceeded for owner " + "x" * 300
     # The publisher is the subject; isolate its external stream sink.
-    monkeypatch.setattr(helpers.session_stream, "publish", lambda _sid, _event: None)
+    monkeypatch.setattr("omnigent.runtime.session_stream.publish", lambda _sid, _event: None)
     try:
         with caplog.at_level(logging.INFO):
             helpers._publish_sandbox_status_impl("conv_stage_log", "provisioning")
