@@ -1032,6 +1032,35 @@ def test_plan_step_statuses_is_workspace_scoped(
     assert journal.plan_step_statuses([plan]) == [{"a": status}]
 
 
+def test_plan_step_statuses_batches_fit_d1_bind_limit(
+    journal: SessionJournalStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if journal._dialect != "sqlite":
+        pytest.skip("SQLite positional binding capture")
+    plan = journal.append(
+        SESSION, "plan", _plan("a"), idempotency_key="plan", workflow_id=WORKFLOW
+    ).entry
+    status = journal.append(
+        SESSION, "status", {"status": "started"}, idempotency_key="status"
+    ).entry
+    journal.append(SESSION, "plan", _plan("a"), idempotency_key="next", workflow_id=WORKFLOW)
+    monkeypatch.setattr(journal, "_dialect", "cloudflare_d1")
+    parameter_counts: list[int] = []
+
+    def capture(_connection, _cursor, statement, parameters, _context, _executemany):
+        if "session_journal_entries" in statement:
+            parameter_counts.append(len(parameters))
+
+    engine = get_or_create_engine(journal.storage_location)
+    sa.event.listen(engine, "before_cursor_execute", capture)
+    try:
+        assert journal.plan_step_statuses([plan] * 8) == [{"a": status}] * 8
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", capture)
+    assert max(parameter_counts) <= 100
+    assert len(parameter_counts) == 4
+
+
 @pytest.mark.parametrize("continuation_kind", ["plan", "status", "note"])
 @pytest.mark.parametrize("encrypted", [False, True])
 def test_an_automation_runs_start_plan_is_its_first(

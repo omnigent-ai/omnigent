@@ -79,6 +79,8 @@ JOURNAL_DELETE_BATCH = 200
 JOURNAL_COPY_BATCH = 200
 # Bound compound reads below SQLite's bind-parameter and UNION limits.
 JOURNAL_READ_BATCH = 50
+# D1 permits 100 bindings; each paired boundary probe can use 13.
+JOURNAL_D1_READ_BATCH = 7
 
 _Statement = TypeVar("_Statement", bound=Select[Any])
 
@@ -104,11 +106,16 @@ def _page_index(*, kind: bool, step: bool) -> str:
     return "PRIMARY"
 
 
-def _read_journal_probes(session: Session, probes: Iterable[Select[Any]]) -> list[Row[Any]]:
+def _read_journal_probes(
+    session: Session, probes: Iterable[Select[Any]], *, dialect_name: str
+) -> list[Row[Any]]:
     """Batch single-row index probes without widening their scanned ranges."""
+    batch_size = JOURNAL_READ_BATCH
+    if dialect_name == "cloudflare_d1":
+        batch_size = min(batch_size, JOURNAL_D1_READ_BATCH)
     return [
         row
-        for batch in batched(probes, JOURNAL_READ_BATCH)
+        for batch in batched(probes, batch_size)
         for row in session.execute(union_all(*(select(probe.subquery()) for probe in batch)))
     ]
 
@@ -1090,7 +1097,7 @@ class SessionJournalStore:
                         .label("end_position"),
                     )
                 )
-            boundaries = _read_journal_probes(session, probes)
+            boundaries = _read_journal_probes(session, probes, dialect_name=self._dialect)
             rows = _read_journal_probes(
                 session,
                 (
@@ -1103,6 +1110,7 @@ class SessionJournalStore:
                     for boundary in boundaries
                     for step in plans[boundary.plan_index].content.get("steps", [])
                 ),
+                dialect_name=self._dialect,
             )
             found = {
                 (row.plan_index, row.step): entry
