@@ -2,7 +2,6 @@
 // Scheduled-task hooks are mocked; the creation dialog exposes its seed props and close action.
 
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { setOmnigentHostConfig } from "@/lib/host";
@@ -223,29 +222,26 @@ function renderPage(
   basename = "",
   info: typeof SERVER_INFO_OFFLINE_FALLBACK = TRIGGER_INFO,
 ) {
-  const queryClient = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity } } });
   return render(
-    <QueryClientProvider client={queryClient}>
-      <CapabilitiesProvider info={info}>
-        <TooltipProvider>
-          <MemoryRouter initialEntries={[`${basename}${path}`]}>
-            <RoutingProvider value={basenamedRouting(basename)}>
-              <Routes>
-                <Route path={`${basename}/tasks`} element={<TasksPage />} />
-                <Route
-                  path={`${basename}/tasks/templates`}
-                  element={<TasksPage key="templates" templatesOnly />}
-                />
-                <Route
-                  path={`${basename}/tasks/:taskId`}
-                  element={<div data-testid="task-detail-route" />}
-                />
-              </Routes>
-            </RoutingProvider>
-          </MemoryRouter>
-        </TooltipProvider>
-      </CapabilitiesProvider>
-    </QueryClientProvider>,
+    <CapabilitiesProvider info={info}>
+      <TooltipProvider>
+        <MemoryRouter initialEntries={[`${basename}${path}`]}>
+          <RoutingProvider value={basenamedRouting(basename)}>
+            <Routes>
+              <Route path={`${basename}/tasks`} element={<TasksPage />} />
+              <Route
+                path={`${basename}/tasks/templates`}
+                element={<TasksPage key="templates" templatesOnly />}
+              />
+              <Route
+                path={`${basename}/tasks/:taskId`}
+                element={<div data-testid="task-detail-route" />}
+              />
+            </Routes>
+          </RoutingProvider>
+        </MemoryRouter>
+      </TooltipProvider>
+    </CapabilitiesProvider>,
   );
 }
 

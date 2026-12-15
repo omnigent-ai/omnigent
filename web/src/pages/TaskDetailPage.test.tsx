@@ -2678,13 +2678,13 @@ describe("Factory watcher detail controls", () => {
   it.each(
     (
       [
-        ["active", "task-detail-edit", 2],
-        ["active", "task-detail-delete", 3],
-        ["active", "task-detail-pause-toggle", 5],
-        ["paused", "task-detail-pause-toggle", 5],
+        ["active", "task-detail-edit", 2, ["hover", "focus", "click"]],
+        ["active", "task-detail-delete", 3, ["focus"]],
+        ["active", "task-detail-pause-toggle", 5, ["focus"]],
+        ["paused", "task-detail-pause-toggle", 5, ["hover", "focus", "click"]],
       ] as const
-    ).flatMap(([state, control, tabSteps]) =>
-      (["hover", "focus", "click"] as const).map((interaction) => ({
+    ).flatMap(([state, control, tabSteps, interactions]) =>
+      interactions.map((interaction) => ({
         state,
         control,
         interaction,

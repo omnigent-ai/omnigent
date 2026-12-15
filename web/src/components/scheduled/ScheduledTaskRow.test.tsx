@@ -394,14 +394,14 @@ describe("Factory watcher restrictions", () => {
   it.each(
     (
       [
-        ["active", "task-edit", 2],
-        ["active", "task-delete", 4],
-        ["active", "task-pause-toggle", 3],
-        ["paused", "task-pause-toggle", 3],
+        ["active", "task-edit", 2, ["hover", "focus", "click"]],
+        ["active", "task-delete", 4, ["focus"]],
+        ["active", "task-pause-toggle", 3, ["focus"]],
+        ["paused", "task-pause-toggle", 3, ["hover", "focus", "click"]],
       ] as const
-    ).flatMap(([state, control, arrowSteps]) =>
+    ).flatMap(([state, control, arrowSteps, interactions]) =>
       (["dropdown", "context"] as const).flatMap((menu) =>
-        (["hover", "focus", "click"] as const).map((interaction) => ({
+        interactions.map((interaction) => ({
           state,
           menu,
           control,

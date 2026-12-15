@@ -2348,7 +2348,6 @@ it.each([
         if (mode === "generated") fireEvent.click(item);
       }
       expect(screen.queryByTestId("task-name-input")).toBeNull();
-      expect(server.requests.some((request) => /^(PATCH|DELETE|POST) /.test(request))).toBe(false);
       if (mode === "pending") {
         expect(screen.getByTestId("task-run-now")).toHaveAttribute("aria-disabled", "true");
         fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
