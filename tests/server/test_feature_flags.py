@@ -385,6 +385,24 @@ def test_pull_request_open_in_omnigent_follows_pull_requests_v2_unless_named(
     [
         ("", False),
         ("serving_capacity", True),
+        ("serving_capacity,-automation_auto_pause", False),
+        ("automation_auto_pause", True),
+    ],
+)
+def test_automation_auto_pause_follows_serving_capacity_unless_named(
+    override: str, enabled: bool
+) -> None:
+    flags = resolve_feature_flags({FEATURES_ENV_VAR: override})
+
+    assert flags.enabled(Feature.AUTOMATION_AUTO_PAUSE) is enabled
+    assert "automation_auto_pause" not in flags.frontend_dict()
+
+
+@pytest.mark.parametrize(
+    ("override", "enabled"),
+    [
+        ("", False),
+        ("serving_capacity", True),
         ("serving_capacity,-automation_deferred_starts", False),
         ("automation_deferred_starts", True),
     ],

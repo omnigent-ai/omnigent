@@ -275,6 +275,11 @@ const RUN_FAILURES: Readonly<Record<string, RunFailure>> = {
   sandbox_registration_timeout: { stage: "Sandbox", reason: "The sandbox didn't connect in time." },
   runner_start_failed: { stage: "Runner", reason: "The agent didn't start." },
   launch_failed: { stage: "Launch", reason: "The agent session failed to launch." },
+  session_unreachable_paused: {
+    stage: "Launch",
+    reason:
+      "The session couldn't be reached 10 runs in a row, so the automation was paused. Resume it once the session can run again.",
+  },
   startup_expired: { stage: "Startup", reason: "The run stopped before the agent started." },
   incomplete: { stage: "Running", reason: "The agent stopped reporting before the run finished." },
   retry_superseded: {

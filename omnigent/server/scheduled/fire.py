@@ -1669,6 +1669,24 @@ async def _continue_session(
             )
         # A retry wakes the same session, which the server refuses while it backs off.
         progress.retry_would_repeat = _relaunch_backing_off(deps, session_id)
+        if _is_unreachable_session(exc) and await _ends_unreachable_streak(
+            deps, task, recorder.run_id
+        ):
+            _logger.warning(
+                "scheduled fire: pausing task %s: %d runs in a row couldn't reach session %s",
+                task.id,
+                UNREACHABLE_PAUSE_AFTER,
+                session_id,
+            )
+            await recorder.finish(
+                "failed",
+                conversation_id=session_id,
+                error=_unreachable_pause_reason(deps, task, conv),
+                error_code=UNREACHABLE_PAUSED_ERROR_CODE,
+            )
+            # Every later run would fail the same way until the session can run again.
+            await asyncio.to_thread(deps.scheduled_task_store.update, task.id, state="paused")
+            return
         await recorder.finish("failed", conversation_id=session_id, **_launch_failure(exc))
         return
     else:
@@ -1718,6 +1736,68 @@ async def _settle_run_label(
 _NEW_SESSION_HINT = "edit the automation to start a new session on its next run"
 # A one-time task, such as a reminder, has no next run to change.
 _ONE_TIME_HINT = "it has no later run; set a new reminder or create a new automation"
+
+
+# With ``automation_auto_pause``, this many runs in a row that couldn't reach or wake
+# the continued session's runner pause the automation.
+UNREACHABLE_PAUSE_AFTER = 10
+# The run that paused its automation that way; it also ends the streak, so a
+# resumed automation pauses again only after as many new failures.
+UNREACHABLE_PAUSED_ERROR_CODE = "session_unreachable_paused"
+
+
+def _auto_pause_enabled(deps: FireDeps) -> bool:
+    """Whether a continued session that stays unreachable pauses its automation."""
+    flags = getattr(deps.app_state, "feature_flags", None)
+    return flags is not None and flags.enabled(Feature.AUTOMATION_AUTO_PAUSE)
+
+
+def _earlier_runs_unreachable(deps: FireDeps, task: ScheduledTask, run_id: str) -> bool:
+    """Whether the task's runs before *run_id* end in enough failed launches to pause it.
+
+    Only ``launch_failed`` runs count. Any other outcome breaks the streak: a run that
+    delivered its prompt, a rate-limited start that was deferred, or the run that
+    paused the task before.
+    """
+    needed = UNREACHABLE_PAUSE_AFTER - 1
+    runs, _ = deps.scheduled_task_store.list_runs(task.id, limit=needed + 1)
+    earlier = [run for run in runs if run.id != run_id][:needed]
+    return len(earlier) == needed and all(
+        run.status == "failed" and run.error_code == "launch_failed" for run in earlier
+    )
+
+
+async def _ends_unreachable_streak(deps: FireDeps, task: ScheduledTask, run_id: str) -> bool:
+    """Whether this unreachable run is the one that should pause *task*."""
+    # A deployment's gate may read a remote flag service, so it's read off the event loop.
+    if not await asyncio.to_thread(_auto_pause_enabled, deps):
+        return False
+    try:
+        return await asyncio.to_thread(_earlier_runs_unreachable, deps, task, run_id)
+    except Exception:
+        _logger.warning(
+            "scheduled fire: could not read task %s's runs to check its failures",
+            task.id,
+            exc_info=True,
+        )
+        return False
+
+
+def _unreachable_pause_reason(deps: FireDeps, task: ScheduledTask, conv: Conversation) -> str:
+    """The paused run's error: why the session can't be reached and what the owner can do."""
+    if task.execution_target == "managed_sandbox":
+        cause = "its sandbox couldn't be woken"
+    elif conv.host_id is None:
+        cause = "it has no host to run on"
+    elif deps.host_registry is None or deps.host_registry.get(conv.host_id) is None:
+        cause = f"its host {conv.host_id} is offline"
+    else:
+        cause = f"its host {conv.host_id} couldn't start its runner"
+    return (
+        f"paused after {UNREACHABLE_PAUSE_AFTER} runs in a row couldn't reach the session: "
+        f"{cause}. Resume the automation once the session can run again, or "
+        f"{_recovery_hint(task)}"
+    )
 
 
 def _recovery_hint(task: ScheduledTask) -> str:

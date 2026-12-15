@@ -54,6 +54,7 @@ class Feature(StrEnum):
     ONE_TIME_AUTOMATIONS = "one_time_automations"
     AUTOMATION_RETRIES = "automation_retries"
     AUTOMATION_DEFERRED_STARTS = "automation_deferred_starts"
+    AUTOMATION_AUTO_PAUSE = "automation_auto_pause"
     AUTOMATION_OVERLAP_MODE = "automation_overlap_mode"
     AUTOMATION_OVERLAP_QUEUE = "automation_overlap_queue"
     AUTOMATION_RUN_HISTORY_CHART = "automation_run_history_chart"
@@ -275,6 +276,19 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
             "for up to 30 minutes, with or without retries. Safe beside older database "
             "schedulers: one that claims a deferred run cancels it past max_retries or "
             "starts it at once, as it does any retry, and never runs it twice"
+        ),
+        owner="server",
+        review_by_release="0.32.0",
+        frontend_visible=False,
+        follows=Feature.SERVING_CAPACITY,
+    ),
+    FeatureDefinition(
+        feature=Feature.AUTOMATION_AUTO_PAUSE,
+        description=(
+            "Pause an automation that continues a session once 10 of its runs in a row "
+            "couldn't reach or wake the session's runner, such as when its host is gone, and "
+            "record why on the run that paused it. Safe beside older database schedulers: "
+            "one keeps firing the automation as before"
         ),
         owner="server",
         review_by_release="0.32.0",
