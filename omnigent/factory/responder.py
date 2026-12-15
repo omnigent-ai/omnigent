@@ -147,7 +147,8 @@ def _event_line(event: TicketEvent, limit: int) -> str:
     # A sign-off has a null question; its reason is what identifies it to the cards.
     if event.kind == "ask" and "question" in payload and payload["question"] is None:
         return f"- ask ({audience}), sign-off: {_flat(str(payload.get('reason') or ''))}"
-    parts: list[str] = ["created"] if event.kind == "created" else []
+    # Every kind but a plain update leads its line, so the parser can tell an output from a change.
+    parts: list[str] = [] if event.kind == "updated" else [event.kind]
     changes = payload.get("changes") if isinstance(payload.get("changes"), dict) else {}
     labels = changes.get("labels")
     if isinstance(labels, list):
@@ -171,19 +172,20 @@ def _event_line(event: TicketEvent, limit: int) -> str:
 
 
 def _digest_body(events: list[TicketEvent], names: Mapping[str, str], limit: int) -> str:
-    """Each ticket's lines, grouped by sender in the order they first appear."""
-    by_ticket: dict[str, dict[str, list[str]]] = {}
+    """Each ticket's lines in order, with a sender header wherever the sender changes."""
+    lines_by_ticket: dict[str, list[str]] = {}
+    last_header: dict[str, str] = {}
     for event in events:
-        senders = by_ticket.setdefault(event.ticket_id, {})
-        senders.setdefault(_sender_header(event, names), []).append(_event_line(event, limit))
-    blocks = []
-    for ticket_id, senders in by_ticket.items():
-        lines = [f"Ticket `{ticket_id}`"]
-        for header, sender_lines in senders.items():
+        lines = lines_by_ticket.setdefault(event.ticket_id, [])
+        header = _sender_header(event, names)
+        if last_header.get(event.ticket_id) != header:
             lines.append(header)
-            lines.extend(sender_lines)
-        blocks.append("\n".join(lines))
-    return "\n".join(blocks)
+            last_header[event.ticket_id] = header
+        lines.append(_event_line(event, limit))
+    return "\n".join(
+        "\n".join([f"Ticket `{ticket_id}`", *lines])
+        for ticket_id, lines in lines_by_ticket.items()
+    )
 
 
 # web/src/lib/ticketUpdateMessage.ts reads this digest into chat cards; change both together.

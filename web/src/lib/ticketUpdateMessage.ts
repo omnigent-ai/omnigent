@@ -180,6 +180,8 @@ const DIGEST_TEXT_LINE = /^- (?<kind>comment|ask|execution) \((?<audience>[^)\n]
 const DIGEST_SIGN_OFF_LINE = /^- ask \((?<audience>[^)\n]*)\), sign-off: (?<reason>.*)$/;
 // The mark `responder.py` puts after a quoted text it cut at the digest limit.
 const DIGEST_CUT = " … (full text: omnigent_factory__ticket_events)";
+// Each event kind but `updated`, which a line leads with only when it isn't a plain change.
+const DIGEST_KIND_WORDS = new Set(["created", "comment", "execution", "output", "ask"]);
 
 // One event line: a quoted comment, a sign-off, a list of what changed, or a bare kind like `created`.
 function digestEvent(line: string): Omit<TicketUpdateEvent, "ticketId"> | null {
@@ -207,8 +209,10 @@ function digestEvent(line: string): Omit<TicketUpdateEvent, "ticketId"> | null {
   if (!line.startsWith("- ")) return null;
   const parts = line.slice(2).split("; ");
   if (parts.length === 1 && /^[a-z]+$/.test(parts[0]!)) return { kind: parts[0]!, payload: {} };
+  // A line leads with its kind unless it's a plain update, as `responder.py` writes it.
+  const kind = DIGEST_KIND_WORDS.has(parts[0]!) ? parts[0]! : "updated";
   const changes: Record<string, unknown> = {};
-  const payload: Record<string, unknown> = { changes };
+  const payload: Record<string, unknown> = kind === "output" ? {} : { changes };
   for (const part of parts) {
     const move = /^stage: (.*) → (.*)$/.exec(part);
     const stage = /^stage: (.*)$/.exec(part);
@@ -221,12 +225,14 @@ function digestEvent(line: string): Omit<TicketUpdateEvent, "ticketId"> | null {
     } else if (stage) {
       payload.stage = { name: stage[1] };
     } else if (field) {
-      changes[field[1]!] = field[2];
+      // A file's title sits on the event itself, as its saved payload keeps it.
+      if (kind === "output") payload.title = field[2];
+      else changes[field[1]!] = field[2];
     } else if (changed) {
       for (const key of changed[1]!.split(", ")) changes[key.replaceAll(" ", "_")] = true;
     }
   }
-  return { kind: parts[0] === "created" ? "created" : "updated", payload };
+  return { kind, payload };
 }
 
 function parseDigest(text: string): TicketUpdateMessage | null {
