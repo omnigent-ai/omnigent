@@ -4242,6 +4242,21 @@ class ClaudeSDKExecutor(Executor):
             and getattr(sdk, "HookMatcher", None) is not None
         )
 
+    def _gated_shell_via_os_tool(self) -> bool:
+        """Whether policy-gated shell goes through ``sys_os_shell`` instead of native Bash.
+
+        Native Bash runs inside the CLI's sandbox, where it can alter the CLI's own
+        configuration after a policy check. ``sys_os_shell`` runs outside that sandbox.
+        Opt in with ``OMNIGENT_CLAUDE_SDK_GATED_SHELL_VIA_OS_TOOL_ENABLED=1``; skills that
+        interpolate shell output then lose native Bash.
+        """
+        if (
+            os.environ.get("OMNIGENT_CLAUDE_SDK_GATED_SHELL_VIA_OS_TOOL_ENABLED", "").strip()
+            != "1"
+        ):
+            return False
+        return getattr(self, "_policy_evaluator", None) is not None
+
     def _base_tools(self, sdk: _ClaudeSDK) -> list[str]:
         """Native Claude Code tools exposed to the model.
 
@@ -4857,7 +4872,11 @@ class ClaudeSDKExecutor(Executor):
         # via its own conversation store.
         # Skill interpolation needs Bash, contained with the entire CLI.
         base_tools: list[str] = self._base_tools(sdk)
-        if self._prepared_cli is not None and self._prepared_cli.sandboxed:
+        if (
+            self._prepared_cli is not None
+            and self._prepared_cli.sandboxed
+            and not self._gated_shell_via_os_tool()
+        ):
             base_tools.append("Bash")
         # Bundle skills are exposed via the SDK's plugin mechanism.
         # The bundle's ``<bundle>/skills/<dir>/SKILL.md`` files are
