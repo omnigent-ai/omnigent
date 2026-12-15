@@ -1043,6 +1043,19 @@ def _main_mcp_elicitation(argv: list[str]) -> int:
         return 0
     if not isinstance(payload, dict):
         return 0
+    if _payload_is_unencodable(payload):
+        # Decline rather than raise: an encoding failure must not strand the
+        # elicitation without a verdict.
+        print(
+            "omnigent claude elicitation hook: payload cannot be encoded; declining",
+            file=sys.stderr,
+        )
+        sys.stdout.write(
+            json.dumps(
+                {"hookSpecificOutput": {"hookEventName": "Elicitation", "action": "decline"}}
+            )
+        )
+        return 0
     bridge_dir = Path(args.bridge_dir)
     session_id = read_active_session_id(bridge_dir)
     config = read_permission_hook_config(bridge_dir)
@@ -1072,6 +1085,31 @@ def _main_mcp_elicitation(argv: list[str]) -> int:
     if response is not None and response.content:
         sys.stdout.write(response.text)
     return 0
+
+
+# A payload UTF-8 can't carry (a lone surrogate) makes the HTTP client raise before anything is
+# sent, so the hook must deny instead of ending without a verdict.
+_UNENCODABLE_TOOL_INPUT_MESSAGE = (
+    "Omnigent denied this tool call: its input holds characters that cannot be sent for approval."
+)
+
+
+def _payload_is_unencodable(payload: object) -> bool:
+    """
+    Return whether httpx could not send a hook payload as a JSON body.
+
+    Mirrors httpx's ``encode_json`` (``allow_nan=False``, UTF-8), so anything
+    the POST would fail on is caught here and denied.
+
+    :param payload: The parsed hook JSON, e.g. ``{"tool_input": {"command": "ls"}}``.
+    :returns: ``True`` for a lone surrogate such as ``"\\ud800"`` or a
+        non-finite number such as ``NaN`` anywhere in it.
+    """
+    try:
+        json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except (UnicodeEncodeError, ValueError):
+        return True
+    return False
 
 
 def _main_permission_request(argv: list[str]) -> int:
@@ -1123,6 +1161,23 @@ def _main_permission_request(argv: list[str]) -> int:
         f"{ap_server_url.rstrip('/')}/v1/sessions/"
         f"{url_component(session_id)}/hooks/permission-request"
     )
+    if _payload_is_unencodable(payload):
+        print(
+            "omnigent claude permission hook: tool input cannot be encoded; denying",
+            file=sys.stderr,
+        )
+        decision = {"behavior": "deny", "message": _UNENCODABLE_TOOL_INPUT_MESSAGE}
+        sys.stdout.write(
+            json.dumps(
+                {
+                    "hookSpecificOutput": {
+                        "hookEventName": "PermissionRequest",
+                        "decision": decision,
+                    }
+                }
+            )
+        )
+        return 0
     is_question = payload.get("tool_name") == "AskUserQuestion"
     resp = _post_hook_with_reattach(
         url,
@@ -1226,6 +1281,7 @@ def _main_evaluate_policy(argv: list[str]) -> int:
     from omnigent.native.native_policy_hook import (
         evaluation_response_to_hook_output,
         fail_ask_hook_output,
+        fail_closed_hook_output,
         hook_payload_to_evaluation_request,
         policy_hook_deadline,
         policy_hook_reauth,
@@ -1272,6 +1328,13 @@ def _main_evaluate_policy(argv: list[str]) -> int:
 
     def _fail_closed(detail: str | None = None) -> int:
         out = fail_ask_hook_output(hook_event, detail)
+        if out is not None:
+            sys.stdout.write(json.dumps(out))
+        return 0
+
+    if _payload_is_unencodable(payload):
+        # Deny rather than ask: asking falls back to Claude Code's terminal prompt.
+        out = fail_closed_hook_output(hook_event, "tool input cannot be encoded")
         if out is not None:
             sys.stdout.write(json.dumps(out))
         return 0
