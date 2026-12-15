@@ -146,6 +146,23 @@ async def test_session_items_read_costs_one_checkout(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("query", ["limit=20", "descendants=true"])
+async def test_child_sessions_read_costs_one_checkout(
+    auth_client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch, query: str
+) -> None:
+    """The access check, the parent row and the listing share one worker hop."""
+    session_id = await _create_session(auth_client)
+    request = f"/v1/sessions/{session_id}/child_sessions?{query}"
+
+    with meter_engine(get_or_create_engine(db_uri), monkeypatch) as meter:
+        response = await auth_client.get(request, headers=OWNER)
+
+    assert response.status_code == 200, response.text
+    assert response.json()["data"] == []
+    _assert_one_checkout(meter, f"GET {request}")
+
+
+@pytest.mark.asyncio
 async def test_session_sidebar_list_costs_one_checkout(
     auth_client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
