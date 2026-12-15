@@ -175,6 +175,16 @@ describe("approvalActionSummary for a policy shell prompt", () => {
     expect(approvalActionSummary({ ...elicitation, shellCommand: native })).toBe(
       "Bash · cd repo …",
     );
+    // The collapsed row can't reorder or hide part of the command either.
+    const disguised = { ...elicitation.shellCommand, command: "git push \u202e# safe\u200b" };
+    expect(approvalActionSummary({ ...elicitation, shellCommand: disguised })).toBe(
+      "Shell · git push ⟨U+202E⟩# safe⟨U+200B⟩",
+    );
+    const edged = { ...elicitation.shellCommand, command: `\ufeffls ${"x".repeat(72)}\u200b tail` };
+    const summary = approvalActionSummary({ ...elicitation, shellCommand: edged })!;
+    expect(summary.startsWith("Shell · ⟨U+FEFF⟩ls")).toBe(true);
+    // Cut before the marker rather than inside it.
+    expect(summary.endsWith("x…")).toBe(true);
   });
 });
 

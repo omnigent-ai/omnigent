@@ -500,13 +500,7 @@ function DeleteTargets({ targets, omitted }: { targets: ShellDeleteTarget[]; omi
   );
 }
 
-/**
- * The command layout shared by Codex command approvals, native Claude Bash prompts and policy
- * prompts on a shell command: the reason, the exact command with its risky statement marked,
- * the working directory, the paths it deletes and the agent's stated purpose. The purpose is the
- * agent's own unverified text, so it renders after the command as plain text in a separate,
- * labelled block: it can't pose as the reason or push the command out of view.
- */
+/** Shared Codex/native/policy command layout; isolates the unverified agent purpose below it. */
 function CommandApprovalDetails({
   reason,
   reasonLabel,

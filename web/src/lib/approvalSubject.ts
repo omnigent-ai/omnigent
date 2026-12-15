@@ -83,11 +83,23 @@ export function bashCommandOf(contentPreview: string): BashCommandSubject | null
   };
 }
 
-/** The command's first non-empty line, shortened for a one-line summary; `…` marks more lines. */
+/**
+ * The command's first non-empty line, hidden characters shown as markers, shortened for a
+ * one-line summary; `…` marks more lines.
+ */
 function firstLine(command: string): string {
   const lines = command.split("\n").filter((part) => part.trim() !== "");
-  const text = (lines[0] ?? "").trim();
-  const shortened = text.length > SUMMARY_LIMIT ? `${text.slice(0, SUMMARY_LIMIT - 1)}…` : text;
+  // Reveal before trimming, so a hidden character at either end is shown, not dropped.
+  const text = revealHiddenCharacters((lines[0] ?? "").replace(/^[ \t\r]+|[ \t\r]+$/g, "")).text;
+  const characters = Array.from(text);
+  let shortened = text;
+  if (characters.length > SUMMARY_LIMIT) {
+    let cut = characters.slice(0, SUMMARY_LIMIT - 1).join("");
+    // Never end inside a ⟨U+…⟩ marker.
+    const open = cut.lastIndexOf("⟨");
+    if (open > cut.lastIndexOf("⟩")) cut = cut.slice(0, open);
+    shortened = `${cut}…`;
+  }
   return lines.length > 1 ? `${shortened} …` : shortened;
 }
 
