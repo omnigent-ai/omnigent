@@ -406,3 +406,26 @@ async def test_runner_connect_timeout_failure_tears_down_managed_sandbox(
     await _wait_for_sandbox_teardown(env, fake, launched_host_ids[0])
     assert fake.terminated == ["sb-fake-1"]
     del tunnels
+
+
+# Guards that a launcher's refusal before provisioning shows its reason; missed because only
+# the guarded provision step turned a launcher error into a readable status.
+async def test_a_launcher_refusal_before_provisioning_shows_its_reason(
+    teardown_env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import click
+
+    import omnigent.onboarding.sandboxes.modal as modal_mod
+
+    def refuse(**_kwargs: Any) -> FakeSandboxLauncher:
+        raise click.ClickException("this account can't own a sandbox\nask an admin")
+
+    monkeypatch.setattr(modal_mod, "ModalSandboxLauncher", refuse)
+    agent = await create_test_agent(teardown_env.client, name="managed-refusal-reason-agent")
+    body = {"agent_id": agent["id"], "host_type": "managed"}
+    resp = await teardown_env.client.post("/v1/sessions", json=body)
+    status = await _wait_for_failed_launch(teardown_env, resp.json()["id"])
+    assert (
+        status["error"]
+        == "managed sandbox launch failed: this account can't own a sandbox ask an admin"
+    )

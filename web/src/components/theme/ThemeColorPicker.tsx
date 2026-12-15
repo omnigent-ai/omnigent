@@ -128,7 +128,7 @@ export function ThemeColorPicker({
             })}
             data-testid={`${testId}-trigger`}
             className={cn(
-              "group flex h-10 w-44 items-center gap-2 rounded-xl border border-input bg-background p-1.5 text-left shadow-xs outline-none transition-[border-color,box-shadow,transform] dark:bg-input",
+              "group flex h-10 w-44 cursor-pointer items-center gap-2 rounded-xl border border-input bg-background p-1.5 text-left shadow-xs outline-none transition-[border-color,box-shadow,transform] dark:bg-input",
               "hover:border-border-strong hover:shadow-sm focus-visible:ring-2 focus-visible:ring-ring/40 active:scale-[0.99]",
               open && "border-primary/60 ring-2 ring-primary/15",
             )}
@@ -238,7 +238,7 @@ export function ThemeColorPicker({
                 title={`Randomize ${label.toLowerCase()}`}
                 data-testid={`${testId}-randomize`}
                 onClick={() => onChange(randomColor())}
-                className="group/randomize flex size-9 shrink-0 items-center justify-center rounded-xl border bg-background text-muted-foreground outline-none transition-[background-color,border-color,color,transform] hover:border-primary/40 hover:bg-primary/10 hover:text-primary focus-visible:ring-2 focus-visible:ring-ring/40 active:scale-95"
+                className="group/randomize flex size-9 cursor-pointer shrink-0 items-center justify-center rounded-xl border bg-background text-muted-foreground outline-none transition-[background-color,border-color,color,transform] hover:border-primary/40 hover:bg-primary/10 hover:text-primary focus-visible:ring-2 focus-visible:ring-ring/40 active:scale-95"
               >
                 <DicesIcon className="size-4 transition-transform duration-300 group-hover/randomize:-rotate-12 group-active/randomize:rotate-90" />
               </button>

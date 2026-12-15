@@ -76,12 +76,6 @@ from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper
 # that a typical user finds their conversation in the first page.
 _PAGE_SIZE = 10
 
-# Backoff schedule for transient 429s on the picker's session-list
-# call. Two short retries keep a momentary rate-limit invisible to the
-# user; a persistent one still surfaces (as a typed error the caller
-# renders concisely, never a raw traceback).
-_SESSION_LIST_RETRY_DELAYS_S: tuple[float, ...] = (0.5, 1.0)
-
 _CANCEL_TOKEN = "cancel"
 
 # Input tokens. Lowercased before comparison. Enter maps to
@@ -904,7 +898,7 @@ def _page_start_for_selection(selected_index: int) -> int:
     return (selected_index // _PAGE_SIZE) * _PAGE_SIZE
 
 
-async def _list_sessions_with_retry(
+async def _list_own_sessions(
     client: OmnigentClient,
     *,
     limit: int = 200,
@@ -913,14 +907,10 @@ async def _list_sessions_with_retry(
     order: str = "desc",
     kind: Literal["default", "sub_agent", "any"] | None = None,
 ) -> list[SessionListItem]:
-    """List the caller's own sessions with bounded retries on 429.
+    """List the caller's own sessions.
 
-    A transient rate-limit on the picker's single list call should not
-    abort the resume journey: retry on the short
-    :data:`_SESSION_LIST_RETRY_DELAYS_S` schedule and re-raise only
-    when the 429 persists past the last attempt. Every other error
-    propagates immediately — only the transient-by-definition status
-    is worth waiting out.
+    The CLI's client already waits out a rate limit, so a 429 that still reaches
+    here has outlived that wait and propagates.
 
     :param client: SDK client whose ``sessions.list`` to call.
     :param limit: Maximum number of session rows to fetch.
@@ -929,23 +919,8 @@ async def _list_sessions_with_retry(
     :param order: Sort order forwarded to ``list``.
     :param kind: Session kind filter; ``None`` keeps the server default.
     :returns: The session rows.
-    :raises omnigent_client.RateLimitedError: When every attempt was
-        rate-limited.
+    :raises omnigent_client.RateLimitedError: When the rate limit outlasted the client's wait.
     """
-    from omnigent_client import RateLimitedError
-
-    for delay_s in _SESSION_LIST_RETRY_DELAYS_S:
-        try:
-            return await client.sessions.list(
-                limit=limit,
-                agent_id=agent_id,
-                agent_name=agent_name,
-                order=order,
-                visibility="mine",
-                kind=kind,
-            )
-        except RateLimitedError:
-            await asyncio.sleep(delay_s)
     return await client.sessions.list(
         limit=limit,
         agent_id=agent_id,
@@ -976,7 +951,7 @@ async def pick_conversation_from_sdk(
         has this name. Used for session-scoped agents that share a
         YAML name but intentionally do not share ``agent_id``.
     """
-    convos = await _list_sessions_with_retry(
+    convos = await _list_own_sessions(
         client,
         limit=200,
         agent_id=agent_id,
@@ -1027,11 +1002,11 @@ async def pick_conversation_by_wrapper_label_from_sdk(
         diagnostics / migration workflows — it never routes through
         this picker).
     """
-    all_convos = await _list_sessions_with_retry(client, limit=200, agent_id=None, order="desc")
+    all_convos = await _list_own_sessions(client, limit=200, agent_id=None, order="desc")
     if host_id is not None:
         # Children get their own page so they never displace top-level rows, and
         # only host-scoped callers see them: their host comes from their ancestry.
-        children = await _list_sessions_with_retry(
+        children = await _list_own_sessions(
             client, limit=200, agent_id=None, order="desc", kind="sub_agent"
         )
         listed = {c.id for c in all_convos}
@@ -1092,7 +1067,7 @@ async def pick_conversation_cross_agent_from_sdk(
     ``None`` skips this fallback when identity could not be resolved
     or the server runs without permissions.
     """
-    convos = await _list_sessions_with_retry(client, limit=200, agent_id=None, order="desc")
+    convos = await _list_own_sessions(client, limit=200, agent_id=None, order="desc")
     if owner_user_id is not None:
         convos = [c for c in convos if c.owner == owner_user_id]
     previews = await _collect_previews_async(client, convos)

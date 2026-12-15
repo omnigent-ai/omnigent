@@ -74,9 +74,13 @@ together in Comments.
   their own tabs), **Open on GitHub**, **Copy GitHub link** and **Copy pull
   request number**, plus **Copy title** once the session's PR list, its overview
   or the link's card has read the PR and **Copy branch name** for the session's
-  own PR. Link is greyed out with its reason when the session already links the
-  PR, is full, or its host can't check the link. While the link has keyboard
-  focus, ⌘K offers the same actions. A side chat's link goes to the side
+  own PR. Link is greyed out with its reason when the session is full or its host
+  can't check the link. Once the session links the PR, those who may change the
+  session's PRs (its owner on a shared session) get **Remove from this session**
+  in its place, last after a separator, host offline included; it's greyed out
+  while another removal or a link of the PR is under way. Others still see Link,
+  greyed out as already linked. While the
+  link has keyboard focus, ⌘K offers the same actions. A side chat's link goes to the side
   chat's own session. A GitHub Enterprise link gets the menu only where the
   session already has a PR on that host. While its reply is still streaming in,
   a PR link stays as it was written: a click opens GitHub, and it has no menu,
@@ -116,6 +120,10 @@ together in Comments.
   opens the browser's own menu, whose **Copy Link Address** copies the link,
   and Shift or middle clicks keep the browser's own handling. A
   comment with no link of its own, such as a review's body, shows plain text.
+- `sidebar-flyout-link-click`: With `pull_requests_v2`, a plain click on the PR
+  number in a sidebar row's hover card follows the same setting for the session
+  on screen, even when its chat shows no PR link or its host is offline. Another
+  row's PR opens its code host, without switching sessions.
 - `render-recovery`: A panel render failure shows **Try again** while chat,
   Workspace tabs and mobile Close remain usable.
 
@@ -189,7 +197,8 @@ cover side/range selection, partial patches and historical coordinates.
 The existing
 `tests/e2e_ui/github/test_github_tab.py::test_post_top_level_pr_comment`
 covers the separate Comments composer and interleaved commit/force-push history
-through all four entry points. Component and runner tests carry the
+through `rail`, `composer-mobile` and `canvas`; on desktop the composer link
+opens the same panel as `rail`. Component and runner tests carry the
 pagination, old-side placement, revision, permission and failure matrices.
 
 Render recovery has component coverage in

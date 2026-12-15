@@ -276,7 +276,7 @@ async def test_hook_callbacks_run_off_the_path_only_in_factory_sessions(
         await session_hooks.notify_stored_turn_end(
             session_id, "completed", conversations, before_position=conversation.next_position
         )
-        assert session_hooks.flush_session_hooks()
+        assert session_hooks.flush_session_hooks(timeout=budget(5.0))
     if not open_gate:
         assert not any(table in statement for statement in statements for table in FACTORY_TABLES)
         assert events == []
@@ -284,6 +284,39 @@ async def test_hook_callbacks_run_off_the_path_only_in_factory_sessions(
     cost, turn = events
     assert (cost.conversation.id, cost.owner_id, cost.delta_usd) == (session_id, None, 0.25)
     assert (turn.conversation.id, turn.status) == (session_id, "completed")
+
+
+@pytest.mark.asyncio
+async def test_native_cost_report_notifies_only_once_its_write_commits(
+    make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.server.routes._sessions.orchestration import _persist_native_cumulative_usage
+
+    app, _, session_id = await make("factory", opted_in=True)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    _persist_native_cumulative_usage(session_id, {"cumulative_cost_usd": 0.25}, conversations)
+    assert session_hooks.flush_session_hooks()
+    events = _hook_events(app)
+    write = conversations.set_session_usage
+
+    def rolled_back(*_args: Any, **_kwargs: Any) -> None:
+        raise RuntimeError("usage write rolled back")
+
+    monkeypatch.setattr(conversations, "set_session_usage", rolled_back)
+    with pytest.raises(RuntimeError, match="rolled back"):
+        _persist_native_cumulative_usage(session_id, {"cumulative_cost_usd": 0.75}, conversations)
+    assert session_hooks.flush_session_hooks()
+    assert events == []
+
+    # The forwarder sends the same cumulative report again; its growth reaches the hooks once.
+    monkeypatch.setattr(conversations, "set_session_usage", write)
+    _persist_native_cumulative_usage(session_id, {"cumulative_cost_usd": 0.75}, conversations)
+    assert session_hooks.flush_session_hooks()
+    assert [(event.conversation.id, event.delta_usd) for event in events] == [
+        (session_id, pytest.approx(0.5))
+    ]
+    saved = conversations.get_conversation(session_id)
+    assert saved is not None and saved.session_usage["total_cost_usd"] == pytest.approx(0.75)
 
 
 @pytest.mark.asyncio
@@ -309,7 +342,7 @@ async def test_failing_slow_or_overflowing_hooks_never_reach_the_caller(
             session_id, "failed", conversations, before_position=conversation.next_position
         )
     release.set()
-    assert session_hooks.flush_session_hooks()
+    assert session_hooks.flush_session_hooks(timeout=budget(5.0))
     drops = [record for record in caplog.records if "Dropped" in record.getMessage()]
     assert len(drops) == 1
     assert any("hook failed" in record.getMessage() for record in caplog.records)
@@ -354,7 +387,7 @@ async def test_with_permissions_and_the_flag_off_nothing_adds_a_statement(
                     assert json.loads(response.headers[MCP_SELECTION_HEADER]) == {}
                     _record_daily_cost(conversation, 0.25, conversations)
                     session_hooks.notify_turn_end(conversation, ALICE, "completed")
-                    assert session_hooks.flush_session_hooks()
+                    assert session_hooks.flush_session_hooks(timeout=budget(5.0))
                 return statements
 
             await download_cost_and_turn_end()  # warms the server's caches
@@ -374,7 +407,7 @@ async def test_with_permissions_and_the_flag_off_nothing_adds_a_statement(
             await session_hooks.notify_stored_turn_end(
                 session_id, "completed", conversations, owner_id=ALICE
             )
-            assert session_hooks.flush_session_hooks()
+            assert session_hooks.flush_session_hooks(timeout=budget(5.0))
             assert len(events) == 1
             events.clear()
             app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})
@@ -382,7 +415,7 @@ async def test_with_permissions_and_the_flag_off_nothing_adds_a_statement(
                 await session_hooks.notify_stored_turn_end(
                     session_id, "completed", conversations, owner_id=ALICE
                 )
-                assert session_hooks.flush_session_hooks()
+                assert session_hooks.flush_session_hooks(timeout=budget(5.0))
             assert statements == []
             assert events == []
 
@@ -412,7 +445,7 @@ async def test_with_permissions_and_the_flag_off_nothing_adds_a_statement(
                 owner_id=peer,
                 before_position=peer_conversation.next_position,
             )
-            assert session_hooks.flush_session_hooks()
+            assert session_hooks.flush_session_hooks(timeout=budget(5.0))
             cost, turn = events
             assert (cost.conversation.id, cost.owner_id) == (peer_session, peer)
             assert (turn.conversation.id, turn.owner_id) == (peer_session, peer)
@@ -426,7 +459,7 @@ async def test_with_permissions_and_the_flag_off_nothing_adds_a_statement(
                 owner_id=peer,
                 before_position=peer_conversation.next_position,
             )
-            assert session_hooks.flush_session_hooks()
+            assert session_hooks.flush_session_hooks(timeout=budget(5.0))
             assert events == []
         finally:
             app.state.factory.close()
@@ -463,7 +496,7 @@ async def test_hooks_run_in_the_submitting_workspace_and_identity(make: Any, db_
         with account_authority_scope(ALICE, "generation"):
             session_hooks.notify_cost_delta(conversation, None, 0.25)
             session_hooks.notify_turn_end(conversation, ALICE, "completed")
-    assert session_hooks.flush_session_hooks()
+    assert session_hooks.flush_session_hooks(timeout=budget(5.0))
     assert seen == [("SessionCostDelta", 7, ALICE), ("SessionTurnEnd", 7, ALICE)]
 
 
@@ -490,7 +523,7 @@ async def test_a_hook_event_from_a_shared_read_scope_opens_its_own_session(
         await session_hooks.notify_stored_turn_end(
             session_id, "completed", conversations, before_position=conversation.next_position
         )
-    assert session_hooks.flush_session_hooks()
+    assert session_hooks.flush_session_hooks(timeout=budget(5.0))
     # Both events still passed the gate, which read through a session of its own.
     assert seen == [None, None]
 
@@ -546,7 +579,7 @@ async def test_a_turn_end_wakes_the_ticket_delivery_worker_only_in_factory_sessi
                     conversations,
                     before_position=conversation.next_position,
                 )
-                assert session_hooks.flush_session_hooks()
+                assert session_hooks.flush_session_hooks(timeout=budget(5.0))
                 # The worker runs on this loop; give it time to read the outbox.
                 for _ in range(50):
                     await asyncio.sleep(0.02)

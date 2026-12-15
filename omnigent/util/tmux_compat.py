@@ -2,9 +2,23 @@
 
 from __future__ import annotations
 
+import logging
+import os
 import re
 import shutil
 import subprocess
+
+_logger = logging.getLogger(__name__)
+# Readiness re-checks tmux every minute, so a host without tmux logs each kind of failure once.
+_logged_reasons: set[str] = set()
+
+
+def _log_once(reason: str, message: str, *args: object) -> None:
+    """Log *message* at INFO the first time this process hits *reason*."""
+    if reason not in _logged_reasons:
+        _logged_reasons.add(reason)
+        _logger.info(message, *args)
+
 
 # Managed terminals enable ``allow-passthrough``, which tmux added in 3.3.
 MIN_TMUX_VERSION = (3, 3)
@@ -30,10 +44,18 @@ def tmux_version(tmux_path: str) -> tuple[int, int] | None:
             timeout=10,
             check=False,
         )
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError) as exc:
+        _log_once("version-run-failed", "tmux -V could not run: %s: %s", type(exc).__name__, exc)
         return None
     match = _TMUX_VERSION_RE.search(result.stdout) if result.returncode == 0 else None
     if match is None:
+        _log_once(
+            "version-unparsed",
+            "tmux -V gave no version: exit %s, stdout %r, stderr %r",
+            result.returncode,
+            result.stdout[:200],
+            result.stderr[:200],
+        )
         return None
     return int(match.group(1)), int(match.group(2))
 
@@ -49,6 +71,7 @@ def tmux_unavailable_reason() -> str | None:
     """
     tmux = shutil.which("tmux")
     if tmux is None:
+        _log_once("not-on-path", "tmux is not on PATH: %s", os.environ.get("PATH", ""))
         return (
             "tmux is not installed or not on PATH. Native terminals need tmux "
             f"{MIN_TMUX_VERSION_HINT} or newer: install it (macOS: `brew install tmux`) and "

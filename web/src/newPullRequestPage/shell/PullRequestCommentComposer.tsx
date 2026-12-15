@@ -25,7 +25,11 @@ import {
 import { MarkdownComposer } from "@/markdownEditor/MarkdownComposer";
 import { usePullRequestAttachmentsAvailability } from "@/pullRequestPage/PullRequestAttachmentsAvailability";
 import { usePullRequestImagePage } from "@/pullRequestPage/PullRequestPageImage";
-import { useCommentBoxOpenRequests } from "@/lib/commentBoxOpenRequests";
+import {
+  useAddCommentCommand,
+  useCommentBoxOpenRequests,
+  useShareAddCommentCommand,
+} from "@/lib/commentBoxOpenRequests";
 import { type PaletteCommand, usePaletteCommands } from "@/store/paletteCommands";
 import { createLastFocusedScope } from "@/hooks/lastFocusedScope";
 import {
@@ -96,6 +100,27 @@ export function PullRequestCommentComposer({
         recovery && <PullRequestCommentWritesNotice recovery={recovery} prUrl={prUrl} />
       }
     />
+  );
+}
+
+/**
+ * Activity's way to the PR's comment box: runs ⌘K's Add a comment, which opens the pinned box
+ * and puts the caret in it. Disabled while that box offers nothing to run.
+ */
+export function PullRequestAddCommentButton() {
+  const addComment = useAddCommentCommand();
+  return (
+    <Button
+      type="button"
+      variant="outline"
+      size="sm"
+      className="my-3 self-start"
+      disabled={!addComment}
+      onClick={() => addComment?.run()}
+    >
+      <MessageSquarePlusIcon aria-hidden />
+      Add a comment
+    </Button>
   );
 }
 
@@ -344,20 +369,27 @@ export function PullRequestCommentForm({
     !uploading &&
     !stateHeld &&
     !(withComment && tooLong);
+  // A box the page hides (while the description is edited) offers nothing to run.
+  const runnable = foldingBox && !disabled && displayed && !chainRunning;
+  // ⌘K's row, and Activity's Add a comment button, which runs the same command.
+  const addComment = useMemo<PaletteCommand | undefined>(
+    () =>
+      runnable
+        ? {
+            id: `pull-request-comment-box:${rowOwner}:add`,
+            label: "Add a comment",
+            icon: MessageSquarePlusIcon,
+            keywords: ["comment", "reply", "conversation", "pull request", "write"],
+            movesFocus: true,
+            run: () => latest.current.expand(),
+          }
+        : undefined,
+    [runnable, rowOwner],
+  );
+  useShareAddCommentCommand(addComment);
   const paletteCommands = useMemo<PaletteCommand[]>(() => {
-    // A box the page hides (while the description is edited) offers nothing to run.
-    if (!foldingBox || !paletteActive || disabled || !displayed || chainRunning)
-      return NO_PALETTE_COMMANDS;
-    const rows: PaletteCommand[] = [
-      {
-        id: `pull-request-comment-box:${rowOwner}:add`,
-        label: "Add a comment",
-        icon: MessageSquarePlusIcon,
-        keywords: ["comment", "reply", "conversation", "pull request", "write"],
-        movesFocus: true,
-        run: () => latest.current.expand(),
-      },
-    ];
+    if (!addComment || !paletteActive) return NO_PALETTE_COMMANDS;
+    const rows: PaletteCommand[] = [addComment];
     rows.push(...cancelRows);
     // Closing or reopening alone is the page's own row, on every tab; the box adds its comment.
     if (offerOperation && stateRunnable && withComment)
@@ -377,12 +409,9 @@ export function PullRequestCommentForm({
       });
     return rows;
   }, [
-    foldingBox,
+    addComment,
     paletteActive,
-    disabled,
     cancelRows,
-    displayed,
-    chainRunning,
     offerOperation,
     stateLabel,
     withComment,

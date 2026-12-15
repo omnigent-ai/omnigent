@@ -8,12 +8,12 @@ from collections.abc import Iterator
 import pytest
 
 from omnigent.errors import OmnigentError
-from omnigent.factory import identities, tickets
+from omnigent.factory import identities, sign_off_actions, tickets
 from omnigent.factory.access import FactoryCaller
 from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.share_provider import SqlProjectShareProvider
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -51,7 +51,7 @@ def _caller(
     return FactoryCaller(person, project, level, session)
 
 
-def _working_as(db_uri: str, project: str, identity: str) -> str:
+def _working_as(db_uri: str, project: str, identity: str, *, active: bool = True) -> str:
     agent = uuid.uuid4().hex
     SqlAlchemyAgentStore(db_uri).create(
         agent_id=agent, name=f"Checker {agent[:8]}", bundle_location=agent
@@ -62,11 +62,169 @@ def _working_as(db_uri: str, project: str, identity: str) -> str:
         project_id=project,
         labels={PROJECT_IDENTITY_LABEL_KEY: identity},
     )
-    assert SqlAlchemyProjectIdentityStore(db_uri).set_active_session(project, identity, session.id)
+    if active:
+        assert SqlAlchemyProjectIdentityStore(db_uri).set_active_session(
+            project, identity, session.id
+        )
     return session.id
 
 
-def test_reviewer_handover_journey(board: tuple[FactoryRuntime, str], db_uri: str) -> None:
+def test_explicit_sign_off_journey(board: tuple[FactoryRuntime, str]) -> None:
+    """Snapshot signing preserves existing authority, ask semantics and human audit attribution."""
+    from omnigent.errors import ErrorCode
+
+    factory, project = board
+    owner, manager, editor = [_caller(board, person) for person in (OWNER, MANAGER, EDITOR)]
+    ticket = tickets.create_ticket(factory, editor, title="A feature")["id"]
+    tickets.update_ticket(
+        factory,
+        owner,
+        ticket,
+        add_labels=[
+            {"key": "kind", "value": "feature"},
+            {"key": "risk", "value": "Review the rollout"},
+            {"key": "needs-human"},
+            {"key": "approved", "value": "a" * 40},
+            {"key": "approved-pr1", "value": "b" * 40},
+        ],
+    )
+    view = sign_off_actions.get_sign_offs(factory, manager, ticket)
+    assert [(item["key"], item["action"]) for item in view["pending"]] == [
+        ("risk-ok", "approve"),
+        ("product-ok", "approve"),
+    ]
+    assert view["stored_commits"] == [
+        {"key": "approved", "sha": "a" * 40, "freshness": "unverified"}
+    ]
+    for caller in (
+        editor,
+        FactoryCaller(OWNER, owner.project, LEVEL_READ),
+        _caller(board, OWNER, uuid.uuid4().hex),
+    ):
+        refused = sign_off_actions.get_sign_offs(factory, caller, ticket)
+        assert all(not item["eligible"] and item["action"] is None for item in refused["pending"])
+        with pytest.raises(OmnigentError) as error:
+            sign_off_actions.approve_sign_off(
+                factory, caller, ticket, key="product-ok", snapshot=refused["snapshot"]
+            )
+        assert error.value.code == ErrorCode.FORBIDDEN
+    for key in ("approved", "owner-ok", "gate-ok", "approved-pr1"):
+        with pytest.raises(OmnigentError) as error:
+            sign_off_actions.approve_sign_off(
+                factory, manager, ticket, key=key, snapshot=view["snapshot"]
+            )
+        assert error.value.code == ErrorCode.INVALID_INPUT
+    signed = sign_off_actions.approve_sign_off(
+        factory, manager, ticket, key="product-ok", snapshot=view["snapshot"]
+    )
+    assert [item["key"] for item in signed["pending"]] == ["risk-ok"]
+    assert tickets.get_ticket(factory, manager, ticket)["ask"] is not None
+    with pytest.raises(OmnigentError) as error:
+        sign_off_actions.approve_sign_off(
+            factory, manager, ticket, key="risk-ok", snapshot=view["snapshot"]
+        )
+    assert error.value.code == ErrorCode.CONFLICT
+    sign_off_actions.approve_sign_off(
+        factory, manager, ticket, key="risk-ok", snapshot=signed["snapshot"]
+    )
+    assert tickets.get_ticket(factory, manager, ticket)["ask"] is None
+    events = tickets.list_events(factory, owner, ticket)["data"]
+    assert events[-1]["user_id"] == MANAGER and events[-1]["session_id"] is None
+    assert events[-1]["payload"]["sign_off"] == {
+        "key": "risk-ok",
+        "scope": "ticket",
+        "snapshot": signed["snapshot"],
+    }
+    assert events[-1]["payload"]["cleared_by"] == "risk-ok"
+    assert factory.tickets.get_ticket(project, ticket).labels[-2:] == [
+        {"key": "product-ok", "value": ""},
+        {"key": "risk-ok", "value": ""},
+    ]
+
+
+def test_sign_off_snapshot_and_revocation(board: tuple[FactoryRuntime, str]) -> None:
+    """Old views cannot be replayed after policy, content or access changes."""
+    from omnigent.errors import ErrorCode
+    from omnigent.factory.work_rules import default_work_rules
+
+    factory, project = board
+    owner, manager = _caller(board, OWNER), _caller(board, MANAGER)
+    ticket = tickets.create_ticket(
+        factory, owner, title="Review", labels=[{"key": "risk", "value": "Rollout"}]
+    )["id"]
+    for mutate in (
+        lambda: tickets.update_ticket(factory, owner, ticket, description="New context"),
+        lambda: factory.settings.update(
+            project, actor_user_id=OWNER, changes={"work_rules": default_work_rules().document()}
+        ),
+    ):
+        view = sign_off_actions.get_sign_offs(factory, _caller(board, MANAGER), ticket)
+        mutate()
+        with pytest.raises(OmnigentError) as error:
+            sign_off_actions.approve_sign_off(
+                factory, manager, ticket, key="risk-ok", snapshot=view["snapshot"]
+            )
+        assert error.value.code == ErrorCode.CONFLICT
+    for level in (LEVEL_EDIT, None):
+        view = sign_off_actions.get_sign_offs(factory, _caller(board, MANAGER), ticket)
+        if level is None:
+            factory.access_provider.revoke(owner.project, MANAGER, actor=OWNER)
+        else:
+            factory.access_provider.grant(owner.project, MANAGER, level, actor=OWNER)
+        with pytest.raises(OmnigentError) as error:
+            sign_off_actions.approve_sign_off(
+                factory, manager, ticket, key="risk-ok", snapshot=view["snapshot"]
+            )
+        assert error.value.code == ErrorCode.FORBIDDEN
+        assert "risk-ok" not in {
+            label["key"] for label in factory.tickets.get_ticket(project, ticket).labels
+        }
+        if level is not None:
+            factory.access_provider.grant(owner.project, MANAGER, LEVEL_MANAGE, actor=OWNER)
+    # Imported requesters owe a commit-bound owner decision, never a ticket-wide action.
+    outside = factory.tickets.create_ticket(
+        project,
+        title="Imported",
+        description="",
+        stage_id="open",
+        actor=owner.actor,
+        requested_by="github:contributor",
+    ).id
+    pending = sign_off_actions.get_sign_offs(factory, _caller(board, OWNER), outside)["pending"]
+    assert next(item for item in pending if item["key"] == "owner-ok")["action"] is None
+
+
+def test_concurrent_sign_offs(board: tuple[FactoryRuntime, str]) -> None:
+    """Two simultaneous submissions of one requirement produce exactly one audited decision."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from omnigent.errors import ErrorCode
+
+    factory, _project = board
+    owner = _caller(board, OWNER)
+    ticket = tickets.create_ticket(factory, owner, title="Rollout", labels=[{"key": "risk"}])["id"]
+    snapshot = sign_off_actions.get_sign_offs(factory, owner, ticket)["snapshot"]
+
+    def submit() -> str:
+        try:
+            sign_off_actions.approve_sign_off(
+                factory, owner, ticket, key="risk-ok", snapshot=snapshot
+            )
+            return "accepted"
+        except OmnigentError as exc:
+            assert exc.code == ErrorCode.CONFLICT
+            return "conflict"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(pool.map(lambda _: submit(), range(2))) == ["accepted", "conflict"]
+    events = tickets.list_events(factory, owner, ticket)["data"]
+    assert sum("sign_off" in event["payload"] for event in events) == 1
+
+
+@pytest.mark.parametrize("reviewer_author", [OWNER, MANAGER, EDITOR])
+def test_reviewer_handover_journey(
+    board: tuple[FactoryRuntime, str], db_uri: str, reviewer_author: str
+) -> None:
     """Persisted role selection, session rollover and deletion must agree across stores."""
     factory, project = board
     first, second = [
@@ -80,7 +238,7 @@ def test_reviewer_handover_journey(board: tuple[FactoryRuntime, str], db_uri: st
     def approve(session: str, sha: str) -> None:
         tickets.update_ticket(
             factory,
-            _caller(board, OWNER, session),
+            _caller(board, reviewer_author, session),
             ticket,
             add_labels=[{"key": "approved", "value": sha}],
         )
@@ -99,6 +257,155 @@ def test_reviewer_handover_journey(board: tuple[FactoryRuntime, str], db_uri: st
     listed = identities.list_identities(factory, _caller(board, OWNER), after=None, limit=50)
     assert listed["reviewer_identity_ids"] == [second]
     approve(sessions[1], "e" * 40)
+
+
+@pytest.mark.parametrize("operation", ["create", "update"])
+def test_reviewer_approval_locks_its_active_session_binding(
+    board: tuple[FactoryRuntime, str],
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    operation: str,
+) -> None:
+    """A reviewer rollover serializes with approval instead of racing its binding check."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    factory, project = board
+    reviewer = identities.create_identity(factory, _caller(board, OWNER), name="Reviewer")["id"]
+    identities.set_reviewer(factory, _caller(board, OWNER), reviewer)
+    ticket = tickets.create_ticket(factory, _caller(board, EDITOR), title="Review")["id"]
+    previous = _working_as(db_uri, project, reviewer)
+    replacement = _working_as(db_uri, project, reviewer, active=False)
+    locked, release, rollover_started, rollover_finished = (Event() for _ in range(4))
+    get_identity = factory.identities.get_identity
+
+    def hold_locked_binding(
+        project_id: str,
+        identity_id: str,
+        *,
+        session=None,
+        lock: bool = False,
+    ):
+        current = get_identity(project_id, identity_id, session=session, lock=lock)
+        if session is not None and lock:
+            locked.set()
+            assert release.wait(5)
+        return current
+
+    monkeypatch.setattr(factory.identities, "get_identity", hold_locked_binding)
+
+    def approve(sha: str = "a" * 40) -> str:
+        caller = _caller(board, MANAGER, previous)
+        labels = [{"key": "approved", "value": sha}]
+        if operation == "create":
+            return tickets.create_ticket(factory, caller, title="Reviewed", labels=labels)["id"]
+        return tickets.update_ticket(factory, caller, ticket, add_labels=labels)["id"]
+
+    def rollover() -> bool:
+        rollover_started.set()
+        try:
+            return factory.identities.set_active_session(
+                project, reviewer, replacement, expected=previous
+            )
+        finally:
+            rollover_finished.set()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        approved = pool.submit(approve)
+        assert locked.wait(5)
+        moved = pool.submit(rollover)
+        assert rollover_started.wait(5)
+        assert not rollover_finished.wait(0.1)
+        release.set()
+        approved_ticket = approved.result(timeout=5)
+        assert moved.result(timeout=5)
+
+    stored = factory.tickets.get_ticket(project, approved_ticket)
+    assert stored is not None and {"key": "approved", "value": "a" * 40} in stored.labels
+    with pytest.raises(OmnigentError, match="Only the project owner or its reviewer"):
+        approve("b" * 40)
+
+
+@pytest.mark.parametrize("operation", ["create", "update"])
+@pytest.mark.parametrize("change", ["unconfigure", "revoke", "rollover"])
+def test_reviewer_approval_rechecks_authority_before_write(
+    board: tuple[FactoryRuntime, str],
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+    operation: str,
+) -> None:
+    """A label checked before a write cannot retain a revoked Reviewer binding."""
+    factory, project = board
+    owner = _caller(board, OWNER)
+    reviewer = identities.create_identity(factory, owner, name="Reviewer")["id"]
+    identities.set_reviewer(factory, owner, reviewer)
+    previous = _working_as(db_uri, project, reviewer)
+    caller = _caller(board, MANAGER, previous)
+    ticket = (
+        tickets.create_ticket(factory, owner, title="Review")["id"]
+        if operation == "update"
+        else None
+    )
+    before = factory.tickets.list_tickets(project).items
+    events = factory.tickets.list_events(project, ticket).items if ticket else []
+    method = "create_ticket" if operation == "create" else "edit_ticket"
+    write = getattr(factory.tickets, method)
+
+    def change_before_write(*args, **kwargs):
+        if change == "unconfigure":
+            identities.set_reviewer(factory, owner, [])
+        elif change == "revoke":
+            factory.identities.set_active_session(project, reviewer, None)
+        else:
+            _working_as(db_uri, project, reviewer)
+        return write(*args, **kwargs)
+
+    monkeypatch.setattr(factory.tickets, method, change_before_write)
+    refusal = "Only the project owner or its reviewer"
+    with pytest.raises(OmnigentError, match=refusal):
+        labels = [{"key": "approved", "value": "a" * 40}]
+        if ticket:
+            tickets.update_ticket(factory, caller, ticket, add_labels=labels)
+        else:
+            tickets.create_ticket(factory, caller, title="Reviewed", labels=labels)
+    assert factory.tickets.list_tickets(project).items == before
+    if ticket:
+        assert factory.tickets.list_events(project, ticket).items == events
+
+
+def test_reviewer_approval_retains_the_manager_authors_level_cap(
+    board: tuple[FactoryRuntime, str], db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The locked access refresh never restores authority removed by the turn cap."""
+    from dataclasses import replace
+
+    factory, project = board
+    reviewer = identities.create_identity(factory, _caller(board, OWNER), name="Reviewer")["id"]
+    identities.set_reviewer(factory, _caller(board, OWNER), reviewer)
+    session = _working_as(db_uri, project, reviewer)
+    ticket = tickets.create_ticket(factory, _caller(board, EDITOR), title="Review")["id"]
+    caller = replace(_caller(board, MANAGER, session), level=LEVEL_EDIT, level_cap=LEVEL_EDIT)
+    observed: list[tuple[int, int | None]] = []
+    given_sign_offs = tickets.given_sign_offs
+
+    def capture_effective_level(current: FactoryCaller, *args, **kwargs):
+        observed.append((current.level, current.level_cap))
+        return given_sign_offs(current, *args, **kwargs)
+
+    monkeypatch.setattr(tickets, "given_sign_offs", capture_effective_level)
+    before = factory.tickets.get_ticket(project, ticket)
+    events = factory.tickets.list_events(project, ticket).items
+    with pytest.raises(OmnigentError, match="Only the project owner or its reviewer"):
+        tickets.update_ticket(
+            factory,
+            caller,
+            ticket,
+            add_labels=[{"key": "approved", "value": "a" * 40}],
+        )
+    assert observed == [(LEVEL_EDIT, LEVEL_EDIT)]
+    assert factory.tickets.get_ticket(project, ticket) == before
+    assert factory.tickets.list_events(project, ticket).items == events
 
 
 def test_routed_ask_journey(board: tuple[FactoryRuntime, str]) -> None:

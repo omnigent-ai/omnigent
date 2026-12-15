@@ -96,6 +96,10 @@ Do not edit or delete records unless the person asks or an action says so.
 
 ## Building or changing the space
 
+To make a new space, call `sys_space_create` and leave `session_id` out. The space then shows
+beside your session, and its actions and replies reach you. Pass `null` only when the person asks for a
+space that no session shows: its actions and replies then start a new session.
+
 First build, in order:
 
 1. Call `sys_space_describe`. It says whether anything is published yet and, when it is, returns the
@@ -107,6 +111,7 @@ First build, in order:
    start from: it puts `class="omni-page"` on `<body>` and uses the design kit (`omni-button`, `omni-row`,
    `omni-error`, `omni-working`, tokens such as `var(--omni-text)`), so it follows the viewer's light or dark
    scheme with no extra work. Its leading comment gives the capabilities, collection and action it needs.
+   To preview it locally, read `references/local-preview.md`.
 3. Publish with `sys_space_publish`. Pass `if_version` `null` only for a space's first publication. Once a
    space is published, pass the `version` from `sys_space_get`: `null` fails with `CONFLICT` saying the space
    is already published, and a stale version fails with `CONFLICT` too (another editor published meanwhile).

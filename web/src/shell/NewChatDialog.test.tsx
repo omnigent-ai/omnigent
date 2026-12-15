@@ -1,3 +1,4 @@
+import genieCodeLogo from "@/assets/genie-code-logo.svg";
 import { EditorView } from "@codemirror/view";
 import * as CodeMirrorModule from "@/components/composer/engine/codeMirrorComposerModule";
 import {
@@ -137,6 +138,7 @@ import { authenticatedFetch, getCurrentUserId, resolveIdentity } from "@/lib/ide
 import { sandboxSessionCatalogKey, writeModelCatalogCache } from "@/lib/modelCatalogCache";
 import { BACKGROUND_SESSION_TITLES_STORAGE_KEY } from "@/lib/backgroundSessionTitlesPreferences";
 import {
+  useHostFileMentions,
   useHostModelOptions,
   fetchHosts,
   useHosts,
@@ -307,6 +309,7 @@ vi.mock("@/hooks/useHosts", async (importOriginal) => {
   const fetchHostsMock = vi.fn(async (_includeSandbox?: boolean): Promise<Host[]> => []);
   return {
     useHosts: vi.fn(),
+    useHostFileMentions: vi.fn(),
     useHostModelOptions: vi.fn(),
     fetchHosts: fetchHostsMock,
     // The on-demand refresh reads through the mocked fetch; filtering stays real.
@@ -1099,6 +1102,16 @@ describe("deriveHomeDir", () => {
 // A failed POST /v1/sessions must surface a reason, not silently
 // reset the button. These pin the message the screen shows.
 describe("describeCreateError", () => {
+  it("says a rate-limited create wasn't made, from its status and Retry-After", async () => {
+    const res = new Response(JSON.stringify({ message: "Too many requests." }), {
+      status: 429,
+      headers: { "Retry-After": "3" },
+    });
+    expect(await describeCreateError(res)).toBe(
+      "Rate limited: session not created. Try again in 3s.",
+    );
+  });
+
   it("uses FastAPI's detail string", async () => {
     const res = fakeResponse(400, async () => ({ detail: "host is offline" }));
     expect(await describeCreateError(res)).toBe("host is offline");
@@ -1329,6 +1342,7 @@ function setupLandingMocks() {
   resolveIdentityMock.mockReset();
   resolveIdentityMock.mockResolvedValue(null);
   useHostsMock.mockReset();
+  vi.mocked(useHostFileMentions).mockReset();
   useConversationsMock.mockReset();
   useConversationsMock.mockReturnValue({ data: undefined });
   useProjectsMock.mockReset();
@@ -6415,6 +6429,24 @@ describe("NewChatLandingScreen", () => {
     expect(screen.getByText("No agents")).toBeTruthy();
   });
 
+  it("draws Genie's gradient mark in its picker row and its composer chip", () => {
+    mockAgents([
+      ...DEFAULT_LANDING_AGENTS,
+      testAgent("g1", "genie", { display_name: "Genie", harness: "genie" }),
+    ]);
+    localStorage.setItem(LAST_AGENT_KEY, "g1");
+    renderLanding();
+    expect(screen.getByTestId("new-chat-landing-agent-icon").querySelector("img")).toHaveAttribute(
+      "src",
+      genieCodeLogo,
+    );
+
+    // The remembered Genie shows inline next to Claude Code and Codex, which draw in color.
+    fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
+    const row = screen.getByTestId("new-chat-landing-agent-g1");
+    expect(row.querySelector(`img[src="${genieCodeLogo}"]`)).toBeTruthy();
+  });
+
   it("orders native built-ins together in the agent picker", () => {
     mockAgents([
       testAgent("a_pi", "pi-native-ui", { display_name: "Pi", harness: "pi-native" }),
@@ -10630,6 +10662,51 @@ describe("NewChatLandingScreen @-file-mention", () => {
     expect(screen.queryByTitle("Open omnigent")).not.toBeInTheDocument();
   });
 
+  it("opens the menu and delivers [Attached: …] for an acp:<slug> agent when the host advertises workspace_file_mentions", async () => {
+    mockAgents([testAgent("acp1", "Demo ACP", { display_name: "Demo ACP", harness: "acp:demo" })]);
+    mockHosts([
+      {
+        ...host("online"),
+        configured_harnesses: { "acp:demo": true },
+        workspace_file_mentions: null,
+      },
+    ]);
+    vi.mocked(useHostFileMentions).mockImplementation((id) =>
+      id === "host_1" ? { "acp:demo": true } : null,
+    );
+    authenticatedFetchMock.mockResolvedValue({
+      ok: true,
+      json: async () => ({ id: "conv_acp" }),
+    } as unknown as Response);
+    renderLanding();
+    await waitFor(() =>
+      expect(screen.getByTestId("new-chat-landing-workspace-chip").textContent).toContain("repo"),
+    );
+    fireEvent.change(input(), { target: { value: "Read @", selectionStart: 6 } });
+    expect(screen.getByTitle("Open omnigent")).toBeInTheDocument();
+    fireEvent.click(screen.getByTitle("Attach README.md"));
+    fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
+    await waitFor(() => expect(setPendingInitialPromptMock).toHaveBeenCalled());
+    const [, payload] = setPendingInitialPromptMock.mock.calls[0]!;
+    expect((payload as { text: string }).text).toBe("Read [Attached: README.md]");
+  });
+
+  it("does NOT open the file menu for an acp:<slug> agent when the host omits workspace_file_mentions", async () => {
+    mockAgents([testAgent("acp1", "Demo ACP", { display_name: "Demo ACP", harness: "acp:demo" })]);
+    mockHosts([
+      {
+        ...host("online"),
+        configured_harnesses: { "acp:demo": true },
+      },
+    ]);
+    renderLanding();
+    await waitFor(() =>
+      expect(screen.getByTestId("new-chat-landing-workspace-chip").textContent).toContain("repo"),
+    );
+    fireEvent.change(input(), { target: { value: "@", selectionStart: 1 } });
+    expect(screen.queryByTitle("Open omnigent")).not.toBeInTheDocument();
+  });
+
   it("tags a loaded session for any agent and delivers its marker", async () => {
     mockAgents([
       testAgent("sdk1", "my-sdk-agent", { display_name: "SDK Agent", harness: "claude-sdk" }),
@@ -11456,6 +11533,34 @@ describe("NewChatLandingScreen agent picker (mobile drill-in)", () => {
     );
     fireEvent.click(screen.getByTestId("new-chat-landing-page-back"));
     expect(screen.getByTestId("new-chat-landing-agent-a1")).toBeTruthy();
+  });
+
+  it("lists Genie third in the Other page, after OpenCode and Pi", () => {
+    mockAgents([
+      testAgent("a1", "claude-native-ui", {
+        display_name: "Claude Code",
+        harness: "claude-native",
+      }),
+      testAgent("a_kiro", "kiro-native-ui", { display_name: "Kiro", harness: "kiro-native" }),
+      testAgent("g1", "genie", { display_name: "Genie", harness: "genie" }),
+      testAgent("a_pi", "pi-native-ui", { display_name: "Pi", harness: "pi-native" }),
+      testAgent("a_opencode", "opencode-native-ui", {
+        display_name: "OpenCode",
+        harness: "opencode-native",
+      }),
+    ]);
+    renderLanding();
+    openPicker();
+    fireEvent.click(screen.getByTestId("new-chat-landing-harness-more"));
+    const rows = screen
+      .getAllByTestId(/^new-chat-landing-agent-(a_|g1$)/)
+      .map((row) => row.dataset.testid);
+    expect(rows).toEqual([
+      "new-chat-landing-agent-a_opencode",
+      "new-chat-landing-agent-a_pi",
+      "new-chat-landing-agent-g1",
+      "new-chat-landing-agent-a_kiro",
+    ]);
   });
 });
 
@@ -12587,6 +12692,122 @@ describe("NewChatLandingScreen Smart Routing harness row", () => {
     expect(screen.getByTestId("new-chat-landing-agent-select")).toHaveAccessibleName(
       "Claude Code, Model Default",
     );
+  });
+
+  describe("approval choice", () => {
+    const APPROVAL_INFO: Partial<ServerInfo> = {
+      smart_routing_enabled: true,
+      smart_routing_automatic_approval: true,
+    };
+    const permissionChip = () => screen.getByTestId("new-chat-landing-permission-chip");
+
+    async function renderReady(info: Partial<ServerInfo> = APPROVAL_INFO): Promise<void> {
+      authenticatedFetchMock.mockResolvedValue({
+        ok: true,
+        json: async () => ({ id: "conv_smart" }),
+      } as unknown as Response);
+      renderLanding(info);
+      await waitFor(() =>
+        expect(screen.getByTestId("new-chat-landing-workspace-chip").textContent).toContain("repo"),
+      );
+    }
+
+    it("offers Auto review and Manual only under Smart Routing, Auto review first", async () => {
+      await renderReady();
+      openPermissions();
+      expect(screen.queryByTestId("new-chat-landing-permission-option-auto-review")).toBeNull();
+      closeMenu();
+
+      selectSmartRoutingHarness();
+      expect(permissionChip()).toHaveAccessibleName("Permission mode: Auto review");
+      openPermissions();
+      const menu = screen.getByTestId("new-chat-landing-permission-menu");
+      expect(
+        within(menu)
+          .getAllByRole("menuitemradio")
+          .map((option) => option.textContent),
+      ).toEqual(["Auto review", "Manual"]);
+      expect(screen.getByTestId("new-chat-landing-permission-option-auto-review")).toHaveAttribute(
+        "aria-checked",
+        "true",
+      );
+    });
+
+    it("sends no opt-out for Auto review", async () => {
+      await renderReady();
+      selectSmartRoutingHarness();
+      const { raw, body } = await submitAndReadBody();
+      expect(body.harness_override).toBe("auto");
+      expect(raw).not.toContain("automatic_approval");
+      expect(body.terminal_launch_args).toBeUndefined();
+    });
+
+    it("sends automatic_approval false for Manual and remembers it", async () => {
+      await renderReady();
+      selectSmartRoutingHarness();
+      pickPermissionOption("manual");
+      expect(permissionChip()).toHaveAccessibleName("Permission mode: Manual");
+      expect(
+        JSON.parse(localStorage.getItem(HARNESS_OPTIONS_KEY) ?? "{}")["smart-routing"],
+      ).toEqual({ approval: "manual" });
+
+      const { body } = await submitAndReadBody();
+      expect(body.harness_override).toBe("auto");
+      expect(body.automatic_approval).toBe(false);
+      expect(body.terminal_launch_args).toBeUndefined();
+    });
+
+    it("starts a later session on the remembered Manual", async () => {
+      localStorage.setItem(
+        HARNESS_OPTIONS_KEY,
+        JSON.stringify({ "smart-routing": { approval: "manual" } }),
+      );
+      await renderReady();
+      selectSmartRoutingHarness();
+      expect(permissionChip()).toHaveAccessibleName("Permission mode: Manual");
+      const { body } = await submitAndReadBody();
+      expect(body.automatic_approval).toBe(false);
+    });
+
+    it.each([
+      ["an unknown value", { "smart-routing": { approval: "always" } }],
+      ["a non-object entry", { "smart-routing": 7 }],
+    ])("falls back to Auto review for %s", async (_case, stored) => {
+      localStorage.setItem(HARNESS_OPTIONS_KEY, JSON.stringify(stored));
+      await renderReady();
+      selectSmartRoutingHarness();
+      expect(permissionChip()).toHaveAccessibleName("Permission mode: Auto review");
+      const { raw } = await submitAndReadBody();
+      expect(raw).not.toContain("automatic_approval");
+    });
+
+    it("leaves the harness's own picker and payload alone", async () => {
+      localStorage.setItem(
+        HARNESS_OPTIONS_KEY,
+        JSON.stringify({ "smart-routing": { approval: "manual" } }),
+      );
+      await renderReady();
+      expect(permissionChip()).toHaveAccessibleName("Permission mode: Manual");
+      openPermissions();
+      expect(screen.queryByTestId("new-chat-landing-permission-option-manual")).toBeNull();
+      closeMenu();
+      const { body, raw } = await submitAndReadBody();
+      expect(body.agent_id).toBe("a1");
+      expect(raw).not.toContain("automatic_approval");
+    });
+
+    it("shows the locked default and sends nothing to a server without the choice", async () => {
+      localStorage.setItem(
+        HARNESS_OPTIONS_KEY,
+        JSON.stringify({ "smart-routing": { approval: "manual" } }),
+      );
+      await renderReady({ smart_routing_enabled: true });
+      selectSmartRoutingHarness();
+      expect(permissionChip()).toHaveAccessibleName("Permission mode: Default");
+      const { body, raw } = await submitAndReadBody();
+      expect(body.harness_override).toBe("auto");
+      expect(raw).not.toContain("automatic_approval");
+    });
   });
 
   it("leaves a bundle agent's remembered brain harness alone", () => {

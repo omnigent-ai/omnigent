@@ -158,8 +158,7 @@ stores into ``create_app``):
    (12-factor): the Modal launcher reads ``MODAL_TOKEN_ID`` /
    ``MODAL_TOKEN_SECRET`` (or ``~/.modal.toml``) and the Daytona
    launcher reads ``DAYTONA_API_KEY`` (plus optional
-   ``DAYTONA_API_URL`` / ``DAYTONA_TARGET`` /
-   ``DAYTONA_OUTBOUND_PROXY_URL``), and the Islo launcher
+   ``DAYTONA_TARGET`` / ``DAYTONA_OUTBOUND_PROXY_URL``), and the Islo launcher
    reads ``ISLO_API_KEY`` (plus optional ``ISLO_BASE_URL``) from the
    server process environment. Gensee reads the environment variable named by
    ``sandbox.gensee.api_token_env`` (``GENSEE_CONTROLLER_API_TOKEN`` by
@@ -225,6 +224,8 @@ from fastapi import HTTPException
 
 from omnigent.db.db_models import LABEL_VALUE_MAX_LEN
 from omnigent.db.utils import builtin_agent_id, now_epoch
+from omnigent.debug_logging import debug_event
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.onboarding.sandboxes.base import (
     OwnerCredentialMissingError,
     SandboxCapabilityError,
@@ -232,11 +233,17 @@ from omnigent.onboarding.sandboxes.base import (
     resolve_managed_keepalive_interval_s,
 )
 from omnigent.onboarding.sandboxes.profiles import PROFILE_ID_PATTERN
+from omnigent.onboarding.sandboxes.registry import SandboxRegistryError
 
 # RepoWorkspace lives in the launcher's own package so a launcher can accept it
 # without importing omnigent.server; re-exported here (its parser is here) so
 # existing `from omnigent.server.managed_hosts import RepoWorkspace` keeps working.
 from omnigent.onboarding.sandboxes.types import GitCloneOptions, RepoWorkspace
+
+# Launcher calls run on their own pool (see its module docstring) so a slow
+# provider poll cannot occupy a default-executor thread the rest of the
+# server needs for store and RPC work.
+from omnigent.server.launcher_executor import run_launcher_call
 from omnigent.stores.host_store import Host, HostStore, host_is_live
 
 if TYPE_CHECKING:
@@ -678,6 +685,12 @@ class ManagedLaunch:
     # The scheduled-task run that began this launch, if one did. The tracker keeps one
     # entry per session, so that run tells its own launch from a later one by this.
     scheduled_run_id: str | None = None
+    # The host this launch started, as (host_id, workspace), once it runs with its
+    # armed token: from then on it can connect to any replica, so a shutdown that
+    # cancels the launch binds the session to it instead of failing the launch.
+    # Cleared when the launch starts tearing that host down.
+    handoff_host: tuple[str, str] | None = None
+    started_sandbox_id: str | None = None
 
 
 @dataclass(eq=False)
@@ -1055,6 +1068,9 @@ class ManagedSandboxDeployment:
         SandboxHostLauncher.owner_credential_provider` names one of them is
         bound to the host owner's resolver (:func:`build_owner_launcher`).
         Resolvers block and are only called from worker threads.
+    :param factory_allowed_providers: Ordered provider allowlist for Factory projects.
+        ``None`` preserves deployment defaults without checking the project.
+    :param factory_project_enabled: Project Factory check attached by ``create_app``.
     :param shutdown_drain_s: Seconds a shutting-down server waits for
         in-flight launches to bind their session to a host before
         cancelling them. A launch can only bind through another replica
@@ -1072,6 +1088,92 @@ class ManagedSandboxDeployment:
     )
     shutdown_drain_s: float = 0.0
     daytona_snapshot_reactivation: Callable[[], bool] | None = None
+    factory_allowed_providers: tuple[str, ...] | None = None
+    factory_project_enabled: Callable[[str | None], bool] | None = None
+
+    def factory_provider(
+        self,
+        provider: str | None,
+        owner: str,
+        project_id: str | None,
+        *,
+        factory_active: bool | None = None,
+        multi_repo: bool = False,
+        catalog: Any = None,
+        profile_id: str | None = None,
+        profile_revision: str | None = None,
+        moving: bool = False,
+    ) -> tuple[str | None, dict[str, Any] | None]:
+        """Select an allowed Factory provider while preserving explicit and recorded choices."""
+        allowed = self.factory_allowed_providers
+        if allowed is None:
+            return provider, None
+        if factory_active is None:
+            factory_active = (
+                self.factory_project_enabled is not None
+                and self.factory_project_enabled(project_id)
+            )
+        if not factory_active:
+            return provider, None
+        if provider is not None:
+            if provider in allowed:
+                return provider, None
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Sandbox provider '{provider}' isn't allowed for Factory projects "
+                    "in this deployment"
+                ),
+            )
+        move_refused = False
+        last_refusal: HTTPException | OmnigentError | None = None
+        for candidate in allowed:
+            entry = self.for_provider(candidate)
+            if entry is None or not entry.managed_launch_supported:
+                continue
+            last_refusal = None
+            try:
+                launcher = build_owner_launcher(entry, self, owner)
+            except SandboxRegistryError:
+                continue
+            except (HTTPException, OmnigentError) as exc:
+                last_refusal = exc
+                continue
+            if moving and entry.manages_profiles:
+                move_refused = True
+                continue
+            try:
+                if multi_repo and not launcher.capabilities.multi_repo:
+                    continue
+                snapshot = None
+                if profile_id is not None:
+                    if catalog is None:
+                        continue
+                    snapshot = catalog.resolve(
+                        profile_id, profile_revision, candidate, user_id=owner
+                    )
+                elif entry.manages_profiles:
+                    if catalog is None:
+                        continue
+                    snapshot = catalog.default_selection(candidate, user_id=owner)
+                    if snapshot is None:
+                        catalog.require_selection(candidate, user_id=owner)
+            except (HTTPException, OmnigentError) as exc:
+                last_refusal = exc
+                continue
+            return candidate, snapshot
+        if last_refusal is not None:
+            raise last_refusal
+        if move_refused:
+            raise OmnigentError(
+                "This sandbox provider uses sandbox profiles, so a session can't be "
+                "moved onto it. Fork the session onto it instead.",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        raise HTTPException(
+            status_code=400,
+            detail="No sandbox provider allowed for Factory projects could start for this owner",
+        )
 
     def __post_init__(self) -> None:
         # Enforce the "never empty" invariant the accessors rely on
@@ -4262,7 +4364,7 @@ async def _select_launch_profile(
             raise HTTPException(
                 status_code=403, detail="Sandbox profile execution identity mismatch"
             )
-        await asyncio.to_thread(select_provider_profile, launcher, snapshot, sandbox_id=sandbox_id)
+        await run_launcher_call(select_provider_profile, launcher, snapshot, sandbox_id=sandbox_id)
     elif getattr(launcher, "manages_profiles", False) and not (
         host_id is not None and entry.unprofiled_host_id == host_id
     ):
@@ -4284,7 +4386,7 @@ async def read_provider_recovery_hint(hint: Callable[[], str | None] | None) -> 
         return None
     try:
         async with asyncio.timeout(PROVIDER_RECOVERY_HINT_TIMEOUT_S):
-            return await asyncio.to_thread(hint) or None
+            return await run_launcher_call(hint) or None
     except Exception:
         _logger.warning("Could not read the provider recovery hint", exc_info=True)
         return None
@@ -4378,9 +4480,9 @@ async def launch_managed_host(
     host_id = host_id or uuid.uuid4().hex
     host_name = managed_host_name(host_id)
     try:
-        await asyncio.to_thread(launcher.prepare_for_launch, agent_name=agent_name)
-        await asyncio.to_thread(launcher.prepare)
-        sandbox_id = await asyncio.to_thread(launcher.provision, host_name)
+        await run_launcher_call(launcher.prepare_for_launch, agent_name=agent_name)
+        await run_launcher_call(launcher.prepare)
+        sandbox_id = await run_launcher_call(launcher.provision, host_name)
     except OwnerCredentialMissingError as exc:
         # The user must act (connect the provider); not a backend failure.
         raise HTTPException(status_code=409, detail=exc.message) from exc
@@ -4403,6 +4505,7 @@ async def launch_managed_host(
             on_stage=on_stage,
             slice_key_enabled=slice_key_enabled,
             owner_credentials=config.owner_credentials,
+            launch_state=launch_state,
         )
 
 
@@ -4561,7 +4664,7 @@ async def _relaunch_managed_host(
         if sandbox_id is None:
             continue
         try:
-            await asyncio.to_thread(launcher.terminate, sandbox_id)
+            await run_launcher_call(launcher.terminate, sandbox_id)
         except OwnerCredentialMissingError as exc:
             raise HTTPException(status_code=409, detail=exc.message) from exc
         except Exception as exc:
@@ -4577,9 +4680,9 @@ async def _relaunch_managed_host(
                 host_store.mark_sandbox_terminated, host.host_id, sandbox_id=sandbox_id
             )
     try:
-        await asyncio.to_thread(launcher.prepare_for_launch, agent_name=agent_name)
-        await asyncio.to_thread(launcher.prepare)
-        sandbox_id = await asyncio.to_thread(launcher.provision, host.name)
+        await run_launcher_call(launcher.prepare_for_launch, agent_name=agent_name)
+        await run_launcher_call(launcher.prepare)
+        sandbox_id = await run_launcher_call(launcher.provision, host.name)
     except OwnerCredentialMissingError as exc:
         raise HTTPException(status_code=409, detail=exc.message) from exc
     except click.ClickException as exc:
@@ -4600,6 +4703,7 @@ async def _relaunch_managed_host(
                 repos=repos,
                 agent_name=agent_name,
                 on_stage=on_stage,
+                launch_state=launch_state,
                 keep_host_on_failure=True,
                 expected_host=host,
                 recovery_token=recovery_token,
@@ -4631,6 +4735,73 @@ def _apply_git_clone_options(
     return [replace(repo, git_clone=options) for repo in repos]
 
 
+class _HostStartupTimer:
+    """Time one managed host start on the server's clock, from the ``starting`` stage.
+
+    :param on_stage: The launch's progress observer, wrapped as :attr:`on_stage`.
+    """
+
+    def __init__(self, on_stage: SandboxStageObserver | None) -> None:
+        self._on_stage = on_stage
+        # Wall clock, comparable with ``HostConnection.connected_at``.
+        self._started_at = time.time()
+        self._command_returned_at = self._started_at
+        # Stays None when the caller has none, so legacy launchers still receive none.
+        self.on_stage: SandboxStageObserver | None = None if on_stage is None else self._observe
+
+    def _observe(self, stage: str, *args: Any, **kwargs: Any) -> None:
+        if stage == "starting":
+            self._started_at = time.time()
+        if self._on_stage is not None:
+            # Forwarded exactly as the launcher called it; its errors propagate.
+            self._on_stage(stage, *args, **kwargs)
+
+    def command_returned(self) -> None:
+        """Mark the launcher's start commands as issued and returned."""
+        self._command_returned_at = time.time()
+
+    def log_online(self, host_id: str) -> None:
+        """Log where the time went, once the launch has seen the host online.
+
+        Best effort: a timing failure must never fail a launch or a wake.
+        """
+        try:
+            self._log_online(host_id)
+        except Exception:
+            _logger.debug("Could not log managed host startup timing", exc_info=True)
+
+    def _log_online(self, host_id: str) -> None:
+        # Process start and hello are None when the tunnel landed on another
+        # replica; the process start is also None from an older host.
+        from omnigent.server.routes._sessions.common import get_server_host_registry
+
+        online_at = time.time()
+        registry = get_server_host_registry()
+        conn = registry.get(host_id) if registry is not None else None
+
+        def offset_ms(at: float) -> int:
+            return round((at - self._started_at) * 1000)
+
+        hello_ms = offset_ms(conn.connected_at) if conn is not None else None
+        age_ms = conn.hello.process_age_ms if conn is not None else None
+        timings = {
+            "start_command_ms": offset_ms(self._command_returned_at),
+            # The sandbox reports an age, so its clock never enters this.
+            "host_process_started_ms": (
+                hello_ms - age_ms if hello_ms is not None and age_ms is not None else None
+            ),
+            "host_hello_ms": hello_ms,
+            "host_online_ms": offset_ms(online_at),
+        }
+        _logger.info(
+            "Managed host %s startup, ms after the starting stage: start command returned %s, "
+            "host process started %s, host hello %s, launch saw host online %s",
+            host_id,
+            *timings.values(),
+            extra=debug_event("managed_host_startup", host_id=host_id, **timings),
+        )
+
+
 async def _start_sandbox_host(
     launcher: SandboxHostLauncher,
     sandbox_id: str,
@@ -4655,7 +4826,7 @@ async def _start_sandbox_host(
     # one-dimensional.
     if agent_name is not None and launcher.capabilities.classifies_runner_by_agent:
         start_classified = cast(Callable[..., str], launcher.start_host)
-        return await asyncio.to_thread(
+        return await run_launcher_call(
             start_classified,
             sandbox_id,
             token=token,
@@ -4668,7 +4839,7 @@ async def _start_sandbox_host(
             agent_name=agent_name,
         )
     if host_config is None and on_stage is None:
-        return await asyncio.to_thread(
+        return await run_launcher_call(
             launcher.start_host,
             sandbox_id,
             token=token,
@@ -4678,7 +4849,7 @@ async def _start_sandbox_host(
             repos=repos,
         )
     if host_config is None:
-        return await asyncio.to_thread(
+        return await run_launcher_call(
             launcher.start_host,
             sandbox_id,
             token=token,
@@ -4689,7 +4860,7 @@ async def _start_sandbox_host(
             on_stage=on_stage,
         )
     if on_stage is None:
-        return await asyncio.to_thread(
+        return await run_launcher_call(
             launcher.start_host,
             sandbox_id,
             token=token,
@@ -4699,7 +4870,7 @@ async def _start_sandbox_host(
             repos=repos,
             host_config=host_config,
         )
-    return await asyncio.to_thread(
+    return await run_launcher_call(
         launcher.start_host,
         sandbox_id,
         token=token,
@@ -4729,6 +4900,7 @@ async def _register_and_start_host(
     expected_host: Host | None = None,
     slice_key_enabled: bool = False,
     owner_credentials: Mapping[str, Callable[[str], Mapping[str, object] | None]] | None = None,
+    launch_state: ManagedLaunch | None = None,
 ) -> ManagedHostLaunch:
     """
     Arm the credential, start the in-sandbox host, and await its
@@ -4770,6 +4942,9 @@ async def _register_and_start_host(
         (:attr:`ManagedSandboxDeployment.owner_credentials`), so a first
         launch's failure teardown still acts as the owner. ``None`` binds
         none.
+    :param launch_state: The session's tracked launch, which records the host
+        once it has started (see :attr:`ManagedLaunch.handoff_host`). ``None``
+        records nothing.
     :returns: The registered host, workspace, and canonical sandbox identity.
     :raises HTTPException: 502 when cloning, host startup, or
         registration fails.
@@ -4781,6 +4956,8 @@ async def _register_and_start_host(
     # persisted, so a failed write still terminates the real sandbox rather than
     # the reserved id the provider never heard of.
     cleanup_sandbox_id = sandbox_id
+    if launch_state is not None:
+        launch_state.started_sandbox_id = sandbox_id
     try:
         if keep_host_on_failure:
             record = await asyncio.to_thread(
@@ -4809,6 +4986,7 @@ async def _register_and_start_host(
             )
         # Arm the token before the host starts so its first dial-back authenticates.
         # Providers may replace the reserved sandbox ID during startup.
+        startup_timer = _HostStartupTimer(on_stage)
         workspace = await _start_sandbox_host(
             launcher,
             sandbox_id,
@@ -4821,8 +4999,9 @@ async def _register_and_start_host(
                 config.host_config, slice_key_enabled, config.server_url
             ),
             agent_name=agent_name,
-            on_stage=on_stage,
+            on_stage=startup_timer.on_stage,
         )
+        startup_timer.command_returned()
         # Some providers assign the real sandbox id only at start (Lambda
         # MicroVMs' run-microvm returns a microvmId unknowable at provision
         # time). Persist it so terminate / resume hit the id the provider knows.
@@ -4830,6 +5009,8 @@ async def _register_and_start_host(
         started_id = getattr(launcher, "started_sandbox_id", None)
         if started_id is not None and started_id != sandbox_id:
             cleanup_sandbox_id = started_id
+            if launch_state is not None:
+                launch_state.started_sandbox_id = started_id
             updated = await asyncio.to_thread(
                 host_store.update_sandbox_id,
                 host_id,
@@ -4842,8 +5023,16 @@ async def _register_and_start_host(
                     f"managed host {host_id!r} changed while its sandbox was starting"
                 )
             record = updated
+        # The host now runs with an armed token any replica can verify, so a shutdown
+        # may hand this launch to it. Only a fresh host: a relaunch keeps its binding.
+        if launch_state is not None and expected_host is None:
+            launch_state.handoff_host = (host_id, workspace)
         await _wait_for_host_online(host_store, host_id)
+        startup_timer.log_online(host_id)
     except Exception as exc:
+        # The teardown below can be cancelled midway; the host must not be handed off.
+        if launch_state is not None:
+            launch_state.handoff_host = None
         # The provider allocated the sandbox before registration or startup
         # could fail, so both failures must attempt cleanup.
         if record is None:
@@ -5178,13 +5367,13 @@ async def resume_managed_host(
             launcher.provider,
         )
         try:
-            await asyncio.to_thread(launcher.prepare_for_launch, agent_name=agent_name)
+            await run_launcher_call(launcher.prepare_for_launch, agent_name=agent_name)
             if launcher.capabilities.resume_preserves_host:
                 await _resume_preserving_host(
                     launcher, host, host_store, sandbox_id=sandbox_id, launch_state=launch_state
                 )
                 return
-            await asyncio.to_thread(launcher.resume, sandbox_id)
+            await run_launcher_call(launcher.resume, sandbox_id)
             token = secrets.token_urlsafe(32)
             armed = await asyncio.to_thread(
                 host_store.rearm_managed_host,
@@ -5198,6 +5387,7 @@ async def resume_managed_host(
                 await _settle_stale_wake(launcher, host, host_store, sandbox_id=sandbox_id)
                 return
             with _provider_recovery_hint(launch_state, launcher, sandbox_id):
+                startup_timer = _HostStartupTimer(on_stage)
                 await _start_sandbox_host(
                     launcher,
                     sandbox_id,
@@ -5209,10 +5399,12 @@ async def resume_managed_host(
                     host_config=_with_host_slice_key(
                         entry.host_config, slice_key_enabled, entry.server_url
                     ),
-                    on_stage=on_stage,
+                    on_stage=startup_timer.on_stage,
                     agent_name=agent_name,
                 )
+                startup_timer.command_returned()
                 await _wait_for_host_online(host_store, host.host_id)
+                startup_timer.log_online(host.host_id)
         except SandboxGoneError:
             raise
         except Exception as exc:
@@ -5263,7 +5455,7 @@ async def _resume_preserving_host(
     if claimed is None:
         await _settle_stale_wake(launcher, host, host_store, sandbox_id=sandbox_id)
         return
-    await asyncio.to_thread(launcher.resume, sandbox_id)
+    await run_launcher_call(launcher.resume, sandbox_id)
     with _provider_recovery_hint(launch_state, launcher, sandbox_id):
         await _wait_for_host_online(
             host_store,
@@ -5495,7 +5687,7 @@ async def stop_archived_session_sandbox(
         wanted = (
             configured
             if decide is None
-            else await asyncio.to_thread(decide, owner=host.user_id, configured=configured)
+            else await run_launcher_call(decide, owner=host.user_id, configured=configured)
         )
         if not wanted:
             return False
@@ -5504,7 +5696,7 @@ async def stop_archived_session_sandbox(
         if await _sandbox_has_other_users(host.host_id, conv.id, conversation_store):
             return False
         try:
-            await asyncio.to_thread(launcher.stop, host.sandbox_id)
+            await run_launcher_call(launcher.stop, host.sandbox_id)
         except SandboxCapabilityError:
             _logger.debug(
                 "Managed sandbox provider cannot stop sandboxes; leaving archived "
@@ -5536,7 +5728,7 @@ async def _log_sandbox_logs_best_effort(
     """Log a sandbox's host and runner log tails; never raises."""
     try:
         logs = await asyncio.wait_for(
-            asyncio.to_thread(launcher.capture_logs, sandbox_id),
+            run_launcher_call(launcher.capture_logs, sandbox_id),
             timeout=SANDBOX_LOG_CAPTURE_TIMEOUT_S,
         )
     except TimeoutError:
@@ -5580,7 +5772,7 @@ async def _terminate_sandbox_best_effort(
         )
         return False
     try:
-        await asyncio.to_thread(launcher.terminate, sandbox_id)
+        await run_launcher_call(launcher.terminate, sandbox_id)
         return True
     except Exception:  # provider cleanup must remain best-effort.
         _logger.warning(

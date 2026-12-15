@@ -53,6 +53,7 @@ import {
   seedReadState,
 } from "@/hooks/useUnseenConversations";
 import { getSeenCommentIds } from "@/hooks/useSeenComments";
+import { RESUME_INTERRUPTED_RUN_PROMPT } from "@/lib/inbox";
 
 // Keep real controls for native delivery and directory grants.
 vi.mock("@/components/blocks/ApprovalCard", async (importActual) => {
@@ -136,6 +137,7 @@ vi.mock("@/lib/sessionsApi", async (importActual) => ({
   getSession: vi.fn(),
   approve: vi.fn(),
   fetchSessionItemsPage: vi.fn(),
+  postEvent: vi.fn(),
 }));
 
 function conversation(overrides: Partial<Conversation> = {}): Conversation {
@@ -277,6 +279,7 @@ beforeEach(() => {
     {} as Awaited<ReturnType<typeof sessionsApi.approve>>,
   );
   vi.mocked(sessionsApi.fetchSessionItemsPage).mockResolvedValue({ items: [], hasMore: false });
+  vi.mocked(sessionsApi.postEvent).mockResolvedValue({ queued: true });
 });
 
 it("refreshes suggestions when the Inbox page opens", async () => {
@@ -879,12 +882,8 @@ describe("InboxPage leaves unread sessions to the sidebar", () => {
     expect(sessionsApi.fetchSessionItemsPage).not.toHaveBeenCalled();
     // The session stays unread for the sidebar's dot.
     expect(isConversationUnseen(row.id, row.updated_at, row.status)).toBe(true);
-
-    selectTab("Unread");
-    expect(screen.getByText("You’re all caught up")).toBeInTheDocument();
-    expect(
-      screen.getByText("Unseen file comments and failed automations will show up here."),
-    ).toBeInTheDocument();
+    // There is no Unread tab to list them under.
+    expect(screen.queryByRole("tab", { name: "Unread" })).toBeNull();
   });
 
   it("still lists the approval of a session that also has unseen output", async () => {
@@ -943,7 +942,7 @@ describe("InboxPage filter tabs", () => {
     renderPage();
   }
 
-  it("shows every kind under All, then narrows to one kind per tab", async () => {
+  it("shows every kind under All, then narrows to approvals under Awaiting response", async () => {
     renderMixedInbox();
     expect(await screen.findByTestId("inbox-item")).toBeInTheDocument();
     expect(screen.getByTestId("inbox-comment")).toBeInTheDocument();
@@ -953,31 +952,37 @@ describe("InboxPage filter tabs", () => {
     expect(screen.getByTestId("inbox-item")).toBeInTheDocument();
     expect(screen.queryByTestId("inbox-comment")).not.toBeInTheDocument();
 
-    selectTab("Unread");
-    expect(screen.getByTestId("inbox-comment")).toBeInTheDocument();
-    expect(screen.queryByTestId("inbox-item")).not.toBeInTheDocument();
     // The header still totals every kind, so other tabs' contents stay visible.
     expect(screen.getByText("1 approval · 1 comment")).toBeInTheDocument();
+    expect(screen.queryByRole("tab", { name: "Unread" })).toBeNull();
   });
 
   it("restores the persisted tab on the next visit", async () => {
     renderMixedInbox();
     await screen.findByTestId("inbox-item");
-    selectTab("Unread");
-    expect(localStorage.getItem("omnigent:inbox-filter")).toBe("unread");
+    selectTab("Awaiting response");
+    expect(localStorage.getItem("omnigent:inbox-filter")).toBe("awaiting");
     cleanup();
 
     renderMixedInbox();
-    expect(screen.getByRole("tab", { name: "Unread" })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByRole("tab", { name: "Awaiting response" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(await screen.findByTestId("inbox-item")).toBeInTheDocument();
+    expect(screen.queryByTestId("inbox-comment")).not.toBeInTheDocument();
+  });
+
+  it("opens on All when the removed Unread tab was the stored pick", async () => {
+    localStorage.setItem("omnigent:inbox-filter", "unread");
+    renderMixedInbox();
     expect(await screen.findByTestId("inbox-comment")).toBeInTheDocument();
-    expect(screen.queryByTestId("inbox-item")).not.toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: "All" })).toHaveAttribute("aria-selected", "true");
   });
 
   it("shows a tab-specific empty state", async () => {
     renderPage();
     await screen.findByText("Nothing waiting on you");
-    selectTab("Unread");
-    expect(screen.getByText("You’re all caught up")).toBeInTheDocument();
     selectTab("Awaiting response");
     expect(screen.getByText("No approvals waiting")).toBeInTheDocument();
   });
@@ -1067,9 +1072,10 @@ it("recovers a native request after an empty snapshot without reloading", async 
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false, staleTime: 30_000, refetchOnWindowFocus: false } },
   });
+  // Long enough for at least one re-read at the capped back-off delay.
   const poll = () =>
     act(async () => {
-      await vi.advanceTimersByTimeAsync(1001);
+      await vi.advanceTimersByTimeAsync(15_001);
     });
   try {
     await act(async () => {
@@ -1091,6 +1097,194 @@ it("recovers a native request after an empty snapshot without reloading", async 
     queryClient.clear();
     vi.useRealTimers();
   }
+});
+
+describe("interrupted runs", () => {
+  // The in-memory dismissal store outlives a test, so each test uses its own session.
+  function interruptedConversation(id: string, overrides: Partial<Conversation> = {}) {
+    return conversation({
+      id,
+      title: "Migrate tables",
+      status: "idle",
+      pending_elicitations_count: 0,
+      permission_level: null,
+      labels: { "omnigent.run_interrupted_at": "1700000200" },
+      ...overrides,
+    });
+  }
+
+  it("asks to resume a run a host disconnect interrupted, in place of its unread card", async () => {
+    const row = unreadConversation({
+      ...interruptedConversation("sess_interrupted_shown"),
+      updated_at: 1_700_000_100,
+    });
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
+    renderPage();
+
+    const item = await screen.findByTestId("inbox-interrupted");
+    expect(screen.queryByTestId("inbox-unread")).not.toBeInTheDocument();
+    expect(within(item).getByText("Run interrupted")).toBeInTheDocument();
+    expect(screen.getByText("1 interrupted run")).toBeInTheDocument();
+    // The newest interruption opens expanded, with Resume one click away.
+    expect(item).toHaveAttribute("data-expanded", "true");
+    expect(within(item).getByText(/host disconnected while the agent was working/)).toBeVisible();
+    expect(within(item).getByRole("link", { name: /Open session/ })).toHaveAttribute(
+      "href",
+      "/c/sess_interrupted_shown",
+    );
+    expect(within(item).getByRole("button", { name: "Resume" })).toBeEnabled();
+    selectTab("Awaiting response");
+    expect(screen.queryByTestId("inbox-interrupted")).toBeNull();
+  });
+
+  it("keeps the interrupted card collapsed beside a waiting approval", async () => {
+    const approvalRow = conversation({ id: "sess_interrupted_tab_approval", title: "Deploy" });
+    const row = interruptedConversation("sess_interrupted_unread_tab");
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(
+      conversationsStub([approvalRow, row]),
+    );
+    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+      pendingElicitations: [rawElicitation("eli_1", "Approve this?")],
+    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+    renderPage();
+
+    expect(await screen.findByText("Approve this?")).toBeInTheDocument();
+    expect(screen.getByTestId("inbox-interrupted")).toHaveAttribute("data-expanded", "false");
+  });
+
+  it("leaves out sub-agents, running sessions, and sessions without an interruption", () => {
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(
+      conversationsStub([
+        interruptedConversation("sess_interrupted_child", { parent_session_id: "sess_parent" }),
+        interruptedConversation("sess_interrupted_running", { status: "running" }),
+        interruptedConversation("sess_interrupted_cleared", {
+          labels: { "omnigent.run_interrupted_at": "" },
+        }),
+      ]),
+    );
+    renderPage();
+    expect(screen.queryByTestId("inbox-interrupted")).toBeNull();
+    expect(screen.getByText("Nothing waiting on you")).toBeInTheDocument();
+  });
+
+  it("resumes the run with the recovery prompt and drops the card", async () => {
+    const toasts: unknown[] = [];
+    const onToast = (e: Event) => toasts.push((e as CustomEvent).detail.content);
+    window.addEventListener("omnigent:toast", onToast);
+    onTestFinished(() => window.removeEventListener("omnigent:toast", onToast));
+    const row = interruptedConversation("sess_interrupted_resume");
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
+    renderPage();
+
+    const item = await screen.findByTestId("inbox-interrupted");
+    fireEvent.click(within(item).getByRole("button", { name: "Resume" }));
+
+    await waitFor(() => expect(screen.queryByTestId("inbox-interrupted")).toBeNull());
+    expect(sessionsApi.postEvent).toHaveBeenCalledWith(
+      "sess_interrupted_resume",
+      {
+        type: "message",
+        data: {
+          role: "user",
+          content: [{ type: "input_text", text: RESUME_INTERRUPTED_RUN_PROMPT }],
+          stable_id: expect.any(String),
+        },
+      },
+      { holdWhenHostOffline: true },
+    );
+    expect(toasts).toContain("Resumed Migrate tables");
+  });
+
+  it("keeps the card and explains when the host is still offline, retrying under the same id", async () => {
+    const row = interruptedConversation("sess_interrupted_offline", { host_online: false });
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
+    vi.mocked(sessionsApi.postEvent).mockRejectedValueOnce(
+      new sessionsApi.ApiError("The host is offline.", 503, sessionsApi.HOST_OFFLINE_CODE),
+    );
+    renderPage();
+
+    const item = await screen.findByTestId("inbox-interrupted");
+    expect(within(item).getByText(/The host is still offline/)).toBeInTheDocument();
+    fireEvent.click(within(item).getByRole("button", { name: "Resume" }));
+    expect(await within(item).findByRole("alert")).toHaveTextContent(
+      "The host for this session is still offline, so the run can’t resume yet.",
+    );
+    expect(screen.getByTestId("inbox-interrupted")).toBeInTheDocument();
+
+    fireEvent.click(within(item).getByRole("button", { name: "Resume" }));
+    await waitFor(() => expect(screen.queryByTestId("inbox-interrupted")).toBeNull());
+    const [first, second] = vi.mocked(sessionsApi.postEvent).mock.calls;
+    expect(second![1]).toEqual(first![1]);
+  });
+
+  it("reports a policy-denied resume, and drops that failure once a new interruption arrives", async () => {
+    const row = interruptedConversation("sess_interrupted_denied");
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
+    vi.mocked(sessionsApi.postEvent).mockResolvedValueOnce({ queued: false, denied: true });
+    const { rerenderPage } = renderPage();
+
+    const item = await screen.findByTestId("inbox-interrupted");
+    fireEvent.click(within(item).getByRole("button", { name: "Resume" }));
+    expect(await within(item).findByRole("alert")).toHaveTextContent(
+      "A policy blocked this message.",
+    );
+
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(
+      conversationsStub([{ ...row, labels: { "omnigent.run_interrupted_at": "1700000900" } }]),
+    );
+    rerenderPage();
+    const later = await screen.findByTestId("inbox-interrupted");
+    expect(within(later).queryByRole("alert")).toBeNull();
+    fireEvent.click(within(later).getByRole("button", { name: "Resume" }));
+    await waitFor(() => expect(screen.queryByTestId("inbox-interrupted")).toBeNull());
+    // The new interruption's Resume is a new message, not a retry of the denied one.
+    const [denied, fresh] = vi.mocked(sessionsApi.postEvent).mock.calls;
+    expect(fresh![1].data).not.toEqual(denied![1].data);
+  });
+
+  it("dismisses one interruption, and shows a later one again", async () => {
+    const row = interruptedConversation("sess_interrupted_dismiss");
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
+    const { rerenderPage } = renderPage();
+
+    const item = await screen.findByTestId("inbox-interrupted");
+    fireEvent.click(within(item).getByRole("button", { name: /Dismiss/ }));
+    await waitFor(() => expect(screen.queryByTestId("inbox-interrupted")).toBeNull());
+    expect(screen.getByText("Nothing waiting on you")).toBeInTheDocument();
+    expect(sessionsApi.postEvent).not.toHaveBeenCalled();
+
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(
+      conversationsStub([
+        {
+          ...row,
+          labels: { "omnigent.run_interrupted_at": "1700000900" },
+          updated_at: 1_700_000_900,
+        },
+      ]),
+    );
+    rerenderPage();
+    expect(await screen.findByTestId("inbox-interrupted")).toBeInTheDocument();
+  });
+
+  it("dismisses interruptions with Mark all as read", async () => {
+    const row = interruptedConversation("sess_interrupted_mark_all");
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
+    renderPage();
+
+    await screen.findByTestId("inbox-interrupted");
+    fireEvent.click(screen.getByRole("button", { name: /Mark all as read/ }));
+    await waitFor(() => expect(screen.queryByTestId("inbox-interrupted")).toBeNull());
+  });
+
+  it("offers no Resume on a session shared read-only", async () => {
+    const row = interruptedConversation("sess_interrupted_viewer", { permission_level: 1 });
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
+    renderPage();
+
+    const item = await screen.findByTestId("inbox-interrupted");
+    expect(within(item).queryByRole("button", { name: "Resume" })).toBeNull();
+    expect(within(item).getByRole("link", { name: /Open session/ })).toBeInTheDocument();
+  });
 });
 
 describe("automation failures", () => {
@@ -1124,7 +1318,7 @@ describe("automation failures", () => {
       expect(markRead).toHaveBeenCalledWith("run");
       selectTab("Awaiting response");
       expect(screen.queryByTestId("inbox-automation-item")).toBeNull();
-      selectTab("Unread");
+      selectTab("All");
       expect(screen.getByTestId("inbox-automation-item")).toBeInTheDocument();
     },
   );
@@ -1310,36 +1504,10 @@ describe("agent suggestions", () => {
     // Another client turned the agent off; the next settings refresh disables the hook.
     advisor.settings = { enabled: false };
     stub({ items: [], enabled: false });
-    selectTab("Unread");
+    selectTab("Awaiting response");
     selectTab("All");
 
     expect(screen.queryByText("Ramp up the flag")).toBeNull();
-  });
-
-  it("keeps an expanded suggestion on the Unread tab after it is marked read", () => {
-    const item = suggestion();
-    const update = vi.fn().mockResolvedValue(true);
-    stub({ items: [item], unreadCount: 1, update });
-    renderPage();
-    selectTab("Unread");
-    expect(vi.mocked(proactiveInboxHook.useProactiveInbox).mock.lastCall?.[1]).toEqual(["unread"]);
-
-    fireEvent.click(
-      screen.getByRole("button", { name: /Omni Advisor · Suggested follow-up.*Ramp up the flag/ }),
-    );
-    // The hook drops the read item from the unread-only list.
-    stub({ items: [], unreadCount: 0, update });
-    selectTab("All");
-    selectTab("Unread");
-
-    expect(screen.getByText("The PR merged yesterday.")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Ramp to 50%" })).toBeInTheDocument();
-
-    // Collapsing lets it go while the unread-only list is still reloading.
-    fireEvent.click(
-      screen.getByRole("button", { name: /Omni Advisor · Suggested follow-up.*Ramp up the flag/ }),
-    );
-    expect(screen.queryByTestId("inbox-suggestion")).toBeNull();
   });
 
   it("shows a suggestion load failure instead of an empty Inbox", () => {
@@ -1420,41 +1588,7 @@ describe("agent suggestions", () => {
     expect(peekNewSessionHandoff(token)).toEqual({ text: "Check the flag's metrics", files: [] });
   });
 
-  it("keeps an expanded suggestion pinned on Unread until the server accepts its dismissal", async () => {
-    window.localStorage.setItem("omnigent:inbox-filter", "unread");
-    const update = vi.fn().mockResolvedValueOnce(true).mockResolvedValueOnce(false);
-    stub({ items: [suggestion()], unreadCount: 1, update });
-    const page = renderPage();
-    // Expanding marks it read; the Unread list no longer lists it, so the pin shows it.
-    fireEvent.click(
-      screen.getByRole("button", { name: /Omni Advisor · Suggested follow-up.*Ramp up the flag/ }),
-    );
-    stub({ items: [], unreadCount: 0, update });
-    page.rerenderPage();
-    expect(screen.getByTestId("inbox-suggestion")).toBeInTheDocument();
-
-    // The dismissal fails: the card stays, so the viewer can retry.
-    fireEvent.pointerDown(screen.getByRole("button", { name: /Dismiss/ }), {
-      button: 0,
-      ctrlKey: false,
-    });
-    fireEvent.click(await screen.findByRole("menuitem", { name: "Not now" }));
-    await waitFor(() => expect(update).toHaveBeenCalledWith("sug_1", { resolution: "not_now" }));
-    await act(async () => {});
-    page.rerenderPage();
-    expect(screen.getByTestId("inbox-suggestion")).toBeInTheDocument();
-
-    // The retry is accepted: the pin goes with it.
-    update.mockResolvedValueOnce(true);
-    fireEvent.pointerDown(screen.getByRole("button", { name: /Dismiss/ }), {
-      button: 0,
-      ctrlKey: false,
-    });
-    fireEvent.click(await screen.findByRole("menuitem", { name: "Not now" }));
-    await waitFor(() => expect(screen.queryByTestId("inbox-suggestion")).toBeNull());
-  });
-
-  it("hides a dismissed suggestion at once outside Unread, where no pin holds it", async () => {
+  it("hides a dismissed suggestion at once", async () => {
     window.localStorage.setItem("omnigent:inbox-filter", "all");
     const update = vi.fn().mockReturnValue(new Promise<boolean>(() => {}));
     stub({ items: [suggestion()], unreadCount: 1, update });
@@ -1880,9 +2014,12 @@ describe("the Inbox in ⌘K", () => {
     expect(markRead).toHaveBeenCalledWith("run");
 
     const filter = expectSetting(registeredPaletteCommands(), "Inbox filter", { current: "All" });
-    await act(async () => chooseSettingValue(filter, "Unread"));
-    expect(screen.getByRole("tab", { name: "Unread" })).toHaveAttribute("aria-selected", "true");
-    expect(localStorage.getItem("omnigent:inbox-filter")).toBe("unread");
+    await act(async () => chooseSettingValue(filter, "Awaiting response"));
+    expect(screen.getByRole("tab", { name: "Awaiting response" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(localStorage.getItem("omnigent:inbox-filter")).toBe("awaiting");
   });
 
   it("offers no commands for an unread session, which the Inbox doesn't list", async () => {

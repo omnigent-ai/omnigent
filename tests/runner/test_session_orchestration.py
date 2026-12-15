@@ -14,6 +14,7 @@ import httpx
 import pytest
 
 from omnigent.host.frames import CAP_LONG_SESSION_MESSAGES, HOST_CAPABILITIES
+from omnigent.runner import tool_dispatch
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runner.session_message import execute_message_tool
 from omnigent.runner.tool_dispatch import build_native_relay_tool_schemas, execute_tool
@@ -498,7 +499,7 @@ async def test_managed_creation_respects_current_host_policy_before_posting():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "failure", ["timeout", "non_json", "null", "list", "empty", "non_bool", 408, 429, 503]
+    "failure", ["timeout", "non_json", "null", "list", "empty", "non_bool", 408, 503]
 )
 @pytest.mark.parametrize("after_routing", [False, True])
 async def test_message_timeout_is_not_retried(failure, after_routing):
@@ -592,7 +593,7 @@ async def test_same_host_first_task_failure_returns_created_session(status, monk
 )
 @pytest.mark.parametrize(
     "failure",
-    ["timeout", "non_json", "null", "list", "missing_id", "invalid_id", 408, 429, 503],
+    ["timeout", "non_json", "null", "list", "missing_id", "invalid_id", 408, 503],
 )
 async def test_independent_creation_uncertain_result_is_not_retried(
     placement, reserves_host, failure
@@ -653,6 +654,53 @@ async def test_independent_creation_uncertain_result_is_not_retried(
     assert len(requests) == 1
     # A create outwaits a slow server before calling the result uncertain.
     assert requests[0].extensions["timeout"]["read"] == 120.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("placement", ["child", "same_host", "managed"])
+@pytest.mark.parametrize("persistent", [False, True])
+async def test_rate_limited_create_waits_out_the_limit(placement, persistent, monkeypatch):
+    # A rate limiter refuses before the server takes the create, so re-sending can't
+    # make a second session.
+    clock = SimpleNamespace(now=0.0, pauses=[])
+
+    async def pause(seconds):
+        clock.pauses.append(seconds)
+        clock.now += seconds
+
+    monkeypatch.setattr(tool_dispatch, "_create_retry_clock", lambda: clock.now)
+    monkeypatch.setattr(tool_dispatch, "_create_retry_sleep", pause)
+    monkeypatch.setattr(http_retry.random, "uniform", lambda low, high: high / 2)
+    creates = []
+
+    def respond(request):
+        if request.url.path == "/v1/info":
+            return httpx.Response(200, json={"sibling_sessions": True})
+        creates.append(request)
+        if persistent or len(creates) == 1:
+            return httpx.Response(429, headers={"Retry-After": "2"})
+        return httpx.Response(201, json={"id": "conv_new", "status": "created"})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(respond), base_url="http://server"
+    ) as client:
+        result = json.loads(
+            await execute_tool(
+                tool_name="sys_session_create",
+                arguments=json.dumps({"agent_id": "worker", "placement": placement}),
+                server_client=client,
+                conversation_id=uuid4().hex,
+            )
+        )
+    assert 2 <= clock.pauses[0] <= 2.5
+    if persistent:
+        assert result["error"].startswith("Session creation was rate limited and not accepted")
+        assert "no session was created" in result["error"]
+        assert len(creates) == len(clock.pauses) + 1
+        assert clock.now < 60
+    else:
+        assert result.get("conversation_id") == "conv_new"
+        assert len(creates) == 2
 
 
 @pytest.mark.asyncio
@@ -1655,7 +1703,9 @@ async def test_pr_link_uncertain_delivery_is_not_retried(failure):
         ("refused", True, None, "refused"),
         ("host_offline", True, None, "refused"),
         ("runner_capability_mismatch", False, None, "refused"),
-        ("429", False, "2", "unconfirmed"),
+        # A rate limiter refuses before the server takes the message.
+        ("429", False, "2", "queued"),
+        ("429", True, "2", "refused"),
         ("storage_unavailable", False, None, "unconfirmed"),
         ("runner_unavailable", False, None, "unconfirmed"),
         ("malformed_503", False, None, "unconfirmed"),
@@ -1692,7 +1742,7 @@ async def test_peer_send_outage_grid(failure, persistent, hint, outcome, monkeyp
             assert 2 <= state.pauses[0] <= 2.5
         if outcome == "unconfirmed" or failure == "403" or hint == "600":
             assert state.requests == 1
-        elif failure in ("host_offline", "runner_capability_mismatch"):
+        elif failure in ("host_offline", "runner_capability_mismatch", "429"):
             assert state.requests == len(state.pauses) + 1
         elif failure == "unreachable":
             assert state.connect_failures == (len(state.pauses) + 1 if persistent else 1)
@@ -1726,7 +1776,7 @@ async def _outage_server(monkeypatch, failure, persistent, hint):
             state.requests += 1
             fails = persistent or state.requests == 1
             fault = failure if fails else "ok"
-            if body and fault not in ("host_offline", "runner_capability_mismatch", "403"):
+            if body and fault not in ("host_offline", "runner_capability_mismatch", "403", "429"):
                 state.delivered.append(json.loads(body)["data"]["message"])
             if fault == "timeout":
                 await release.wait()

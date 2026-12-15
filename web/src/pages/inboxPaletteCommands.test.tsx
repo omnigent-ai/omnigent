@@ -17,6 +17,7 @@ import {
   type InboxPaletteHandlers,
   type InboxPaletteState,
   inboxPaletteCommands,
+  RESUME_SENDING_REASON,
 } from "./inboxPaletteCommands";
 
 const row = (id: string, title: string) => ({
@@ -51,6 +52,12 @@ const automation = {
   at: 1,
   item: { runId: "r1", taskId: "t1", taskName: "Daily digest" },
 } as unknown as InboxEntry;
+const interrupted = {
+  kind: "interrupted",
+  key: "interrupted:s4",
+  at: 1,
+  item: { row: row("s4", "Migrate tables"), interruptedAt: 50 },
+} as unknown as InboxEntry;
 const suggestion = {
   kind: "suggestion",
   key: "suggestion:x",
@@ -60,7 +67,6 @@ const suggestion = {
 
 const TABS: InboxPaletteState["tabs"] = [
   { value: "all", label: "All" },
-  { value: "unread", label: "Unread" },
   { value: "awaiting", label: "Awaiting response" },
 ];
 
@@ -68,8 +74,9 @@ function state(overrides: Partial<InboxPaletteState> = {}): InboxPaletteState {
   return {
     filter: "all",
     tabs: TABS,
-    entries: [approval, fileComment, automation, suggestion],
+    entries: [interrupted, approval, fileComment, automation, suggestion],
     taskDetailsEnabled: true,
+    resumeSending: () => false,
     ...overrides,
   };
 }
@@ -79,6 +86,7 @@ function handlers(): InboxPaletteHandlers {
     chooseFilter: vi.fn(),
     navigate: vi.fn(),
     markAutomationRead: vi.fn(),
+    dismissInterruptedRun: vi.fn(),
   };
 }
 
@@ -93,6 +101,8 @@ describe("inboxPaletteCommands", () => {
   it("lists the filter, then each card's actions in the page's order, and none for suggestions", () => {
     expect(labels(build().commands)).toEqual([
       INBOX_FILTER_SETTING_LABEL,
+      "Open interrupted “Migrate tables”",
+      "Dismiss interrupted “Migrate tables”",
       "Open “Fix the parser” to respond",
       "Open file in “Review docs”",
       "Open automation “Daily digest”",
@@ -103,14 +113,24 @@ describe("inboxPaletteCommands", () => {
   it("offers the tabs the page shows, and picks one", async () => {
     const { commands, run } = build({
       tabs: [...TABS, { value: "advisor", label: "Omni Advisor" }],
-      filter: "unread",
+      filter: "all",
     });
     const filter = expectSetting(commands, INBOX_FILTER_SETTING_LABEL, {
-      current: "Unread",
-      choices: ["All", "Unread", "Awaiting response", "Omni Advisor"],
+      current: "All",
+      choices: ["All", "Awaiting response", "Omni Advisor"],
     });
     await chooseSettingValue(filter, "Awaiting response");
     expect(run.chooseFilter).toHaveBeenCalledWith("awaiting");
+  });
+
+  it("greys an interrupted card's Dismiss while its resume sends", () => {
+    const { commands } = build({ resumeSending: ({ interruptedAt }) => interruptedAt === 50 });
+    const find = (label: string) => commands.find((command) => command.label === label);
+    expect(find("Dismiss interrupted “Migrate tables”")?.availability).toEqual({
+      available: false,
+      reason: RESUME_SENDING_REASON,
+    });
+    expect(find("Open interrupted “Migrate tables”")?.availability).toEqual({ available: true });
   });
 
   it("names a session comment's action Open, as its card does", () => {
@@ -144,7 +164,7 @@ describe("InboxPaletteCommands", () => {
   const command = (label: string) =>
     registeredPaletteCommands().find((candidate) => candidate.label === label)!;
 
-  it("runs each card's handlers: open links and the automation's mark-read", () => {
+  it("runs each card's handlers: open links, the mark-reads and the interrupted dismiss", () => {
     const run = handlers();
     render(mount({ ...state(), handlers: run }));
     act(() => command("Open “Fix the parser” to respond").run());
@@ -155,6 +175,13 @@ describe("InboxPaletteCommands", () => {
     expect(run.markAutomationRead).toHaveBeenCalledWith("r1");
     act(() => command("Open automation “Daily digest”").run());
     expect(run.navigate).toHaveBeenLastCalledWith("/tasks/t1");
+    act(() => command("Open interrupted “Migrate tables”").run());
+    expect(run.navigate).toHaveBeenLastCalledWith("/c/s4");
+    expect(run.dismissInterruptedRun).not.toHaveBeenCalled();
+    act(() => command("Dismiss interrupted “Migrate tables”").run());
+    expect(run.dismissInterruptedRun).toHaveBeenCalledWith(
+      expect.objectContaining({ interruptedAt: 50 }),
+    );
   });
 
   it("keeps its rows across re-renders with the same cards, and runs the newest handlers", () => {

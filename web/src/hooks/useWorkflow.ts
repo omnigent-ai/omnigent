@@ -59,6 +59,8 @@ export function useWorkflow(workflowId: string) {
 function sendWorkflow(path: string, method: string, body: object): Promise<Response> {
   return authenticatedFetch(path, {
     method,
+    // Creating a draft retries a rate-limited refusal; edits keep failing visibly.
+    retryRateLimited: method === "POST" && path === "/v1/workflows",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });

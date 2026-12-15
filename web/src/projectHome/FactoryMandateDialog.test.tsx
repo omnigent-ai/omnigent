@@ -1,5 +1,5 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider, type QueryClientConfig } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -38,6 +38,8 @@ vi.mock("@/hooks/useConversations", async (importOriginal) => ({
 }));
 vi.mock("@/components/ProjectIconPicker", () => ({ ProjectLandingIcon: () => null }));
 vi.mock("@/shell/Sidebar", () => ({ useProjectFolderMenu: () => ({ actions, dialogs: null }) }));
+
+type QueryOptionDefaults = NonNullable<NonNullable<QueryClientConfig["defaultOptions"]>["queries"]>;
 
 interface Recorded {
   method: string;
@@ -82,6 +84,7 @@ function serve({
     refuseResolve: false,
     resolveGate: null as Promise<void> | null,
     failListReads: 0,
+    refuseListReads: false,
   };
   const settings = () => ({
     enabled: true,
@@ -121,6 +124,8 @@ function serve({
         };
         state.proposals.push(proposal);
         reply = [200, proposal];
+      } else if (betaAvailable && url.pathname === proposals && state.refuseListReads) {
+        reply = [403, { error: { code: "forbidden", message: "No access" } }];
       } else if (betaAvailable && url.pathname === proposals && state.failListReads > 0) {
         state.failListReads -= 1;
         reply = [503, { error: { code: "unavailable", message: "Try later" } }];
@@ -155,8 +160,15 @@ function serve({
   return state;
 }
 
-function renderHeader({ factory = true }: { factory?: boolean } = {}) {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+function renderHeader({
+  factory = true,
+  queries = { retry: false },
+}: {
+  factory?: boolean;
+  /** Query defaults; most tests turn retries off. */
+  queries?: QueryOptionDefaults;
+} = {}) {
+  const client = new QueryClient({ defaultOptions: { queries } });
   render(
     <QueryClientProvider client={client}>
       <CapabilitiesProvider
@@ -173,9 +185,10 @@ function renderHeader({ factory = true }: { factory?: boolean } = {}) {
   return client;
 }
 
+// Names start with the entry point's own and add any waiting proposals.
 async function openMenu() {
   fireEvent.pointerDown(
-    await screen.findByRole("button", { name: "Project actions for Payments" }),
+    await screen.findByRole("button", { name: /^Project actions for Payments/ }),
     { button: 0 },
   );
 }
@@ -183,7 +196,7 @@ async function openMenu() {
 /** Opens the mandate as an editor, who starts on Write. */
 async function openMandateEditor() {
   await openMenu();
-  fireEvent.click(await screen.findByRole("menuitem", { name: "Edit mandate" }));
+  fireEvent.click(await screen.findByRole("menuitem", { name: /^Edit mandate/ }));
   const dialog = await screen.findByRole("dialog", { name: "Mandate" });
   return { dialog, field: await within(dialog).findByRole("textbox", { name: "Mandate" }) };
 }
@@ -418,7 +431,17 @@ describe("mandate proposals", () => {
     await propose("Keep payments safe.\nShip daily.");
     await propose("Ship whenever.");
     renderHeader();
-    const { dialog, field } = await openMandateEditor();
+    // Waiting proposals mark ⋯ and count on Edit mandate, and the count follows each outcome.
+    const trigger = await screen.findByRole("button", {
+      name: "Project actions for Payments, 2 proposals waiting",
+    });
+    expect(within(trigger).getByTestId("attention-dot")).toBeInTheDocument();
+    await openMenu();
+    const item = await screen.findByRole("menuitem", { name: "Edit mandate, 2 proposals waiting" });
+    expect(within(item).getByTestId("attention-count")).toHaveTextContent("2");
+    fireEvent.click(item);
+    const dialog = await screen.findByRole("dialog", { name: "Mandate" });
+    const field = await within(dialog).findByRole("textbox", { name: "Mandate" });
 
     const section = await within(dialog).findByRole("region", { name: "Proposed changes" });
     const cards = within(section).getAllByRole("group", { name: "Proposed mandate" });
@@ -436,6 +459,12 @@ describe("mandate proposals", () => {
     await waitFor(() => expect(server.failSettingsReads).toBe(0));
     expect(within(dialog).queryByRole("alert")).toBeNull();
     expect(server.mandate).toBe("Keep payments safe.\nShip daily.");
+    expect(
+      screen.getByRole("button", {
+        name: "Project actions for Payments, 1 proposal waiting",
+        hidden: true,
+      }),
+    ).toBeInTheDocument();
     // The draft follows the accepted mandate, so nothing is left unsaved.
     expect(field).toHaveValue("Keep payments safe.\nShip daily.");
     expect(within(dialog).getByRole("button", { name: "Save" })).toBeDisabled();
@@ -456,6 +485,11 @@ describe("mandate proposals", () => {
       expect(within(dialog).queryByRole("region", { name: "Proposed changes" })).toBeNull(),
     );
     expect(server.mandate).toBe("Keep payments safe.\nShip daily.");
+    const cleared = screen.getByRole("button", {
+      name: "Project actions for Payments",
+      hidden: true,
+    });
+    expect(within(cleared).queryByTestId("attention-dot")).toBeNull();
 
     // Editing starts from the accepted mandate and saves as usual.
     fireEvent.change(field, { target: { value: "Keep payments safe.\nShip daily.\nTest first." } });
@@ -494,13 +528,24 @@ describe("mandate proposals", () => {
     });
     await propose("Keep payments fast.");
     renderHeader();
+    // Someone who can't accept proposals gets no count and reads none until the dialog opens.
+    const trigger = await screen.findByRole("button", { name: "Project actions for Payments" });
+    expect(within(trigger).queryByTestId("attention-dot")).toBeNull();
     await openMenu();
-    fireEvent.click(await screen.findByRole("menuitem", { name: "View mandate" }));
+    const item = await screen.findByRole("menuitem", { name: "View mandate" });
+    expect(within(item).queryByTestId("attention-count")).toBeNull();
+    const proposalReads = () =>
+      server.recorded.filter(
+        ({ method, path }) => method === "GET" && path.endsWith("/mandate-proposals"),
+      );
+    expect(proposalReads()).toEqual([]);
+    fireEvent.click(item);
     const dialog = await screen.findByRole("dialog", { name: "Mandate" });
     const card = await within(dialog).findByRole("group", { name: "Proposed mandate" });
     expect(within(dialog).getByRole("region", { name: "Proposed changes" })).toHaveTextContent(
       "only once a Manager or the project owner accepts it.",
     );
+    expect(proposalReads()).toHaveLength(1);
     expect(within(card).queryByRole("button")).toBeNull();
     expect(writes(server.recorded)).toHaveLength(1);
   });
@@ -642,11 +687,37 @@ describe("mandate proposals", () => {
     expect(within(dialog).getByRole("alert")).toHaveTextContent("Not found");
   });
 
+  it("doesn't retry a refused proposals list", async () => {
+    const server = serve({ mandate: "Ship weekly.", level: LEVEL_MANAGE, betaAvailable: true });
+    server.refuseListReads = true;
+    // The default retry count with no delay, so a retried refusal would show at once.
+    const client = renderHeader({ queries: { retryDelay: 0 } });
+    const listReads = () =>
+      server.recorded.filter(
+        (request) =>
+          request.method === "GET" && request.path === `${PROJECT}/factory/mandate-proposals`,
+      ).length;
+    // The menu's count reads first and stops at the refusal.
+    await waitFor(() =>
+      expect(client.getQueryState(factoryKeys.mandateProposals(PROJECT_ID))).toMatchObject({
+        status: "error",
+        fetchStatus: "idle",
+      }),
+    );
+    const before = listReads();
+    const { dialog } = await openMandateEditor();
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent("load proposed changes");
+    expect(listReads()).toBe(before + 1);
+  });
+
   it("retries a failed proposals list", async () => {
     const server = serve({ mandate: "Ship weekly.", level: LEVEL_MANAGE, betaAvailable: true });
     await propose("Ship daily.");
-    server.failListReads = 1;
-    renderHeader();
+    // The default retry count with no delay: a passing failure is retried before it shows.
+    renderHeader({ queries: { retryDelay: 0 } });
+    // The menu's count has read the list; the dialog's own read and its 3 retries fail.
+    await screen.findByRole("button", { name: "Project actions for Payments, 1 proposal waiting" });
+    server.failListReads = 4;
     const { dialog } = await openMandateEditor();
     expect(await within(dialog).findByRole("alert")).toHaveTextContent("load proposed changes");
     fireEvent.click(within(dialog).getByRole("button", { name: "Try again" }));

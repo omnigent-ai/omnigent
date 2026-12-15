@@ -33,8 +33,8 @@
  * items sort newest first under recency headers ("Just now", "Earlier
  * today", …). Only the newest approval starts expanded; manual toggles are
  * keyed by item, so they stick as new items arrive. Tabs narrow the list
- * to "Unread" (comments, failed automations and unread suggestions) or
- * "Awaiting response" (approvals); the pick persists per device.
+ * to "Awaiting response" (approvals) or the Omni Advisor's suggestions; the
+ * pick persists per device.
  *
  * Deliberately NOT here: dismissing approvals and mentions — neither
  * exists as a server concept. Resolving (or the prompt timing out) is
@@ -55,7 +55,9 @@ import {
   InboxIcon,
   LightbulbIcon,
   Loader2Icon,
+  PlayIcon,
   SquarePenIcon,
+  UnplugIcon,
   ChevronDownIcon,
   type LucideIcon,
 } from "lucide-react";
@@ -83,7 +85,15 @@ import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { showToast } from "@/components/ui/toast";
 import { markCommentsSeen } from "@/hooks/useSeenComments";
 import { useSidebarData } from "@/hooks/useSidebarData";
-import { groupInboxEntries, type CommentInboxItem, type InboxItem } from "@/lib/inbox";
+import { clearUnreadOverride, markConversationRead } from "@/hooks/useUnseenConversations";
+import {
+  groupInboxEntries,
+  RESUME_INTERRUPTED_RUN_PROMPT,
+  type CommentInboxItem,
+  type InboxItem,
+  interruptedRunKey,
+  type InterruptedRunItem,
+} from "@/lib/inbox";
 import {
   isInboxFilter,
   readInboxFilter,
@@ -104,7 +114,11 @@ import {
   type Suggestion,
   type SuggestionUpdate,
 } from "@/lib/proactiveInbox";
+import { isEditorLevel } from "@/lib/permissionsApi";
+import { randomUUID } from "@/lib/randomUUID";
 import { relativeTime } from "@/lib/relativeTime";
+import { describeSendFailure } from "@/lib/sendFailure";
+import { ApiError, HOST_OFFLINE_CODE, postEvent } from "@/lib/sessionsApi";
 import { Link, useNavigate } from "@/lib/routing";
 import { useOmnigentAnalytics } from "@/lib/analytics";
 import { userColor, userInitials } from "@/lib/userBadge";
@@ -114,9 +128,21 @@ import type { Conversation } from "@/hooks/useConversations";
 import { conversationDisplayLabel, getConversationAgentType } from "@/shell/sidebarNav";
 import { InboxPaletteCommands } from "./inboxPaletteCommands";
 
+// The server's hold message promises a resend the Inbox doesn't do.
+const HOST_OFFLINE_RESUME_MESSAGE =
+  "The host for this session is still offline, so the run can’t resume yet. Try again once it reconnects.";
+const INTERRUPTED_RUN_PREVIEW = "The host disconnected before the agent finished.";
+const INTERRUPTED_RUN_DETAIL =
+  "The host disconnected while the agent was working, so the run stopped before it finished. Resume asks the agent to continue from where it left off.";
+const INTERRUPTED_RUN_HOST_OFFLINE_DETAIL =
+  "The host disconnected while the agent was working, so the run stopped before it finished. The host is still offline; resume once it reconnects.";
+
+/** Per-interruption Resume state; absent means idle. `retryStableId` lets a retry dedupe. */
+type ResumeStatus =
+  { state: "sending" } | { state: "failed"; message: string; retryStableId: string };
+
 const INBOX_TABS: { value: InboxFilter; label: string }[] = [
   { value: "all", label: "All" },
-  { value: "unread", label: "Unread" },
   { value: "awaiting", label: "Awaiting response" },
   { value: "advisor", label: PROACTIVE_AGENT_DISPLAY_NAME },
 ];
@@ -125,10 +151,6 @@ const EMPTY_STATES: Record<InboxFilter, { title: string; body: string }> = {
   all: {
     title: "Nothing waiting on you",
     body: "When an agent needs your input, or someone comments on a file, it will show up here.",
-  },
-  unread: {
-    title: "You’re all caught up",
-    body: "Unseen file comments and failed automations will show up here.",
   },
   awaiting: {
     title: "No approvals waiting",
@@ -153,6 +175,7 @@ export type InboxEntry =
   | { kind: "approval"; key: string; at: number; item: InboxItem }
   | { kind: "comment"; key: string; at: number; item: CommentInboxItem }
   | { kind: "automation"; key: string; at: number; item: AutomationFailure }
+  | { kind: "interrupted"; key: string; at: number; item: InterruptedRunItem }
   | { kind: "suggestion"; key: string; at: number; item: Suggestion };
 
 const TILE_TONES = {
@@ -181,6 +204,7 @@ export function InboxPage() {
     serverInboxRows: allRows,
     comments: commentInbox,
     automationInbox,
+    interruptedRuns,
     identityReady,
   } = useSidebarData();
   const navigate = useNavigate();
@@ -209,19 +233,7 @@ export function InboxPage() {
   const advisorOnly = filter === "advisor";
   const isAdvisorItem = (item: Suggestion) =>
     advisorSettings !== undefined && item.agentId === advisorSettings.agent_id;
-  // The Unread tab pages through unread suggestions only, so an older unread
-  // one is reachable behind newer read ones.
-  const proactiveInbox = useProactiveInbox(
-    identityReady,
-    filter === "unread" ? UNREAD_ONLY : OPEN_SUGGESTION_STATUSES,
-  );
-  // Suggestions expanded while unread, kept on screen until collapsed even
-  // though marking them read takes them out of the Unread list.
-  const [pinnedSuggestions, setPinnedSuggestions] = useState<Record<string, Suggestion>>({});
-  // Pins outlive the list they came from, so drop them once the agent is off.
-  useEffect(() => {
-    if (!proactiveInbox.enabled) setPinnedSuggestions({});
-  }, [proactiveInbox.enabled]);
+  const proactiveInbox = useProactiveInbox(identityReady, OPEN_SUGGESTION_STATUSES);
   // True while "Mark all as read" is still listing or marking suggestions.
   const [markingAll, setMarkingAll] = useState(false);
   // Manual expand/collapse toggles keyed by entry key. Anything not in
@@ -229,6 +241,7 @@ export function InboxPage() {
   // approval. Keying by id (not index) keeps a user's explicit toggles
   // stable when new items shift positions.
   const [expandedOverrides, setExpandedOverrides] = useState<Record<string, boolean>>({});
+  const [resumeStatuses, setResumeStatuses] = useState<Record<string, ResumeStatus>>({});
 
   const { hasNextPage, isFetchingNextPage, fetchNextPage } = conversationsQuery;
   // One snapshot fetch per session that reports pending prompts (see `usePendingApprovalItems`);
@@ -236,21 +249,15 @@ export function InboxPage() {
   const { items, snapshotQueries } = usePendingApprovalItems(allRows);
 
   const showApprovals = filter === "all" || filter === "awaiting";
-  // File comments and automation results.
-  const showUnread = filter === "all" || filter === "unread";
+  // File comments, automation results, and interrupted runs.
+  const showUnread = filter === "all";
   const showSuggestions = filter !== "awaiting";
 
   const visibleApprovals = showApprovals ? items : [];
   const visibleComments = showUnread ? commentInbox.items : [];
   const visibleAutomations = showUnread ? automationInbox.items : [];
-  const listedSuggestionIds = new Set(proactiveInbox.items.map((item) => item.id));
-  // Only the Unread list drops a suggestion once it is read; elsewhere a
-  // dismissal or action hides the card at once.
-  const pinned =
-    filter === "unread"
-      ? Object.values(pinnedSuggestions).filter((item) => !listedSuggestionIds.has(item.id))
-      : [];
-  const listedSuggestions = [...proactiveInbox.items, ...pinned];
+  const visibleInterrupted = showUnread ? interruptedRuns.items : [];
+  const listedSuggestions = proactiveInbox.items;
   const visibleSuggestions =
     showSuggestions && proactiveInbox.enabled
       ? advisorOnly
@@ -261,11 +268,13 @@ export function InboxPage() {
     visibleApprovals.length +
     visibleComments.length +
     visibleAutomations.length +
+    visibleInterrupted.length +
     visibleSuggestions.length;
   const totalCount =
     items.length +
     commentInbox.items.length +
     automationInbox.items.length +
+    interruptedRuns.items.length +
     proactiveInbox.items.length;
   const summary = [
     items.length > 0 && (items.length === 1 ? "1 approval" : `${items.length} approvals`),
@@ -275,6 +284,10 @@ export function InboxPage() {
       (automationInbox.items.length === 1
         ? "1 failed automation"
         : `${automationInbox.items.length} failed automations`),
+    interruptedRuns.items.length > 0 &&
+      (interruptedRuns.items.length === 1
+        ? "1 interrupted run"
+        : `${interruptedRuns.items.length} interrupted runs`),
     // Count what is listed, like the other entries; the unread total is the
     // server's and can reach past the loaded pages.
     proactiveInbox.items.length > 0 &&
@@ -291,6 +304,10 @@ export function InboxPage() {
   // "Mark all as read" covers what the current tab lists as unread; approvals
   // stay, since only an answer clears them.
   const unreadSuggestions = visibleSuggestions.filter((item) => item.status === "unread");
+  // A run whose Resume is sending stays: a failed send hands it back.
+  const interruptedToDismiss = visibleInterrupted.filter(
+    (item) => resumeStatuses[interruptedRunKey(item)]?.state !== "sending",
+  );
   // Outside the advisor tab the server's unread total covers what the tab
   // lists, so it also counts unread suggestions past the loaded pages.
   const unloadedUnreadSuggestions =
@@ -300,6 +317,7 @@ export function InboxPage() {
   const markAllReadCount =
     visibleComments.length +
     visibleAutomations.length +
+    interruptedToDismiss.length +
     unreadSuggestions.length +
     unloadedUnreadSuggestions;
   // Tabs stay switchable while a click is still marking, but Awaiting response
@@ -359,6 +377,7 @@ export function InboxPage() {
   const markAllRead = () => {
     markCommentsSeen(visibleComments.map(({ comment }) => comment.id));
     for (const item of visibleAutomations) automationInbox.markRead(item.runId);
+    for (const item of interruptedToDismiss) dismissInterruptedRun(item);
     if (unreadSuggestions.length > 0 || (showSuggestions && proactiveInbox.hasNextPage)) {
       setMarkingAll(true);
       void markSuggestionsRead().finally(() => setMarkingAll(false));
@@ -378,6 +397,12 @@ export function InboxPage() {
       at: item.finishedAt ?? item.scheduledAt,
       item,
     })),
+    ...visibleInterrupted.map((item) => ({
+      kind: "interrupted" as const,
+      key: `interrupted:${interruptedRunKey(item)}`,
+      at: item.interruptedAt,
+      item,
+    })),
     ...visibleApprovals.map((item) => ({
       kind: "approval" as const,
       key: `approval:${item.elicitation.elicitationId}`,
@@ -391,7 +416,11 @@ export function InboxPage() {
       item,
     })),
   ]);
-  const defaultExpandedKey = items[0] && `approval:${items[0].elicitation.elicitationId}`;
+  // The newest approval starts expanded, else the newest interrupted run, so its
+  // Resume is one click away.
+  const defaultExpandedKey = visibleApprovals[0]
+    ? `approval:${visibleApprovals[0].elicitation.elicitationId}`
+    : visibleInterrupted[0] && `interrupted:${interruptedRunKey(visibleInterrupted[0])}`;
 
   const snapshotVersionKey = snapshotQueries.map((q) => q.dataUpdatedAt ?? 0).join(",");
   const { verdictFor, failureFor, makeSubmit } = useApprovalVerdicts(items, snapshotVersionKey);
@@ -420,6 +449,65 @@ export function InboxPage() {
     setFilter(value);
     writeInboxFilter(value);
   };
+  /** Hide this interruption; a later one shows again. The session counts as read. */
+  const dismissInterruptedRun = (item: InterruptedRunItem) => {
+    setResumeStatuses(({ [interruptedRunKey(item)]: _status, ...rest }) => rest);
+    interruptedRuns.dismiss(item);
+    markConversationRead(item.row.id, item.row.updated_at);
+  };
+  const resumeInterruptedRun = (item: InterruptedRunItem) => {
+    const sessionId = item.row.id;
+    const statusKey = interruptedRunKey(item);
+    const previous = resumeStatuses[statusKey];
+    if (previous?.state === "sending") return;
+    // An untouched retry reuses the failed id, so a send that did land runs once.
+    const stableId =
+      previous?.state === "failed" ? previous.retryStableId : randomUUID().replace(/-/g, "");
+    const title = conversationDisplayLabel(item.row);
+    setResumeStatuses((prev) => ({ ...prev, [statusKey]: { state: "sending" } }));
+    void postEvent(
+      sessionId,
+      {
+        type: "message",
+        data: {
+          role: "user",
+          content: [{ type: "input_text", text: RESUME_INTERRUPTED_RUN_PROMPT }],
+          stable_id: stableId,
+        },
+      },
+      // An offline host would otherwise record a failed turn while the POST answers `queued`.
+      { holdWhenHostOffline: true },
+    ).then(
+      (result) => {
+        if (result.denied) {
+          setResumeStatuses((prev) => ({
+            ...prev,
+            [statusKey]: {
+              state: "failed",
+              message: "A policy blocked this message.",
+              retryStableId: stableId,
+            },
+          }));
+          return;
+        }
+        dismissInterruptedRun(item);
+        // Resuming is reading: undo only an explicit "Mark as unread".
+        clearUnreadOverride(sessionId);
+        void queryClient.invalidateQueries({ queryKey: ["conversations"] });
+        showToast(`Resumed ${title}`);
+      },
+      (error: unknown) => {
+        const message =
+          error instanceof ApiError && error.code === HOST_OFFLINE_CODE
+            ? HOST_OFFLINE_RESUME_MESSAGE
+            : describeSendFailure(error).message;
+        setResumeStatuses((prev) => ({
+          ...prev,
+          [statusKey]: { state: "failed", message, retryStableId: stableId },
+        }));
+      },
+    );
+  };
   const rowsById = new Map(allRows.map((row) => [row.id, row]));
   const renderEntry = (entry: InboxEntry) => {
     const expanded = expandedOverrides[entry.key] ?? entry.key === defaultExpandedKey;
@@ -429,19 +517,11 @@ export function InboxPage() {
     };
     if (entry.kind === "suggestion") {
       const { item } = entry;
-      const unpin = () => setPinnedSuggestions(({ [item.id]: _pinned, ...rest }) => rest);
-      // Keep expanded read suggestions visible on Unread until the server
-      // accepts their resolution.
-      const resolve = (change: SuggestionUpdate) =>
-        void proactiveInbox.update(item.id, change).then((accepted) => {
-          if (accepted) unpin();
-        });
+      const resolve = (change: SuggestionUpdate) => void proactiveInbox.update(item.id, change);
       const onToggleSuggestion = () => {
         if (!expanded && item.status === "unread") {
-          setPinnedSuggestions((prev) => ({ ...prev, [item.id]: { ...item, status: "read" } }));
           proactiveInbox.update(item.id, { status: "read" });
         }
-        if (expanded) unpin();
         onToggle();
       };
       const takeAction = (index: number) => {
@@ -570,6 +650,82 @@ export function InboxPage() {
       );
     }
     const title = conversationDisplayLabel(entry.item.row);
+
+    if (entry.kind === "interrupted") {
+      const { item } = entry;
+      const sessionId = item.row.id;
+      const resumeStatus = resumeStatuses[interruptedRunKey(item)];
+      const resuming = resumeStatus?.state === "sending";
+      // The server refuses user messages below edit access.
+      const canResume = isEditorLevel(item.row.permission_level);
+      return (
+        <InboxCard
+          key={entry.key}
+          testId="inbox-interrupted"
+          tile={<KindTile icon={UnplugIcon} tone="red" />}
+          kindLabel="Run interrupted"
+          title={title}
+          preview={INTERRUPTED_RUN_PREVIEW}
+          at={entry.at}
+          unread
+          expanded={expanded}
+          onToggle={onToggle}
+        >
+          <div>
+            <SessionLine title={title} />
+            <p className="mt-2 text-ui text-muted-foreground">
+              {item.row.host_online === false
+                ? INTERRUPTED_RUN_HOST_OFFLINE_DETAIL
+                : INTERRUPTED_RUN_DETAIL}
+            </p>
+          </div>
+          {resumeStatus?.state === "failed" && (
+            <p role="alert" className="text-sm text-status-red">
+              {resumeStatus.message}
+            </p>
+          )}
+          <InboxActions>
+            <Button
+              variant="outline"
+              size="xs"
+              className={OUTLINE_ACTION}
+              disabled={resuming}
+              onClick={() => dismissInterruptedRun(item)}
+              componentId="inbox.interrupted.dismiss"
+            >
+              <CheckIcon className="size-3.5" /> Dismiss
+            </Button>
+            <Button
+              asChild
+              variant={canResume ? "outline" : "default"}
+              size="xs"
+              className={canResume ? OUTLINE_ACTION : PRIMARY_ACTION}
+            >
+              <Link to={`/c/${sessionId}`} componentId="inbox.interrupted.open_session">
+                Open session
+                <ArrowRightIcon className="size-3.5" />
+              </Link>
+            </Button>
+            {canResume && (
+              <Button
+                size="xs"
+                className={PRIMARY_ACTION}
+                disabled={resuming}
+                onClick={() => resumeInterruptedRun(item)}
+                componentId="inbox.interrupted.resume"
+              >
+                {resuming ? (
+                  <Loader2Icon className="size-3.5 animate-spin" />
+                ) : (
+                  <PlayIcon className="size-3.5" />
+                )}
+                Resume
+              </Button>
+            )}
+          </InboxActions>
+        </InboxCard>
+      );
+    }
 
     if (entry.kind === "approval") {
       const { item } = entry;
@@ -881,10 +1037,12 @@ export function InboxPage() {
           tabs={INBOX_TABS.filter(({ value }) => value !== "advisor" || advisorTab)}
           entries={groups.flatMap((group) => group.entries)}
           taskDetailsEnabled={taskDetailsEnabled}
+          resumeSending={(item) => resumeStatuses[interruptedRunKey(item)]?.state === "sending"}
           handlers={{
             chooseFilter,
             navigate,
             markAutomationRead: automationInbox.markRead,
+            dismissInterruptedRun,
           }}
         />
       )}

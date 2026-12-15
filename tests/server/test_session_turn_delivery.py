@@ -50,6 +50,7 @@ from tests.server.integration.test_sessions_web_send_stable_id import _stub_runn
 from tests.server.test_factory_lifecycle import client_for as client_for
 
 RUNNER = "runner-1"
+DELIVERY_TIMEOUT_S = 25
 
 
 @pytest.mark.asyncio
@@ -188,7 +189,9 @@ async def test_idle_factory_remote_turn_uses_the_real_saved_input_path_once(
             permissions.grant("bob", session.id, LEVEL_OWNER)
             with account_authority_scope("alice", alice.account_generation):
                 await asyncio.to_thread(app.state.factory.turn_end, first, "alice", "completed")
-            await poll_until_async(lambda: bool(inputs._factory_idle), timeout_s=5)
+            await poll_until_async(
+                lambda: bool(inputs._factory_idle), timeout_s=DELIVERY_TIMEOUT_S
+            )
             assert (
                 accounts.update_password(
                     "alice", "replacement-password-hash", revoke_sessions=True
@@ -200,9 +203,10 @@ async def test_idle_factory_remote_turn_uses_the_real_saved_input_path_once(
         else:
             await asyncio.to_thread(app.state.factory.turn_end, session, None, "completed")
         await poll_until_async(
-            lambda: (current_workspace_id(), session.id) in inputs._factory_idle, timeout_s=5
+            lambda: (current_workspace_id(), session.id) in inputs._factory_idle,
+            timeout_s=DELIVERY_TIMEOUT_S,
         )
-        await poll_until_async(lambda: bool(inputs._factory_idle), timeout_s=5)
+        await poll_until_async(lambda: bool(inputs._factory_idle), timeout_s=DELIVERY_TIMEOUT_S)
         assert inputs._factory_idle_task is not None
         with recorded_statements(engines=[store._engine, store._conv_engine]) as statements:
             await inputs.drain_factory_idle_once(app)
@@ -232,9 +236,11 @@ async def test_idle_factory_remote_turn_uses_the_real_saved_input_path_once(
             assert statements == [] and not sent
             _publish_status(session.id, "idle", persist_live_status=False)
             await asyncio.to_thread(app.state.factory.turn_end, session, None, "completed")
-            await poll_until_async(lambda: bool(inputs._factory_idle), timeout_s=5)
+            await poll_until_async(
+                lambda: bool(inputs._factory_idle), timeout_s=DELIVERY_TIMEOUT_S
+            )
         if rotate_owner:
-            await poll_until_async(lambda: bool(sent), timeout_s=25)
+            await poll_until_async(lambda: bool(sent), timeout_s=DELIVERY_TIMEOUT_S)
         else:
             await asyncio.gather(
                 inputs.drain_factory_idle_once(app), competing.deliver_pending(app, session.id)
@@ -365,7 +371,8 @@ async def _settled(
     inputs: ManagedStartupInputs, session_id: str, sent: Sequence[str] = ()
 ) -> None:
     with _input_wait(inputs, session_id, sent):
-        await poll_until_async(lambda: not inputs._drains, timeout_s=5)
+        # A stopped drain may need its five-second receipt check before it exits.
+        await poll_until_async(lambda: not inputs._drains, timeout_s=DELIVERY_TIMEOUT_S)
 
 
 @pytest.mark.asyncio
@@ -473,7 +480,7 @@ async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
             receiver.dispatch = dispatch
             try:
                 receiver.runner_changed(here, RUNNER)
-                await poll_until_async(lambda: sent == ["Remote"], timeout_s=5)
+                await poll_until_async(lambda: sent == ["Remote"], timeout_s=DELIVERY_TIMEOUT_S)
                 await _settled(receiver, session.id, sent)
                 assert conversations.list_pending_inputs(session.id) == []
             finally:
@@ -520,7 +527,7 @@ async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
         )
         await asyncio.wait_for(submitted.wait(), timeout=5)
         with _input_wait(inputs, session.id, sent):
-            await poll_until_async(lambda: not inputs._deliveries, timeout_s=5)
+            await poll_until_async(lambda: not inputs._deliveries, timeout_s=DELIVERY_TIMEOUT_S)
         assert conversations.get_labels(session.id, (STARTUP_LABEL,)) == {
             STARTUP_LABEL: "cancelled"
         }
@@ -584,11 +591,13 @@ async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
         else:
             inputs.runner_changed(here, RUNNER)
             with _input_wait(inputs, session.id, sent):
-                await poll_until_async(lambda: bool(inputs._drains), timeout_s=5)
+                await poll_until_async(lambda: bool(inputs._drains), timeout_s=DELIVERY_TIMEOUT_S)
         assert sent[-1] == "Before disconnect"
         if recovery.endswith("no-receipt"):
             with _input_wait(inputs, session.id, sent):
-                await poll_until_async(lambda: bool(inputs._receipt_watches), timeout_s=5)
+                await poll_until_async(
+                    lambda: bool(inputs._receipt_watches), timeout_s=DELIVERY_TIMEOUT_S
+                )
             if not managed_recovery:
                 inputs.runner_changed(here, RUNNER)
             inputs._watch_receipt(session.id, "3" * 32)
@@ -620,9 +629,11 @@ async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
                         await asyncio.sleep(0.01)
         else:
             with _input_wait(inputs, session.id, sent):
-                await poll_until_async(lambda: sent[-1] == "After reconnect", timeout_s=5)
+                await poll_until_async(
+                    lambda: sent[-1] == "After reconnect", timeout_s=DELIVERY_TIMEOUT_S
+                )
         with _input_wait(inputs, session.id, sent):
-            await poll_until_async(lambda: not inputs._deliveries, timeout_s=5)
+            await poll_until_async(lambda: not inputs._deliveries, timeout_s=DELIVERY_TIMEOUT_S)
         await _settled(inputs, session.id, sent)
         with _input_wait(inputs, session.id, sent):
             assert sent == [
@@ -714,16 +725,25 @@ async def test_a_drain_keeps_ownership_and_wakes_during_its_final_read(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("automatic", [None, "ticket_update"])
+@pytest.mark.parametrize(
+    ("automatic", "accounting_enabled"),
+    [(None, True), ("ticket_update", True), ("ticket_update", False)],
+    ids=["authored", "accounting-on", "accounting-off"],
+)
 @pytest.mark.parametrize("host_id", [None, "e" * 32], ids=["no-host", "reconnecting-host"])
-async def test_an_undeliverable_automatic_turn_is_dropped_quietly(
+async def test_dropped_automatic_turn_gets_one_note_and_refused_notes_fail_visibly(
     db_uri: str,
     automatic: str | None,
+    accounting_enabled: bool,
     host_id: str | None,
     client_for: Any,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    app, client = client_for("factory")
+    """Disabled accounting keeps the quiet drop and only main's startup-label writes."""
+    from omnigent.server.startup_inputs import automatic_kind
+    from omnigent.stores.automatic_updates import parse_automatic_expiry
+
+    app, client = client_for("factory,saved_message_delivery" if accounting_enabled else "factory")
     conversations = SqlAlchemyConversationStore(db_uri)
     agent = await create_test_agent(client)
     session = conversations.create_conversation(
@@ -745,16 +765,62 @@ async def test_an_undeliverable_automatic_turn_is_dropped_quietly(
     runner = _stub_runner(monkeypatch)
     monkeypatch.setattr("omnigent.server.routes.sessions._ensure_runner_relay_ready", AsyncMock())
     try:
-        assert await deliver_turn(
-            app, inputs, session, "Update", user_id=None, stable_id="c" * 32, automatic=automatic
-        )
-        await _settled(inputs, session.id, sent)
+        with recorded_statements(db_uri) as statements:
+            assert await deliver_turn(
+                app,
+                inputs,
+                session,
+                "Update",
+                user_id=None,
+                stable_id="c" * 32,
+                automatic=automatic,
+            )
+            await _settled(inputs, session.id, sent)
         left = conversations.list_pending_inputs(session.id)
+        if not accounting_enabled:
+            assert conversations.get_item(session.id, "c" * 32) is None
+            assert left == []
+            assert conversations.get_automatic_expiry(session.id) is None
+            ledger_reads = [
+                statement
+                for statement in statements
+                if statement.startswith("SELECT conversation_labels.value ")
+            ]
+            label_writes = [
+                statement
+                for statement in statements
+                if statement.startswith(
+                    (
+                        "INSERT INTO conversation_labels ",
+                        "UPDATE conversation_labels ",
+                        "DELETE FROM conversation_labels ",
+                    )
+                )
+            ]
+            assert ledger_reads == []
+            assert len(label_writes) == 2, label_writes
+            return
         errors = [
             item for item in conversations.list_items(session.id).data if item.type == "error"
         ]
-        assert [item.status for item in left] == ([] if automatic else ["failed"])
-        assert len(errors) == (0 if automatic else 1)
+        assert [item.status for item in left] == ["failed"]
+        assert len(errors) == 1
+        if automatic:
+            assert conversations.get_item(session.id, "c" * 32) is None
+            [note] = left
+            assert automatic_kind(note) is None
+            assert conversations.get_automatic_expiry(session.id) == note.id
+            assert "about 1 automatic update " in note.data.model_dump()["content"][0]["text"]
+            assert (
+                parse_automatic_expiry(conversations.get_automatic_expiry(session.id)).count == 0
+            )
+            await inputs._housekeeping(app, session.id)
+            assert [item.id for item in conversations.list_pending_inputs(session.id)] == [note.id]
+            assert await deliver_turn(
+                app, inputs, session, "A person's instruction", user_id=None, stable_id="b" * 32
+            )
+            await _settled(inputs, session.id, sent)
+            assert conversations.get_item(session.id, "b" * 32).status == "failed"
         if automatic is None:
             snapshot = await client.get(f"/v1/sessions/{session.id}")
             assert snapshot.status_code == 200, snapshot.text

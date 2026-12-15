@@ -21,6 +21,7 @@ import pytest
 from fastapi import FastAPI, Request
 from PIL import Image
 
+from omnigent.db.utils import get_or_create_engine
 from omnigent.native.native_coding_agents import (
     ANTIGRAVITY_NATIVE_AGENT_NAME,
     QWEN_NATIVE_AGENT_NAME,
@@ -32,6 +33,8 @@ from omnigent.server.seeded_agents import SEEDED_AGENTS_ENV
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from tests._helpers.statements import recorded_statements
+from tests.server.test_session_read_checkout_budget import meter_engine
 
 
 @pytest.mark.asyncio
@@ -247,6 +250,7 @@ def _build_liveness_app(
 async def test_health_batch_reports_strict_runner_and_host_liveness(
     db_uri: str,
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
     ``GET /health?session_ids=`` reports the strict 4-state liveness
@@ -306,7 +310,16 @@ async def test_health_batch_reports_strict_runner_and_host_liveness(
     )
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
-        resp = await c.get(f"/health?session_ids={ids}")
+        # Guard pool round trips that response-only liveness checks cannot detect.
+        with (
+            meter_engine(get_or_create_engine(db_uri), monkeypatch) as meter,
+            recorded_statements(db_uri) as statements,
+        ):
+            resp = await c.get(f"/health?session_ids={ids}")
+        selects = [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]
+        print(f"health: {len(selects)} SELECTs, {meter.checkouts} checkouts")
+        assert meter.checkouts == 1, (len(selects), meter.checkouts)
+        assert len(selects) == 3
 
     assert resp.status_code == 200
     body = resp.json()
@@ -1189,6 +1202,42 @@ def test_create_app_sends_the_env_chrome_profile_setup_only_while_the_feature_is
 
     assert len(sent) == 1
     assert getattr(sent[0], "setup_start_url", None) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("features", ["", "chrome_browser"], ids=["off", "on"])
+async def test_create_app_mounts_the_chrome_browser_routes_and_says_when_theyre_off(
+    db_uri: str, tmp_path: Path, features: str
+) -> None:
+    """Always mounted, so a server with the feature off says so instead of a bare 404."""
+    from httpx import ASGITransport, AsyncClient
+
+    from omnigent.server.app import create_app
+    from omnigent.server.feature_flags import resolve_feature_flags
+    from omnigent.server.routes.chrome_browser_setup import CHROME_BROWSER_TURNED_OFF
+    from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+    from omnigent.stores.host_store import HostStore
+
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    app = create_app(
+        agent_store=SqlAlchemyAgentStore(db_uri),
+        file_store=SqlAlchemyFileStore(db_uri),
+        conversation_store=SqlAlchemyConversationStore(db_uri),
+        artifact_store=artifact_store,
+        host_store=HostStore(db_uri),
+        agent_cache=AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache"),
+        feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": features}),
+    )
+    path = "/v1/hosts/0123456789abcdef0123456789abcdef/chrome_browser/host_chrome"
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.get(path)
+
+    message = (response.json().get("error") or {}).get("message")
+    if features:
+        # On: the route runs, and answers for the unknown host itself.
+        assert (response.status_code, response.json()) == (404, {"detail": "host not found"})
+    else:
+        assert (response.status_code, message) == (404, CHROME_BROWSER_TURNED_OFF)
 
 
 @pytest.mark.asyncio
@@ -2702,6 +2751,110 @@ async def test_offline_runner_is_logged_as_state_while_real_faults_stay_errors(
     assert internal.exc_info is not None
 
 
+def _terminal_request() -> Request:
+    return Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/terminals",
+            "raw_path": b"/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/terminals",
+            "query_string": b"",
+            "headers": [],
+        }
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("retry_after_s", "header"),
+    [
+        pytest.param(1.2, "2", id="short-hint-rounded-up"),
+        pytest.param(0.2, "1", id="sub-second-hint"),
+        pytest.param(None, "60", id="no-hint"),
+        pytest.param(900.0, "60", id="long-hint-capped"),
+    ],
+)
+async def test_rate_limited_error_says_when_to_retry(
+    app: FastAPI, retry_after_s: float | None, header: str
+) -> None:
+    """
+    A ``RATE_LIMITED`` 429 carries the limit's own hint as ``Retry-After``; others don't.
+
+    :param app: The real application, for its registered handlers.
+    :param retry_after_s: The limit's hint on the error.
+    :param header: The ``Retry-After`` the response should carry.
+    :returns: None.
+    """
+    import json
+
+    from omnigent.errors import ErrorCode, OmnigentError, RateLimitedError
+
+    handler = app.exception_handlers[OmnigentError]
+    limited = await handler(
+        _terminal_request(),
+        RateLimitedError("Rate limited by the server.", retry_after_s=retry_after_s),
+    )
+    missing = await handler(
+        _terminal_request(), OmnigentError("No such terminal.", code=ErrorCode.NOT_FOUND)
+    )
+
+    assert limited.status_code == 429
+    assert limited.headers["retry-after"] == header
+    assert json.loads(limited.body)["error"] == {
+        "code": "rate_limited",
+        "message": "Rate limited by the server.",
+    }
+    assert missing.status_code == 404
+    assert "retry-after" not in missing.headers
+
+
+@pytest.mark.asyncio
+async def test_the_cli_waits_out_a_short_hint_on_a_rate_limited_error(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    The CLI's retry transport waits out this 429's short hint and re-sends.
+
+    A fixed 60 s hint would reach the transport's 60 s budget, so it would give up at
+    once instead.
+
+    :param app: The real application, for its registered handlers.
+    :param monkeypatch: Pytest attribute patcher, for the transport's clock and sleep.
+    :returns: None.
+    """
+    from omnigent import sdk_rate_limit
+    from omnigent.errors import OmnigentError, RateLimitedError
+
+    limited = await app.exception_handlers[OmnigentError](
+        _terminal_request(),
+        RateLimitedError("Rate limited by the server.", retry_after_s=1.0),
+    )
+    replies = [
+        httpx.Response(limited.status_code, headers=limited.headers.items(), content=limited.body),
+        httpx.Response(200, json={"id": "terminal_codex_main"}),
+    ]
+    now = [1000.0]
+    waits: list[float] = []
+
+    async def sleep(seconds: float) -> None:
+        waits.append(seconds)
+        now[0] += seconds
+
+    monkeypatch.setattr(sdk_rate_limit, "_sleep", sleep)
+    monkeypatch.setattr(sdk_rate_limit, "_clock", lambda: now[0])
+    transport = sdk_rate_limit.RateLimitRetryTransport(
+        httpx.MockTransport(lambda request: replies.pop(0))
+    )
+    async with httpx.AsyncClient(transport=transport, base_url="http://server") as client:
+        response = await client.post(
+            "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/terminals",
+            json={"terminal": "codex", "session_key": "main", "ensure_native_terminal": True},
+        )
+
+    assert response.status_code == 200
+    assert len(waits) == 1 and 1.0 <= waits[0] < 2.0
+
+
 @pytest.mark.asyncio
 async def test_peer_cancelled_rpc_is_booked_upstream_while_real_faults_stay_unhandled(
     app: FastAPI,
@@ -2753,6 +2906,9 @@ async def test_peer_cancelled_rpc_is_booked_upstream_while_real_faults_stay_unha
     assert json.loads(cancelled.body)["error"]["code"] == "upstream_cancelled"
     assert fault.status_code == 500
     assert json.loads(fault.body)["error"]["code"] == "internal_error"
+    # The server closes the socket after either answer, so both say so.
+    assert cancelled.headers["connection"] == "close"
+    assert fault.headers["connection"] == "close"
 
     records = [r for r in caplog.records if r.name == "omnigent.server.app"]
     assert len(records) == 2, f"expected one record per exception, got {records}"

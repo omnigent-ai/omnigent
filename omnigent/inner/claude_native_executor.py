@@ -16,6 +16,7 @@ from pathlib import Path
 from omnigent.harnesses.claude_native.bridge import (
     BRIDGE_DIR_ENV_VAR,
     CLAUDE_FRAMEWORK_CONTEXT_FILE,
+    CLAUDE_FRAMEWORK_CONTEXT_PROMPT_FILE,
     MANAGED_SANDBOX_SIGN_IN_REMEDY,
     REQUEST_SESSION_ID_ENV_VAR,
     SWITCH_MODEL_DIALOG_HINT,
@@ -183,7 +184,9 @@ class ClaudeNativeExecutor(Executor):
             return False
         try:
             async with self._inject_lock:
-                await self._inject_prompt(text, framework_notices(content))
+                # Claude queues a live message mid-turn and runs its prompt hook later,
+                # after other messages, so a sender named now could attach to another.
+                await self._inject_prompt(text, framework_notices(content, written=False))
         except RuntimeError:
             return False
         return True
@@ -352,13 +355,18 @@ class ClaudeNativeExecutor(Executor):
         """Inject user text with one-shot context while holding the injection lock."""
         self._require_active_session()
         context_path = self._bridge_dir / CLAUDE_FRAMEWORK_CONTEXT_FILE
+        prompt_path = self._bridge_dir / CLAUDE_FRAMEWORK_CONTEXT_PROMPT_FILE
         context_path.unlink(missing_ok=True)
+        prompt_path.unlink(missing_ok=True)
         if notices:
+            # Written first: the hook only starts once the context file exists.
+            prompt_path.write_text(text, encoding="utf-8")
             context_path.write_text("\n\n".join(notices), encoding="utf-8")
         try:
             await self._inject(partial(inject_user_message, self._bridge_dir, content=text))
         except BaseException:
             context_path.unlink(missing_ok=True)
+            prompt_path.unlink(missing_ok=True)
             raise
 
     def _require_active_session(self) -> None:
@@ -384,7 +392,7 @@ class ClaudeNativeExecutor(Executor):
             and mirrored from Claude's transcript.
         :param system_prompt: Per-turn composed system prompt. Ignored here:
             claude-native delivers session startup instructions once, at terminal
-            launch, via ``--append-system-prompt`` (see
+            launch, via ``--append-system-prompt-file`` or SessionStart context (see
             ``omnigent.runner.native.orchestration`` and
             ``omnigent.harnesses.claude_native.main``) — not per-turn through this
             parameter.
@@ -821,7 +829,7 @@ def _content_to_text(content: EnqueuedContent, bridge_dir: Path) -> str:
             block_type = block.get("type", "")
             if block_type == FRAMEWORK_NOTICE_BLOCK_TYPE:
                 continue
-            if block_type == "input_text":
+            if block_type in {"input_text", "text"}:
                 text = block.get("text")
                 if isinstance(text, str):
                     text_parts.append(text)

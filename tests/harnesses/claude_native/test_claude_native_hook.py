@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import itertools
 import json
 import os
 import re
@@ -37,6 +38,7 @@ from omnigent.harnesses.claude_native.bridge import (
 )
 from omnigent.native import native_policy_hook, policy_allow_cache
 from omnigent.native.elicitation_reattach import PRE_RESOLVED_ELICITATION_TTL_S
+from omnigent.server_rejection import BAN_DETAIL
 from omnigent.telemetry.request_headers import client_user_agent
 from tests.native_hook_helpers import make_failing_client, make_verdict_client
 
@@ -1714,6 +1716,56 @@ def test_permission_request_hook_moves_a_rejected_question_to_chat(
     assert len(client.calls) == (2 if renewed else 1), "a rejection must not be retried"
 
 
+@pytest.mark.parametrize("tool_name", ["Bash", "AskUserQuestion"])
+def test_permission_request_hook_waits_out_a_rate_limit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tool_name: str,
+) -> None:
+    """
+    A rate-limited prompt gets the server's answer once the limit lifts.
+
+    Giving up would leave a tool call at Claude's terminal-only prompt, and a
+    question would be denied and moved to chat.
+    """
+    client = _run_scripted_permission_hook(
+        tmp_path, monkeypatch, tool_name=tool_name, script=[("429", 0.0), ("ok", 0.0)]
+    )
+
+    assert json.loads(capsys.readouterr().out) == {"ok": True}
+    assert len(client.calls) == 2
+
+
+def test_permission_request_hook_never_re_posts_a_rate_limited_question_early(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """
+    A question whose held poll was lost is never re-sent before the limit allows.
+
+    Not even to claim a stored answer as its answer window ends: once the limit's
+    Retry-After outlasts the window, the hook moves the question to chat instead.
+    """
+    held = claude_native_hook._PERMISSION_HELD_POLL_FLOOR_S + 1.0
+    window_s = PRE_RESOLVED_ELICITATION_TTL_S - claude_native_hook._QUESTION_ANSWER_WINDOW_MARGIN_S
+    # Three refusals fit the window; a fourth would have to go out early.
+    retry_after_s = round(window_s * 0.4)
+    client = _run_scripted_permission_hook(
+        tmp_path,
+        monkeypatch,
+        tool_name="AskUserQuestion",
+        script=[("severed", held), (f"429:{retry_after_s}", 0.0)],
+    )
+
+    _assert_chat_fallback(capsys.readouterr().out)
+    refused = client.calls[1:]
+    gaps = [later - earlier for earlier, later in itertools.pairwise(refused)]
+    assert len(refused) == 3 and all(gap >= retry_after_s for gap in gaps), refused
+    assert refused[-1] < held + window_s
+
+
 def test_permission_request_hook_answers_a_question_before_claudes_hook_timeout(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2331,6 +2383,7 @@ def test_evaluate_policy_pre_tool_use_fails_closed_when_verdict_unavailable(
     so a server outage / non-2xx / empty / malformed response must fail
     CLOSED (deny) instead of "no opinion" — the bypass reported in #536.
     """
+    monkeypatch.delenv(native_policy_hook.POLICY_UNAVAILABLE_ACTION_ENV, raising=False)
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "root")
     monkeypatch.setattr(
@@ -2729,6 +2782,7 @@ def test_evaluate_policy_fails_closed_when_reauth_unavailable(
     authoritative PreToolUse gate must still DENY rather than let an
     unevaluated tool through — preserving the fail-closed guarantee from #163.
     """
+    monkeypatch.delenv(native_policy_hook.POLICY_UNAVAILABLE_ACTION_ENV, raising=False)
 
     class _RedirectClient:
         def __init__(self, *, headers: dict[str, str], timeout: object, **_kwargs: object) -> None:
@@ -2792,6 +2846,7 @@ def test_generated_policy_command_delivers_its_verdict_through_the_fast_exit(
     The hook leaves through ``os._exit`` with stdout on a pipe, so a verdict
     still buffered there would be lost and Claude Code would run the tool.
     """
+    monkeypatch.delenv(native_policy_hook.POLICY_UNAVAILABLE_ACTION_ENV, raising=False)
 
     # A late curl failure must not buy the Python fallback a fresh hook timeout.
     requests: list[str] = []
@@ -2936,6 +2991,9 @@ def _scripted_client(
       * ``"5xx"``     — a 503 response (hard iff ``held_s`` < the floor; a
         gateway 5xx ending a held poll is a sever)
       * ``"401"`` / ``"403"`` — an auth rejection
+      * ``"429"`` / ``"429:<s>"`` — a rate limiter's 429 with ``Retry-After: 7``
+        (or ``<s>``)
+      * ``"banned"``  — the administrator ban's 403
       * ``"ok"``      — a 200 response (the human answered: final)
 
     :param script: Per-attempt ``(kind, held_s)`` plan.
@@ -2943,10 +3001,12 @@ def _scripted_client(
     :param sleep_advances_clock: Whether backoff sleeps advance the fake clock;
         by default they are no-ops.
     :returns: A drop-in ``httpx.Client`` class; ``.calls`` holds each POST's
-        fake-clock start time and ``.clock["t"]`` the current time.
+        fake-clock start time, ``.bodies`` its JSON body and ``.clock["t"]`` the
+        current time.
     """
     clock = {"t": 0.0}
     calls: list[float] = []
+    bodies: list[dict[str, object]] = []
 
     def _sleep(seconds: float) -> None:
         if sleep_advances_clock:
@@ -2957,6 +3017,7 @@ def _scripted_client(
 
     class _ScriptedClient:
         calls: list[float] = []
+        bodies: list[dict[str, object]] = []
         clock: dict[str, float] = {}
 
         def __init__(
@@ -2972,9 +3033,9 @@ def _scripted_client(
             del args
 
         def post(self, url: str, *, json: dict[str, object]) -> httpx.Response:
-            del json
             i = len(calls)
             calls.append(clock["t"])
+            bodies.append(dict(json))
             kind, held_s = script[i] if i < len(script) else script[-1]
             if kind == "silent":
                 held_s = self._timeout.read or 0.0
@@ -2990,11 +3051,21 @@ def _scripted_client(
                 return httpx.Response(503, text="upstream down", request=req)
             if kind in ("401", "403"):
                 return httpx.Response(int(kind), text="Invalid Token", request=req)
+            if kind.startswith("429"):
+                return httpx.Response(
+                    429,
+                    headers={"Retry-After": kind.partition(":")[2] or "7"},
+                    json={"error": {"code": "rate_limited"}},
+                    request=req,
+                )
+            if kind == "banned":
+                return httpx.Response(403, json={"detail": BAN_DETAIL}, request=req)
             if kind == "ok":
                 return httpx.Response(200, json={"ok": True}, request=req)
             raise AssertionError(f"unknown scripted kind {kind!r}")
 
     _ScriptedClient.calls = calls
+    _ScriptedClient.bodies = bodies
     _ScriptedClient.clock = clock
     return _ScriptedClient
 
@@ -3642,6 +3713,55 @@ def test_reattach_never_resolving_severs_are_bounded_by_deadline(
     assert len(client.calls) <= max_expected, "deadline did not bound the reset-forever path"
 
 
+def test_reattach_waits_out_a_rate_limit_and_re_posts_the_same_elicitation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A 429 is sent again after at least its Retry-After, with the same elicitation id.
+
+    The rate limiter turned the request away before the server parked it, so giving
+    up would leave the prompt in a terminal no one watches.
+    """
+    client = _scripted_client(
+        script=[("429", 0.0), ("429", 0.0), ("ok", 0.0)],
+        monkeypatch=monkeypatch,
+        sleep_advances_clock=True,
+    )
+    monkeypatch.setattr(native_policy_hook.httpx, "Client", client)
+
+    resp = claude_native_hook._post_hook_with_reattach(
+        url="http://127.0.0.1:8787/v1/sessions/conv_x/hooks/permission-request",
+        headers={},
+        payload={"hook_event_name": "PermissionRequest", "tool_name": "Bash"},
+        hook_label="claude permission",
+    )
+
+    assert resp is not None and resp.status_code == 200
+    waits = [later - earlier for earlier, later in itertools.pairwise(client.calls)]
+    # Retry-After (7 s) is the floor, with at most 20% jitter on top.
+    assert len(waits) == 2 and all(7.0 <= wait <= 7.0 * 1.2 for wait in waits), waits
+    assert len({body["_omnigent_elicitation_id"] for body in client.bodies}) == 1
+
+
+def test_reattach_ban_after_a_rate_limit_is_final(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only the rate limit is waited out: the administrator ban that follows ends the wait."""
+    client = _scripted_client(
+        script=[("429", 0.0), ("banned", 0.0)],
+        monkeypatch=monkeypatch,
+        sleep_advances_clock=True,
+    )
+    monkeypatch.setattr(native_policy_hook.httpx, "Client", client)
+
+    resp = claude_native_hook._post_hook_with_reattach(
+        url="http://127.0.0.1:8787/v1/sessions/conv_x/hooks/permission-request",
+        headers={},
+        payload={"hook_event_name": "PermissionRequest", "tool_name": "Bash"},
+        hook_label="claude permission",
+    )
+
+    assert resp is None
+    assert len(client.calls) == 2
+
+
 def test_reattach_returns_response_on_success(monkeypatch: pytest.MonkeyPatch) -> None:
     """A 2xx on the first try returns immediately (no regression).
 
@@ -4155,3 +4275,39 @@ def test_route_turn_follows_a_clear_rotation_onto_the_new_session(
     assert _run_route_turn(bridge_dir, {"prompt": "hello"}, monkeypatch) == 0
     assert urls == ["http://127.0.0.1:54321/v1/sessions/conv_replacement/route-turn"]
     assert turn_routing_marker_session(bridge_dir) == "conv_replacement"
+
+
+@pytest.mark.parametrize("mode", ["form", "url"])
+def test_mcp_elicitation_hook_forwards_form_and_returns_verdict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], mode: str
+) -> None:
+    bridge = prepare_bridge_dir("conv_mcp", workspace=tmp_path)
+    write_active_session_id(bridge, "conv_mcp")
+    settings = build_hook_settings(bridge, ap_server_url="http://127.0.0.1:8787")
+    command = settings["hooks"]["Elicitation"][0]["hooks"][0]["command"]
+    assert "elicitation" in shlex.split(command)
+    payload = {"mode": mode, "message": "Choose", "requested_schema": {"type": "object"}}
+    if mode == "url":
+        payload["url"] = "https://example.com/authorize"
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
+    seen: list[tuple[str, dict[str, object]]] = []
+    expected = {
+        "hookSpecificOutput": {
+            "hookEventName": "Elicitation",
+            "action": "accept",
+            "content": {"answer": "prod"},
+        }
+    }
+
+    def post(
+        url: str, headers: dict[str, str], body: dict[str, object], label: str, **kwargs: object
+    ) -> httpx.Response:
+        seen.append((url, body))
+        return httpx.Response(200, json=expected)
+
+    monkeypatch.setattr(claude_native_hook, "_post_hook_with_reattach", post)
+    assert claude_native_hook.main(["elicitation", "--bridge-dir", str(bridge)]) == 0
+    assert seen == [
+        ("http://127.0.0.1:8787/v1/sessions/conv_mcp/hooks/claude-elicitation", payload)
+    ]
+    assert json.loads(capsys.readouterr().out) == expected

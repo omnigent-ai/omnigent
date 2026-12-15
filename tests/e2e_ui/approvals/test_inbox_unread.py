@@ -103,18 +103,14 @@ def test_inbox_lists_and_counts_only_what_needs_the_user(
     expect(page.get_by_test_id("inbox-item")).to_have_count(0)
     expect(page.get_by_text("Nothing waiting on you")).to_be_visible()
     expect(page.get_by_label(_ANY_BADGE)).to_have_count(0)
-    _hold_for_recording(page, request)
-
-    page.get_by_role("tab", name="Unread").click()
-    expect(page.get_by_text("You’re all caught up")).to_be_visible()
+    # There is no Unread tab to list the session under.
+    expect(page.get_by_role("tab", name="Unread")).to_have_count(0)
     _hold_for_recording(page, request)
 
     # After a reload the session is still unread, and still not in the Inbox.
     page.reload()
-    expect(page.get_by_role("tab", name="Unread")).to_have_attribute(
-        "aria-selected", "true", timeout=30_000
-    )
-    expect(page.get_by_text("You’re all caught up")).to_be_visible(timeout=30_000)
+    expect(page.get_by_text("Nothing waiting on you")).to_be_visible(timeout=30_000)
+    expect(page.get_by_role("tab", name="Unread")).to_have_count(0)
     expect(dot).to_be_visible(timeout=30_000)
     expect(page.get_by_label(_ANY_BADGE)).to_have_count(0)
     _hold_for_recording(page, request)

@@ -33,6 +33,7 @@ import {
   postEvent,
   continueFailedTurn,
   SESSION_HISTORY_PAGE_SIZE,
+  retrySession,
   stopSession,
   updateSession,
 } from "./sessionsApi";
@@ -165,6 +166,42 @@ describe("apiErrorFromResponse", () => {
     expect(err.code).toBe("INVALID_PARAMETER_VALUE");
     expect(err.status).toBe(400);
   });
+
+  it("reads a structured FastAPI `detail` object's message and code", async () => {
+    const err = await apiErrorFromResponse(
+      mockJsonResponse(
+        {
+          detail: {
+            code: "agent_config_not_editable",
+            message: "Ambiguous MCP declarations cannot be edited",
+          },
+        },
+        { ok: false, status: 409 },
+      ),
+    );
+    expect(err.message).toBe("Ambiguous MCP declarations cannot be edited");
+    expect(err.code).toBe("agent_config_not_editable");
+    expect(err.status).toBe(409);
+  });
+
+  it("keeps FastAPI string details readable", async () => {
+    const err = await apiErrorFromResponse(
+      mockJsonResponse({ detail: "Upload too large" }, { ok: false, status: 413 }),
+    );
+    expect(err.message).toBe("Upload too large");
+    expect(err.code).toBeNull();
+  });
+
+  it.each([[null], [[]], [[{ msg: "invalid" }]], [{ code: 123, message: ["invalid"] }]])(
+    "ignores malformed structured details: %j",
+    async (detail) => {
+      const err = await apiErrorFromResponse(
+        mockJsonResponse({ detail }, { ok: false, status: 400, statusText: "Bad Request" }),
+      );
+      expect(err.message).toBe("400 Bad Request");
+      expect(err.code).toBeNull();
+    },
+  );
 
   it("falls back to the status line when the body is not an error shape", async () => {
     const err = await apiErrorFromResponse(
@@ -2206,6 +2243,46 @@ describe("interrupt", () => {
       expect(out.queued).toBe(false);
     },
   );
+});
+
+describe("control events under a rate limit", () => {
+  it.each([
+    ["stop_session", () => stopSession("conv_abc")],
+    ["retry_session", () => retrySession("conv_abc")],
+  ])(
+    "doesn't resend a refused %s, since a late one could act on newer work",
+    async (_type, call) => {
+      fetchMock.mockResolvedValue(
+        new Response(
+          JSON.stringify({ error: { code: "rate_limited", message: "Too many requests" } }),
+          {
+            status: 429,
+            headers: { "Content-Type": "application/json", "Retry-After": "1" },
+          },
+        ),
+      );
+
+      await expect(call()).rejects.toMatchObject({ status: 429 });
+
+      expect(fetchMock).toHaveBeenCalledOnce();
+    },
+  );
+
+  it("doesn't resend an interrupt the limiter refused, since a late one could stop a newer turn", async () => {
+    fetchMock.mockResolvedValue(
+      new Response(
+        JSON.stringify({ error: { code: "rate_limited", message: "Too many requests" } }),
+        {
+          status: 429,
+          headers: { "Content-Type": "application/json", "Retry-After": "1" },
+        },
+      ),
+    );
+
+    await expect(interrupt("conv_abc")).rejects.toMatchObject({ status: 429 });
+
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
 });
 
 describe("stopSession", () => {

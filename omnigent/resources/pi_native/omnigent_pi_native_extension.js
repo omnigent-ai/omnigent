@@ -1680,6 +1680,13 @@ function startInboxPoller(
 module.exports = function (pi) {
   process.env.OMNIGENT_PI_NATIVE_PID = String(process.pid);
   const config = readConfig();
+  const appendInstructionsPath = process.env.OMNIGENT_PI_NATIVE_APPEND_INSTRUCTIONS;
+  if (appendInstructionsPath) {
+    const instructions = fs.readFileSync(appendInstructionsPath, "utf8");
+    pi.on("before_agent_start", (event) => ({
+      systemPrompt: `${event.systemPrompt}\n\n${instructions}`,
+    }));
+  }
   const history = createHistoryQueue(config);
   pi.on("session_shutdown", () => history.close());
   pi.on("session_compact", async (_event, ctx) => {

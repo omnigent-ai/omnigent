@@ -19,6 +19,7 @@ from omnigent.runner.app_support import (
     _SpecEntry,
 )
 from omnigent.runner.native import _unwrap_resolved_spec
+from omnigent.runtime.prompt import agent_message_content
 from omnigent.util.json_types import JsonObject as _JsonObject
 
 _logger = logging.getLogger("omnigent.runner.app")
@@ -151,6 +152,15 @@ def build_session_history(
             page_items = page.get("data", [])
             if not page_items:
                 break
+            compaction_idx: int | None = None
+            for index, item in enumerate(page_items):
+                if item.get("type") == "compaction" and (
+                    drop_item_id is None or item.get("id") != drop_item_id
+                ):
+                    compaction_idx = index
+            if compaction_idx is not None:
+                all_items.clear()
+                page_items = page_items[compaction_idx:]
             all_items.extend(page_items)
             last_id = page_items[-1].get("id")
             if last_id:
@@ -234,7 +244,7 @@ def build_session_history(
                     {
                         "type": "message",
                         "role": item.get("role", "user"),
-                        "content": item.get("content", []),
+                        "content": agent_message_content(item),
                         "id": item.get("id"),
                     }
                 )

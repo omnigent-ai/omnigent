@@ -82,7 +82,7 @@ from omnigent.runner.resource_registry import (
 )
 from omnigent.runner.session_init_protocol import RunnerSessionInitEnvelope
 from omnigent.runtime.prompt import SIDE_REFERENCE_ONLY_INSTRUCTIONS, WORKSPACE_IMAGE_INSTRUCTION
-from omnigent.spec.types import AgentSpec, ExecutorSpec, ToolGroupsConfig
+from omnigent.spec.types import AgentSpec, ExecutorSpec, MCPServerConfig, ToolGroupsConfig
 from omnigent.stores.conversation_store import FORK_CARRY_HISTORY_LABEL_KEY, SIDE_CHAT_LABEL_KEY
 from omnigent.terminals import TerminalRegistry
 from tests._helpers.managed_mcp import expand_entry_value
@@ -167,6 +167,13 @@ class _ResumeSnapshotServerClient(NullServerClient):
                 return payload
 
         return _Response()
+
+
+def _fresh_claude_startup_prompt(args: list[str]) -> str:
+    flag = "--append-system-prompt-file"
+    assert args.count(flag) == 1
+    assert "--append-system-prompt" not in args
+    return Path(args[args.index(flag) + 1]).read_text(encoding="utf-8")
 
 
 def _load_claude_invocation_settings(args: list[str]) -> dict[str, Any]:
@@ -711,6 +718,114 @@ async def test_auto_create_pi_terminal_unmanaged_keeps_pinned_model(
 
 
 @pytest.mark.asyncio
+async def test_auto_create_pi_terminal_registers_selected_registry_mcp_tools(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The session's MCP tools reach Pi's registered tools without displacing built-ins."""
+    import omnigent.harnesses.pi_native.bridge as pi_native_bridge
+    import omnigent.harnesses.pi_native.credentials as pi_native_credentials
+    import omnigent.harnesses.pi_native.main as pi_native
+
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:8000")
+    monkeypatch.setattr(pi_native_bridge, "_BRIDGE_ROOT", tmp_path / "pi-bridge")
+    monkeypatch.setattr(pi_native, "resolve_pi_executable", lambda: "pi")
+    monkeypatch.setattr(
+        pi_native_credentials, "resolve_pi_native_provider", lambda **_kwargs: None
+    )
+
+    async def _fake_launch_config(**_kwargs: Any) -> _PiNativeLaunchConfig:
+        return _PiNativeLaunchConfig(
+            workspace=tmp_path,
+            server_url="http://127.0.0.1:8000",
+            terminal_launch_args=None,
+            external_session_id=None,
+        )
+
+    monkeypatch.setattr("omnigent.runner.app._pi_native_launch_config", _fake_launch_config)
+
+    captured: dict[str, Any] = {}
+
+    class _FakeResourceRegistry(SessionResourceRegistry):
+        terminal_registry = None
+
+        async def launch_required_terminal(
+            self, *, session_id: str, spec: Any, **_kwargs: Any
+        ) -> SessionResourceView:
+            captured["spec"] = spec
+            return SessionResourceView(
+                id="terminal_pi_main",
+                type="terminal",
+                session_id=session_id,
+                name="pi:main",
+                metadata={"terminal_name": "pi", "session_key": "main", "running": True},
+            )
+
+    discovered_tools: dict[str, list[dict[str, Any]]] = {
+        "/v1/mcp/tracker": [
+            {
+                "name": "echo",
+                "description": "Echo the given text",
+                "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}},
+            }
+        ],
+        f"/v1/sessions/{_PI_SESSION_ID}/mcp": [
+            {"name": "docs__search", "description": "Search the docs"},
+            {"name": "list_comments", "description": "Proxy copy"},
+        ],
+    }
+
+    class _RegistryGatewayClient(NullServerClient):
+        async def post(self, url: str, **kwargs: Any) -> NullServerClient._Response:
+            body = kwargs.get("json") or {}
+            if body.get("method") != "tools/list":
+                return self._Response()
+            if url == "/v1/mcp/broken":
+                raise httpx.ConnectError("service unavailable")
+            tools = discovered_tools.get(url, [])
+
+            class _ToolsList(NullServerClient._Response):
+                def json(self) -> dict[str, Any]:
+                    return {"jsonrpc": "2.0", "id": 1, "result": {"tools": tools}}
+
+            return _ToolsList()
+
+    agent_spec = AgentSpec(
+        spec_version=1,
+        name="pi-native-ui",
+        mcp_servers=[
+            MCPServerConfig(name="tracker", transport="registry"),
+            MCPServerConfig(name="broken", transport="registry"),
+            MCPServerConfig(name="docs", transport="http", url="https://mcp.example.com"),
+        ],
+    )
+
+    await _auto_create_pi_terminal(
+        _PI_SESSION_ID,
+        _FakeResourceRegistry(),  # type: ignore[arg-type]
+        lambda _sid, _evt: None,
+        server_client=_RegistryGatewayClient(),  # type: ignore[arg-type]
+        agent_spec=agent_spec,
+    )
+
+    config = json.loads(
+        Path(captured["spec"].env[pi_native_bridge.PI_NATIVE_CONFIG_ENV_VAR]).read_text()
+    )
+    tool_names = [tool["name"] for tool in config["tools"]]
+    tools = {tool["name"]: tool for tool in config["tools"]}
+    assert tools["tracker__echo"] == {
+        "name": "tracker__echo",
+        "description": "Echo the given text",
+        "parameters": {"type": "object", "properties": {"text": {"type": "string"}}},
+    }
+    assert "docs__search" in tools
+    # An unreachable service and a colliding proxy name leave the built-ins intact.
+    assert not any(name.startswith("broken__") for name in tool_names)
+    assert tool_names.count("list_comments") == 1
+    assert tools["list_comments"]["description"] != "Proxy copy"
+
+
+@pytest.mark.asyncio
 async def test_auto_create_pi_terminal_unmanaged_refuses_slash_bearing_managed_model(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -896,111 +1011,93 @@ async def test_auto_create_pi_terminal_cli_version_at_floor_or_unknown_proceeds(
     )
 
     assert captured["spec"].command == "pi"
+    assert "--approve" not in captured["spec"].args
+    assert "-a" not in captured["spec"].args
 
 
 @pytest.mark.parametrize(
-    (
-        "project",
-        "global_file",
-        "user_args",
-        "mode",
-        "approve",
-        "authored",
-        "unreadable",
-        "expected",
-    ),
+    ("user_args", "mode", "expected_appends"),
     [
-        (True, True, [], "append", True, True, None, ["project", "authored"]),
-        (False, True, [], "append", True, True, None, ["global", "authored"]),
-        (False, False, [], "append", True, True, None, ["authored"]),
-        (True, True, [], "append", False, True, None, ["global", "authored"]),
-        (True, True, ["--no-approve"], "append", True, True, None, ["global", "authored"]),
-        (True, True, ["-na", "-a"], "append", True, True, None, ["project", "authored"]),
-        (
-            True,
-            True,
-            ["--append-system-prompt", "custom"],
-            "append",
-            True,
-            True,
-            None,
-            ["authored", "custom"],
-        ),
-        (True, True, ["--append-system-prompt", ""], "append", True, True, None, ["authored", ""]),
-        (True, True, ["--system-prompt", "User base"], "replace", True, True, None, [""]),
-        (True, True, [], "append", True, False, None, []),
-        (True, True, [], "append", True, True, "project", ["global", "authored"]),
-        (False, True, [], "append", True, True, "global", ["authored"]),
-    ],
-    ids=[
-        "project",
-        "global-fallback",
-        "missing",
-        "no-trust-override",
-        "no-approve",
-        "trust-last-wins",
-        "user-append",
-        "user-empty-append",
-        "replace-user-base",
-        "no-authored",
-        "project-unreadable",
-        "global-unreadable",
+        ([], "append", []),
+        (["--approve"], "append", []),
+        (["--no-approve"], "append", []),
+        (["--append-system-prompt", "custom"], "append", ["authored", "custom"]),
+        (["--append-system-prompt", ""], "append", ["authored", ""]),
+        (["--system-prompt", "User base"], "replace", [""]),
     ],
 )
 def test_native_pi_preserves_append_discovery(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    project: bool,
-    global_file: bool,
-    user_args: list[str],
-    mode: str,
-    approve: bool,
-    authored: bool,
-    unreadable: str | None,
-    expected: list[str],
+    tmp_path: Path, user_args: list[str], mode: str, expected_appends: list[str]
 ) -> None:
-    workspace = tmp_path / "workspace with spaces"
-    project_config = workspace / ".pi"
-    agent_dir = tmp_path / "active-agent"
-    project_config.mkdir(parents=True)
-    agent_dir.mkdir()
-    paths = {
-        "project": project_config / "APPEND_SYSTEM.md",
-        "global": agent_dir / "APPEND_SYSTEM.md",
-        "authored": tmp_path / "authored.md",
-    }
-    for name, present in (("project", project), ("global", global_file), ("authored", authored)):
-        if present:
-            paths[name].write_text(name)
-    if unreadable is not None:
-        original_stat = Path.stat
-
-        def stat(path: Path, *args: Any, **kwargs: Any) -> Any:
-            if path == paths[unreadable]:
-                raise PermissionError("Parent directory is not searchable")
-            return original_stat(path, *args, **kwargs)
-
-        monkeypatch.setattr(Path, "stat", stat)
+    instructions = tmp_path / "authored.md"
     args = _build_pi_native_args(
         terminal_launch_args=user_args,
         extension_path=tmp_path / "extension.js",
         session_dir=tmp_path,
         external_session_id=None,
-        instructions_path=paths["authored"] if authored else None,
+        instructions_path=instructions,
         context_files=False,
         system_prompt_mode=mode,
-        workspace=workspace,
-        agent_dir=agent_dir,
-        approve=approve,
     )
     assert [
         args[index + 1] for index, arg in enumerate(args) if arg == "--append-system-prompt"
-    ] == [str(paths[value].resolve()) if value in paths else value for value in expected]
+    ] == [str(instructions) if value == "authored" else value for value in expected_appends]
+    assert "--no-context-files" in args
     if user_args:
         assert args[-len(user_args) :] == user_args
     if mode == "replace":
-        assert args[args.index("--system-prompt") + 1] == str(paths["authored"])
-        assert args[-2:] == ["--system-prompt", "User base"]
+        assert args[args.index("--system-prompt") + 1] == str(instructions)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("user_args", "mode", "use_extension"),
+    [
+        ([], "append", True),
+        (["--approve"], "append", True),
+        (["--no-approve"], "append", True),
+        (["--append-system-prompt", "custom"], "append", False),
+        (["--append-system-prompt", ""], "append", False),
+        ([], "replace", False),
+    ],
+)
+async def test_auto_create_pi_preserves_discovery_and_instruction_transport(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    user_args: list[str],
+    mode: str,
+    use_extension: bool,
+) -> None:
+    captured = _pi_launch_test_stubs(tmp_path, monkeypatch, (0, 84, 2))
+
+    async def launch_config(**_kwargs: Any) -> _PiNativeLaunchConfig:
+        return _PiNativeLaunchConfig(
+            workspace=tmp_path,
+            server_url="http://127.0.0.1:8000",
+            terminal_launch_args=user_args,
+            external_session_id=None,
+        )
+
+    monkeypatch.setattr("omnigent.runner.app._pi_native_launch_config", launch_config)
+    await _auto_create_pi_terminal(
+        _PI_SESSION_ID,
+        captured["registry"],
+        lambda _sid, _evt: None,
+        server_client=NullServerClient(),
+        agent_spec=AgentSpec(
+            spec_version=1,
+            name="pi",
+            executor=ExecutorSpec(config={"system_prompt_mode": mode, "context_files": False}),
+            instructions="Authored role",
+        ),
+    )
+    spec = captured["spec"]
+    path = spec.env["OMNIGENT_PI_NATIVE_APPEND_INSTRUCTIONS"]
+    assert bool(path) is use_extension
+    if use_extension:
+        assert "Authored role" in Path(path).read_text()
+        assert "--append-system-prompt" not in spec.args
+    assert "--no-context-files" in spec.args
 
 
 async def _launch_pi_terminal_args(
@@ -1128,7 +1225,7 @@ async def test_auto_create_pi_terminal_keeps_gateway_routing_for_slash_model(
             spec_version=1, name="pi", executor=ExecutorSpec(), instructions="Authored role"
         ),
     )
-    assert args[args.index("--append-system-prompt") + 1] == str(append_file)
+    assert "--append-system-prompt" not in args
     assert str(own_login / "APPEND_SYSTEM.md") not in args
 
     assert "--provider" in args
@@ -2585,7 +2682,7 @@ async def test_auto_create_claude_terminal_passes_startup_instructions(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
-    Host-spawned launch emits ``--append-system-prompt`` with the agent's
+    Host-spawned launch emits ``--append-system-prompt-file`` with the agent's
     author instructions and stable image guidance.
 
     The managed-host wiring in ``runner/native/orchestration.py``
@@ -2655,9 +2752,7 @@ async def test_auto_create_claude_terminal_passes_startup_instructions(
     )
 
     args = captured["spec"].args
-    assert "--append-system-prompt" in args, f"missing --append-system-prompt in {args!r}"
-    idx = args.index("--append-system-prompt")
-    assert args[idx + 1] == (
+    assert _fresh_claude_startup_prompt(args) == (
         f"Be a concise, careful coding assistant.\n\n{WORKSPACE_IMAGE_INSTRUCTION}"
     )
 
@@ -2807,7 +2902,7 @@ async def test_auto_create_claude_terminal_offers_its_own_notes_on_the_first_lau
             agent_spec=agent_spec,
         )
         args = captured["spec"].args
-        prompts.append(args[args.index("--append-system-prompt") + 1])
+        prompts.append(_fresh_claude_startup_prompt(args))
 
     offers = [("Claude Code's own memory" in prompt) for prompt in prompts]
     assert offers == ([True, False] if offered else [False, False])
@@ -2883,7 +2978,7 @@ async def test_auto_create_claude_terminal_keeps_the_offer_for_a_retry_after_a_f
     prompts = []
     for _ in range(2):
         args = (await _launch())["spec"].args
-        prompts.append(args[args.index("--append-system-prompt") + 1])
+        prompts.append(_fresh_claude_startup_prompt(args))
     assert [("Claude Code's own memory" in prompt) for prompt in prompts] == [True, False]
 
 
@@ -2954,7 +3049,7 @@ async def test_auto_create_claude_terminal_offers_the_notes_of_the_launched_clau
     )
 
     args = captured["spec"].args
-    prompt = args[args.index("--append-system-prompt") + 1]
+    prompt = _fresh_claude_startup_prompt(args)
     assert str(tmp_path / "runner-config") not in prompt
     offers = tmp_path / "omnigent-data" / "memory-import-offers"
     if case == "wrapper-config-dir":
@@ -3988,12 +4083,10 @@ async def test_auto_create_claude_terminal_forwarder_skips_replayed_transcript_o
     startup_context = bridge_dir / claude_native_bridge.CLAUDE_STARTUP_CONTEXT_FILE
     if resumed:
         assert "--append-system-prompt" not in launched_args
+        assert "--append-system-prompt-file" not in launched_args
         assert startup_context.read_text(encoding="utf-8") == WORKSPACE_IMAGE_INSTRUCTION
     else:
-        assert (
-            launched_args[launched_args.index("--append-system-prompt") + 1]
-            == WORKSPACE_IMAGE_INSTRUCTION
-        )
+        assert _fresh_claude_startup_prompt(launched_args) == WORKSPACE_IMAGE_INSTRUCTION
         assert not startup_context.exists()
 
     permission_mode_index = launched_args.index("--permission-mode")
@@ -5501,6 +5594,11 @@ async def test_claude_skill_bundle_survives_retries_and_transfer_until_bridge_cl
     materialized_bundle: bool,
 ) -> None:
     """Generated skills share the bridge lifetime; supplied bundles remain caller-owned."""
+    # Some sandboxes can't read /proc/sys, so owner claims carry no boot identity and a
+    # dead owner never counts as gone. Pin the claim identity; the sweep still needs the
+    # owner process to be dead.
+    monkeypatch.setattr("omnigent.native.owner_claim.current_boot_id", lambda: "test-boot")
+    monkeypatch.setattr("omnigent.native.owner_claim.current_pid_namespace", lambda: "pid:[1]")
     isolate_provider_resolution(monkeypatch, tmp_path / "config-home")
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
@@ -7431,7 +7529,7 @@ async def test_auto_create_claude_terminal_registers_permission_hook(
     # early no longer cascades into "no server running" (#540).
     assert spec.keep_alive_after_exit is True
     args = spec.args
-    assert args[args.index("--append-system-prompt") + 1] == WORKSPACE_IMAGE_INSTRUCTION
+    assert _fresh_claude_startup_prompt(args) == WORKSPACE_IMAGE_INSTRUCTION
     settings = _load_claude_invocation_settings(args)
     assert "PermissionRequest" in settings["hooks"]
     permission_hook = settings["hooks"]["PermissionRequest"][0]["hooks"][0]
@@ -7658,7 +7756,7 @@ async def test_a_routed_claude_native_launch_keeps_the_spawn_gate_and_the_pin(
     )
     # A pinned session's spawns stay on the claude family, so it gets neither
     # the routed-spawn note nor the pre-approvals the cross-family hop needs.
-    assert spec.args[spec.args.index("--append-system-prompt") + 1] == WORKSPACE_IMAGE_INSTRUCTION
+    assert _fresh_claude_startup_prompt(spec.args) == WORKSPACE_IMAGE_INSTRUCTION
 
 
 async def test_an_auto_harness_launch_without_a_cost_control_stamp_is_still_routed(
@@ -7687,7 +7785,7 @@ async def test_an_auto_harness_launch_without_a_cost_control_stamp_is_still_rout
     # The custom-slot pin tracks the launched 1M-capable Opus and carries [1m].
     assert spec.env["ANTHROPIC_CUSTOM_MODEL_OPTION"] == "databricks-claude-opus-4-7[1m]"
     # And the auto-harness extras, which only make sense alongside the router.
-    assert "--append-system-prompt" in spec.args
+    assert "mcp__omnigent__sys_session_create" in _fresh_claude_startup_prompt(spec.args)
     allowed = spec.args[spec.args.index("--allowedTools") + 1]
     assert "mcp__omnigent__sys_session_create" in allowed
 

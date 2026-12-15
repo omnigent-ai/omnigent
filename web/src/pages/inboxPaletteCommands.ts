@@ -10,15 +10,23 @@ import {
 } from "lucide-react";
 import { useMemo, useRef } from "react";
 
+import type { InterruptedRunItem } from "@/lib/inbox";
 import type { InboxFilter } from "@/lib/inboxFilterPreferences";
 import { conversationDisplayLabel } from "@/shell/sidebarNav";
 import { useQuickPickPaletteCommands } from "@/shell/screenCommands/useQuickPickPaletteCommands";
-import { AVAILABLE, type CommandAvailability, type PaletteCommand } from "@/store/paletteCommands";
+import {
+  AVAILABLE,
+  type CommandAvailability,
+  type PaletteCommand,
+  unavailableBecause,
+} from "@/store/paletteCommands";
 import { settingCommand } from "@/store/paletteSettings";
 
 import type { InboxEntry } from "./InboxPage";
 
 export const INBOX_FILTER_SETTING_LABEL = "Inbox filter";
+/** Why an interrupted run's actions wait, as its buttons do while a resume sends. */
+export const RESUME_SENDING_REASON = "Wait for the resume to send.";
 
 export type InboxCardActionKind = "open" | "mark-read";
 
@@ -38,6 +46,8 @@ export interface InboxCardAction {
 export interface InboxCardContext {
   /** The automation page exists, so a failure opens it rather than the list. */
   taskDetailsEnabled: boolean;
+  /** This interruption's Resume is on its way. */
+  resumeSending: (item: InterruptedRunItem) => boolean;
 }
 
 const ICONS: Record<InboxCardActionKind, LucideIcon> = {
@@ -45,8 +55,13 @@ const ICONS: Record<InboxCardActionKind, LucideIcon> = {
   "mark-read": CheckIcon,
 };
 
-function actionId(kind: InboxCardActionKind, entry: InboxEntry, target: string): string {
-  return `inbox-${kind}:${JSON.stringify([entry.key, target])}`;
+function actionId(
+  kind: InboxCardActionKind,
+  entry: InboxEntry,
+  target: string,
+  version: number | null = null,
+): string {
+  return `inbox-${kind}:${JSON.stringify([entry.key, target, version])}`;
 }
 
 /** The card's ⌘K actions, as its buttons offer them; suggestions offer none here. */
@@ -73,6 +88,32 @@ export function inboxCardActions(entry: InboxEntry, context: InboxCardContext): 
           label: `Mark failed ${name} as read`,
           keywords: ["inbox", "automation", "failed", "read", item.taskName],
           availability: AVAILABLE,
+          entry,
+        },
+      ];
+    }
+    case "interrupted": {
+      const sessionId = entry.item.row.id;
+      const title = conversationDisplayLabel(entry.item.row);
+      return [
+        {
+          id: actionId("open", entry, sessionId, entry.item.interruptedAt),
+          kind: "open",
+          label: `Open interrupted “${title}”`,
+          keywords: ["inbox", "interrupted", "disconnected", "resume", "session", title],
+          availability: AVAILABLE,
+          href: `/c/${sessionId}`,
+          entry,
+        },
+        {
+          id: actionId("mark-read", entry, sessionId, entry.item.interruptedAt),
+          kind: "mark-read",
+          label: `Dismiss interrupted “${title}”`,
+          keywords: ["inbox", "interrupted", "disconnected", "dismiss", "read", title],
+          // As on the card: a failed send hands the run back.
+          availability: context.resumeSending(entry.item)
+            ? unavailableBecause(RESUME_SENDING_REASON)
+            : AVAILABLE,
           entry,
         },
       ];
@@ -118,6 +159,8 @@ export interface InboxPaletteHandlers {
   chooseFilter: (filter: InboxFilter) => void;
   navigate: (href: string) => void;
   markAutomationRead: (runId: string) => void;
+  /** The interrupted run's Dismiss. */
+  dismissInterruptedRun: (item: InterruptedRunItem) => void;
 }
 
 /** Run `action` as the card's button does. */
@@ -128,6 +171,7 @@ export function runInboxCardAction(action: InboxCardAction, handlers: InboxPalet
     return;
   }
   if (entry.kind === "automation") handlers.markAutomationRead(entry.item.runId);
+  else if (entry.kind === "interrupted") handlers.dismissInterruptedRun(entry.item);
 }
 
 export interface InboxPaletteState extends InboxCardContext {

@@ -7,7 +7,7 @@ Unavailable link totals are null, distinct from a known count of zero.
 from __future__ import annotations
 
 import logging
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
@@ -16,7 +16,15 @@ from omnigent.db.utils import now_epoch
 from omnigent.entities import Conversation, ResolvedAccess
 from omnigent.factory.access import FactoryAccess, FactoryCaller
 from omnigent.factory.asks import needs_human, open_ask
+from omnigent.factory.assignees import identity_assignee
+from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.runtime import FactoryRuntime
+from omnigent.factory.stages import project_stages
+from omnigent.factory.stall import (
+    genuine_activity,
+    stall_rules,
+    stall_watched,
+)
 from omnigent.factory.ticket_store import CARD_AGENTS_TOTAL_MAX, CARD_SESSIONS_MAX, parse_id
 from omnigent.server.auth import LEVEL_READ, RESERVED_USER_PUBLIC, effective_admin
 from omnigent.server.permissions import project_session_levels, resolved_allows
@@ -138,6 +146,8 @@ def _agent(
         "session_id": session_id,
         "name": None,
         "identity_id": None,
+        # Hidden from the caller, as distinct from a readable session that has no name.
+        "redacted": True,
         "state": "unknown",
         "last_update": None,
         "raised_ask": False,
@@ -154,6 +164,7 @@ def _agent(
         **row,
         "name": names.get(session_id) or session.title,
         "identity_id": roles.get(session_id),
+        "redacted": False,
         "state": state,
         "last_update": session.updated_at,
         "raised_ask": raised_ask,
@@ -195,7 +206,7 @@ def _named_sessions(
         if session.parent_conversation_id is None
         and parse_id(session.project_id) == parse_id(caller.project.id)
     ]
-    readable = _readable(access, caller.user_id, eligible)
+    readable = _readable(access, caller.principal_id, eligible)
     if not readable:
         return _NamedSessions(sessions, readable)
     names: dict[str, str] = {}
@@ -236,7 +247,7 @@ def name_linked_sessions(
     access: FactoryAccess,
     page: dict[str, Any],
 ) -> dict[str, Any]:
-    """Add the card's name and role id to each link the caller can read; others get null."""
+    """Add the card's name and role id to each link; ones the caller can't read are redacted."""
     rows = page["data"]
     named = (
         _named_sessions(factory, caller, access, [row["session_id"] for row in rows])
@@ -250,7 +261,99 @@ def name_linked_sessions(
             named.names.get(session_id) or named.sessions[session_id].title if readable else None
         )
         row["identity_id"] = named.roles.get(session_id) if readable else None
+        row["redacted"] = not readable
     return page
+
+
+def _stored_labels(labels: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    """The labels as stored, where a role's assignee is ``identity:<id>`` not its name."""
+    return [
+        {**label, "value": identity_assignee(label["identity_id"])}
+        if label.get("key") == "assignee" and label.get("identity_id")
+        else label
+        for label in labels
+    ]
+
+
+# Sessions in these states may still be working, or the card can't tell that they aren't.
+_WORKING_OR_UNKNOWN = frozenset({"running", "waiting", "waiting for approval", "unknown"})
+
+
+def _stall_claimable(
+    ticket_id: str,
+    agents: list[dict[str, Any]] | None,
+    totals: Mapping[str, int] | None,
+    links: Mapping[str, list[str]],
+    sessions: Mapping[str, Conversation],
+) -> bool:
+    """Whether the card may claim a stall: every linked session is in view and not working.
+
+    The agent sample holds only the newest links, so a ticket with more links than that
+    can't be checked and makes no claim.
+    """
+    if totals is None or totals.get(ticket_id, 0) > len(links.get(ticket_id, [])):
+        return False
+    # A failed turn reads as "error" even while the session's background work still runs.
+    if any(
+        sessions[session_id].background_work_running
+        for session_id in links.get(ticket_id, [])
+        if session_id in sessions
+    ):
+        return False
+    return not any(agent["state"] in _WORKING_OR_UNKNOWN for agent in agents or [])
+
+
+def _stall_clocks(
+    factory: FactoryRuntime,
+    caller: FactoryCaller,
+    rows: Sequence[dict[str, Any]],
+    link_totals: Mapping[str, int] | None,
+) -> dict[str, dict[str, int]]:
+    """Each card's stall clock, decided by the board scanner's rules and activity signal.
+
+    A fixed number of batched reads per page: the roles when a card is role-assigned,
+    and one activity read for the cards the scanner would watch.
+    """
+    if link_totals is None:
+        return {}
+    settings = caller.project.config
+    rules = stall_rules(settings, project_stages(factory_settings(settings)).stages)
+    watched = [row for row in rows if row["stage_id"] in rules.watched]
+    labels_of = {row["id"]: _stored_labels(row["labels"]) for row in watched}
+    if not rules.enabled or not watched:
+        return {}
+    # The page already read its roles: a shown assignee names its role unless it was removed.
+    roles = {
+        label["identity_id"]: label["value"]
+        for row in watched
+        for label in row["labels"]
+        if label.get("key") == "assignee" and label.get("identity_id") and not label.get("removed")
+    }
+    candidates = [
+        row
+        for row in watched
+        if stall_watched(
+            labels_of[row["id"]],
+            row["stage_id"],
+            rules.watched,
+            roles,
+            linked=link_totals.get(row["id"], 0) > 0,
+        )
+    ]
+    if not candidates:
+        return {}
+    activity = factory.tickets.scan_ticket_activity(
+        caller.project.id, [row["id"] for row in candidates]
+    )
+    clocks: dict[str, dict[str, int]] = {}
+    for row in candidates:
+        genuine = genuine_activity(activity.get(row["id"], []))
+        if genuine is not None:
+            clocks[row["id"]] = {
+                "idle_since": genuine.created_at,
+                "after_s": int(rules.minutes_for(row["stage_id"]) * 60),
+            }
+    return clocks
 
 
 def enrich_ticket_page(
@@ -277,6 +380,11 @@ def enrich_ticket_page(
         named = _named_sessions(factory, caller, access, _candidates(links))
     except Exception as exc:  # noqa: BLE001 -- Wrappers can carry private cipher diagnostics.
         _logger.warning("Could not read ticket card agent status (%s)", type(exc).__name__)
+    try:
+        stalls = _stall_clocks(factory, caller, rows, totals)
+    except Exception as exc:  # noqa: BLE001 -- Wrappers can carry private cipher diagnostics.
+        _logger.warning("Could not read ticket card stall clocks (%s)", type(exc).__name__)
+        stalls = {}
     for row in rows:
         ask = open_ask(
             row["labels"],
@@ -285,10 +393,8 @@ def enrich_ticket_page(
             owner=caller.project.user_id,
         )
         row["ask"] = ask.view() if ask is not None else None
-        row["card_status"] = {
-            "observed_at": now,
-            "wait": _wait(row, row["ask"]),
-            "agents": [
+        agents = (
+            [
                 _agent(
                     session_id,
                     named.sessions,
@@ -301,12 +407,20 @@ def enrich_ticket_page(
                 for session_id in links[row["id"]]
             ]
             if row["id"] in links
-            else None,
+            else None
+        )
+        row["card_status"] = {
+            "observed_at": now,
+            "wait": _wait(row, row["ask"]),
+            "agents": agents,
             "agents_total": min(totals.get(row["id"], 0), CARD_AGENTS_TOTAL_MAX)
             if totals is not None
             else None,
             "agents_total_capped": totals.get(row["id"], 0) > CARD_AGENTS_TOTAL_MAX
             if totals is not None
+            else None,
+            "stall": stalls.get(row["id"])
+            if _stall_claimable(row["id"], agents, totals, links, named.sessions)
             else None,
         }
     return page
