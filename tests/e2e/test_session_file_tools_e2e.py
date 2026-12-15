@@ -372,6 +372,8 @@ def test_native_cli_uploads_a_workspace_file_through_the_omnigent_relay(
         "CODEX_HOME": str(tmp_path / "codex-config"),
         "OMNIGENT_CODEX_NATIVE_STATE_DIR": str(tmp_path / "codex-state"),
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+        # Keep the MCP bridge startup trace and Codex stderr in the failure logs.
+        "OMNIGENT_HARNESS_STDERR_ENABLED": "1",
         "OMNIGENT_SKIP_ONBOARD": "1",
         "OMNIGENT_NO_UPDATE_CHECK": "1",
         "OMNIGENT_SKIP_WEB_UI": "true",
