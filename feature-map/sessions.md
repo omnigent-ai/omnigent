@@ -296,10 +296,10 @@ the header menu), and each place is a separate entry point.
   default. The owner can also enable or disable the board in Project settings
   (`web/src/shell/NewProjectButton.test.tsx`,
   `web/src/projectHome/FactoryTeamDialog.test.tsx`).
-  For every automatic review project, Project settings shows **Reviewer setup**
-  with the configured reviewers or **No reviewer set**. When one is missing, it
-  offers **Choose an existing role**; selecting one writes immediately through
-  the existing reviewer setting.
+  For every automatic review project, **Rules → Agent teams → Routing** starts
+  with **Reviewer setup**: the configured reviewers or **No reviewer set**. When
+  one is missing, it offers the owner **Choose an existing role**; selecting one
+  writes immediately through the existing reviewer setting.
   While a review project has no reviewer, the owner, who alone sets reviewers,
   sees a dot on the rail's **Team** tab (on phones, on the header's ⋯ menu and
   its **Team** item). For that, Board opening reads the project's roles, for the
