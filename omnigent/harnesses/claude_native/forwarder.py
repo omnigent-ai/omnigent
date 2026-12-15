@@ -9,6 +9,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import tempfile
 import threading
 import time
@@ -17,6 +18,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from stat import S_ISDIR, S_ISREG
 from typing import NotRequired, TypedDict
+from urllib.parse import unquote
 
 import httpx
 
@@ -267,6 +269,12 @@ _SUPERVISOR_HEALTHY_UPTIME_S = 60.0
 # this delay and logs its traceback once per streak, then at most this often.
 _LOOP_FAILURE_MAX_BACKOFF_S = 30.0
 _LOOP_FAILURE_LOG_INTERVAL_S = 300.0
+# A deleted session answers its own event posts with a 404 carrying one of these messages.
+_SESSION_GONE_MESSAGES = ("Session not found", "Conversation not found")
+_SESSION_EVENTS_PATH = re.compile(r"/v1/sessions/([^/]+)/events$")
+# The forwarder stops once its session has answered "not found" for this long with no
+# post accepted in between, so one stray 404 can't end forwarding for a live session.
+_SESSION_GONE_CONFIRM_S = 1.0
 
 # Claude Code hook event names → Omnigent session-status values
 # published on the per-conversation SSE stream. Unmapped events emit
@@ -1124,6 +1132,10 @@ class _ForwardDedupeState:
     # Session already logged as moved off this runner, so the notice is not
     # repeated for every item dropped afterwards.
     session_not_bound_logged_for: str | None = None
+    # Failed posts of ``observed_model`` in a row, and the monotonic time before which
+    # it isn't posted again.
+    model_failures: int = 0
+    model_retry_at: float = 0.0
     # The cost a cold resume seeded into this Claude process, read from the
     # bridge dir once (see ``_resume_adjusted_status_cost``).
     resume_cost_baseline: ResumeCostBaseline | None = None
@@ -1518,6 +1530,66 @@ async def _forward_claude_diagnostics(
                 raise
 
 
+class _SessionGoneWatch:
+    """
+    Notice when the server says a forwarded session no longer exists.
+
+    Installed as a response hook on the forwarder's client, so every event post counts,
+    whichever kind of event it carries. A session is gone once its event posts have
+    answered 404 "not found" for :data:`_SESSION_GONE_CONFIRM_S` with none accepted in
+    between.
+    """
+
+    def __init__(self, *, clock: Callable[[], float] = time.monotonic) -> None:
+        """
+        Start with no session seen as deleted.
+
+        :param clock: Monotonic clock in seconds; tests substitute a fake one.
+        """
+        self._clock = clock
+        self._first_not_found_at: dict[str, float] = {}
+        self._gone: set[str] = set()
+
+    async def on_response(self, response: httpx.Response) -> None:
+        """
+        Record what one response says about its session.
+
+        :param response: A response to any request the client sent.
+        """
+        request = response.request
+        if request.method != "POST":
+            return
+        match = _SESSION_EVENTS_PATH.search(request.url.path)
+        if match is None:
+            return
+        session_id = unquote(match.group(1))
+        if response.is_success:
+            self._first_not_found_at.pop(session_id, None)
+            return
+        if response.status_code != 404:
+            return
+        await response.aread()
+        try:
+            error = response.json().get("error")
+        except (ValueError, AttributeError):
+            return
+        message = error.get("message") if isinstance(error, dict) else None
+        if not isinstance(message, str) or not message.startswith(_SESSION_GONE_MESSAGES):
+            return
+        now = self._clock()
+        first = self._first_not_found_at.setdefault(session_id, now)
+        if now - first >= _SESSION_GONE_CONFIRM_S:
+            self._gone.add(session_id)
+
+    def is_gone(self, session_id: str) -> bool:
+        """
+        Return whether *session_id* was found deleted.
+
+        :param session_id: Omnigent session id, e.g. ``"conv_abc123"``.
+        """
+        return session_id in self._gone
+
+
 async def forward_claude_transcript_to_session(
     *,
     base_url: str,
@@ -1565,7 +1637,8 @@ async def forward_claude_transcript_to_session(
         auth. Required for long-lived remote sessions — Databricks
         OAuth tokens expire after ~1 hour and a static header captured
         at startup would stop authenticating mid-session.
-    :returns: Never normally returns; cancel the task to stop it.
+    :returns: Only once the server says the session was deleted; otherwise cancel the
+        task to stop it.
     """
     state = _read_forward_state(bridge_dir)
     hook_state: HookForwardState | None = None
@@ -1638,6 +1711,10 @@ async def forward_claude_transcript_to_session(
             event_dispatcher=event_dispatcher,
         ) as subagent_client,
     ):
+        # Post-only hook on the parent client: child sessions' posts never stop it.
+        session_gone = _SessionGoneWatch()
+        client.event_hooks["response"].append(session_gone.on_response)
+        current_session_id = session_id
         loop_failures = 0
         loop_failure_logged_at = 0.0
         forward_task = asyncio.current_task()
@@ -2011,6 +2088,17 @@ async def forward_claude_transcript_to_session(
                         extra={"session_id": session_id},
                     )
                 loop_failures = 0
+            if session_gone.is_gone(current_session_id):
+                # Nothing more can be delivered, so the forwarder stops instead of
+                # posting to the deleted session until the runner idles out.
+                _logger.warning(
+                    "Omnigent session was deleted; stopping its Claude transcript "
+                    "forwarder; session=%s",
+                    current_session_id,
+                    extra={"session_id": current_session_id},
+                )
+                await _cancel_subagent_forward_task(subagent_task)
+                return
             try:
                 await asyncio.sleep(_loop_retry_delay_s(poll_interval_s, loop_failures))
             except asyncio.CancelledError:
@@ -3998,7 +4086,8 @@ async def supervise_forwarder(
     :param auth: Optional httpx Auth that mints a fresh bearer token
         per request, e.g. ``_server_auth(profile)``. Forwarded verbatim
         to :func:`forward_claude_transcript_to_session`.
-    :returns: Never normally returns; cancel the task to stop it.
+    :returns: Only once the forwarder stops because the session was deleted;
+        otherwise cancel the task to stop it.
     """
     backoff_s = _SUPERVISOR_INITIAL_BACKOFF_S
     while True:
@@ -4018,14 +4107,8 @@ async def supervise_forwarder(
                 start_at_offset=start_at_offset,
                 event_dispatcher=event_dispatcher,
             )
-            # The forwarder loop is ``while True`` and is not expected
-            # to return normally. Treat any normal return as a crash
-            # and restart.
-            _logger.warning(
-                "Claude transcript forwarder returned unexpectedly; restarting; session=%s",
-                session_id,
-                extra={"session_id": session_id},
-            )
+            # The forwarder returns only when its session was deleted.
+            return
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 — supervisor restarts on any Exception
@@ -7615,8 +7698,10 @@ async def _post_model_change_if_new(
     of spawn; the server dedupes by equality, so a steady model costs one
     POST total. Both callers pass the same ``dedupe`` so whichever
     observes a change first posts it and the other no-ops. Best-effort: a
-    failed POST leaves ``posted_model`` behind ``observed_model`` so the
-    next poll retries.
+    failed POST leaves ``posted_model`` behind ``observed_model`` so a later
+    poll retries it, after a growing, jittered backoff. A permanent 4xx is
+    given up after :data:`_HTTP_POST_MAX_PERMANENT_FAILURES` attempts, as for
+    transcript items.
 
     :param client: Omnigent HTTP client.
     :param session_id: Omnigent session/conversation id.
@@ -7637,6 +7722,8 @@ async def _post_model_change_if_new(
         return
     if rate_limit_gate is not None and rate_limit_gate.remaining_s() > 0:
         return
+    if time.monotonic() < dedupe.model_retry_at:
+        return
     try:
         await _post_external_model_change(
             client,
@@ -7644,17 +7731,53 @@ async def _post_model_change_if_new(
             model=dedupe.observed_model,
         )
         dedupe.posted_model = dedupe.observed_model
+        dedupe.model_failures = 0
+        dedupe.model_retry_at = 0.0
         _note_confirmed_delivery()
         if rate_limit_gate is not None:
             rate_limit_gate.reset()
     except httpx.HTTPError as exc:
         _note_forwarding_interrupted()
         _record_rate_limit(rate_limit_gate, exc)
-        # Leave posted_model behind observed_model so the next poll retries.
+        response = exc.response if isinstance(exc, httpx.HTTPStatusError) else None
+        if rate_limit_gate is not None and response is not None and response.status_code == 429:
+            # The session's shared gate holds the change back until the limit lifts.
+            _logger.warning(
+                "Model change to Omnigent session=%s was rate limited; it posts once "
+                "the limit lifts",
+                session_id,
+                extra={"session_id": session_id},
+            )
+            return
+        dedupe.model_failures += 1
+        permanent = _is_permanent_http_error(exc)
+        if permanent and dedupe.model_failures >= _HTTP_POST_MAX_PERMANENT_FAILURES:
+            _logger.error(
+                "Dropping model change to Omnigent session=%s after %s permanent HTTP "
+                "failures; model=%s http_status=%s",
+                session_id,
+                dedupe.model_failures,
+                dedupe.observed_model,
+                _http_status_for_log(exc),
+                extra={"session_id": session_id},
+            )
+            dedupe.posted_model = dedupe.observed_model
+            dedupe.model_failures = 0
+            return
+        exponent = min(dedupe.model_failures - 1, _HTTP_POST_RETRY_MAX_BACKOFF_EXPONENT)
+        backoff_s = min(_HTTP_POST_RETRY_BASE_DELAY_S * 2**exponent, _HTTP_POST_RETRY_MAX_DELAY_S)
+        delay_s = retry_wait_seconds(response, backoff=backoff_s)
+        dedupe.model_retry_at = time.monotonic() + delay_s
+        # Leave posted_model behind observed_model so a later poll retries.
         _logger.warning(
             "Failed to mirror model change to Omnigent session=%s; model pill / "
-            "cost-budget gate may lag until the next poll",
+            "cost-budget gate may lag until it lands; attempt=%s permanent=%s "
+            "next_retry_s=%.3f http_status=%s",
             session_id,
+            dedupe.model_failures,
+            permanent,
+            delay_s,
+            _http_status_for_log(exc),
             exc_info=True,
             extra={"session_id": session_id},
         )
