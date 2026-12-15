@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import stat
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -683,3 +684,141 @@ def test_invalid_marker_cannot_select_other_files(
     assert health["diagnostic_marker_present"] is True
     if kind == "malformed":
         assert health["diagnostic_read_error_kind"] == "JSONDecodeError"
+
+
+_CUT_BUDGET_ROW = "403 Budget…"
+_FULL_BUDGET_ERROR = (
+    '403 Budget "example-budget" has reached its limit. '
+    "To continue, contact an admin to increase the budget."
+)
+_PROMPT_AT = 1_800_000_000.0
+
+
+def _api_error_line(
+    attempt: int, error: str, *, status: int = 403, at: float = _PROMPT_AT + 5
+) -> str:
+    timestamp = datetime.fromtimestamp(at, UTC).isoformat(timespec="milliseconds")
+    timestamp = timestamp.replace("+00:00", "Z")
+    return f"{timestamp} [ERROR] API error (attempt {attempt}/11): {status} {error}\n"
+
+
+@pytest.fixture
+def now(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    clock = [_PROMPT_AT + 10]
+    monkeypatch.setattr(diagnostics.time, "time", lambda: clock[0])
+    return clock
+
+
+def _lookup(follower: diagnostics.ClaudeDebugLogFollower, **overrides: Any) -> str | None:
+    kwargs: dict[str, Any] = {
+        "status": 403,
+        "attempt": 3,
+        "shown": _CUT_BUDGET_ROW,
+        "logged_after": _PROMPT_AT,
+    }
+    kwargs.update(overrides)
+    return follower.rejected_api_error(**kwargs)
+
+
+def test_rejected_api_error_returns_the_logged_text_of_the_same_attempt_once(
+    capture_file: Path, now: list[float]
+) -> None:
+    """A cut row takes its own attempt's logged error, which then cannot serve a later row."""
+    capture_file.write_text(
+        _api_error_line(2, '403 Budget "older-budget" has reached its limit.')
+        + _api_error_line(3, _FULL_BUDGET_ERROR)
+    )
+    follower = diagnostics.ClaudeDebugLogFollower(capture_file.parent)
+    follower.poll("conv_test")
+
+    assert _lookup(follower) == _FULL_BUDGET_ERROR
+    assert _lookup(follower) is None
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        pytest.param({"attempt": 2}, id="older-attempt"),
+        pytest.param({"status": 401, "shown": "401 Inval…"}, id="other-status"),
+        pytest.param({"shown": "403 Source IP…"}, id="other-error"),
+        pytest.param({"shown": "403 Budget exhausted"}, id="row-not-cut"),
+        pytest.param({"shown": "…"}, id="nothing-shown"),
+        pytest.param({"logged_after": _PROMPT_AT + 6}, id="previous-turn"),
+    ],
+)
+def test_rejected_api_error_keeps_the_pane_text_for_a_mismatched_row(
+    capture_file: Path, now: list[float], overrides: dict[str, Any]
+) -> None:
+    """Only this turn's logged error of the row's attempt, status and prefix replaces it."""
+    capture_file.write_text(_api_error_line(3, _FULL_BUDGET_ERROR))
+    follower = diagnostics.ClaudeDebugLogFollower(capture_file.parent)
+    follower.poll("conv_test")
+
+    assert _lookup(follower, **overrides) is None
+
+
+def test_rejected_api_error_ignores_a_stale_record(capture_file: Path, now: list[float]) -> None:
+    """A record logged long before the row, e.g. read from a backlog, is not used."""
+    capture_file.write_text(_api_error_line(3, _FULL_BUDGET_ERROR))
+    follower = diagnostics.ClaudeDebugLogFollower(capture_file.parent)
+    follower.poll("conv_test")
+    now[0] += 61.0
+
+    assert _lookup(follower) is None
+
+
+def test_rejected_api_error_ignores_a_record_stamped_in_the_future(
+    capture_file: Path, now: list[float]
+) -> None:
+    """A record dated ahead of this clock cannot be tied to the current turn."""
+    capture_file.write_text(_api_error_line(3, _FULL_BUDGET_ERROR, at=now[0] + 30))
+    follower = diagnostics.ClaudeDebugLogFollower(capture_file.parent)
+    follower.poll("conv_test")
+
+    assert _lookup(follower) is None
+
+
+def test_rejected_api_error_forgets_records_of_a_previous_launch(
+    capture_file: Path, bridge_dir: Path, now: list[float]
+) -> None:
+    """A relaunch's row is never filled in from the previous launch's file."""
+    capture_file.write_text(_api_error_line(3, _FULL_BUDGET_ERROR))
+    follower = diagnostics.ClaudeDebugLogFollower(bridge_dir)
+    follower.poll("conv_test")
+    diagnostics.augment_claude_debug_args([], bridge_dir)
+    follower.poll("conv_test")
+
+    assert _lookup(follower) is None
+
+
+def test_rejected_api_error_without_a_readable_file_returns_none(
+    capture_file: Path, monkeypatch: pytest.MonkeyPatch, now: list[float]
+) -> None:
+    """A missing or unreadable file leaves the pane text in place without raising."""
+    capture_file.unlink()
+    follower = diagnostics.ClaudeDebugLogFollower(capture_file.parent)
+    follower.poll("conv_test")
+    assert _lookup(follower) is None
+
+    def unreadable(*_args: object, **_kwargs: object) -> None:
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(diagnostics, "_open_directory", unreadable)
+    follower.poll("conv_test")
+    assert follower.health_snapshot()["diagnostic_capture_state"] == "read_error"
+    assert _lookup(follower) is None
+
+
+def test_rejected_api_error_is_redacted_and_bounded(capture_file: Path, now: list[float]) -> None:
+    """Credentials in the provider's text are redacted and very long text is cut."""
+    error = "403 Budget refused; api_key=sk-example-secret-value " + "x" * 5000
+    capture_file.write_text(_api_error_line(3, error))
+    follower = diagnostics.ClaudeDebugLogFollower(capture_file.parent)
+    follower.poll("conv_test")
+
+    full = _lookup(follower)
+    assert full is not None
+    assert full.startswith("403 Budget refused")
+    assert "sk-example-secret-value" not in full
+    assert len(full) <= 2001
+    assert full.endswith("…")

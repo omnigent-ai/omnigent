@@ -11,6 +11,7 @@ import stat
 import time
 import uuid
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import cast
 
@@ -18,6 +19,7 @@ from omnigent.debug_logging import debug_event
 from omnigent.harnesses.diagnostics import (
     DIAGNOSTIC_TAIL_BYTES,
     bounded_diagnostic_tail,
+    sanitize_diagnostic_text,
 )
 from omnigent.native.failure_telemetry import FailureContext, normalize_failure_context
 from omnigent.process_logging import harness_stderr_capture_enabled
@@ -28,6 +30,18 @@ _MAX_RECORD_BYTES = 1024 * 1024
 _CLOSE_READS = 4
 _MARKER_BYTES = 4096
 _LAUNCH_ID = re.compile(r"[0-9a-f]{32}\Z")
+# Claude Code logs each failed request attempt in full, while its pane row is cut
+# to the terminal width, e.g. ``... [ERROR] API error (attempt 3/11): 403 403 Budget ...``.
+_API_ERROR_RECORD = re.compile(
+    r"^(?P<logged_at>\S+) \[ERROR\] API error \(attempt (?P<attempt>\d+)/\d+\): "
+    r"(?P<status>[1-5]\d\d) (?P<error>\S.*)$"
+)
+_MAX_API_ERROR_CHARS = 2000
+# A row shows the attempt Claude just logged; an older record is another turn's,
+# and one stamped ahead of this clock cannot be placed in a turn at all.
+_API_ERROR_MAX_AGE_S = 60.0
+_API_ERROR_MAX_CLOCK_SKEW_S = 2.0
+_PANE_CUT_MARKER = "…"
 _logger = logging.getLogger(__name__)
 
 
@@ -35,6 +49,20 @@ _logger = logging.getLogger(__name__)
 class _Capture:
     filename: str
     launch_id: str
+
+
+def _is_recent(logged_at: float) -> bool:
+    age = time.time() - logged_at
+    return -_API_ERROR_MAX_CLOCK_SKEW_S <= age <= _API_ERROR_MAX_AGE_S
+
+
+@dataclass(frozen=True)
+class _ApiErrorRecord:
+    launch_id: str
+    attempt: int
+    status: int
+    error: str
+    logged_at: float
 
 
 def _open_directory(path: Path) -> int:
@@ -147,6 +175,7 @@ class ClaudeDebugLogFollower:
         self._lines_omitted = 0
         self._bytes_omitted = 0
         self._truncated = False
+        self._latest_api_error: _ApiErrorRecord | None = None
         self._health: FailureContext = {
             "diagnostic_capture_enabled": True,
             "diagnostic_capture_state": "not_polled",
@@ -214,6 +243,7 @@ class ClaudeDebugLogFollower:
                 self._last_read_offset = None
                 self._lines_omitted = self._bytes_omitted = 0
                 self._truncated = False
+                self._latest_api_error = None
                 # Count the known predecessor only on attachment to this launch;
                 # later rotations are handled through the already-open inode.
                 if capture is not None:
@@ -357,6 +387,62 @@ class ClaudeDebugLogFollower:
             ),
         )
 
+    def _note_api_error(self, records: list[str]) -> None:
+        if self._capture is None:
+            return
+        for record in reversed(records):
+            match = _API_ERROR_RECORD.match(record.rstrip())
+            if match is None:
+                continue
+            try:
+                logged_at = datetime.fromisoformat(match["logged_at"]).timestamp()
+            except ValueError:
+                continue
+            self._latest_api_error = _ApiErrorRecord(
+                launch_id=self._capture.launch_id,
+                attempt=int(match["attempt"]),
+                status=int(match["status"]),
+                error=match["error"][: _MAX_API_ERROR_CHARS + 1],
+                logged_at=logged_at,
+            )
+            return
+
+    def rejected_api_error(
+        self, *, status: int, attempt: int, shown: str, logged_after: float
+    ) -> str | None:
+        """
+        Return Claude's full text for a retry row the pane cut, from this launch's log.
+
+        A returned record is consumed, so it never describes a later row.
+
+        :param status: HTTP status the row shows, e.g. ``403``.
+        :param attempt: Attempt the row shows, e.g. ``3``.
+        :param shown: The row's error text, e.g. ``"403 Budget…"``.
+        :param logged_after: Unix time the turn's prompt was submitted; earlier
+            records belong to another turn.
+        :returns: The redacted full error of that same attempt, or ``None`` when the
+            row is not cut or the newest logged attempt does not match it.
+        """
+        record = self._latest_api_error
+        if (
+            self._capture is None
+            or record is None
+            or record.launch_id != self._capture.launch_id
+            or (record.status, record.attempt) != (status, attempt)
+            or record.logged_at < logged_after
+            or not _is_recent(record.logged_at)
+            or not shown.endswith(_PANE_CUT_MARKER)
+        ):
+            return None
+        prefix = shown.removesuffix(_PANE_CUT_MARKER).rstrip()
+        if not prefix or not record.error.startswith(prefix):
+            return None
+        self._latest_api_error = None
+        error = sanitize_diagnostic_text(record.error)
+        if len(record.error) > _MAX_API_ERROR_CHARS or len(error) > _MAX_API_ERROR_CHARS:
+            error = error[:_MAX_API_ERROR_CHARS].rstrip() + _PANE_CUT_MARKER
+        return error
+
     def poll(self, session_id: str) -> None:
         """Export newly completed records without blocking on a pipe or unbounded input."""
         if self._closed or not harness_stderr_capture_enabled():
@@ -365,6 +451,7 @@ class ClaudeDebugLogFollower:
         try:
             raw, previous, predecessor_bytes = self._read()
             records, omitted_lines, omitted_bytes = self._feed(raw)
+            self._note_api_error([*previous, *records])
             self._emit(
                 session_id, [*previous, *records], omitted_lines, omitted_bytes + predecessor_bytes
             )

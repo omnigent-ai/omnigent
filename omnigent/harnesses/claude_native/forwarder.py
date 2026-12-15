@@ -1115,6 +1115,8 @@ class _ForwardDedupeState:
     posted_btw_keys: dict[str, None] = field(default_factory=dict)
     # Hook cursor of the latest parent prompt; it identifies a turn before any output.
     prompt_submit_cursor: int | None = None
+    # When that prompt's hook was recorded (Unix time), or None when unknown.
+    prompt_submitted_at: float | None = None
     # The visible API retry already reported as failed / interrupted, and its prompt;
     # they clear once the retry row leaves the pane or a newer prompt is submitted.
     api_retry_reported: bool = False
@@ -1462,18 +1464,34 @@ async def _forward_progress_timeout(
         response_hooks.remove(_response_received)
 
 
+@dataclass(frozen=True)
+class _ClaudeDiagnostics:
+    """
+    Read access to the followed Claude diagnostic file.
+
+    :param health: Latest metadata-only follower snapshot.
+    :param rejected_api_error: Full logged text for a cut rejected-retry row, or ``None``.
+    """
+
+    health: Callable[[], FailureContext]
+    rejected_api_error: Callable[[ApiRetry, float], str | None]
+
+
 @contextlib.asynccontextmanager
 async def _forward_claude_diagnostics(
     bridge_dir: Path,
     session_id: str,
     poll_interval_s: float,
-) -> AsyncIterator[Callable[[], FailureContext]]:
+) -> AsyncIterator[_ClaudeDiagnostics]:
     """Follow diagnostics independently of transcript discovery and HTTP progress."""
     if not harness_stderr_capture_enabled():
-        yield lambda: {
-            "diagnostic_capture_enabled": False,
-            "diagnostic_capture_state": "disabled",
-        }
+        yield _ClaudeDiagnostics(
+            health=lambda: {
+                "diagnostic_capture_enabled": False,
+                "diagnostic_capture_state": "disabled",
+            },
+            rejected_api_error=lambda _retry, _logged_after: None,
+        )
         return
 
     follower = ClaudeDebugLogFollower(bridge_dir)
@@ -1492,6 +1510,22 @@ async def _forward_claude_diagnostics(
         with follower_lock:
             operation(active_session_id())
 
+    def rejected_api_error(retry: ApiRetry, logged_after: float) -> str | None:
+        if retry.status is None:
+            return None
+        try:
+            with follower_lock:
+                # Read records logged since the last background poll; reads stay bounded.
+                follower.poll(active_session_id())
+                return follower.rejected_api_error(
+                    status=retry.status,
+                    attempt=retry.attempt,
+                    shown=retry.error,
+                    logged_after=logged_after,
+                )
+        except Exception:  # noqa: BLE001 — the pane text still reports the failure
+            return None
+
     async def poll() -> None:
         try:
             while not stop.is_set():
@@ -1504,7 +1538,9 @@ async def _forward_claude_diagnostics(
 
     task = asyncio.create_task(poll(), name=f"claude-diagnostics-{session_id}")
     try:
-        yield follower.health_snapshot
+        yield _ClaudeDiagnostics(
+            health=follower.health_snapshot, rejected_api_error=rejected_api_error
+        )
     finally:
         stop.set()
         # Let an in-flight thread finish before closing its descriptor. A second
@@ -1622,7 +1658,7 @@ async def forward_claude_transcript_to_session(
     from omnigent.cli_auth import open_server_client
 
     async with (
-        _forward_claude_diagnostics(bridge_dir, session_id, poll_interval_s) as diagnostic_health,
+        _forward_claude_diagnostics(bridge_dir, session_id, poll_interval_s) as diagnostics,
         open_server_client(
             base_url,
             headers=headers,
@@ -1830,7 +1866,7 @@ async def forward_claude_transcript_to_session(
                             task_statuses=task_statuses,
                             task_order=task_order,
                             response_id=state.current_response_id if state is not None else None,
-                            diagnostic_health=diagnostic_health,
+                            diagnostic_health=diagnostics.health,
                             hooks_cutoff_byte_offset=None,
                         )
                     elif transcript_path is not None:
@@ -1897,7 +1933,7 @@ async def forward_claude_transcript_to_session(
                             # above, so ``state.current_response_id`` is the active
                             # turn's id.
                             response_id=state.current_response_id,
-                            diagnostic_health=diagnostic_health,
+                            diagnostic_health=diagnostics.health,
                             hooks_cutoff_byte_offset=hooks_cutoff_byte_offset,
                         )
                         # Deferred ``/compact``-refusal dismissal: runs AFTER
@@ -1973,6 +2009,7 @@ async def forward_claude_transcript_to_session(
                             bridge_dir=bridge_dir,
                             dedupe=dedupe,
                             response_id=state.current_response_id,
+                            rejected_api_error=diagnostics.rejected_api_error,
                         )
             except asyncio.CancelledError:
                 await _cancel_subagent_forward_task(subagent_task)
@@ -5017,6 +5054,7 @@ async def _forward_available_status_events(
                 record, parent_claude_session_ids=parent_claude_session_ids
             ):
                 dedupe.prompt_submit_cursor = record.event_cursor
+                dedupe.prompt_submitted_at = record.recorded_at
                 with contextlib.suppress(Exception):
                     # This proves Claude saw a submit; later hooks can still block the turn.
                     _logger.info(
@@ -7118,6 +7156,7 @@ async def _forward_pane_signals(
     bridge_dir: Path,
     dedupe: _ForwardDedupeState,
     response_id: str | None = None,
+    rejected_api_error: Callable[[ApiRetry, float], str | None] | None = None,
 ) -> None:
     """
     Share one throttled Claude pane capture across the pane-signal relays.
@@ -7135,6 +7174,7 @@ async def _forward_pane_signals(
     :param bridge_dir: Native Claude bridge directory.
     :param dedupe: Shared per-session dedupe state; mutated in place.
     :param response_id: Active turn's response id, or ``None`` when unknown.
+    :param rejected_api_error: Looks up the full text of a cut rejected-retry row.
     """
     now = time.monotonic()
     if now < dedupe.pane_next_read:
@@ -7158,6 +7198,7 @@ async def _forward_pane_signals(
             observed_hooks=observed_hooks,
             response_id=response_id,
             dedupe=dedupe,
+            rejected_api_error=rejected_api_error,
         )
 
 
@@ -7170,6 +7211,7 @@ async def _stop_rejected_api_retry(
     observed_hooks: HookForwardState,
     response_id: str | None,
     dedupe: _ForwardDedupeState,
+    rejected_api_error: Callable[[ApiRetry, float], str | None] | None = None,
 ) -> None:
     """
     Fail the turn and interrupt Claude Code while it retries a rejected request.
@@ -7188,6 +7230,7 @@ async def _stop_rejected_api_retry(
     :param observed_hooks: Durable hook checkpoint observed before the pane capture.
     :param response_id: Active turn's response id, or ``None`` when unknown.
     :param dedupe: Shared per-session dedupe state; mutated in place.
+    :param rejected_api_error: Looks up Claude's logged text when the row is cut.
     """
     # A prompt sent soon after an interrupt can retry before any capture shows no row.
     if retry is None or dedupe.api_retry_prompt_cursor != dedupe.prompt_submit_cursor:
@@ -7209,8 +7252,14 @@ async def _stop_rejected_api_retry(
             observed_hooks=dedupe.api_retry_observed_hooks,
         ):
             return
+        full_error = (
+            await asyncio.to_thread(rejected_api_error, retry, dedupe.prompt_submitted_at)
+            if rejected_api_error is not None and dedupe.prompt_submitted_at is not None
+            else None
+        )
+        error = full_error or retry.error
         detail = _display_text(
-            f"API Error: {retry.error}\n\nOmnigent stopped Claude Code from retrying this "
+            f"API Error: {error}\n\nOmnigent stopped Claude Code from retrying this "
             f"rejected request (attempt {retry.attempt} of {retry.max_retries}).",
             is_api_error=True,
         )
@@ -7230,7 +7279,10 @@ async def _stop_rejected_api_retry(
                     "detail_source": "pane_retry_status",
                     "failure_decision": "session_failed",
                     "http_status": retry.status,
-                    "native_error_message": retry.error,
+                    "native_error_message": error,
+                    "inference_detail_source": (
+                        "claude_debug_log" if full_error else "pane_retry_row"
+                    ),
                     "runner_version": VERSION,
                 },
             )
