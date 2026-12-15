@@ -403,7 +403,6 @@ def _evict_stale_locked(conversation_id: str, now: float) -> None:
     """
     entries = _pending.get(conversation_id)
     if entries is None:
-        _cap_drops.pop(conversation_id, None)
         return
     stale = [
         pid
@@ -413,8 +412,20 @@ def _evict_stale_locked(conversation_id: str, now: float) -> None:
     for pid in stale:
         entries.pop(pid, None)
     if not entries:
-        _pending.pop(conversation_id, None)
-        _cap_drops.pop(conversation_id, None)
+        _forget_queue_locked(conversation_id)
+
+
+def _forget_queue_locked(conversation_id: str) -> None:
+    """
+    Remove a session's queue key and its drop count together.
+
+    Caller must hold :data:`_lock`. Every path that empties a session's queue
+    calls this, so the count never outlives the queue it describes.
+
+    :param conversation_id: Conversation/session id whose queue is empty.
+    """
+    _pending.pop(conversation_id, None)
+    _cap_drops.pop(conversation_id, None)
 
 
 def make_pending_id(conversation_id: str, stable_id: str | None = None) -> str:
@@ -794,7 +805,7 @@ def resolve(
             return None
         entries.pop(pending_id, None)
         if not entries:
-            _pending.pop(conversation_id, None)
+            _forget_queue_locked(conversation_id)
         return _drained_input(entry) if entry is not None else None
 
 
@@ -852,7 +863,7 @@ def resolve_oldest(conversation_id: str, *, hold: bool = False) -> DrainedInput 
         else:
             entries.pop(oldest_id)
             if not entries:
-                _pending.pop(conversation_id, None)
+                _forget_queue_locked(conversation_id)
         return _drained_input(entry)
 
 
@@ -989,7 +1000,7 @@ def release(conversation_id: str, drained: DrainedInput) -> None:
             return
         entries.pop(drained.pending_id, None)
         if not entries:
-            _pending.pop(conversation_id, None)
+            _forget_queue_locked(conversation_id)
 
 
 def resolve_matching_text(
@@ -1114,7 +1125,7 @@ def resolve_matching_text(
             else:
                 entries.pop(pending_id, None)
         if not entries:
-            _pending.pop(conversation_id, None)
+            _forget_queue_locked(conversation_id)
         # An entry a positional drain may have settled, or that the person
         # cancelled with Stop, is drained without an undelivered record.
         lost: list[DrainedInput] = []

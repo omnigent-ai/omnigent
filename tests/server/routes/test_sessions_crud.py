@@ -690,17 +690,21 @@ async def test_get_session_reports_and_logs_input_dropped_past_the_cap(
             for i in range(cap + 1)
         ]
         resp = await client.get(f"/v1/sessions/{session_id}")
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["dropped_pending_inputs"] == 1
+        assert len(body["pending_inputs"]) == cap
+        warnings = [record for record in caplog.records if record.levelno == logging.WARNING]
+        assert len(warnings) == 1, caplog.text
+        assert pending_ids[0] in warnings[0].getMessage()
+        assert session_id in warnings[0].getMessage()
+        assert "secret" not in caplog.text
+        # Draining the queue through a resolve path clears the count without another access.
+        while pending_inputs.resolve_oldest(session_id) is not None:
+            pass
+        assert pending_inputs.dropped_count(session_id) == 0
     finally:
         pending_inputs.reset_for_tests()
-    assert resp.status_code == 200, resp.text
-    body = resp.json()
-    assert body["dropped_pending_inputs"] == 1
-    assert len(body["pending_inputs"]) == cap
-    warnings = [record for record in caplog.records if record.levelno == logging.WARNING]
-    assert len(warnings) == 1, caplog.text
-    assert pending_ids[0] in warnings[0].getMessage()
-    assert session_id in warnings[0].getMessage()
-    assert "secret" not in caplog.text
 
 
 _OWNER = {"X-Forwarded-Email": "owner@example.test"}
