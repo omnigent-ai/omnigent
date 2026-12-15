@@ -38,6 +38,9 @@ _logger = logging.getLogger(__name__)
 # (workspace_id, session_id) or (workspace_id, host_id); ids are unique per workspace.
 _Scope = tuple[int, str]
 
+# Queued-input launches running at once per (workspace, host); the rest wait for a slot.
+HOST_RESUME_CONCURRENCY = 4
+
 
 def record_turn(
     store: ConversationStore,
@@ -204,6 +207,8 @@ class HostSessionRecoverer:
         self._retirement_tasks: set[asyncio.Task[None]] = set()
         # Queued-input deliveries by (workspace, session), owned by (workspace, host).
         self._delivery_tasks: dict[_Scope, tuple[_Scope, asyncio.Task[None]]] = {}
+        # Launch slots per (workspace, host); they exist only while that host has deliveries.
+        self._delivery_slots: dict[_Scope, asyncio.Semaphore] = {}
         self._validate_prompt(recovery_prompt)
         for config in sandbox_config.configs if sandbox_config is not None else ():
             settings = (config.host_config or {}).get("host", {})
@@ -563,6 +568,10 @@ class HostSessionRecoverer:
     def _delivery_done(self, key: _Scope, task: asyncio.Task[None]) -> None:
         if (entry := self._delivery_tasks.get(key)) is not None and entry[1] is task:
             del self._delivery_tasks[key]
+            owner = entry[0]
+            # The host's last delivery drops its slots; its next delivery recreates them.
+            if not any(other == owner for other, _ in self._delivery_tasks.values()):
+                self._delivery_slots.pop(owner, None)
         if not task.cancelled() and (error := task.exception()) is not None:
             _logger.error("Queued input delivery failed for %s", key[1], exc_info=error)
 
@@ -582,8 +591,9 @@ class HostSessionRecoverer:
         """Deliver saved input through the send path once its host is back.
 
         Each session delivers in its own task, so a slow launch neither holds the pass
-        nor the other sessions. A refused launch fails the input there, so later passes
-        skip it. A submitted head waits for its receipt and is never sent again.
+        nor the other sessions. A host runs at most HOST_RESUME_CONCURRENCY of them at
+        once; the rest wait for a slot. A refused launch fails the input there, so later
+        passes skip it. A submitted head waits for its receipt and is never sent again.
         """
         startup = self.startup_inputs
         if startup is None or self.app is None or conv.labels.get(STARTUP_LABEL) == "cancelled":
@@ -601,11 +611,25 @@ class HostSessionRecoverer:
             return
         if conv.runner_id in live_runners or runner_seen_is_fresh(conv.runner_last_seen):
             return
+        owner = (connection.workspace_id, connection.host_id)
+        slots = self._delivery_slots.setdefault(owner, asyncio.Semaphore(HOST_RESUME_CONCURRENCY))
         task = asyncio.create_task(
-            startup._deliver(self.app, conv.id, head), name=f"host-recovery-deliver-{conv.id}"
+            self._deliver_in_slot(slots, startup, conv.id, head),
+            name=f"host-recovery-deliver-{conv.id}",
         )
-        self._delivery_tasks[key] = ((connection.workspace_id, connection.host_id), task)
+        self._delivery_tasks[key] = (owner, task)
         task.add_done_callback(lambda done: self._delivery_done(key, done))
+
+    async def _deliver_in_slot(
+        self,
+        slots: asyncio.Semaphore,
+        startup: ManagedStartupInputs,
+        session_id: str,
+        item: ConversationItem,
+    ) -> None:
+        # A waiting delivery holds no launch and has delivered nothing; cancellation drops it.
+        async with slots:
+            await startup._deliver(self.app, session_id, item)
 
     async def _continue(
         self, connection: HostConnection, conv: Conversation, attempt: SessionRecovery

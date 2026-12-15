@@ -23,7 +23,11 @@ from omnigent.host.frames import (
     decode_host_frame,
 )
 from omnigent.runner.identity import token_bound_runner_id
-from omnigent.server.host_session_recovery import HostSessionRecoverer, record_turn
+from omnigent.server.host_session_recovery import (
+    HOST_RESUME_CONCURRENCY,
+    HostSessionRecoverer,
+    record_turn,
+)
 from omnigent.server.managed_hosts import ManagedSandboxConfig, ManagedSandboxDeployment
 from omnigent.server.routes._sessions.helpers import _launch_runner_on_host_impl
 from omnigent.server.startup_inputs import ManagedStartupInputs
@@ -1240,21 +1244,27 @@ async def test_refused_launch_fails_the_queued_input_and_is_not_retried(recovery
 
 
 @pytest.mark.asyncio
-async def test_queued_sessions_resume_in_parallel_and_are_each_sent_once(recovery: Any) -> None:
-    # Slow launches: the pass returns with every session launching, and a later pass skips them.
+async def test_queued_sessions_resume_up_to_the_host_cap_and_are_each_sent_once(
+    recovery: Any,
+) -> None:
+    # Slow launches: the pass returns, only the host cap launches while the gate is closed,
+    # and a later pass skips every session that is delivering or waiting for a slot.
     gate = asyncio.Event()
     queue_input(recovery.store, recovery.conv.id)
-    session_ids = [recovery.conv.id, *(add_session_with_queued_input(recovery) for _ in range(2))]
+    session_ids = [recovery.conv.id, *(add_session_with_queued_input(recovery) for _ in range(5))]
     restarted = restart_after_outage(recovery, launch_gate=gate)
     try:
         await asyncio.wait_for(restarted.service.recover(recovery.connection, []), timeout=5)
-        await wait_until(lambda: sorted(restarted.launches) == sorted(session_ids))
+        await wait_until(lambda: len(restarted.launches) >= HOST_RESUME_CONCURRENCY)
+        # The gate holds every launch frame unanswered, so frames sent are launches in flight.
+        await asyncio.sleep(0.2)
+        assert restarted.launches[HOST_RESUME_CONCURRENCY:] == []
         await asyncio.wait_for(restarted.service.recover(recovery.connection, []), timeout=5)
-        assert len(restarted.launches) == len(session_ids)
+        assert restarted.launches[HOST_RESUME_CONCURRENCY:] == []
         gate.set()
         await recover_and_settle(restarted, recovery.connection)
         assert restarted.submitted == [QUEUED_TEXT] * len(session_ids)
-        assert len(restarted.launches) == len(session_ids)
+        assert sorted(restarted.launches) == sorted(session_ids)
         assert all(recovery.store.list_pending_inputs(sid) == [] for sid in session_ids)
     finally:
         gate.set()
