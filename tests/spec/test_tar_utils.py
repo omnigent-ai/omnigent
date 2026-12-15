@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import gzip
 import io
+import random
 import tarfile
 from pathlib import Path
 
@@ -36,6 +38,38 @@ def test_extract_valid_tarball(tmp_path: Path, dest: Path) -> None:
     assert result == dest
     assert (dest / "config.yaml").exists()
     assert yaml.safe_load((dest / "config.yaml").read_text())["name"] == "test"
+
+
+@pytest.mark.parametrize("damage", ["truncated-gzip-body", "corrupt-member-header", "early-eof"])
+def test_extract_wraps_archive_body_errors(tmp_path: Path, dest: Path, damage: str) -> None:
+    tar_path = _create_tar(
+        tmp_path,
+        {"config.yaml": b"spec_version: 1", "payload.bin": random.Random(0).randbytes(200_000)},
+    )
+    compressed = tar_path.read_bytes()
+    if damage == "truncated-gzip-body":
+        damaged = compressed[: len(compressed) // 2]
+        expected_cause = EOFError
+    else:
+        raw = bytearray(gzip.decompress(compressed))
+        if damage == "corrupt-member-header":
+            # A bad header after GNU metadata raises during member iteration.
+            extended_header = tarfile.TarInfo("././@LongLink")
+            extended_header.type = tarfile.GNUTYPE_LONGNAME
+            raw[1024] ^= 0xFF
+            damaged = bytes(raw[:1024]) + extended_header.tobuf() + bytes(raw[1024:])
+        else:
+            damaged = bytes(raw[: 1536 + 10])
+        expected_cause = tarfile.ReadError
+    tar_path.write_bytes(damaged)
+    # Opening succeeds; the failure happens during iteration or extraction.
+    with tarfile.open(tar_path, "r:*") as archive:
+        assert archive.next().name == "config.yaml"
+
+    with pytest.raises(ExtractionError, match=r"bundle\.tar\.gz") as caught:
+        extract_safe(tar_path, dest)
+    assert isinstance(caught.value.__cause__, expected_cause)
+    assert "spec_version" not in str(caught.value)
 
 
 def test_extract_nested_files(tmp_path: Path, dest: Path) -> None:
