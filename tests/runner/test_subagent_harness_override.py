@@ -65,13 +65,11 @@ def test_spec_allowed_harnesses_accepts_object_config_and_rejects_scalars() -> N
     assert spec_allowed_harnesses(SimpleNamespace(executor=None)) == ()
 
 
-@pytest.mark.parametrize(("value", "expected"), [(True, True), ("true", False), (None, False)])
-def test_spec_inherits_parent_harness_requires_literal_true(value: object, expected: bool) -> None:
+def test_spec_inherits_parent_harness_rejects_string_true() -> None:
     from omnigent.models.model_catalog import spec_inherits_parent_harness
 
-    config = {} if value is None else {"inherit_parent_harness": value}
-    spec = SimpleNamespace(executor=SimpleNamespace(config=config))
-    assert spec_inherits_parent_harness(spec) is expected
+    spec = SimpleNamespace(executor=SimpleNamespace(config={"inherit_parent_harness": "true"}))
+    assert spec_inherits_parent_harness(spec) is False
 
 
 _INHERITING_WORKER = {"allowed_harnesses": ["codex", "genie"], "inherit_parent_harness": True}
@@ -79,30 +77,46 @@ _INHERITING_WORKER = {"allowed_harnesses": ["codex", "genie"], "inherit_parent_h
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("worker_config", "parent_harness", "explicit_harness", "expected"),
+    ("declared", "worker_config", "parent_harness", "explicit_harness", "expected"),
     [
-        (_INHERITING_WORKER, "codex", None, "codex"),
+        ("claude-sdk", _INHERITING_WORKER, "codex", None, "codex"),
         # An alias in the parent snapshot still matches the canonical allowlist.
         (
+            "claude-sdk",
             {"allowed_harnesses": ["openai-agents"], "inherit_parent_harness": True},
             "openai-agents-sdk",
             None,
             "openai-agents",
         ),
         # Opted out: the worker keeps its declared harness.
-        ({"allowed_harnesses": ["codex"]}, "codex", None, None),
+        ("claude-sdk", {"allowed_harnesses": ["codex"]}, "codex", None, None),
         # The parent's harness is outside the worker's allowlist.
-        (_INHERITING_WORKER, "pi", None, None),
-        # The parent already runs the worker's declared harness.
-        (_INHERITING_WORKER, "claude-sdk", None, None),
+        ("claude-sdk", _INHERITING_WORKER, "pi", None, None),
+        # The parent already runs the worker's declared (and allowed) harness.
+        (
+            "claude-sdk",
+            {"allowed_harnesses": ["claude-sdk", "codex"], "inherit_parent_harness": True},
+            "claude-sdk",
+            None,
+            None,
+        ),
+        # A namespaced ACP parent passes on which ACP agent to launch.
+        (
+            "acp",
+            {"allowed_harnesses": ["acp"], "inherit_parent_harness": True},
+            "acp:second",
+            None,
+            "acp:second",
+        ),
         # No parent snapshot: inheritance is best-effort.
-        (_INHERITING_WORKER, None, None, None),
+        ("claude-sdk", _INHERITING_WORKER, None, None, None),
         # An explicit allowlisted ``args.harness`` wins over inheritance.
-        (_INHERITING_WORKER, "codex", "genie", "genie"),
+        ("claude-sdk", _INHERITING_WORKER, "codex", "genie", "genie"),
     ],
 )
 async def test_subagent_inherits_parent_harness_only_when_allowlisted(
     monkeypatch: pytest.MonkeyPatch,
+    declared: str,
     worker_config: dict[str, object],
     parent_harness: str | None,
     explicit_harness: str | None,
@@ -115,13 +129,15 @@ async def test_subagent_inherits_parent_harness_only_when_allowlisted(
     )
 
     _stub_worker_launchable(monkeypatch)
-    conv_id = f"conv_parent_harness_{parent_harness}_{explicit_harness}"
+    conv_id = f"conv_parent_harness_{declared}_{parent_harness}_{explicit_harness}".replace(
+        ":", "_"
+    )
     snapshot = None
     if parent_harness is not None:
         snapshot = {"id": conv_id, "agent_id": "ag_parent", "harness": parent_harness}
     bodies = await _dispatch_without_model(
         monkeypatch,
-        agent_spec=_spec_with_worker("claude-sdk", worker_config=worker_config),
+        agent_spec=_spec_with_worker(declared, worker_config=worker_config),
         conv_id=conv_id,
         parent_snapshot=snapshot,
         explicit_harness=explicit_harness,

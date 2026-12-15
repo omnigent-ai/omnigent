@@ -2132,8 +2132,9 @@ def _inherited_parent_harness(
     :param sub_agent_name: Name of the sub-agent being dispatched.
     :param agent_spec: Parent agent's spec.
     :param parent_snapshot: The parent session's snapshot, or ``None``.
-    :returns: The canonical harness to create the child on, or ``None`` to
-        keep the sub-agent's declared harness.
+    :returns: The harness selection to create the child on, e.g. ``"codex"``
+        or a namespaced ``"acp:goose"``, or ``None`` to keep the sub-agent's
+        declared harness.
     """
     from omnigent.models.model_catalog import spec_inherits_parent_harness
     from omnigent.spec._omnigent_compat import OMNIGENT_HARNESSES
@@ -2145,8 +2146,10 @@ def _inherited_parent_harness(
     if not isinstance(raw_parent, str) or not raw_parent:
         return None
     parent_harness = canonicalize_harness(raw_parent) or raw_parent
+    # A namespaced ACP selection names which configured ACP agent to launch.
+    selection = raw_parent if raw_parent.startswith("acp:") else parent_harness
     declared = _subagent_harness(sub_agent_name, agent_spec)
-    if declared is not None and (canonicalize_harness(declared) or declared) == parent_harness:
+    if declared is not None and (canonicalize_harness(declared) or declared) == selection:
         return None
     if parent_harness not in OMNIGENT_HARNESSES:
         return None
@@ -2159,7 +2162,7 @@ def _inherited_parent_harness(
             extra={"session_id": runner_primary_session_id()},
         )
         return None
-    return parent_harness
+    return selection
 
 
 async def _inherited_parent_model(
@@ -3167,7 +3170,7 @@ async def _execute_subagent_tool(
             )
             if inherited_harness is not None:
                 harness_override_canonical = inherited_harness
-                child_harness = inherited_harness
+                child_harness = canonicalize_harness(inherited_harness) or inherited_harness
         # Fail loud at dispatch when the child's harness needs a CLI binary
         # that isn't on PATH. Otherwise a missing CLI surfaces only as a lazy
         # first-turn failure (e.g. the pi harness raises ImportError, which the

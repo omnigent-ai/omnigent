@@ -248,6 +248,25 @@ async def test_config_patch_preserves_effective_stored_description(client, agent
     assert agent_store.get(agent.id) == before
 
 
+async def test_installed_agent_lists_allowed_harnesses(client) -> None:
+    config = (
+        b"spec_version: 1\nname: notes\nprompt: hi\n"
+        b"executor:\n  config:\n    harness: claude-sdk\n"
+        b"    allowed_harnesses: [codex, openai-agents-sdk]\n"
+    )
+    installed = await client.post(
+        "/v1/agents",
+        headers=ALICE,
+        files={
+            "bundle": ("agent.tar.gz", bundle_files({"config.yaml": config}), "application/gzip")
+        },
+    )
+    assert installed.status_code == 200, installed.text
+    assert installed.json()["allowed_harnesses"] == ["codex", "openai-agents"]
+    [row] = (await _mine(client, ALICE))["data"]
+    assert row["allowed_harnesses"] == ["codex", "openai-agents"]
+
+
 async def test_config_read_reports_unsupported_format_and_missing_bundle(
     client, agent_store, artifact_store
 ) -> None:

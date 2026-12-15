@@ -358,6 +358,31 @@ async def test_child_of_different_parent_harness_skips(
 
 
 @pytest.mark.asyncio
+async def test_child_inheriting_parent_harness_also_inherits_its_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A worker declared on pi that inherits the parent's Claude SDK takes its model too."""
+    _stub_worker_launchable(monkeypatch)
+    bodies = await _dispatch_without_model(
+        monkeypatch,
+        agent_spec=_spec_with_worker(
+            "pi",
+            worker_config={"allowed_harnesses": ["claude-sdk"], "inherit_parent_harness": True},
+        ),
+        conv_id="conv_parent_inherited_harness_model",
+        parent_snapshot={
+            "id": "conv_parent_inherited_harness_model",
+            "agent_id": "ag_parent",
+            "harness": "claude-sdk",
+            "model_override": "databricks-claude-sonnet-4-6",
+            "llm_model": None,
+        },
+    )
+    assert bodies[0]["harness_override"] == "claude-sdk"
+    assert bodies[0]["model_override"] == "databricks-claude-sonnet-4-6"
+
+
+@pytest.mark.asyncio
 async def test_multi_model_child_of_different_multi_parent_skips(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

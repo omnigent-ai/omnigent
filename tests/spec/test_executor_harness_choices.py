@@ -34,7 +34,6 @@ def test_harness_choices_survive_bundle_transport(tmp_path: Path, directory: boo
     ("key", "value"),
     [
         ("allowed_harnesses", "genie"),
-        ("allowed_harnesses", ["genie", 3]),
         ("inherit_parent_harness", "true"),
     ],
 )

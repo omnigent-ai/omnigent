@@ -761,6 +761,10 @@ and opens the composer with its prompt`).
   Pi, Devin), and permission mode before the session exists. Ctrl+Shift+M also
   opens the agent/model picker here. Genie is under **Other…** and shows no
   model list; like the other Agent SDK harnesses, it has no effort choice here.
+- Open **Other…**, click **Edit** on your own agent whose spec sets
+  `executor.config.allowed_harnesses`, and open **Agent SDK**. Only the declared
+  harness and the listed ones the picker supports appear. A remembered pick
+  the list no longer allows launches the declared harness instead.
 - Press Ctrl+Alt+M or Ctrl+Alt+E to cycle models or effort before launch.
   The menu previews the choice briefly while focus stays in the message box.
 - With a managed sandbox selected and no connected host, the model picker lists

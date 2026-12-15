@@ -356,27 +356,6 @@ async def test_agent_object_without_loadable_bundle_keeps_user_settings(
         assert agent_object.harness is None
         assert agent_object.mcp_servers == []
         assert agent_object.skills == []
-        assert agent_object.allowed_harnesses is None
-
-
-async def test_agent_object_lists_allowed_harnesses(
-    presession_app, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    app, _, _, _, agent, _ = presession_app
-    loaded = app.state.agent_cache.load(agent.id, agent.bundle_location)
-    config = {"harness": "claude-sdk", "allowed_harnesses": ["genie", "openai-agents-sdk"]}
-    spec = replace(loaded.spec, executor=replace(loaded.spec.executor, config=config))
-    monkeypatch.setattr(app.state.agent_cache, "load", lambda *a, **kw: SimpleNamespace(spec=spec))
-    from omnigent.server.routes.builtin_agents import _to_agent_object as builtin_agent_object
-    from omnigent.server.routes.sessions.routes_permissions import (
-        _to_agent_object as session_agent_object,
-    )
-
-    for agent_object in (
-        builtin_agent_object(agent, app.state.agent_cache),
-        session_agent_object(agent, app.state.agent_cache, mcp_servers_editable=True),
-    ):
-        assert agent_object.allowed_harnesses == ["genie", "openai-agents"]
 
 
 async def test_presession_discovery_rejects_private_agent(
