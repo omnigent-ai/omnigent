@@ -767,10 +767,10 @@ jobs:
           and a dropped connection without making an outage worse. The canonical
           helpers are `omnigent/util/http_retry.py` and `omnigent/server_rejection.py`
           for Python, and the ones named in `dev/lint/lint_web_transient_retry.py`
-          for the web. The `server-call-retry` and `web-transient-retry` lints
-          already block a server call that bypasses them; don't re-flag a call a
-          lint reports or one that carries a lint opt-out with a reason. These
-          judgment cases are blocking:
+          for the web. The `web-transient-retry` lint, and the `server-call-retry`
+          lint where `dev/lint/` has it, block a server call that bypasses them;
+          don't re-flag a call a lint reports or one that carries a lint opt-out
+          with a reason. These judgment cases are blocking:
           1. a hand-rolled retry, poll or reconnect loop around a server call,
              socket or stream that has no overall time or attempt budget, ignores
              the server's Retry-After (or a close reason's retry hint), or resets
@@ -783,8 +783,10 @@ jobs:
              administrator ban (the 403 that `server_rejection` recognizes), which
              is terminal.
           Cite the loop or call, the missing budget, Retry-After, backoff or key,
-          and suggest the helper that already does it (`wait_out_rate_limits`,
-          `retry_wait_seconds`, `send_waiting_out_rate_limits`, or the web helper).
+          and suggest the fix: for a missing budget, an explicit deadline or
+          attempt cap, `wait_out_rate_limits(budget_s=...)` or
+          `send_waiting_out_rate_limits`; for timing, `retry_wait_seconds`; for the
+          web, its helper.
           Server-side code, tests, and probes or startup checks meant to fail fast
           are out of scope; a fixed delay without jitter is non-blocking.
 
