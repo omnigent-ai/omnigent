@@ -40,6 +40,7 @@ pytest tests/integration/ --integration --profile <name> --llm-api-key $KEY \
 | `test_multi_turn.py` | Three-turn context retention across dispatches |
 | `test_client_tools.py` | Tunneled client-tool results thread into the next turn's context |
 | `test_sharing.py` | An EDIT collaborator's turn sees the owner's context and completes |
+| `test_shell_description_eval.py` | Real-model eval: a risky `sys_os_shell` call states its purpose in `description` (skipped in mock mode) |
 
 One journey per file on purpose: `--dist=loadscope` groups by module,
 so separate files parallelize across xdist workers (each worker gets

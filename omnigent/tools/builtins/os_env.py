@@ -133,9 +133,11 @@ _OS_SHELL_SCHEMA: dict[str, Any] = {
         "description": {
             "type": "string",
             "description": (
-                "Optional short statement of what the command is for, e.g. "
-                "'Push the fix branch for review'. Shown to the user if the "
-                "command needs approval; it does not change what runs."
+                "Short statement of what the command is for, e.g. 'Delete the "
+                "stale build output'. Set it whenever the command deletes, "
+                "overwrites, or publishes anything (rm, git push, a deploy); "
+                "the user reads it when the command needs approval. It does "
+                "not change what runs."
             ),
         },
     },

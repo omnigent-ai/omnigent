@@ -71,7 +71,10 @@ class _RecordingShellEnvironment:
 def test_shell_schema_offers_optional_description() -> None:
     parameters = SysOsShellTool.get_schema()["function"]["parameters"]
 
-    assert parameters["properties"]["description"]["type"] == "string"
+    description = parameters["properties"]["description"]
+    assert description["type"] == "string"
+    # Models fill an optional field when told when it matters.
+    assert "whenever the command deletes, overwrites, or publishes" in description["description"]
     assert parameters["required"] == ["command"]
 
 
