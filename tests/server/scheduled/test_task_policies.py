@@ -15,6 +15,7 @@ from omnigent.server.scheduled import task_policies
 from omnigent.server.scheduled.task_policies import (
     TaskPoliciesNotSet,
     TaskPolicyConflict,
+    keep_task_policies_on_session,
     launch_policies,
     resolve_launch_tree,
     set_launched_session_policies,
@@ -286,6 +287,65 @@ def test_a_launch_gets_the_policies_of_the_automation_that_keeps_them_on_its_roo
     # A deleted automation's session still hands its policies on.
     tasks.update(task.id, state="deleted")
     assert found(_GUARDED_RUN_LABELS) == guarded
+
+
+async def test_a_refused_takeover_leaves_the_session_and_its_launches_with_the_first_automation(
+    db_uri: str, conversations: SqlAlchemyConversationStore, store: _CountingStore
+) -> None:
+    tasks = SqlAlchemyScheduledTaskStore(db_uri)
+    first = _task(tasks, _TASK_ID, _BLOCK_POLICY)
+    # The same name with nothing blocked: weaker than what the session enforces.
+    weaker = ScheduledTaskPolicy("no_deploy", _BLOCK, {"blocked": []})
+    second = _task(tasks, "f" * 32, weaker)
+    session_id = conversations.create_conversation().id
+    stores = (conversations, store)
+
+    def label() -> str | None:
+        session = conversations.get_conversation(session_id)
+        assert session is not None
+        return session.labels.get(SCHEDULED_TASK_POLICIES_LABEL_KEY)
+
+    await keep_task_policies_on_session(
+        *stores, first.id, first.policies, session_id, held_by=None
+    )
+    enforced = _saved(store, session_id)
+    assert label() == first.id
+
+    # The first automation's policy holds the name, so the second's is refused.
+    with pytest.raises(TaskPolicyConflict):
+        await keep_task_policies_on_session(
+            *stores, second.id, second.policies, session_id, held_by=first.id
+        )
+    assert label() == first.id
+    assert _saved(store, session_id) == enforced
+
+    # A session launched now is given what its launcher enforces, not what was refused.
+    launcher = conversations.get_conversation(session_id)
+    assert launcher is not None
+    tree = resolve_launch_tree(
+        launcher, conversation_store=conversations, scheduled_task_store=tasks
+    )
+    launched = conversations.create_conversation().id
+    await set_launched_session_policies(
+        tree, launched, enabled=True, conversation_store=conversations, policy_store=store
+    )
+    assert [
+        (policy.name, policy.factory_params) for policy in store.list_for_session(launched)
+    ] == [("no_deploy", {"blocked": ["deploy"]})]
+
+    # A caller whose read of the label is out of date takes nothing over.
+    with pytest.raises(TaskPoliciesNotSet):
+        await keep_task_policies_on_session(
+            *stores, second.id, (_ASK_POLICY,), session_id, held_by=None
+        )
+    assert label() == first.id
+    assert _saved(store, session_id) == enforced
+    # Policies under other names are added, and then the label follows them.
+    await keep_task_policies_on_session(
+        *stores, second.id, (_ASK_POLICY,), session_id, held_by=first.id
+    )
+    assert label() == second.id
+    assert set(_saved(store, session_id)) == {"no_deploy", "ask"}
 
 
 class _NeverRead:

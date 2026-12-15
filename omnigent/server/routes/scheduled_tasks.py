@@ -143,8 +143,7 @@ from omnigent.server.scheduled.session_triggers import (
 )
 from omnigent.server.scheduled.task_policies import (
     COST_BUDGET_POLICY_NAME,
-    release_policies_label,
-    sync_task_policies,
+    keep_task_policies_on_session,
 )
 from omnigent.server.scheduled.telemetry import log_task_created
 from omnigent.server.scheduled.workflow_automations import (
@@ -1448,19 +1447,21 @@ def create_scheduled_tasks_router(
     ) -> None:
         assert policy_store is not None
         try:
+            held_by = None
+            if policies:
+                session = await asyncio.to_thread(
+                    conversation_store.get_conversation,
+                    session_id,
+                    label_keys=(SCHEDULED_TASK_POLICIES_LABEL_KEY,),
+                )
+                if session is None:
+                    return
+                held_by = session.labels.get(SCHEDULED_TASK_POLICIES_LABEL_KEY)
             # The label goes on first and comes off last, and only while it is still this
             # task's, so the task's next run retries a change that failed part way.
-            if policies:
-                await asyncio.to_thread(
-                    conversation_store.set_labels,
-                    session_id,
-                    {SCHEDULED_TASK_POLICIES_LABEL_KEY: task_id},
-                )
-            await sync_task_policies(policy_store, task_id, policies, session_id)
-            if not policies:
-                await asyncio.to_thread(
-                    release_policies_label, conversation_store, session_id, task_id
-                )
+            await keep_task_policies_on_session(
+                conversation_store, policy_store, task_id, policies, session_id, held_by=held_by
+            )
         except Exception:
             _logger.warning(
                 "scheduled task %s: could not update its policies on session %s",
