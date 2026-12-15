@@ -25,7 +25,12 @@ from omnigent.harnesses.antigravity_native.bridge import (
     write_bridge_state,
 )
 from omnigent.inner.antigravity_native_executor import AntigravityNativeExecutor
-from omnigent.inner.executor import ExecutorError, ExecutorEvent, TurnComplete
+from omnigent.inner.executor import (
+    ExecutorError,
+    ExecutorEvent,
+    InjectionDeliveryAmbiguous,
+    TurnComplete,
+)
 from omnigent.inner.native_attachments import attachment_cache_dir
 
 _CONVERSATION_ID = "90468e33-38c3-4e48-ae9f-03c843196227"
@@ -423,11 +428,21 @@ def test_enqueue_session_message_empty_returns_false(
 def test_enqueue_session_message_inject_failure_returns_false(
     tmp_path: Path, injected: dict[str, object]
 ) -> None:
-    """A failed TUI inject during enqueue returns False."""
+    """A steer agy never got returns False, so the runner sends its copy later."""
     _seed_state(tmp_path)
-    injected["raise"] = RuntimeError("boom")
+    injected["raise"] = AgyMessageNotSentError("agy is asking whether to trust /work/repo")
     result = asyncio.run(_executor(tmp_path).enqueue_session_message("main", "steer"))
     assert result is False
+
+
+def test_enqueue_session_message_failure_after_submit_is_not_resent(
+    tmp_path: Path, injected: dict[str, object]
+) -> None:
+    """agy may already hold a steer that failed after its submit key, so it is not resent."""
+    _seed_state(tmp_path)
+    injected["raise"] = RuntimeError("agy did not accept the submitted message")
+    with pytest.raises(InjectionDeliveryAmbiguous, match="did not accept the submitted message"):
+        asyncio.run(_executor(tmp_path).enqueue_session_message("main", "steer"))
 
 
 # ---------------------------------------------------------------------------
