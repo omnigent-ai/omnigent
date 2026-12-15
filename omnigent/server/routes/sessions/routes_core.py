@@ -894,6 +894,9 @@ class _SessionBatchReads:
     comments_fingerprints: dict[str, CommentsFingerprint]
     pull_request_summaries: dict[str, SessionSummary]
     project_levels: dict[str, int] = dataclasses.field(default_factory=dict)
+    # Resolved after the read scope closes: a harness lookup may fetch a bundle.
+    agent_names_by_id: dict[str, str] = dataclasses.field(default_factory=dict)
+    harnesses_by_id: dict[str, str | None] = dataclasses.field(default_factory=dict)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -3727,13 +3730,20 @@ def register_core_routes(
                             pull_request_summaries=_pull_request_summaries_sync(conv_ids),
                         )
                     )
-                return _SessionPageReads(
-                    page=page,
-                    page_boundary=page_boundary,
-                    family_info=family_info,
-                    user_is_admin=user_is_admin,
-                    batches=batches,
+            # Harness resolution may load agent bundles, so it runs after the
+            # scope closes, still in this worker hop.
+            for index, batch in enumerate(batches):
+                names, harnesses = _session_agent_metadata(batch.conversations, batch.agents_by_id)
+                batches[index] = dataclasses.replace(
+                    batch, agent_names_by_id=names, harnesses_by_id=harnesses
                 )
+            return _SessionPageReads(
+                page=page,
+                page_boundary=page_boundary,
+                family_info=family_info,
+                user_is_admin=user_is_admin,
+                batches=batches,
+            )
 
         reads = await asyncio.to_thread(_read_page)
         page = reads.page
@@ -3746,10 +3756,6 @@ def register_core_routes(
             perms_by_conv = batch.perms_by_conv
             child_ids_by_parent = batch.child_ids_by_parent
             comments_fingerprints = batch.comments_fingerprints
-            # Harness resolution may load agent bundles, so it runs after the scope closes.
-            agent_names_by_id, harnesses_by_id = await asyncio.to_thread(
-                _session_agent_metadata, list_batch, batch.agents_by_id
-            )
             # In-memory lookup — no I/O, so batching avoids re-acquiring
             # the index's lock per row but otherwise has no DB cost.
             pending_counts, pending_revisions = pending_elicitations.counts_and_revisions_for(
@@ -3782,8 +3788,8 @@ def register_core_routes(
                 [
                     _build_session_list_item(
                         conv,
-                        agent_names_by_id=agent_names_by_id,
-                        harness=harnesses_by_id.get(conv.id),
+                        agent_names_by_id=batch.agent_names_by_id,
+                        harness=batch.harnesses_by_id.get(conv.id),
                         grants=perms_by_conv.get(conv.id, []),
                         user_id=user_id,
                         user_is_admin=user_is_admin,
