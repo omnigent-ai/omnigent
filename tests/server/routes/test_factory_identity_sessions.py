@@ -70,7 +70,7 @@ from omnigent.stores.project_store.access import DefaultProjectAccessProvider
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.polling import poll_until_async
 from tests._helpers.session import bundle_files
-from tests._helpers.statements import recorded_statements
+from tests._helpers.statements import is_write_statement, recorded_statements
 from tests.budgets import budget
 from tests.factory.test_session_ids import DECIMAL, OWNER, _project
 from tests.server.routes.test_factory_routes import AS_BOB, BOB, _from_agent, _share, _token_only
@@ -85,6 +85,7 @@ BYPASS_AGENT_ID = "487b7cb7ac30abf4debfaa578d052ec6"
 YOLO_AGENT_ID = "587b7cb7ac30abf4debfaa578d052ec6"
 SDK_BYPASS_AGENT_ID = "687b7cb7ac30abf4debfaa578d052ec6"
 NATIVE_PARENT_AGENT_ID = "787b7cb7ac30abf4debfaa578d052ec6"
+BROKEN_AGENT_ID = "b87b7cb7ac30abf4debfaa578d052ec6"
 SDK_PARENT_AGENT_ID = "887b7cb7ac30abf4debfaa578d052ec6"
 # The sub-agents each parent agent declares; all but ``careful`` opt into skipping approval.
 SUB_AGENTS = {
@@ -2783,7 +2784,7 @@ async def test_the_server_create_for_a_person_refuses_a_runners_request(client_f
 
 def _agent_in(
     db_uri: str,
-    project_id: str,
+    project_id: str | None,
     *,
     placed: bool = False,
     host_id: str | None = None,
@@ -3775,14 +3776,254 @@ async def test_an_identity_session_takes_no_mode_from_whoever_starts_it(
     # It starts in its harness's default, whatever mode its starter runs in, and where
     # the identity works, not on the agent's own workspace.
     assert await start() == (["--permission-mode", "default"], "/work/reviewer")
-    # With a mode of its own, it runs in that one.
-    identities.update_identity(
+    # A mode saved through the identity route reaches the next start, not a running session.
+    running = await _start(client, project_id, identity_id, agent)
+    assert running.status_code == 200, running.text
+    saved = await client.patch(
+        f"/v1/projects/{project_id}/identities/{identity_id}",
+        json={"session_overrides": {**placement, "permission_mode": "acceptEdits"}},
+        headers=HEADERS,
+    )
+    assert saved.status_code == 200, saved.text
+    running_session = conversations.get_conversation(running.json()["session_id"])
+    assert running_session is not None
+    assert running_session.terminal_launch_args == ["--permission-mode", "default"]
+    conversations.update_conversation(running_session.id, archived=True)
+    # With its saved mode, the next start runs in that one.
+    assert await start() == (["--permission-mode", "acceptEdits"], "/work/reviewer")
+
+
+async def test_a_manager_reads_each_roles_saved_permission_mode(
+    client_for: Any, db_uri: str
+) -> None:
+    client = client_for("factory")
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    SqlAlchemyProjectIdentityStore(db_uri).update_identity(
         project_id,
         identity_id,
         actor_user_id=ALICE,
-        session_overrides={**placement, "permission_mode": "acceptEdits"},
+        agent_id=NATIVE_AGENT_ID,
+        session_overrides={"workspace": "/work/reviewer", "permission_mode": "acceptEdits"},
     )
-    assert await start() == (["--permission-mode", "acceptEdits"], "/work/reviewer")
+    _share(db_uri, project_id, LEVEL_MANAGE)
+
+    read = await client.get(f"/v1/projects/{project_id}/identities/{identity_id}", headers=AS_BOB)
+    assert read.status_code == 200, read.text
+    body = read.json()
+    assert body["saved_permission_mode"] == "acceptEdits"
+    # The overlay a Manager sees still omits the owner-only mode.
+    assert "permission_mode" not in body["session_overrides"]
+
+
+async def test_a_role_whose_agent_spec_wont_load_still_lists_and_saves(
+    client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = client_for("factory")
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    original_load_spec = AgentCache.load_spec
+
+    def load_spec(self: AgentCache, agent_id: str, *args: Any, **kwargs: Any) -> Any:
+        if agent_id == IDENTITY_AGENT_ID:
+            raise OmnigentError("policy handler was removed", code=ErrorCode.INVALID_INPUT)
+        return original_load_spec(self, agent_id, *args, **kwargs)
+
+    monkeypatch.setattr(AgentCache, "load_spec", load_spec)
+    SqlAlchemyProjectIdentityStore(db_uri).update_identity(
+        project_id,
+        identity_id,
+        actor_user_id=ALICE,
+        session_overrides={"workspace": "/work/reviewer", "permission_mode": "read-only"},
+    )
+    listed = await client.get(f"/v1/projects/{project_id}/identities", headers=HEADERS)
+    assert listed.status_code == 200, listed.text
+    [role] = [item for item in listed.json()["data"] if item["id"] == identity_id]
+    assert role["saved_permission_mode"] == "read-only"
+
+    # The write commits before its response is built, so the response must still succeed.
+    saved = await client.patch(
+        f"/v1/projects/{project_id}/identities/{identity_id}",
+        json={"session_overrides": {"workspace": "/work/reviewer"}},
+        headers=HEADERS,
+    )
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["session_overrides"] == {"workspace": "/work/reviewer"}
+
+
+async def test_codex_default_saves_as_default_and_launches_as_approve_for_me(
+    client_for: Any, db_uri: str
+) -> None:
+    client = client_for("factory")
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    # A role on a non-native agent, so its harness override takes effect.
+    SqlAlchemyProjectIdentityStore(db_uri).update_identity(
+        project_id,
+        identity_id,
+        actor_user_id=ALICE,
+        session_overrides={"harness": "codex-native", "permission_mode": "default"},
+    )
+    read = await client.get(f"/v1/projects/{project_id}/identities/{identity_id}", headers=HEADERS)
+    assert read.status_code == 200, read.text
+    body = read.json()
+    assert body["saved_permission_mode"] == "default"
+    # Launch maps the codex default to approve-for-me, the mode the role runs in.
+    from omnigent.factory.role_launch import role_permission_args
+    from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
+
+    assert (
+        role_permission_args("codex-native", "default")
+        == PERMISSION_LAUNCH_ARGS["codex-native"]["approve-for-me"]
+    )
+
+
+async def _project_without_agents(client: Any, db_uri: str) -> tuple[str, str]:
+    """A project and role neither of which names an agent, so launch would pick a default."""
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    patched = await client.patch(
+        f"/v1/projects/{project_id}",
+        json={"config": {"workspace": "/work/p"}},
+        headers=HEADERS,
+    )
+    assert patched.status_code == 200, patched.text
+    SqlAlchemyProjectIdentityStore(db_uri).update_identity(
+        project_id,
+        identity_id,
+        actor_user_id=ALICE,
+        agent_id=None,
+        session_overrides={"workspace": "/work/reviewer"},
+    )
+    return project_id, identity_id
+
+
+async def test_a_role_with_no_agent_keeps_its_saved_mode(client_for: Any, db_uri: str) -> None:
+    client = client_for("factory")
+    project_id, identity_id = await _project_without_agents(client, db_uri)
+    SqlAlchemyProjectIdentityStore(db_uri).update_identity(
+        project_id,
+        identity_id,
+        actor_user_id=ALICE,
+        session_overrides={"workspace": "/work/reviewer", "permission_mode": "read-only"},
+    )
+    read = await client.get(f"/v1/projects/{project_id}/identities/{identity_id}", headers=HEADERS)
+    assert read.status_code == 200, read.text
+    body = read.json()
+    assert body["saved_permission_mode"] == "read-only"
+
+
+async def test_a_role_with_no_agent_refuses_a_mode_and_takes_inherit(
+    client_for: Any, db_uri: str
+) -> None:
+    client = client_for("factory")
+    project_id, identity_id = await _project_without_agents(client, db_uri)
+    url = f"/v1/projects/{project_id}/identities/{identity_id}"
+    refused = await client.patch(
+        url,
+        json={
+            "session_overrides": {"workspace": "/work/reviewer", "permission_mode": "read-only"}
+        },
+        headers=HEADERS,
+    )
+    assert refused.status_code == 400, refused.text
+    assert "Choose an agent for this role" in refused.text, refused.text
+    # An approval-skipping mode gets the store's own refusal, not the agent one.
+    skipping = await client.patch(
+        url,
+        json={
+            "session_overrides": {
+                "workspace": "/work/reviewer",
+                "permission_mode": "bypassPermissions",
+            }
+        },
+        headers=HEADERS,
+    )
+    assert skipping.status_code == 400, skipping.text
+    assert "a mode that skips approval" in skipping.text, skipping.text
+    stored = SqlAlchemyProjectIdentityStore(db_uri).get_identity(project_id, identity_id)
+    assert stored is not None and stored.session_overrides == {"workspace": "/work/reviewer"}
+
+    inherited = await client.patch(
+        url, json={"session_overrides": {"workspace": "/work/reviewer"}}, headers=HEADERS
+    )
+    assert inherited.status_code == 200, inherited.text
+
+
+@pytest.mark.parametrize("bundle", ["missing", "corrupt", "truncated"])
+async def test_a_role_whose_agent_bundle_is_unreadable_refuses_a_changed_mode(
+    client_for: Any, db_uri: str, tmp_path: Path, bundle: str
+) -> None:
+    client = client_for("factory")
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    # The agent row exists, but its stored bundle is absent or not a tarball.
+    SqlAlchemyAgentStore(db_uri).create(
+        BROKEN_AGENT_ID, "broken-agent", f"{BROKEN_AGENT_ID}/bundle"
+    )
+    if bundle == "corrupt":
+        LocalArtifactStore(str(tmp_path / "artifacts")).put(
+            f"{BROKEN_AGENT_ID}/bundle", b"this is not an archive"
+        )
+    if bundle == "truncated":
+        # A real archive cut mid-member: it opens, then fails while extracting.
+        import io
+        import random
+        import tarfile
+
+        buffer = io.BytesIO()
+        data = random.Random(0).randbytes(200_000)
+        with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+            member = tarfile.TarInfo("agent.yaml")
+            member.size = len(data)
+            archive.addfile(member, io.BytesIO(data))
+        whole = buffer.getvalue()
+        LocalArtifactStore(str(tmp_path / "artifacts")).put(
+            f"{BROKEN_AGENT_ID}/bundle", whole[: len(whole) // 2]
+        )
+    SqlAlchemyProjectIdentityStore(db_uri).update_identity(
+        project_id,
+        identity_id,
+        actor_user_id=ALICE,
+        agent_id=BROKEN_AGENT_ID,
+        session_overrides={"workspace": "/work/reviewer"},
+    )
+    url = f"/v1/projects/{project_id}/identities/{identity_id}"
+    refused = await client.patch(
+        url,
+        json={
+            "session_overrides": {"workspace": "/work/reviewer", "permission_mode": "read-only"}
+        },
+        headers=HEADERS,
+    )
+    assert refused.status_code == 400, refused.text
+    assert "can't be read right now" in refused.text, refused.text
+    stored = SqlAlchemyProjectIdentityStore(db_uri).get_identity(project_id, identity_id)
+    assert stored is not None and stored.session_overrides == {"workspace": "/work/reviewer"}
+    inherited = await client.patch(
+        url, json={"session_overrides": {"workspace": "/work/reviewer"}}, headers=HEADERS
+    )
+    assert inherited.status_code == 200, inherited.text
+
+
+async def test_an_identity_session_keeps_its_role_mode_when_asked_for_automatic_review(
+    client_for: Any, db_uri: str
+) -> None:
+    from omnigent.factory.role_launch import role_permission_args
+
+    client = client_for("factory")
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+
+    created = await client.post(
+        "/v1/sessions",
+        json={
+            "project_id": project_id,
+            "project_identity_id": identity_id,
+            "agent_id": NATIVE_AGENT_ID,
+            "automatic_approval": True,
+        },
+        headers=HEADERS,
+    )
+
+    assert created.status_code == 201, created.text
+    session = SqlAlchemyConversationStore(db_uri).get_conversation(created.json()["id"])
+    assert session is not None
+    assert session.terminal_launch_args == role_permission_args("claude-native", None)
 
 
 async def test_no_identity_session_skips_approval_even_when_its_owner_asks_in_person(
@@ -3974,6 +4215,202 @@ APPROVAL_SKIPPING_EDITS: list[dict[str, Any]] = [
 ]
 
 
+# Codex settings that leave it never asking, as Codex itself reads them.
+CODEX_NEVER_ASK_EDITS: list[dict[str, Any]] = [
+    {"terminal_launch_args": ["-a", "never"]},
+    {"terminal_launch_args": ["-c", 'approval_policy="never"']},
+    {"terminal_launch_args": ["-c", 'default_permissions=":danger-full-access"']},
+    {"terminal_launch_args": ["-c", "network.example=" + "[" * 500 + "0" + "]" * 500]},
+    {"terminal_launch_args": ["--profile", "open"]},
+]
+
+
+# An agent's skip-mode edits are refused outside role sessions too.
+@pytest.mark.parametrize("actor", ["agent", "agent-child", "person", "agent-factory-off"])
+async def test_an_agent_in_factory_never_switches_a_session_to_a_mode_that_skips_approval(
+    client_for: Any, db_uri: str, actor: str
+) -> None:
+    """An agent filed in a Factory project can't switch any session to skip approval."""
+    client = client_for("factory")
+    project_id, _ = await _project_with_identity(
+        client, db_uri, factory_on=actor != "agent-factory-off"
+    )
+    target = SqlAlchemyConversationStore(db_uri).create_conversation(
+        title="Ordinary",
+        agent_id=IDENTITY_AGENT_ID,
+        project_id=project_id,
+        harness_override="codex-native",
+    )
+    SqlAlchemyPermissionStore(db_uri).grant(ALICE, target.id, LEVEL_OWNER)
+    headers = HEADERS if actor == "person" else _agent_in(db_uri, project_id)
+    refused = actor.startswith("agent") and actor != "agent-factory-off"
+    if actor == "agent-child":
+        # Filed only through its parent, with no project of its own.
+        parent = headers[ORCHESTRATION_SOURCE_HEADER]
+        headers = _agent_in(db_uri, project_id, parent_session_id=parent)
+        SqlAlchemyConversationStore(db_uri).set_conversation_project(
+            headers[ORCHESTRATION_SOURCE_HEADER], None
+        )
+    conversations = SqlAlchemyConversationStore(db_uri)
+    for edit in [*APPROVAL_SKIPPING_EDITS, *CODEX_NEVER_ASK_EDITS]:
+        before = conversations.get_conversation(target.id)
+        response = await client.patch(f"/v1/sessions/{target.id}", json=edit, headers=headers)
+        if refused:
+            assert response.status_code == 400, (edit, response.text)
+            assert "skips approval" in response.text, (edit, response.text)
+            assert conversations.get_conversation(target.id) == before
+        else:
+            expected_status = 400 if "permission_mode" in edit or "approval_mode" in edit else 200
+            assert response.status_code == expected_status, (edit, response.text)
+            assert "skips approval" not in response.text, (edit, response.text)
+            saved = conversations.get_conversation(target.id)
+            assert saved is not None and before is not None
+            if expected_status == 400:
+                assert saved == before
+            else:
+                assert saved.terminal_launch_args == edit.get(
+                    "terminal_launch_args", before.terminal_launch_args
+                )
+                assert saved.labels == {**before.labels, **edit.get("labels", {})}
+    if refused:
+        # Launch args are bounded before any check scans them.
+        oversized = ["--dangerously-skip-permissions"] * 257
+        response = await client.patch(
+            f"/v1/sessions/{target.id}", json={"terminal_launch_args": oversized}, headers=headers
+        )
+        assert response.status_code == 400 and "exceeds" in response.text, response.text
+    else:
+        # The controls still save a raw skip flag, as they do today.
+        saved = SqlAlchemyConversationStore(db_uri).get_conversation(target.id)
+        assert saved is not None and saved.labels.get(CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY) == "1"
+
+
+@pytest.mark.parametrize(
+    "launch_args",
+    [["-p", "hi"], ["-c", "network.enabled=true", "-a", "never"]],
+    ids=["profile", "config"],
+)
+async def test_factory_agent_interprets_profile_arguments_for_the_targets_harness(
+    client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, launch_args: list[str]
+) -> None:
+    import tomlkit
+
+    client = client_for("factory")
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    headers = _agent_in(db_uri, project_id)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    parse_loops = []
+    parse = tomlkit.parse
+
+    def record_parse(*args: Any, **kwargs: Any) -> Any:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            parse_loops.append(False)
+        else:
+            parse_loops.append(True)
+        return parse(*args, **kwargs)
+
+    monkeypatch.setattr(tomlkit, "parse", record_parse)
+    for harness, expected_status in ((None, 200), ("claude-native", 200), ("codex-native", 400)):
+        target = conversations.create_conversation(
+            agent_id=NATIVE_AGENT_ID, project_id=project_id, harness_override=harness
+        )
+        SqlAlchemyPermissionStore(db_uri).grant(ALICE, target.id, LEVEL_OWNER)
+        response = await client.patch(
+            f"/v1/sessions/{target.id}",
+            json={"terminal_launch_args": launch_args},
+            headers=headers,
+        )
+        assert response.status_code == expected_status, response.text
+        saved = conversations.get_conversation(target.id)
+        assert saved is not None
+        assert saved.terminal_launch_args == (launch_args if expected_status == 200 else None)
+    if launch_args[0] == "-c":
+        assert parse_loops == [False, False, False]
+
+
+async def test_unfiled_creator_permission_inheritance_reuses_resolved_lineage(
+    client_for: Any, db_uri: str
+) -> None:
+    from omnigent.host.frames import HostRunnerStatusFrame, decode_host_frame
+    from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
+    from tests.server.helpers import register_test_runner
+    from tests.server.integration.test_session_orchestration import (
+        _answer_workspace_and_launch,
+        _upload_native_worker,
+    )
+    from tests.server.integration.test_sessions_permissions import _register_online_host
+
+    client = client_for("factory")
+    client.headers.update(HEADERS)
+    agent_id = await _upload_native_worker(client)
+    expected_args = PERMISSION_LAUNCH_ARGS["codex-native"]["read-only"]
+    conversations = SqlAlchemyConversationStore(db_uri)
+    ancestors = []
+    parent_id = None
+    for _ in range(5):
+        parent = conversations.create_conversation(
+            agent_id=agent_id, parent_conversation_id=parent_id
+        )
+        ancestors.append(parent.id)
+        SqlAlchemyPermissionStore(db_uri).grant(ALICE, parent.id, LEVEL_OWNER)
+        parent_id = parent.id
+    app = client._transport.app
+    host_id = uuid.uuid4().hex
+    _register_online_host(app, host_id, ALICE)
+    connection = app.state.host_registry.get(host_id)
+
+    async def answer_host() -> None:
+        while True:
+            outgoing = await connection.outbound_queue.get()
+            assert outgoing is not None
+            frame = decode_host_frame(outgoing.data)
+            if isinstance(frame, HostRunnerStatusFrame):
+                register_test_runner(app, frame.runner_id, owner=ALICE)
+                connection.pending_runner_status[frame.request_id].set_result({"status": "alive"})
+            else:
+                _answer_workspace_and_launch(connection, outgoing.data)
+
+    headers = _agent_in(
+        db_uri,
+        None,
+        host_id=host_id,
+        agent_id=agent_id,
+        launch_args=expected_args,
+        parent_session_id=parent_id,
+    )
+    ancestor_reads = []
+
+    def record_ancestor_read(_conn, _cursor, statement, parameters, *_args):
+        if "FROM conversations" in statement and "conversations.id =" in statement:
+            ancestor_reads.extend(
+                bytes(value).hex()
+                for value in parameters
+                if isinstance(value, (bytes, memoryview)) and bytes(value).hex() in ancestors
+            )
+
+    engine = conversations._engine
+    sa.event.listen(engine, "before_cursor_execute", record_ancestor_read)
+    host = asyncio.create_task(answer_host())
+    try:
+        created = await client.post(
+            "/v1/sessions/orchestrated",
+            json={"agent_id": agent_id},
+            headers=headers,
+        )
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", record_ancestor_read)
+        host.cancel()
+        await asyncio.gather(host, return_exceptions=True)
+    assert created.status_code == 201, created.text
+    worker = conversations.get_conversation(created.json()["id"])
+    assert worker is not None
+    assert worker.terminal_launch_args == expected_args
+    # Ownership and snapshot checks remain; inheritance reuses the scoped lineage.
+    assert len(ancestor_reads) == 23, ancestor_reads
+
+
 @pytest.mark.parametrize("native", [False, True])
 async def test_a_role_session_never_switches_to_a_mode_that_skips_approval(
     client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, native: bool
@@ -4029,11 +4466,40 @@ async def test_a_role_session_never_switches_to_a_mode_that_skips_approval(
         assert started.json()["host_id"] == host_id
         assert started.json()["runner_id"] is not None
     role = f"/v1/sessions/{started.json()['id']}"
+    validation_agent_reads = []
+    if not native:
+        with recorded_statements(db_uri) as statements:
+            await client.patch(
+                role,
+                json={"labels": {CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY: "0"}},
+                headers=HEADERS,
+            )
+        validation_statements = statements[
+            : next(index for index, sql in enumerate(statements) if is_write_statement(sql))
+        ]
+        validation_agent_reads = [sql for sql in validation_statements if "FROM agents" in sql]
+        SqlAlchemyConversationStore(db_uri).delete_label(
+            started.json()["id"], CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY
+        )
+    loop_agent_reads = []
+    loop_thread = threading.get_ident()
+
+    def record_loop_agent_read(_conn, _cursor, statement, *_args):
+        if "FROM agents" in statement and threading.get_ident() == loop_thread:
+            loop_agent_reads.append(statement)
+
+    engine = SqlAlchemyConversationStore(db_uri)._engine
+    sa.event.listen(engine, "before_cursor_execute", record_loop_agent_read)
     # Refused for the owner too: a role's session runs with the owner's credentials.
-    for edit in APPROVAL_SKIPPING_EDITS:
-        refused = await client.patch(role, json=edit, headers=HEADERS)
-        assert refused.status_code == 400, (edit, refused.text)
-        assert "skips approval" in refused.text, (edit, refused.text)
+    try:
+        for edit in APPROVAL_SKIPPING_EDITS:
+            refused = await client.patch(role, json=edit, headers=HEADERS)
+            assert refused.status_code == 400, (edit, refused.text)
+            assert "skips approval" in refused.text, (edit, refused.text)
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", record_loop_agent_read)
+    if not native:
+        assert (len(validation_agent_reads), len(loop_agent_reads)) == (0, 0)
     if native:
         from omnigent.server.routes._sessions.common import (
             _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,

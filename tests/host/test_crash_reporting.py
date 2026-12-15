@@ -436,7 +436,8 @@ connect.configure_process_logging = functools.partial(
 
 def stuck_startup(*_args, **_kwargs):
     print("ready", flush=True)
-    time.sleep(60)  # e.g. a slow credential broker
+    while True:
+        time.sleep(0.05)
 
 git_credential_github.begin_host_github_setup = stuck_startup
 connect.run_host_process(

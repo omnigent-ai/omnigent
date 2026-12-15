@@ -1,5 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { readHarnessOptions, writeHarnessOption } from "./modePreferences";
+import {
+  readHarnessOptions,
+  readSmartRoutingApproval,
+  writeHarnessOption,
+  writeSmartRoutingApproval,
+} from "./modePreferences";
 
 const KEY = "omnigent:last-mode-by-harness";
 
@@ -110,5 +115,28 @@ describe("modePreferences (per-harness options)", () => {
     });
     expect(() => writeHarnessOption("claude-native", { mode: "auto" })).not.toThrow();
     expect(readHarnessOptions("claude-native")).toEqual({});
+  });
+});
+
+describe("modePreferences (Smart Routing approval)", () => {
+  it("reads Auto review until Manual is remembered, beside the harness entries", () => {
+    writeHarnessOption("claude-native", { mode: "plan" });
+    expect(readSmartRoutingApproval()).toBe("auto-review");
+
+    writeSmartRoutingApproval("manual");
+    expect(readSmartRoutingApproval()).toBe("manual");
+    expect(readHarnessOptions("claude-native")).toEqual({ mode: "plan" });
+
+    writeSmartRoutingApproval("auto-review");
+    expect(readSmartRoutingApproval()).toBe("auto-review");
+  });
+
+  it.each([
+    ["an unknown value", { approval: "always" }],
+    ["a legacy bare string", "manual"],
+    ["a non-object", 7],
+  ])("reads %s as Auto review", (_case, entry) => {
+    localStorage.setItem(KEY, JSON.stringify({ "smart-routing": entry }));
+    expect(readSmartRoutingApproval()).toBe("auto-review");
   });
 });

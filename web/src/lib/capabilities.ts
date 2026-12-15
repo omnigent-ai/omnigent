@@ -457,6 +457,11 @@ export interface ServerInfo {
    */
   session_title_instructions?: boolean;
   /**
+   * True when Smart Routing creates start in automatic review and accept
+   * ``automatic_approval: false`` to opt out; absent on older servers (off).
+   */
+  smart_routing_automatic_approval?: boolean;
+  /**
    * Which uploads Claude Code and Codex sessions receive as files. Null on
    * older servers, whose policy is the default extension list.
    */
@@ -987,6 +992,7 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
         space_drafts: data.space_drafts === true,
         space_shared_list: data.space_shared_list === true,
         session_title_instructions: data.session_title_instructions === true,
+        smart_routing_automatic_approval: data.smart_routing_automatic_approval === true,
         admin_view: data.admin_view === true,
         comment_anchor_metadata: data.comment_anchor_metadata === true,
         filesystem_attachments: parseFilesystemAttachments(data.filesystem_attachments),

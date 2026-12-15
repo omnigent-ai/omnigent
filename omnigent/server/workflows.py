@@ -228,11 +228,13 @@ def _sessions_below(
     :returns: Their IDs, each right after the session that started it.
     """
     ordered: list[str] = []
+    seen: set[str] = set()
     stack = list(reversed(direct))
     while stack and len(ordered) < MAX_SESSION_FAMILY_MEMBERS:
         session = stack.pop()
-        if session.id in ordered:
+        if session.id in seen:
             continue
+        seen.add(session.id)
         ordered.append(session.id)
         stack.extend(reversed(started.get(session.id, ())))
     return ordered

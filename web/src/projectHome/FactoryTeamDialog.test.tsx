@@ -618,6 +618,7 @@ describe("a role's session settings", () => {
           ...(redacted ? { model: "gpt-5" } : PLACED.session_overrides),
           ...(legacyAgent ? { agent_id: PLACED.agent_id } : {}),
         },
+        saved_permission_mode: "approve-for-me",
       };
       const recorded = serve({ owned: false, level: MANAGER, identities: [LEAD, role] });
       renderHome();
@@ -628,8 +629,10 @@ describe("a role's session settings", () => {
           (call) => call.method === "GET" && call.path.startsWith(`${PROJECT}/identities`),
         )?.path,
       ).toBe(`${PROJECT}/identities?limit=100`);
+      expect(within(dialog).getByText("Set by owner: Agent, Workspace.")).toBeInTheDocument();
+      expect(within(dialog).getByText("Saved: approve-for-me")).toBeInTheDocument();
       expect(
-        within(dialog).getByText("Set by owner: Agent, Permission mode, Workspace."),
+        within(dialog).getByText("Only the project owner can change this."),
       ).toBeInTheDocument();
       expect(dialog).not.toHaveTextContent("ag_codex");
 
@@ -777,6 +780,40 @@ describe("a role's session settings", () => {
     fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
     await waitFor(() => expect(writes(recorded)).toHaveLength(2));
     expect(JSON.parse(writes(recorded)[1].body!)).toMatchObject({ agent_id: null });
+  });
+
+  it("offers the owner the modes a role's harness accepts, and resets to inherit", async () => {
+    const supported = {
+      ...DESIGNER,
+      agent_id: "ag_claude",
+      session_overrides: { permission_mode: "plan", workspace: "/work/design" },
+      saved_permission_mode: "plan",
+    };
+    const recorded = serve({ owned: true, identities: [LEAD, supported] });
+    renderHome();
+    const dialog = await openTeam();
+    pick(dialog, "Designer");
+    expect(await optionsOf(dialog, "Permission mode")).toEqual([
+      "Project / agent default",
+      "Manual",
+      "Plan",
+      "Accept edits",
+      "Auto",
+    ]);
+
+    await pickOption(dialog, "Permission mode", "Accept edits");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(writes(recorded)).toHaveLength(1));
+    expect(JSON.parse(writes(recorded)[0].body!)).toEqual({
+      session_overrides: { permission_mode: "acceptEdits", workspace: "/work/design" },
+    });
+
+    await pickOption(dialog, "Permission mode", "Project / agent default");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(writes(recorded)).toHaveLength(2));
+    expect(JSON.parse(writes(recorded)[1].body!)).toEqual({
+      session_overrides: { workspace: "/work/design" },
+    });
   });
 
   it("never offers a stored mode that skips approval, even one an older server kept", async () => {

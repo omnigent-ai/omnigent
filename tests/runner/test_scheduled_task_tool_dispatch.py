@@ -4,8 +4,8 @@ Covers the runner-side half:
 
 - ``_execute_scheduled_task_tool``: the create/list/update/delete calls proxy
   the correct ``/v1/scheduled-tasks`` REST verb + payload over ``server_client``,
-  pass the JSON body through verbatim, and translate a server 4xx/5xx and a
-  missing id into clean error JSON.
+  pass the JSON body through verbatim except for the list's prompt previews, and
+  translate a server 4xx/5xx and a missing id into clean error JSON.
 - Registration: the ``sys_scheduled_task_*`` names and ``sys_reminder_set`` are
   always registered by ``ToolManager`` (no spec opt-in) and are members of the local-dispatch and
   native-relay tool sets.
@@ -47,6 +47,7 @@ _ALL_NAMES = {
 }
 _TASK_ID = "0123456789abcdef0123456789abcdef"
 _REVIEW_FIELDS = {"prompt": "Review every issue.", "permission_mode": None}
+_LONG_PROMPT = "Each time this prompt arrives, do one pass and stop. " * 1000
 _DEFAULT_PROJECT = {"id": "proj_automation", "name": "Omnigent Automation"}
 
 
@@ -184,7 +185,9 @@ async def test_current_runner_refuses_incomplete_review_before_dispatch(
 
     error = json.loads(result)["error"]
     assert missing_field in error
-    assert ("List the task" in error) == (tool_name == "sys_scheduled_task_update")
+    assert ("Get the task with sys_scheduled_task_list" in error) == (
+        tool_name == "sys_scheduled_task_update"
+    )
     if tool_name == "sys_scheduled_task_create":
         assert "JSON null (not the string 'null')" in error
     assert client.calls == []
@@ -609,12 +612,58 @@ async def test_an_overlap_mode_reaches_only_a_server_that_accepts_it(
 
 
 @pytest.mark.asyncio
-async def test_list_gets() -> None:
-    client = _RecordingClient(_Resp(body={"scheduled_tasks": []}))
-    out = await _execute_scheduled_task_tool("sys_scheduled_task_list", "", server_client=client)
+@pytest.mark.parametrize("arguments", ["", '{"scheduled_task_id": null}'])
+async def test_list_gets(arguments: str) -> None:
+    long_task = {"id": "t1", "name": "Dispatcher", "prompt": _LONG_PROMPT, "state": "active"}
+    short_task = {"id": "t2", "name": "Digest", "prompt": "Summarize yesterday.", "rrule": None}
+    client = _RecordingClient(_Resp(body={"scheduled_tasks": [long_task, short_task]}))
+    out = await _execute_scheduled_task_tool(
+        "sys_scheduled_task_list", arguments, server_client=client
+    )
     # Reminders are left out of the list by default; an agent needs them to cancel one.
     assert client.calls[0] == ("GET", "/v1/scheduled-tasks", {"kind": "all"})
-    assert json.loads(out) == {"scheduled_tasks": []}
+    # A long standing-instruction prompt must not flood the calling session.
+    assert json.loads(out) == {
+        "scheduled_tasks": [
+            {
+                "id": "t1",
+                "name": "Dispatcher",
+                "state": "active",
+                "prompt_preview": _LONG_PROMPT[:300],
+                "prompt_truncated": True,
+            },
+            {
+                "id": "t2",
+                "name": "Digest",
+                "rrule": None,
+                "prompt_preview": "Summarize yesterday.",
+                "prompt_truncated": False,
+            },
+        ]
+    }
+
+
+@pytest.mark.asyncio
+async def test_list_by_id_gets_one_task_with_its_full_prompt() -> None:
+    task = {"id": _TASK_ID, "prompt": _LONG_PROMPT, "permission_mode": None}
+    client = _RecordingClient(_Resp(body=task))
+    out = await _execute_scheduled_task_tool(
+        "sys_scheduled_task_list",
+        json.dumps({"scheduled_task_id": _TASK_ID.upper()}),
+        server_client=client,
+    )
+    assert client.calls == [("GET", f"/v1/scheduled-tasks/{_TASK_ID}", None)]
+    assert json.loads(out) == task
+
+
+@pytest.mark.asyncio
+async def test_list_by_id_rejects_path_confusion_task_id() -> None:
+    client = _RecordingClient()
+    out = await _execute_scheduled_task_tool(
+        "sys_scheduled_task_list", json.dumps({"scheduled_task_id": "../t1"}), server_client=client
+    )
+    assert "scheduled_task_id must be an id" in json.loads(out)["error"]
+    assert client.calls == []
 
 
 @pytest.mark.asyncio
@@ -1395,6 +1444,33 @@ async def test_reminder_creates_a_one_time_task_that_continues_this_session() ->
         "message": "Check CI on PR #12.",
         "cancel_with": "sys_scheduled_task_delete",
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_frozen_now")
+async def test_reminder_title_names_the_task_and_heads_the_prompt() -> None:
+    client = _ReminderClient()
+    out = await execute_tool(
+        tool_name="sys_reminder_set",
+        arguments=json.dumps(
+            {
+                "message": "Check whether CI passed and report back.",
+                "title": "  Check   CI\non PR #12 ",
+                "delay_seconds": 2700,
+            }
+        ),
+        server_client=client,
+        conversation_id="conv_1",
+    )
+    _, _, body = client.calls[-1]
+    # The title is single line, whitespace-collapsed, and names the task; the
+    # prompt header carries it so the web can label the fired turn.
+    assert body["name"] == "Reminder: Check CI on PR #12"
+    assert body["prompt"] == (
+        "[Reminder: Check CI on PR #12 — set for 2026-11-10 23:01 UTC]\n"
+        "Check whether CI passed and report back."
+    )
+    assert json.loads(out)["title"] == "Check CI on PR #12"
 
 
 @pytest.mark.asyncio

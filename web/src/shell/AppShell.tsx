@@ -427,6 +427,7 @@ function sessionActionGates({
 }
 
 function useHeaderConversation(conversationId: string | undefined, conversationsLoading: boolean) {
+  const serverInfo = useServerInfo();
   const hasFixedFactoryProject = useFactorySessionProjectFixed();
   const serverConversationId = isTempConvId(conversationId) ? undefined : conversationId;
   // By-id reads, so other sessions' row updates skip the shell.
@@ -552,7 +553,6 @@ function useHeaderConversation(conversationId: string | undefined, conversations
     openSessionRow,
     permissionLevel,
   ]);
-  const serverInfo = useServerInfo();
   const { canShare, canFork, shareDisabledReason } = sessionActionGates({
     conversationId,
     isKnownTopLevel,

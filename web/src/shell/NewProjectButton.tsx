@@ -55,6 +55,7 @@ import {
 } from "@/lib/factoryRuntimeConfig";
 import { FactoryOptInControl } from "@/projectHome/FactoryOptInField";
 import type { Project, ProjectConfig } from "@/lib/projectsApi";
+import { createProjectFolder, PROJECT_FOLDER_PARENT, projectFolderSlug } from "@/lib/projectFolder";
 import type { LastSandboxRepo } from "@/lib/repoPreferences";
 import { deriveRepoName, sandboxRepoProblem } from "@/lib/sandboxRepositories";
 import { SandboxRepositoryPicker } from "./SandboxRepositoryPicker";
@@ -237,11 +238,13 @@ export const NewProjectButton = memo(function NewProjectButton({
   const [createdWorkspace, setCreatedWorkspace] = useState<
     | (WorkspaceSelection & {
         projectName: string;
+        defaultFolder: boolean;
       })
     | null
   >(null);
   const [workspacePickerOpen, setWorkspacePickerOpen] = useState(false);
-  const [createWorkspaceFolder, setCreateWorkspaceFolder] = useState(false);
+  // null until the user ticks or clears the box; a Factory project then starts with it ticked.
+  const [createWorkspaceFolderChoice, setCreateWorkspaceFolder] = useState<boolean | null>(null);
   const [repositories, setRepositories] = useState<LastSandboxRepo[]>([]);
   const [pendingRepoUrl, setPendingRepoUrl] = useState("");
   const [pendingRepoBranch, setPendingRepoBranch] = useState("");
@@ -305,6 +308,13 @@ export const NewProjectButton = memo(function NewProjectButton({
   const destinationDefault = repoName ? joinPath(cloneParent, repoName) : "";
   const destinationShown = destinationOverride ?? destinationDefault;
   const folderCreationDisabled = isPending || (!hostsLoading && hostTarget === null);
+  // A folder the user already picked wins over the Factory default.
+  const createWorkspaceFolder =
+    createWorkspaceFolderChoice ?? (workingDirectoryRequired && workspace === null);
+  // A Factory project's folder goes under one parent, with -2, -3, … added when the name is taken.
+  const nameFolderPath = workingDirectoryRequired
+    ? `${PROJECT_FOLDER_PARENT}/${projectFolderSlug(name)}`
+    : joinPath("~", name.trim() || "Project name");
 
   useEffect(() => {
     if (open && workingDirectoryRequired) setWorkingDirectoryOpen(true);
@@ -328,7 +338,7 @@ export const NewProjectButton = memo(function NewProjectButton({
     setWorkingDirectoryOpen(false);
     setCreatedWorkspace(null);
     setWorkspacePickerOpen(false);
-    setCreateWorkspaceFolder(false);
+    setCreateWorkspaceFolder(null);
     setRepositories([]);
     setPendingRepoUrl("");
     setPendingRepoBranch("");
@@ -422,7 +432,7 @@ export const NewProjectButton = memo(function NewProjectButton({
 
     let selectedWorkspace = folderMode ? workspace : null;
     if (folderMode && createWorkspaceFolder) {
-      if (!isSinglePathComponent(trimmed)) {
+      if (!workingDirectoryRequired && !isSinglePathComponent(trimmed)) {
         setSubmitError("Use a project name without slashes or dot segments to create a folder.");
         return;
       }
@@ -430,17 +440,29 @@ export const NewProjectButton = memo(function NewProjectButton({
         setSubmitError("Connect a host before creating a working directory.");
         return;
       }
-      if (createdWorkspace?.hostId === hostTarget && createdWorkspace.projectName === trimmed) {
+      if (
+        createdWorkspace?.hostId === hostTarget &&
+        createdWorkspace.projectName === trimmed &&
+        createdWorkspace.defaultFolder === workingDirectoryRequired
+      ) {
         selectedWorkspace = createdWorkspace;
       } else {
         try {
-          const path = await createDirectory.mutateAsync({
-            hostId: hostTarget,
-            path: joinPath("~", trimmed),
-          });
+          // A retry after a taken name must not reach a host the user has since left.
+          const create = (folder: string) =>
+            submission === submissionGeneration.current
+              ? createDirectory.mutateAsync({ hostId: hostTarget, path: folder })
+              : Promise.reject(new Error("The project submission was replaced."));
+          const path = workingDirectoryRequired
+            ? await createProjectFolder(trimmed, create)
+            : await create(joinPath("~", trimmed));
           if (submission !== submissionGeneration.current) return;
           selectedWorkspace = { hostId: hostTarget, path };
-          setCreatedWorkspace({ ...selectedWorkspace, projectName: trimmed });
+          setCreatedWorkspace({
+            ...selectedWorkspace,
+            projectName: trimmed,
+            defaultFolder: workingDirectoryRequired,
+          });
         } catch (error) {
           if (submission !== submissionGeneration.current) return;
           setSubmitError(friendlyDirectoryError(error));
@@ -554,7 +576,7 @@ export const NewProjectButton = memo(function NewProjectButton({
     setWorkingDirectoryOpen(false);
     setCreatedWorkspace(null);
     setWorkspacePickerOpen(false);
-    setCreateWorkspaceFolder(false);
+    setCreateWorkspaceFolder(null);
     setRepositories([]);
     setPendingRepoUrl("");
     setPendingRepoBranch("");
@@ -723,7 +745,7 @@ export const NewProjectButton = memo(function NewProjectButton({
                     submissionGeneration.current += 1;
                     setWorkspace(null);
                     setCreatedWorkspace(null);
-                    setCreateWorkspaceFolder(false);
+                    setCreateWorkspaceFolder(null);
                     setCloneParent("~");
                     setDestinationOverride(null);
                   }
@@ -910,9 +932,7 @@ export const NewProjectButton = memo(function NewProjectButton({
                   type="button"
                   data-testid="new-project-workspace"
                   aria-label={`Working directory: ${
-                    createWorkspaceFolder
-                      ? joinPath("~", name.trim() || "Project name")
-                      : workspace?.path || "Not selected"
+                    createWorkspaceFolder ? nameFolderPath : workspace?.path || "Not selected"
                   }`}
                   onClick={() => setWorkspacePickerOpen(true)}
                   disabled={createWorkspaceFolder || hostTarget === null || isPending}
@@ -922,7 +942,7 @@ export const NewProjectButton = memo(function NewProjectButton({
                     <FolderOpenIcon className="size-4 shrink-0 text-muted-foreground" />
                     <span className="truncate">
                       {createWorkspaceFolder
-                        ? joinPath("~", name.trim() || "Project name")
+                        ? nameFolderPath
                         : workspace?.path || (hostsLoading ? "Loading hosts…" : "Choose a folder…")}
                     </span>
                   </span>

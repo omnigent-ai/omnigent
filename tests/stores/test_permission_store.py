@@ -30,6 +30,10 @@ from omnigent.server.auth import (
     RESERVED_USER_LOCAL,
     RESERVED_USER_PUBLIC,
 )
+from omnigent.server.sharing_settings import (
+    PublicSharingMaxLevel,
+    public_sharing_policy_scope,
+)
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
@@ -45,6 +49,7 @@ from omnigent.stores.permission_store.sqlalchemy_store import (
 )
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 from omnigent.stores.workflow_store import WorkflowStore
+from tests._helpers.statements import recorded_statements
 
 
 @pytest.fixture()
@@ -1264,6 +1269,56 @@ def test_get_permission_level_no_grants(store: SqlAlchemyPermissionStore, db_uri
     _ensure_user(store, "alice")
     conv = _create_conversation(db_uri)
     assert store.get_permission_level("alice", conv) is None
+
+
+@pytest.mark.parametrize(
+    ("direct", "public"),
+    [(None, None), (LEVEL_EDIT, None), (None, LEVEL_MANAGE), (LEVEL_READ, LEVEL_EDIT)],
+)
+@pytest.mark.parametrize("ceiling", list(PublicSharingMaxLevel))
+def test_get_permission_level_reads_grants_together(
+    store: SqlAlchemyPermissionStore,
+    db_uri: str,
+    direct: int | None,
+    public: int | None,
+    ceiling: PublicSharingMaxLevel,
+) -> None:
+    user = "viewer@example.test"
+    _ensure_user(store, user)
+    conversation_id = _create_conversation(db_uri)
+    if direct is not None:
+        store.grant(user, conversation_id, direct)
+    if public is not None:
+        store.grant(RESERVED_USER_PUBLIC, conversation_id, public)
+    levels = [value for value in (direct, min(public, ceiling.level) if public else None) if value]
+
+    with public_sharing_policy_scope(lambda: ceiling), recorded_statements(db_uri) as statements:
+        assert store.get_permission_level(user, conversation_id) == (
+            max(levels) if levels else None
+        )
+
+    reads = [statement for statement in statements if statement.lstrip().startswith("SELECT")]
+    assert len(reads) == 2, reads
+    assert all("password_hash" not in statement for statement in reads)
+    store.revoke(user, conversation_id)
+    store.revoke(RESERVED_USER_PUBLIC, conversation_id)
+    assert store.get_permission_level(user, conversation_id) is None
+
+
+def test_get_permission_level_preserves_custom_grant_lookup(db_uri: str) -> None:
+    conversation_id = _create_conversation(db_uri)
+
+    class MappedPermissions(SqlAlchemyPermissionStore):
+        def get(self, user_id: str, session_id: str) -> SessionPermission | None:
+            return super().get(
+                user_id, conversation_id if session_id == "session-alias" else session_id
+            )
+
+    store = MappedPermissions(db_uri)
+    store.grant("viewer@example.test", conversation_id, LEVEL_EDIT)
+    assert store.get_permission_level("viewer@example.test", "session-alias") == LEVEL_EDIT
+    store.revoke("viewer@example.test", conversation_id)
+    assert store.get_permission_level("viewer@example.test", "session-alias") is None
 
 
 # ── set_admin ─────────────────────────────────────────────────────────────────
