@@ -1407,8 +1407,18 @@ def test_agent_output_append_reads_conversation_and_run_labels_with_the_lock(
         ),
     )
 
-    with recorded_statements(engines=[conversation_store._conv_engine]) as statements:
-        conversation_store.append(conversation.id, [reply])
+    row_columns: list[list[str]] = []
+
+    def record_columns(_connection: Any, cursor: Any, statement: str, *_args: Any) -> None:
+        if cursor.description and re.search(r"\bFROM conversations\b", statement):
+            row_columns.append([column[0] for column in cursor.description])
+
+    event.listen(conversation_store._conv_engine, "after_cursor_execute", record_columns)
+    try:
+        with recorded_statements(engines=[conversation_store._conv_engine]) as statements:
+            conversation_store.append(conversation.id, [reply])
+    finally:
+        event.remove(conversation_store._conv_engine, "after_cursor_execute", record_columns)
 
     reads = [
         statement for statement in statements if statement.lstrip().upper().startswith("SELECT")
@@ -1417,12 +1427,40 @@ def test_agent_output_append_reads_conversation_and_run_labels_with_the_lock(
     row_reads = [read for read in reads if re.search(r"\bFROM conversations\b", read)]
     assert len(row_reads) == 1, reads
     assert "conversation_labels" in row_reads[0]
+    assert len(row_columns) == 1
+    assert row_columns[0][:4] == ["workspace_id", "id", "updated_at", "next_position"]
+    assert len(row_columns[0]) == 8  # Four append fields and four run-label values.
     # The only multi-key label read left is the latest-activity-error fold's.
     label_set_reads = [read for read in reads if re.search(r"key\W*\s+IN\s*\(", read)]
     assert len(label_set_reads) == 1, reads
     labels = conversation_store.get_conversation(conversation.id).labels
     assert labels.get(SCHEDULED_TASK_ACTIVITY_LABEL_KEY) == ("run_1" if scheduled_run else None)
     assert labels.get(RUN_INTERRUPTED_AT_LABEL_KEY) == ("" if interrupted else None)
+
+
+@pytest.mark.parametrize("label_keys", [(), ("probe", "missing")])
+def test_append_lock_binds_each_workspace_and_session(
+    conversation_store: SqlAlchemyConversationStore, label_keys: tuple[str, ...]
+) -> None:
+    """Reusing a query shape must not reuse another append's identity or labels."""
+    from omnigent.db.db_models import workspace_scope
+
+    for workspace_id in (0, 17, 0):
+        with workspace_scope(workspace_id):
+            conversation = conversation_store.create_conversation()
+            value = f"{workspace_id}:{conversation.id}"
+            conversation_store.set_labels(conversation.id, {"probe": value})
+            with conversation_store._conv_session_immediate("test_append_lock_binding") as session:
+                row, labels = conversation_store._lock_and_load_conversation(
+                    session, conversation.id, label_keys
+                )
+                assert row is not None
+                assert (row.workspace_id, row.id, row.next_position) == (
+                    workspace_id,
+                    conversation.id,
+                    0,
+                )
+                assert labels == ({"probe": value} if label_keys else {})
 
 
 def test_agent_output_append_keeps_a_newer_run_interruption(
