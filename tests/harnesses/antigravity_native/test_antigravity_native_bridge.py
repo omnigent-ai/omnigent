@@ -1507,6 +1507,9 @@ def test_agy_pane_that_cannot_be_read_is_never_typed_into(
         f"{'─' * 60}\n{_AGY_TOOL_APPROVAL_PANE}{'─' * 60}\nesc to cancel",
         f"{_AGY_IDLE_COMPOSER_PANE}\n{_AGY_TOOL_APPROVAL_PANE}",
         "Run `npm test`?\n  1. Yes\n  2. Yes, and don't ask again\n> 4. No\nesc to cancel",
+        # Drawn under an input box that is still on screen, so the menu has the keys.
+        f"{'─' * 60}\n>\n{'─' * 60}\n{_AGY_TOOL_APPROVAL_PANE}esc to cancel",
+        f"{'─' * 60}\n>\n{'─' * 60}\nAllow edit?\n  Yes\n  No\n  ↑/↓ Navigate · enter Confirm",
     ],
     ids=[
         "under-quoted-footers",
@@ -1514,6 +1517,8 @@ def test_agy_pane_that_cannot_be_read_is_never_typed_into(
         "boxed",
         "below-old-composer",
         "last-option-above-running-footer",
+        "under-the-input-box",
+        "key-hints-under-the-input-box",
     ],
 )
 def test_inject_user_message_via_tui_types_nothing_without_agy_composer(
@@ -2184,6 +2189,21 @@ _TOOL_MENU = "Run `rm -rf build`?\n> 1. Yes\n  2. Yes, and don't ask again\n  3.
         (_RUNNING, _RUNNING_DRAFT, f"{_TOOL_MENU}esc to cancel", "paste-buffer", []),
         (_RUNNING, _RUNNING_DRAFT, f"{_TOOL_MENU}esc to cancel", "M-m", ["M-m"]),
         (_IDLE, _IDLE_DRAFT, _TOOL_MENU, "Enter", ["Enter"]),
+        # The menu drawn under agy's input box, which still shows the draft.
+        (
+            _IDLE,
+            _IDLE_DRAFT,
+            f"{_RULE}\n> do the thing\n{_RULE}\n{_TOOL_MENU}",
+            "paste-buffer",
+            [],
+        ),
+        (
+            _RUNNING,
+            _RUNNING_DRAFT,
+            f"{_RULE}\n> do the thing\n{_RULE}\n{_TOOL_MENU}esc to cancel",
+            "M-m",
+            ["M-m"],
+        ),
     ],
     ids=[
         "steer-never-shown",
@@ -2191,6 +2211,8 @@ _TOOL_MENU = "Run `rm -rf build`?\n> 1. Yes\n  2. Yes, and don't ask again\n  3.
         "over-running-footer",
         "before-enter-after-alt-m",
         "before-resent-enter",
+        "under-the-box-after-paste",
+        "under-the-box-before-enter-after-alt-m",
     ],
 )
 def test_submit_key_is_never_typed_into_a_menu_shown_after_the_paste(
