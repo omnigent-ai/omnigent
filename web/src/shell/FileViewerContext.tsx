@@ -70,6 +70,8 @@ interface FileViewerContextType {
    * `openGithubTab` exists, such as a grid pane.
    */
   showPullRequests?: (target: PullRequestsTarget, options: ShowPullRequestsOptions) => void;
+  /** This chat's workspace sidebar shows each pull request in its own tab (Pull Requests v2). */
+  showsPullRequestTabs?: boolean;
   /** Show a host-absolute folder in the Files tree; absent where no Files panel exists. */
   openFolder?: (absolutePath: string) => void;
   /**
@@ -121,6 +123,11 @@ export function useFolderOpener(): ((absolutePath: string) => void) | null {
  */
 export function useOpenGithubTab(): ((prUrl?: string) => void) | null {
   return useContext(FileViewerContext)?.openGithubTab ?? null;
+}
+
+/** Whether this chat's workspace sidebar shows each pull request in its own tab. */
+export function useShowsPullRequestTabs(): boolean {
+  return useContext(FileViewerContext)?.showsPullRequestTabs ?? false;
 }
 
 /** Show a session's pull requests from this chat; falls back to `openGithubTab` where that's all there is. */

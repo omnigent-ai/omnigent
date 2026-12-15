@@ -1,5 +1,5 @@
 import type { Meta, StoryObj } from "@storybook/react-vite";
-import { userEvent } from "storybook/test";
+import { userEvent, within } from "storybook/test";
 import { clearAskUserQuestionDraft } from "@/lib/askUserQuestionDrafts";
 import { AskUserQuestionForm } from "./AskUserQuestionForm";
 
@@ -72,8 +72,10 @@ export const MultiQuestionCarousel: Story = {
   },
   play: async ({ canvasElement }) => {
     await userEvent.click(requiredElement(canvasElement, '[data-testid="ask-user-question-next"]'));
-    await userEvent.click(requiredElement(canvasElement, "#coverage-Loading"));
-    await userEvent.click(requiredElement(canvasElement, "#coverage-Error"));
+    // Input IDs are scoped to the form, so the options are found by their visible labels.
+    // Each label also holds its description, so match its start.
+    await userEvent.click(within(canvasElement).getByLabelText(/^Loading/));
+    await userEvent.click(within(canvasElement).getByLabelText(/^Error/));
   },
 };
 

@@ -194,8 +194,9 @@ def _broadcast(root_id: str) -> None:
             for entry in users.values()
             for connection in entry.connections.values()
         }
+    event = snapshot(root_id, root_id)
     for stream_id in sorted(stream_ids):
-        session_stream.publish(stream_id, snapshot(root_id, stream_id))
+        session_stream.publish(stream_id, {**event, "conversation_id": stream_id})
 
 
 def connect(root_id: str, conversation_id: str, user_id: str, idle: bool) -> str:

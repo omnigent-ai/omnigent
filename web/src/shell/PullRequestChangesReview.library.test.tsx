@@ -424,8 +424,24 @@ describe("the Changes tree beside a pull request's diff", () => {
     expect(readPanelSharePreference("pullRequestReviewTreeShare")).toBeCloseTo(312 / 900, 4);
     act(() => resize(1200));
     expect(column().style.width).toBe("416px");
-    // It grows with its share up to its 520px limit.
+    // A measured review lets the tree pass 520px, up to 48% of the review.
+    expect(edge).toHaveAttribute("aria-valuemax", "576");
     fireEvent.keyDown(edge, { key: "End" });
-    expect(column().style.width).toBe("520px");
+    expect(column().style.width).toBe("576px");
+  });
+
+  it("widens in proportion when the review goes full screen, as the session's tree does", async () => {
+    resetRememberedPaneWidthForTesting(PULL_REQUEST_REVIEW_TREE_WIDTH);
+    const resize = installResizableWidth(1000);
+    renderReview([]);
+    const edge = await screen.findByRole("separator", { name: "Resize changed files" });
+    const column = () => document.querySelector<HTMLElement>("[data-diff-review-tree-column]")!;
+    fireEvent.keyDown(edge, { key: "End" });
+    expect(column().style.width).toBe("480px");
+    // A full-screen review keeps the tree's share instead of stopping at 520px.
+    act(() => resize(1900));
+    expect(column().style.width).toBe("912px");
+    act(() => resize(1000));
+    expect(column().style.width).toBe("480px");
   });
 });

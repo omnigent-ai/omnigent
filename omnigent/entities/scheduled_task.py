@@ -18,8 +18,9 @@ comments, and schema on "scheduled task"; only presentation strings say
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Literal, get_args
+from typing import Any, Literal, get_args
 
 from pydantic import BaseModel, ConfigDict
 
@@ -27,6 +28,21 @@ from pydantic import BaseModel, ConfigDict
 # create that leaves them out gets on a server that supports retries.
 MAX_SCHEDULED_TASK_RETRIES = 5
 DEFAULT_SCHEDULED_TASK_RETRIES = 2
+
+# The project an agent-created automation's new sessions are filed into when the
+# call names none; the web dialog's DEFAULT_AUTOMATION_PROJECT uses the same name.
+DEFAULT_AUTOMATION_PROJECT_NAME = "Omnigent Automation"
+
+
+def create_uses_default_automation_project(args: Mapping[str, object]) -> bool:
+    """Whether a ``sys_scheduled_task_create`` call leaves its project to the default.
+
+    It names no project (``project_id: null`` opts out) and doesn't continue a session.
+    """
+    return (
+        "project_name" not in args and "project_id" not in args and args.get("session_id") is None
+    )
+
 
 # What a due occurrence can do while the task's previous run is still going.
 ScheduledTaskOverlapMode = Literal["allow", "skip", "queue"]
@@ -52,7 +68,9 @@ class ScheduledTask:
     """
     A scheduled task persisted in the ``scheduled_tasks`` table.
 
-    A task's trigger is a required recurring ``rrule``.
+    A task runs on a recurring ``rrule``, or on events when it has a
+    ``trigger_config``. An event-triggered task keeps a rule too: servers that
+    read ``trigger_config`` skip its occurrences, and older ones still run them.
 
     :param id: Primary key from the store's allocator; by default a bare 32-char hex UUID.
     :param workspace_id: Tenant partition key that owns this row.
@@ -123,6 +141,9 @@ class ScheduledTask:
         firing, or ``None``.
     :param updated_at: Unix epoch seconds of the last write, or ``None`` if the
         row has never been updated.
+    :param trigger_config: The event trigger, e.g. ``{"provider": "omnigent",
+        "events": ["turn.completed"]}``, or ``None`` for a scheduled task. Each
+        provider validates its own shape.
     :param kind: ``"automation"``, ``"reminder"`` for a one-time message an
         agent set for its own session, or ``"timer"`` for a wake an agent set with
         ``sys_timer_set``. Clients list both apart from automations, and only a
@@ -163,6 +184,7 @@ class ScheduledTask:
     next_run_at: int | None = None
     project_id: str | None = None
     delegation_ref: str | None = None
+    trigger_config: dict[str, Any] | None = None
 
     @property
     def continues_session(self) -> bool:

@@ -33,6 +33,7 @@ export const SPACES_INFO: ServerInfo = {
   space_copy: true,
   space_templates: true,
   space_template_links: true,
+  space_drafts: true,
 };
 
 /** Shows the router's current location, for asserting where a click navigated. */

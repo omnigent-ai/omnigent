@@ -81,7 +81,9 @@ def test_composer_details_wrap_without_clipping(
             expect(page.locator('[aria-label^="Working directory:"]')).to_have_count(0)
         return
     expect(controls).to_be_visible(timeout=30_000)
-    expect(controls.get_by_role("button")).to_have_count(0)
+    # Directory and branch are plain labels; Session links is the bar's only control.
+    expect(controls.get_by_role("button")).to_have_count(1)
+    expect(controls.get_by_role("button")).to_have_accessible_name("Session links")
     workspace = controls.get_by_test_id("composer-workspace-dir")
     workspace_title = (
         f"Working directory: {_WORKSPACE}" if has_binding else "No working directory bound"
@@ -188,7 +190,9 @@ def test_composer_workspace_labels_use_available_width(
         )
         return
     expect(controls).to_be_visible(timeout=30_000)
-    expect(controls.get_by_role("button")).to_have_count(0)
+    # Directory and branch are plain labels; Session links is the bar's only control.
+    expect(controls.get_by_role("button")).to_have_count(1)
+    expect(controls.get_by_role("button")).to_have_accessible_name("Session links")
     controls.screenshot(path=tmp_path / f"labels-{viewport_width}-{font_size}.png")
 
     # The bar shows the full names while they fit; once a name would have to

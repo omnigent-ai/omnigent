@@ -27,7 +27,7 @@ from importlib.machinery import all_suffixes
 from pathlib import Path
 from typing import ClassVar, Protocol, cast
 
-from omnigent.runner.identity import RUNNER_AUTH_SECRET_ENV_VARS
+from omnigent.runner.identity import RUNNER_AUTH_SECRET_ENV_VARS, strip_runner_auth_secrets
 from omnigent.util.json_types import JsonValue
 
 from .agent_env import DESKTOP_SESSION_ENV_VARS
@@ -69,6 +69,9 @@ HOST_SANDBOX_BACKEND_ENV = "OMNIGENT_HOST_SANDBOX_BACKEND"
 # work ``activate_sandbox`` does. ``none`` is a no-op backend so it
 # doesn't need a wrap.
 _SPAWN_WRAP_BACKENDS = frozenset({"linux_bwrap", "darwin_seatbelt"})
+# Top-level workspace dot-entries the masking backends expose when a spec
+# leaves ``cwd_allow_hidden`` unset, so a ``.venv`` project works as is.
+DEFAULT_CWD_ALLOW_HIDDEN = (".venv",)
 _IMPORT_SUFFIXES = tuple(all_suffixes())
 
 _EDITABLE_PTH_IMPORT = re.compile(r"import (__editable__[A-Za-z0-9_]+_finder); \1\.install\(\)\Z")
@@ -472,6 +475,7 @@ class SandboxPolicy:
     # Framework scratch roots must survive launcher serialization without
     # masking their private runtime files, including the egress socket.
     mask_scan_skip_roots: list[Path] | None = None
+    docker_build: bool = False
 
     def to_jsonable(self) -> dict[str, JsonValue]:
         result: dict[str, JsonValue] = {
@@ -527,10 +531,15 @@ class SandboxPolicy:
             ),
             "mask_scan_skip_roots": _json_string_list(self.mask_scan_skip_roots or []),
         }
+        if self.docker_build:
+            result["docker_build"] = True
         return result
 
     @classmethod
     def from_jsonable(cls, data: dict[str, JsonValue]) -> SandboxPolicy:
+        from .datamodel import parse_docker_build
+
+        docker_build = parse_docker_build(data.get("docker_build", False))
         read_roots_data = data.get("read_roots")
         read_roots = None
         if isinstance(read_roots_data, list):
@@ -615,6 +624,7 @@ class SandboxPolicy:
             copy_on_write_namespace=namespace,
             backend_type=str(data.get("backend_type", "none")),
             active=bool(data.get("active", False)),
+            docker_build=docker_build,
             read_roots=read_roots,
             write_roots=[Path(str(root)) for root in write_roots_data],
             write_files=[Path(str(path)) for path in write_files_data],
@@ -1004,8 +1014,41 @@ def reject_unsupported_harness_sandbox(spec: OSEnvSpec | None, harness: str) -> 
         )
 
 
+def sandbox_hides_workspace_entry(spec: OSEnvSpec | None, name: str) -> bool:
+    """
+    Whether the effective sandbox masks a top-level workspace entry from file tools.
+
+    The masking backends hide every dot-entry whose basename the spec's
+    ``cwd_allow_hidden`` (default :data:`DEFAULT_CWD_ALLOW_HIDDEN`) omits.
+    Any explicit ``mask_paths`` count as hiding it, conservatively.
+
+    :param spec: The OS environment, or ``None`` when the runner falls back to
+        the platform-default sandbox.
+    :param name: The entry's basename, e.g. ``".omnigent"``.
+    :returns: True when sandboxed file tools cannot see the entry.
+    """
+    sandbox = (spec.sandbox if spec is not None else None) or _default_sandbox_for_platform()
+    if sandbox.type not in _SPAWN_WRAP_BACKENDS:
+        return False
+    if sandbox.mask_paths:
+        return True
+    if not name.startswith("."):
+        return False
+    allowed = (
+        sandbox.cwd_allow_hidden
+        if sandbox.cwd_allow_hidden is not None
+        else DEFAULT_CWD_ALLOW_HIDDEN
+    )
+    return "*" not in allowed and name not in allowed
+
+
 def resolve_sandbox(spec: OSEnvSpec, cwd: Path) -> SandboxPolicy:
     sandbox_spec = spec.sandbox or _default_sandbox_for_platform()
+    if sandbox_spec.docker_build:
+        from omnigent.sandbox.docker_build import docker_build_diagnostics, inspect_build_host
+
+        reasons = docker_build_diagnostics(inspect_build_host(sandbox_spec.type))
+        logger.warning("Docker builds are unavailable: %s", "; ".join(reasons))
     if sandbox_spec.git_ssh:
         if sandbox_spec.type not in ("linux_bwrap", "darwin_seatbelt"):
             raise ValueError("git_ssh requires linux_bwrap or darwin_seatbelt")
@@ -1055,6 +1098,7 @@ def resolve_sandbox(spec: OSEnvSpec, cwd: Path) -> SandboxPolicy:
         write_files = [_resolve_grant_root(cwd, root) for root in (sandbox_spec.write_files or [])]
         return SandboxPolicy(
             backend_type="none",
+            docker_build=sandbox_spec.docker_build,
             active=False,
             read_roots=read_roots,
             write_roots=write_roots,
@@ -1062,6 +1106,8 @@ def resolve_sandbox(spec: OSEnvSpec, cwd: Path) -> SandboxPolicy:
             allow_network=True,
         )
     policy = _get_backend(sandbox_spec.type).resolve(spec, cwd)
+    if sandbox_spec.docker_build:
+        policy.docker_build = True
     if policy.tcp_egress:
         policy = replace(policy, allow_network=False)
     if policy.credential_proxy is not None:
@@ -1385,6 +1431,7 @@ def _clone_policy_with(
         copy_on_write_namespace=policy.copy_on_write_namespace,
         backend_type=policy.backend_type,
         active=policy.active,
+        docker_build=policy.docker_build,
         read_roots=read_roots,
         write_roots=write_roots,
         write_files=write_files,
@@ -1628,12 +1675,46 @@ def cleanup_private_tmpdir(tmpdir: Path | None) -> None:
     shutil.rmtree(tmpdir, ignore_errors=True)
 
 
+_MAX_LAUNCHER_TARGET_ENV_BYTES = 1024 * 1024
+
+
+def _launcher_target_environment(path: str) -> dict[str, str]:
+    """Read bounded environment operations for the final target only."""
+    with open(path, "rb") as stream:
+        payload = stream.read(_MAX_LAUNCHER_TARGET_ENV_BYTES + 1)
+    if len(payload) > _MAX_LAUNCHER_TARGET_ENV_BYTES:
+        raise ValueError("Target environment payload is too large")
+    data = json.loads(payload)
+    if not isinstance(data, dict) or set(data) != {"inherit", "unset", "variables", "overrides"}:
+        raise ValueError("Invalid target environment payload")
+    inherit, unset = data["inherit"], data["unset"]
+    variables, overrides = data["variables"], data["overrides"]
+    if not isinstance(inherit, bool) or not isinstance(unset, list):
+        raise ValueError("Invalid target environment operations")
+    if any(not isinstance(name, str) for name in unset) or any(
+        not isinstance(values, dict)
+        or any(
+            not isinstance(name, str) or not isinstance(value, str)
+            for name, value in values.items()
+        )
+        for values in (variables, overrides)
+    ):
+        raise ValueError("Invalid target environment values")
+    environment: dict[str, str] = strip_runner_auth_secrets(os.environ) if inherit else {}
+    for name in unset:
+        environment.pop(name, None)
+    environment.update(variables)
+    environment.update(overrides)
+    return environment
+
+
 def run_launcher(
     encoded_sandbox: str,
     target_path: str,
     argv: list[str],
     *,
     cwd: str | None = None,
+    target_environment_path: str | None = None,
     env_overrides: Mapping[str, str] | None = None,
     _spawn_wrapped: bool = False,
 ) -> int:
@@ -1743,7 +1824,13 @@ def run_launcher(
             # The inline carries the RE-ENCODED policy so the in-wrap
             # pass decodes the same granted scratch root the profile
             # was built from.
-            inline = _launcher_inline_source(target_path, sandbox, cwd=cwd, _spawn_wrapped=True)
+            inline = _launcher_inline_source(
+                target_path,
+                sandbox,
+                cwd=cwd,
+                target_environment_path=target_environment_path,
+                _spawn_wrapped=True,
+            )
             launcher_argv = [sys.executable, "-I", "-c", inline, *argv]
             wrapped = list(
                 backend.wrap_launcher_argv(
@@ -1823,7 +1910,16 @@ def run_launcher(
     try:
         activate_sandbox(sandbox)
         logger.info("[omnigent-sandbox] activated; spawning target=%s", target_path)
-        completed = subprocess.run(target_argv, cwd=cwd)
+        if target_environment_path is None:
+            completed = subprocess.run(target_argv, cwd=cwd)
+        else:
+            target_environment = _launcher_target_environment(target_environment_path)
+            target_environment.pop(SHARED_ENVIRONMENT_VAR, None)
+            for secret_name in RUNNER_AUTH_SECRET_ENV_VARS:
+                target_environment.pop(secret_name, None)
+            if sandbox.active:
+                target_environment.pop(HOST_SANDBOX_BACKEND_ENV, None)
+            completed = subprocess.run(target_argv, cwd=cwd, env=target_environment)
         logger.info("[omnigent-sandbox] target exited rc=%s", completed.returncode)
         return int(completed.returncode)
     finally:
@@ -1859,6 +1955,7 @@ def _launcher_inline_source(
     sandbox: SandboxPolicy,
     *,
     cwd: str | None = None,
+    target_environment_path: str | None = None,
     env_overrides_path: str | None = None,
     _spawn_wrapped: bool = False,
 ) -> str:
@@ -1873,13 +1970,20 @@ def _launcher_inline_source(
         if env_overrides_path is not None
         else "None"
     )
+    target_environment_argument = (
+        f"target_environment_path={target_environment_path!r}, "
+        if target_environment_path is not None
+        else ""
+    )
     return (
         "import logging, sys; "
         f"sys.path.insert(0, {str(_project_root())!r}); "
         "logging.basicConfig(level=logging.INFO, format='%(message)s', stream=sys.stderr); "
         "from omnigent.inner.sandbox import run_launcher, _read_launcher_env_overrides; "
         f"raise SystemExit(run_launcher({encoded!r}, {target_path!r}, sys.argv[1:], "
-        f"cwd={cwd!r}, env_overrides={overrides}, _spawn_wrapped={_spawn_wrapped!r}))"
+        f"cwd={cwd!r}, env_overrides={overrides}, "
+        f"{target_environment_argument}"
+        f"_spawn_wrapped={_spawn_wrapped!r}))"
     )
 
 
@@ -2197,6 +2301,15 @@ def _shared_python_runtime_entries(stdlib_roots: set[Path]) -> set[Path]:
     return entries
 
 
+def _interpreter_startup_entries(executable: Path) -> set[Path]:
+    """Name the config files this executable reads beside itself before containment."""
+    return {
+        executable.parent / "pyvenv.cfg",
+        executable.parent.parent / "pyvenv.cfg",
+        executable.with_name(executable.name + "._pth"),
+    }
+
+
 def _validate_launcher_runtime(sandbox: SandboxPolicy) -> None:
     """Reject writes to code or startup configuration used before containment."""
     if not sandbox.active or sandbox.backend_type not in _SPAWN_WRAP_BACKENDS:
@@ -2223,8 +2336,7 @@ def _validate_launcher_runtime(sandbox: SandboxPolicy) -> None:
         trees.update(prefix / name for name in ("lib", "lib64", "Lib", "DLLs"))
     for executable in _launcher_path_variants(Path(sys.executable)):
         entries.add(executable)
-        entries.add(executable.parent / "pyvenv.cfg")
-        entries.add(executable.parent.parent / "pyvenv.cfg")
+        entries.update(_interpreter_startup_entries(executable))
         trees.add(executable.parent.parent / "lib")
 
     paths = sysconfig.get_paths()
@@ -2289,6 +2401,7 @@ def create_exec_launcher(
     sandbox: SandboxPolicy,
     *,
     cwd: str | None = None,
+    target_environment_path: str | None = None,
     env_overrides: Mapping[str, str] | None = None,
 ) -> str:
     """Write an executable launcher that runs ``target_path`` inside ``sandbox``.
@@ -2308,6 +2421,8 @@ def create_exec_launcher(
         poison the launcher's trusted runtime before containment.
     :raises ValueError: If a write grant includes the launcher directory.
     """
+    if target_environment_path is not None and not Path(target_environment_path).is_absolute():
+        raise ValueError("Target environment payload path must be absolute")
     if sandbox.tcp_egress and sandbox.tcp_egress_socket_path is None:
         raise ValueError("tcp_egress requires its parent broker before creating a launcher")
     if sandbox.active and sandbox.backend_type in _SPAWN_WRAP_BACKENDS and env_overrides:
@@ -2343,9 +2458,17 @@ def create_exec_launcher(
                     sandbox, _launcher_path_variants(Path(path)), set()
                 )
             inline = (
-                _launcher_inline_source(target_path, sandbox, cwd=cwd, env_overrides_path=path)
+                _launcher_inline_source(
+                    target_path,
+                    sandbox,
+                    cwd=cwd,
+                    env_overrides_path=path,
+                    target_environment_path=target_environment_path,
+                )
                 if env_overrides is not None
-                else _launcher_inline_source(target_path, sandbox, cwd=cwd)
+                else _launcher_inline_source(
+                    target_path, sandbox, cwd=cwd, target_environment_path=target_environment_path
+                )
             )
             if os.name == "nt":
                 # The py launcher selects this interpreter through the shebang.

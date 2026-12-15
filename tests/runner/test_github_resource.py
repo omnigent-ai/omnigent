@@ -15,6 +15,7 @@ import os
 import shutil
 import subprocess
 import threading
+import time
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -31,6 +32,7 @@ from omnigent.runner.github_resource import (
     github_pr_diff,
 )
 from omnigent.runner.session_prs import PullRequestRef
+from tests._helpers.polling import poll_until
 from tests.budgets import budget
 
 
@@ -138,6 +140,18 @@ def test_gh_keeps_a_callers_timeout_and_starts_nothing_past_its_deadline(
     assert gh_starts == [
         {"argv": ["gh", "api", "user"], "cwd": "/workspace", "timeout": 90.0, "env": None}
     ]
+
+
+def test_a_gh_invocation_never_shows_its_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(github_resource, "_in_sandbox", lambda: False)
+    # The environment it copies is synthetic, so a failure can't print real credentials.
+    monkeypatch.setattr(os, "environ", dict(SYNTHETIC_ENVIRONMENT))
+    invocation = github_resource._gh_invocation(["api", "user"], token="gho_secret", host=None)
+
+    assert invocation.env is not None and invocation.env["GH_TOKEN"] == "gho_secret"
+    shown = repr(invocation)
+    assert [value for value in invocation.env.values() if value in shown] == []
+    assert "api" in shown
 
 
 def test_concurrent_steps_keep_their_own_target_host(
@@ -264,14 +278,22 @@ def repo(tmp_path: Path, repo_template: Path) -> Path:
     return tmp_path
 
 
-def test_github_info_gh_not_installed(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.fixture
+def remote_repo(repo: Path) -> Path:
+    """:func:`repo` with an ``origin`` remote on github.com."""
+    _run(["git", "remote", "add", "origin", "https://github.com/example/app.git"], repo)
+    return repo
+
+
+def test_github_info_gh_not_installed(remote_repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Without ``gh`` there's no PR knowable, so base/pr/repo are null.
 
     ``available`` still reflects "is a git repo" and reports the branch; the tab
     is a pure PR view, so ``base_ref`` is null until a PR resolves it.
     """
     monkeypatch.setattr(github_resource.shutil, "which", lambda _name: None)
-    info = github_info(str(repo))
+    info = github_info(str(remote_repo))
+    assert "reason" not in info
     assert info["available"] is True
     assert info["gh_available"] is False
     assert info["authenticated"] is False
@@ -438,6 +460,8 @@ def test_github_info_pr_via_commit_fork_fallback(
     assert info["pr"]["number"] == 77
     assert info["pr"]["head_ref"] == "daniellok-db/feature"
     assert info["base_ref"] == "main"
+    # With no default set yet, gh's default becomes the PR's base, passed after `--`.
+    assert ("repo", "set-default", "--", "acme/repo") in calls
     # Resolved via the FORK's commits/{sha}/pulls, never a base-repo branch list.
     assert any(c[0] == "api" and "daniellok-db/repo/commits/" in c[1] for c in calls)
 
@@ -683,7 +707,7 @@ def test_head_commit_shas_includes_head(repo: Path) -> None:
 
 
 def test_github_info_enumerates_accounts_only_when_repo_unreachable(
-    repo: Path, monkeypatch: pytest.MonkeyPatch
+    remote_repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Accounts (for the selector) are enumerated only when the repo can't be
     reached — no PR resolves AND `gh repo view` fails."""
@@ -709,11 +733,74 @@ def test_github_info_enumerates_accounts_only_when_repo_unreachable(
     monkeypatch.setattr(github_resource, "_gh", fake_gh)
     monkeypatch.setattr(github_resource.shutil, "which", lambda _name: "/usr/bin/gh")
 
-    info = github_info(str(repo))
+    info = github_info(str(remote_repo))
     assert {a["login"] for a in info["accounts"]} == {"alice", "bob"}
     # No stored preference → the active account is selected. No `remotes` field.
     assert info["selected_account"] == "alice"
     assert "remotes" not in info and "default_remote" not in info
+    assert "reason" not in info
+
+
+def test_github_info_without_a_remote_says_so_instead_of_offering_accounts(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A checkout with no remote has no repo to reach, so no account could help."""
+    calls: list[tuple[str, ...]] = []
+
+    def fake_gh(
+        argv: Sequence[str], *, cwd: str, token: str | None = None
+    ) -> tuple[int, str, str]:
+        calls.append(tuple(argv[:2]))
+        return (1, "", "no git remotes found")
+
+    monkeypatch.setattr(github_resource, "_gh", fake_gh)
+    monkeypatch.setattr(github_resource.shutil, "which", lambda _name: "/usr/bin/gh")
+
+    info = github_info(str(repo))
+
+    assert info["available"] is True
+    assert info["reason"] == "no_remote"
+    assert info["branch"] == "feature"
+    assert info["repo"] is None and info["pr"] is None
+    assert "accounts" not in info
+    # gh's sign-in check goes over the network and can't change the answer.
+    assert ("auth", "status") not in calls
+
+
+def test_github_info_without_a_remote_or_gh_says_there_is_no_remote(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Installing gh wouldn't help a checkout with no remote, so the info names the remote."""
+    monkeypatch.setattr(github_resource.shutil, "which", lambda _name: None)
+
+    info = github_info(str(repo))
+
+    assert info["available"] is True
+    assert info["gh_available"] is False
+    assert info["reason"] == "no_remote"
+    assert info["branch"] == "feature"
+
+
+def test_github_info_without_a_remote_keeps_the_repo_gh_resolves(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """gh can name a repo with no remote, e.g. from ``GH_REPO``; that answer stands."""
+
+    def fake_gh(
+        argv: Sequence[str], *, cwd: str, token: str | None = None
+    ) -> tuple[int, str, str]:
+        if tuple(argv[:2]) == ("repo", "view"):
+            view = {"nameWithOwner": "example/app", "url": "https://github.com/example/app"}
+            return (0, json.dumps(view), "")
+        return (1, "", "no pull requests found")
+
+    monkeypatch.setattr(github_resource, "_gh", fake_gh)
+    monkeypatch.setattr(github_resource.shutil, "which", lambda _name: "/usr/bin/gh")
+
+    info = github_info(str(repo))
+
+    assert info["repo"]["name_with_owner"] == "example/app"
+    assert "reason" not in info
 
 
 def _two_accounts_unreachable_repo(monkeypatch: pytest.MonkeyPatch, *, saved: str | None) -> None:
@@ -741,25 +828,25 @@ def _two_accounts_unreachable_repo(monkeypatch: pytest.MonkeyPatch, *, saved: st
 
 
 def test_github_info_in_a_sandbox_names_only_the_account_its_writes_use(
-    repo: Path, monkeypatch: pytest.MonkeyPatch
+    remote_repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A sandbox writes as gh's active account whatever is saved, so the info names only it."""
     _two_accounts_unreachable_repo(monkeypatch, saved="bob")
     monkeypatch.setattr(github_resource, "_in_sandbox", lambda: True)
 
-    info = github_info(str(repo))
+    info = github_info(str(remote_repo))
 
     assert [a["login"] for a in info["accounts"]] == ["alice"]
     assert info["selected_account"] == "alice"
 
 
 def test_github_info_outside_a_sandbox_names_the_saved_account(
-    repo: Path, monkeypatch: pytest.MonkeyPatch
+    remote_repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _two_accounts_unreachable_repo(monkeypatch, saved="bob")
     monkeypatch.setattr(github_resource, "_in_sandbox", lambda: False)
 
-    info = github_info(str(repo))
+    info = github_info(str(remote_repo))
 
     assert {a["login"] for a in info["accounts"]} == {"alice", "bob"}
     assert info["selected_account"] == "bob"
@@ -1596,22 +1683,481 @@ def test_list_accounts_parses_hosts_json(monkeypatch: pytest.MonkeyPatch) -> Non
     assert accounts[0]["active"] is True
 
 
-def test_list_accounts_falls_back_on_old_gh(monkeypatch: pytest.MonkeyPatch) -> None:
-    """An old gh without ``--json hosts`` → plain ``gh auth status`` decides the bool."""
+def test_list_accounts_falls_back_on_old_gh(
+    monkeypatch: pytest.MonkeyPatch, accounts_clock: list[float]
+) -> None:
+    """An old gh without ``--json hosts`` → plain ``gh auth status`` decides the bool by its
+    exit code alone, and that answer is never kept through a later failed check."""
+    plain_status: list[tuple[int | None, str, str]] = [(0, "", "")]
 
     def fake_gh(
         argv: Sequence[str], *, cwd: str, token: str | None = None
-    ) -> tuple[int, str, str]:
+    ) -> tuple[int | None, str, str]:
         if "--json" in argv:
             return (1, "", "unknown flag: --json")
         if tuple(argv[:2]) == ("auth", "status"):
-            return (0, "", "")
+            return plain_status[0]
         return (1, "", "")
 
     monkeypatch.setattr(github_resource, "_gh", fake_gh)
     authed, accounts = github_resource._list_accounts("/root")
     assert authed is True
     assert accounts == []
+
+    # Whatever it prints, the plain check's exit code is its answer, and nothing is kept:
+    # an old gh never gave a structured listing to keep. A check that never finished, or
+    # that a rate-limiting wrapper refused (EX_TEMPFAIL, an exit gh never uses), is no answer.
+    for status, signed_in, unanswered in [
+        ((None, "", ""), False, True),
+        ((1, "", "X Timeout trying to log in to github.com account octo (keyring)"), False, False),
+        ((0, "", "✓ Logged in to timeout.example.com account rate-limit (keyring)"), True, False),
+        ((75, "", "[command_timer] Rate limit reached for gh auth; retry in 1sec."), False, True),
+        ((4, "", "To get started with GitHub CLI, please run:  gh auth login"), False, False),
+    ]:
+        plain_status[0] = status
+        accounts_clock[0] += github_resource._ACCOUNTS_FRESH_SECONDS + 1
+        with github_resource.accounts_check_scope() as check:
+            assert github_resource._list_accounts("/root") == (signed_in, [])
+        assert check.unanswered is unanswered
+
+
+class _ScriptedAuthGh:
+    """A ``gh`` whose account checks answer in turn, then keep answering the last."""
+
+    def __init__(self, *listings: tuple[int | None, str, str]) -> None:
+        self.listings = list(listings)
+        self.calls: list[list[str]] = []
+
+    def __call__(
+        self, argv: Sequence[str], *, cwd: str, token: str | None = None
+    ) -> tuple[int, str, str]:
+        del cwd, token
+        self.calls.append(list(argv))
+        if list(argv[:2]) != ["auth", "status"]:
+            return (1, "", "")
+        if "--json" not in argv:
+            return (1, "", "")
+        return self.listings.pop(0) if len(self.listings) > 1 else self.listings[0]
+
+    def account_checks(self) -> int:
+        return sum(1 for call in self.calls if call[:2] == ["auth", "status"])
+
+
+def _hosts_json(*accounts: dict[str, object], host: str = "github.com") -> str:
+    return json.dumps({"hosts": {host: list(accounts)}} if accounts else {"hosts": {}})
+
+
+def _listing(*logins: str, host: str = "github.com") -> tuple[int, str, str]:
+    entries = [
+        {"login": login, "active": i == 0, "state": "success", "host": host}
+        for i, login in enumerate(logins)
+    ]
+    return 0, _hosts_json(*entries, host=host), ""
+
+
+# A rate-limited or timed-out gh: a failed exit with no answer on stdout.
+_NO_ANSWER = (75, "", "[command_timer] Rate limit reached for gh auth; retry in 1sec.")
+
+
+@pytest.fixture
+def accounts_clock(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    now = [1000.0]
+    monkeypatch.setattr(github_resource, "_accounts_clock", lambda: now[0])
+    return now
+
+
+def test_every_read_within_a_listings_freshness_shares_it(
+    monkeypatch: pytest.MonkeyPatch, accounts_clock: list[float]
+) -> None:
+    gh = _ScriptedAuthGh(_listing("octo"), _listing("octo", "hubot"))
+    monkeypatch.setattr(github_resource, "_gh", gh)
+
+    for _ in range(14):
+        assert github_resource._list_accounts("/root")[1][0]["login"] == "octo"
+    assert gh.account_checks() == 1
+
+    accounts_clock[0] += github_resource._ACCOUNTS_FRESH_SECONDS + 1
+    assert [a["login"] for a in github_resource._list_accounts("/root")[1]] == ["octo", "hubot"]
+    assert gh.account_checks() == 2
+
+
+def test_a_check_with_no_answer_keeps_the_last_listing_until_it_is_too_old(
+    monkeypatch: pytest.MonkeyPatch, accounts_clock: list[float]
+) -> None:
+    gh = _ScriptedAuthGh(_listing("octo"), _NO_ANSWER)
+    monkeypatch.setattr(github_resource, "_gh", gh)
+    assert github_resource._list_accounts("/root") == (
+        True,
+        [{"login": "octo", "active": True, "state": "success", "host": "github.com"}],
+    )
+
+    accounts_clock[0] += github_resource._ACCOUNTS_FRESH_SECONDS + 1
+    authenticated, accounts = github_resource._list_accounts("/root")
+    assert authenticated is True
+    assert [a["login"] for a in accounts] == ["octo"]
+
+    accounts_clock[0] += github_resource._ACCOUNTS_LAST_GOOD_SECONDS
+    assert github_resource._list_accounts("/root") == (False, [])
+
+
+def test_an_answered_listing_always_replaces_the_last_even_with_no_accounts(
+    monkeypatch: pytest.MonkeyPatch, accounts_clock: list[float]
+) -> None:
+    gh = _ScriptedAuthGh(_listing("octo"), _listing())
+    monkeypatch.setattr(github_resource, "_gh", gh)
+    github_resource._list_accounts("/root")
+
+    accounts_clock[0] += github_resource._ACCOUNTS_FRESH_SECONDS + 1
+
+    assert github_resource._list_accounts("/root") == (False, [])
+
+
+def test_a_listed_account_keeps_only_its_login_host_and_state(
+    monkeypatch: pytest.MonkeyPatch, accounts_clock: list[float]
+) -> None:
+    del accounts_clock
+    listing = {
+        "hosts": {
+            "github.com": [
+                {
+                    "login": "octo",
+                    "active": True,
+                    "state": "success",
+                    "host": "github.com",
+                    "token": "not-a-real-token",
+                    "tokenSource": "keyring",
+                    "scopes": "repo",
+                }
+            ]
+        }
+    }
+    monkeypatch.setattr(github_resource, "_gh", _ScriptedAuthGh((0, json.dumps(listing), "")))
+
+    github_resource._list_accounts("/root")
+
+    assert github_resource._accounts_listed is not None
+    assert github_resource._accounts_listed[2] == [
+        {"login": "octo", "active": True, "state": "success", "host": "github.com"}
+    ]
+
+
+_OCTO = {"login": "octo", "active": True, "state": "success", "host": "github.com"}
+# Whatever gh, GitHub or a wrapper prints on stderr, none of it is read.
+_ANY_STDERR = {
+    "none": "",
+    "github-rate-limit": "API rate limit exceeded for user ID 1.",
+    "gh-timeout": "X Timeout trying to log in to github.com account limit (keyring)",
+    "signed-out": "You are not logged into any GitHub hosts. To log in, run: gh auth login",
+}
+
+
+@pytest.mark.parametrize("stderr", list(_ANY_STDERR.values()), ids=list(_ANY_STDERR))
+@pytest.mark.parametrize(
+    ("rc", "stdout", "answer"),
+    [
+        (0, _hosts_json(_OCTO), (True, ["octo"])),
+        (0, _hosts_json(), (False, [])),
+        (0, _hosts_json({**_OCTO, "state": "error"}), (False, ["octo"])),
+        (1, _hosts_json(_OCTO), (True, ["octo"])),
+        (0, "", None),
+        (0, "{", None),
+        (0, "[]", None),
+        (0, "{}", None),
+        (0, '{"hosts": []}', None),
+        (1, "", None),
+        (75, "", None),
+        (None, "", None),
+    ],
+    ids=[
+        "rc0-signed-in",
+        "rc0-signed-out",
+        "rc0-failing-token",
+        "rc1-with-json",
+        "rc0-no-json",
+        "rc0-invalid-json",
+        "rc0-json-list",
+        "rc0-no-hosts",
+        "rc0-hosts-not-an-object",
+        "rc1-no-json",
+        "wrapper-rate-limit",
+        "timed-out",
+    ],
+)
+def test_a_listing_is_read_by_its_json_alone(
+    monkeypatch: pytest.MonkeyPatch,
+    accounts_clock: list[float],
+    rc: int | None,
+    stdout: str,
+    stderr: str,
+    answer: tuple[bool, list[str]] | None,
+) -> None:
+    """JSON on stdout is gh's answer, whatever the exit code; no JSON is no answer, which
+    keeps the last listing, marked failed. stderr never changes either."""
+    # The last good listing names a login, ``limit``, that appears inside gh's own wording.
+    last_good = (0, _hosts_json({**_OCTO, "login": "limit"}), "")
+    gh = _ScriptedAuthGh(last_good, (rc, stdout, stderr))
+    monkeypatch.setattr(github_resource, "_gh", gh)
+    github_resource._list_accounts("/root")
+    accounts_clock[0] += github_resource._ACCOUNTS_FRESH_SECONDS + 1
+
+    with github_resource.accounts_check_scope() as reported:
+        authenticated, accounts = github_resource._list_accounts("/root")
+
+    if answer is None:
+        assert (authenticated, [a["login"] for a in accounts]) == (True, ["limit"])
+        assert reported.unanswered is True
+        # No old-gh fallback runs while there's a structured listing to keep.
+        assert ["auth", "status"] not in gh.calls
+    else:
+        assert (authenticated, [a["login"] for a in accounts]) == answer
+        assert reported.unanswered is False
+
+
+def test_a_sign_out_gh_answers_in_json_holds_through_a_later_check_with_no_answer(
+    monkeypatch: pytest.MonkeyPatch, accounts_clock: list[float]
+) -> None:
+    # gh 2.99 signed out of every host: exit 0, an empty listing, and English on stderr.
+    signed_out = (0, _hosts_json(), "You are not logged into any GitHub hosts.")
+    gh = _ScriptedAuthGh(_listing("octo"), signed_out, _NO_ANSWER)
+    monkeypatch.setattr(github_resource, "_gh", gh)
+    github_resource._list_accounts("/root")
+    accounts_clock[0] += github_resource._ACCOUNTS_FRESH_SECONDS + 1
+
+    assert github_resource._list_accounts("/root") == (False, [])
+
+    accounts_clock[0] += github_resource._ACCOUNTS_FRESH_SECONDS + 1
+    with github_resource.accounts_check_scope() as reported:
+        assert github_resource._list_accounts("/root") == (False, [])
+    assert reported.unanswered is True
+
+
+def test_a_refresh_with_no_answer_isnt_retried_until_the_freshness_window_passes(
+    monkeypatch: pytest.MonkeyPatch, accounts_clock: list[float]
+) -> None:
+    gh = _ScriptedAuthGh(_listing("octo"), _NO_ANSWER)
+    monkeypatch.setattr(github_resource, "_gh", gh)
+    with github_resource.accounts_check_scope() as first:
+        github_resource._list_accounts("/root")
+    accounts_clock[0] += github_resource._ACCOUNTS_FRESH_SECONDS + 1
+    github_resource._list_accounts("/root")
+    checks = gh.account_checks()
+
+    # Reads one after another within the window take that refresh's outcome without gh.
+    for _ in range(5):
+        accounts_clock[0] += 5
+        with github_resource.accounts_check_scope() as kept:
+            assert [a["login"] for a in github_resource._list_accounts("/root")[1]] == ["octo"]
+        assert kept.unanswered is True
+        assert kept.listed_at == first.listed_at
+    assert gh.account_checks() == checks
+
+    accounts_clock[0] += github_resource._ACCOUNTS_FRESH_SECONDS
+    github_resource._list_accounts("/root")
+    assert gh.account_checks() == checks + 1
+
+    # The last good listing still expires 10 minutes after it was listed, not after a retry.
+    accounts_clock[0] = 1000.0 + github_resource._ACCOUNTS_LAST_GOOD_SECONDS + 1
+    assert github_resource._list_accounts("/root") == (False, [])
+    accounts_clock[0] += 1
+    assert github_resource._list_accounts("/root") == (False, [])
+
+
+def test_the_sandbox_merge_guard_reads_the_active_login_now(
+    monkeypatch: pytest.MonkeyPatch, accounts_clock: list[float]
+) -> None:
+    del accounts_clock
+    gh = _ScriptedAuthGh(_listing("octo"), _listing("hubot"), _NO_ANSWER)
+    monkeypatch.setattr(github_resource, "_gh", gh)
+    github_resource._list_accounts("/root")
+
+    # The cached listing still names octo, but gh's active account is now hubot.
+    assert github_resource._active_login("/root", "github.com") == "hubot"
+    # A listing with no answer names no one, so the guard refuses.
+    assert github_resource._active_login("/root", "github.com") is None
+
+
+def _read_pr_info(
+    monkeypatch: pytest.MonkeyPatch, gh: _ScriptedAuthGh, host: str = "github.com"
+) -> dict[str, object]:
+    monkeypatch.setattr(github_resource, "_gh", gh)
+    monkeypatch.setattr(github_resource.shutil, "which", lambda _name: "/bin/gh")
+    monkeypatch.setattr(github_resource._config, "github_account_preference", lambda _key: None)
+    reference = PullRequestRef.from_url(f"https://{host}/example/repo/pull/7")
+    return github_resource._reference_info("/root", reference)
+
+
+def test_a_pr_read_reports_a_check_with_no_answer_and_when_its_accounts_were_listed(
+    monkeypatch: pytest.MonkeyPatch, accounts_clock: list[float]
+) -> None:
+    gh = _ScriptedAuthGh(_listing("octo"), _NO_ANSWER)
+    first = _read_pr_info(monkeypatch, gh)
+    assert "accounts_check" not in first
+    listed_at = first["accounts_checked_at"]
+    assert isinstance(listed_at, float)
+
+    accounts_clock[0] += github_resource._ACCOUNTS_FRESH_SECONDS + 1
+    kept = _read_pr_info(monkeypatch, gh)
+
+    assert kept["accounts_check"] == "failed"
+    assert kept["accounts_checked_at"] == listed_at
+    assert kept["selected_account"] == "octo"
+
+
+def test_a_pr_read_on_a_known_host_shares_the_listing_and_one_on_an_unknown_host_runs_no_gh(
+    monkeypatch: pytest.MonkeyPatch, accounts_clock: list[float], tmp_path: Path
+) -> None:
+    monkeypatch.setenv("GH_CONFIG_DIR", str(tmp_path))
+    monkeypatch.delenv("GH_HOST", raising=False)
+    monkeypatch.setenv("OMNIGENT_GIT_PROVIDER_GITHUB_HOSTS", "github.example.com")
+    gh = _ScriptedAuthGh(_listing("octo", host="github.example.com"), _NO_ANSWER)
+    _read_pr_info(monkeypatch, gh, host="github.example.com")
+    accounts_clock[0] += github_resource._ACCOUNTS_FRESH_SECONDS + 1
+
+    kept = _read_pr_info(monkeypatch, gh, host="github.example.com")
+    assert kept["accounts_check"] == "failed"
+    assert kept["selected_account"] == "octo"
+    checks = gh.account_checks()
+
+    unknown = _read_pr_info(monkeypatch, gh, host="unknown.example.com")
+    assert unknown["accounts"] == []
+    assert "accounts_check" not in unknown
+    assert gh.account_checks() == checks
+
+
+def test_a_pr_read_reports_a_sign_out_as_an_answer(
+    monkeypatch: pytest.MonkeyPatch, accounts_clock: list[float]
+) -> None:
+    gh = _ScriptedAuthGh(_listing("octo"), _listing())
+    _read_pr_info(monkeypatch, gh)
+    accounts_clock[0] += github_resource._ACCOUNTS_FRESH_SECONDS + 1
+
+    signed_out = _read_pr_info(monkeypatch, gh)
+
+    assert "accounts_check" not in signed_out
+    assert signed_out["accounts"] == []
+    assert signed_out["selected_account"] is None
+
+
+class _CountingLock:
+    """A lock that counts the callers who started waiting for it."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.waiting = 0
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        if blocking:
+            self.waiting += 1
+        return self._lock.acquire(blocking, timeout)
+
+    def release(self) -> None:
+        self._lock.release()
+
+
+class _HeldAuthGh:
+    """A gh whose account listing gives no answer, and the first one only once released."""
+
+    def __init__(self) -> None:
+        self.release = threading.Event()
+        self.calls: list[list[str]] = []
+        self._lock = threading.Lock()
+
+    def __call__(
+        self, argv: Sequence[str], *, cwd: str, token: str | None = None
+    ) -> tuple[int, str, str]:
+        del cwd, token
+        with self._lock:
+            self.calls.append(list(argv))
+            first = len(self.calls) == 1
+        if first:
+            assert self.release.wait(budget(10))
+        return _NO_ANSWER
+
+
+def test_reads_waiting_on_a_failed_refresh_share_its_outcome(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gh = _HeldAuthGh()
+    lock = _CountingLock()
+    monkeypatch.setattr(github_resource, "_gh", gh)
+    monkeypatch.setattr(github_resource, "_accounts_refresh_lock", lock)
+    results: list[tuple[bool, list[dict[str, object]]]] = []
+
+    def read() -> None:
+        results.append(github_resource._list_accounts("/root"))
+
+    readers = [threading.Thread(target=read) for _ in range(6)]
+    try:
+        for reader in readers:
+            reader.start()
+        # One reader holds the refresh; the other five wait on it.
+        poll_until(lambda: lock.waiting == 5, timeout_s=budget(5))
+    finally:
+        gh.release.set()
+        for reader in readers:
+            if reader.is_alive():
+                reader.join(budget(10))
+
+    # One listing and its old-gh fallback answered all six readers.
+    assert [call[:3] for call in gh.calls] == [
+        ["auth", "status", "--json"],
+        ["auth", "status"],
+    ]
+    assert results == [(False, [])] * 6
+
+
+def test_a_read_that_misses_the_cache_as_a_refresh_finishes_takes_that_refresh(
+    monkeypatch: pytest.MonkeyPatch, accounts_clock: list[float]
+) -> None:
+    gh = _ScriptedAuthGh(_listing("octo"), _listing("hubot"), _listing("never-listed"))
+    monkeypatch.setattr(github_resource, "_gh", gh)
+    github_resource._list_accounts("/root")
+    accounts_clock[0] += github_resource._ACCOUNTS_FRESH_SECONDS + 1
+    cached_accounts = github_resource._cached_accounts
+    looks: list[float] = []
+
+    def another_read_refreshes_after_the_first_look(max_age: float) -> object:
+        looks.append(max_age)
+        answer = cached_accounts(max_age)
+        if len(looks) == 1:
+            # Another read runs a whole refresh after this one found the listing stale.
+            worker = threading.Thread(target=github_resource._list_accounts, args=("/root",))
+            worker.start()
+            worker.join(budget(10))
+        return answer
+
+    monkeypatch.setattr(
+        github_resource, "_cached_accounts", another_read_refreshes_after_the_first_look
+    )
+
+    assert [a["login"] for a in github_resource._list_accounts("/root")[1]] == ["hubot"]
+    assert gh.account_checks() == 2
+
+
+def test_a_read_waiting_on_a_refresh_stops_at_its_own_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gh = _HeldAuthGh()
+    monkeypatch.setattr(github_resource, "_gh", gh)
+    holder = threading.Thread(target=github_resource._list_accounts, args=("/root",))
+    holder.start()
+    poll_until(lambda: len(gh.calls) == 1, timeout_s=budget(5))
+    timed_out: list[bool] = []
+
+    try:
+        with github_resource._gh_deadline_scope(time.monotonic() + 0.2):
+            started = time.monotonic()
+            assert github_resource._list_accounts("/root") == (False, [])
+            waited = time.monotonic() - started
+            timed_out.append(github_resource._gh_timed_out.get())
+    finally:
+        gh.release.set()
+        holder.join(budget(10))
+
+    assert waited < budget(2)
+    assert timed_out == [True]
+    # Only the holder's listing and its fallback ran; the waiting read ran no gh call.
+    assert [call[:3] for call in gh.calls] == [["auth", "status", "--json"], ["auth", "status"]]
 
 
 def test_account_token_for_none_in_sandbox(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1630,8 +2176,9 @@ def test_account_token_for_none_without_preference(monkeypatch: pytest.MonkeyPat
     assert github_resource._account_token_for("/root") is None
 
 
+@pytest.mark.parametrize("remote", ["fork", "-fork"])
 def test_set_github_preference_sets_default_and_account(
-    repo: Path, monkeypatch: pytest.MonkeyPatch
+    repo: Path, monkeypatch: pytest.MonkeyPatch, remote: str
 ) -> None:
     """A selection runs ``gh repo set-default`` (remote) and stores the account pref
     keyed by the workspace, not the base repo."""
@@ -1652,8 +2199,9 @@ def test_set_github_preference_sets_default_and_account(
         return (0, "", "")
 
     monkeypatch.setattr(github_resource, "_gh", fake_gh)
-    out = github_resource.set_github_preference(str(repo), account="bob", remote="fork")
-    assert ("repo", "set-default", "fork") in calls
+    out = github_resource.set_github_preference(str(repo), account="bob", remote=remote)
+    # After `--`, a remote named like a flag still reaches gh as the remote.
+    assert ("repo", "set-default", "--", remote) in calls
     assert saved == {"key": "/ws/omnigent", "login": "bob"}
     assert out == {"stub": True}
 
@@ -2205,7 +2753,7 @@ def test_commit_fallback_fetch_retries_without_forbidden_checks_field(
     ]
 
 
-@pytest.mark.parametrize("failure", [None, "api", "enterprise_auth", "invalid_json"])
+@pytest.mark.parametrize("failure", [None, "api", "enterprise_host", "invalid_json"])
 def test_busy_pr_reads_latest_comments_without_losing_feed_on_failure(monkeypatch, failure):
     old = [{"body": f"old-{i}", "createdAt": "2026-01-01"} for i in range(100)]
     latest = [
@@ -2213,7 +2761,7 @@ def test_busy_pr_reads_latest_comments_without_losing_feed_on_failure(monkeypatc
         for i in range(100)
     ]
     calls = []
-    host = "ghe.example.com" if failure == "enterprise_auth" else "github.com"
+    host = "ghe.example.com" if failure == "enterprise_host" else "github.com"
     monkeypatch.setattr(github_resource, "_list_accounts", lambda _root: (False, []))
 
     def gh(argv, **kwargs):
@@ -2266,10 +2814,11 @@ def test_busy_pr_reads_latest_comments_without_losing_feed_on_failure(monkeypatc
     payload = github_resource._comments_payload(data)
     assert payload["timeline_events"] == []
     assert payload["timeline_partial"] is True
-    assert len(calls) == 2
-    if failure == "enterprise_auth":
-        assert calls[1][0] == ["auth", "status", "-h", "ghe.example.com"]
+    if failure == "enterprise_host":
+        # gh named another host than the chosen github.com account's, so nothing more is read.
+        assert len(calls) == 1
         return
+    assert len(calls) == 2
     assert calls[1][0][:4] == ["api", "--hostname", "github.com", "graphql"]
     assert "--cache" not in calls[1][0]
     assert "number=17" in calls[1][0]
@@ -2485,3 +3034,249 @@ def test_a_conversation_comments_number_comes_only_from_a_bounded_anchor(
 @pytest.mark.parametrize("url", [None, 5, "https://github.com/o/r/pull/8"])
 def test_a_conversation_comment_without_an_anchor_has_no_number(url: object) -> None:
     assert github_resource._issue_comment_number(url) is None
+
+
+class _PrReadGh(_ScriptedAuthGh):
+    """A signed-in ``gh`` whose ``gh pr view`` calls answer in turn, then keep the last."""
+
+    def __init__(self, *views: tuple[int | None, str, str]) -> None:
+        super().__init__(_listing("octo"))
+        self.views = list(views)
+
+    def __call__(
+        self, argv: Sequence[str], *, cwd: str, token: str | None = None
+    ) -> tuple[int, str, str]:
+        if list(argv[:2]) != ["pr", "view"]:
+            return super().__call__(argv, cwd=cwd, token=token)
+        self.calls.append(list(argv))
+        return self.views.pop(0) if len(self.views) > 1 else self.views[0]
+
+    def pr_views(self) -> int:
+        return sum(1 for call in self.calls if call[:2] == ["pr", "view"])
+
+
+_GH_SIGN_IN_PROMPT = (
+    "To get started with GitHub CLI, please run:  gh auth login\n"
+    "Alternatively, populate the GH_TOKEN environment variable with a GitHub API "
+    "authentication token."
+)
+
+
+_API = "(https://api.github.com/graphql)"
+_POST = 'Post "https://api.github.com/graphql":'
+# Each ``gh pr view`` exit and output, and the outcome and reason the host reports for it.
+_PR_READ_CASES = [
+    ((None, "", "timed out"), "no_answer", "timed_out"),
+    (
+        (75, "", "[command_timer] Rate limit reached for gh; retry in 1sec."),
+        "no_answer",
+        "rate_limited",
+    ),
+    ((1, "", "GraphQL: API rate limit exceeded for user ID 1."), "no_answer", "rate_limited"),
+    (
+        (1, "", f"HTTP 403: API rate limit exceeded for user ID 1. {_API}"),
+        "no_answer",
+        "rate_limited",
+    ),
+    ((1, "", "HTTP 403: You have exceeded a secondary rate limit."), "no_answer", "rate_limited"),
+    ((0, "not json", ""), "no_answer", "unavailable"),
+    ((0, "[]", ""), "no_answer", "unavailable"),
+    ((1, "", f"HTTP 502: Bad Gateway {_API}"), "no_answer", "unavailable"),
+    (
+        (1, "", f"{_POST} dial tcp: lookup api.github.com: no such host"),
+        "no_answer",
+        "unavailable",
+    ),
+    ((1, "", f"{_POST} net/http: TLS handshake timeout"), "no_answer", "unavailable"),
+    (
+        (1, "", "error connecting to api.github.com\ncheck your connection"),
+        "no_answer",
+        "unavailable",
+    ),
+    ((4, "", _GH_SIGN_IN_PROMPT), "failed", "auth_required"),
+    ((1, "", _GH_SIGN_IN_PROMPT), "failed", "auth_required"),
+    (
+        (1, "", f"HTTP 401: Bad credentials {_API}\nTry authenticating with:  gh auth login"),
+        "failed",
+        "bad_credentials",
+    ),
+    (
+        (
+            1,
+            "",
+            "GraphQL: Resource protected by organization SAML enforcement. You must grant your "
+            "Personal Access token access to this organization.",
+        ),
+        "failed",
+        "sso_required",
+    ),
+    (
+        (
+            1,
+            "",
+            "GraphQL: Although you appear to have the correct authorization credentials, "
+            "the `sso` organization has an IP allow list enabled, and your IP address is not "
+            "permitted to access this resource.",
+        ),
+        "failed",
+        "ip_allow_list",
+    ),
+    (
+        (
+            1,
+            "",
+            "GraphQL: Your token has not been granted the required scopes to execute this query. "
+            "The 'login' field requires one of the following scopes: ['read:org'], but your "
+            "token has only been granted the: ['repo'] scopes.",
+        ),
+        "failed",
+        "token_scopes",
+    ),
+    (
+        (1, "", "GraphQL: Could not resolve to a PullRequest with the number of 7. (repository)"),
+        "failed",
+        "not_found",
+    ),
+    (
+        (1, "", "GraphQL: Could not resolve to a Repository with the name 'example/repo'."),
+        "failed",
+        "not_found",
+    ),
+    (
+        (1, "", "HTTP 404: Not Found (https://api.github.com/repos/example/repo/pulls/7)"),
+        "failed",
+        "not_found",
+    ),
+    ((1, "", f"HTTP 403: Must have admin rights to Repository. {_API}"), "failed", "forbidden"),
+    (
+        (1, "", "GraphQL: Resource not accessible by integration (repository)"),
+        "failed",
+        "forbidden",
+    ),
+    ((1, "", "something else went wrong"), "failed", "other"),
+    ((2, "", ""), "failed", "other"),
+    # Only gh's own error lines count: these words elsewhere in stderr pick nothing.
+    (
+        (1, "", "warning: last run saw HTTP 401: Bad credentials\nhint: gh auth login"),
+        "failed",
+        "other",
+    ),
+    (
+        (1, "", "note: To get started with GitHub CLI, please run:  gh auth login"),
+        "failed",
+        "other",
+    ),
+    (
+        (1, "", "HTTP 403: SSO is mentioned nowhere near the word that matters"),
+        "failed",
+        "forbidden",
+    ),
+]
+
+
+@pytest.mark.parametrize(("view", "read", "reason"), _PR_READ_CASES)
+def test_a_pr_read_that_gives_no_pr_reports_a_closed_reason(
+    monkeypatch: pytest.MonkeyPatch,
+    accounts_clock: list[float],
+    view: tuple[int | None, str, str],
+    read: str,
+    reason: str,
+) -> None:
+    del accounts_clock
+    info = _read_pr_info(monkeypatch, _PrReadGh(view))
+
+    assert (info["pr_read"], info["pr_read_reason"]) == (read, reason)
+    allowed = {
+        "no_answer": github_resource.PR_READ_NO_ANSWER_REASONS,
+        "failed": github_resource.PR_READ_FAILED_REASONS,
+    }[read]
+    assert info["pr_read_reason"] in allowed
+    assert info["pr"] is None
+    assert info["authenticated"] is False
+    assert info["selected_account"] == "octo"
+
+
+def test_a_pr_read_that_answers_reports_only_that_it_answered(
+    monkeypatch: pytest.MonkeyPatch, accounts_clock: list[float]
+) -> None:
+    del accounts_clock
+    pr = {"number": 7, "title": "t", "state": "OPEN", "headRefName": "f", "baseRefName": "main"}
+    info = _read_pr_info(monkeypatch, _PrReadGh((0, json.dumps(pr), "")))
+
+    assert info["pr_read"] == "answered"
+    assert "pr_read_reason" not in info
+    assert info["authenticated"] is True
+    assert info["pr"]["title"] == "t"
+
+
+def test_a_pr_read_reports_the_outcome_of_its_last_field_retry(
+    monkeypatch: pytest.MonkeyPatch, accounts_clock: list[float]
+) -> None:
+    del accounts_clock
+    gh = _PrReadGh(
+        (1, "", "GraphQL: Resource not accessible by personal access token (statusCheckRollup)"),
+        (1, "", "GraphQL: Could not resolve to a PullRequest with the number of 7."),
+    )
+    info = _read_pr_info(monkeypatch, gh)
+
+    assert gh.pr_views() == 2
+    assert (info["pr_read"], info["pr_read_reason"]) == ("failed", "not_found")
+
+
+def test_a_pr_read_on_an_unknown_host_reports_other_with_no_gh_run(
+    monkeypatch: pytest.MonkeyPatch, accounts_clock: list[float], tmp_path: Path
+) -> None:
+    del accounts_clock
+    monkeypatch.setenv("GH_CONFIG_DIR", str(tmp_path))
+    monkeypatch.delenv("GH_HOST", raising=False)
+    gh = _PrReadGh((0, "{}", ""))
+    info = _read_pr_info(monkeypatch, gh, host="unknown.example.com")
+
+    assert (info["pr_read"], info["pr_read_reason"]) == ("failed", "other")
+    assert gh.calls == []
+
+
+# GitHub's error text can name an API host, the owner's SSO request, the host's address,
+# the token's scopes, or a credential. None of it may reach the payload.
+_LEAKING_STDERR = {
+    "HTTP 404: Not Found "
+    "(https://api.ghe.example.com/api/v3/repos/acme/app/pulls/7?per_page=99)": (
+        "ghe.example.com",
+        "per_page",
+    ),
+    "GraphQL: Resource protected by organization SAML enforcement. Visit "
+    "https://github.com/orgs/acme/sso?authorization_request=REQ1234567890 to grant access.": (
+        "authorization_request",
+        "REQ1234567890",
+        "acme",
+    ),
+    "GraphQL: Although you appear to have the correct authorization credentials, the `acme` "
+    "organization has an IP allow list enabled, and your IP address (203.0.113.7) is not "
+    "permitted to access this resource.": ("203.0.113.7", "acme"),
+    "GraphQL: Your token has not been granted the required scopes to execute this query. The "
+    "'login' field requires one of the following scopes: ['read:org'], but your token has only "
+    "been granted the: ['gist', 'workflow'] scopes.": ("read:org", "gist", "workflow"),
+    "HTTP 401: Bad credentials (https://api.github.com/graphql)\n"
+    "token 0123456789abcdef0123456789abcdef01234567": ("0123456789abcdef",),
+    "HTTP 403: Forbidden\nAuthorization: Basic ZXhhbXBsZTpleGFtcGxl": ("ZXhhbXBsZTpleGFtcGxl",),
+    'Post "https://api.github.com/graphql?access_token=example-secret-value": '
+    "dial tcp: i/o timeout": (
+        "access_token",
+        "example-secret-value",
+    ),
+}
+
+
+@pytest.mark.parametrize("stderr", list(_LEAKING_STDERR))
+def test_a_failed_pr_read_puts_none_of_ghs_text_on_the_wire(
+    monkeypatch: pytest.MonkeyPatch, accounts_clock: list[float], stderr: str
+) -> None:
+    del accounts_clock
+    info = _read_pr_info(monkeypatch, _PrReadGh((1, "", stderr)))
+    payload = json.dumps(info)
+
+    for leaked in _LEAKING_STDERR[stderr]:
+        assert leaked not in payload
+    assert info["pr_read_reason"] in (
+        github_resource.PR_READ_NO_ANSWER_REASONS | github_resource.PR_READ_FAILED_REASONS
+    )

@@ -387,6 +387,26 @@ describe("a split's divider corner", () => {
     expect(corners()).toHaveLength(0);
   });
 
+  it("marks only a split's focused floating card as the one showing the active border", () => {
+    const marked = () =>
+      [...document.querySelectorAll<HTMLElement>("[data-pane-focus-shown]")].map(
+        (card) => card.closest<HTMLElement>("[data-terminal-pane]")!.dataset.terminalPane,
+      );
+    setup({ cards: true, withStrip: true });
+    expect(marked()).toEqual(["a"]);
+    // The CSS that hands the border to the sidebar finds the card by this mark, on its card.
+    expect(pane("a").querySelector("[data-pane-focus-shown]")!.className).toMatch(
+      /pane-active-border/,
+    );
+    cleanup();
+    // A maximized pane shows no focus, and flush panes show theirs on the row instead.
+    setup({ cards: true, withStrip: true, zoomedKey: "a" });
+    expect(marked()).toEqual([]);
+    cleanup();
+    setup({ withStrip: true });
+    expect(marked()).toEqual([]);
+  });
+
   it("draws no resize hint between floating panes, as the sidebars' edges don't, but shows focus", () => {
     const line = (divider: HTMLElement) => divider.firstElementChild as HTMLElement;
     setup({ cards: true, withStrip: true });

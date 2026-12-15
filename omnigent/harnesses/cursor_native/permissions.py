@@ -42,7 +42,8 @@ import hashlib
 import json
 import logging
 import re
-from dataclasses import dataclass
+import sqlite3
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import httpx
@@ -54,13 +55,15 @@ from omnigent.harnesses.cursor_native.bridge import capture_cursor_pane, send_cu
 # (one chat per workspace) and reads the live ``-wal`` state correctly.
 from omnigent.harnesses.cursor_native.forwarder import (
     _discover_store,
-    _read_blob_rows,
+    _query_store,
     _read_state,
 )
 
 _logger = logging.getLogger(__name__)
 
 _POLL_INTERVAL_S = 0.3
+# Rows parsed per store query while catching up on a long chat.
+_PENDING_SCAN_BATCH_ROWS = 256
 # The approval hook parks server-side until a human answers; allow a day, well
 # past any realistic wait, so the runner's POST never abandons a live prompt.
 _POST_TIMEOUT_S = 86400.0
@@ -486,10 +489,74 @@ def _pending_started_ms(obj: dict[str, object]) -> int | None:
     return marker if isinstance(marker, int) else None
 
 
-def read_cursor_pending_tool_calls(store_path: Path) -> list[CursorPendingToolCall]:
+@dataclass
+class CursorPendingScan:
+    """State kept by :func:`read_cursor_pending_tool_calls` between polls of one store."""
+
+    file_id: tuple[int, int] | None = None
+    last_rowid: int = 0
+    pending: dict[str, CursorPendingToolCall] = field(default_factory=dict)
+    finished: set[str] = field(default_factory=set)
+    # Pending calls as of the last read that reached the end of the store.
+    published: list[CursorPendingToolCall] = field(default_factory=list)
+
+    def reset(self, file_id: tuple[int, int] | None) -> None:
+        """Restart the fold; ``published`` stays until a read of the new contents completes."""
+        self.file_id = file_id
+        self.last_rowid = 0
+        self.pending.clear()
+        self.finished.clear()
+
+    def fold_new_rows(self, con: sqlite3.Connection) -> None:
+        """Fold rows up to the current ``MAX(rowid)`` in bounded batches, then publish."""
+        (max_rowid,) = con.execute("SELECT MAX(rowid) FROM blobs").fetchone()
+        max_rowid = max_rowid or 0
+        if max_rowid < self.last_rowid:
+            self.reset(self.file_id)
+        sql = "SELECT rowid, data FROM blobs WHERE rowid > ? AND rowid <= ? ORDER BY rowid LIMIT ?"
+        while self.last_rowid < max_rowid:
+            params = (self.last_rowid, max_rowid, _PENDING_SCAN_BATCH_ROWS)
+            rows = con.execute(sql, params).fetchall()
+            for rowid, data in rows:
+                self.fold_blob(data)
+                self.last_rowid = rowid
+            if len(rows) < _PENDING_SCAN_BATCH_ROWS:
+                break
+        self.published = list(self.pending.values())
+
+    def fold_blob(self, data: object) -> None:
+        raw = bytes(data) if isinstance(data, (bytes, bytearray)) else str(data).encode("utf-8")
+        for obj in _iter_embedded_json_objects(raw):
+            content = obj.get("content")
+            if not isinstance(content, list):
+                continue
+            marker = _pending_started_ms(obj)
+            for part in content:
+                if not isinstance(part, dict):
+                    continue
+                part_type = part.get("type")
+                tool_call_id = part.get("toolCallId")
+                if not isinstance(tool_call_id, str) or tool_call_id in self.finished:
+                    continue
+                if part_type == "tool-call" and marker is not None:
+                    tool_name = part.get("toolName")
+                    args = part.get("args")
+                    self.pending[tool_call_id] = CursorPendingToolCall(
+                        tool_call_id=tool_call_id,
+                        tool_name=tool_name if isinstance(tool_name, str) else "tool",
+                        args=args if isinstance(args, dict) else {},
+                    )
+                elif part_type in ("tool-call", "tool-result"):
+                    self.finished.add(tool_call_id)
+                    self.pending.pop(tool_call_id, None)
+
+
+def read_cursor_pending_tool_calls(
+    store_path: Path, scan: CursorPendingScan | None = None
+) -> list[CursorPendingToolCall]:
     """Return the gated tool calls currently awaiting a human in *store_path*.
 
-    Scans every blob for embedded JSON messages and classifies each
+    Scans blobs for embedded JSON messages and classifies each
     ``toolCallId`` by how its ``tool-call`` part appears:
 
     * **pending** — appears in an object WITH ``pendingToolCallStartedAtMs``
@@ -502,46 +569,29 @@ def read_cursor_pending_tool_calls(store_path: Path) -> list[CursorPendingToolCa
     resolved). Empirically a call that's genuinely blocked on the human appears
     ONLY with the marker (never committed) until answered, while an
     auto-approved / committed call appears without it — so this excludes the
-    auto-approve flash structurally, with no timing heuristic. Pure / read-only,
-    so it is safe to run alongside the forwarder tailing the same store.
+    auto-approve flash structurally, with no timing heuristic. Read-only, so it
+    is safe to run alongside the forwarder tailing the same store.
 
     :param store_path: This session's cursor ``store.db``.
+    :param scan: State carried between polls so only new rows are parsed. When
+        omitted, the whole store is read. A read that fails before reaching the
+        end returns the last complete result; the next call resumes where it stopped.
     :returns: Active pending tool calls (cursor shows them one at a time, but the
         list supports more than one defensively), in first-seen order.
     """
-    pending: dict[str, CursorPendingToolCall] = {}
-    committed: set[str] = set()
-    resolved: set[str] = set()
-    for _rowid, _blob_id, data in _read_blob_rows(store_path, 0):
-        raw = bytes(data) if isinstance(data, (bytes, bytearray)) else str(data).encode("utf-8")
-        for obj in _iter_embedded_json_objects(raw):
-            content = obj.get("content")
-            if not isinstance(content, list):
-                continue
-            marker = _pending_started_ms(obj)
-            for part in content:
-                if not isinstance(part, dict):
-                    continue
-                part_type = part.get("type")
-                tool_call_id = part.get("toolCallId")
-                if not isinstance(tool_call_id, str):
-                    continue
-                if part_type == "tool-call":
-                    if marker is not None:
-                        tool_name = part.get("toolName")
-                        args = part.get("args")
-                        pending[tool_call_id] = CursorPendingToolCall(
-                            tool_call_id=tool_call_id,
-                            tool_name=tool_name if isinstance(tool_name, str) else "tool",
-                            args=args if isinstance(args, dict) else {},
-                        )
-                    else:
-                        committed.add(tool_call_id)
-                elif part_type == "tool-result":
-                    resolved.add(tool_call_id)
-    return [
-        call for tcid, call in pending.items() if tcid not in committed and tcid not in resolved
-    ]
+    if scan is None:
+        scan = CursorPendingScan()
+    try:
+        stat = store_path.stat()
+    except OSError:
+        scan.reset(None)
+        scan.published = []
+        return []
+    file_id = (stat.st_dev, stat.st_ino)
+    if scan.file_id != file_id:
+        scan.reset(file_id)
+    _query_store(store_path, scan.fold_new_rows)
+    return list(scan.published)
 
 
 def _preview_for_args(args: dict[str, object]) -> str:
@@ -871,6 +921,7 @@ async def supervise_cursor_transcript_elicitations(
     auto_accept_attempts: dict[str, _YoloAcceptRetry] = {}
     next_auto_accept_at = 0.0
     store_path: Path | None = None
+    scan = CursorPendingScan()
     loop = asyncio.get_running_loop()
     timeout = httpx.Timeout(_POST_TIMEOUT_S, connect=10.0)
     from omnigent.cli_auth import open_server_client
@@ -883,7 +934,7 @@ async def supervise_cursor_transcript_elicitations(
                         _resolve_elicitation_store, bridge_dir, workspace, launch_epoch_ms
                     )
                 pending_calls = (
-                    await asyncio.to_thread(read_cursor_pending_tool_calls, store_path)
+                    await asyncio.to_thread(read_cursor_pending_tool_calls, store_path, scan)
                     if store_path is not None
                     else []
                 )

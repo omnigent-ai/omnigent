@@ -57,6 +57,20 @@ def is_native_harness(harness: str | None) -> bool:
     return (canonicalize_harness(harness) or harness) in NATIVE_HARNESSES
 
 
+def hosts_repl_terminal(harness: str | None) -> bool:
+    """Return whether a session on *harness* gets the hosted ``omnigent attach`` terminal.
+
+    That terminal backs the web UI's Terminal view for SDK harnesses. Native harnesses
+    run their own CLI in a terminal instead. Genie has no TUI of its own yet, so its
+    Terminal view would show Omnigent's REPL rather than Genie.
+
+    :param harness: A harness id, e.g. ``"claude-sdk"`` or ``"genie"``; ``None``
+        returns ``True``, as for any SDK harness.
+    :returns: ``False`` for native harnesses and genie, else ``True``.
+    """
+    return not is_native_harness(harness) and canonicalize_harness(harness) != "genie"
+
+
 def harness_account_key(harness: str | None) -> str | None:
     """Return the account-metadata family shared by a harness and its aliases."""
     canonical = canonicalize_harness(harness)

@@ -34,11 +34,11 @@ Filename search remains in Files.
   also works from the editor and terminal. The tab strip's arrows can select the
   tab too, and so can its number: **Ctrl+1–9** on macOS (**Alt+1–9** on
   Windows/Linux, except in a terminal) from anywhere in the app.
-- Tabs sidebar: with `workspace_sidebar_v2` on and the `spaces` feature off, in a desktop app or desktop
+- Tabs sidebar: with `workspace_sidebar_v2` on, in a desktop app or desktop
   browser (not a touch client), the sidebar shows tabs instead of the Workspace
   panel, in the Workspace drawer when the window is narrower than 1181px.
   **New tab → Search text**, **Ctrl+Cmd+O** on macOS (**Ctrl+Alt+O** on
-  Windows/Linux) and ⌘K's **Search Text in Workspace…** all open Go to File on
+  Windows/Linux) and ⌘K's **Search text in workspace…** all open Go to File on
   its **Text** tab: it lists matching lines under their files with a preview,
   and Enter opens the file at the line. **Open in Search** (Cmd/Ctrl+Enter)
   hands the search and its results to the Search page, a tab of its own in the
@@ -50,7 +50,7 @@ Filename search remains in Files.
   row shows only where the session can search text and that line is at most 4,096
   characters.
 - Tabs sidebar's Files tab: with a text file open, choose **File actions (⋯) →
-  Search Text in Workspace…**, shown while the session can search text. **Go to
+  Search text in workspace…**, shown while the session can search text. **Go to
   File in Workspace…** beside it needs only the session's file finder.
 
 ## Driving it with the repro environment
@@ -74,7 +74,7 @@ Confirm results respect both filters, including after collapsing the filters or
 switching conversations. Clear both fields and submit to restore the full search.
 With `workspace_sidebar_v2` on, open that file in the tabs sidebar's Files
 viewer, select the phrase and right-click it. Where the session can search text,
-choose **Search Text in Workspace…** and confirm Go to File opens on its **Text**
+choose **Search text in workspace…** and confirm Go to File opens on its **Text**
 tab with the phrase as its query and its line among the results, even when Go to
 File was already open on another query. Press **Open in Search** (Cmd/Ctrl+Enter)
 and confirm the sidebar's Search page shows the same search. Select only blank

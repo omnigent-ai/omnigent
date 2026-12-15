@@ -20,12 +20,16 @@ from omnigent.server.routes._sessions import common as sessions_common
 from omnigent.server.routes._sessions import orchestration
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
-from omnigent.stores.conversation_store import CREATED_BY_SESSION_LABEL_KEY
+from omnigent.stores.conversation_store import (
+    CREATED_BY_SESSION_LABEL_KEY,
+    SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+)
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 from tests.server.integration.test_sessions_attribution import _bind_runner
 from tests.server.integration.test_sessions_harness_override import _stub_late_runner_bind
 from tests.server.integration.test_sessions_permissions import _create_session_as
@@ -311,6 +315,60 @@ async def test_a_project_named_in_the_request_wins_over_the_source_project(
     # Only the source's own project keeps the worker in the source's family.
     nested = orchestration_environment and requested == "source"
     assert worker.family_id == (source["id"] if nested else None)
+
+
+@pytest.mark.parametrize(
+    ("automation_project", "is_run", "expected_project"),
+    [
+        pytest.param("moved", True, "moved", id="moved"),
+        pytest.param("poller", True, "poller", id="unchanged"),
+        pytest.param(None, True, None, id="cleared"),
+        # A session the automation no longer runs in keeps filing workers beside it.
+        pytest.param("moved", False, "poller", id="not-its-run"),
+    ],
+)
+async def test_an_automation_run_files_workers_in_the_automations_current_project(
+    auth_client,
+    auth_app,
+    db_uri,
+    monkeypatch,
+    automation_project,
+    is_run,
+    expected_project,
+    orchestration_environment,
+):
+    auth_client.headers["X-Forwarded-Email"] = "alice"
+    poller = await _create_session_as(auth_client, "", "alice")
+    projects = {
+        "poller": await _project(auth_client, "Automation V1"),
+        "moved": await _project(auth_client, "Automation V2"),
+        None: None,
+    }
+    await _file(auth_client, db_uri, poller["id"], projects["poller"])
+    schedules = SqlAlchemyScheduledTaskStore(db_uri)
+    task = schedules.create(
+        scheduled_task_id=uuid.uuid4().hex,
+        name="PR Review",
+        prompt="Start a session for each new pull request",
+        rrule="FREQ=HOURLY",
+        user_id="alice",
+        agent_id=poller["agent_id"],
+        timezone="UTC",
+        session_mode="continue" if is_run else "new",
+        session_id=poller["id"] if is_run else None,
+        project_id=projects[automation_project],
+    )
+    SqlAlchemyConversationStore(db_uri).set_labels(
+        poller["id"], {SCHEDULED_TASK_ORIGIN_LABEL_KEY: task.id}
+    )
+    monkeypatch.setattr(auth_app.state, "scheduled_task_store", schedules, raising=False)
+
+    worker_id = await _start_worker(auth_client, auth_app, db_uri, monkeypatch, poller)
+
+    worker = SqlAlchemyConversationStore(db_uri).get_conversation(worker_id)
+    assert worker.project_id == projects[expected_project]
+    nested = orchestration_environment and expected_project == "poller"
+    assert worker.family_id == (poller["id"] if nested else None)
 
 
 @_NESTED_ONLY
@@ -616,7 +674,15 @@ async def test_project_update_refuses_sessions_it_cannot_refile(auth_client, pee
 
 
 @_ONE_ENVIRONMENT
-async def test_project_update_refuses_a_source_shared_with_edit_access(auth_client, peers, db_uri):
+async def test_project_update_allows_a_source_shared_with_edit_access(
+    auth_client, peers, db_uri, monkeypatch
+):
+    from omnigent.server.routes.sessions import routes_core
+
+    async def launch(**_kwargs):
+        return None
+
+    monkeypatch.setattr(routes_core, "_run_managed_launch", launch)
     source, target, _ = peers
     permissions = SqlAlchemyPermissionStore(db_uri)
     permissions.ensure_user("bob")
@@ -624,11 +690,11 @@ async def test_project_update_refuses_a_source_shared_with_edit_access(auth_clie
 
     listed = await _project_tool(auth_client, source, "sys_project_list")
     assert target["id"] in {row["session_id"] for row in listed["sessions"]}
-    refused_create = await _project_tool(
+    filed = await _project_tool(
         auth_client, source, "sys_session_update", session_id=target["id"], project="Shared"
     )
-    assert "shared with edit access cannot" in refused_create["error"], refused_create
-    refused_session = await _project_tool(
+    assert filed["status"] == "updated", filed
+    created = await _project_tool(
         auth_client,
         source,
         "sys_session_create",
@@ -636,16 +702,19 @@ async def test_project_update_refuses_a_source_shared_with_edit_access(auth_clie
         placement="managed",
         project_name="Spawned",
     )
-    assert "shared with edit access cannot" in refused_session["error"], refused_session
+    assert "error" not in created, created
     projects = (await auth_client.get("/v1/projects")).json()["data"]
-    assert not {"Shared", "Spawned"} & {project["name"] for project in projects}
+    assert {"Shared", "Spawned"} <= {project["name"] for project in projects}
     existing = await auth_client.post("/v1/projects", json={"name": "Existing"})
     assert existing.status_code == 200, existing.text
-    refused = await _project_tool(
+    moved = await _project_tool(
         auth_client, source, "sys_session_update", session_id=target["id"], project="Existing"
     )
-    assert "shared with edit access cannot" in refused["error"], refused
-    assert SqlAlchemyConversationStore(db_uri).get_conversation(target["id"]).project_id is None
+    assert moved["status"] == "updated", moved
+    assert (
+        SqlAlchemyConversationStore(db_uri).get_conversation(target["id"]).project_id
+        == existing.json()["id"]
+    )
     direct = await auth_client.patch(
         f"/v1/sessions/{target['id']}",
         headers={ORCHESTRATION_SOURCE_HEADER: target["id"], RUNNER_TUNNEL_TOKEN_HEADER: "other"},
@@ -843,9 +912,7 @@ async def test_the_tool_archives_sub_agents_in_any_of_the_owners_trees(
 
 
 @_ONE_ENVIRONMENT
-async def test_organizing_tools_refuse_a_source_shared_with_edit_access(
-    auth_client, peers, db_uri
-):
+async def test_organizing_tools_allow_a_source_shared_with_edit_access(auth_client, peers, db_uri):
     source, target, _ = peers
     project_id = await _project(auth_client, "Shared folder")
     permissions = SqlAlchemyPermissionStore(db_uri)
@@ -856,26 +923,24 @@ async def test_organizing_tools_refuse_a_source_shared_with_edit_access(
         ("sys_session_update", {"session_id": target["id"], "title": "Hijacked"}),
         ("sys_session_update", {"session_id": target["id"], "pinned": True}),
         ("sys_session_update", {"session_id": target["id"], "archived": True}),
-        ("sys_project_update", {"project": "Shared folder", "name": "Hijacked"}),
+        ("sys_project_update", {"project": "Shared folder", "name": "Renamed"}),
     ):
-        refused = await _project_tool(auth_client, source, name, **arguments)
-        assert "shared with edit access cannot" in refused["error"], (name, refused)
-    # The routes themselves refuse the shared source, not only the tools.
+        organized = await _project_tool(auth_client, source, name, **arguments)
+        assert "error" not in organized, (name, organized)
+    # The routes accept the shared source as they accept the owner's own calls.
     source_headers = {ORCHESTRATION_SOURCE_HEADER: source["id"]}
-    direct = [
-        await auth_client.patch(
-            f"/v1/projects/{project_id}",
-            headers=source_headers,
-            json={"config": {"icon": "🔥"}},
-        ),
-        await auth_client.delete(f"/v1/projects/{project_id}", headers=source_headers),
-    ]
-    assert [response.status_code for response in direct] == [403, 403], [r.text for r in direct]
+    patched = await auth_client.patch(
+        f"/v1/projects/{project_id}",
+        headers=source_headers,
+        json={"config": {"icon": "🔥"}},
+    )
+    assert patched.status_code == 200, patched.text
     saved = SqlAlchemyConversationStore(db_uri).get_conversation(target["id"])
-    assert saved.title != "Hijacked" and saved.archived is not True
-    assert not any(key.startswith("omnigent.pinned") for key in saved.labels)
+    assert saved.title == "Hijacked" and saved.archived is True
     (project,) = (await auth_client.get("/v1/projects")).json()["data"]
-    assert project == {**project, "id": project_id, "name": "Shared folder", "config": {}}
+    assert project == {**project, "id": project_id, "name": "Renamed", "config": {"icon": "🔥"}}
+    deleted = await auth_client.delete(f"/v1/projects/{project_id}", headers=source_headers)
+    assert deleted.status_code == 200, deleted.text
 
 
 @_ONE_ENVIRONMENT
