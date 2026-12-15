@@ -372,6 +372,8 @@ class _FakeRunnerClient:
         self._text_responses = text_responses or {}
         self.calls: list[tuple[str, str]] = []
         self.post_json_calls: list[tuple[str, Any]] = []
+        # Each PUT's body as sent: ``("json", obj)`` or ``("content", bytes)``.
+        self.put_bodies: list[tuple[str, Any]] = []
         # Query params passed to each GET, in call order. ``None`` when
         # the caller sent no params — lets tests assert that a proxy
         # forwarded (or deliberately dropped) the incoming query string.
@@ -460,10 +462,13 @@ class _FakeRunnerClient:
         url: str,
         *,
         json: Any = None,
+        content: bytes | None = None,
+        headers: dict[str, str] | None = None,
         timeout: float | None = None,
     ) -> httpx.Response:
         """Record and return a PUT response."""
-        del json, timeout
+        del headers, timeout
+        self.put_bodies.append(("content", content) if content is not None else ("json", json))
         return self._make_response("PUT", url)
 
     async def patch(
@@ -490,10 +495,15 @@ class _RoutedRunner:
 
 
 class _FakeRunnerRouter:
-    def __init__(self, client: _FakeRunnerClient) -> None:
+    def __init__(self, client: _FakeRunnerClient, *, capabilities: tuple[str, ...] = ()) -> None:
         self.client = client
         self.resource_calls: list[str] = []
         self.resource_conversations: list[Conversation | None] = []
+        self.capabilities = capabilities
+
+    def runner_has_capability(self, runner_id: str, capability: str) -> bool:
+        del runner_id
+        return capability in self.capabilities
 
     def client_for_session_control(
         self, conversation_id: str, *, conversation: Conversation | None = None
@@ -6248,6 +6258,81 @@ async def test_file_write_and_edit_refuse_a_body_that_is_not_a_json_object(
     assert resp.status_code == 400, resp.text
     assert resp.json()["detail"].startswith(detail), resp.text
     assert fake_runner.calls == []
+
+
+_LARGE_WRITE_PATH = (
+    "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/environments/default"
+    "/filesystem/big.txt"
+)
+
+
+def _bind_test_session_to_runner(app: FastAPI) -> None:
+    store = app.state.test_conversation_store
+    conversation = store._conversations["79b22ebd2309e48fdeb450c65611d51b"]
+    store._conversations[conversation.id] = dataclasses.replace(
+        conversation, runner_id="runner_one"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("runner_takes_chunks", [True, False], ids=["new_runner", "old_runner"])
+async def test_a_large_file_write_reaches_the_runner_unparsed_only_if_it_takes_chunks(
+    client: httpx.AsyncClient, app: FastAPI, runner_takes_chunks: bool
+) -> None:
+    """A large body goes as received to a runner that checks it, else as today."""
+    from omnigent.runner.transports.ws_tunnel.frames import (
+        BODY_CHUNK_MAX_BYTES,
+        CAP_REQUEST_BODY_CHUNKS,
+    )
+
+    _bind_test_session_to_runner(app)
+    fake_runner = _FakeRunnerClient(payload=_fs_write_payload())
+    capabilities = (CAP_REQUEST_BODY_CHUNKS,) if runner_takes_chunks else ()
+    set_runner_router(_FakeRunnerRouter(fake_runner, capabilities=capabilities))  # type: ignore[arg-type]
+    document = {"content": "x" * (BODY_CHUNK_MAX_BYTES + 10), "encoding": "utf-8"}
+    raw = json.dumps(document).encode()
+
+    resp = await client.put(
+        _LARGE_WRITE_PATH, content=raw, headers={"content-type": "application/json"}
+    )
+
+    assert resp.status_code == 200, resp.text
+    expected = ("content", raw) if runner_takes_chunks else ("json", document)
+    assert fake_runner.put_bodies == [expected]
+
+
+@pytest.mark.asyncio
+async def test_a_large_invalid_body_gets_a_400_from_either_runner(
+    client: httpx.AsyncClient, app: FastAPI
+) -> None:
+    """An older runner's write is refused here; a new runner refuses it with the same 400."""
+    from omnigent.runner.transports.ws_tunnel.frames import (
+        BODY_CHUNK_MAX_BYTES,
+        CAP_REQUEST_BODY_CHUNKS,
+    )
+
+    _bind_test_session_to_runner(app)
+    raw = b"[" + b"1," * BODY_CHUNK_MAX_BYTES + b"1]"
+    older = _FakeRunnerClient(payload=_fs_write_payload())
+    set_runner_router(_FakeRunnerRouter(older))  # type: ignore[arg-type]
+    resp = await client.put(
+        _LARGE_WRITE_PATH, content=raw, headers={"content-type": "application/json"}
+    )
+    assert resp.status_code == 400, resp.text
+    assert resp.json()["detail"] == "Request body must be a JSON object."
+    assert older.put_bodies == []
+
+    refusal: dict[str, object] = {
+        "error": {"code": "invalid_input", "message": "Request body must be a JSON object."}
+    }
+    newer = _FakeRunnerClient(payload=refusal, status_code=400)
+    set_runner_router(_FakeRunnerRouter(newer, capabilities=(CAP_REQUEST_BODY_CHUNKS,)))  # type: ignore[arg-type]
+    resp = await client.put(
+        _LARGE_WRITE_PATH, content=raw, headers={"content-type": "application/json"}
+    )
+    assert resp.status_code == 400, resp.text
+    assert resp.json()["detail"] == "Request body must be a JSON object."
+    assert newer.put_bodies == [("content", raw)]
 
 
 @pytest.mark.asyncio

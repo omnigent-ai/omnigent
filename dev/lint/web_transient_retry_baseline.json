@@ -81,7 +81,6 @@
   "web/src/newPullRequestPage/hooks/usePullRequestReviewThreads.ts": 1,
   "web/src/newPullRequestPage/hooks/usePullRequests.ts": 15,
   "web/src/newPullRequestPage/hooks/useSessionPullRequests.ts": 1,
-  "web/src/pages/InboxPage.tsx": 1,
   "web/src/pages/ProjectHomePage.tsx": 1,
   "web/src/pages/TicketLinkPage.tsx": 1,
   "web/src/projectHome/FactoryConnectionsMenu.tsx": 1,

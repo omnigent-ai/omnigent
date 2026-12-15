@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import logging
 import re
+from collections.abc import Iterator
 from typing import Literal
 
 from omnigent.entities import (
@@ -24,7 +25,8 @@ from omnigent.server.schemas import OutputItemDoneEvent
 from omnigent.stores import ConversationStore
 
 _logger = logging.getLogger(__name__)
-_TASK_NOTIFICATION_RE = re.compile(r"<task-notification>(.*?)</task-notification>", re.DOTALL)
+_TASK_NOTIFICATION_OPEN = "<task-notification>"
+_TASK_NOTIFICATION_CLOSE = "</task-notification>"
 _TERMINAL_TASK_STATUS_RE = re.compile(
     r"<status>\s*(completed|failed|cancelled|killed)\s*</status>"
 )
@@ -277,6 +279,18 @@ async def record_claude_subagent_return(
         _logger.warning("Could not match Claude subagent result in %s", parent_id, exc_info=True)
 
 
+def _task_notification_bodies(text: str) -> Iterator[str]:
+    """Scan non-overlapping envelopes without retrying every unclosed opening tag."""
+    position = 0
+    while (start := text.find(_TASK_NOTIFICATION_OPEN, position)) >= 0:
+        start += len(_TASK_NOTIFICATION_OPEN)
+        end = text.find(_TASK_NOTIFICATION_CLOSE, start)
+        if end < 0:
+            return
+        yield text[start:end]
+        position = end + len(_TASK_NOTIFICATION_CLOSE)
+
+
 def _claude_completion_ids(
     item: NewConversationItem | ConversationItem,
 ) -> tuple[dict[str, str], dict[str, str]]:
@@ -292,8 +306,7 @@ def _claude_completion_ids(
             text = block.get("text")
             if not isinstance(text, str):
                 continue
-            for notification in _TASK_NOTIFICATION_RE.finditer(text):
-                body = notification.group(1)
+            for body in _task_notification_bodies(text):
                 status_match = _TERMINAL_TASK_STATUS_RE.search(body)
                 if status_match is None:
                     continue

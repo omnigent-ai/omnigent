@@ -866,6 +866,15 @@ _SELECT_METADATA_ROWS = select(*_row_columns(SqlConversationMetadata)).where(
     _CONVERSATION_METADATA.c.workspace_id == bindparam("workspace_id"),
     _CONVERSATION_METADATA.c.id.in_(bindparam("conversation_ids", expanding=True)),
 )
+# Policy and Plan writers share one state blob; unrelated metadata stays deferred.
+_SELECT_SESSION_STATE_ROW = (
+    select(SqlConversationMetadata)
+    .options(load_only(SqlConversationMetadata.session_state))
+    .where(
+        SqlConversationMetadata.workspace_id == bindparam("workspace_id"),
+        SqlConversationMetadata.id == bindparam("conversation_id"),
+    )
+)
 _SELECT_LABELS = select(_CONVERSATION_LABELS.c.key, _CONVERSATION_LABELS.c.value).where(
     _CONVERSATION_LABELS.c.workspace_id == bindparam("workspace_id"),
     _CONVERSATION_LABELS.c.conversation_id == bindparam("conversation_id"),
@@ -2313,6 +2322,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         label_values: Mapping[str, Collection[str]],
         *,
         after: str | None = None,
+        include_archived: bool = False,
     ) -> PagedList[Conversation]:
         """Examine the next window of the parent's children and hydrate its matches.
 
@@ -2328,19 +2338,22 @@ class SqlAlchemyConversationStore(ConversationStore):
             or self._conv_engine.dialect.name == "sqlite"
         ):
             return super().find_sub_agent_children_by_label_page(
-                parent_conversation_id, label_values, after=after
+                parent_conversation_id,
+                label_values,
+                after=after,
+                include_archived=include_archived,
             )
         matched_ids, last_id, has_more = self._sub_agent_child_label_window(
-            parent_conversation_id, label_values, after
+            parent_conversation_id, label_values, after, include_archived=include_archived
         )
         children: dict[str, Conversation] = {}
         for batch_ids in batched(matched_ids, _CHILD_LABEL_HYDRATE_BATCH_SIZE):
             children.update(self.get_conversations(list(batch_ids)))
-        # A match archived or deleted since the window was read is not listed either.
+        # Recheck archival after hydration; deletion can also race the window read.
         data = [
             children[child_id]
             for child_id in matched_ids
-            if child_id in children and not children[child_id].archived
+            if child_id in children and (include_archived or not children[child_id].archived)
         ]
         return PagedList(
             data=data,
@@ -2354,6 +2367,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         parent_conversation_id: str,
         label_values: Mapping[str, Collection[str]],
         after: str | None,
+        *,
+        include_archived: bool = False,
     ) -> tuple[list[str], str | None, bool]:
         """
         Match labels over the next ``_CHILD_LABEL_WINDOW`` children of a parent.
@@ -2368,7 +2383,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         :param label_values: Accepted values per label key; keys with no values
             are ignored.
         :param after: Id of the last child the previous window examined, or ``None``.
-        :returns: The window's unarchived matching child ids in ``list_conversations``
+        :param include_archived: Also match archived children.
+        :returns: The window's matching child ids in ``list_conversations``
             order, the last child id examined (``None`` for an empty window), and
             whether children remain after it.
         :raises StaleCursorError: If *after* no longer exists.
@@ -2433,7 +2449,15 @@ class SqlAlchemyConversationStore(ConversationStore):
             rows = session.execute(
                 select(
                     window.c.id,
-                    case((and_(window.c.archived.is_(False), label_match), 1), else_=0),
+                    case(
+                        (
+                            label_match
+                            if include_archived
+                            else and_(window.c.archived.is_(False), label_match),
+                            1,
+                        ),
+                        else_=0,
+                    ),
                 ).order_by(desc(window.c.created_at), desc(window.c.tiebreaker))
             ).all()
         has_more = len(rows) > _CHILD_LABEL_WINDOW
@@ -2603,13 +2627,12 @@ class SqlAlchemyConversationStore(ConversationStore):
         """
 
         def write(session: Session) -> None:
-            q = select(SqlConversationMetadata).where(
-                SqlConversationMetadata.workspace_id == current_workspace_id(),
-                SqlConversationMetadata.id == conversation_id,
-            )
+            q = _SELECT_SESSION_STATE_ROW
             if self._meta_supports_for_update:
                 q = q.with_for_update()
-            meta = session.scalars(q).first()
+            meta = session.scalars(
+                q, {"workspace_id": current_workspace_id(), "conversation_id": conversation_id}
+            ).first()
             if meta is not None:
                 _, todos = _decode_session_state(meta.session_state)
                 meta.session_state = _encode_session_state(state, todos)
@@ -2676,13 +2699,12 @@ class SqlAlchemyConversationStore(ConversationStore):
         validated = validate_session_todos(todos)
 
         def write(session: Session) -> SessionTodosUpdate | None:
-            q = select(SqlConversationMetadata).where(
-                SqlConversationMetadata.workspace_id == current_workspace_id(),
-                SqlConversationMetadata.id == conversation_id,
-            )
+            q = _SELECT_SESSION_STATE_ROW
             if self._meta_supports_for_update:
                 q = q.with_for_update()
-            meta = session.scalars(q).first()
+            meta = session.scalars(
+                q, {"workspace_id": current_workspace_id(), "conversation_id": conversation_id}
+            ).first()
             if meta is None:
                 return None
             state, previous = _decode_session_state(meta.session_state)
@@ -8662,6 +8684,12 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
             if cutoff_position is not None:
                 items_query = items_query.where(SqlConversationItem.position <= cutoff_position)
+            if session.get_bind().dialect.driver == "mysqldb":
+                # mysqlclient's buffered cursor keeps the whole native result while it
+                # builds the rows, about doubling a long history's peak memory; streamed,
+                # the read peaks at the rows' own size. PyMySQL builds rows as it reads,
+                # so it keeps its default cursor.
+                items_query = items_query.execution_options(stream_results=True)
             source_items = session.execute(items_query).scalars().all() if copy_items else []
             # The fork carries the journal its history wrote: all of it, or for a
             # truncated fork what was written by its last copied item. A side chat

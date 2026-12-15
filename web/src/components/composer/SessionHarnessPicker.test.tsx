@@ -10,6 +10,7 @@ import { usePaletteCommandsStore } from "@/store/paletteCommands";
 import {
   chooseSettingValue,
   expectSetting,
+  markupWithoutReactIds as markup,
   registeredPaletteCommands,
 } from "@/test/paletteCommands";
 import type * as SectionSettingsModule from "./composerSectionSettings";
@@ -78,8 +79,11 @@ function openSessionPicker(paletteSettingsSource?: string) {
   );
 }
 
-/** Markup without React's generated ids, which count every `useId` call in the tree. */
-const markup = (element: HTMLElement) => element.innerHTML.replace(/:r[0-9a-z]+:/g, ":id:");
+it("normalizes generated ids without changing other markup", () => {
+  const element = document.createElement("div");
+  element.innerHTML = '<label for=":r1a:">Label</label><input id="_r_2b_">';
+  expect(markup(element)).toBe('<label for=":id:">Label</label><input id=":id:">');
+});
 
 it("without a ⌘K source, mounts none of the settings and renders the same picker", () => {
   useChatStore.setState({ conversationId: "active", llmModel: "opus" });

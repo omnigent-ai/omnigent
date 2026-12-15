@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 import traceback
+from collections.abc import Callable
 from pathlib import Path as _Path
 
 from web_ui_archive import extract_web_ui_archive as _extract_web_ui_archive
@@ -208,9 +209,11 @@ try:
     from omnigent.stores.scheduled_task_store.sqlalchemy_store import (
         SqlAlchemyScheduledTaskStore,
     )
+    from omnigent.stores.space_store.databricks_volume import DatabricksVolumeSpaceStore
 
     DB_URI = f"postgresql+psycopg://{PGUSER}@{PGHOST}:{PGPORT}/{PGDATABASE}"
     ARTIFACT_URI = f"dbfs:{VOLUME_PATH}"
+    SPACES_URI = f"dbfs:{VOLUME_PATH}/spaces"
     CACHE_DIR = _Path(tempfile.mkdtemp(prefix="ap_cache_"))
 
     logger.info("DB_URI: %s", DB_URI[:80])
@@ -247,6 +250,15 @@ try:
     project_store = SqlAlchemyProjectStore(DB_URI)
     host_store = HostStore(DB_URI)
     scheduled_task_store = SqlAlchemyScheduledTaskStore(DB_URI)
+
+    # Keep Spaces in the artifact volume; defer cleanup through the app's live gate.
+    spaces_serving: list[Callable[[], bool]] = []
+    space_store = DatabricksVolumeSpaceStore(
+        SPACES_URI,
+        DB_URI,
+        workspace_client=_workspace_client,
+        maintain=lambda: bool(spaces_serving) and spaces_serving[0](),
+    )
 
     agent_cache = AgentCache(artifact_store=artifact_store, cache_dir=CACHE_DIR)
 
@@ -354,7 +366,9 @@ try:
         databricks_config=databricks_config,
         databricks_store=databricks_store,
         mcp_registry=build_mcp_registry_from_env(DB_URI),
+        space_store=space_store,
     )
+    spaces_serving.append(app.state.spaces_available)
 
     if __name__ == "__main__":
         from omnigent.server.graceful_shutdown import SERVER_GRACEFUL_SHUTDOWN_TIMEOUT_S, serve

@@ -42,18 +42,14 @@ import {
   sandboxHostChoiceProvider,
 } from "@/lib/hostPreferences";
 import { isImeCompositionKeyEvent } from "@/lib/ime";
-import {
-  factoryKeys,
-  LEAD_IDENTITY_ID,
-  setFactoryEnabled,
-  startIdentitySession,
-} from "@/lib/factoryApi";
+import { setFactoryEnabled } from "@/lib/factoryApi";
 import {
   factoryRuntimeConfigErrorMessage,
   factoryRuntimeConfigIssue,
   type FactoryRuntimeConfigIssue,
 } from "@/lib/factoryRuntimeConfig";
 import { FactoryOptInControl } from "@/projectHome/FactoryOptInField";
+import { useStartFactoryLead } from "@/projectHome/useFactoryLead";
 import type { Project, ProjectConfig } from "@/lib/projectsApi";
 import { createProjectFolder, PROJECT_FOLDER_PARENT, projectFolderSlug } from "@/lib/projectFolder";
 import type { LastSandboxRepo } from "@/lib/repoPreferences";
@@ -217,7 +213,8 @@ export const NewProjectButton = memo(function NewProjectButton({
   hostsLoading,
   inPalette = false,
 }: {
-  onCreated: (name: string) => void;
+  /** Called with the project's name, and its id and whether Factory runs it. */
+  onCreated: (name: string, created: { id: string; factory: boolean }) => void;
   hostId: string | null;
   hosts: Host[];
   hostsLoading: boolean;
@@ -262,6 +259,7 @@ export const NewProjectButton = memo(function NewProjectButton({
   const [factorySubmitting, setFactorySubmitting] = useState(false);
   const factoryInFlight = useRef(false);
   const queryClient = useQueryClient();
+  const startLead = useStartFactoryLead();
   const submissionGeneration = useRef(0);
   // Safari confirms an IME candidate with an Enter that isn't flagged as
   // composing, so track composition like the chat composer does.
@@ -326,7 +324,7 @@ export const NewProjectButton = memo(function NewProjectButton({
     }
   }, [runOn, hostId, open]);
 
-  const finishCreation = (project: Project) => {
+  const finishCreation = (project: Project, factory = false) => {
     submissionGeneration.current += 1;
     setOpen(false);
     setName("");
@@ -348,7 +346,7 @@ export const NewProjectButton = memo(function NewProjectButton({
     setRepositorySubmitting(false);
     setSubmitError(null);
     setRuntimeIssue(null);
-    onCreated(project.name);
+    onCreated(project.name, { id: project.id, factory });
     setFactoryProject(null);
     setFactoryEnabledChoice(null);
   };
@@ -362,13 +360,11 @@ export const NewProjectButton = memo(function NewProjectButton({
       const confirmed = await setFactoryEnabled(project.id, true);
       if (!confirmed.enabled) throw new Error("Factory is still off.");
       // Best effort: Factory stays on even when the Lead can't start yet, such as with no host.
-      void startIdentitySession(project.id, LEAD_IDENTITY_ID)
-        .then(() => queryClient.invalidateQueries({ queryKey: factoryKeys.identities(project.id) }))
-        .catch(() => undefined);
+      startLead.mutate(project.id);
       if (submission !== submissionGeneration.current) return;
       queryClient.setQueryData(["factory", project.id, "opt-in"], confirmed);
       void queryClient.invalidateQueries({ queryKey: ["projects"] });
-      finishCreation(project);
+      finishCreation(project, true);
     } catch (error) {
       if (submission !== submissionGeneration.current) return;
       const runtimeGuidance = factoryRuntimeConfigErrorMessage(error);

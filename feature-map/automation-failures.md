@@ -2,7 +2,8 @@
 
 Automations show a red warning beside the name when their latest run failed,
 including paused automations. Inbox surfaces the latest failed run without a
-session, while session-linked failures keep their existing session Inbox entry.
+session. A failure that started a session shows on that session's sidebar row
+and Kanban card instead.
 
 ## Sub-features
 
@@ -12,7 +13,7 @@ session, while session-linked failures keep their existing session Inbox entry.
   its run with `source_session_missing` and pauses itself.
 - `workflow-missing`: an automation that runs a saved workflow its owner can no longer run
   fails its run with `workflow_missing` and pauses itself.
-- `inbox-failure`: Inbox All and Unread show the automation name, time and failure reason.
+- `inbox-failure`: Inbox All shows the automation name, time and failure reason.
 - `session-deduplication`: a failure linked to a session creates no automation Inbox item,
   even when the session is already read or outside the loaded session pages.
 - `read-state`: Mark as read dismisses that occurrence in this browser, including after reload;
@@ -26,10 +27,10 @@ session, while session-linked failures keep their existing session Inbox entry.
   cards show the warning. With the detail page enabled, open the card for run history.
 - **Inbox:** open Inbox from the sidebar or visit `/inbox`. Expand an Automation
   failed item, then choose Open automation or Mark as read. These items appear in
-  All and Unread, and do not appear in Awaiting response or, where the server
+  All, and do not appear in Awaiting response or, where the server
   offers Omni Advisor, in its Omni Advisor filter, which lists only that agent's
   suggestions.
-- **Inbox header:** on All or Unread, Mark all as read dismisses every listed
+- **Inbox header:** on All, Mark all as read dismisses every listed
   failure along with the tab's other unread items.
 - **Command palette:** open Search or press Cmd+K (Mac) / Ctrl+K (Linux/Windows),
   then choose Go to Inbox or Go to Automations.

@@ -317,10 +317,8 @@ import {
   isExplicitlyUnread,
   markConversationRead,
   markConversationUnread,
-  useReadStateSnapshot,
   useUnseenTick,
 } from "@/hooks/useUnseenConversations";
-import { collectUnreadInboxItems } from "@/lib/inbox";
 import { cn } from "@/lib/utils";
 import { parseSessionPullRequestUrl } from "@/lib/sessionPullRequestUrl";
 import { usePullRequestsV2 } from "@/lib/workspaceSurfaces";
@@ -472,6 +470,7 @@ import { isCanvasPathname } from "@/canvas/canvasNavigation";
 import {
   PROJECT_ID_PARAM,
   projectHomePath,
+  projectLeadHomePath,
   projectNameFromHomePath,
 } from "@/projectHome/projectHomeNavigation";
 import {
@@ -1102,21 +1101,7 @@ function SidebarImpl({
         : availableTab === "shared"
           ? sidebarData.shared
           : sidebarData.sessionList.all;
-  const { conversationId: activeConversationId } = useParams<{ conversationId: string }>();
-  // Unread sessions as the Inbox lists them; like its row dot, the open session
-  // counts only when marked unread.
-  useMutedProjects();
-  const unreadInboxCount = useReadStateSnapshot(
-    () =>
-      collectUnreadInboxItems(
-        sidebarData.inboxRows,
-        (id, updatedAt, status) =>
-          isConversationUnseen(id, updatedAt, status) &&
-          (id !== activeConversationId || isExplicitlyUnread(id)),
-        sidebarData.interruptedRuns.sessionIds,
-      ).length,
-  );
-  const inboxCount = sidebarData.inboxCount + unreadInboxCount;
+  const inboxCount = sidebarData.inboxCount;
   const inboxCountIncomplete = sidebarData.inboxCountIncomplete;
   const inboxCountCapped = sidebarData.inboxCountCapped;
 
@@ -1273,12 +1258,15 @@ function SidebarImpl({
   const navigate = useNavigate();
   const projectKanban = useProjectKanbanEnabled();
   const location = useLocation();
-  const openProjectHome = useStableCallback((projectName: string, projectId?: string) => {
-    const target = projectHomePath(projectName, projectId);
-    const currentId = new URLSearchParams(location.search).get(PROJECT_ID_PARAM);
-    if (projectName !== projectHomeName || currentId !== (projectId ?? null)) navigate(target);
-    if (isMobileViewport() && !isSideBySideSidebarViewport()) onClose();
-  });
+  const openProjectHome = useStableCallback(
+    (projectName: string, projectId?: string, { openLead = false } = {}) => {
+      const currentId = new URLSearchParams(location.search).get(PROJECT_ID_PARAM);
+      if (openLead) navigate(projectLeadHomePath(projectName, projectId));
+      else if (projectName !== projectHomeName || currentId !== (projectId ?? null))
+        navigate(projectHomePath(projectName, projectId));
+      if (isMobileViewport() && !isSideBySideSidebarViewport()) onClose();
+    },
+  );
   const automationsEnabled = useAutomationsEnabled();
 
   // On /settings the card keeps its chrome but swaps the conversation list
@@ -2743,7 +2731,11 @@ interface ConversationListProps {
   /** Project whose home page is open, if any. */
   projectHomeName: string | null;
   /** Opens a project's home; when set, clicking a project row opens it instead of toggling. */
-  onOpenProjectHome?: (projectName: string, projectId?: string) => void;
+  onOpenProjectHome?: (
+    projectName: string,
+    projectId?: string,
+    options?: { openLead?: boolean },
+  ) => void;
   activeTab: SidebarTab;
   onActiveTabChange: (tab: SidebarTab) => void;
   ownerFilter: SidebarOwnerFilter;
@@ -3515,6 +3507,16 @@ function ConversationList({
       return next;
     });
   }, []);
+  // A new Factory project also opens its page, with its Lead's chat beside the board. Its id
+  // pins the Lead request to it while the project list catches up, so a shared namesake can't
+  // take the request.
+  const openCreatedProject = useCallback(
+    (projectName: string, { id, factory }: { id: string; factory: boolean }) => {
+      expandProject(projectName);
+      if (factory) onOpenProjectHome?.(projectName, id, { openLead: true });
+    },
+    [expandProject, onOpenProjectHome],
+  );
   // Expansion is keyed by name, so carry it over a rename; otherwise the
   // renamed folder reopens collapsed, listing only the open session.
   const renameExpandedProject = useCallback((oldName: string, newName: string) => {
@@ -4626,7 +4628,7 @@ function ConversationList({
                               expansion={projectControls.expansion}
                               onExpansion={runProjectExpansion}
                               selectProjectSessions={selectEntry.projectMenuItem}
-                              onProjectCreated={expandProject}
+                              onProjectCreated={openCreatedProject}
                               onEnterSelectionMode={() => onEnterSelectionMode("projects")}
                             />
                             {selectEntry.projectsHeaderButton && selectSessionsButton}
@@ -5583,7 +5585,7 @@ function ProjectHeaderActions({
   onExpansion: (id: ProjectExpansionId) => void;
   /** Whether the menu's Select sessions item shows, as `selectSessionsEntry` decides. */
   selectProjectSessions: boolean;
-  onProjectCreated: (projectName: string) => void;
+  onProjectCreated: (projectName: string, created: { id: string; factory: boolean }) => void;
   onEnterSelectionMode: () => void;
 }) {
   const sortReason = sortChoices.find((choice) => !choice.availability.available)?.availability;

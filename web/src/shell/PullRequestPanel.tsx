@@ -62,6 +62,7 @@ import {
   TerminalIcon,
   Trash2Icon,
 } from "lucide-react";
+import { pullRequestLifecycleVisual } from "@/shell/PullRequestLifecycleBadge";
 import { cn } from "@/lib/utils";
 import { copyText } from "@/lib/clipboard";
 import { toast } from "sonner";
@@ -915,6 +916,8 @@ function PullRequestListRow({
       {checksUnavailable && <span title="Some checks could not be loaded">Incomplete checks</span>}
     </>
   );
+  const lifecycle = pullRequestLifecycleVisual(summary.state ?? "", Boolean(summary.is_draft));
+  const LifecycleIcon = lifecycle.Icon;
   const title = (pr?.title ?? association.title)?.trim();
   const identity = pullRequestLabel({ ...association, title: null });
   const label = title ? `${identity} — ${title}` : identity;
@@ -944,19 +947,7 @@ function PullRequestListRow({
         aria-label={label}
         className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 py-2 text-left text-ui focus-visible:outline-ring"
       >
-        <GitPullRequestIcon
-          aria-hidden
-          className={cn(
-            "size-4 shrink-0",
-            !summary.state || summary.is_draft
-              ? "text-muted-foreground"
-              : summary.state === "OPEN"
-                ? "text-green-600"
-                : summary.state === "MERGED"
-                  ? "text-purple-500"
-                  : "text-red-500",
-          )}
-        />
+        <LifecycleIcon aria-hidden className={cn("size-4 shrink-0", lifecycle.textClassName)} />
         {/* The title keeps its width; a long identity after it truncates first. */}
         <span className="flex min-w-0 items-baseline gap-1.5 overflow-hidden">
           <span
