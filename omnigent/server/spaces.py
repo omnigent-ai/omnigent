@@ -1254,13 +1254,15 @@ def create_spaces_router(
 
     def _hold_snapshots(request: Request, space_id: str) -> None:
         """Count a write admitted with no commit publisher until it ends: its change is never
-        pushed, so a socket's snapshot waits for it rather than miss it, and a socket already
-        live, if the feature came back before it noticed, reconnects for a fresh snapshot.
-        On the loop."""
+        pushed, so a socket's snapshot waits for it rather than miss it. A socket registered
+        before it was admitted may have its snapshot already, and the feature may be back
+        before that socket notices it was off: such a socket reconnects for a fresh snapshot
+        once the write ends. On the loop."""
         release = getattr(request.state, "space_release", None)
         if release is None:
             return
         unpublished_requests[space_id] = unpublished_requests.get(space_id, 0) + 1
+        admitted_at = clock()
 
         async def released(dropping: bool = True) -> None:
             try:
@@ -1273,7 +1275,7 @@ def create_spaces_router(
                     unpublished_requests.pop(space_id, None)
                     readiness.signal(space_id)  # a socket waiting on it may go on
                 if dropping and hub.has_sockets(space_id):
-                    hub.reconnect_space(space_id)
+                    hub.reconnect_space_registered_before(space_id, admitted_at)
 
         request.state.space_release = released
 

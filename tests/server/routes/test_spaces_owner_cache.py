@@ -3472,8 +3472,9 @@ def test_a_write_that_outlives_the_feature_turning_off_pushes_nothing(
     stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # The write is accepted while the feature is on and the feature goes off as the write
-    # commits: the record is stored, the watching socket receives no change for it, and the
-    # flag watcher closes the socket with 4404.
+    # commits: the record is stored and the watching socket receives no change for it. Its
+    # push is dropped, so the socket is closed with 4409 at once rather than left to notice the
+    # flag, and a socket opened while the flag is off is refused with 4404.
     off = resolve_feature_flags({"OMNIGENT_FEATURES": "spaces"})
     apps: dict[str, TestClient] = {}
     armed = {"on": False}
@@ -3500,11 +3501,16 @@ def test_a_write_that_outlives_the_feature_turning_off_pushes_nothing(
             with pytest.raises(WebSocketDisconnect) as closed:
                 while True:
                     frames.append(socket.receive_json())
+        with pytest.raises(WebSocketDisconnect) as refused:
+            with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as again:
+                again.send_json(_subscribe(space))
+                again.receive_json()
         listed = client.post(
             f"/v1/spaces/{space['id']}/rpc", json=_rpc(space, "list"), headers=_as(ALICE)
         )
 
-    assert closed.value.code == 4404
+    assert closed.value.code == 4409
+    assert refused.value.code == 4404
     assert [frame for frame in frames if frame["type"] == "changed"] == []
     assert [item["id"] for item in listed.json()["result"]["items"]] == [created["id"]]
 
@@ -3716,7 +3722,8 @@ def test_a_revoke_with_the_feature_off_schedules_no_recheck(
 ) -> None:
     # A watcher was admitted while the feature was on; the feature goes off and, before the
     # watcher's socket notices it, a real revoke and a same-mode share request return. No
-    # re-check runs: the watcher ends as off (4404), not as revoked (4403), and nothing more
+    # re-check runs: the watcher ends as off (4404), or as reconnected once the revoke's write,
+    # admitted with the feature off, ends (4409), never as revoked (4403), and nothing more
     # reads the store or the database after the requests.
     grants = SpaceGrantStore(stores.db_uri)
     grouped = SimpleNamespace(**{**vars(stores), "permissions": grants})
@@ -3744,13 +3751,13 @@ def test_a_revoke_with_the_feature_off_schedules_no_recheck(
             assert shared.status_code == 200, shared.text
             opened, scanned = _record_store_access(monkeypatch, tmp_path)
             with recorded_statements(stores.db_uri) as statements:
-                # The watcher's next heartbeat ends it as off, not as revoked.
+                # Its next heartbeat, or the revoke's end, closes it; neither revokes it.
                 with pytest.raises(WebSocketDisconnect) as closed:
                     deadline = time.monotonic() + 10
                     while True:
                         receive_json_before(watcher, deadline)
 
-    assert closed.value.code == 4404
+    assert closed.value.code in {4404, 4409}
     assert opened == [] and scanned == []
     assert statements == []
 
