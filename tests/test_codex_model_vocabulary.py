@@ -176,17 +176,31 @@ def test_qualified_namesake_is_not_a_routing_alias() -> None:
     assert codex_reachable_model_slug(pick, rows) is None
 
 
-def test_qualified_namesake_maps_between_namespaces_in_both_directions() -> None:
-    pick = "my_catalog.my_schema.gpt-6-1-sol"
+def test_qualified_namesake_maps_only_across_system_ai() -> None:
+    custom_pick = "my_catalog.my_schema.gpt-6-1-sol"
     system_rows = [{"id": "system.ai.gpt-6-1-sol"}]
     other_rows = [{"id": "other_catalog.other_schema.gpt-6-1-sol"}]
-    assert qualified_codex_namesake(pick, system_rows) == system_rows[0]["id"]
-    assert qualified_codex_namesake(pick, other_rows) == other_rows[0]["id"]
-    assert qualified_codex_namesake(pick, [*system_rows, *other_rows]) is None
-    assert qualified_codex_namesake(pick, [{"id": "system.ai.gpt-6-2-sol"}]) is None
-    assert qualified_codex_namesake(pick, [*system_rows, {"id": pick}]) is None
-    assert codex_reachable_model_slug(pick, system_rows) is None
-    assert codex_reachable_model_slug(pick, other_rows) is None
+    # A system pick maps to a listed custom namespace, and a custom pick to system.ai.
+    assert qualified_codex_namesake("system.ai.gpt-6-1-sol", other_rows) == other_rows[0]["id"]
+    assert qualified_codex_namesake(custom_pick, system_rows) == system_rows[0]["id"]
+    # Two custom namespaces never map, even though the leaf matches.
+    assert qualified_codex_namesake(custom_pick, other_rows) is None
+    assert codex_reachable_model_slug("system.ai.gpt-6-1-sol", other_rows) is None
+    # A custom pick ignores another custom namesake when system.ai is listed.
+    assert (
+        qualified_codex_namesake(custom_pick, [*system_rows, *other_rows])
+        == (system_rows[0]["id"])
+    )
+    # Two custom namesakes make a system pick ambiguous.
+    custom_rows = [{"id": "my_catalog.my_schema.gpt-6-1-sol"}, *other_rows]
+    assert qualified_codex_namesake("system.ai.gpt-6-1-sol", custom_rows) is None
+    # A listed pick is never remapped.
+    assert qualified_codex_namesake("system.ai.gpt-6-1-sol", [*system_rows, *other_rows]) is None
+    assert qualified_codex_namesake(custom_pick, [*system_rows, {"id": custom_pick}]) is None
+    assert (
+        qualified_codex_namesake("system.ai.gpt-6-2-sol", [{"id": "system.ai.gpt-6-2-sol"}])
+        is None
+    )
 
 
 @pytest.mark.parametrize("pick", ["gpt-6-1-sol", "a..gpt-6-1-sol", "a. .gpt-6-1-sol"])
@@ -199,6 +213,12 @@ def test_qualified_namesake_returns_row_id_for_a_matching_model_field() -> None:
     rows = [{"id": " custom ", "model": "my_catalog.my_schema.gpt-6-1-sol"}]
     assert qualified_codex_namesake(pick, rows) == "custom"
     assert codex_reachable_model_slug(pick, rows) is None
+    custom_pick = "my_catalog.my_schema.gpt-6-1-sol"
+    assert qualified_codex_namesake(custom_pick, [{"id": " custom ", "model": pick}]) == "custom"
+    assert (
+        qualified_codex_namesake(custom_pick, [{"id": "other_catalog.other_schema.gpt-6-1-sol"}])
+        is None
+    )
     assert qualified_codex_namesake(pick, [{"model": rows[0]["model"]}]) is None
     assert qualified_codex_namesake(pick, [{"id": "my_catalog..gpt-6-1-sol"}]) is None
     assert qualified_codex_namesake(pick, [{"id": ".my_schema.gpt-6-1-sol"}]) is None
