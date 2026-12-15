@@ -468,6 +468,40 @@ async def test_independent_creation_does_not_fall_back_on_unsupported_server(pla
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "source", [{"agent_id": "worker"}, {"config_path": "worker.yaml"}], ids=["agent-id", "upload"]
+)
+async def test_child_create_refusal_keeps_the_available_model_list(tmp_path, source):
+    (tmp_path / "worker.yaml").write_text("name: worker\nprompt: help\n")
+    models = ", ".join(f"gpt-5.{minor}-codex-preview" for minor in range(20))
+    message = f"Model 'gpt-5.4-retired' is not available. Available models: {models}."
+    creates = []
+
+    def refuse(request):
+        if request.url.path == "/v1/info":
+            return httpx.Response(200, json={"session_bundle_model_override": True})
+        creates.append(request)
+        return httpx.Response(400, json={"error": {"code": "invalid_input", "message": message}})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(refuse), base_url="http://server"
+    ) as client:
+        result = json.loads(
+            await execute_tool(
+                tool_name="sys_session_create",
+                arguments=json.dumps({**source, "model": "gpt-5.4-retired"}),
+                server_client=client,
+                conversation_id="manager",
+                runner_workspace=tmp_path,
+            )
+        )
+    assert result["error"] == "sys_session_create returned 400"
+    assert message in result["detail"]
+    assert len(creates) == 1
+    assert b"gpt-5.4-retired" in creates[0].content
+
+
+@pytest.mark.asyncio
 async def test_managed_creation_respects_current_host_policy_before_posting():
     requests = []
 
