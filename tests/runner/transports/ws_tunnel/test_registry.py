@@ -13,9 +13,13 @@ from __future__ import annotations
 import asyncio
 import gc
 import math
+import sys
 import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from types import FrameType
+from typing import NoReturn, TypeVar
 
 import pytest
 
@@ -25,8 +29,28 @@ from omnigent.runner.transports.ws_tunnel.frames import (
     ResponseEndFrame,
     ResponseHeadFrame,
 )
-from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
+from omnigent.runner.transports.ws_tunnel.registry import RunnerSession, TunnelRegistry
 from tests.budgets import budget
+
+_Key = TypeVar("_Key")
+_Value = TypeVar("_Value")
+
+
+class _NoTraversalDict(dict[_Key, _Value]):
+    def __iter__(self) -> NoReturn:
+        raise AssertionError("unrelated runner mappings must not be traversed")
+
+    def keys(self) -> NoReturn:
+        raise AssertionError("unrelated runner mappings must not be traversed")
+
+    def values(self) -> NoReturn:
+        raise AssertionError("unrelated runner mappings must not be traversed")
+
+    def items(self) -> NoReturn:
+        raise AssertionError("unrelated runner mappings must not be traversed")
+
+    def copy(self) -> NoReturn:
+        raise AssertionError("unrelated runner mappings must not be copied")
 
 
 class _NoopWS:
@@ -491,6 +515,118 @@ async def test_online_runner_ids_returns_insertion_order() -> None:
     assert reg.online_runner_ids() == ["r1", "r2", "r3"]
     reg.deregister("r2")
     assert reg.online_runner_ids() == ["r1", "r3"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("owner", "expected"),
+    [
+        (None, ["r0", "r1", "r2", "r3", "r4", "r5", "r6"]),
+        ("alice@example.test", ["r0", "r1", "r3", "r4"]),
+        ("bob@example.test", ["r1", "r2", "r4", "r5"]),
+        ("other@example.test", ["r1", "r4"]),
+        ("", ["r1", "r4", "r6"]),
+    ],
+)
+async def test_online_runner_ids_filters_owner_without_reordering(
+    owner: str | None, expected: list[str]
+) -> None:
+    reg = TunnelRegistry()
+    for index, registered_owner in enumerate(
+        [*["alice@example.test", None, "bob@example.test"] * 2, ""]
+    ):
+        reg.register(f"r{index}", _NoopWS(), _hello(), owner=registered_owner)
+
+    assert reg.online_runner_ids(owner=owner) == expected
+
+
+@pytest.mark.asyncio
+async def test_owner_listing_never_traverses_global_or_foreign_mappings() -> None:
+    reg = TunnelRegistry()
+    reg.register("own", _NoopWS(), _hello(), owner="alice@example.test")
+    reg.register("foreign", _NoopWS(), _hello(), owner="bob@example.test")
+    reg.register("unowned", _NoopWS(), _hello())
+    reg._sessions = _NoTraversalDict(reg._sessions)
+    reg._sessions_by_owner["bob@example.test"] = _NoTraversalDict(
+        reg._sessions_by_owner["bob@example.test"]
+    )
+    reg._sessions_by_owner = _NoTraversalDict(reg._sessions_by_owner)
+
+    assert reg.online_runner_ids(owner="alice@example.test") == ["own", "unowned"]
+    assert reg.online_runner_ids(owner="other@example.test") == ["unowned"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("old_owner", [None, "", "alice@example.test", "bob@example.test"])
+@pytest.mark.parametrize("new_owner", [None, "", "alice@example.test", "bob@example.test"])
+async def test_owner_index_follows_replacement_and_ignores_stale_cleanup(
+    old_owner: str | None, new_owner: str | None
+) -> None:
+    reg = TunnelRegistry()
+    old = reg.register("replaced", _NoopWS(), _hello(), owner=old_owner)
+    remaining = [("r1", "alice@example.test"), ("r2", None), ("r3", "bob@example.test")]
+    for runner_id, owner in remaining:
+        reg.register(runner_id, _NoopWS(), _hello(), owner=owner)
+    for _ in range(3):
+        new = reg.register("replaced", _NoopWS(), _hello(), owner=new_owner)
+        assert reg.deregister("replaced", old) is None
+        old = new
+
+    for viewer in (None, "", "alice@example.test", "bob@example.test", "other@example.test"):
+        assert reg.online_runner_ids(owner=viewer) == [
+            runner_id
+            for runner_id, owner in [*remaining, ("replaced", new_owner)]
+            if viewer is None or owner is None or owner == viewer
+        ]
+
+    assert reg.deregister("replaced", new) is new
+    for viewer in (None, "", "alice@example.test", "bob@example.test", "other@example.test"):
+        assert reg.online_runner_ids(owner=viewer) == [
+            runner_id
+            for runner_id, owner in remaining
+            if viewer is None or owner is None or owner == viewer
+        ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner", [None, "", "alice@example.test", "bob@example.test"])
+async def test_owner_index_releases_empty_buckets(owner: str | None) -> None:
+    reg = TunnelRegistry()
+    session = reg.register("r1", _NoopWS(), _hello(), owner=owner)
+
+    assert reg.deregister("r1", session) is session
+
+    assert reg.online_runner_ids() == []
+    assert reg.online_runner_ids(owner="alice@example.test") == []
+    assert reg._sessions_by_owner == {}
+
+
+@pytest.mark.asyncio
+async def test_owner_listing_uses_registration_lock_order_across_loops() -> None:
+    reg = TunnelRegistry()
+    constructed = threading.Event()
+
+    async def register_on_worker() -> RunnerSession:
+        def observe(frame: FrameType, event: str, value: object) -> None:
+            if event == "return" and frame.f_code is RunnerSession.__init__.__code__:
+                constructed.set()
+
+        previous = sys.getprofile()
+        sys.setprofile(observe)
+        try:
+            return reg.register("delayed", _NoopWS(), _hello(), owner="alice@example.test")
+        finally:
+            sys.setprofile(previous)
+
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        with reg._lock:
+            pending = worker.submit(asyncio.run, register_on_worker())
+            assert constructed.wait(timeout=budget(5))
+            immediate = reg.register("immediate", _NoopWS(), _hello())
+        delayed = pending.result(timeout=budget(5))
+
+    assert delayed.generation < immediate.generation
+    assert reg.online_runner_ids(owner="alice@example.test") == ["immediate", "delayed"]
 
 
 # ── send_text same-loop fast path ───────────────────────

@@ -315,7 +315,7 @@ def create_runner_tunnel_router(
         """
         user_id = _get_user_id_from_request(request)
         data: list[dict[str, object]] = []
-        for runner_id in registry.online_runner_ids():
+        for runner_id in registry.online_runner_ids(owner=user_id):
             session = registry.get(runner_id)
             if session is None:
                 continue

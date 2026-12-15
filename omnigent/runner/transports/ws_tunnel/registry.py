@@ -38,6 +38,7 @@ import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from functools import partial
+from heapq import merge
 from itertools import count
 from typing import Protocol
 from weakref import WeakValueDictionary
@@ -291,6 +292,8 @@ class TunnelRegistry:
         if max_connect_waiters_total < 1:
             raise ValueError("max_connect_waiters_total must be at least 1")
         self._sessions: dict[str, RunnerSession] = {}
+        self._sessions_by_owner: dict[str | None, dict[str, tuple[int, str]]] = {}
+        self._registration_order = count()
         # Deregistered routes can still be joining initializer cleanup. Keep their
         # replacement identity without retaining finished connections or runner ids.
         self._latest_sessions: WeakValueDictionary[str, RunnerSession] = WeakValueDictionary()
@@ -361,6 +364,7 @@ class TunnelRegistry:
             self._latest_sessions[runner_id] = session
             old = self._sessions.pop(runner_id, None)
             if old is not None:
+                self._remove_owner_session(old)
                 self.record_close(old, code=4000, reason="tunnel replaced")
                 self._abort_session_inflight(
                     old,
@@ -369,6 +373,11 @@ class TunnelRegistry:
                     ),
                 )
             self._sessions[runner_id] = session
+            # Generation is allocated before this lock, so it cannot order registrations.
+            self._sessions_by_owner.setdefault(owner, {})[runner_id] = (
+                next(self._registration_order),
+                runner_id,
+            )
             wait_state = self._connect_waits.pop(runner_id, None)
             if wait_state is not None:
                 self._connect_waiter_total -= len(wait_state.waiters)
@@ -413,6 +422,7 @@ class TunnelRegistry:
             if current is None or (session is not None and current is not session):
                 return None
             removed = self._sessions.pop(runner_id)
+            self._remove_owner_session(removed)
             self.record_close(removed, code=1001, reason="tunnel retired by server; reconnect")
             in_flight_count = len(removed.in_flight)
             if in_flight_count:
@@ -443,6 +453,13 @@ class TunnelRegistry:
         # "this server is shutting down".
         _retire_session_writer(removed, code=1001, reason="tunnel retired by server; reconnect")
         return removed
+
+    def _remove_owner_session(self, session: RunnerSession) -> None:
+        """Caller holds the registry lock."""
+        entries = self._sessions_by_owner[session.owner]
+        del entries[session.runner_id]
+        if not entries:
+            del self._sessions_by_owner[session.owner]
 
     def record_close(self, session: RunnerSession, *, code: int, reason: str) -> None:
         """Retain the first server-requested close for one connection.
@@ -587,15 +604,21 @@ class TunnelRegistry:
             state = self._connect_waits.get(runner_id)
             return None if state is None else state.started_at
 
-    def online_runner_ids(self) -> list[str]:
+    def online_runner_ids(self, *, owner: str | None = None) -> list[str]:
         """Stable-ordered list of currently-online runner_ids.
 
-        Order is dict-insertion-order (Python 3.7+ guarantee), which
-        gives the routing layer a deterministic round-robin without
-        extra bookkeeping.
+        Order is registration order, including across owner buckets.
+        Replacing a runner moves it to the end.
+
+        :param owner: Only this owner's and owner-less runners when supplied.
+            ``None`` returns all runners, including when authentication is disabled.
         """
         with self._lock:
-            return list(self._sessions.keys())
+            if owner is None:
+                return list(self._sessions.keys())
+            owned = self._sessions_by_owner.get(owner, {})
+            unowned = self._sessions_by_owner.get(None, {})
+            return [runner_id for _, runner_id in merge(owned.values(), unowned.values())]
 
     def runner_owner(self, runner_id: str) -> str | None:
         """Return the owner of a registered runner, or ``None``.
