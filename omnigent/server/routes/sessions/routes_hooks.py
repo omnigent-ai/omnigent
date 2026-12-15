@@ -29,7 +29,8 @@ from omnigent.native.native_coding_agents import (
 )
 from omnigent.native.policy_allow_cache import ALLOW_CACHE_FIELD, MAX_ALLOW_CACHE_SECONDS
 from omnigent.pi_extension_ui import timeout_seconds, to_elicitation_params, to_ui_response
-from omnigent.runner.routing import RunnerRouter
+from omnigent.policies.types import EvaluationContext
+from omnigent.runner.routing import ROUTING_LABEL_KEYS, RunnerRouter, routing_host_session
 from omnigent.runtime import (
     get_agent_cache,
     get_caps,
@@ -83,6 +84,7 @@ from omnigent.server.routes._sessions.common import (
     set_server_runner_router,
 )
 from omnigent.server.routes._sessions.helpers import (
+    CWD_PLACED_TOOLS,
     _allow_all_edits_eligible,
     _allow_auto_mode_eligible,
     _allow_remember_eligible,
@@ -147,6 +149,30 @@ def _policy_engine_build_lock(session_id: str) -> asyncio.Lock:
         lock = asyncio.Lock()
         _policy_engine_build_locks[session_id] = lock
     return lock
+
+
+def needs_default_cwd(ctx: EvaluationContext) -> bool:
+    """Whether *ctx* is an apply_patch or write_text_file call that forwarded no cwd."""
+    return (
+        ctx.phase == Phase.TOOL_CALL
+        and ctx.tool_name in CWD_PLACED_TOOLS
+        and isinstance(ctx.content, dict)
+        and "cwd" not in ctx.content
+    )
+
+
+def default_tool_call_cwd(ctx: EvaluationContext, workspace: str | None) -> None:
+    """Give an apply_patch or write_text_file call with no forwarded cwd a recorded workspace.
+
+    A runner or hook too old to forward its cwd still lets worktree_guard place
+    absolute apply_patch and ACP paths. Other tool calls are left alone.
+
+    :param ctx: The evaluation context; its content dict is updated in place.
+    :param workspace: The recorded workspace, e.g. ``"/work/repo"``.
+    """
+    if needs_default_cwd(ctx) and isinstance(workspace, str) and workspace:
+        assert isinstance(ctx.content, dict)
+        ctx.content["cwd"] = workspace
 
 
 async def _build_policy_engine_serialized[T](
@@ -1207,6 +1233,19 @@ def register_hooks_routes(
         ctx = _build_evaluation_context(
             phase, data, event, actor=_build_actor(turn_actor or user_id)
         )
+        # A sub-agent or side chat records no workspace of its own, so its routing host's is used.
+        if needs_default_cwd(ctx):
+            workspace = conv.workspace
+            if not workspace:
+                # Only the routing labels are needed to walk to the host's session.
+                host = await asyncio.to_thread(
+                    routing_host_session,
+                    conv,
+                    conversation_store,
+                    label_keys=ROUTING_LABEL_KEYS,
+                )
+                workspace = host.workspace if host is not None else None
+            default_tool_call_cwd(ctx, workspace)
         result = await engine.evaluate(ctx, read_only=is_read_only, run_writes=run_writes)
 
         # URL-based elicitation for blocking phases: on a TOOL_CALL or
