@@ -148,9 +148,10 @@ MIN_PACED_RATE_SHARE = 0.9
 
 # Server plus stand-in CPU per paced request, net of idle, divided by the sink-off
 # control server's CPU per request of the same paced mix. Set before the proof runs at
-# the geometric midpoint of 8 separately started calibration runs' extremes: the
-# unbatched sender's lowest (1.294) and the batched sender's highest (1.142).
-CPU_RATIO_BUDGET = 1.215
+# the geometric midpoint of 6 separately started calibration runs' extremes (3 per
+# sender, interleaved, with the recorder's bookkeeping kept out of the window): the
+# unbatched sender's lowest (1.332) and the batched sender's highest (1.121).
+CPU_RATIO_BUDGET = 1.222
 
 _ROWS_FILE_ENV = "E2E_SINK_ROWS_FILE"
 _POSTS_FILE_ENV = "E2E_SINK_POSTS_FILE"
