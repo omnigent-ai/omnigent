@@ -167,6 +167,32 @@ _LINEAR_REPLY_FIELDS: dict[str, tuple[Any, bool]] = {
 }
 
 
+# The reply fields each adapter's ``items`` reads, which are all a runner sends back: item
+# identities, the times a versioned key needs, and the completeness metadata above.
+_GITHUB_ITEM_FIELDS: dict[str, Any] = {
+    "html_url": True,
+    "node_id": True,
+    "repository_url": True,
+    "number": True,
+    "updated_at": True,
+}
+# GitHub's search may also reply with a bare list of items, which this same selection covers.
+GITHUB_REPLY_SELECTION: dict[str, Any] = {
+    **dict.fromkeys(_GITHUB_REPLY_FIELDS, True),
+    "items": _GITHUB_ITEM_FIELDS,
+    **_GITHUB_ITEM_FIELDS,
+}
+JIRA_REPLY_SELECTION: dict[str, Any] = {
+    **dict.fromkeys(_JIRA_REPLY_FIELDS, True),
+    "issues": {"key": True, "id": True, "updated": True, "fields": {"updated": True}},
+}
+SLACK_REPLY_SELECTION: dict[str, Any] = {"results": True, "pagination_info": True}
+LINEAR_REPLY_SELECTION: dict[str, Any] = {
+    **dict.fromkeys(_LINEAR_REPLY_FIELDS, True),
+    "issues": {"id": True},
+}
+
+
 def _github_string(value: datetime) -> str:
     """A search timestamp in the UTC form GitHub search reads, e.g. ``2030-01-01T12:00:00Z``."""
     return value.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -262,7 +288,13 @@ class GithubSearchAdapter:
                 break
         if not shape.required <= arguments.keys():
             return None
-        return PlannedCall(shape.name, arguments, page_size, versioned=time_field == "updated")
+        return PlannedCall(
+            shape.name,
+            arguments,
+            page_size,
+            versioned=time_field == "updated",
+            reply_fields=GITHUB_REPLY_SELECTION,
+        )
 
     def items(self, output: Any, _since: datetime, call: PlannedCall, /) -> CheckResult | None:
         parsed = _parse_output(output)
@@ -329,7 +361,13 @@ class JiraSearchAdapter:
             arguments["searchResultMode"] = "issues"
         if not shape.required <= arguments.keys():
             return None
-        return PlannedCall(shape.name, arguments, page_size, versioned=time_field == "updated")
+        return PlannedCall(
+            shape.name,
+            arguments,
+            page_size,
+            versioned=time_field == "updated",
+            reply_fields=JIRA_REPLY_SELECTION,
+        )
 
     def items(self, output: Any, _since: datetime, call: PlannedCall, /) -> CheckResult | None:
         parsed = _parse_output(output)
@@ -480,7 +518,12 @@ class SlackSearchAdapter:
             return None
         page_size = TRIGGER_CHECK_PAGE_SIZE if "limit" in shape.properties else None
         return tuple(
-            PlannedCall(shape.name, {**shared, "filters": modifier}, page_size)
+            PlannedCall(
+                shape.name,
+                {**shared, "filters": modifier},
+                page_size,
+                reply_fields=SLACK_REPLY_SELECTION,
+            )
             for modifier in modifiers
         )
 
@@ -545,7 +588,12 @@ class LinearIssueAdapter:
             base["fields"] = ["id", "createdAt"]
         if not shape.required <= {"team", *base}:
             return None
-        return tuple(PlannedCall(shape.name, {**base, "team": team}, page_size) for team in teams)
+        return tuple(
+            PlannedCall(
+                shape.name, {**base, "team": team}, page_size, reply_fields=LINEAR_REPLY_SELECTION
+            )
+            for team in teams
+        )
 
     def items(self, output: Any, _since: datetime, call: PlannedCall, /) -> CheckResult | None:
         parsed = _parse_output(output)

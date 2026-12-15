@@ -15,10 +15,15 @@ from omnigent.server.scheduled.trigger_check import (
     TRIGGER_CHECK_PAGE_SIZE,
     CheckResult,
     PlannedCall,
+    project_tool_output,
     register_trigger_check_adapter,
     trigger_check_adapter,
 )
 from omnigent.server.scheduled.trigger_check_adapters import (
+    GITHUB_REPLY_SELECTION,
+    JIRA_REPLY_SELECTION,
+    LINEAR_REPLY_SELECTION,
+    SLACK_REPLY_SELECTION,
     GithubSearchAdapter,
     JiraSearchAdapter,
     LinearIssueAdapter,
@@ -125,7 +130,11 @@ def test_github_plans_a_scope_and_time_query_per_event(event: str, expected: str
     # Review requests are found by update time, so their keys must carry the update time.
     versioned = "updated:>=" in expected
     assert planned == PlannedCall(
-        GITHUB_TOOL, {"query": expected, "perPage": PAGE}, PAGE, versioned=versioned
+        GITHUB_TOOL,
+        {"query": expected, "perPage": PAGE},
+        PAGE,
+        versioned=versioned,
+        reply_fields=GITHUB_REPLY_SELECTION,
     )
 
 
@@ -488,6 +497,7 @@ def test_jira_plans_a_project_and_relative_time_clause(event, scope, operator, j
         {"jql": jql, "maxResults": PAGE, "searchResultMode": "issues"},
         PAGE,
         versioned=" updated " in jql,
+        reply_fields=JIRA_REPLY_SELECTION,
     )
 
 
@@ -503,7 +513,10 @@ def test_jira_adds_only_the_arguments_its_schema_declares() -> None:
     planned = JiraSearchAdapter().plan(_jira_config(), tools, SINCE, NOW)
 
     assert planned == PlannedCall(
-        JIRA_TOOL, {"jql": 'project in ("ES", "OPS") AND created >= -12m'}, None
+        JIRA_TOOL,
+        {"jql": 'project in ("ES", "OPS") AND created >= -12m'},
+        None,
+        reply_fields=JIRA_REPLY_SELECTION,
     )
 
 
@@ -828,6 +841,7 @@ def test_slack_plans_one_bounded_search_per_channel() -> None:
                 "natural_language_query": "",
             },
             PAGE,
+            reply_fields=SLACK_REPLY_SELECTION,
         ),
     )
 
@@ -1089,6 +1103,7 @@ def test_linear_plans_one_bounded_list_per_team() -> None:
                 "fields": ["id", "createdAt"],
             },
             PAGE,
+            reply_fields=LINEAR_REPLY_SELECTION,
         ),
     )
 
@@ -1212,3 +1227,110 @@ def test_linear_reduced_fields_are_read_by_identifier() -> None:
 )
 def test_linear_unexpected_results_are_unknown(output) -> None:
     assert LinearIssueAdapter().items(output, SINCE, LINEAR_CALL) is None
+
+
+# Projection: the runner sends back only each adapter's reply fields, which must decide
+# exactly as the whole reply does, for well-formed and malformed replies alike.
+_LARGE_BODY = "x" * 4096
+_REPLY_SELECTIONS = {
+    GithubSearchAdapter: GITHUB_REPLY_SELECTION,
+    JiraSearchAdapter: JIRA_REPLY_SELECTION,
+    LinearIssueAdapter: LINEAR_REPLY_SELECTION,
+    SlackSearchAdapter: SLACK_REPLY_SELECTION,
+}
+_GITHUB_ITEM = {
+    "html_url": "https://example.test/owner/repo/issues/1",
+    "node_id": "I_1",
+    "number": 1,
+    "updated_at": "2030-01-15T07:00:00Z",
+    "body": _LARGE_BODY,
+    "user": {"login": "example"},
+}
+
+
+@pytest.mark.parametrize(
+    ("adapter", "call", "reply", "definite"),
+    [
+        pytest.param(
+            GithubSearchAdapter(),
+            _call(versioned=True),
+            {"total_count": 1, "incomplete_results": False, "items": [_GITHUB_ITEM]},
+            True,
+            id="github-object",
+        ),
+        pytest.param(GithubSearchAdapter(), _call(), [_GITHUB_ITEM], True, id="github-bare-list"),
+        pytest.param(
+            GithubSearchAdapter(),
+            _call(),
+            {"total_count": "1", "items": [_GITHUB_ITEM]},
+            False,
+            id="github-mistyped-count",
+        ),
+        pytest.param(
+            GithubSearchAdapter(),
+            _call(),
+            {"items": [{"repository_url": "https://example.test/r", "number": 2, "body": "b"}]},
+            True,
+            id="github-repository-key",
+        ),
+        pytest.param(
+            JiraSearchAdapter(),
+            _call(versioned=True),
+            {
+                "issues": [
+                    {
+                        "key": "ES-1",
+                        "fields": {"updated": "2030-01-15T07:00:00Z", "description": _LARGE_BODY},
+                    }
+                ],
+                "isLast": False,
+                "nextPageToken": "token",
+            },
+            True,
+            id="jira-next-page",
+        ),
+        pytest.param(
+            JiraSearchAdapter(),
+            _call(),
+            {"issues": [{"id": "10001", "fields": []}], "total": 1},
+            True,
+            id="jira-fields-not-an-object",
+        ),
+        pytest.param(
+            LinearIssueAdapter(),
+            LINEAR_CALL,
+            {"issues": [{"id": "ENG-1", "title": _LARGE_BODY}], "hasNextPage": False},
+            True,
+            id="linear",
+        ),
+        pytest.param(
+            LinearIssueAdapter(),
+            LINEAR_CALL,
+            {"issues": [], "hasNextPage": False, "cursor": "c"},
+            False,
+            id="linear-contradicting-cursor",
+        ),
+        pytest.param(
+            SlackSearchAdapter(),
+            SLACK_CALL,
+            {
+                **json.loads(_slack_output(_slack_block(SLACK_STAMP, "hello"))),
+                "messages": [_LARGE_BODY],
+            },
+            True,
+            id="slack",
+        ),
+    ],
+)
+def test_an_adapter_decides_the_same_on_its_projected_reply(
+    adapter, call, reply, definite
+) -> None:
+    selection = _REPLY_SELECTIONS[type(adapter)]
+    whole = json.dumps(reply)
+
+    projected = project_tool_output(whole, selection)
+
+    decision = adapter.items(whole, SINCE, call)
+    assert (decision is not None) is definite
+    assert adapter.items(projected, SINCE, call) == decision
+    assert _LARGE_BODY not in projected, "fields the adapter never reads are dropped"

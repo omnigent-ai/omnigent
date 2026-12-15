@@ -223,9 +223,12 @@ class Harness:
             yield client
 
     async def execute(self, body: Any) -> tuple[int, Any]:
-        async with self.client() as client:
-            resp = await client.post(EXECUTE, json=body)
+        resp = await self.response(body)
         return resp.status_code, resp.json()
+
+    async def response(self, body: Any) -> httpx.Response:
+        async with self.client() as client:
+            return await client.post(EXECUTE, json=body)
 
 
 def _call(name: str, **params: Any) -> dict[str, Any]:
@@ -325,6 +328,53 @@ async def test_mcp_tool_call_returns_the_manager_output() -> None:
     assert status == 200
     assert body == {"result": {"output": "tool-output"}}
     assert manager.calls == [("jira__search", {"q": "open"}, SESSION)]
+
+
+async def test_a_check_request_gets_only_its_tools_and_reply_fields() -> None:
+    # A trigger check names what it may receive: its listing keeps only the named tools
+    # of servers named for its source, and its call output only the fields its adapter
+    # reads, each marked with the projection header. An ordinary request is unchanged.
+    from omnigent.server.scheduled.trigger_check import (
+        TRIGGER_CHECK_PROJECTED_HEADER,
+        TRIGGER_CHECK_REQUEST_FIELD,
+        TriggerCheckRequest,
+    )
+
+    names = ["jira__search", "jira__create", "notes__search", "search"]
+    manager = _FakeMcpManager()
+    manager.schemas = McpSchemasResult(
+        schemas=[{"name": name} for name in names], tool_names=set(names), failures={}
+    )
+    manager.output = json.dumps(
+        {"total": 1, "issues": [{"key": "ES-1", "fields": {"description": "x" * 4096}}]}
+    )
+    h = Harness(mcp_manager=manager)
+    h.spec_cache[SESSION] = _spec()
+    listing = TriggerCheckRequest("jira", tools=("search",)).to_json()
+    fields = TriggerCheckRequest("jira", reply_fields={"total": True, "issues": {"key": True}})
+
+    ordinary = await h.response({"method": "tools/list"})
+    listed = await h.response({"method": "tools/list", TRIGGER_CHECK_REQUEST_FIELD: listing})
+    called = await h.response(
+        {**_call("jira__search", arguments={}), TRIGGER_CHECK_REQUEST_FIELD: fields.to_json()}
+    )
+
+    assert TRIGGER_CHECK_PROJECTED_HEADER not in ordinary.headers
+    assert len(ordinary.json()["result"]["schemas"]) == len(names)
+    assert listed.headers[TRIGGER_CHECK_PROJECTED_HEADER] == "1"
+    assert listed.json()["result"]["tool_names"] == ["jira__search"]
+    assert called.headers[TRIGGER_CHECK_PROJECTED_HEADER] == "1"
+    assert json.loads(called.json()["result"]["output"]) == {
+        "total": 1,
+        "issues": [{"key": "ES-1"}],
+    }
+
+    # Text that is not JSON has no fields to select, so it is sent as it is.
+    manager.output = "plain text reply"
+    called = await h.response(
+        {**_call("jira__search", arguments={}), TRIGGER_CHECK_REQUEST_FIELD: fields.to_json()}
+    )
+    assert called.json() == {"result": {"output": "plain text reply"}}
 
 
 async def test_mcp_tool_elicitation_is_surfaced_as_input_required() -> None:
@@ -795,6 +845,42 @@ async def test_a_codex_session_journey_serves_its_private_home(
     ]
     assert listed["result"]["failures"] == {}
     assert called == {"result": {"output": "stub-output"}}
+
+    # A check's own requests get only its search tool, and only the reply fields it reads.
+    from omnigent.server.scheduled.trigger_check import (
+        TRIGGER_CHECK_PROJECTED_HEADER,
+        TRIGGER_CHECK_REQUEST_FIELD,
+        TriggerCheckRequest,
+    )
+
+    harness_stub.set_mode("output", json.dumps({"total_count": 0, "items": [], "extra": "x"}))
+    checked_listing = await h.response(
+        {
+            "method": "tools/list",
+            "harness_tools": {"source": "github"},
+            TRIGGER_CHECK_REQUEST_FIELD: TriggerCheckRequest(
+                "github", tools=("search_issues",)
+            ).to_json(),
+        }
+    )
+    checked_call = await h.response(
+        {
+            "method": "tools/call",
+            "params": {
+                "name": "harness_mcp__github__search_issues",
+                "arguments": {"query": "is:issue"},
+            },
+            "harness_tools": {"source": "github"},
+            TRIGGER_CHECK_REQUEST_FIELD: TriggerCheckRequest(
+                "github", reply_fields={"total_count": True, "items": True}
+            ).to_json(),
+        }
+    )
+
+    assert checked_listing.headers[TRIGGER_CHECK_PROJECTED_HEADER] == "1"
+    assert checked_listing.json()["result"]["tool_names"] == ["harness_mcp__github__search_issues"]
+    assert checked_call.headers[TRIGGER_CHECK_PROJECTED_HEADER] == "1"
+    assert json.loads(checked_call.json()["result"]["output"]) == {"total_count": 0, "items": []}
     server.terminate()
     server.wait(timeout=10)
 

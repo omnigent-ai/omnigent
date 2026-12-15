@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from omnigent.runner.mcp_manager import RunnerMcpManager
     from omnigent.runner.tool_dispatch import AsyncResultWake, UnknownSessionWorkspace
     from omnigent.runtime.filesystem_registry import FilesystemRegistry
+    from omnigent.server.scheduled.trigger_check import TriggerCheckRequest
     from omnigent.terminals.registry import TerminalRegistry
 
 import httpx
@@ -451,6 +452,80 @@ def _harness_request_source(body: _JsonObject) -> str | None:
     return None
 
 
+def _trigger_check_request(body: _JsonObject) -> TriggerCheckRequest | None:
+    """What a trigger check lets this reply carry, or ``None`` for an ordinary request.
+
+    Only a check sends the field; the server decodes no check reply without the
+    projection header, so an older runner's full reply is never read.
+    """
+    if "trigger_check" not in body:
+        return None
+    from omnigent.server.scheduled.trigger_check import (
+        TRIGGER_CHECK_REQUEST_FIELD,
+        parse_trigger_check_request,
+    )
+
+    return parse_trigger_check_request(body.get(TRIGGER_CHECK_REQUEST_FIELD))
+
+
+def _listing_response(
+    schemas: list[Any],
+    tool_names: list[str],
+    failures: Any,
+    check: TriggerCheckRequest | None,
+) -> JSONResponse:
+    """A tools listing; for a check, only its named tools of servers serving its source."""
+    if check is None:
+        return JSONResponse(
+            content={
+                "result": {"schemas": schemas, "tool_names": tool_names, "failures": failures}
+            }
+        )
+    from omnigent.server.scheduled.trigger_check import (
+        TRIGGER_CHECK_PROJECTED_HEADER,
+        tools_serving_source,
+    )
+
+    kept = [
+        schema
+        for schema in tools_serving_source(schemas, check.source)
+        if schema["name"].rpartition("__")[2] in check.tools
+    ]
+    return JSONResponse(
+        content={
+            "result": {
+                "schemas": kept,
+                "tool_names": [schema["name"] for schema in kept],
+                "failures": failures,
+            }
+        },
+        headers={TRIGGER_CHECK_PROJECTED_HEADER: "1"},
+    )
+
+
+async def _output_response(output: Any, check: TriggerCheckRequest | None) -> JSONResponse:
+    """A tool call's output; for a check, only the reply fields its adapter reads.
+
+    The selection runs off the loop, so a large tool output never reaches the server.
+    """
+    if check is None:
+        return JSONResponse(content={"result": {"output": output}})
+    from omnigent.server.scheduled.trigger_check import (
+        TRIGGER_CHECK_PROJECTED_HEADER,
+        project_tool_output,
+    )
+
+    projected = (
+        None
+        if check.reply_fields is None
+        else await asyncio.to_thread(project_tool_output, output, check.reply_fields)
+    )
+    return JSONResponse(
+        content={"result": {"output": projected}},
+        headers={TRIGGER_CHECK_PROJECTED_HEADER: "1"},
+    )
+
+
 async def _harness_mcp_execute(
     session_id: str,
     method: str,
@@ -461,6 +536,7 @@ async def _harness_mcp_execute(
         [str], Coroutine[Any, Any, Path | UnknownSessionWorkspace | None]
     ],
     terminal_registry: Any,
+    check: TriggerCheckRequest | None = None,
 ) -> JSONResponse:
     """List or call the session's harness-configured MCP servers, for a check only.
 
@@ -556,15 +632,7 @@ async def _harness_mcp_execute(
                     }
                 },
             )
-        return JSONResponse(
-            content={
-                "result": {
-                    "schemas": schemas,
-                    "tool_names": [schema["name"] for schema in schemas],
-                    "failures": failures,
-                }
-            }
-        )
+        return _listing_response(schemas, [schema["name"] for schema in schemas], failures, check)
     if method == "tools/call":
         name = params.get("name")
         arguments = params.get("arguments")
@@ -607,7 +675,7 @@ async def _harness_mcp_execute(
                     }
                 },
             )
-        return JSONResponse(content={"result": {"output": output}})
+        return await _output_response(output, check)
     return JSONResponse(
         status_code=200,
         content={"error": {"code": -32601, "message": f"Method not found: {method!r}"}},
@@ -679,6 +747,7 @@ def register_mcp_routes(
         method: str = body.get("method") or ""
         params: _JsonObject = body.get("params") or {}
 
+        check = _trigger_check_request(body)
         harness_source = _harness_request_source(body)
         if harness_source is not None:
             return await _harness_mcp_execute(
@@ -689,6 +758,7 @@ def register_mcp_routes(
                 _session_harness_name,
                 _session_explicit_workspace,
                 terminal_registry,
+                check,
             )
 
         raw_operation = body.get("_omnigent_operation")
@@ -780,14 +850,8 @@ def register_mcp_routes(
                         }
                     },
                 )
-            return JSONResponse(
-                content={
-                    "result": {
-                        "schemas": result.schemas,
-                        "tool_names": list(result.tool_names),
-                        "failures": result.failures,
-                    }
-                }
+            return _listing_response(
+                result.schemas, list(result.tool_names), result.failures, check
             )
 
         if method == "tools/call":
@@ -953,7 +1017,7 @@ def register_mcp_routes(
                             }
                         },
                     )
-            return JSONResponse(content={"result": {"output": output}})
+            return await _output_response(output, check)
 
         return JSONResponse(
             status_code=200,

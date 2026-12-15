@@ -214,11 +214,14 @@ from omnigent.server.scheduled.trigger_check import (
     TRIGGER_CHECK_MAX_COMBINED_KEYS,
     TRIGGER_CHECK_MAX_HANDLED_PER_POLL,
     TRIGGER_CHECK_MAX_TOOLS,
+    TRIGGER_CHECK_PROJECTED_HEADER,
+    TRIGGER_CHECK_REQUEST_FIELD,
     TRIGGER_CHECK_RESPONSE_MAX_BYTES,
     TRIGGER_CHECK_TIMEOUT_SECONDS,
     CheckResult,
     PlannedCall,
     TriggerCheckAdapter,
+    TriggerCheckRequest,
     TriggerPollResolver,
     combine_results,
     decide_check,
@@ -234,6 +237,7 @@ from omnigent.server.scheduled.trigger_check import (
     part_within_bounds,
     plan_calls,
     query_since,
+    reply_fields_valid,
     seen_keys,
     seen_label_room,
     tools_serving_source,
@@ -1006,9 +1010,10 @@ async def _runner_result(
 ) -> dict[str, Any] | None:
     """The ``result`` of a runner MCP reply, or ``None`` for an error or an input request.
 
-    The reply is read in chunks and abandoned once it passes
-    ``TRIGGER_CHECK_RESPONSE_MAX_BYTES``, so an oversized reply is never buffered whole
-    or parsed; what is read is parsed off the loop.
+    Only a reply the runner cut down to what the check asked for (marked with
+    ``TRIGGER_CHECK_PROJECTED_HEADER``) is read: an older runner's full listing or tool
+    output is refused unread. The reply is read in chunks and abandoned once it passes
+    ``TRIGGER_CHECK_RESPONSE_MAX_BYTES``, so what is parsed stays small.
     """
     async with runner_client.stream(
         "POST",
@@ -1017,6 +1022,9 @@ async def _runner_result(
         timeout=TRIGGER_CHECK_TIMEOUT_SECONDS,
     ) as response:
         if response.status_code != 200:
+            return None
+        if response.headers.get(TRIGGER_CHECK_PROJECTED_HEADER) != "1":
+            _logger.debug("Runner reply for session %s was not cut down for a check", session_id)
             return None
         chunks: list[bytes] = []
         size = 0
@@ -1042,17 +1050,26 @@ async def _runner_result(
 
 
 async def _runner_tools(
-    runner_client: Any, session_id: str, *, harness_source: str | None = None
+    runner_client: Any,
+    session_id: str,
+    source: str,
+    tool_names: tuple[str, ...],
+    *,
+    harness_source: str | None = None,
 ) -> list[Any] | None:
-    """The session's tool schemas, or ``None`` when the runner did not list all of them.
+    """The session's ``tool_names`` of servers serving ``source``, or ``None`` when unlisted.
 
-    A reply that reports discovery ``failures`` (a server whose tools were not listed) is
-    unavailable too: a search over the surviving tools can come back empty while the failed
-    server holds new items. With ``harness_source``, the runner instead lists the MCP
-    servers the harness itself is configured with for that trigger source, and any server
-    of them that cannot be listed makes the whole listing unavailable.
+    The runner sends only those schemas. A reply that reports discovery ``failures`` (a
+    server whose tools were not listed) is unavailable too: a search over the surviving
+    tools can come back empty while the failed server holds new items. With
+    ``harness_source``, the runner instead lists the MCP servers the harness itself is
+    configured with for that trigger source, and any server of them that cannot be listed
+    makes the whole listing unavailable.
     """
-    body: dict[str, Any] = {"method": "tools/list"}
+    body: dict[str, Any] = {
+        "method": "tools/list",
+        TRIGGER_CHECK_REQUEST_FIELD: TriggerCheckRequest(source, tools=tool_names).to_json(),
+    }
     if harness_source is not None:
         body["harness_tools"] = {"source": harness_source}
     listed = await _runner_result(runner_client, session_id, body)
@@ -1065,12 +1082,20 @@ async def _runner_tools(
 
 
 async def _runner_call(
-    runner_client: Any, session_id: str, planned: PlannedCall, *, harness_source: str | None = None
+    runner_client: Any,
+    session_id: str,
+    planned: PlannedCall,
+    source: str,
+    *,
+    harness_source: str | None = None,
 ) -> Any | None:
-    """The output of the planned tool call, or ``None`` when the runner gave no result."""
+    """The planned call's output, cut down to its reply fields, or ``None`` with no result."""
     body: dict[str, Any] = {
         "method": "tools/call",
         "params": {"name": planned.tool_name, "arguments": planned.arguments},
+        TRIGGER_CHECK_REQUEST_FIELD: TriggerCheckRequest(
+            source, reply_fields=planned.reply_fields
+        ).to_json(),
     }
     if harness_source is not None:
         body["harness_tools"] = {"source": harness_source}
@@ -1407,10 +1432,13 @@ async def _run_trigger_check_once(
     if not _live_check_enabled(resolver, task, now):
         return _inconclusive(task, "disabled")
     source = config.get("source")
-    if not isinstance(source, str):
+    # The runner sends back only the tools the adapter searches with, so an adapter
+    # that names none for this configuration declines before any runner call.
+    declared = declared_search_tools(adapter, config)
+    if not isinstance(source, str) or not declared:
         return _inconclusive(task, "adapter_declined")
     check_now = datetime.fromtimestamp(now, tz=UTC)
-    tools = await _runner_tools(runner_client, conversation.id)
+    tools = await _runner_tools(runner_client, conversation.id, source, declared)
     if tools is None:
         return _inconclusive(task, "tools_unavailable")
     # A plan walks the whole schema list, and a result walk grows with the reply, so both
@@ -1423,24 +1451,26 @@ async def _run_trigger_check_once(
         # Only a session whose own listing genuinely lacks the source's tool
         # falls back to the harness's MCP servers; anything ambiguous stays
         # inconclusive.
-        declared = declared_search_tools(adapter, config)
-        session_lacks_tool = (
-            declared is not None
-            and len(declared) > 0
-            and not any(tool["name"].rpartition("__")[2] in declared for tool in tools)
+        session_lacks_tool = not any(
+            tool["name"].rpartition("__")[2] in declared for tool in tools
         )
         if not session_lacks_tool:
             return _inconclusive(task, "adapter_declined")
         if not _live_check_enabled(resolver, task, now):
             return _inconclusive(task, "disabled")
         harness_source = source
-        tools = await _runner_tools(runner_client, conversation.id, harness_source=harness_source)
+        tools = await _runner_tools(
+            runner_client, conversation.id, source, declared, harness_source=harness_source
+        )
         if tools is None:
             return _inconclusive(task, "harness_tools_unavailable")
         _, calls = await asyncio.to_thread(
             _plan_source, adapter, config, tools, source, since, check_now
         )
     if not 0 < len(calls) <= TRIGGER_CHECK_MAX_CALLS:
+        return _inconclusive(task, "adapter_declined")
+    if not all(reply_fields_valid(call.reply_fields) for call in calls):
+        # Without a selection the runner would send the whole tool output.
         return _inconclusive(task, "adapter_declined")
     parts: list[CheckResult] = []
     for call in calls:
@@ -1449,7 +1479,7 @@ async def _run_trigger_check_once(
         if not _live_check_enabled(resolver, task, now):
             return _inconclusive(task, "disabled")
         output = await _runner_call(
-            runner_client, conversation.id, call, harness_source=harness_source
+            runner_client, conversation.id, call, source, harness_source=harness_source
         )
         if output is None:
             return _inconclusive(task, "call_failed")

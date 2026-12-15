@@ -49,8 +49,8 @@ MAX_TOOLS_PER_SERVER = 500
 # subprocess growth cannot be proportional to configuration size; a larger
 # resolution is declined whole.
 MAX_SERVERS_PER_SOURCE = 8
-# Rendered size of one harness listing's schemas; the server reads no more of a reply
-# than this, so a larger listing is declined here instead of rendered.
+# Rendered size of one harness listing's schemas, before a check's selection keeps only
+# its search tools; a larger listing is declined here instead of rendered.
 MAX_LISTING_BYTES = 2 * 1024 * 1024
 
 

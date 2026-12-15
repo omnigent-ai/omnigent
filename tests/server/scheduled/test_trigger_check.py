@@ -54,6 +54,8 @@ from omnigent.server.scheduled.trigger_check import (
     TRIGGER_CHECK_MAX_RECORDED_KEYS,
     TRIGGER_CHECK_MAX_SKIP_SECONDS,
     TRIGGER_CHECK_OVERLAP,
+    TRIGGER_CHECK_PROJECTED_HEADER,
+    TRIGGER_CHECK_REQUEST_FIELD,
     TRIGGER_CHECK_TIMEOUT_SECONDS,
     CheckResult,
     PlannedCall,
@@ -330,8 +332,11 @@ class _Response:
         content: bytes | None = None,
         unparsable: bool = False,
         json_reads: list | None = None,
+        headers: dict[str, str] | None = None,
     ) -> None:
         self.status_code = status_code
+        # A check's reply comes from a runner that cut it down, unless told otherwise.
+        self.headers = {TRIGGER_CHECK_PROJECTED_HEADER: "1"} if headers is None else headers
         self._body = body
         # Oversized replies never parse, so their body can be anything.
         self.content = content if content is not None else json.dumps(body).encode()
@@ -351,6 +356,7 @@ class _StreamedReply:
 
     def __init__(self, response: _Response, reads: list[int]) -> None:
         self.status_code = response.status_code
+        self.headers = response.headers
         self._content = response.content
         self._reads = reads
 
@@ -366,7 +372,9 @@ class _Runner:
 
     A listing that carries ``harness_tools`` is answered from ``harness_schemas`` when set,
     from ``harness_reply`` when set, and otherwise with the session's own listing, as a
-    runner without the harness bridge does.
+    runner without the harness bridge does. A reply to a check's request carries the
+    projection header unless ``projected`` is false, as from a runner that predates it;
+    the fake sends its replies whole, so the check is shown reading any projected reply.
     """
 
     def __init__(
@@ -384,7 +392,9 @@ class _Runner:
         harness_reply=None,
         reply_content: bytes | None = None,
         reply_unparsable: bool = False,
+        projected: bool = True,
     ) -> None:
+        self.projected = projected
         self.schemas = [{"name": TOOL, "parameters": {}}] if schemas is None else schemas
         self.reply = {"result": {"output": {"items": []}}} if reply is None else reply
         self.failures = {} if failures is None else failures
@@ -413,28 +423,34 @@ class _Runner:
         self.json_reads = getattr(self, "json_reads", [])
         if self.delay:
             await asyncio.sleep(self.delay)
+        headers = (
+            {TRIGGER_CHECK_PROJECTED_HEADER: "1"}
+            if self.projected and TRIGGER_CHECK_REQUEST_FIELD in json
+            else {}
+        )
         if json["method"] == "tools/list":
             if "harness_tools" not in json:
                 listed = {"schemas": self.schemas, "tool_names": [], "failures": self.failures}
-                return _Response({"result": listed}, self.status)
+                return _Response({"result": listed}, self.status, headers=headers)
             if self.harness_reply is not None:
-                return _Response(self.harness_reply, self.harness_status)
+                return _Response(self.harness_reply, self.harness_status, headers=headers)
             if self.harness_schemas is None:
                 # An older runner ignores the field and answers with its session listing.
                 listed = {"schemas": self.schemas, "tool_names": [], "failures": self.failures}
-                return _Response({"result": listed}, self.status)
+                return _Response({"result": listed}, self.status, headers=headers)
             listed = {
                 "schemas": self.harness_schemas,
                 "tool_names": [],
                 "failures": self.harness_failures,
             }
-            return _Response({"result": listed}, self.harness_status)
+            return _Response({"result": listed}, self.harness_status, headers=headers)
         return _Response(
             self.reply,
             self.status,
             content=self.reply_content,
             unparsable=self.reply_unparsable,
             json_reads=self.json_reads,
+            headers=headers,
         )
 
 
@@ -453,6 +469,10 @@ class _HeldListRunner(_Runner):
         return await super().post(path, json=json, timeout=timeout)
 
 
+# The reply fields the fake adapters read; the runner fake sends replies whole anyway.
+FAKE_REPLY_FIELDS = {"items": True}
+
+
 class _FakeAdapter:
     """Plans a call to the ``list_items`` tool and answers ``answer`` for its output."""
 
@@ -466,7 +486,11 @@ class _FakeAdapter:
     def plan(self, config, tools, since, now):
         self.since.append(since)
         name = find_tool_name(tools, "list_items")
-        return None if name is None else PlannedCall(name, {"since": since.isoformat()})
+        return (
+            None
+            if name is None
+            else PlannedCall(name, {"since": since.isoformat()}, reply_fields=FAKE_REPLY_FIELDS)
+        )
 
     def items(self, output, since, call):
         if self.answer is None:
@@ -600,6 +624,42 @@ def _github_runner(output: str, session_id: str = SESSION_ID) -> _Runner:
 
 
 # Pure helpers
+
+
+def test_a_check_request_round_trips_within_its_bounds() -> None:
+    from omnigent.server.scheduled.trigger_check import (
+        TRIGGER_CHECK_MAX_REPLY_DEPTH,
+        TRIGGER_CHECK_MAX_REQUEST_TOOLS,
+        TriggerCheckRequest,
+        parse_trigger_check_request,
+        project_reply,
+    )
+
+    listing = TriggerCheckRequest("github", tools=("search_issues",))
+    call = TriggerCheckRequest("github", reply_fields={"items": {"html_url": True}})
+    assert parse_trigger_check_request(listing.to_json()) == listing
+    assert parse_trigger_check_request(call.to_json()) == call
+
+    deep: dict = {"leaf": True}
+    for _ in range(TRIGGER_CHECK_MAX_REPLY_DEPTH):
+        deep = {"nested": deep}
+    for invalid in (
+        None,
+        {"source": "github"},
+        {"source": "", "tools": ["search_issues"]},
+        {"source": "github", "tools": ["t"] * (TRIGGER_CHECK_MAX_REQUEST_TOOLS + 1)},
+        {"source": "github", "reply_fields": {"items": False}},
+        {"source": "github", "reply_fields": {}},
+        {"source": "github", "reply_fields": deep},
+    ):
+        assert parse_trigger_check_request(invalid) is None, invalid
+
+    # A selection applies through lists, keeps selected values whole and drops the rest.
+    reply = {"total": 2, "items": [{"id": "a", "body": "x"}, {"id": "b"}, "odd"], "extra": 1}
+    assert project_reply(reply, {"total": True, "items": {"id": True}}) == {
+        "total": 2,
+        "items": [{"id": "a"}, {"id": "b"}, "odd"],
+    }
 
 
 def test_only_tools_of_a_server_named_for_the_source_serve_it() -> None:
@@ -805,7 +865,11 @@ async def test_a_deployment_adapter_returning_an_oversized_part_declines(
 
         def plan(self, config, tools, since, now):
             name = find_tool_name(tools, "list_items")
-            return None if name is None else PlannedCall(name, {"since": "x"})
+            return (
+                None
+                if name is None
+                else PlannedCall(name, {"since": "x"}, reply_fields=FAKE_REPLY_FIELDS)
+            )
 
         def items(self, output, since, call):
             # Two keys whose combined length is over the part byte bound.
@@ -894,6 +958,14 @@ async def test_a_session_without_the_tool_falls_back_to_the_harness(store, monke
     assert runner.calls[1]["harness_tools"] == {"source": "fake"}
     assert runner.calls[2]["harness_tools"] == {"source": "fake"}
     assert runner.calls[2]["params"]["name"] == HARNESS_TOOL
+    # Each request names what the runner may send back: the adapter's search tools for
+    # a listing, and the reply fields it reads for a call.
+    listing = {"source": "fake", "tools": ["list_items"]}
+    assert [call[TRIGGER_CHECK_REQUEST_FIELD] for call in runner.calls] == [
+        listing,
+        listing,
+        {"source": "fake", "reply_fields": FAKE_REPLY_FIELDS},
+    ]
     assert conversations.writes == [{SINCE_LABEL: format_since(NOW, FAKE_FP)}]
 
 
@@ -3197,12 +3269,18 @@ def _scoped_prompt(scopes: str) -> str:
 class _ScopedAdapter:
     """Plans one call per scope entry; each call's output lists the keys found in its scope."""
 
+    def search_tool_names(self, config):
+        return ("list_items",)
+
     def plan(self, config, tools, since, now):
         name = find_tool_name(tools, "list_items")
         if name is None:
             return None
         scopes = [part.strip() for part in config["scope"].split(",") if part.strip()]
-        return tuple(PlannedCall(name, {"scope": scope}) for scope in scopes)
+        return tuple(
+            PlannedCall(name, {"scope": scope}, reply_fields={"keys": True, "complete": True})
+            for scope in scopes
+        )
 
     def items(self, output, since, call):
         if not isinstance(output, dict):
@@ -3946,34 +4024,27 @@ async def test_an_oversized_reply_is_never_parsed_and_writes_no_labels(
     assert written == {}
 
 
-async def test_an_old_runner_answers_the_harness_fallback_with_its_own_listing(
+async def test_a_runner_without_the_check_projection_is_never_read(
     store, monkeypatch, github_builtin, db_uri: str
 ) -> None:
-    # A runner from before the harness bridge ignores the ``harness_tools`` field
-    # and answers with its session's own listing. The session's tools genuinely
-    # lack the source's search tool, so the check falls back and asks for the
-    # harness listing — which the old runner answers with the same tool-less
-    # listing. Nothing usable comes back: the check is inconclusive, its poll is
-    # sent, and no label moves.
+    # A runner from before this change ignores the check's request field and sends its
+    # whole listing, without the projection header. The check refuses that reply before
+    # reading its body, so no large listing or tool output is ever decoded: the check is
+    # inconclusive, its poll is sent, and no label moves.
     conversation_store, conversation_id = _real_conversation(db_uri)
     runner = _Runner(
         session_id=conversation_id,
-        schemas=[
-            {
-                "name": "notes__list",
-                "parameters": {"type": "object", "properties": {}},
-            }
-        ],
+        schemas=[_github_search_schema("github__search_issues")],
         reply={"result": {"output": '{"total_count": 0, "items": []}'}},
-        harness_schemas=None,
+        projected=False,
     )
     _connect(monkeypatch, runner)
     task_id = _task(store, prompt=GITHUB_PROMPT, session_id=conversation_id).id
     check = anchored_trigger_check(_deps(conversation_store, task_store=store))
 
     assert await check(store.get(task_id), NOW) is None
-    # The fallback listing was asked for and answered with the session's own.
-    assert [call["method"] for call in runner.calls] == ["tools/list", "tools/list"]
+    assert [call["method"] for call in runner.calls] == ["tools/list"]
+    assert runner.bytes_read == [], "the unprojected reply's body was never read"
     saved = conversation_store.get_conversation(
         conversation_id, label_keys=(SINCE_LABEL, SEEN_LABEL)
     ).labels

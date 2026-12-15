@@ -59,8 +59,18 @@ TRIGGER_CHECK_MAX_SKIP_MIN_SECONDS = 300
 TRIGGER_CHECK_MAX_SKIP_MAX_SECONDS = 86400
 # Bounds the whole check: identity entry, its runner calls and the adapter, and identity exit.
 TRIGGER_CHECK_TIMEOUT_SECONDS = 20.0
-# A runner reply larger than this is never parsed; the check takes it as no answer.
-TRIGGER_CHECK_RESPONSE_MAX_BYTES = 2 * 1024 * 1024
+# A runner reply larger than this is never parsed; the check takes it as no answer. The
+# runner sends only the source's search tools and the reply fields an adapter reads, so a
+# real reply is a few kilobytes and one server-side decode stays small.
+TRIGGER_CHECK_RESPONSE_MAX_BYTES = 256 * 1024
+# The request field naming what the runner may send back, and the header a runner sets on
+# a reply it cut down that way. A reply without the header is never decoded.
+TRIGGER_CHECK_REQUEST_FIELD = "trigger_check"
+TRIGGER_CHECK_PROJECTED_HEADER = "x-omnigent-trigger-check"
+# Bounds on one request's tool names and reply-field selection.
+TRIGGER_CHECK_MAX_REQUEST_TOOLS = 16
+TRIGGER_CHECK_MAX_REPLY_FIELDS = 64
+TRIGGER_CHECK_MAX_REPLY_DEPTH = 4
 # A reply with more records than this, or with keys beyond this many bytes, is refused
 # rather than read: certifying completeness over part of a larger page would hide the rest.
 TRIGGER_CHECK_MAX_RECORDS = 200
@@ -88,12 +98,16 @@ class PlannedCall:
     ``page_size`` is the number of items the call asked for, or ``None`` when the schema
     offered no page-size argument. ``versioned`` is true when items must be keyed by their
     update time, since the search finds objects by an update rather than a creation.
+    ``reply_fields`` names the parts of the tool's reply the adapter reads.
     """
 
     tool_name: str
     arguments: dict[str, Any]
     page_size: int | None = None
     versioned: bool = False
+    # The reply fields the adapter reads (see ``project_reply``); the runner sends only
+    # these. A call without a selection is never made.
+    reply_fields: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -226,6 +240,104 @@ def tools_serving_source(
         if separator and server_matches_source(server, source):
             serving.append(tool)
     return serving
+
+
+@dataclass(frozen=True)
+class TriggerCheckRequest:
+    """What a check lets the runner send back: the source's named tools, or chosen fields.
+
+    A listing keeps only ``tools`` (bare names) of servers named for ``source``; a call's
+    output keeps only ``reply_fields``. The runner reads it from the request's
+    ``TRIGGER_CHECK_REQUEST_FIELD``.
+    """
+
+    source: str
+    tools: tuple[str, ...] = ()
+    reply_fields: Mapping[str, Any] | None = None
+
+    def to_json(self) -> dict[str, Any]:
+        body: dict[str, Any] = {"source": self.source}
+        if self.tools:
+            body["tools"] = list(self.tools)
+        if self.reply_fields is not None:
+            body["reply_fields"] = self.reply_fields
+        return body
+
+
+def parse_trigger_check_request(value: object) -> TriggerCheckRequest | None:
+    """The request a check sent, or ``None`` when it is absent or not within bounds."""
+    if not isinstance(value, Mapping):
+        return None
+    source, tools, fields = value.get("source"), value.get("tools", []), value.get("reply_fields")
+    if not isinstance(source, str) or not source:
+        return None
+    if (
+        not isinstance(tools, list)
+        or len(tools) > TRIGGER_CHECK_MAX_REQUEST_TOOLS
+        or not all(isinstance(tool, str) and tool for tool in tools)
+    ):
+        return None
+    if fields is not None and not reply_fields_valid(fields):
+        return None
+    if not tools and fields is None:
+        return None
+    return TriggerCheckRequest(source, tuple(tools), fields)
+
+
+def reply_fields_valid(fields: object) -> bool:
+    """Whether ``fields`` is a bounded selection: names mapped to ``True`` or a nested one."""
+    names = 0
+
+    def valid(node: object, depth: int) -> bool:
+        nonlocal names
+        if not isinstance(node, Mapping) or not node or depth > TRIGGER_CHECK_MAX_REPLY_DEPTH:
+            return False
+        for name, nested in node.items():
+            names += 1
+            if names > TRIGGER_CHECK_MAX_REPLY_FIELDS or not isinstance(name, str):
+                return False
+            if nested is not True and not valid(nested, depth + 1):
+                return False
+        return True
+
+    return valid(fields, 1)
+
+
+def project_reply(value: Any, fields: Mapping[str, Any]) -> Any:
+    """``value`` with only the selected fields of each object, applied through lists.
+
+    A field selected with ``True`` keeps its value whole and a nested selection applies
+    to it; a list applies the selection to each element, and any other value is kept,
+    so an adapter reads the same shape, types and completeness fields as in the full
+    reply. Pure Python, so a worker thread running it yields the interpreter.
+    """
+    if isinstance(value, list):
+        return [project_reply(element, fields) for element in value]
+    if isinstance(value, Mapping):
+        return {
+            name: value[name] if nested is True else project_reply(value[name], nested)
+            for name, nested in fields.items()
+            if name in value
+        }
+    return value
+
+
+def project_tool_output(output: Any, fields: Mapping[str, Any]) -> Any:
+    """A tool output cut down to ``fields``: JSON text stays text, other JSON stays as is.
+
+    Text that is not JSON has no fields to select and is kept as it is; the server still
+    reads no more of a reply than ``TRIGGER_CHECK_RESPONSE_MAX_BYTES``.
+    """
+    if not isinstance(output, str):
+        return project_reply(output, fields)
+    try:
+        parsed = json.loads(output)
+    except ValueError:
+        return output
+    try:
+        return json.dumps(project_reply(parsed, fields), separators=(",", ":"))
+    except RecursionError:
+        return None
 
 
 def _names_ending_with(tools: Sequence[Mapping[str, Any]], bare_name: str) -> list[str]:
