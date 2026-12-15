@@ -23,9 +23,10 @@ from omnigent.harnesses.antigravity_native.bridge import (
     ANTIGRAVITY_NATIVE_REQUEST_SESSION_ID_ENV_VAR,
     AgyMessageNotSentError,
     AntigravityNativeBridgeState,
-    agy_composer_idle,
     agy_gemini_dir,
     agy_home_dir,
+    agy_no_turn_command,
+    agy_turn_on_screen,
     build_antigravity_native_spawn_env,
     build_mcp_config,
     clear_bridge_state,
@@ -4402,32 +4403,50 @@ def test_send_interaction_keys_via_tui_rejects_empty_keys(tmp_path: Path) -> Non
 
 
 @pytest.mark.parametrize(
-    ("screen", "capture_fault", "idle"),
+    ("screen", "capture_fault", "running"),
     [
-        (_AGY_IDLE_COMPOSER_PANE, None, True),
-        (_AGY_RUNNING_PANE, None, False),
+        (_AGY_IDLE_COMPOSER_PANE, None, False),
+        (_AGY_RUNNING_PANE, None, True),
         (_AGY_TOOL_APPROVAL_PANE, None, False),
-        (_AGY_TRUST_MENU_PANE, None, False),
-        (_AGY_IDLE_COMPOSER_PANE, "exit_status", False),
+        (_AGY_IDLE_COMPOSER_PANE, "exit_status", None),
     ],
-    ids=["idle-composer", "running", "approval-menu", "trust-menu", "unreadable"],
+    ids=["idle-composer", "running", "approval-menu", "unreadable"],
 )
-def test_agy_composer_idle_needs_agys_input_box_with_no_turn_running(
+def test_agy_turn_on_screen_reads_the_running_footer(
     tmp_path: Path,
     agy_pane: _FakeAgyPane,
     screen: str,
     capture_fault: str | None,
-    idle: bool,
+    running: bool | None,
 ) -> None:
-    """Only agy's own input box with no running turn reads as idle; nothing is typed."""
+    """A pane that cannot be read, or no advertised terminal, is unknown; nothing is typed."""
     bridge_dir = tmp_path / "bridge"
     write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
     agy_pane.screen = screen
     agy_pane.capture_fault = capture_fault
 
-    assert agy_composer_idle(bridge_dir) is idle
-    assert agy_composer_idle(tmp_path / "no-terminal") is False
+    assert agy_turn_on_screen(bridge_dir) is running
+    assert agy_turn_on_screen(tmp_path / "no-terminal") is None
     assert agy_pane.typed == []
+
+
+@pytest.mark.parametrize(
+    ("text", "command"),
+    [
+        ("/clear", True),
+        ("/model", True),
+        ("/help\n", True),
+        ("/resume 3f2a", True),
+        ("/review the diff", False),
+        ("/path/to/file is broken", False),
+        ("/", False),
+        ("clear the cache", False),
+        ("", False),
+    ],
+)
+def test_agy_no_turn_command_knows_only_agys_own_commands(text: str, command: bool) -> None:
+    """Only agy's built-in commands run no turn; a skill or a path is a prompt."""
+    assert agy_no_turn_command(text) is command
 
 
 def _agy_settings_path(home: Path) -> Path:

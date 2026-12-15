@@ -135,7 +135,9 @@ class _AgyStatusScript:
         exception the RPC raises. The last entry repeats.
     :param reads: How many status reads the executor made.
     :param alive: What the agy terminal liveness check reports.
-    :param composer_idle: Whether agy's pane shows its idle input box.
+    :param screens: One per pane read: whether agy's screen shows a running turn,
+        or ``None`` when it cannot be read. The last entry repeats.
+    :param screen_reads: How many pane reads the executor made.
     :param before_read: Called with each read's index before it is answered.
     """
 
@@ -144,7 +146,8 @@ class _AgyStatusScript:
     )
     reads: int = 0
     alive: bool = True
-    composer_idle: bool = False
+    screens: list[bool | None] = field(default_factory=lambda: [None])
+    screen_reads: int = 0
     before_read: Callable[[int], None] | None = None
 
 
@@ -175,9 +178,13 @@ def agy_status(monkeypatch: pytest.MonkeyPatch) -> _AgyStatusScript:
     )
     monkeypatch.setattr(executor_mod, "get_all_cascade_trajectories", _summaries)
     monkeypatch.setattr(executor_mod, "agy_terminal_alive", lambda _bridge_dir: script.alive)
-    monkeypatch.setattr(
-        executor_mod, "agy_composer_idle", lambda _bridge_dir: script.composer_idle
-    )
+
+    def _turn_on_screen(_bridge_dir: Path) -> bool | None:
+        screen = script.screens[min(script.screen_reads, len(script.screens) - 1)]
+        script.screen_reads += 1
+        return screen
+
+    monkeypatch.setattr(executor_mod, "agy_turn_on_screen", _turn_on_screen)
     monkeypatch.setattr(executor_mod, "datetime", _FrozenDatetime)
     monkeypatch.setattr(executor_mod, "_TURN_POLL_INTERVAL_S", 0.0)
     return script
@@ -590,13 +597,14 @@ def test_run_turn_fails_when_agy_never_starts_the_turn(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
-    A message agy neither runs nor settles at its input box fails instead of completing.
+    A message agy never runs fails at the start timeout, even with no turn on screen.
 
-    The pane shows something other than agy's idle input box, such as a menu.
+    agy may have dropped it, so it must not complete as an empty success.
     """
     _seed_state(tmp_path)
     agy_status.entries = [_summary("IDLE")]
-    monkeypatch.setattr(executor_mod, "_TURN_START_TIMEOUT_S", 0.0)
+    agy_status.screens = [False]
+    monkeypatch.setattr(executor_mod, "_TURN_START_TIMEOUT_S", 0.3)
     events = asyncio.run(_run(_executor(tmp_path), "summarize the repo"))
     assert len(events) == 1
     assert isinstance(events[0], ExecutorError)
@@ -604,24 +612,23 @@ def test_run_turn_fails_when_agy_never_starts_the_turn(
 
 
 @pytest.mark.parametrize(
-    ("text", "conversation_id", "composer_idle", "entries", "reads"),
+    ("text", "conversation_id", "entries", "reads"),
     [
         # agy clears the screen; the reader has not moved to the new conversation yet.
-        ("/clear", _CONVERSATION_ID, True, [_summary("IDLE")], 3),
+        ("/clear", _CONVERSATION_ID, [_summary("IDLE")], 3),
         # A picker replaces agy's input box until the user closes it.
-        ("/model", _CONVERSATION_ID, False, [_summary("IDLE")], 3),
+        ("/model", _CONVERSATION_ID, [_summary("IDLE")], 3),
         # A first message that mints no conversation leaves the placeholder.
-        ("/help", _PLACEHOLDER_ID, True, [_summary("IDLE")], 0),
-        # A command that runs a prompt is a turn, waited on until agy finishes it.
+        ("/help", _PLACEHOLDER_ID, [_summary("IDLE")], 0),
+        # A skill also resolves as ``/name``, but runs a turn agy finishes.
         (
-            "/review",
+            "/review the diff",
             _CONVERSATION_ID,
-            True,
             [_summary("IDLE"), _summary("IDLE"), _summary("RUNNING"), _summary("IDLE")],
             5,
         ),
     ],
-    ids=["clear", "model-picker", "help-first-turn", "command-runs-a-turn"],
+    ids=["clear", "model-picker", "help-first-turn", "skill-runs-a-turn"],
 )
 def test_run_turn_completes_a_command_agy_handles_without_a_turn(
     tmp_path: Path,
@@ -630,19 +637,54 @@ def test_run_turn_completes_a_command_agy_handles_without_a_turn(
     monkeypatch: pytest.MonkeyPatch,
     text: str,
     conversation_id: str,
-    composer_idle: bool,
     entries: list[dict[str, object] | Exception],
     reads: int,
 ) -> None:
     """
-    A message agy handles itself completes once agy shows no turn for a few reads.
+    One of agy's own commands completes once agy shows no turn for a few reads.
     """
     _seed_state(tmp_path, conversation_id=conversation_id)
     agy_status.entries = entries
-    agy_status.composer_idle = composer_idle
+    agy_status.screens = [False]
     monkeypatch.setattr(executor_mod, "_TURN_START_TIMEOUT_S", 5.0)
     events = asyncio.run(_run(_executor(tmp_path), text))
     assert agy_status.reads == reads
+    assert len(events) == 1
+    assert isinstance(events[0], TurnComplete)
+
+
+def test_run_turn_treats_a_path_as_a_prompt_not_an_agy_command(
+    tmp_path: Path,
+    injected: dict[str, object],
+    agy_status: _AgyStatusScript,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A first message starting with a path is a prompt agy must run, not a command.
+
+    No conversation exists yet, so agy's status cannot be read either.
+    """
+    _seed_state(tmp_path, conversation_id=_PLACEHOLDER_ID)
+    agy_status.screens = [False]
+    monkeypatch.setattr(executor_mod, "_TURN_START_TIMEOUT_S", 0.3)
+    events = asyncio.run(_run(_executor(tmp_path), "/path/to/file is broken"))
+    assert len(events) == 1
+    assert isinstance(events[0], ExecutorError)
+    assert "did not start a turn" in events[0].message
+
+
+def test_run_turn_holds_a_command_while_agy_shows_a_running_turn(
+    tmp_path: Path,
+    injected: dict[str, object],
+    agy_status: _AgyStatusScript,
+) -> None:
+    """
+    A command does not complete while agy's screen shows a turn, or cannot be read.
+    """
+    _seed_state(tmp_path, conversation_id=_PLACEHOLDER_ID)
+    agy_status.screens = [True, True, None, True, True, False]
+    events = asyncio.run(_run(_executor(tmp_path), "/help"))
+    assert agy_status.screen_reads == 5 + 3
     assert len(events) == 1
     assert isinstance(events[0], TurnComplete)
 

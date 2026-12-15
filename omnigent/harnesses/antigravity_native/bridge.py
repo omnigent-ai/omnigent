@@ -1770,6 +1770,37 @@ _AGY_APPROVAL_CHOICE_RE = re.compile(r"^>?\s*\d+\.\s+(?:Yes|No)\b")
 # agy's "send immediately" key: Alt+M delivers a draft into the running turn, while
 # Enter only queues it until agy finishes its current step. Idle, it submits like Enter.
 _AGY_STEER_KEY = "M-m"
+# agy's own commands that open a panel or picker, or switch the conversation, without
+# running the agent (from agy 1.5). Skills also resolve as ``/name`` but run a turn.
+_AGY_NO_TURN_COMMANDS = frozenset(
+    {
+        "agents",
+        "changelog",
+        "clear",
+        "config",
+        "context",
+        "copy",
+        "diff",
+        "fork",
+        "help",
+        "hooks",
+        "keybindings",
+        "memory",
+        "model",
+        "open",
+        "permissions",
+        "plugin",
+        "plugins",
+        "resume",
+        "rewind",
+        "settings",
+        "skills",
+        "tasks",
+        "theme",
+        "title",
+        "usage",
+    }
+)
 # agy collapses a paste carrying many line breaks into a single placeholder row
 # (``[Pasted text #1 +17 lines]``) instead of echoing the text into the composer.
 # The threshold is line-count based — ~13+ line breaks; total length does not
@@ -2139,19 +2170,30 @@ def agy_terminal_alive(bridge_dir: Path) -> bool:
     return info is not None and _session_alive(info["socket_path"], info["tmux_target"])
 
 
-def agy_composer_idle(bridge_dir: Path) -> bool:
+def agy_no_turn_command(text: str) -> bool:
     """
-    Return whether agy's pane shows its input box with no turn running.
+    Return whether *text* is one of agy's own commands, which run no agent turn.
+
+    :param text: The message typed into agy, e.g. ``"/clear"`` or ``"/model"``.
+    :returns: ``False`` for anything else, including a skill or a path such as
+        ``"/path/to/file is broken"``.
+    """
+    words = text.split(maxsplit=1)
+    return bool(words) and words[0].startswith("/") and words[0][1:] in _AGY_NO_TURN_COMMANDS
+
+
+def agy_turn_on_screen(bridge_dir: Path) -> bool | None:
+    """
+    Return whether agy's pane shows a running turn.
 
     :param bridge_dir: Native Antigravity bridge directory holding ``tmux.json``.
-    :returns: ``False`` when the pane cannot be read, shows a running turn, or
-        shows a menu such as agy's trust prompt instead of the input box.
+    :returns: ``None`` when no terminal is advertised or its pane cannot be read.
     """
     info = read_tmux_info(bridge_dir)
     if info is None:
-        return False
+        return None
     pane = _capture_pane(info["socket_path"], info["tmux_target"])
-    return pane is not None and _agy_composer_ready(pane) and not _agy_turn_running(pane)
+    return None if pane is None else _agy_turn_running(pane)
 
 
 def _paste_payload_bytes(text: str) -> bytes:
