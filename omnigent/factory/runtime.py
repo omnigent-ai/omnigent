@@ -662,8 +662,10 @@ class FactoryRuntime:
             if entry is not None:
                 self._gate_cache.move_to_end(key)
         if entry is None or self._monotonic() - entry[2] >= BETA_GATE_TTL_SECONDS:
-            project = self.project(scope_id)
+            project = self.project(scope_id, refresh_gate=False)
             active = project is not None and self.project_active(project)
+            # Records this check, so the Lead witness is queried once per read.
+            self._note_gate(scope_id, project, turned_on=active)
         else:
             owner_id, turned_on, _ = entry
             active = turned_on and self._enabled_for(owner_id)
@@ -671,11 +673,16 @@ class FactoryRuntime:
 
     def _remember(self, project_id: str, project: Project | None) -> None:
         """Note for the beta gate what a read found; ``None`` closes it until the next read."""
+        if parse_id(project_id) is not None:
+            turned_on = project is not None and self.project_active(project)
+            self._note_gate(project_id, project, turned_on=turned_on)
+
+    def _note_gate(self, project_id: str, project: Project | None, *, turned_on: bool) -> None:
+        """Cache a gate check of *project*, as read for *project_id*."""
         parsed = parse_id(project_id)
         if parsed is None:
             return
         owner_id = project.user_id if project is not None else None
-        turned_on = project is not None and self.project_active(project)
         key = (current_workspace_id(), parsed)
         with self._lock:
             self._gate_cache[key] = (owner_id, turned_on, self._monotonic())

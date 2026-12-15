@@ -126,7 +126,10 @@ from omnigent.runner.resource_registry import (
 from omnigent.runner.session_init_protocol import (
     RunnerSessionInitEnvelope,
 )
-from omnigent.runner.session_instructions import latest_session_instructions
+from omnigent.runner.session_instructions import (
+    latest_session_instructions,
+    latest_session_skills,
+)
 from omnigent.runner.transports.ws_tunnel.event_delivery import RunnerEventDispatcher
 from omnigent.spec.types import AgentSpec
 
@@ -5609,6 +5612,7 @@ async def _link_codex_framework_skills(
                     and spec.tool_groups.scheduled_tasks
                     and await server_session_triggers_enabled(server_client)
                 ),
+                session_skills=latest_session_skills(session_id),
             )
         except OSError:
             _logger.warning("Could not link framework skills for %s", session_id, exc_info=True)
@@ -9519,6 +9523,7 @@ def _ensure_orchestrator_skills_in_bundle(
     *,
     workflows_enabled: bool = False,
     session_triggers_enabled: bool = False,
+    session_skills: frozenset[str] = frozenset(),
 ) -> None:
     """
     Link Omnigent's own skills into a bundle's ``skills/`` dir.
@@ -9538,6 +9543,8 @@ def _ensure_orchestrator_skills_in_bundle(
         The runner has already turned off the memory group when the server has
         no memory.
     :param workflows_enabled: Whether the server advertises workflow tools.
+    :param session_skills: The skills the server offers this session, such as
+        ``setup-project`` for a Factory project's Lead.
     """
     # Anchored on the package root, not a ``.parent`` count off this file:
     # moving this module deeper must not silently break the source path.
@@ -9545,6 +9552,7 @@ def _ensure_orchestrator_skills_in_bundle(
     sources = {"build-omnigent": onboarding_skills / "build-omnigent"}
     from omnigent.spec.skill_sources import (
         FRAMEWORK_SKILLS_DIR,
+        SESSION_FRAMEWORK_SKILLS,
         SESSION_TRIGGER_FRAMEWORK_SKILLS,
         WORKFLOW_FRAMEWORK_SKILLS,
         framework_skill_names,
@@ -9562,6 +9570,7 @@ def _ensure_orchestrator_skills_in_bundle(
         enabled.difference_update(WORKFLOW_FRAMEWORK_SKILLS)
     if not session_triggers_enabled:
         enabled.difference_update(SESSION_TRIGGER_FRAMEWORK_SKILLS)
+    enabled.difference_update(SESSION_FRAMEWORK_SKILLS - session_skills)
     for name, source in sources.items():
         target_dir = bundle_dir / "skills" / name
         try:
@@ -10664,6 +10673,7 @@ async def _auto_create_claude_terminal(
             and spec.tool_groups.scheduled_tasks
             and await server_session_triggers_enabled(server_client)
         ),
+        session_skills=latest_session_skills(session_id),
     )
     claude_auto_memory_env = await _claude_auto_memory_env(agent_spec, server_client)
 

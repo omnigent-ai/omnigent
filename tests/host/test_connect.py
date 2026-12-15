@@ -2871,7 +2871,7 @@ async def test_handle_launch_configured_harness_proceeds_to_spawn(
     )
     try:
         with patch("omnigent.host.connect.subprocess.Popen", side_effect=_fake_popen):
-            result = await asyncio.wait_for(host._handle_launch(frame), timeout=2.0)
+            result = await asyncio.wait_for(host._handle_launch(frame), timeout=budget(2.0))
 
         assert result.status == "launched", (
             f"Configured harness must launch, got {result.status!r}: {result.error}"

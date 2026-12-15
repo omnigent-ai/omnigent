@@ -15,7 +15,8 @@ The probe issues one call at a time from its own thread, so a loop stall of S
 seconds shows up as one sample of roughly S seconds. Each call's timeout is far
 above any threshold, so a stalled server yields a slow sample, not a lost one.
 The client never times the server's internals: what it measures is what a user
-waiting on the same request would see.
+waiting on the same request would see. An :func:`out_of_process_probe` records
+REST timings with a separate GIL and heap to distinguish client-side pauses.
 """
 
 from __future__ import annotations
@@ -23,14 +24,20 @@ from __future__ import annotations
 import inspect
 import json
 import math
+import subprocess
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
+from pathlib import Path
 
 import httpx
 from websockets.sync.client import ClientConnection, connect
+
+from tests._helpers.live_server import terminate_process
+from tests._helpers.polling import poll_until
 
 ProbeCall = Callable[[], None]
 
@@ -201,6 +208,75 @@ class ResponsivenessProbe:
             time.sleep(0.05)
         overlapping = tuple(s for s in self.samples() if s.started <= end and s.finished >= start)
         return ProbeWindow(label, start, end, overlapping)
+
+
+_OUT_OF_PROCESS_PROBE = """
+import http.client
+import json
+import select
+import sys
+import time
+from urllib.parse import urlsplit
+
+url = urlsplit(sys.argv[1])
+connection_type = (
+    http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
+)
+connection = connection_type(url.hostname, url.port, timeout=60)
+with open(sys.argv[2], "w", buffering=1) as output:
+    while True:
+        started = time.monotonic()
+        error = None
+        try:
+            connection.request("GET", url.path or "/")
+            response = connection.getresponse()
+            response.read()
+            if response.status != 200:
+                error = f"HTTP {response.status}"
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"[:300]
+            connection.close()
+        output.write(json.dumps([started, time.monotonic() - started, error]) + "\\n")
+        if select.select([sys.stdin], [], [], float(sys.argv[3]))[0]:
+            break
+connection.close()
+"""
+
+
+@contextmanager
+def out_of_process_probe(
+    url: str, output: Path, *, interval_s: float = 0.01
+) -> Iterator[list[ProbeSample]]:
+    """Probe a REST URL independently of pytest; populate samples on context exit.
+
+    Wait for the first completed call before yielding. Closing stdin stops the
+    child after its current call, retaining samples that outlast the load window.
+    """
+    samples: list[ProbeSample] = []
+    with subprocess.Popen(
+        [sys.executable, "-I", "-c", _OUT_OF_PROCESS_PROBE, url, str(output), str(interval_s)],
+        stdin=subprocess.PIPE,
+    ) as process:
+        try:
+            poll_until(
+                lambda: (
+                    (output.exists() and output.stat().st_size > 0) or process.poll() is not None
+                ),
+                timeout_s=65,
+                interval_s=0.01,
+            )
+            assert process.poll() is None, f"probe subprocess exited: {process.returncode}"
+            yield samples
+        finally:
+            assert process.stdin is not None
+            process.stdin.close()
+            try:
+                process.wait(timeout=65)
+            finally:
+                terminate_process(process)
+            samples.extend(
+                ProbeSample(*json.loads(line)) for line in output.read_text().splitlines()
+            )
 
 
 def assert_responsive(window: ProbeWindow, *, max_latency_s: float, min_samples: int) -> None:

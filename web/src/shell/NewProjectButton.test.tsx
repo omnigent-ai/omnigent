@@ -957,7 +957,9 @@ describe("Factory during project creation", () => {
   it("turns Factory on once after the project is created", async () => {
     offerFactory();
     fireEvent.click(screen.getByTestId("new-project-confirm"));
-    await waitFor(() => expect(mocks.onCreated).toHaveBeenCalledWith("Garden"));
+    await waitFor(() =>
+      expect(mocks.onCreated).toHaveBeenCalledWith("Garden", { id: "new-project", factory: true }),
+    );
     expect(mocks.createProject).toHaveBeenCalledTimes(1);
     expect(mocks.createProject).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -1011,7 +1013,12 @@ describe("Factory during project creation", () => {
       queryClient.setQueryData(identitiesKey, { data: [], has_more: false });
       offerFactory(queryClient);
       fireEvent.click(screen.getByTestId("new-project-confirm"));
-      await waitFor(() => expect(mocks.onCreated).toHaveBeenCalledWith("Garden"));
+      await waitFor(() =>
+        expect(mocks.onCreated).toHaveBeenCalledWith("Garden", {
+          id: "new-project",
+          factory: true,
+        }),
+      );
       expect(mocks.setFactoryEnabled).toHaveBeenCalledExactlyOnceWith("new-project", true);
       await waitFor(() =>
         expect(requests).toContain("POST /v1/projects/new-project/identities/orchestrator/session"),
@@ -1033,7 +1040,9 @@ describe("Factory during project creation", () => {
     chooseWorkspace();
     fireEvent.click(screen.getByTestId("new-project-confirm"));
 
-    await waitFor(() => expect(mocks.onCreated).toHaveBeenCalledWith("Garden"));
+    await waitFor(() =>
+      expect(mocks.onCreated).toHaveBeenCalledWith("Garden", { id: "new-project", factory: true }),
+    );
     expect(mocks.createProject).toHaveBeenCalledWith(
       expect.not.objectContaining({ factoryEnabled: true }),
       expect.any(Object),
@@ -1073,7 +1082,12 @@ describe("Factory during project creation", () => {
     expect(screen.getByPlaceholderText("Project name…")).toBeDisabled();
     expect(mocks.onCreated).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "Retry Factory setup" }));
-    await waitFor(() => expect(mocks.onCreated).toHaveBeenCalledExactlyOnceWith("Garden"));
+    await waitFor(() =>
+      expect(mocks.onCreated).toHaveBeenCalledExactlyOnceWith("Garden", {
+        id: "new-project",
+        factory: true,
+      }),
+    );
     expect(mocks.setFactoryEnabled).toHaveBeenCalledTimes(2);
     expect(mocks.setFactoryEnabled).toHaveBeenNthCalledWith(2, "new-project", true);
     expect(mocks.createProject).toHaveBeenCalledTimes(1);
@@ -1101,7 +1115,12 @@ describe("Factory during project creation", () => {
       expect(screen.getByPlaceholderText("Project name…")).toBeDisabled();
       expect(mocks.onCreated).not.toHaveBeenCalled();
       fireEvent.click(screen.getByRole("button", { name: "Retry Factory setup" }));
-      await waitFor(() => expect(mocks.onCreated).toHaveBeenCalledExactlyOnceWith("Garden"));
+      await waitFor(() =>
+        expect(mocks.onCreated).toHaveBeenCalledExactlyOnceWith("Garden", {
+          id: "new-project",
+          factory: true,
+        }),
+      );
       expect(mocks.setFactoryEnabled).toHaveBeenCalledTimes(2);
       expect(mocks.setFactoryEnabled).toHaveBeenNthCalledWith(2, "new-project", true);
       expect(mocks.createProject).toHaveBeenCalledTimes(1);
@@ -1190,7 +1209,12 @@ describe("Factory during project creation", () => {
       );
       expect(screen.getByRole("button", { name: "Retry Factory setup" })).toBeEnabled();
       fireEvent.click(screen.getByRole("button", { name: "Retry Factory setup" }));
-      await waitFor(() => expect(mocks.onCreated).toHaveBeenCalledExactlyOnceWith("Garden"));
+      await waitFor(() =>
+        expect(mocks.onCreated).toHaveBeenCalledExactlyOnceWith("Garden", {
+          id: "new-project",
+          factory: true,
+        }),
+      );
       expect(mocks.setFactoryEnabled).toHaveBeenCalledTimes(2);
       expect(mocks.setFactoryEnabled).toHaveBeenNthCalledWith(2, "new-project", true);
       expect(mocks.createProject).toHaveBeenCalledTimes(1);
@@ -1234,7 +1258,10 @@ describe("Factory during project creation", () => {
 
       if (outcome === "confirmed") {
         await act(async () => confirm({ enabled: true }));
-        expect(mocks.onCreated).toHaveBeenCalledExactlyOnceWith("Garden");
+        expect(mocks.onCreated).toHaveBeenCalledExactlyOnceWith("Garden", {
+          id: "new-project",
+          factory: true,
+        });
         expect(screen.queryByRole("dialog", { name: "New project" })).toBeNull();
       } else {
         await act(async () => rejectSetup(new Error("Unavailable")));
@@ -1259,7 +1286,9 @@ describe("Factory during project creation", () => {
     expect(screen.getByText(/Factory will stay off after the project is created/)).toBeVisible();
     expect(screen.queryByText(/Factory will be turned on after the project is created/)).toBeNull();
     fireEvent.click(screen.getByTestId("new-project-confirm"));
-    await waitFor(() => expect(mocks.onCreated).toHaveBeenCalledWith("Garden"));
+    await waitFor(() =>
+      expect(mocks.onCreated).toHaveBeenCalledWith("Garden", { id: "new-project", factory: false }),
+    );
     expect(mocks.setFactoryEnabled).not.toHaveBeenCalled();
     expect(mocks.getFactorySettings).not.toHaveBeenCalled();
   });
@@ -1326,7 +1355,9 @@ describe("Factory during project creation", () => {
     fireEvent.click(screen.getByRole("option", { name: "Modal Sandbox" }));
     fireEvent.click(screen.getByTestId("new-project-confirm"));
 
-    await waitFor(() => expect(mocks.onCreated).toHaveBeenCalledWith("Garden"));
+    await waitFor(() =>
+      expect(mocks.onCreated).toHaveBeenCalledWith("Garden", { id: "new-project", factory: true }),
+    );
     expect(mocks.createProject).toHaveBeenCalledWith(
       expect.objectContaining({
         config: expect.objectContaining({ host_id: "__sandbox__" }),
@@ -1357,7 +1388,12 @@ describe("Factory during project creation", () => {
     chooseName();
     expect(screen.queryByRole("switch", { name: "Factory" })).toBeNull();
     fireEvent.click(screen.getByTestId("new-project-confirm"));
-    await waitFor(() => expect(mocks.onCreated).toHaveBeenCalledExactlyOnceWith("Garden"));
+    await waitFor(() =>
+      expect(mocks.onCreated).toHaveBeenCalledExactlyOnceWith("Garden", {
+        id: "new-project",
+        factory: false,
+      }),
+    );
     expect(mocks.createProject).toHaveBeenCalledExactlyOnceWith(
       { name: "Garden", config: undefined },
       expect.any(Object),
