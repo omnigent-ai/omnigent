@@ -7997,6 +7997,7 @@ function ConversationRowImpl({
   }
 
   const handleMenuCloseAutoFocus = (event: Event) => {
+    restoringMenuFocus.current = true;
     if (
       narrowActions &&
       pointerFlyout &&
@@ -8005,10 +8006,8 @@ function ConversationRowImpl({
       !dialogOpenRef.current
     ) {
       event.preventDefault();
-      restoringMenuFocus.current = true;
       rowRef.current?.querySelector("a")?.focus();
     }
-    restoringMenuFocus.current = true;
     // Radix restores focus synchronously, before the next keyboard event.
     queueMicrotask(() => {
       restoringMenuFocus.current = false;
@@ -8154,11 +8153,7 @@ function ConversationRowImpl({
                 size="icon-xs"
                 aria-label="Conversation actions"
                 data-testid="conversation-actions"
-                // Desktop-only: the chat page's own header menu covers these
-                // per-session actions on mobile, so the row kebab is dropped
-                // there. From `md` up it stays hidden until hover / keyboard
-                // focus, with `aria-expanded` keeping it surfaced while the menu
-                // is open so the trigger doesn't vanish under the cursor.
+                // Desktop-only: inline reveals on hover/focus (focus only when narrow); panel always shows.
                 className={cn(
                   "text-muted-foreground transition-opacity",
                   actionVisibility(inPanel),
@@ -8245,6 +8240,7 @@ function ConversationRowImpl({
         } else cancelHoverOpen();
       }}
       onBlur={(event) => {
+        // React's synthetic defaultPrevented makes Radix composeEventHandlers skip HoverCardTrigger's close-on-blur.
         if (narrowActions && pointerFlyout) event.preventDefault();
       }}
       onPointerDown={(event) => {
