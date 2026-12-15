@@ -112,6 +112,7 @@ MANAGER_OVERRIDES: dict[str, Any] = {
     "effort": "low",
     "cost_control": {"max_usd": 5},
     "subagent_routing": {"default": "m1"},
+    "auto_compact_window": 180_000,
 }
 
 
