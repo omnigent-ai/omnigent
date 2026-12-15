@@ -33,6 +33,7 @@ from fastapi import APIRouter, HTTPException, Request, WebSocket, WebSocketDisco
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
 from starlette.responses import JSONResponse, Response
+from starlette.websockets import WebSocketState
 
 from omnigent.db.db_models import current_workspace_id
 from omnigent.debug_logging import add_audit_attrs, mark_request_audit_suppressed
@@ -2242,9 +2243,10 @@ def create_spaces_router(
 
         Client frames: ``{"type": "subscribe", "revision_id", "collections": [{"name", "limit"}]}``
         (a later subscribe replaces the set), and ``{"type": "unsubscribe"}``. Server frames:
-        ``snapshot`` (the first ``limit`` records of each collection, as ``{id, version}``, with
-        the sequence ``seq`` it reflects), ``changed`` (a coalesced burst of writes after that
-        sequence, scope ``shared`` or ``viewer``), ``revoked``, and ``heartbeat``.
+        ``snapshot`` (the first ``limit`` records of each collection, as ``{id, version}``),
+        ``changed`` (a coalesced burst of writes after the snapshot, scope ``shared`` or
+        ``viewer``), ``revoked``, and ``heartbeat``. Sequence numbers are internal cursors and
+        never appear on the wire.
         Close codes: 4404 when the feature is off, or the space is unknown or unreadable to a
         new subscriber, 4403 for an agent's connection (agents read through HTTP, which checks
         their source session on every call) or when an established subscription's read access
@@ -2613,8 +2615,9 @@ def create_spaces_router(
             """The collection's current first *limit* records under *revision_id*, as a snapshot
             frame's collections field.
 
-            Too much history answers an empty field: every watch of the collection then sees
-            a state unlike its own and reads it itself. Runs off the event loop."""
+            Too much history answers an empty field; the sender then closes the socket with 4409,
+            and the full snapshot after the reconnect names the collection as failed, so the
+            client reads it itself. Runs off the event loop."""
             service = SpaceService(
                 space_store, space_access, viewer, None, _display_names, memoize_access=True
             )
@@ -2895,18 +2898,27 @@ def create_spaces_router(
                 for task in tasks:
                     task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
-                for task in done:
-                    failure = task.exception()
-                    if isinstance(failure, _Close):
+                # Several tasks can end together: the socket is closed once, for the first of
+                # them in task order, and not at all once the client has gone.
+                failures = [task.exception() for task in tasks if task in done]
+                closes = [failure for failure in failures if isinstance(failure, _Close)]
+                client_gone = any(isinstance(failure, WebSocketDisconnect) for failure in failures)
+                if closes and not client_gone:
+                    if WebSocketState.DISCONNECTED not in (
+                        websocket.client_state,
+                        websocket.application_state,
+                    ):
                         # A move names the routing key, so the client reconnects to the owner.
-                        reason = failure.reason or (
-                            _routing_key(app_id) if failure.code == CLOSE_MOVED else None
+                        reason = closes[0].reason or (
+                            _routing_key(app_id) if closes[0].code == CLOSE_MOVED else None
                         )
-                        await websocket.close(code=failure.code, reason=reason)
-                    elif isinstance(failure, WebSocketDisconnect) or failure is None:
-                        return
-                    else:
-                        raise failure
+                        # The client can still disconnect while the close is sent.
+                        with contextlib.suppress(RuntimeError, WebSocketDisconnect):
+                            await websocket.close(code=closes[0].code, reason=reason)
+                elif not client_gone:
+                    errors = [failure for failure in failures if failure is not None]
+                    if errors:
+                        raise errors[0]
 
     register_space_permissions_routes(
         router,

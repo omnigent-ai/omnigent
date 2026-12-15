@@ -5086,22 +5086,31 @@ def test_a_viewer_scoped_write_reaches_only_its_own_socket(
         assert "seq" not in frame, frame
 
 
+@pytest.mark.parametrize("ending", ["alone", "with-the-flag-off-at-the-same-heartbeat"])
 def test_a_socket_closes_with_4409_at_its_lifetime_bound(
-    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ending: str
 ) -> None:
+    # At its lifetime bound a socket closes with 4409. When its heartbeat, finding the flag off,
+    # ends it at the same moment, it still closes once, with the first of the two codes.
     from omnigent.server import spaces as spaces_routes
 
     monkeypatch.setattr(spaces_routes, "SPACE_UPDATES_MAX_LIFETIME_SECONDS", 0.05)
     monkeypatch.setattr(spaces_routes, "SPACE_UPDATES_LIFETIME_JITTER_SECONDS", 0.0)
+    together = ending != "alone"
+    if together:
+        monkeypatch.setattr(spaces_routes, "SPACE_UPDATES_HEARTBEAT_SECONDS", 0.05)
+    off = resolve_feature_flags({"OMNIGENT_FEATURES": "spaces"})
     with _one_loop_client(stores, tmp_path, features="spaces,space_owner_cache") as client:
         space = _published_sync(client)
         with pytest.raises(WebSocketDisconnect) as closed:
             with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
                 socket.send_json(_subscribe(space))
                 assert socket.receive_json()["type"] == "snapshot"
+                if together:
+                    client.app.state.feature_flags = off
                 socket.receive_json()
 
-    assert closed.value.code == 4409
+    assert closed.value.code == (4404 if together else 4409)
 
 
 @pytest.mark.parametrize("ending", ["completes", "refused-by-its-fence"])
