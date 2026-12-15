@@ -25,8 +25,8 @@ single runner:
   ``idle_no_failure``.
 
 Checked: every session's relay logs one outcome, the shape's decision (unchanged),
-and the probe submits at most 30 executor jobs within any 100 ms, instead of one
-or more per session. Printed, not asserted, because they depend on the machine: the
+and the probe submits at most 30 executor jobs within any 100 ms and 60 in total,
+instead of one or more per session. Printed, not asserted, because they depend on the machine: the
 probe's job counts by function, the jobs' queue delay, and the latency of
 ``GET /health?session_id=...`` during the outage.
 
@@ -83,6 +83,8 @@ _REPO = Path(__file__).resolve().parents[2]
 _SESSIONS = 300
 # Most executor jobs the probe may submit within any 100 ms: a tenth of the sessions.
 _MAX_JOBS = _SESSIONS // 10
+# Most the probe may submit over the whole outage: a fifth of the sessions.
+_MAX_TOTAL_JOBS = _SESSIONS // 5
 _BURST_WINDOW_S = 0.1
 _READY = re.compile(r"Relay: runner stream ready for session=([0-9a-f]{32})")
 _OUTCOME = re.compile(r"Relay: runner transport lost for session=([0-9a-f]{32}) \(([a-z_]+)\)")
@@ -457,4 +459,10 @@ def test_a_runner_outage_shares_the_host_offline_probe_reads(
         f"a {shape} runner outage with {_SESSIONS} relayed sessions put {burst} host-offline "
         f"probe jobs on the server's thread pool within {_BURST_WINDOW_S * 1000:.0f} ms (at "
         f"most {_MAX_JOBS} allowed): reads per session instead of shared reads"
+    )
+    # Reads per session spread out over the outage would stay under the burst ceiling.
+    assert len(probe_jobs) <= _MAX_TOTAL_JOBS, (
+        f"a {shape} runner outage with {_SESSIONS} relayed sessions put {len(probe_jobs)} "
+        f"host-offline probe jobs on the server's thread pool in total (at most "
+        f"{_MAX_TOTAL_JOBS} allowed): reads per session instead of shared reads"
     )

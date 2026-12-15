@@ -160,6 +160,34 @@ async def test_cancelled_callers_of_a_taken_batch_leave_nothing_pending() -> Non
 
 
 @pytest.mark.asyncio
+async def test_each_batch_wakes_only_its_callers_and_one_successor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    read = _GatedRead()
+    batch = InflightBatch(read, max_batch=200)
+    arms = 0
+    real_wait = asyncio.wait
+
+    async def counted_wait(*args: object, **kwargs: object) -> object:
+        nonlocal arms
+        arms += 1
+        return await real_wait(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(asyncio, "wait", counted_wait)
+    callers = 1601
+    first = asyncio.create_task(batch.get("ws", "id-0"))
+    await _started(read)
+    rest = [asyncio.create_task(batch.get("ws", f"id-{n}")) for n in range(1, callers)]
+    await asyncio.sleep(0)
+    read.release.set()
+    results = await asyncio.gather(first, *rest)
+    assert results == [f"row-id-{n}" for n in range(callers)]
+    assert len(read.calls) == 1 + -(-(callers - 1) // 200)
+    # Each caller waits once, plus once per batch it is handed: linear, not per batch.
+    assert arms <= callers + 2 * len(read.calls), (arms, len(read.calls))
+
+
+@pytest.mark.asyncio
 async def test_share_runs_one_call_per_key_while_in_flight_only() -> None:
     calls: list[str] = []
     gate = asyncio.Event()

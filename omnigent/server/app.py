@@ -6209,7 +6209,7 @@ def create_app(
         """Whether host recovery owns the lost relay's outcome.
 
         Reads the session's binding in a batch shared with the outage's other
-        relays, not its full permission-checked row. The full row is read only
+        relays, not its full conversation row. The full row is read only
         when the batch lacks the session, when its host recovers interrupted
         sessions, or to route a side chat through its source.
         """

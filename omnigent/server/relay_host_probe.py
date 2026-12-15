@@ -25,8 +25,24 @@ V = TypeVar("V")
 T = TypeVar("T")
 
 
+class _Waiter(Generic[V]):
+    """One caller of :class:`InflightBatch`: its row, and its turn to lead a batch."""
+
+    __slots__ = ("leading", "result", "turn")
+
+    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+        self.result: asyncio.Future[V | None] = loop.create_future()
+        # Resolved when the previous leader hands this caller the next batch.
+        self.turn: asyncio.Future[None] = loop.create_future()
+        self.leading = False
+
+
 class InflightBatch(Generic[V]):
     """Coalesce per-id reads into batched calls, one batch in flight per scope.
+
+    One caller leads each batch. When it finishes it hands the next batch to a
+    single waiting caller, so a batch wakes only the callers it served and that
+    successor: every caller waits a bounded number of times however many queue.
 
     :param read: Batched read, e.g. ``ConversationStore.get_session_connectivity``.
         Ids it omits resolve to ``None``.
@@ -38,9 +54,9 @@ class InflightBatch(Generic[V]):
     ) -> None:
         self._read = read
         self._max_batch = max_batch
-        self._pending: dict[Hashable, dict[str, list[asyncio.Future[V | None]]]] = {}
+        self._pending: dict[Hashable, dict[str, list[_Waiter[V]]]] = {}
+        # Scopes whose next batch is in flight or handed to a caller.
         self._busy: set[Hashable] = set()
-        self._wakeups: dict[Hashable, asyncio.Future[None]] = {}
 
     async def get(self, scope: Hashable, item: str) -> V | None:
         """Read *item* in the next batch for *scope*; ``None`` when it is absent.
@@ -51,67 +67,80 @@ class InflightBatch(Generic[V]):
         :raises Exception: Whatever the batched read raised.
         """
         loop = asyncio.get_running_loop()
-        future: asyncio.Future[V | None] = loop.create_future()
-        self._pending.setdefault(scope, {}).setdefault(item, []).append(future)
+        waiter: _Waiter[V] = _Waiter(loop)
+        self._pending.setdefault(scope, {}).setdefault(item, []).append(waiter)
         try:
-            while not future.done():
-                if scope not in self._busy:
-                    await self._lead(scope)
-                    continue
-                wakeup = self._wakeups.get(scope)
-                if wakeup is None:
-                    wakeup = self._wakeups[scope] = loop.create_future()
-                await asyncio.wait({future, wakeup}, return_when=asyncio.FIRST_COMPLETED)
+            if scope not in self._busy:
+                self._busy.add(scope)
+                await self._lead(scope, waiter)
+            while not waiter.result.done():
+                await asyncio.wait(
+                    {waiter.result, waiter.turn}, return_when=asyncio.FIRST_COMPLETED
+                )
+                if not waiter.result.done():
+                    # Handed the next batch: lead it.
+                    waiter.turn = loop.create_future()
+                    await self._lead(scope, waiter)
         except asyncio.CancelledError:
             # Done now, so a leader that already took it never hands it back.
-            future.cancel()
-            self._discard(scope, item, future)
+            waiter.result.cancel()
+            self._discard(scope, item, waiter)
+            if waiter.turn.done() and not waiter.leading:
+                self._hand_off(scope)  # handed a batch it will not lead: pass it on
             raise
-        return future.result()
+        return waiter.result.result()
 
-    def _discard(self, scope: Hashable, item: str, future: asyncio.Future[V | None]) -> None:
+    def _discard(self, scope: Hashable, item: str, waiter: _Waiter[V]) -> None:
         waiting = self._pending.get(scope, {}).get(item)
-        if waiting is not None and future in waiting:
-            waiting.remove(future)
+        if waiting is not None and waiter in waiting:
+            waiting.remove(waiter)
             if not waiting:
                 del self._pending[scope][item]
                 if not self._pending[scope]:
                     del self._pending[scope]
 
-    async def _lead(self, scope: Hashable) -> None:
-        pending = self._pending.get(scope)
-        if not pending:
-            return
-        items = list(itertools.islice(pending, self._max_batch))
-        taken = {item: pending.pop(item) for item in items}
-        if not pending:
-            del self._pending[scope]
-        self._busy.add(scope)
+    def _hand_off(self, scope: Hashable) -> None:
+        """Give the next batch to the longest-waiting caller, or free the scope."""
+        for waiting in self._pending.get(scope, {}).values():
+            for waiter in waiting:
+                if not waiter.result.done() and not waiter.turn.done():
+                    waiter.turn.set_result(None)
+                    return
+        self._busy.discard(scope)
+
+    async def _lead(self, scope: Hashable, leader: _Waiter[V]) -> None:
+        leader.leading = True
         try:
-            rows = await asyncio.to_thread(self._read, items)
-        except asyncio.CancelledError:
-            # The leader went away: hand back the ids someone still waits for.
-            for item, futures in taken.items():
-                waiting = [f for f in futures if not f.done()]
-                if waiting:
-                    self._pending.setdefault(scope, {}).setdefault(item, []).extend(waiting)
-            raise
-        except Exception as exc:  # noqa: BLE001 — every waiter of this batch sees it
-            for futures in taken.values():
-                for future in futures:
-                    if not future.done():
-                        future.set_exception(exc)
-                        future.exception()  # retrieved, even if its waiter left
-        else:
-            for item, futures in taken.items():
-                for future in futures:
-                    if not future.done():
-                        future.set_result(rows.get(item))
+            pending = self._pending.get(scope)
+            if not pending:
+                return
+            items = list(itertools.islice(pending, self._max_batch))
+            taken = {item: pending.pop(item) for item in items}
+            if not pending:
+                del self._pending[scope]
+            try:
+                rows = await asyncio.to_thread(self._read, items)
+            except asyncio.CancelledError:
+                # The leader went away: hand back the ids someone still waits for.
+                for item, waiters in taken.items():
+                    live = [w for w in waiters if not w.result.done()]
+                    if live:
+                        self._pending.setdefault(scope, {}).setdefault(item, []).extend(live)
+                raise
+            except Exception as exc:  # noqa: BLE001 — every waiter of this batch sees it
+                for waiters in taken.values():
+                    for waiter in waiters:
+                        if not waiter.result.done():
+                            waiter.result.set_exception(exc)
+                            waiter.result.exception()  # retrieved, even if its caller left
+            else:
+                for item, waiters in taken.items():
+                    for waiter in waiters:
+                        if not waiter.result.done():
+                            waiter.result.set_result(rows.get(item))
         finally:
-            self._busy.discard(scope)
-            wakeup = self._wakeups.pop(scope, None)
-            if wakeup is not None and not wakeup.done():
-                wakeup.set_result(None)
+            leader.leading = False
+            self._hand_off(scope)
 
 
 class InflightShare(Generic[K]):
