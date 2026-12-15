@@ -275,6 +275,8 @@ _SESSION_EVENTS_PATH = re.compile(r"/v1/sessions/([^/]+)/events$")
 # The forwarder stops once its session has answered "not found" for this long with no
 # post accepted in between, so one stray 404 can't end forwarding for a live session.
 _SESSION_GONE_CONFIRM_S = 1.0
+# Clock for the model mirror's retry backoff; tests substitute a fake one.
+_model_retry_clock = time.monotonic
 
 # Claude Code hook event names → Omnigent session-status values
 # published on the per-conversation SSE stream. Unmapped events emit
@@ -1132,8 +1134,9 @@ class _ForwardDedupeState:
     # Session already logged as moved off this runner, so the notice is not
     # repeated for every item dropped afterwards.
     session_not_bound_logged_for: str | None = None
-    # Failed posts of ``observed_model`` in a row, and the monotonic time before which
-    # it isn't posted again.
+    # The model whose post is failing, its failed posts in a row, and the monotonic
+    # time before which it isn't posted again. A newly observed model starts over.
+    model_retry_for: str | None = None
     model_failures: int = 0
     model_retry_at: float = 0.0
     # The cost a cold resume seeded into this Claude process, read from the
@@ -7722,7 +7725,11 @@ async def _post_model_change_if_new(
         return
     if rate_limit_gate is not None and rate_limit_gate.remaining_s() > 0:
         return
-    if time.monotonic() < dedupe.model_retry_at:
+    if dedupe.model_retry_for != dedupe.observed_model:
+        dedupe.model_retry_for = None
+        dedupe.model_failures = 0
+        dedupe.model_retry_at = 0.0
+    if _model_retry_clock() < dedupe.model_retry_at:
         return
     try:
         await _post_external_model_change(
@@ -7731,6 +7738,7 @@ async def _post_model_change_if_new(
             model=dedupe.observed_model,
         )
         dedupe.posted_model = dedupe.observed_model
+        dedupe.model_retry_for = None
         dedupe.model_failures = 0
         dedupe.model_retry_at = 0.0
         _note_confirmed_delivery()
@@ -7749,6 +7757,7 @@ async def _post_model_change_if_new(
                 extra={"session_id": session_id},
             )
             return
+        dedupe.model_retry_for = dedupe.observed_model
         dedupe.model_failures += 1
         permanent = _is_permanent_http_error(exc)
         if permanent and dedupe.model_failures >= _HTTP_POST_MAX_PERMANENT_FAILURES:
@@ -7762,12 +7771,13 @@ async def _post_model_change_if_new(
                 extra={"session_id": session_id},
             )
             dedupe.posted_model = dedupe.observed_model
+            dedupe.model_retry_for = None
             dedupe.model_failures = 0
             return
         exponent = min(dedupe.model_failures - 1, _HTTP_POST_RETRY_MAX_BACKOFF_EXPONENT)
         backoff_s = min(_HTTP_POST_RETRY_BASE_DELAY_S * 2**exponent, _HTTP_POST_RETRY_MAX_DELAY_S)
         delay_s = retry_wait_seconds(response, backoff=backoff_s)
-        dedupe.model_retry_at = time.monotonic() + delay_s
+        dedupe.model_retry_at = _model_retry_clock() + delay_s
         # Leave posted_model behind observed_model so a later poll retries.
         _logger.warning(
             "Failed to mirror model change to Omnigent session=%s; model pill / "
