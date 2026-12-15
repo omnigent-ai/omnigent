@@ -4706,11 +4706,14 @@ async def _persist_copilot_external_session_id(
     if server_client is None:
         return
     try:
-        resp = await server_client.patch(
-            f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}",
-            json={"external_session_id": copilot_session_id},
-            params={"include_usage": "false"},
-            timeout=10.0,
+        resp = await wait_out_rate_limits(
+            lambda: server_client.patch(
+                f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}",
+                json={"external_session_id": copilot_session_id},
+                params={"include_usage": "false"},
+                timeout=10.0,
+            ),
+            budget_s=10.0,
         )
     except httpx.HTTPError:
         _logger.warning(
@@ -4745,11 +4748,14 @@ async def _persist_genie_external_session_id(
     if server_client is None:
         return
     try:
-        resp = await server_client.patch(
-            f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}",
-            json={"external_session_id": genie_session_id},
-            params={"include_usage": "false"},
-            timeout=10.0,
+        resp = await wait_out_rate_limits(
+            lambda: server_client.patch(
+                f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}",
+                json={"external_session_id": genie_session_id},
+                params={"include_usage": "false"},
+                timeout=10.0,
+            ),
+            budget_s=10.0,
         )
     except httpx.HTTPError:
         _logger.warning(
