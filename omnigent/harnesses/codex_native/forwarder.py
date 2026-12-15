@@ -6600,12 +6600,19 @@ async def _post_codex_elicitation_request(
     loop = asyncio.get_running_loop()
     deadline = loop.time() + _CODEX_ELICITATION_REQUEST_TIMEOUT_SECONDS
     backoff_s = _CODEX_ELICITATION_RETRY_INITIAL_BACKOFF_SECONDS
+    # Start of the latest POST, so a held poll is told apart from 429 waits before it.
+    send_started = [loop.time()]
+
+    async def _send() -> httpx.Response:
+        send_started[0] = loop.time()
+        return await client.post(url, json=event, timeout=timeout)
+
     while True:
         response: httpx.Response | None = None
-        attempt_started = loop.time()
+        send_started[0] = loop.time()
         try:
             response = await wait_out_rate_limits(
-                lambda: client.post(url, json=event, timeout=timeout),
+                _send,
                 budget_s=max(0.0, deadline - loop.time()),
             )
         except httpx.HTTPError:
@@ -6614,7 +6621,7 @@ async def _post_codex_elicitation_request(
                 event.get("method"),
                 exc_info=True,
             )
-        held_s = loop.time() - attempt_started
+        held_s = loop.time() - send_started[0]
         if response is not None and response.status_code == 429:
             # Still limited when the budget ran out: the request never reached the user,
             # so nobody may be answered for. A decline would reach Codex as "rejected
