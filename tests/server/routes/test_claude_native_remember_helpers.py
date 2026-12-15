@@ -1,21 +1,28 @@
 """Tests for the claude-native "don't ask again" pure helpers.
 
 The persistent allow-rule affordance for non-edit native tools relies
-on two synchronous helpers in the sessions route:
+on three synchronous helpers in the sessions route:
 
 - ``_allow_remember_eligible`` — server-side gate (stamp + verdict)
   deciding which tool/mode combinations may offer/honor the rule.
 - ``_claude_native_remember_host`` — derives the WebFetch domain host
   the rule scopes to, with a tool-wide fallback.
+- ``_claude_native_offers_allow_rule`` — whether Claude's own
+  ``permission_suggestions`` offer a standing allow rule.
 
-Both are exercised end-to-end in the integration suite; these unit
+All are exercised end-to-end in the integration suite; these unit
 tests pin the gating and URL-parsing edge cases directly.
 """
 
 from __future__ import annotations
 
+from typing import Any
+
+import pytest
+
 from omnigent.policies.builtins.safety import NATIVE_WRITE_TOOLS
 from omnigent.server.routes._sessions.common import _CLAUDE_NATIVE_EDIT_TOOLS
+from omnigent.server.routes._sessions.helpers import _claude_native_offers_allow_rule
 from omnigent.server.routes.sessions import (
     _allow_remember_eligible,
     _claude_native_remember_host,
@@ -139,3 +146,29 @@ class TestClaudeNativeRememberHost:
         # could never match a real fetch.
         assert _claude_native_remember_host("WebFetch", {"url": "ftp://github.com/x"}) is None
         assert _claude_native_remember_host("WebFetch", {"url": "file://host/path"}) is None
+
+
+_ALLOW_BASH = {
+    "type": "addRules",
+    "rules": [{"toolName": "Bash"}],
+    "behavior": "allow",
+    "destination": "localSettings",
+}
+_ACCEPT_EDITS = {"type": "setMode", "mode": "acceptEdits", "destination": "session"}
+
+
+@pytest.mark.parametrize(
+    ("suggestions", "expected"),
+    [
+        ([_ALLOW_BASH], True),
+        ([_ACCEPT_EDITS, _ALLOW_BASH], True),
+        (None, False),
+        ([], False),
+        ([_ACCEPT_EDITS], False),
+        ([{**_ALLOW_BASH, "behavior": "ask"}], False),
+        (_ALLOW_BASH, False),
+        (["addRules"], False),
+    ],
+)
+def test_claude_native_offers_allow_rule(suggestions: Any, expected: bool) -> None:
+    assert _claude_native_offers_allow_rule(suggestions) is expected
