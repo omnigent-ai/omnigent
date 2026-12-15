@@ -1767,6 +1767,9 @@ _AGY_FOOTER_ROWS = 2
 # agy's prompt row drawn without rules; a numbered ``> 1. Yes`` row is a menu's cursor.
 _AGY_UNFRAMED_PROMPT_RE = re.compile(r"^>(?!\s*\d+\.\s)")
 _AGY_APPROVAL_CHOICE_RE = re.compile(r"^>?\s*\d+\.\s+(?:Yes|No)\b")
+# A menu choice row Escape would answer: numbered (``> 1. Yes``), or one of agy's approval
+# answers, which start "Yes, " or "No, " (``No, reject this change``).
+_AGY_CANCEL_KEY_MENU_CHOICE_RE = re.compile(r"^(?:>\s*)?(?:\d+\.\s|(?:Yes|No)(?:,|$))")
 # agy's "send immediately" key: Alt+M delivers a draft into the running turn, while
 # Enter only queues it until agy finishes its current step. Idle, it submits like Enter.
 _AGY_STEER_KEY = "M-m"
@@ -2554,24 +2557,21 @@ def _agy_input_box_showing(pane: str, *, pasted: str = "") -> bool:
 def _agy_cancel_key_reaches_composer(pane: str) -> bool:
     """Return whether Escape would land in agy's input box, not in a menu it would answer.
 
-    Only the bottom-most box counts, right on agy's running footer, holding nothing but
-    the ``>`` prompt row. A menu, boxed or not, or an older box higher up fails.
+    agy's input box must show with no menu in or under it (:func:`_agy_composer_ready`).
+    Escape would also answer an approval whose choices are unnumbered, so a choice row in
+    or under the prompt box, or from an unboxed prompt row down, means a menu is up. Draft
+    rows, and activity, task or status rows under the box, are fine.
     """
-    rows = [line.strip() for line in pane.splitlines() if line.strip()]
-    footer = rows[-_AGY_FOOTER_ROWS:]
-    marked = [
-        index
-        for index, row in enumerate(footer)
-        if any(marker in row for marker in _AGY_RUNNING_FOOTER_MARKERS)
-    ]
-    if not marked:
+    if not _agy_composer_ready(pane):
         return False
-    footer_at = len(rows) - len(footer) + marked[0]
-    rules = [index for index in range(footer_at) if _agy_separator_line(rows[index])]
-    if len(rules) < 2 or rules[-1] != footer_at - 1:
-        return False
-    box = rows[rules[-2] + 1 : rules[-1]]
-    return len(box) == 1 and _AGY_UNFRAMED_PROMPT_RE.match(box[0]) is not None
+    lines = pane.splitlines()
+    box = _agy_prompt_box_bounds(lines)
+    if box is not None:
+        rows = lines[box[0] + 1 :]
+    else:
+        prompt_rows = _agy_unframed_prompt_rows(lines)
+        rows = lines[prompt_rows[-1] :] if prompt_rows else []
+    return not any(_AGY_CANCEL_KEY_MENU_CHOICE_RE.match(row.strip()) for row in rows)
 
 
 def _agy_separator_line(line: str) -> bool:
