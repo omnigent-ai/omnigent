@@ -173,6 +173,13 @@ def test_only_a_successful_create_is_remembered() -> None:
     # A refused create names no session the caller owns.
     failed = {"error": "sys_session_create returned 409", "conversation_id": _OTHER_SESSION}
     assert remembered("sys_session_create", failed) is None
+    # The session exists when only its first message failed, so it stays reachable.
+    undelivered = {
+        "conversation_id": _WORKER,
+        "status": "created_initial_message_failed",
+        "error": "Session created, but its first task was refused or not confirmed",
+    }
+    assert remembered("sys_session_create", undelivered) == [_WORKER]
     # Another tool's result cannot add a session.
     assert remembered("sys_session_get_history", {"conversation_id": _OTHER_SESSION}) is None
 

@@ -64,6 +64,8 @@ _SCHEDULED_TASK_TOOLS = frozenset(
 _POLICY_TOOLS = frozenset({"sys_add_policy"})
 _MEMORY_WRITE_TOOLS = frozenset({"memory_write", "memory_delete"})
 _SESSION_CREATE_TOOL = "sys_session_create"
+# The status of a create that made the session but could not deliver its first message.
+_CREATED_WITHOUT_FIRST_MESSAGE = "created_initial_message_failed"
 _SESSION_MESSAGE_TOOL = "sys_session_message"
 # Tools that read a session named by ``conversation_id``: any session its owner can
 # read. With none named, the journal tool reads the session's own.
@@ -165,7 +167,10 @@ def _record_created_session(event: PolicyEvent) -> PolicyResponse | None:
     ):
         return None
     result = parse_result_payload(event.get("data"))
-    if not isinstance(result, dict) or result.get("error"):
+    if not isinstance(result, dict):
+        return None
+    # A create whose first message failed still made the session, and says so.
+    if result.get("error") and result.get("status") != _CREATED_WITHOUT_FIRST_MESSAGE:
         return None
     created = {
         value
