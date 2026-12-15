@@ -7691,6 +7691,100 @@ def test_handle_list_dir_pagination_last_page_has_more_false(
     assert result.has_more is False
 
 
+@pytest.mark.parametrize(
+    "after,before,expected",
+    [
+        (None, None, range(20)),
+        ("0049.txt", None, range(50, 70)),
+        (None, "0070.txt", range(50, 70)),
+        ("0029.txt", "0070.txt", range(50, 70)),
+    ],
+    ids=["first", "after", "before", "both"],
+)
+def test_handle_list_dir_stats_only_page_and_lookahead(
+    tmp_path: Path, after: str | None, before: str | None, expected: range
+) -> None:
+    host = _make_host_process()
+    for index in range(128):
+        (tmp_path / f"{index:04d}.txt").write_text("contents")
+
+    # Wrap real metadata reads so the regression has no wall-clock threshold.
+    with os.scandir(tmp_path) as scanned:
+        entries = [
+            SimpleNamespace(name=entry.name, path=entry.path, stat=Mock(wraps=entry.stat))
+            for entry in scanned
+        ]
+    with patch("omnigent.host.connect.os.scandir") as scandir:
+        scandir.return_value.__iter__.return_value = iter(entries)
+        scandir.return_value.__enter__.return_value = entries
+        result = host._handle_list_dir(
+            HostListDirFrame(
+                request_id="bounded-metadata",
+                path=str(tmp_path),
+                limit=20,
+                after=str(tmp_path / after) if after else None,
+                before=str(tmp_path / before) if before else None,
+            )
+        )
+
+    assert result.status == "ok"
+    assert [entry.name for entry in result.entries] == [f"{index:04d}.txt" for index in expected]
+    assert all(entry.type == "file" and entry.bytes == 8 for entry in result.entries)
+    assert result.has_more is True
+    assert sum(entry.stat.call_count for entry in entries) <= (
+        21 + (after is not None) + (before is not None)
+    )
+
+
+@pytest.mark.parametrize(
+    "after,before,expected,has_more",
+    [
+        (None, None, ["a", "c"], True),
+        ("a", None, ["c", "e"], True),
+        ("g", None, ["i"], False),
+        ("i", None, [], False),
+        (None, "a", [], False),
+        (None, "e", ["a", "c"], False),
+        (None, "i", ["e", "g"], True),
+        ("a", "g", ["c", "e"], False),
+        ("e", "c", [], False),
+        ("a", "a", [], False),
+        ("missing", None, ["a", "c"], True),
+        ("d", None, ["a", "c"], True),
+        (None, "missing", ["g", "i"], True),
+        (None, "d", ["g", "i"], True),
+        ("c", "d", ["g", "i"], True),
+        ("d", "g", ["c", "e"], True),
+    ],
+)
+def test_handle_list_dir_pagination_skips_unreadable_entries(
+    tmp_path: Path,
+    after: str | None,
+    before: str | None,
+    expected: list[str],
+    has_more: bool,
+) -> None:
+    host = _make_host_process()
+    for name in ("a", "c", "e", "g", "i"):
+        (tmp_path / name).write_text(name)
+    for name in ("b", "d", "f", "h", "j"):
+        (tmp_path / name).symlink_to(tmp_path / "missing")
+
+    result = host._handle_list_dir(
+        HostListDirFrame(
+            request_id="sparse-page",
+            path=str(tmp_path),
+            limit=2,
+            after=str(tmp_path / after) if after else None,
+            before=str(tmp_path / before) if before else None,
+        )
+    )
+
+    assert result.status == "ok"
+    assert [entry.name for entry in result.entries] == expected
+    assert result.has_more is has_more
+
+
 async def test_dispatch_clone_repository_keeps_orphan_reaper_paused(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

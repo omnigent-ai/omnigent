@@ -1251,24 +1251,24 @@ def _write_runner_inference_config(session_id: str, inference_config: dict[str, 
 
 def _paginate_list_dir(
     *,
-    entries: list[HostListDirEntry],
+    entries: list[os.DirEntry[str]],
     request_id: str,
     limit: int,
     after: str | None,
     before: str | None,
 ) -> HostListDirResultFrame:
     """
-    Slice a sorted directory listing into a page.
+    Read metadata only for a page of a sorted directory listing.
 
     Cursors (``after`` / ``before``) reference an entry's ``path``.
     Forward pagination (``after``) returns up to ``limit`` entries
     strictly after the cursor; backward pagination (``before``)
-    returns up to ``limit`` entries strictly before. Empty cursors
-    return the first page. ``has_more`` is set when more entries
+    returns up to ``limit`` entries strictly before. Unrecognized
+    cursors do not bound the listing. ``has_more`` is set when more entries
     remain in the pagination direction: forward of the page for
     ``after``, before the page for ``before``.
 
-    :param entries: Full sorted list of directory entries.
+    :param entries: Full sorted list of UTF-8-encodable directory entries.
     :param request_id: Request id to echo back on the result frame.
     :param limit: Max entries per page, e.g. ``20``. Capped at
         1000 by the route layer.
@@ -1278,27 +1278,57 @@ def _paginate_list_dir(
         upper bound.
     :returns: A list_dir result frame with the requested page.
     """
-    # Identify the cut points by entry path so cursors survive
-    # concurrent directory mutations between calls.
-    start = 0
-    end = len(entries)
-    if after is not None:
-        for idx, entry in enumerate(entries):
-            if entry.path == after:
-                start = idx + 1
-                break
+    from stat import S_ISDIR, S_ISREG
+
+    def cursor_index(cursor: str | None) -> int | None:
+        if cursor is not None:
+            for idx, entry in enumerate(entries):
+                if entry.path == cursor:
+                    # Unreadable entries cannot act as pagination boundaries.
+                    try:
+                        entry.stat(follow_symlinks=True)
+                    except OSError:
+                        return None
+                    return idx
+        return None
+
+    after_index = cursor_index(after)
+    before_index = cursor_index(before)
+    start = after_index + 1 if after_index is not None else 0
+    end = before_index if before_index is not None else len(entries)
+    positions = range(end - 1, start - 1, -1) if before is not None else range(start, end)
+    page: list[HostListDirEntry] = []
+    has_more = False
+    for idx in positions:
+        entry = entries[idx]
+        try:
+            st = entry.stat(follow_symlinks=True)
+        except OSError:
+            continue
+        # A readable lookahead, not just a name, establishes another page.
+        if len(page) >= limit:
+            has_more = True
+            break
+        if S_ISDIR(st.st_mode):
+            entry_type = "directory"
+            size: int | None = None
+        elif S_ISREG(st.st_mode):
+            entry_type = "file"
+            size = st.st_size
+        else:
+            entry_type = "other"
+            size = None
+        page.append(
+            HostListDirEntry(
+                name=entry.name,
+                path=entry.path,
+                type=entry_type,
+                bytes=size,
+                modified_at=int(st.st_mtime),
+            )
+        )
     if before is not None:
-        for idx, entry in enumerate(entries):
-            if entry.path == before:
-                end = idx
-                break
-    if before is not None:
-        page_start = max(start, end - limit)
-        page = entries[page_start:end]
-        has_more = page_start > start
-    else:
-        page = entries[start:end][:limit]
-        has_more = end - start > limit
+        page.reverse()
     return HostListDirResultFrame(
         request_id=request_id,
         status="ok",
@@ -3547,7 +3577,8 @@ class HostProcess:
                 error=f"path expansion failed: {exc}",
             )
         try:
-            scanned = list(os.scandir(expanded))
+            with os.scandir(expanded) as scanned:
+                entries = list(scanned)
         except FileNotFoundError:
             return HostListDirResultFrame(
                 request_id=frame.request_id,
@@ -3573,47 +3604,14 @@ class HostProcess:
                 error=f"scandir failed: {exc.strerror or str(exc)}",
             )
 
-        from stat import S_ISDIR, S_ISREG
-
-        # Walk every entry, classifying by target type. Per-entry
-        # OSError → skip (e.g. dangling symlink) so the listing
-        # surfaces real entries instead of failing wholesale.
         from omnigent.workspace_fs import is_utf8_encodable
 
-        entries: list[HostListDirEntry] = []
-        for de in scanned:
-            if not is_utf8_encodable(de.path):
-                # A name that isn't valid UTF-8 comes back surrogate-escaped; it
-                # can't be sent as JSON or reopened by path, so skip it too.
-                continue
-            try:
-                # follow_symlinks=True so type reflects the target.
-                st = de.stat(follow_symlinks=True)
-            except OSError:
-                continue
-            if S_ISDIR(st.st_mode):
-                entry_type = "directory"
-                size: int | None = None
-            elif S_ISREG(st.st_mode):
-                entry_type = "file"
-                size = st.st_size
-            else:
-                entry_type = "other"
-                size = None
-            entries.append(
-                HostListDirEntry(
-                    name=de.name,
-                    path=de.path,
-                    type=entry_type,
-                    bytes=size,
-                    modified_at=int(st.st_mtime),
-                )
-            )
-
-        # Sort by name for stable pagination cursors. Cursors are
-        # entry paths so they survive concurrent directory writes
-        # better than an in-memory index.
-        entries.sort(key=lambda e: e.name)
+        # Names determine page order; only its entries and lookahead need metadata.
+        # Surrogate-escaped paths cannot be sent as JSON or reopened by the client.
+        entries = sorted(
+            (entry for entry in entries if is_utf8_encodable(entry.path)),
+            key=lambda entry: entry.name,
+        )
 
         return _paginate_list_dir(
             entries=entries,
@@ -7211,8 +7209,8 @@ class HostProcess:
             stat_result = await asyncio.to_thread(self._handle_stat, frame)
             await self._send_text(ws, self._encode_frame(stat_result))
         elif isinstance(frame, HostListDirFrame):
-            # Stat-ing every entry can be slow on large or network-backed
-            # directories; keep the tunnel's event loop free meanwhile.
+            # Directory enumeration and metadata reads can block on mounted
+            # filesystems; keep the tunnel's event loop free meanwhile.
             list_result = await asyncio.to_thread(self._handle_list_dir, frame)
             await self._send_text(ws, self._encode_frame(list_result))
         elif isinstance(frame, HostCreateDirFrame):
