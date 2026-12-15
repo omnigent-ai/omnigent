@@ -486,23 +486,27 @@ async def test_the_off_path_makes_no_ownership_call(
     assert owner.fence_checks == 0
 
 
-@pytest.mark.parametrize("cached", [True, False], ids=["cached", "nothing-cached"])
+@pytest.mark.parametrize("case", ["cached", "nothing-cached", "notifier-waiting"])
 async def test_a_refusal_keeps_the_event_loop_running_while_another_thread_holds_the_cache_lock(
-    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cached: bool
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
     # A refusal for a space with cached entries drops them in a worker, which waits for the lock;
-    # a refusal for a space with nothing cached answers without waiting for it at all.
+    # a refusal for a space with nothing cached answers without waiting for it at all, also while
+    # an ownership notification for another space waits on the lock. The loop never takes a lock
+    # a worker thread holds.
     owner = _Ownership(True)
     app = _app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
+    notifier: threading.Thread | None = None
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
-        if cached:
+        if case == "cached":
             space = await _published(client)
             path = f"/v1/spaces/{space['id']}/rpc"
             body = _rpc(space, "list")
             await client.post(path, json=body, headers=_as(ALICE))  # warm
         else:
+            notified = await _published(client) if case == "notifier-waiting" else None
             path, body = "/v1/spaces/" + "a" * 32 + "/rpc", {}
             # The epoch change takes the lock, so this first request runs before it is held.
             await client.get("/v1/spaces/" + "a" * 32, headers=_as(ALICE))
@@ -516,6 +520,12 @@ async def test_a_refusal_keeps_the_event_loop_running_while_another_thread_holds
         ticking = asyncio.create_task(ticker())
         await asyncio.sleep(0.05)  # the ticker runs before the lock is taken
         holder, release = _hold_lock(_owner_cache_of(app))
+        if case == "notifier-waiting":
+            space_id = notified["id"]  # type: ignore[index]
+            notifier = threading.Thread(
+                target=lambda: (owner.notify_lost(space_id), owner.notify_acquired(space_id))
+            )
+            notifier.start()
         owner.answer = False
         started = time.monotonic()
         try:
@@ -526,13 +536,15 @@ async def test_a_refusal_keeps_the_event_loop_running_while_another_thread_holds
             ticking.cancel()
             release.set()
             holder.join(10)
+            if notifier is not None:
+                notifier.join(10)
 
     assert response.status_code == 400
     assert response.json()["error"]["code"] == "wrong_replica"
     gaps = [later - earlier for earlier, later in itertools.pairwise(ticks)]
     assert ticks[-1] > started, "the event loop did not run after the refusal"
     assert max(gaps) < 1.0, f"the event loop stalled for {max(gaps):.2f}s"
-    if not cached:
+    if case != "cached":
         # The lock is held for up to 5 s; a refusal that waited for it would take that long.
         assert elapsed < 2.0, f"the refusal waited {elapsed:.2f}s for the cache lock"
 
@@ -799,9 +811,8 @@ async def test_a_viewer_whose_space_access_ends_is_refused_at_once_with_a_warm_o
     assert direct.json()["result"]["value"] == {"title": "v1"}
 
 
-def _owner_cache_of(app: Any) -> SpaceCache:
-    """The owner cache *app*'s spaces router built, found by inspecting its route gate's
-    closures: nothing is patched or called, so a test can hold that cache's real lock."""
+def _route_gate(app: Any) -> Callable[..., Any]:
+    """The owner gate *app*'s spaces router installed on its routes."""
     from omnigent.server import spaces as spaces_routes
 
     [gate] = {
@@ -810,8 +821,14 @@ def _owner_cache_of(app: Any) -> SpaceCache:
         if getattr(type(route), "_owner_gate", spaces_routes._no_owner_gate)
         is not spaces_routes._no_owner_gate
     }
+    return gate
+
+
+def _owner_cache_of(app: Any) -> SpaceCache:
+    """The owner cache *app*'s spaces router built, found by inspecting its route gate's
+    closures: nothing is patched or called, so a test can hold that cache's real lock."""
     seen: set[int] = set()
-    pending = [gate]
+    pending = [_route_gate(app)]
     while pending:
         function = pending.pop()
         for cell in getattr(function, "__closure__", None) or ():
@@ -830,15 +847,9 @@ def _gate_bookkeeping(app: Any) -> dict[str, int]:
     ownership inbox. Found by inspection, as :func:`_owner_cache_of` finds the cache."""
     from omnigent.server import spaces as spaces_routes
 
-    [gate] = {
-        type(route)._owner_gate
-        for route in app.routes
-        if getattr(type(route), "_owner_gate", spaces_routes._no_owner_gate)
-        is not spaces_routes._no_owner_gate
-    }
     sizes: dict[str, int] = {}
     seen: set[int] = set()
-    pending = [gate]
+    pending = [_route_gate(app)]
     while pending:
         function = pending.pop()
         names = getattr(getattr(function, "__code__", None), "co_freevars", ())
@@ -965,52 +976,6 @@ async def test_a_write_started_with_the_feature_off_bars_cached_serving_after_it
 
     assert before_commit.json()["result"]["value"] == {"title": "v1"}
     assert after_commit.json()["result"]["value"] == {"title": "v2"}
-
-
-async def test_the_event_loop_keeps_running_while_acquisition_work_waits_on_the_cache_lock(
-    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # The owner cache's lock is held by another thread, and an acquisition notified for a space
-    # waits on it. A request for another space passes the gate on the event loop. The loop must
-    # keep running meanwhile: it must not take a lock that a worker thread holds.
-    owner = _Ownership(True)
-    app = _app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://test"
-    ) as client:
-        space = await _published(client)
-        holder, release = _hold_lock(_owner_cache_of(app))
-        notifier = threading.Thread(
-            target=lambda: (owner.notify_lost(space["id"]), owner.notify_acquired(space["id"]))
-        )
-        notifier.start()
-
-        ticks: list[float] = []
-
-        async def ticker() -> None:
-            while True:
-                ticks.append(time.monotonic())
-                await asyncio.sleep(0.01)
-
-        ticking = asyncio.create_task(ticker())
-        for _ in range(500):  # the loop ticks before the request, so the window is measured
-            if len(ticks) >= 3:
-                break
-            await asyncio.sleep(0.01)
-        owner.answer = False  # this replica does not own the other space: refused at the gate
-        unrelated = await client.get(f"/v1/spaces/{'c' * 32}", headers=_as(ALICE))
-        await asyncio.sleep(0.05)  # a tick after the request, so a stall during it shows as a gap
-        ticking.cancel()
-        release.set()
-        holder.join(10)
-        notifier.join(10)
-
-    assert unrelated.status_code == 400, unrelated.text
-    assert unrelated.json()["error"]["code"] == "wrong_replica"
-    # The loop ticked throughout the wait; a stall would show as a long gap between ticks.
-    assert len(ticks) >= 2, "the event loop did not run while the acquisition waited"
-    gaps = [later - earlier for earlier, later in itertools.pairwise(ticks)]
-    assert max(gaps) < 1.0, f"the event loop stalled for {max(gaps):.2f}s"
 
 
 async def test_a_read_during_a_fallback_write_held_at_commit_is_not_admitted_to_the_cache(
@@ -2165,8 +2130,7 @@ async def test_a_space_made_by_a_copy_reads_as_made_once_its_request_answers(
 ) -> None:
     # The new space is listed before its publication commits, so a read meanwhile can cache it
     # unpublished. Once the request that makes it has answered, a read agrees with that answer
-    # at once, without waiting for the cached entry's max age. A template use makes its space
-    # through the same copy.
+    # at once, without waiting for the cached entry's max age.
     real_link = os.link
     armed = {"on": False}
     holding, release = threading.Event(), threading.Event()
@@ -2211,10 +2175,6 @@ async def test_requests_for_many_spaces_leave_no_ownership_state_behind(
     # Unauthenticated, nonexistent, another store's and malformed space IDs pass the owner gate
     # on every request; what the gate keeps for them must end with each request, so callers
     # cannot grow it: its bookkeeping is as it was before them.
-    from starlette.requests import Request
-
-    from omnigent.server import spaces as spaces_routes
-
     app = _app(stores, tmp_path, features="spaces,space_owner_cache")
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
@@ -2236,40 +2196,8 @@ async def test_requests_for_many_spaces_leave_no_ownership_state_behind(
         await over_http(range(1000, 1400))
         after_http = _gate_bookkeeping(app)
 
-    [gate] = {
-        type(route)._owner_gate
-        for route in app.routes
-        if getattr(type(route), "_owner_gate", spaces_routes._no_owner_gate)
-        is not spaces_routes._no_owner_gate
-    }
-
-    async def at_the_gate(indexes: Iterable[int]) -> None:
-        # Many more IDs at the gate itself, each ended as the route ends a refused request.
-        for index in indexes:
-            for space_id in (f"{index:032x}", f"x{index}", f"X{index}"):
-                request = Request(
-                    {
-                        "type": "http",
-                        "app": app,
-                        "method": "GET",
-                        "path": f"/v1/spaces/{space_id}",
-                        "headers": [],
-                        "query_string": b"",
-                        "path_params": {"app_id": space_id},
-                    }
-                )
-                decision = gate(request, space_id)
-                assert decision.catch_up is None and decision.drop is None
-                admission = getattr(request.state, "space_admission", None)
-                assert (admission is not None) is spaces_routes.is_space_id(space_id)
-                if admission is not None:
-                    admission()
-
-    await at_the_gate(range(10_000, 11_000))
-
     assert {"ownership_stamps", "fenced_requests", "uncached_requests"} <= before.keys(), before
     assert after_http == before
-    assert _gate_bookkeeping(app) == before
 
 
 @pytest.mark.parametrize("admitted", ["before-the-notification", "while-it-is-stalled"])

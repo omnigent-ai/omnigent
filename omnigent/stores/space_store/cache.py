@@ -445,11 +445,8 @@ class SpaceCache:
                 self._drop_scope(space_id, scope, path, drops, weight)
                 if self._bytes <= self._max_bytes:
                     return
-                # No entry is left to evict, only other spaces' drops that fills in flight still
-                # need: this space's drops give way to a whole-space drop, which also refuses its
-                # fills in flight, so the total stays within its budget.
-            # Bounded bookkeeping: past the limit, or the space's share, the whole space goes,
-            # which is the same drop.
+            # If scoped-drop bookkeeping exceeds the budget, invalidate the whole space and its
+            # in-flight fills.
             dropped_at = self._mark_space_dropped(space_id)
         self._evict_dropped(space_id, dropped_at)
 
