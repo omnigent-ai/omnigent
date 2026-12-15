@@ -117,10 +117,10 @@ TUI/flag actions. See `kiro-native-elicitation.md`.
 ### Harness choices
 
 `allowed_harnesses` lists harnesses a session may run instead of
-`executor.harness`. The web New Chat picker offers the declared harness plus
-this list, and session create rejects any other `harness_override` for the
-agent. Without the list, the picker offers every Agent SDK harness. Add `auto`
-to offer Smart Routing.
+`executor.harness`. The web New Chat picker offers the declared harness and
+each listed harness that the picker supports, and session create rejects any
+other `harness_override` for the agent. Without the list, the picker offers
+every Agent SDK harness it supports. Add `auto` to offer Smart Routing.
 
 ```yaml
 executor:
