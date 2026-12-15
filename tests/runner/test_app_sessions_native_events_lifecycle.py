@@ -6128,9 +6128,24 @@ async def test_events_rotated_codex_side_chat_uses_the_launch_directory(
         assert side_chat.peek_side_chat_requests(unused_dir) == []
 
 
-@pytest.mark.parametrize("failure", ["disk-full", "unwritable"])
+@pytest.mark.parametrize(
+    ("failure", "detail"),
+    [
+        (
+            "disk-full",
+            "The host's disk is full, so the side chat could not start. "
+            "Free up space on the host and try again.",
+        ),
+        ("unwritable", "The host could not save the side chat request (File exists); try again."),
+        (
+            "publish-failure",
+            "The host could not save the side chat request (Permission denied); try again.",
+        ),
+    ],
+    ids=["disk-full", "unwritable", "publish-failure"],
+)
 async def test_events_codex_side_command_save_failure_is_structured(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, failure: str
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, failure: str, detail: str
 ) -> None:
     """A /side question the host cannot save is refused with a readable reason."""
     import errno
@@ -6144,12 +6159,18 @@ async def test_events_codex_side_command_save_failure_is_structured(
     bridge_dir = codex_native_bridge.bridge_dir_for_bridge_id(conv_id)
     request_dir = bridge_dir / "side_chat_requests"
     write_text = Path.write_text
+    replace = Path.replace
 
     def fill_disk(self: Path, *args: Any, **kwargs: Any) -> int:
         if self.parent != request_dir:
             return write_text(self, *args, **kwargs)
         self.touch()
         raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC), str(self))
+
+    def fail_publish(self: Path, target: Any) -> Path:
+        if self.parent != request_dir:
+            return replace(self, target)
+        raise OSError(errno.EACCES, os.strerror(errno.EACCES), str(self))
 
     app, pm = await _build_app_for_spec(_harness_spec("codex-native"))
     async with _runner_client(app) as client:
@@ -6161,6 +6182,8 @@ async def test_events_codex_side_command_save_failure_is_structured(
         with monkeypatch.context() as patch:
             if failure == "disk-full":
                 patch.setattr(Path, "write_text", fill_disk)
+            elif failure == "publish-failure":
+                patch.setattr(Path, "replace", fail_publish)
             else:
                 request_dir.parent.mkdir(parents=True, exist_ok=True)
                 request_dir.write_text("not a directory", encoding="utf-8")
@@ -6170,16 +6193,8 @@ async def test_events_codex_side_command_save_failure_is_structured(
             )
 
     assert response.status_code == 503, response.text
-    assert response.json() == {
-        "error": "codex_side_chat_unavailable",
-        "detail": (
-            "The host's disk is full, so the side chat could not start. "
-            "Free up space on the host and try again."
-            if failure == "disk-full"
-            else "The host could not save the side chat request (File exists); try again."
-        ),
-    }
-    if failure == "disk-full":
+    assert response.json() == {"error": "codex_side_chat_unavailable", "detail": detail}
+    if failure != "unwritable":
         assert list(request_dir.iterdir()) == []
     assert pm.get_client_calls == spawns_before
 

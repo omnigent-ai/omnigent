@@ -10059,8 +10059,7 @@ async def _forward_codex_side_chat_turn(
     return _SessionEventDispatchResult(item_id=None, pending_id=None)
 
 
-# Runner error details are short sentences; larger bodies fall back to the status
-# code so parsing one costs at most about 15 µs on the event loop.
+# Runner error details are short; larger bodies are not parsed on the event loop.
 _RUNNER_ERROR_DETAIL_MAX_BYTES = 16 * 1024
 
 
