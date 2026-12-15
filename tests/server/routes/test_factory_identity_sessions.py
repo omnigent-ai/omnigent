@@ -5028,9 +5028,24 @@ async def test_first_run_role_start_resolves_an_agent_after_a_host_connects(
     assert ticket.status_code == 200 and ticket.json()["title"] == "Our first task", ticket.text
 
 
-@pytest.mark.parametrize("codex_available", [True, False], ids=["next-fits", "none-fit"])
+@pytest.mark.parametrize(
+    ("placement_source", "codex_available"),
+    [
+        ("override", True),
+        ("override", False),
+        ("managed-override", True),
+        ("project", True),
+        ("unregistered", False),
+        ("non-operator", False),
+    ],
+    ids=["next-fits", "none-fit", "managed-override", "project", "unregistered", "non-operator"],
+)
 async def test_role_default_agent_matches_the_target_hosts_harnesses(
-    client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, codex_available: bool
+    client_for: Any,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    placement_source: str,
+    codex_available: bool,
 ) -> None:
     codex_agent_id = uuid.uuid4().hex
     monkeypatch.setitem(
@@ -5040,15 +5055,44 @@ async def test_role_default_agent_matches_the_target_hosts_harnesses(
     app = client._transport.app
     project_id, identity_id = await _project_without_agents(client, db_uri)
     host_id = _online_host(app, monkeypatch)
-    app.state.host_store.update_harness_readiness(
-        host_id, {"claude-native": "binary-missing", "codex-native": codex_available}
+    app.state.host_store.upsert_on_connect(
+        host_id,
+        "Role host",
+        ALICE,
+        configured_harnesses={"claude-native": "binary-missing", "codex-native": codex_available},
     )
+    project_config = {"workspace": "/work/p"}
+    if placement_source == "managed-override":
+        project_config.update(host_type="managed", host_id="__sandbox__")
+    elif placement_source == "project":
+        project_config["host_id"] = host_id
+    else:
+        project_host_id = _online_host(app, monkeypatch)
+        app.state.host_store.update_harness_readiness(
+            project_host_id, {"claude-native": True, "codex-native": False}
+        )
+        project_config["host_id"] = project_host_id
+    SqlAlchemyProjectStore(db_uri).update(project_id, user_id=ALICE, config=project_config)
     SqlAlchemyProjectIdentityStore(db_uri).update_identity(
         project_id,
         identity_id,
         actor_user_id=ALICE,
-        session_overrides={"host_id": host_id, "workspace": "/work/reviewer"},
+        session_overrides={
+            "workspace": "/work/reviewer",
+            **({"host_id": host_id} if placement_source != "project" else {}),
+        },
     )
+    if placement_source in {"unregistered", "non-operator"}:
+        agent_store = app.state.factory.agent_store
+        get_by_name = agent_store.get_by_name
+
+        def unavailable_default(name: str):
+            agent = get_by_name(name)
+            if name not in {CLAUDE_NATIVE_AGENT_NAME, CODEX_NATIVE_AGENT_NAME} or agent is None:
+                return agent
+            return None if placement_source == "unregistered" else replace(agent, created_by=ALICE)
+
+        monkeypatch.setattr(agent_store, "get_by_name", unavailable_default)
 
     placement = await client.get(
         f"/v1/projects/{project_id}/factory/identities/{identity_id}/placement", headers=HEADERS
@@ -5068,8 +5112,11 @@ async def test_role_default_agent_matches_the_target_hosts_harnesses(
         assert started.status_code == 400, started.text
         error = started.json()["error"]
         assert error["code"] == "factory_role_agent_required"
-        assert "No default agent can run on this host" in error["message"]
-        assert "Install or configure a native harness (Claude, Codex" in error["message"]
+        if placement_source in {"unregistered", "non-operator"}:
+            assert error["message"] == "Choose an agent for the Reviewer"
+        else:
+            assert "No default agent can run on this host" in error["message"]
+            assert "Install or configure a native harness (Claude, Codex)" in error["message"]
         assert app.state.factory.conversation_store.list_conversations().data == []
 
 
