@@ -1294,9 +1294,14 @@ async def test_listed_reviewers_are_left_out_of_the_worker_relay(board: _Board) 
     # A worker's comment still goes to the first reviewer, but the second reviewer's
     # doesn't, just as the first reviewer's own comments don't.
     board.comment(project, ticket, "Ready: commit abc1234.", by=worker)
-    board.comment(project, ticket, "Second opinion: looks fine.", by=also_listed)
-    await board.worker.run_pass()
-    assert board.states(project, ticket)[1] == NOTIFICATION_SKIPPED
+    board.comment(project, ticket, "Second opinion: @Lead looks fine.", by=also_listed)
+    with recorded_statements(engines=[sa.Engine]) as statements:
+        await board.worker.run_pass()
+    # The mention wakes the router by digest. One role listing serves the planning hop, and
+    # one more serves the digest's router lookup; the planning hop doesn't list roles again.
+    assert board.states(project, ticket)[1] == NOTIFICATION_DIGEST_PENDING
+    role_listings = [sql for sql in statements if "ORDER BY project_identities.created_at" in sql]
+    assert len(role_listings) == 2
     # The first reviewer's reply goes to the worker, not to the other reviewer, even
     # though the other reviewer commented last.
     board.comment(project, ticket, "One blocking finding.", by=reviewing)
@@ -2851,8 +2856,10 @@ _WOKEN = {"now": (True, True, True), "window": (False, False, True), "never": (F
         ("person comment", "now"),
         ("needs-human change", "window"),
         ("scanner stall reminder", "window"),
+        ("person files a ticket", "now"),
         ("agent mentions the router", "window"),
         ("agent assignee change", "window"),
+        ("agent clears needs-human", "window"),
     ],
 )
 async def test_only_people_needs_human_and_escalations_wake_the_router(
@@ -2877,8 +2884,12 @@ async def test_only_people_needs_human_and_escalations_wake_the_router(
         "agent move to done": lambda: update(stage_id="done"),
         "person comment": lambda: person(text="Check?"),
         "needs-human change": lambda: update(add_labels=[{"key": "needs-human", "value": "Why?"}]),
+        "person files a ticket": lambda: tickets.create_ticket(
+            factory, board.person(project), title="Login fails"
+        ),
         "agent mentions the router": lambda: comment(text="@Lead please look."),
         "agent assignee change": lambda: update(add_labels=[{"key": "assignee", "value": "Lead"}]),
+        "agent clears needs-human": lambda: update(remove_labels=["needs-human"]),
         "scanner stall reminder": lambda: factory.tickets.append_scan_reminder(
             factory.tickets.get_ticket(project.id, ticket),
             event_id=uuid.uuid4().hex,
@@ -2886,6 +2897,8 @@ async def test_only_people_needs_human_and_escalations_wake_the_router(
             text="Stalled.",
         ),
     }
+    if event == "agent clears needs-human":
+        update(add_labels=[{"key": "needs-human", "value": "Which?"}])
     clock[0] += notifications.BACKGROUND_DIGEST_SECONDS
     await board.worker.run_pass()
     board.sent.turns.clear()

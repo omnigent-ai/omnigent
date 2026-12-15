@@ -32,9 +32,9 @@ from omnigent.factory.identity_store import (
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.ticket_store import (
-    NOTIFICATION_DIGEST_PENDING,
     NOTIFICATION_PENDING,
     NOTIFICATION_QUEUED,
+    NOTIFICATION_SKIPPED,
 )
 from omnigent.host.frames import (
     HOST_CAPABILITIES,
@@ -551,7 +551,7 @@ async def test_reviewer_repair_restores_review_relay_and_approval_authority(
     await worker.run_pass()
     move_event = app.state.factory.tickets.latest_event(project_id, ticket_id, "updated")
     assert move_event is not None
-    assert move_event.notification_state == NOTIFICATION_DIGEST_PENDING
+    assert move_event.notification_state == NOTIFICATION_SKIPPED
     assert delivered == []
 
     verdict = await client.post(
@@ -561,7 +561,7 @@ async def test_reviewer_repair_restores_review_relay_and_approval_authority(
     await worker.run_pass()
     verdict_event = app.state.factory.tickets.latest_event(project_id, ticket_id, "comment")
     assert verdict_event is not None
-    assert verdict_event.notification_state == NOTIFICATION_DIGEST_PENDING
+    assert verdict_event.notification_state == NOTIFICATION_SKIPPED
     refused = await client.patch(
         ticket_url,
         json={"add_labels": [{"key": "approved", "value": "a" * 40}]},
