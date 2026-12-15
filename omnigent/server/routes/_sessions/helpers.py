@@ -9442,7 +9442,7 @@ def _stable_id_reuse_is_exact_retry(
 
     :param persisted: The item the store returned, flagged ``deduplicated``.
     :param item: The item built from the request being persisted.
-    :returns: ``True`` for a byte-identical retry, ``False`` for another body
+    :returns: ``True`` for a matching retry, ``False`` for another body
         from the same author.
     :raises OmnigentError: ``CONFLICT`` when the author differs.
     """
@@ -9451,8 +9451,12 @@ def _stable_id_reuse_is_exact_retry(
             f"stable_id {item.stable_id!r} already names another author's item in this session",
             code=ErrorCode.CONFLICT,
         )
-    persisted_payload = persisted.data.model_dump(mode="json", by_alias=True)
-    request_payload = item.data.model_dump(mode="json", by_alias=True)
+    # Older servers omitted sender provenance. A retry keeps the first stored sender.
+    sender_fields = {"startup_options": {"sender_session_id", "sender_is_person"}}
+    persisted_payload = persisted.data.model_dump(
+        mode="json", by_alias=True, exclude=sender_fields
+    )
+    request_payload = item.data.model_dump(mode="json", by_alias=True, exclude=sender_fields)
     # A server stamps the runtime origin and an older or newer one may not, so a
     # retry must not read as a different body over that stamp alone.
     if {persisted_payload.get("origin"), request_payload.get("origin")} <= {

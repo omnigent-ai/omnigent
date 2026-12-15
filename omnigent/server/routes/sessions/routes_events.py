@@ -1403,7 +1403,9 @@ def register_events_routes(
         conv: Any,
         body: Any,
         conversation_store: ConversationStore,
-    ) -> Any:
+        *,
+        label_keys: tuple[str, ...] | None = None,
+    ) -> Conversation | None:
         """The stored parent that a runner post claims and its runner is bound to, or None."""
         claimed = body.from_session_id
         if not claimed or claimed != conv.parent_conversation_id:
@@ -1413,6 +1415,7 @@ def register_events_routes(
         parent = await asyncio.to_thread(
             conversation_store.get_conversation,
             claimed,
+            label_keys=label_keys,
         )
         if parent is None or not _has_bound_runner_authority(request, parent):
             return None
@@ -1431,7 +1434,7 @@ def register_events_routes(
         """
         if peer_source is not None:
             return peer_source.id
-        parent = await _verified_parent(request, conv, body, conversation_store)
+        parent = await _verified_parent(request, conv, body, conversation_store, label_keys=())
         return parent.id if parent is not None else None
 
     def _has_runner_created_by_authority(

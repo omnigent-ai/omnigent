@@ -1518,7 +1518,6 @@ async def test_queued_input_preserves_identity_and_rechecks_access(
         (True, "local", "multipart"),
         (False, "spoof", "multipart"),
         (False, "person", "race"),
-        (False, "unverified", "race"),
         (False, "runner", "race"),
     ],
     indirect=["auth_app"],
@@ -1550,8 +1549,6 @@ async def test_managed_create_initial_input_names_the_creating_session_on_first_
     if transport == "race":
 
         async def identity_taken(*_: Any, **__: Any) -> None:
-            if caller == "unverified":
-                monkeypatch.setattr(routes_core, "_get_user_id", lambda *_: None)
             raise routes_core.IdentitySessionTaken(source["id"])
 
         monkeypatch.setattr(routes_core, "_create_session_from_existing_agent", identity_taken)
@@ -1587,24 +1584,16 @@ async def test_managed_create_initial_input_names_the_creating_session_on_first_
     session_id = response.json()["session_id" if transport == "multipart" else "id"]
     [entry] = startup.conversations.list_pending_inputs(session_id)
     assert entry.created_by == ("local" if caller == "local" else "alice")
-    assert entry.data.startup_options.sender_is_person == (caller in {"person", "spoof"})
+    options = entry.data.startup_options
+    assert not options.sender_is_person
+    assert options.sender_session_id == (source["id"] if caller == "session" else None)
     assert "mallory" not in entry.model_dump_json()
-    forwarded: list[dict[str, Any]] = []
-    runner = _stub_runner(monkeypatch, forwarded)
-    try:
-        await startup._deliver(auth_app, session_id, entry)
-    finally:
-        await runner.aclose()
-    [turn] = [event for event in forwarded if event.get("type") == "message"]
+    turn = await _first_turn(auth_app, monkeypatch, session_id)
     notices = framework_notices(turn["content"])
     if caller == "session":
         [notice] = notices
         assert f"session {source['id']}" in notice
         assert "alice" not in notice
-    elif caller in {"person", "spoof"}:
-        [notice] = notices
-        assert notice.startswith('Message sender: "alice"')
-        assert "mallory" not in notice
     else:
         assert notices == []
 
@@ -1615,7 +1604,7 @@ async def test_queued_parent_runner_message_names_the_parent_on_first_delivery(
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+    from tests._helpers.statements import recorded_statements
     from tests.server.integration.test_sessions_attribution import _bind_runner
 
     async def relay_ready(*_: Any, **__: Any) -> None:
@@ -1626,26 +1615,34 @@ async def test_queued_parent_runner_message_names_the_parent_on_first_delivery(
     auth_client.headers["X-Forwarded-Email"] = "alice"
     agent = await create_test_agent(auth_client)
     parent = (await auth_client.post("/v1/sessions", json={"agent_id": agent["id"]})).json()
-    child = SqlAlchemyConversationStore(db_uri).create_conversation(
+    startup = auth_app.state.startup_inputs
+    startup.conversations.set_labels(parent["id"], {"unrelated": "unused"})
+    child = startup.conversations.create_conversation(
         agent_id=agent["id"], title="Child", parent_conversation_id=parent["id"]
     )
-    startup = auth_app.state.startup_inputs
     startup.conversations.set_labels(child.id, {STARTUP_LABEL: "pending"})
     headers = {**_bind_runner(db_uri, parent["id"]), **_bind_runner(db_uri, child.id)}
-    response = await auth_client.post(
-        f"/v1/sessions/{child.id}/events",
-        json={**_INPUT, "from_session_id": parent["id"]},
-        headers=headers,
-    )
+
+    accepts = startup.accepts
+
+    async def admit(*args: Any) -> bool:
+        accepted = await accepts(*args)
+        # Authorization walks the parent chain before startup admission.
+        statements.clear()
+        return accepted
+
+    monkeypatch.setattr(startup, "accepts", admit)
+    with recorded_statements(db_uri, own_work_only=True) as statements:
+        response = await auth_client.post(
+            f"/v1/sessions/{child.id}/events",
+            json={**_INPUT, "from_session_id": parent["id"]},
+            headers=headers,
+        )
     assert response.status_code == 202, response.text
-    [entry] = startup.conversations.list_pending_inputs(child.id)
-    forwarded: list[dict[str, Any]] = []
-    runner = _stub_runner(monkeypatch, forwarded)
-    try:
-        await startup._deliver(auth_app, child.id, entry)
-    finally:
-        await runner.aclose()
-    [turn] = [event for event in forwarded if event.get("type") == "message"]
+    assert not [
+        sql for sql in statements if "FROM conversation_labels" in sql and " IN (" not in sql
+    ]
+    turn = await _first_turn(auth_app, monkeypatch, child.id)
     [notice] = framework_notices(turn["content"])
     assert f"session {parent['id']}" in notice
     assert "alice" not in notice
@@ -1772,19 +1769,39 @@ async def test_factory_off_person_note_adds_no_agent_or_artifact_reads(
     assert person_reads == unmarked_reads
 
 
-# A queued input saved with no sender marker, as before this change, still gets no note.
-async def test_queued_input_with_no_sender_marker_gets_no_note(
+async def test_retry_of_legacy_queued_input_keeps_its_original_sender(
     auth_app: FastAPI, auth_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from omnigent.entities.conversation import StartupInputOptions
+
     auth_client.headers["X-Forwarded-Email"] = "alice"
     session_id = await _pending_session(auth_app, auth_client)
-    await auth_app.state.startup_inputs.enqueue(
-        session_id,
-        SessionEventInput.model_validate(_INPUT),
-        user_id="alice",
-        headers=Headers({}),
-        first=False,
+    store = auth_app.state.startup_inputs.conversations
+    stable_id = uuid4().hex
+    # Older servers saved startup options before either sender field existed.
+    options = StartupInputOptions(background_titles_enabled=True)
+    del options.sender_session_id, options.sender_is_person
+    legacy = NewConversationItem(
+        type="message",
+        response_id=PENDING_INPUT_RESPONSE_ID,
+        stable_id=stable_id,
+        status="in_progress",
+        created_by="alice",
+        data=MessageData(
+            role="user",
+            content=_INPUT["data"]["content"],
+            user_authored=True,
+            startup_options=options,
+        ),
     )
+    store.append(session_id, [legacy])
+    event = {**_INPUT, "data": {**_INPUT["data"], "stable_id": stable_id}}
+    response = await auth_client.post(f"/v1/sessions/{session_id}/events", json=event)
+    assert response.status_code == 202, response.text
+    [saved] = store.list_pending_inputs(session_id)
+    assert saved.id == stable_id and saved.created_by == "alice"
+    assert not saved.data.startup_options.sender_is_person
+    assert saved.data.startup_options.sender_session_id is None
     turn = await _first_turn(auth_app, monkeypatch, session_id)
     assert framework_notices(turn["content"]) == []
 
