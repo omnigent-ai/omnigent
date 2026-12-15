@@ -1616,7 +1616,8 @@ export function FactoryTicketBoard({
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       {toolbar}
-      {!tabOpen && setupPrompt}
+      {/* Hidden, not unmounted, under a tab, so a click's send survives a tab switch. */}
+      {setupPrompt !== null && <div hidden={tabOpen}>{setupPrompt}</div>}
       <div
         key={viewId}
         hidden={tabOpen}

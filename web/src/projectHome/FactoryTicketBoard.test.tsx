@@ -5828,21 +5828,32 @@ describe("Set up my project", () => {
     ["a project with a mandate", true, LEVEL_EDIT, true, "Ship the board.", [], false],
     ["a team with a role", true, LEVEL_EDIT, true, "", [{ id: "builder", name: "Builder" }], false],
     ["a project without the beta", true, LEVEL_EDIT, false, "", [], false],
+    ["a project with a mandate proposal waiting", true, LEVEL_EDIT, true, "", [], false],
   ] as const)(
     "shows it to %s only while the project needs setup",
     async (_case, owned, level, betaAvailable, mandate, roles, shown) => {
+      const roster = serveRoster(...roles);
+      const proposals = _case.includes("proposal")
+        ? [{ id: "p1", text: "Ship daily.", source_session_id: "lead-1", updated_at: 1 }]
+        : [];
       serve({
         owned,
         level,
         betaAvailable,
         extraSettings: () => ({ mandate }),
-        override: serveRoster(...roles),
+        override: (method, path) => {
+          if (method === "GET" && path === `/v1/projects/${PROJECT_ID}/factory/mandate-proposals`)
+            return [200, { items: proposals, next_cursor: null }];
+          return roster(method, path);
+        },
       });
       renderHome(true);
 
       // The Lead's rail button means the roster has loaded.
       await screen.findByRole("button", { name: "Lead chat" });
-      expect(screen.queryByRole("button", { name: "Set up my project" }) !== null).toBe(shown);
+      await waitFor(() =>
+        expect(screen.queryByRole("button", { name: "Set up my project" }) !== null).toBe(shown),
+      );
     },
   );
 
@@ -5881,17 +5892,121 @@ describe("Set up my project", () => {
       expect(send).not.toHaveBeenCalled();
     } else {
       await waitFor(() =>
-        expect(send).toHaveBeenCalledExactlyOnceWith(
-          "/setup-project",
-          "agent-lead",
-          undefined,
-          pinned,
-        ),
+        // Not the composer's own message, so its retry state stays as it is.
+        expect(send).toHaveBeenCalledExactlyOnceWith("/setup-project", "agent-lead", undefined, {
+          ...pinned,
+          external: true,
+        }),
       );
       expect(sendSlashCommand).not.toHaveBeenCalled();
     }
     // The prompt has done its job, so it doesn't offer a second run.
     expect(screen.queryByRole("region", { name: "Set up this project" })).toBeNull();
+  });
+
+  it("keeps the prompt and sends nothing when the Lead can't start", async () => {
+    const error = vi.spyOn(toast, "error");
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      betaAvailable: true,
+      override: (method, path) =>
+        method === "POST" && path === `/v1/projects/${PROJECT_ID}/identities/orchestrator/session`
+          ? [
+              409,
+              {
+                error: {
+                  code: "factory_role_agent_required",
+                  message: "Connect a host to start the Lead",
+                },
+              },
+            ]
+          : serveLeadSession(null)(method, path),
+    });
+    renderHome(true);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Set up my project" }));
+    expect(await screen.findByRole("tabpanel", { name: "Team" })).toBeVisible();
+    expect(error).toHaveBeenCalledWith("Connect a host to start the Lead", expect.anything());
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: /Set up my project/ })).toBeEnabled(),
+    );
+    expect(send).not.toHaveBeenCalled();
+    expect(sendSlashCommand).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["the Lead's session can't be read", 500, 200],
+    ["its skills can't be read", 200, 500],
+  ] as const)(
+    "says so and lets the viewer retry when %s",
+    async (_case, sessionStatus, skillsStatus) => {
+      const error = vi.spyOn(toast, "error");
+      const roster = serveRoster();
+      const leadChat = serveLeadChat(["setup-project"]);
+      serve({
+        owned: true,
+        level: LEVEL_EDIT,
+        betaAvailable: true,
+        override: (method, path) => {
+          if (path === "/v1/sessions/lead-1" && sessionStatus !== 200)
+            return [sessionStatus, { error: { code: "internal", message: "Unavailable" } }];
+          if (path === "/v1/skills" && skillsStatus !== 200)
+            return [skillsStatus, { error: { code: "internal", message: "Unavailable" } }];
+          return roster(method, path) ?? leadChat(method, path);
+        },
+      });
+      renderHome(true);
+
+      fireEvent.click(await screen.findByRole("button", { name: "Set up my project" }));
+      await waitFor(() =>
+        expect(error).toHaveBeenCalledWith("Couldn’t send /setup-project to the Lead. Try again."),
+      );
+      expect(screen.getByRole("button", { name: /Set up my project/ })).toBeEnabled();
+      // A failed read never falls back to sending the command as text.
+      expect(send).not.toHaveBeenCalled();
+      expect(sendSlashCommand).not.toHaveBeenCalled();
+    },
+  );
+
+  it("still sends after the viewer opens another view while the Lead starts", async () => {
+    let leadSession: string | null = null;
+    let finishStart: (() => void) | undefined;
+    const leadChat = serveLeadChat(["setup-project"]);
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      betaAvailable: true,
+      override: (method, path) => {
+        if (
+          method === "POST" &&
+          path === `/v1/projects/${PROJECT_ID}/identities/orchestrator/session`
+        )
+          return new Promise<Reply>((resolve) => {
+            finishStart = () => {
+              leadSession = "lead-1";
+              resolve([200, { session_id: "lead-1", started: true }]);
+            };
+          });
+        return serveLeadSession(leadSession)(method, path) ?? leadChat(method, path);
+      },
+    });
+    renderHome(true);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Set up my project" }));
+    await waitFor(() => expect(finishStart).toBeTypeOf("function"));
+    fireEvent.click(screen.getByRole("link", { name: "Summary" }));
+    await act(async () => finishStart!());
+
+    await waitFor(() =>
+      expect(sendSlashCommand).toHaveBeenCalledExactlyOnceWith("setup-project", "", "agent-lead", {
+        pinnedConversationId: "lead-1",
+      }),
+    );
+    // The view the viewer chose stays; the Lead's chat doesn't replace it.
+    expect(screen.getByTestId("location")).toHaveTextContent("tab=summary");
+    expect(screen.getByTestId("location")).not.toHaveTextContent("lead=open");
+    expect(screen.queryByRole("complementary", { name: "Lead chat" })).toBeNull();
   });
 
   it("starts a Lead with no session first, then sends to it", async () => {
