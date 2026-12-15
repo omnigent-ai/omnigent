@@ -11,6 +11,7 @@ import os
 import re
 import urllib.parse
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping
+from contextlib import nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
@@ -192,12 +193,17 @@ class _GitHubReadBudget:
         if scope["type"] != "http" or "/resources/github" not in scope.get("path", ""):
             await self.app(scope, receive, send)
             return
-        from omnigent.runner import pr_resource
+        from omnigent.runner import github_etag_reads, pr_resource
 
         query = urllib.parse.parse_qs(scope.get("query_string", b"").decode("latin-1"))
         stamp = query.get("github_read_budget", [None])[-1]
         etag_reads = query.get("github_etag_reads", [None])[-1]
-        with pr_resource.github_read_budget_scope(stamp, etag_reads):
+        # Anything but a read may change a pull request in ways no ETag probe sees.
+        writes = scope.get("method", "GET") not in ("GET", "HEAD")
+        with (
+            pr_resource.github_read_budget_scope(stamp, etag_reads),
+            github_etag_reads.forgetting_after() if writes else nullcontext(),
+        ):
             await self.app(scope, receive, send)
 
 

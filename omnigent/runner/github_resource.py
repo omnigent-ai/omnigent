@@ -2077,8 +2077,8 @@ def _pr_json_outcome(
 _ENTITY_TAG = re.compile(r'(?:W/)?"[\x21\x23-\x7e]*"')
 _HTTP_STATUS = re.compile(r"HTTP/[0-9.]+ (\d{3})")
 _MAX_ETAG_LENGTH = 512
-# A probe gives up sooner than a read, and none run when less of the read's deadline is left,
-# so a slow REST answer costs the read at most this, never its own time.
+# All of a read's probes run at once and share this budget, and none run when less of the
+# read's deadline is left, so slow REST answers cost the read at most this, never its own time.
 _PROBE_TIMEOUT_SECONDS = 3.0
 _PROBE_MIN_DEADLINE_SECONDS = 2 * _PROBE_TIMEOUT_SECONDS
 
@@ -2119,7 +2119,8 @@ def _run_probes(
     """Run a read's probes side by side, each in the read's context (deadline, account, watch)."""
     if len(probes) == 1:
         return [probes[0]()]
-    with ThreadPoolExecutor(max_workers=min(4, len(probes))) as pool:
+    # At most 7 (the issue, 5 check-run pages, the status), so one wave fits the shared budget.
+    with ThreadPoolExecutor(max_workers=len(probes)) as pool:
         futures = [pool.submit(contextvars.copy_context().run, probe) for probe in probes]
         return [future.result() for future in futures]
 
@@ -2136,15 +2137,18 @@ def _pr_json_unless_unchanged(
     """
     if not github_etag_reads.enabled() or not _known_github_host(reference.host):
         return _pr_json_outcome(root, reference, fields)
-    deadline = _gh_deadline.get()
-    if deadline is not None and deadline - time.monotonic() < _PROBE_MIN_DEADLINE_SECONDS:
-        return _pr_json_outcome(root, reference, fields)
     # ETags and comment rights are one account's; pin gh's active one when none is chosen.
     token = _pr_token(root, reference)
     if token is None and not _in_sandbox():
         token = _gh_active_token(root, reference.host)
         if token is None:
             return _pr_json_outcome(root, reference, fields)
+    # Checked after the account lookup, which spends the same deadline.
+    deadline = _gh_deadline.get()
+    now = time.monotonic()
+    if deadline is not None and deadline - now < _PROBE_MIN_DEADLINE_SECONDS:
+        return _pr_json_outcome(root, reference, fields)
+    probes_end = now + _PROBE_TIMEOUT_SECONDS
     key = (reference.url, hashlib.sha256(token.encode()).hexdigest() if token else "")
     host = _host_args(root, reference)
 
@@ -2155,9 +2159,11 @@ def _pr_json_unless_unchanged(
 
     binding = _bound_pr_token.set((reference.url, token))
     try:
-        read = github_etag_reads.probe(
-            key, reference.repository, reference.number, ask, _run_probes
-        )
+        # A probe cut short by this budget doesn't mark the read as timed out.
+        with _gh_deadline_scope(probes_end if deadline is None else min(deadline, probes_end)):
+            read = github_etag_reads.probe(
+                key, reference.repository, reference.number, ask, _run_probes
+            )
         if read.data is not None:
             return read.data, _PR_ANSWERED
         data, outcome = _pr_json_outcome(root, reference, fields)
@@ -2167,7 +2173,14 @@ def _pr_json_unless_unchanged(
         # GitHub works out mergeability after a push or a base move; read again until it has.
         merge_state = data.get("mergeStateStatus")
         unknown = isinstance(merge_state, str) and merge_state.upper() == "UNKNOWN"
-        github_etag_reads.keep(read, data, data.get("headRefOid"), reusable=not unknown)
+        github_etag_reads.keep(
+            read,
+            data,
+            data.get("headRefOid"),
+            reusable=not unknown,
+            # A token that can't read checks gets none, so no check probe can matter to it.
+            checks=_PR_CHECKS_FIELD in data,
+        )
     return data, outcome
 
 

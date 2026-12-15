@@ -13617,6 +13617,16 @@ def test_host_reads_github_under_the_servers_read_budget_stamp(
         "server_tracked": True,
         **params,
     }
+    github_etag_reads.forget_all()
+    kept = github_etag_reads.Pass(
+        ("https://github.com/example/one/pull/42", ""),
+        github_etag_reads.generation(),
+        None,
+        {},
+        None,
+    )
+    github_etag_reads.keep(kept, {"number": 42}, "a" * 40)
+    assert github_etag_reads._kept
     try:
         # The write first, so it can't take the stamp the read leaves behind for later work.
         written = host._handle_fs_write(
@@ -13629,6 +13639,8 @@ def test_host_reads_github_under_the_servers_read_budget_stamp(
             )
         )
         write_seen, seen[:] = list(seen), []
+        # The write may change the PR in ways no ETag probe sees, so nothing kept outlives it.
+        assert not github_etag_reads._kept
         served = host._handle_fs_request(
             HostFsRequestFrame(
                 request_id="merge-options",

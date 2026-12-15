@@ -57,6 +57,7 @@ class _Kept:
     read_at: float
     head_sha: str | None
     check_run_pages: int | None
+    checks: bool
     etags: dict[str, str] = field(default_factory=dict)
 
 
@@ -113,6 +114,19 @@ def forget_all() -> None:
         _kept.clear()
 
 
+@contextmanager
+def forgetting_after() -> Iterator[None]:
+    """Run a change to GitHub, then drop every kept read, whether or not GitHub confirmed it.
+
+    A read that overlapped the change isn't kept either. Probes don't see every change the
+    host can make (auto-merge, review requests), so no kept read may outlive one.
+    """
+    try:
+        yield
+    finally:
+        forget_all()
+
+
 def forget(pr_url: str) -> None:
     """Drop every account's kept read of ``pr_url``, and keep none from a read running now."""
     global _generation
@@ -131,7 +145,7 @@ def generation() -> int:
 def _endpoints(repository: str, number: int, kept: _Kept | None) -> list[str]:
     """The REST URLs whose ETags stand for the PR's state; checks only once its head is known."""
     endpoints = [f"repos/{repository}/issues/{number}"]
-    if kept is None or kept.head_sha is None:
+    if kept is None or kept.head_sha is None or not kept.checks:
         return endpoints
     commit = f"repos/{repository}/commits/{kept.head_sha}"
     pages = kept.check_run_pages or 1
@@ -213,7 +227,14 @@ def _pages(total_count: int | None) -> int | None:
     return max(1, math.ceil(total_count / _CHECK_RUNS_PER_PAGE))
 
 
-def keep(read: Pass, data: dict[str, Any], head_sha: object, *, reusable: bool = True) -> None:
+def keep(
+    read: Pass,
+    data: dict[str, Any],
+    head_sha: object,
+    *,
+    reusable: bool = True,
+    checks: bool = True,
+) -> None:
     """Keep a read the caller just made, with the ETags its probes got before it.
 
     Nothing is kept when the host changed the PR since the probes began, or when it has too
@@ -222,6 +243,7 @@ def keep(read: Pass, data: dict[str, Any], head_sha: object, *, reusable: bool =
     :param head_sha: The read's head commit; anything but a full SHA keeps nothing.
     :param reusable: ``False`` for a read that mustn't stand in for later ones; it also drops
         the read kept before it, which is older.
+    :param checks: Whether the read holds the head's checks; only then are they probed.
     """
     sha = head_sha if isinstance(head_sha, str) and _COMMIT_SHA.fullmatch(head_sha) else None
     with _lock:
@@ -233,8 +255,9 @@ def keep(read: Pass, data: dict[str, Any], head_sha: object, *, reusable: bool =
         previous = _kept.get(read.key)
         etags = dict(read.etags)
         pages = read.check_run_pages
-        if previous is None or previous.head_sha != sha:
-            # Check probes for another head say nothing about this one.
+        if previous is None or previous.head_sha != sha or not checks or not previous.checks:
+            # Check probes for another head, or from before the read held checks, say
+            # nothing about this one.
             etags = {
                 endpoint: etag for endpoint, etag in etags.items() if "/commits/" not in endpoint
             }
@@ -242,7 +265,7 @@ def keep(read: Pass, data: dict[str, Any], head_sha: object, *, reusable: bool =
         if pages is not None and pages > _MAX_CHECK_RUN_PAGES:
             _kept.pop(read.key, None)
             return
-        _kept[read.key] = _Kept(copy.deepcopy(data), _clock(), sha, pages, etags)
+        _kept[read.key] = _Kept(copy.deepcopy(data), _clock(), sha, pages, checks, etags)
         _kept.move_to_end(read.key)
         while len(_kept) > _KEPT_LIMIT:
             _kept.popitem(last=False)

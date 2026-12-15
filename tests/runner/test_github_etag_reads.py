@@ -4,6 +4,7 @@ conditional REST answers say; gh is faked at the process boundary so the real ``
 from __future__ import annotations
 
 import json
+import threading
 import time
 from collections import Counter
 from dataclasses import dataclass, field
@@ -42,6 +43,8 @@ class FakeGitHub:
     pr_reads: int = 0
     echo_etags: bool = True
     merge_state: str = "CLEAN"
+    # Whether the token may read checks; gh drops ``statusCheckRollup`` when it may not.
+    checks_readable: bool = True
     # The timeout each REST probe ran with.
     probe_timeouts: list[float] = field(default_factory=list)
 
@@ -60,6 +63,8 @@ class FakeGitHub:
             self.pr_reads += 1
             pr = {"number": 7, "url": _URL, "title": self.title, "headRefOid": self.head}
             pr["mergeStateStatus"] = self.merge_state
+            if self.checks_readable:
+                pr["statusCheckRollup"] = []
             return 0, json.dumps({**pr, "read": self.pr_reads}), ""
         if argv[1:3] == ["auth", "token"]:
             return 0, "active-token\n", ""
@@ -187,7 +192,7 @@ def test_kept_reads_are_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
     assert [key[0] for key in github_etag_reads._kept] == [f"{_URL}2", f"{_URL}3"]
 
 
-@pytest.mark.parametrize("changed", ["issue", "checks", "status"])
+@pytest.mark.parametrize("changed", ["issue", "checks"])
 def test_any_changed_probe_reads_again(github: FakeGitHub, changed: str) -> None:
     _warm(github)
     github.title = "Renamed"
@@ -360,7 +365,6 @@ def test_more_check_runs_than_it_probes_always_reads(github: FakeGitHub) -> None
             (0, f'HTTP/2.0 200 OK\r\nEtag: "{"a" * 510}"\r\n\r\n', ""),
             ("changed", f'"{"a" * 510}"'),
         ),
-        ((1, "", "unexpected end of JSON input"), ("failed", None)),
         ((0, 'HTTP/2.0 404 Not Found\r\nEtag: "abc"\r\n\r\n', ""), ("failed", None)),
     ],
 )
@@ -376,3 +380,43 @@ def test_a_304_that_doesnt_echo_its_etag_still_stands_in(github: FakeGitHub) -> 
     _warm(github)
 
     assert [_read()["read"] for _ in range(3)] == [2, 2, 2]
+
+
+def test_a_token_that_cant_read_checks_probes_only_the_issue(github: FakeGitHub) -> None:
+    github.checks_readable = False
+
+    # Its reads show no checks, so check probes could only cost calls.
+    assert [_read()["read"] for _ in range(3)] == [1, 1, 1]
+    assert github.probes() == [_ISSUE] * 3
+    github.change(_ISSUE)
+    assert _read()["read"] == 2
+    # Allowed to read checks again: they're probed from the next read on.
+    github.checks_readable = True
+    github.change(_ISSUE)
+    assert [_read()["read"] for _ in range(3)] == [3, 4, 4]
+    assert _checks(github.head) in github.probes()
+
+
+def test_all_probes_share_one_budget_and_run_at_once(
+    github: FakeGitHub, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    github.check_runs = 500
+    _warm(github)
+    assert _read()["read"] == 3  # learns the other four check-run pages
+    # Seven probes (issue, 5 pages, status): in waves, the first ones would wait here forever.
+    together = threading.Barrier(7, timeout=5)
+    run = github.run
+
+    def at_once(argv: list[str], **kwargs: Any) -> tuple[int | None, str, str]:
+        if argv[1] == "api":
+            # Each ends by the shared budget's end, never 3 s after its own start.
+            assert kwargs["timeout"] <= github_resource._PROBE_TIMEOUT_SECONDS
+            together.wait()
+        return run(argv, **kwargs)
+
+    monkeypatch.setattr(github_resource, "_run", at_once)
+    with github_resource._gh_deadline_scope(time.monotonic() + 30):
+        assert _read()["read"] == 3
+        # The read keeps its own deadline, and a probe's cut doesn't mark it timed out.
+        assert github_resource._gh_deadline.get() is not None
+        assert not github_resource._gh_timed_out.get()

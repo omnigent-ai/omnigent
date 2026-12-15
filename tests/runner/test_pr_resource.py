@@ -816,3 +816,36 @@ async def test_the_runner_serves_each_github_request_under_its_etag_reads_stamp(
     await _GitHubReadBudget(route)(scope, receive, send)  # type: ignore[arg-type]
     assert seen == [on]
     assert github_etag_reads.enabled() is False
+
+
+@pytest.mark.parametrize(("method", "forgets"), [("GET", False), ("POST", True), ("DELETE", True)])
+async def test_a_github_write_through_the_runner_drops_kept_etag_reads(
+    method: str, forgets: bool
+) -> None:
+    from omnigent.runner import github_etag_reads
+    from omnigent.runner.resource_routes import _GitHubReadBudget
+
+    github_etag_reads.forget_all()
+    read = github_etag_reads.Pass((_ETAG_PR, ""), github_etag_reads.generation(), None, {}, None)
+    github_etag_reads.keep(read, {"number": 7}, "a" * 40)
+
+    async def route(_scope: object, _receive: object, _send: object) -> None:
+        return None
+
+    async def receive() -> dict[str, object]:
+        return {"type": "http.request"}
+
+    async def send(_message: object) -> None:
+        return None
+
+    scope = {
+        "type": "http",
+        "method": method,
+        "path": "/v1/sessions/s/resources/github/labels",
+        "query_string": b"github_read_budget=true&github_etag_reads=true",
+    }
+    await _GitHubReadBudget(route)(scope, receive, send)  # type: ignore[arg-type]
+    assert (not github_etag_reads._kept) is forgets
+
+
+_ETAG_PR = "https://github.com/example/app/pull/7"

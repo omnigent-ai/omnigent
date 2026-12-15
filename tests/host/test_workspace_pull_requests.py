@@ -8,6 +8,7 @@ A provider read past the scope check is a test failure unless the case allows it
 from __future__ import annotations
 
 import copy
+import json
 import socket
 from pathlib import Path
 from types import SimpleNamespace
@@ -1884,3 +1885,91 @@ async def test_the_servers_account_rights_reach_the_overview_an_account_change_a
 
     assert code is None, message
     assert owner_calls == [(function, str(tmp_path.resolve()), {**kwargs, "account_rights": True})]
+
+
+async def test_a_hosts_change_isnt_hidden_by_a_kept_etag_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """GetPullRequest → EnableAutoMerge → GetPullRequest on the host, with github_etag_reads on:
+    auto-merge moves no ETag GitHub's REST API offers, so the host's own change must show."""
+    from omnigent.runner import github_etag_reads
+
+    github_etag_reads.forget_all()
+    auto_merge: list[dict[str, Any] | None] = [None]
+    pr_reads: list[int] = []
+
+    def gh(argv: list[str], **_kwargs: Any) -> tuple[int | None, str, str]:
+        if argv[1:3] == ["pr", "view"]:
+            pr_reads.append(1)
+            pr = {
+                "number": 7,
+                "url": _PR,
+                "title": "Ship it",
+                "state": "OPEN",
+                "headRefOid": _HEAD,
+                "mergeStateStatus": "BLOCKED",
+                "statusCheckRollup": [],
+                "autoMergeRequest": auto_merge[0],
+            }
+            return 0, json.dumps(pr), ""
+        if argv[1:3] == ["auth", "token"]:
+            return 0, "active-token\n", ""
+        if argv[1] == "api" and "--include" in argv:
+            # Nothing a probe sees ever changes, as when only auto-merge does.
+            etag = '"unchanged"'
+            if f"If-None-Match: {etag}" in argv:
+                return 1, f"HTTP/1.1 304 Not Modified\r\nEtag: {etag}\r\n\r\n", "gh: HTTP 304"
+            return 0, f"HTTP/2.0 200 OK\r\nEtag: {etag}\r\n\r\n3\n", ""
+        return 1, "", "not faked"
+
+    def enable(_root: str, items: list[github_lifecycle.AutoMergeItem]) -> dict[str, Any]:
+        auto_merge[0] = {"mergeMethod": "SQUASH", "enabledBy": {"login": "o"}, "enabledAt": "now"}
+        return {"object": "test"}
+
+    monkeypatch.setattr(github_resource, "_run", gh)
+    monkeypatch.setattr(github_resource, "_known_github_host", lambda _host: True)
+    monkeypatch.setattr(github_resource, "_in_sandbox", lambda: False)
+    monkeypatch.setattr(github_lifecycle, "enable_auto_merge", enable)
+    _record(_SESSION, _PR)
+
+    def stamped(method: str, request: bytes) -> HostWorkspaceCallFrame:
+        frame = _frame(tmp_path, method, request, vouch=_VOUCHED)
+        frame.github_read_budget = frame.github_etag_reads = True
+        return frame
+
+    async def auto_merge_shown() -> object:
+        read = pb.GetPullRequestRequest(pr_url=_PR).SerializeToString()
+        messages, code, message = await _answer(stamped("GetPullRequest", read))
+        assert code is None, message
+        payload = payload_dict(pb.GetPullRequestResponse.FromString(messages[0]).payload)
+        return (payload.get("pr") or {}).get("auto_merge")
+
+    # Warm: the first read learns the head, the second the check ETags; the third is reused.
+    for _ in range(3):
+        assert await auto_merge_shown() is None
+    warm_reads = len(pr_reads)
+    assert warm_reads == 2
+    request = pb.EnableAutoMergeRequest(
+        pull_requests=[
+            pb.PullRequestAutoMerge(pr_url=_PR, merge_method="squash", expected_head_oid=_HEAD)
+        ]
+    )
+    _messages, code, message = await _answer(
+        stamped("EnableAutoMerge", request.SerializeToString())
+    )
+    assert code is None, message
+
+    # Well inside the 120 s backstop, and with every probe still answering 304.
+    shown = await auto_merge_shown()
+    assert isinstance(shown, dict) and shown.get("merge_method") == "SQUASH"
+    assert len(pr_reads) == warm_reads + 1
+
+
+def test_the_read_only_methods_are_methods_the_host_serves() -> None:
+    from omnigent.host import workspace_pull_requests
+
+    # A misspelt read would only forget too often, but a renamed one should be noticed.
+    assert (
+        workspace_pull_requests._READ_ONLY_METHODS <= workspace_pull_requests.PULL_REQUEST_METHODS
+    )
+    assert "EnableAutoMerge" not in workspace_pull_requests._READ_ONLY_METHODS
