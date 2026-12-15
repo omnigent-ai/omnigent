@@ -1552,14 +1552,14 @@ def test_a_reference_to_a_record_whose_value_is_null_follows_its_delete_rule(
         assert left["value"] == {"n": 1}
 
 
-@pytest.mark.parametrize("then", ["retried", "another-write"])
-def test_a_cascade_whose_deadline_passes_between_its_commits_is_finished_by_a_later_write(
-    spaces: Fixture, monkeypatch: pytest.MonkeyPatch, then: str
+def test_a_cascade_whose_deadline_passes_between_its_commits_is_finished_by_its_retry(
+    spaces: Fixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # The deadline passes once the parent's tombstone has committed and before the cascaded
     # item's: the delete is refused as past its deadline, though the parent is gone. Reads do not
     # finish the cascade. A retry with the same operation ID answers the committed delete and
-    # finishes it, as does the next write on the collections.
+    # finishes it. (A later write finishing a change stopped between its commits is
+    # test_a_rule_update_that_fails_after_the_change_is_finished_later.)
     import os
     from types import SimpleNamespace
 
@@ -1603,19 +1603,16 @@ def test_a_cascade_whose_deadline_passes_between_its_commits_is_finished_by_a_la
 
     assert rpc(service, app, "get", collection="parents", id="p") is None
     assert rpc(service, app, "get", collection="items", id="i")["value"] == {"parent": "p", "n": 1}
-    if then == "retried":
-        retried = rpc(
-            service,
-            app,
-            "delete",
-            collection="parents",
-            id="p",
-            if_version=parent["version"],
-            operation_id="p-del",
-        )
-        assert retried["deleted"] is True
-    else:
-        _put(service, app, "items", "j", {"n": 2}, "j")
+    retried = rpc(
+        service,
+        app,
+        "delete",
+        collection="parents",
+        id="p",
+        if_version=parent["version"],
+        operation_id="p-del",
+    )
+    assert retried["deleted"] is True
     assert rpc(service, app, "get", collection="items", id="i") is None
 
 

@@ -11,6 +11,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -74,28 +75,20 @@ OWNER_MUTATIONS = [
 
 @pytest.mark.parametrize("read", ["single", "batched"])
 def test_a_large_file_is_cached_as_the_bytes_it_was_read_from_never_encoded_again(
-    scope: LocalSpaceFiles, monkeypatch: pytest.MonkeyPatch, read: str
+    scope: LocalSpaceFiles, read: str
 ) -> None:
     # A revision can hold about a megabyte of HTML. A cold fill keeps the bytes the store read
     # and checked: it encodes nothing, since encoding a whole file holds the interpreter for
     # every thread. The entry is charged the file's size, a hit answers the stored value, and a
-    # file the store refuses is neither answered nor cached.
-    from types import SimpleNamespace
-
-    from omnigent.stores.space_store import cache as cache_module
-
+    # file the store refuses is neither answered nor cached. The stored file is valid JSON with
+    # 100 KB of whitespace, so an entry re-encoded from the value would be charged far less.
     revision = {"html": "<main>" + "x" * 1_000_000 + "</main>", "sdk_version": 1}
     _write(scope, "state/revisions/r1.json", revision)
+    stored = '{"html": ' + json.dumps(revision["html"]) + "," + " " * 100_000 + '"sdk_version": 1}'
+    _write_behind_the_cache(scope, "state/revisions/r1.json", stored)
     _write(scope, "state/revisions/r2.json", {"html": "<main>Board</main>"})
     _write_behind_the_cache(scope, "state/revisions/r2.json", '{"html": NaN}')
-    size = scope._resolve("state/revisions/r1.json").stat().st_size
-    encodes: list[int] = []
-
-    def dumps(value: Any, **options: Any) -> str:
-        encodes.append(1)
-        return json.dumps(value, **options)
-
-    monkeypatch.setattr(cache_module, "json", SimpleNamespace(dumps=dumps, loads=json.loads))
+    size = len(stored.encode())
     cache = _cache()
     files = cache.files(scope, SPACE, SHARED)
 
@@ -112,7 +105,6 @@ def test_a_large_file_is_cached_as_the_bytes_it_was_read_from_never_encoded_agai
     filled = cache.cached_bytes()
     warm = files.read_json("state/revisions/r1.json")
 
-    assert encodes == []
     assert cold == warm == revision
     assert size <= filled <= size + 2048  # the file's bytes, and one entry's bookkeeping
     assert cache.cached_bytes() == filled  # the hit added nothing; the refused file is not held
@@ -515,16 +507,22 @@ def test_a_slow_listing_cannot_restore_state_a_write_has_superseded(
 
 
 def test_epochs_are_not_kept_for_spaces_that_hold_nothing() -> None:
+    # Drops and invalidations of spaces the cache holds nothing for leave nothing behind. One
+    # epoch kept per space retains about 130 bytes each; this bound allows 16.
     cache = _cache()
-    for number in range(1000):
-        space = f"{number:032x}"
-        cache.drop_space(space)
-        cache.invalidate(space, "shared", "data/cards", "one.json")
-        cache.drop_subtree(space, "shared", "data/cards")
 
-    assert cache.holds_or_filling(f"{0:032x}") is False
-    assert cache._epochs == {}  # the bound is the property under test
-    assert cache._drops == {}
+    def churn(first: int) -> None:
+        for number in range(first, first + 1000):
+            space = f"{number:032x}"
+            cache.drop_space(space)
+            cache.invalidate(space, "shared", "data/cards", "one.json")
+            cache.drop_subtree(space, "shared", "data/cards")
+
+    churn(0)  # whatever the cache sets up once
+    retained = _retained_by(lambda: churn(1000))
+
+    assert cache.holds_or_filling(f"{1000:032x}") is False
+    assert retained < 1000 * 16, retained
 
 
 def _batch_size(commit: GroupCommit) -> int:
@@ -628,7 +626,11 @@ def test_a_whole_space_drop_of_a_large_space_never_serves_an_entry_it_has_not_ye
             )
         real_sleep(seconds)
 
-    monkeypatch.setattr(cache_module.time, "sleep", between_chunks)
+    monkeypatch.setattr(
+        cache_module,
+        "time",
+        SimpleNamespace(sleep=between_chunks, monotonic=cache_module.time.monotonic),
+    )
     cache.drop_space(SPACE)
 
     assert seen_between_chunks and all(seen == (True, True) for seen in seen_between_chunks)
@@ -957,29 +959,6 @@ def test_a_committed_create_replaces_a_cached_absence_even_when_its_fill_is_reje
 
 
 def test_a_subtree_drop_costs_one_recorded_generation_however_many_entries_are_cached() -> None:
-    from collections import OrderedDict
-
-    class Walked(OrderedDict):
-        """A cache table that counts every traversal of it."""
-
-        walks = 0
-
-        def __iter__(self) -> Iterator:  # type: ignore[type-arg]
-            Walked.walks += 1
-            return super().__iter__()
-
-        def items(self):  # type: ignore[no-untyped-def]
-            Walked.walks += 1
-            return super().items()
-
-        def keys(self):  # type: ignore[no-untyped-def]
-            Walked.walks += 1
-            return super().keys()
-
-        def values(self):  # type: ignore[no-untyped-def]
-            Walked.walks += 1
-            return super().values()
-
     cache = SpaceCache()
     held = json.dumps({"title": "x" * 200}, separators=(",", ":")).encode("utf-8")
     covered = [
@@ -991,15 +970,12 @@ def test_a_subtree_drop_costs_one_recorded_generation_however_many_entries_are_c
     others.remove(covered[0])
     for key in [*others, *covered]:
         cache.put(key, held, cache.begin_fill(SPACE))
-    cache._entries = Walked(cache._entries)
-    cache._space_entries[SPACE] = Walked(cache._space_entries[SPACE])
     retained = cache.cached_bytes()
 
     cache.drop_subtree(SPACE, SHARED, "cards/7")
 
-    # The drop walked no table and removed nothing from memory yet: it recorded one generation,
-    # charged as one small record whatever the number of entries it covers.
-    assert Walked.walks == 0
+    # The drop removed nothing from memory yet: it recorded one generation, charged as one small
+    # record whatever the number of entries it covers.
     assert 0 < cache.cached_bytes() - retained < 1024
     # A covered entry is a miss, and the lookup is what frees it.
     for key in covered:

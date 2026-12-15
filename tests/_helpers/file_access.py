@@ -21,24 +21,27 @@ def record_file_access(
     """From here on, the files opened and the directories scanned under *root*: what reached
     the filesystem there, through ``open``, ``io.open`` (which ``Path.open`` calls) or
     ``os.scandir``. *binary_reads_only* counts only binary reads, as a store reads its files;
-    *relative* reports each path relative to *root*. The caller keeps its own faults and
-    assertions; *monkeypatch* undoes the recording."""
+    *relative* reports each path relative to *root*, with ``/`` separators. Containment is
+    decided by path components, without touching the filesystem. The caller keeps its own faults
+    and assertions; *monkeypatch* undoes the recording."""
     opened: list[str] = []
     scanned: list[str] = []
     real_open, real_scandir = io.open, os.scandir
 
-    def shown(path: Any) -> str:
-        return str(Path(path).relative_to(root)) if relative else str(path)
+    def record(path: Any, into: list[str]) -> None:
+        if not isinstance(path, (str, bytes, os.PathLike)):
+            return  # a file descriptor names no path
+        candidate = Path(os.fsdecode(path))
+        if candidate.is_relative_to(root):
+            into.append(candidate.relative_to(root).as_posix() if relative else str(candidate))
 
     def recording_open(file: Any, mode: str = "r", *args: Any, **keywords: Any) -> Any:
-        wanted = not binary_reads_only or ("r" in mode and "b" in mode)
-        if wanted and str(file).startswith(str(root)):
-            opened.append(shown(file))
+        if not binary_reads_only or ("r" in mode and "b" in mode):
+            record(file, opened)
         return real_open(file, mode, *args, **keywords)
 
     def recording_scandir(path: Any = ".") -> Any:
-        if str(path).startswith(str(root)):
-            scanned.append(shown(path))
+        record(path, scanned)
         return real_scandir(path)
 
     monkeypatch.setattr(io, "open", recording_open)

@@ -596,8 +596,8 @@ SPACE_OWNER_GRACE_SECONDS = 45.0
 # How long the feature must have been on in this process before its cache is filled or served:
 # longer than the time for a flag change to reach every process.
 SPACE_OWNER_FLAG_WARMUP_SECONDS = 300.0
-# How long turning the cache off drains before any process stops serving it: at least the time a
-# flag change takes to reach every process, so no process still serves while another writes.
+# How long turning the cache off keeps fencing admitted writes, though cached serving stops when
+# the drain begins: at least the time a flag change takes to reach every process.
 SPACE_OWNER_DRAIN_SECONDS = 300.0
 # Longest a Space write, including copies and template uses, may run after admission; ownership
 # grace must exceed this deadline by the safety margin.
