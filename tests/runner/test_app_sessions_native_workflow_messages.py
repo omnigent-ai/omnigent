@@ -503,12 +503,22 @@ class _HandshakeHarnessClient(_ScriptedHarnessClient):
     harness once it drains the injection into the running turn.
     """
 
-    def __init__(self, gate: asyncio.Event, completion_gate: asyncio.Event | None = None) -> None:
-        """Initialize with gates for consumption and optional turn completion."""
+    def __init__(
+        self,
+        gate: asyncio.Event,
+        completion_gate: asyncio.Event | None = None,
+        consumed_fields: dict[str, Any] | None = None,
+    ) -> None:
+        """Initialize with gates for consumption and optional turn completion.
+
+        :param consumed_fields: Extra fields on each ``injection.consumed`` marker,
+            e.g. ``{"delivery_unconfirmed": True}``.
+        """
         super().__init__([])
         self._gate = gate
         self._consumed_ids: list[str] = []
         self._completion_gate = completion_gate
+        self._consumed_fields = consumed_fields or {}
 
     def stream(self, method: str, url: str, *, json: dict[str, Any], timeout: Any) -> Any:
         """Turn-1 stream: created → (gate) → consumed markers → completed."""
@@ -517,6 +527,7 @@ class _HandshakeHarnessClient(_ScriptedHarnessClient):
         gate = self._gate
         consumed_ids = self._consumed_ids
         completion_gate = self._completion_gate
+        consumed_fields = self._consumed_fields
 
         class _Ctx:
             status_code = 200
@@ -536,7 +547,9 @@ class _HandshakeHarnessClient(_ScriptedHarnessClient):
                 # Mirror the executor adapter: once injections are consumed
                 # into the running turn, echo each correlation id back.
                 for inj_id in list(consumed_ids):
-                    yield _sse({"type": "injection.consumed", "injection_id": inj_id})
+                    yield _sse(
+                        {"type": "injection.consumed", "injection_id": inj_id, **consumed_fields}
+                    )
                 if completion_gate is not None:
                     await completion_gate.wait()
                 yield _sse({"type": "response.completed", "response": {"id": "resp_1"}})
@@ -565,16 +578,21 @@ class _HandshakeHarnessClient(_ScriptedHarnessClient):
 def _build_handshake_app(
     gate: asyncio.Event,
     completion_gate: asyncio.Event | None = None,
+    *,
+    consumed_fields: dict[str, Any] | None = None,
+    server_client: NullServerClient | None = None,
 ) -> tuple[FastAPI, _FakeProcessManager, _HandshakeHarnessClient]:
     """Build a runner app whose harness emits the consumed-handshake.
 
     :param gate: Event that unblocks the turn-1 stream (after which the
         ``injection.consumed`` markers and ``response.completed`` flow).
     :param completion_gate: Optional hold after consumption, before completion.
+    :param consumed_fields: Extra fields on each ``injection.consumed`` marker.
+    :param server_client: Omnigent server client fake; a silent one by default.
     :returns: ``(app, process_manager, harness_client)``.
     """
     spec = AgentSpec(spec_version=1, name="t")
-    harness_client = _HandshakeHarnessClient(gate, completion_gate)
+    harness_client = _HandshakeHarnessClient(gate, completion_gate, consumed_fields)
     pm = _FakeProcessManager(harness_client)
 
     async def _resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
@@ -584,9 +602,82 @@ def _build_handshake_app(
     app = create_runner_app(
         process_manager=pm,  # type: ignore[arg-type]
         spec_resolver=_resolver,
-        server_client=NullServerClient(),  # type: ignore[arg-type]
+        server_client=server_client or NullServerClient(),  # type: ignore[arg-type]
     )
     return app, pm, harness_client
+
+
+class _RecordingServerClient(NullServerClient):
+    """Silent Omnigent server client fake that records each POST's URL and JSON body."""
+
+    def __init__(self) -> None:
+        self.posts: list[tuple[str, dict[str, Any]]] = []
+
+    async def post(self, url: str, **kwargs: Any) -> NullServerClient._Response:
+        """Record the POST, then answer it like :class:`NullServerClient`."""
+        body = kwargs.get("json")
+        if isinstance(body, dict):
+            self.posts.append((url, body))
+        return await super().post(url, **kwargs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unconfirmed", [True, False], ids=["unconfirmed", "confirmed"])
+async def test_unconfirmed_steer_leaves_a_notice_in_the_transcript(unconfirmed: bool) -> None:
+    """A steer the harness may not have taken is dropped from the buffer, so say so."""
+    gate = asyncio.Event()
+    server_client = _RecordingServerClient()
+    app, _pm, harness = _build_handshake_app(
+        gate,
+        consumed_fields={"delivery_unconfirmed": unconfirmed},
+        server_client=server_client,
+    )
+    sid = "5d0c6f0e3b6a4f1f9a2b8c7d6e5f4a3b"
+
+    def message(text: str) -> dict[str, Any]:
+        return {
+            "type": "message",
+            "role": "user",
+            "model": "test-agent",
+            "content": [{"type": "input_text", "text": text}],
+            "pending_id": "pending_" + text,
+            "harness": "openai-agents",
+        }
+
+    def notices() -> list[dict[str, Any]]:
+        return [
+            body["data"]["item_data"]
+            for url, body in server_client.posts
+            if url == f"/v1/sessions/{sid}/events"
+            and body.get("type") == "external_conversation_item"
+            and body["data"].get("item_type") == "error"
+        ]
+
+    async with _runner_client(app) as client:
+        await client.post("/v1/sessions", json={"session_id": sid, "agent_id": "a" * 32})
+        first = await client.post(f"/v1/sessions/{sid}/events", json=message("first"))
+        assert first.status_code == 202, first.text
+        await poll_until_async(lambda: sid in app.state.live_response_id, timeout_s=budget(5))
+        second = await client.post(f"/v1/sessions/{sid}/events", json=message("second"))
+        assert second.json()["status"] == "buffered"
+        gate.set()
+        await poll_until_async(
+            lambda: not app.state.active_turns and not app.state.session_message_buffers.get(sid),
+            timeout_s=budget(5),
+        )
+        if unconfirmed:
+            await poll_until_async(lambda: bool(notices()), timeout_s=budget(5))
+
+    # The steer was taken off the buffer either way, so it is never sent twice.
+    assert len(harness.patched_events) == 1
+    if not unconfirmed:
+        assert notices() == []
+        return
+    [notice] = notices()
+    assert notice["code"] == "native_steer_delivery_unconfirmed"
+    assert notice["remediation"] == (
+        "Check the native terminal for the message before sending it again."
+    )
 
 
 @pytest.mark.asyncio
