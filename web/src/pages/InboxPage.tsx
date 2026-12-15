@@ -89,7 +89,7 @@ import { HoverCard, HoverCardContent, HoverCardTrigger } from "@/components/ui/h
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { showToast } from "@/components/ui/toast";
-import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
+import { usePreventsKeyboardSubmit } from "@/hooks/usePreventsKeyboardSubmit";
 import { markCommentsSeen } from "@/hooks/useSeenComments";
 import { useSidebarData } from "@/hooks/useSidebarData";
 import {
@@ -309,8 +309,7 @@ export function InboxPage() {
   // ⌘K's Reply asks this session's reply field for focus once its card is expanded.
   const [replyFocus, setReplyFocus] = useState<{ sessionId: string; request: number } | null>(null);
   const [submitWithModEnter] = useState(readSubmitWithModEnter);
-  const isMobileViewport = useIsMobileViewport();
-  const preventsKeyboardSubmit = isMobileViewport;
+  const preventsKeyboardSubmit = usePreventsKeyboardSubmit();
 
   const { hasNextPage, isFetchingNextPage, fetchNextPage } = conversationsQuery;
   // One snapshot fetch per session that reports pending prompts (see `usePendingApprovalItems`);

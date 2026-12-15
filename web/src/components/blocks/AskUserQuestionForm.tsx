@@ -15,6 +15,7 @@ import { CompactShortcutKeys } from "@/components/ui/kbd";
 import { useRequestedComposerEngine } from "@/components/composer/engine/composerEnginePolicy";
 import { useComposerEngineHandoff } from "@/components/composer/engine/useComposerEngineHandoff";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
+import { usePreventsKeyboardSubmit } from "@/hooks/usePreventsKeyboardSubmit";
 import type { ClaudeQuestion } from "@/lib/askUserQuestion";
 import {
   type AskUserQuestionDraft,
@@ -160,8 +161,8 @@ export function AskUserQuestionForm({
   const engine = useComposerEngineHandoff(useRequestedComposerEngine(), rootRef, {
     draftKey: elicitationId,
   });
-  // The mobile layout keeps Enter as the newline key, as the composer does.
-  const preventsKeyboardSubmit = isMobileViewport;
+  // Touch devices keep Enter as the newline key, as the composer does.
+  const preventsKeyboardSubmit = usePreventsKeyboardSubmit();
   const showKeyHints = !preventsKeyboardSubmit;
   // The window listener is registered once and calls the latest handler through this ref.
   const handleKeyRef = useRef<(event: KeyboardEvent) => void>(() => {});
