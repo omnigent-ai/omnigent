@@ -53,8 +53,8 @@ from omnigent.factory.identity_store import (
 )
 from omnigent.factory.project_settings import (
     SqlAlchemyFactorySettingsStore,
+    factory_enabled,
     factory_settings,
-    factory_turned_on,
 )
 from omnigent.factory.role_launch import role_requires_approval
 from omnigent.factory.seen import SqlAlchemyFactorySeenStore
@@ -103,7 +103,6 @@ if TYPE_CHECKING:
     from omnigent.stores.comment_store import CommentStore
     from omnigent.stores.conversation_store import ConversationStore
     from omnigent.stores.file_store import FileStore
-    from omnigent.stores.scheduled_task_store import ScheduledTaskStore
 
 _logger = logging.getLogger(__name__)
 
@@ -324,6 +323,8 @@ class FactoryRuntime:
         self._owner_handoffs_enabled = owner_handoffs_enabled or (lambda: False)
         self._session_ids = session_ids or (lambda: UUID_SESSION_IDS)
         self.slack_manager_tasks: Callable[[], Any] = lambda: None
+        # Whether a running persistent scheduler purges deleted tasks' history.
+        self.slack_manager_history_purged: Callable[[], bool] = lambda: False
         self.slack_manager_permissions: Any = None
         self.slack_manager_executor = DedicatedExecutor(
             max_workers=4, thread_name_prefix="factory-slack-manager"
@@ -335,15 +336,22 @@ class FactoryRuntime:
         self.slack_manager_create_session: (
             Callable[[ScheduledTask, dict[str, str]], PreparedManagerSession] | None
         ) = None
+        # Terminates the sandbox under a watcher's own automation host; refuses any other host.
+        self.slack_manager_teardown: Callable[[ScheduledTask], None] | None = None
         self.slack_manager_session_problem: (
             Callable[[ScheduledTask, Conversation], tuple[str, str] | None] | None
         ) = None
         self.slack_manager_mutation_problem: (
             Callable[[ScheduledTask, tuple[str, str], str], str | None] | None
         ) = None
-        self.slack_manager_preflight: (
-            Callable[[ScheduledTaskStore, ScheduledTask, tuple[str, str]], str | None] | None
-        ) = None
+        self.slack_manager_preflight: Callable[..., str | None] | None = None
+        # Reads a watcher's first-start marker on its link, or updates it while it holds.
+        self.slack_manager_first_start: Callable[..., bool] | None = None
+        # Stops naming a replaced manager's checkpoint once its replacement's prompt went in.
+        self.slack_manager_clear_checkpoint: Callable[[tuple[str, str], str], None] | None = None
+        self.slack_reply_instructions: Callable[[Conversation, str, bool], str | None] | None = (
+            None
+        )
         self.agent_store = agent_store
         self.agent_cache = agent_cache
         self.artifact_store = artifact_store
@@ -604,8 +612,8 @@ class FactoryRuntime:
         """Whether Factory is enabled for the owner and project, with a Lead witness."""
         return (
             self._enabled_for(project.user_id)
-            and factory_settings(project.config).get("enabled") is True
-            and factory_turned_on(self.settings.snapshot(project))
+            and factory_enabled(project.config)
+            and self.settings.lead_exists(project.id)
         )
 
     def session_active(self, conversation: Conversation, owner_id: str | None) -> bool:
@@ -654,8 +662,10 @@ class FactoryRuntime:
             if entry is not None:
                 self._gate_cache.move_to_end(key)
         if entry is None or self._monotonic() - entry[2] >= BETA_GATE_TTL_SECONDS:
-            project = self.project(scope_id)
+            project = self.project(scope_id, refresh_gate=False)
             active = project is not None and self.project_active(project)
+            # Records this check, so the Lead witness is queried once per read.
+            self._note_gate(scope_id, project, turned_on=active)
         else:
             owner_id, turned_on, _ = entry
             active = turned_on and self._enabled_for(owner_id)
@@ -663,11 +673,16 @@ class FactoryRuntime:
 
     def _remember(self, project_id: str, project: Project | None) -> None:
         """Note for the beta gate what a read found; ``None`` closes it until the next read."""
+        if parse_id(project_id) is not None:
+            turned_on = project is not None and self.project_active(project)
+            self._note_gate(project_id, project, turned_on=turned_on)
+
+    def _note_gate(self, project_id: str, project: Project | None, *, turned_on: bool) -> None:
+        """Cache a gate check of *project*, as read for *project_id*."""
         parsed = parse_id(project_id)
         if parsed is None:
             return
         owner_id = project.user_id if project is not None else None
-        turned_on = project is not None and self.project_active(project)
         key = (current_workspace_id(), parsed)
         with self._lock:
             self._gate_cache[key] = (owner_id, turned_on, self._monotonic())
@@ -758,7 +773,7 @@ class FactoryRuntime:
             )
             reading = params["name"] == "project_board_read"
             if reading:
-                require_reader(own, project)
+                await asyncio.to_thread(require_reader, own, project)
             if not reading:
                 from omnigent.factory.intake import authorize_person
 
@@ -1172,7 +1187,17 @@ class FactoryRuntime:
             ):
                 break
             if PROJECT_IDENTITY_PENDING_LABEL_KEY not in session.labels:
-                return session
+                # A delete committed between the row and label reads leaves the row without
+                # labels, so a missing pending label is trusted only once a re-read agrees.
+                session = await asyncio.to_thread(self._sessions.get_conversation, session_id)
+                if (
+                    session is None
+                    or session.archived
+                    or is_session_closed(session.labels, session.title)
+                ):
+                    break
+                if PROJECT_IDENTITY_PENDING_LABEL_KEY not in session.labels:
+                    return session
             if asyncio.get_running_loop().time() >= deadline:
                 break
             await asyncio.sleep(0.05)
@@ -1345,6 +1370,7 @@ class FactoryRuntime:
             managed=managed,
             identity=identity,
             check_live=check_live,
+            project_checked=True,
         )
         if agent is not None:
             require_agent_keeps_approval(self, agent, identity.name if identity else "This role")
@@ -1361,6 +1387,7 @@ class FactoryRuntime:
         managed: bool = False,
         identity: ProjectIdentity | None = None,
         check_live: bool = True,
+        project_checked: bool = False,
     ) -> tuple[IdentityStart, Agent | None]:
         """Return the identity's create fields and agent without loading the agent artifact.
 
@@ -1386,7 +1413,7 @@ class FactoryRuntime:
             caller may not make; :class:`IdentitySessionLive` (``CONFLICT``) when the
             identity is already working; ``NOT_FOUND`` without the identity.
         """
-        if not self.project_active(project):
+        if not project_checked and not self.project_active(project):
             raise OmnigentError(
                 "This project hasn't turned Factory on", code=ErrorCode.INVALID_INPUT
             )

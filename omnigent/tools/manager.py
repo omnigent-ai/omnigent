@@ -54,6 +54,7 @@ from omnigent.tools.builtins import (
     SysSessionUpdateTool,
     SysTimerCancelTool,
     SysTimerSetTool,
+    SysTriggerSubscriptionUpdateTool,
     SysUserInboxListTool,
     SysUserInboxPostTool,
     UpdateCommentTool,
@@ -241,6 +242,7 @@ class ToolManager:
             SysScheduledTaskUpdateTool(),
             SysScheduledTaskDeleteTool(),
             SysReminderSetTool(),
+            SysTriggerSubscriptionUpdateTool(),
         ):
             self._tools[tool.name()] = tool
 
@@ -671,13 +673,24 @@ class ToolManager:
         ``/v1/sessions/{id}/resources/files`` routes, and uploads only read
         files inside the session workspace.
         """
-        if not self._spec.tool_groups.files:
+        from omnigent.mcp_selection import FACTORY_MCP_SERVICE
+
+        factory = any(
+            server.name == FACTORY_MCP_SERVICE and server.transport == "registry"
+            for server in self._spec.mcp_servers
+        )
+        if not self._spec.tool_groups.files and not factory:
             return
         from omnigent.tools.builtins.download_file import DownloadFileTool
         from omnigent.tools.builtins.list_files import ListFilesTool
         from omnigent.tools.builtins.upload_file import UploadFileTool
 
-        for tool in (UploadFileTool(), ListFilesTool(), DownloadFileTool()):
+        self._tools[UploadFileTool.name()] = UploadFileTool(
+            factory=factory, factory_only=not self._spec.tool_groups.files
+        )
+        if not self._spec.tool_groups.files:
+            return
+        for tool in (ListFilesTool(), DownloadFileTool()):
             self._tools[tool.name()] = tool
 
     def _register_browser_tools(self) -> None:

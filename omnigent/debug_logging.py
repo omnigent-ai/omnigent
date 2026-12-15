@@ -30,20 +30,20 @@ import threading
 import time
 import traceback
 import urllib.parse
-import uuid
 from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import httpx
 
 from omnigent.errors import ErrorPhase, OmnigentError, classify_exception
 from omnigent.process_logging import redact_log_text
 from omnigent.runner.identity import RUNNER_ID_ENV_VAR
+from omnigent.util.uuid import nonsecret_uuid4_hex
 from omnigent.version import VERSION
 
 CAPTURED_STACK_TRACE_FIELD = "captured_stack_trace"
@@ -629,7 +629,13 @@ def _stack_trace(record: logging.LogRecord) -> str | None:
     return record.exc_text or getattr(record, CAPTURED_STACK_TRACE_FIELD, None)
 
 
-def _attributes(record: logging.LogRecord, source: str) -> dict[str, str]:
+class _Unredacted(str):
+    """Text captured on the thread that logged, which the sender thread still has to redact."""
+
+
+def _attributes(
+    record: logging.LogRecord, source: str, redact: Callable[[str], str] = redact_log_text
+) -> dict[str, str]:
     raw = getattr(record, "attributes", None)
     combined = {**(_log_attributes_var.get() or {}), **(raw if isinstance(raw, dict) else {})}
     attrs: dict[str, str] = {}
@@ -637,7 +643,7 @@ def _attributes(record: logging.LogRecord, source: str) -> dict[str, str]:
         # The target column is MAP<STRING,STRING>; coerce values, redact them,
         # and drop nulls. Event attributes share the same privacy boundary as
         # messages.
-        attrs = {str(k): redact_log_text(str(v)) for k, v in combined.items() if v is not None}
+        attrs = {str(k): redact(str(v)) for k, v in combined.items() if v is not None}
     for key, value in (
         ("request_id", getattr(record, "request_id", None) or _request_id_var.get()),
         (
@@ -648,7 +654,7 @@ def _attributes(record: logging.LogRecord, source: str) -> dict[str, str]:
         ),
     ):
         if value:
-            attrs.setdefault(key, redact_log_text(str(value)))
+            attrs.setdefault(key, redact(str(value)))
     _stamp_error_dimensions(attrs, record)
     return attrs
 
@@ -723,8 +729,16 @@ def record_to_row(record: logging.LogRecord, source: str) -> dict[str, object]:
     :func:`_process_identity`. ``app_name`` has no per-request source, so it is
     null on the managed service.
     """
+    return _redact_row(_capture_row(record, source))
+
+
+def _capture_row(record: logging.LogRecord, source: str) -> dict[str, object]:
+    """Build a row on the thread that logged, leaving redaction to :func:`_redact_row`.
+
+    Reads what only that thread has: the formatted message, the active scopes
+    and the exception. The row's text is not safe to send yet.
+    """
     workspace_id, app_name = _process_identity()
-    stack_trace = _stack_trace(record)
     return {
         "session_id": (
             getattr(record, "session_id", None)
@@ -735,19 +749,32 @@ def record_to_row(record: logging.LogRecord, source: str) -> dict[str, object]:
         "source": source,
         "event_name": getattr(record, "event_name", None),
         "level": record.levelname,
-        "message": redact_log_text(record.getMessage()),
+        "message": record.getMessage(),
         "client_time": int(record.created * 1_000_000),
         "hostname": _HOSTNAME,
         "logger_name": record.name,
         "func_name": record.funcName,
         "app_version": VERSION,
-        "stack_trace": redact_log_text(stack_trace) if stack_trace is not None else None,
-        "attributes": _attributes(record, source),
-        "log_id": uuid.uuid4().hex,
+        "stack_trace": _stack_trace(record),
+        "attributes": _attributes(record, source, redact=_Unredacted),
+        "log_id": nonsecret_uuid4_hex(),
         "user_id": getattr(record, "user_id", None) or current_user_id(),
         "workspace_id": _clean(getattr(record, "workspace_id", None)) or workspace_id,
         "app_name": _clean(getattr(record, "app_name", None)) or app_name,
     }
+
+
+def _redact_row(row: dict[str, object]) -> dict[str, object]:
+    """Redact a captured row's text in place and return it, ready to send."""
+    row["message"] = redact_log_text(cast("str", row["message"]))
+    if row["stack_trace"] is not None:
+        row["stack_trace"] = redact_log_text(cast("str", row["stack_trace"]))
+    # The error dimensions the handler stamped itself are plain strings and stay as they are.
+    row["attributes"] = {
+        key: str(redact_log_text(value)) if isinstance(value, _Unredacted) else value
+        for key, value in cast("dict[str, str]", row["attributes"]).items()
+    }
+    return row
 
 
 def _parse_credential_output(output: str) -> tuple[str | None, str]:
@@ -952,6 +979,7 @@ class _TokenSource:
 DebugLogRow = dict[str, object]
 DebugLogSend = Callable[[list[DebugLogRow]], None]
 
+
 # Queued by DebugLogHandler.close() to wake its worker; never sent.
 _CLOSE_WAKEUP: DebugLogRow = {}
 
@@ -992,7 +1020,7 @@ class DebugLogHandler(logging.Handler):
     def __init__(self, source: str, send: DebugLogSend) -> None:
         super().__init__()
         self._source = source
-        self._send = send
+        self._send = self._redacting(send)
         self._closed = False
         self._terminal = False
         self._start_worker()
@@ -1045,7 +1073,8 @@ class DebugLogHandler(logging.Handler):
                 except Exception:  # noqa: BLE001 — never break logging over the sink
                     return
             try:
-                row = record_to_row(record, self._source)
+                # Redaction is most of a row's cost; the sender thread does it.
+                row = _capture_row(record, self._source)
             except Exception:  # noqa: BLE001 — a logging handler must never raise into the app
                 return
             try:
@@ -1099,6 +1128,28 @@ class DebugLogHandler(logging.Handler):
     _FLUSH_WAIT = _FLUSH_INTERVAL_S
     # Set per worker by close(); None outside the shutdown drain.
     _drain_deadline: float | None = None
+
+    def _redacting(self, send: DebugLogSend) -> DebugLogSend:
+        """Wrap *send* so the sender thread redacts each collected row before sending it.
+
+        A row that can't be redacted is dropped and reported, never sent. A batch
+        that loses every row still reaches a sender that holds rows for a retry,
+        as an empty batch, the way an idle tick does.
+        """
+
+        def send_redacted(batch: list[DebugLogRow]) -> None:
+            redacted: list[DebugLogRow] = []
+            for row in batch:
+                # One bad row must not cost the rest of the batch.
+                with contextlib.suppress(Exception):
+                    redacted.append(_redact_row(row))
+            dropped = len(batch) - len(redacted)
+            if dropped:
+                _diag("redact_error", "dropped %d row(s) that could not be redacted", dropped)
+            if redacted or not batch or self._has_held_rows():
+                send(redacted)
+
+        return send_redacted
 
     def _has_held_rows(self) -> bool:
         """Whether ``send`` holds rows from an earlier batch for a retry.

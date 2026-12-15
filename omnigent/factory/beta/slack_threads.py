@@ -35,6 +35,7 @@ class SlackThread:
     binding_id: str
     channel_id: str
     thread_ts: str
+    reply_as_bot: bool = True
 
 
 def _invalid() -> OmnigentError:
@@ -89,7 +90,12 @@ def resolve_thread(factory: FactoryRuntime, project: Project, value: str) -> Sla
         or binding.payload.get("channel_id") != channel_id
     ):
         raise _invalid()
-    return SlackThread(binding_id, binding.payload["channel_id"], thread_ts)
+    return SlackThread(
+        binding_id,
+        binding.payload["channel_id"],
+        thread_ts,
+        bool(binding.payload.get("reply_as_bot", True)),
+    )
 
 
 class ReplySlot(BaseModel):
@@ -133,6 +139,14 @@ def slot_tool(call: BetaToolCall) -> str:
         raise OmnigentError("Ticket not found", code=ErrorCode.NOT_FOUND)
     value = next((label["value"] for label in ticket.labels if label["key"] == THREAD_LABEL), "")
     destination = resolve_thread(call.runtime, call.project, value)
+    # Before reserving, so a failing hook can't strand the reservation for this text.
+    instructions = (
+        call.runtime.slack_reply_instructions(
+            call.conversation, destination.channel_id, destination.reply_as_bot
+        )
+        if call.runtime.slack_reply_instructions is not None
+        else None
+    )
     digest = hashlib.sha256(body.text.encode()).hexdigest()
     reservation = hashlib.sha256(
         json.dumps([destination.channel_id, destination.thread_ts, digest]).encode()
@@ -154,13 +168,14 @@ def slot_tool(call: BetaToolCall) -> str:
         )
     if result.status != "reserved":
         raise BetaStoreError("Duplicate Slack reply or previously attempted post; do not post")
-    return json.dumps(
-        {
-            "channel_id": destination.channel_id,
-            "thread_ts": destination.thread_ts,
-            "reservation": reservation,
-        }
-    )
+    output = {
+        "channel_id": destination.channel_id,
+        "thread_ts": destination.thread_ts,
+        "reservation": reservation,
+    }
+    if instructions:
+        output["reply_instructions"] = instructions
+    return json.dumps(output)
 
 
 def record_tool(call: BetaToolCall) -> str:

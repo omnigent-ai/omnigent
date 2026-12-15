@@ -22,11 +22,22 @@ from __future__ import annotations
 
 import bisect
 import contextlib
+import hashlib
+import json
 import re
 from abc import ABC, abstractmethod
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any
+
+# One bounded cleanup step per serving request: the route wrapper installs a
+# mutable box here before running the handler, and the store's piggyback
+# checks and sets it. Absent (outside a route), each outermost lock scope
+# keeps its own step.
+request_cleanup_state: ContextVar[dict | None] = ContextVar(
+    "omnigent_space_request_cleanup", default=None
+)
 
 __all__ = [
     "MAX_FILE_BYTES",
@@ -34,6 +45,8 @@ __all__ = [
     "MAX_SPACE_NAME_CHARS",
     "OWNS_ANY_PAGES",
     "SPACE_ID_PATTERN",
+    "BatchResult",
+    "Busy",
     "CapacityExceeded",
     "Conflict",
     "CorruptData",
@@ -91,6 +104,21 @@ class Conflict(StoreError):
         self.current_version = current_version
 
 
+class Busy(StoreError):
+    """A coordination lock was held by another writer; retry the request.
+
+    Distinct from :class:`Conflict`: the one store operation that answered busy
+    neither happened nor collided, so no caller may read it as an existing
+    file. Earlier operations of the same request may have committed.
+    """
+
+    code = "BUSY"
+
+    def __init__(self, message: str = "The space files are busy; try again") -> None:
+        super().__init__(message)
+        self.reason = "busy"
+
+
 class InvalidInput(StoreError):
     """The request is malformed, out of bounds, or names another scope.
 
@@ -129,6 +157,96 @@ class CorruptData(StoreError):
         super().__init__(message)
         self.collection = collection
         self.doc_id = doc_id
+
+
+def _user_key(user_id: str, registration: str | None = None) -> str:
+    """A user's directory key: a stable hash no file name has to be quoted for.
+
+    A JSON array keeps the parts apart whatever characters a user ID holds.
+    """
+    parts = [user_id] if registration is None else [user_id, registration]
+    material = json.dumps(parts, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()[:32]
+
+
+def _reject_nonfinite(value: str) -> None:
+    raise ValueError(f"Non-finite JSON number {value}")
+
+
+def _encode(value: dict) -> bytes:
+    """Encode one file's JSON object compactly, refusing values a file can't hold."""
+    try:
+        raw = json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise InvalidInput("Expected a finite JSON object") from exc
+    encoded = raw.encode("utf-8")
+    if len(encoded) > MAX_FILE_BYTES:
+        raise CapacityExceeded("Space file exceeds its size limit")
+    return encoded
+
+
+def _decode_stored_json(raw: bytes) -> dict:
+    """Decode one stored file's bytes, failing closed on anything but an object."""
+    if len(raw) > MAX_FILE_BYTES:
+        raise CorruptData("Space file exceeds its size limit")
+    try:
+        value = json.loads(raw, parse_constant=_reject_nonfinite)
+    except (ValueError, UnicodeDecodeError, RecursionError) as exc:
+        raise CorruptData("Space file is not valid JSON") from exc
+    if not isinstance(value, dict):
+        raise CorruptData("Space file must hold a JSON object")
+    return value
+
+
+# The shape of a space's metadata file; every store keeps the same one, so tools
+# built on one store read another's spaces.
+_METADATA_KIND = "omnigent.space.v1"
+_METADATA_FILE = "space.json"
+_OWNER_SEGMENT = re.compile(r"s[0-9]{8}")
+
+
+def _space_metadata(space: Space, segment: str) -> dict:
+    """One space's metadata file content, naming the owner segment holding its marker."""
+    return {
+        "kind": _METADATA_KIND,
+        "id": space.id,
+        "owner_id": space.owner_id,
+        "name": space.name,
+        "created_at": space.created_at,
+        "owner_segment": segment,
+        "owner_registration": space.owner_registration,
+    }
+
+
+def _space_record_from_metadata(space_id: str, value: dict) -> tuple[Space, str] | None:
+    """The space and its owner segment from a metadata file's JSON object.
+
+    :raises CorruptData: When the object is not this store's metadata shape.
+    """
+    owner, name = value.get("owner_id"), value.get("name")
+    created_at = value.get("created_at")
+    segment, registration = value.get("owner_segment"), value.get("owner_registration")
+    if (
+        value.get("kind") != _METADATA_KIND
+        or value.get("id") != space_id
+        or not isinstance(owner, str)
+        or not isinstance(name, str)
+        or not isinstance(created_at, int | float)
+        or not isinstance(segment, str)
+        or _OWNER_SEGMENT.fullmatch(segment) is None
+        or not (registration is None or isinstance(registration, str))
+    ):
+        raise CorruptData("Invalid space metadata")
+    return (
+        Space(
+            id=space_id,
+            owner_id=owner,
+            name=name,
+            created_at=float(created_at),
+            owner_registration=registration,
+        ),
+        segment,
+    )
 
 
 def validate_relative_path(path: str) -> tuple[str, ...]:
@@ -171,6 +289,19 @@ class Space:
     owner_registration: str | None = None
 
 
+@dataclass(frozen=True)
+class BatchResult:
+    """One path's outcome from a batched read: its value, or the error it raised.
+
+    A batch hook reports per-path outcomes instead of raising, so its caller can
+    consume them in its own order. ``error`` is the exception the one-at-a-time
+    read of that path would have raised; re-raising it reproduces that read.
+    """
+
+    value: Any = None
+    error: Exception | None = None
+
+
 class SpaceFiles(ABC):
     """Create-only JSON files in one scope (a space's, or one user's shelf).
 
@@ -182,6 +313,11 @@ class SpaceFiles(ABC):
 
     #: Whether :meth:`delete_tree` is implemented.
     supports_delete: bool = False
+    #: Whether the batch hooks (:meth:`read_json_batch`, :meth:`list_paths_batch`)
+    #: answer several paths more cheaply than reading them one at a time. A store
+    #: whose reads are remote calls sets this; the document store's bulk list read
+    #: then reads ahead through the hooks, and otherwise reads as it always has.
+    batches_reads: bool = False
 
     def delete_tree(self, path: str) -> None:
         """Delete a file, or a directory with everything under it; nothing if it is missing.
@@ -244,6 +380,38 @@ class SpaceFiles(ABC):
         page = names[start : start + limit]
         return page, start + limit < len(names)
 
+    def read_json_batch(self, paths: Sequence[str]) -> list[BatchResult]:
+        """Read several JSON objects, one :class:`BatchResult` per path, in *paths* order.
+
+        Only the document store's list read uses this (``data.v1.list``); a store
+        that can answer many reads together overrides it, and one that cannot
+        leaves it: the default reads each path with :meth:`read_json` one at a
+        time and captures its outcome, so every path's checks and errors are
+        exactly the one-at-a-time read's.
+        """
+        results: list[BatchResult] = []
+        for path in paths:
+            try:
+                results.append(BatchResult(value=self.read_json(path)))
+            except Exception as error:  # noqa: BLE001 - reported per path
+                results.append(BatchResult(error=error))
+        return results
+
+    def list_paths_batch(self, paths: Sequence[str]) -> list[BatchResult]:
+        """List several directories, one :class:`BatchResult` per path, in *paths* order.
+
+        Each value is what :meth:`list_paths` returns for its path: the directory's
+        sorted child names. As with :meth:`read_json_batch`, only the document
+        store's list read uses this, and the default reads them one at a time.
+        """
+        results: list[BatchResult] = []
+        for path in paths:
+            try:
+                results.append(BatchResult(value=self.list_paths(path)))
+            except Exception as error:  # noqa: BLE001 - reported per path
+                results.append(BatchResult(error=error))
+        return results
+
     @abstractmethod
     def mkdirs(self, path: str) -> None:
         """Create a directory and its missing ancestors within the scope; idempotent.
@@ -262,6 +430,7 @@ class PrefixedFiles(SpaceFiles):
         self._inner = inner
         self._prefix = prefix
         self.supports_delete = inner.supports_delete
+        self.batches_reads = inner.batches_reads
 
     def _path(self, path: str) -> str:
         validate_relative_path(path)
@@ -287,6 +456,30 @@ class PrefixedFiles(SpaceFiles):
 
     def list_page(self, path: str, *, after: str | None, limit: int) -> tuple[list[str], bool]:
         return self._inner.list_page(self._path(path), after=after, limit=limit)
+
+    def read_json_batch(self, paths: Sequence[str]) -> list[BatchResult]:
+        return self._batch(paths, self._inner.read_json_batch)
+
+    def list_paths_batch(self, paths: Sequence[str]) -> list[BatchResult]:
+        return self._batch(paths, self._inner.list_paths_batch)
+
+    def _batch(
+        self, paths: Sequence[str], forward: Callable[[Sequence[str]], list[BatchResult]]
+    ) -> list[BatchResult]:
+        # A path outside the scope is refused per path, exactly as reading it alone
+        # is, so a batch's every outcome answers one path.
+        results: list[BatchResult | None] = [None] * len(paths)
+        forwarded: list[tuple[int, str]] = []
+        for index, path in enumerate(paths):
+            try:
+                forwarded.append((index, self._path(path)))
+            except Exception as error:  # noqa: BLE001 - reported per path
+                results[index] = BatchResult(error=error)
+        if forwarded:
+            batched = forward([prefixed for _, prefixed in forwarded])
+            for (index, _), result in zip(forwarded, batched, strict=True):
+                results[index] = result
+        return [result if result is not None else BatchResult() for result in results]
 
     def mkdirs(self, path: str) -> None:
         self._inner.mkdirs(self._path(path))
@@ -448,3 +641,9 @@ class SpaceStore(ABC):
     @abstractmethod
     def delete_user_files(self, user_id: str, *, owner_registration: str | None = None) -> None:
         """Delete every file in one user's scope, as when their account is deleted."""
+
+    def close(self) -> None:  # noqa: B027 — optional hook; the default opens nothing
+        """Release what the store opened, such as pools or worker threads, at shutdown.
+
+        The default opens nothing, so there is nothing to release.
+        """

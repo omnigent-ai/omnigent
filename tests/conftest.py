@@ -400,6 +400,9 @@ def _forget_gh_accounts_if_loaded() -> None:
     github_resource = sys.modules.get("omnigent.runner.github_resource")
     if github_resource is not None:
         github_resource._forget_gh_accounts()
+    pr_resource = sys.modules.get("omnigent.runner.pr_resource")
+    if pr_resource is not None:
+        pr_resource.forget_read_budget()
 
 
 @pytest.fixture(autouse=True)

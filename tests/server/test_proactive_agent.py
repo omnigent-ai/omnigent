@@ -362,6 +362,9 @@ async def test_users_cannot_move_a_task_onto_the_proactive_agent(
 # Bodies that pass validation, so these routes reach their task lookup.
 _PROBE_BODIES: dict[tuple[str, str], dict[str, Any]] = {
     ("PATCH", "/v1/scheduled-tasks/{scheduled_task_id}"): {"name": "renamed"},
+    ("PATCH", "/v1/scheduled-tasks/{scheduled_task_id}/trigger-subscription"): {
+        "mute_session_ids": ["a" * 32]
+    },
     ("PUT", "/v1/scheduled-tasks/{scheduled_task_id}/permissions"): {
         "user_id": "someone@example.com",
         "level": 1,

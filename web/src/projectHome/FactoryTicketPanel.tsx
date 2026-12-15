@@ -9,6 +9,7 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  type ComponentProps,
   type FormEvent,
   type KeyboardEvent,
   type RefObject,
@@ -62,7 +63,9 @@ import {
   type TicketEdit,
   type ProjectIdentity,
 } from "@/lib/factoryApi";
+import { isSupersededWrite } from "@/lib/supersededWrite";
 import { activeStages, endStages, isEndStage } from "@/lib/factoryStages";
+import { isLastingRefusal } from "@/lib/queryRetry";
 import { ApiError } from "@/lib/sessionsApi";
 import { factoryUpdatesSocket } from "@/lib/sessionUpdatesSocket";
 import { useSearchParams } from "@/lib/routing";
@@ -92,7 +95,11 @@ import {
   FactoryTicketDescription,
   type TicketEditField,
 } from "./FactoryTicketInlineEditor";
-import { FactoryTicketPullRequests, refreshTicketPullRequests } from "./FactoryTicketPullRequests";
+import {
+  FactoryTicketPullRequests,
+  refreshTicketPullRequests,
+  useLoadedTicketPullRequests,
+} from "./FactoryTicketPullRequests";
 import { FactoryTicketRoles, useFactoryIdentities, useSessionReadable } from "./FactoryTicketRoles";
 import {
   clearSentFactoryDrafts,
@@ -107,6 +114,8 @@ import { factoryTicketQuery } from "./factoryTicketQuery";
 
 import { FactoryTicketOwner } from "./FactoryTicketOwner";
 import { FactoryTicketMediaEditor, useFactoryTicketMedia } from "./FactoryTicketMediaEditor";
+import { TicketFileLevel } from "./FactoryTicketFileLink";
+import { LEVEL_EDIT, LEVEL_READ } from "@/lib/permissionsApi";
 
 import { ticketMediaEditorText, replaceTicketMediaText } from "./factoryTicketMediaFormat";
 import { FactoryTicketNumberCopy, factoryTicketNumberWithFallback } from "./FactoryTicketNumber";
@@ -126,7 +135,16 @@ interface TicketPanelLayoutProps {
   onClose: () => void;
 }
 
-export function FactoryTicketPanel({
+export function FactoryTicketPanel(props: ComponentProps<typeof FactoryTicketPanelBody>) {
+  const level = props.permissionLevel ?? (props.canEdit ? LEVEL_EDIT : LEVEL_READ);
+  return (
+    <TicketFileLevel.Provider value={level}>
+      <FactoryTicketPanelBody {...props} />
+    </TicketFileLevel.Provider>
+  );
+}
+
+function FactoryTicketPanelBody({
   projectId,
   ticketId,
   stages,
@@ -198,6 +216,7 @@ export function FactoryTicketPanel({
   const viewerId = useViewerId();
   const identities = useFactoryIdentities(projectId);
   const loadedEvents = useLoadedTicketEvents(projectId, ticketId);
+  const linkedPullRequests = useLoadedTicketPullRequests(projectId, ticketId);
   const [scrollRequest, setScrollRequest] = useState<{ position: number; count: number } | null>(
     null,
   );
@@ -289,8 +308,7 @@ export function FactoryTicketPanel({
     "description",
     updateDescriptionMedia,
   );
-  const accessLost =
-    ticketQuery.error instanceof ApiError && [401, 403, 404].includes(ticketQuery.error.status);
+  const accessLost = isLastingRefusal(ticketQuery.error);
   useEffect(() => {
     if (accessLost) setEditing(false);
   }, [accessLost, setEditing]);
@@ -475,8 +493,14 @@ export function FactoryTicketPanel({
                 Labels
               </dt>
               <dd data-testid="factory-ticket-labels" className="flex min-w-0 items-start gap-1">
-                <TicketLabelChips labels={rowLabels} ask={ticket.ask} viewerId={viewerId} />
-                {canEdit && <TicketLabelEditor labels={ticket.labels} write={labelWrite} />}
+                <TicketLabelChips
+                  labels={rowLabels}
+                  ask={ticket.ask}
+                  viewerId={viewerId}
+                  fullTextTooltips
+                >
+                  {canEdit && <TicketLabelEditor labels={ticket.labels} write={labelWrite} />}
+                </TicketLabelChips>
               </dd>
             </div>
           )}
@@ -561,6 +585,7 @@ export function FactoryTicketPanel({
             {ticket.ask && (
               <FactoryTicketDecision
                 ask={ticket.ask}
+                linkedPullRequests={linkedPullRequests}
                 viewerId={viewerId}
                 identities={identities.data}
                 canAnswer={canEdit}
@@ -681,7 +706,9 @@ export function FactoryTicketPanel({
               fallbackSessionId={leadSessionId}
             />
           )}
-          {changeStage.isError && <WriteError error={changeStage.error} />}
+          {changeStage.isError && !isSupersededWrite(changeStage.error) && (
+            <WriteError error={changeStage.error} />
+          )}
           {!twoColumns && <div ref={placeAttachments} className="w-full has-[>div:empty]:hidden" />}
           <TicketActivity
             projectId={projectId}

@@ -25,13 +25,17 @@ import urllib.parse
 import uuid
 from collections.abc import Awaitable, Callable, Coroutine, Mapping, MutableMapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
+from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, TypeGuard
 
 from omnigent.util.claude_launch_args import (
     claude_legacy_launch_prompt,
     without_claude_session_id_arg,
 )
-from omnigent.util.http_retry import jittered_retry_delay
+from omnigent.util.http_retry import (
+    jittered_retry_delay,
+    parse_retry_after,
+    wait_out_rate_limits,
+)
 from omnigent.util.json_types import JsonObject as _JsonObject
 
 if TYPE_CHECKING:
@@ -71,6 +75,7 @@ from omnigent.errors import (
     ErrorImpact,
     ErrorPhase,
     OmnigentError,
+    RateLimitedError,
 )
 from omnigent.harness_plugins import native_provider_for_key
 from omnigent.host.harness_startup import (
@@ -91,6 +96,7 @@ from omnigent.native.native_coding_agents import (
     native_coding_agent_for_terminal_name,
 )
 from omnigent.native.native_dispatch import resolve_hook
+from omnigent.native.permission_modes import without_codex_permission_args
 from omnigent.pi_prompt import pi_prompt_args
 from omnigent.process_logging import process_log_reference
 from omnigent.runner.identity import runner_mcp_disabled_servers_active_harnesses
@@ -120,7 +126,10 @@ from omnigent.runner.resource_registry import (
 from omnigent.runner.session_init_protocol import (
     RunnerSessionInitEnvelope,
 )
-from omnigent.runner.session_instructions import latest_session_instructions
+from omnigent.runner.session_instructions import (
+    latest_session_instructions,
+    latest_session_skills,
+)
 from omnigent.runner.transports.ws_tunnel.event_delivery import RunnerEventDispatcher
 from omnigent.spec.types import AgentSpec
 
@@ -1196,7 +1205,13 @@ _LAUNCH_CONFIG_FETCH_ATTEMPTS = 3
 _LAUNCH_CONFIG_FETCH_BACKOFF_BASE_S = 0.5
 _LAUNCH_CONFIG_FETCH_BACKOFF_CAP_S = 4.0
 _LAUNCH_CONFIG_RETRY_MAX_DELAY_S = 10.0
-_LAUNCH_CONFIG_RETRYABLE_STATUS = frozenset({429, 500, 502, 503, 504})
+_LAUNCH_CONFIG_RETRYABLE_STATUS = frozenset({500, 502, 503, 504})
+# A rate-limited read waits for the limit to lift, honoring Retry-After, for up to
+# this long in all, across the timeout/5xx retries. The server gives the runner 10 s
+# to answer a terminal ensure, and the launch after the read takes a few more seconds.
+_LAUNCH_CONFIG_RATE_LIMIT_BUDGET_S = 5.0
+# The read's clock for that budget; tests replace it to step time.
+_launch_config_clock = time.monotonic
 
 
 def _is_upstream_cancelled_launch_response(response: httpx.Response) -> bool:
@@ -1260,10 +1275,12 @@ async def _fetch_native_launch_snapshot(
 
     Reads ``GET /v1/sessions/<id>`` and returns the parsed snapshot object.
     A transient runner->server condition (a read/connect timeout, or a
-    ``429``/``500``/``502``/``503``/``504``) is retried with bounded exponential
+    ``500``/``502``/``503``/``504``) is retried with bounded exponential
     backoff and jitter, honoring bounded ``Retry-After`` hints, so one blip
     under load does not tear through native terminal
-    launch, ensure, and the next turn. A persistent transient failure, a 5xx,
+    launch, ensure, and the next turn. A ``429`` is waited out for up to
+    ``_LAUNCH_CONFIG_RATE_LIMIT_BUDGET_S`` in all, with its ``Retry-After`` as the
+    floor. A persistent transient failure, a 5xx,
     or a malformed body raises a server-attributed ``OmnigentError`` so
     startup-reliability signals count it as a platform fault.
 
@@ -1274,7 +1291,7 @@ async def _fetch_native_launch_snapshot(
     :returns: The snapshot mapping.
     :raises OmnigentError: Server-attributed (blocking, harness setup) when
         retries are exhausted, the server returns a 5xx, or the body is not a
-        JSON object.
+        JSON object; ``RATE_LIMITED`` when a rate limit outlasts its wait.
     :raises RuntimeError: If the client is missing, or on a client-side 4xx
         or non-transient transport error.
     """
@@ -1283,13 +1300,20 @@ async def _fetch_native_launch_snapshot(
             f"server_client is required for runner-owned {runtime_label} terminals."
         )
     path = f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}"
+    rate_limit_deadline = _launch_config_clock() + _LAUNCH_CONFIG_RATE_LIMIT_BUDGET_S
     resp: httpx.Response | None = None
     for attempt in range(1, _LAUNCH_CONFIG_FETCH_ATTEMPTS + 1):
         last_attempt = attempt == _LAUNCH_CONFIG_FETCH_ATTEMPTS
         resp = None
         try:
-            resp = await server_client.get(
-                path, params=_SESSION_METADATA_PARAMS, timeout=_LAUNCH_CONFIG_FETCH_TIMEOUT_S
+            resp = await wait_out_rate_limits(
+                functools.partial(
+                    server_client.get,
+                    path,
+                    params=_SESSION_METADATA_PARAMS,
+                    timeout=_LAUNCH_CONFIG_FETCH_TIMEOUT_S,
+                ),
+                budget_s=max(0.0, rate_limit_deadline - _launch_config_clock()),
             )
         except httpx.HTTPError as exc:
             transient = _launch_config_fetch_is_transient(exc)
@@ -1308,6 +1332,13 @@ async def _fetch_native_launch_snapshot(
         else:
             if resp.status_code == 200:
                 break
+            if resp.status_code == 429:
+                raise RateLimitedError(
+                    f"Could not fetch {runtime_label} launch config for {session_id!r}: "
+                    "rate limited by the server.",
+                    retry_after_s=parse_retry_after(resp.headers.get("retry-after")),
+                    phase=ErrorPhase.HARNESS_SETUP,
+                )
             retryable_status = (
                 resp.status_code in _LAUNCH_CONFIG_RETRYABLE_STATUS
                 or _is_upstream_cancelled_launch_response(resp)
@@ -3014,6 +3045,7 @@ async def _auto_create_pi_terminal(
     pi_tools: list[_JsonObject] = []
     try:
         from omnigent.runner.journal_tools import server_workflows_enabled
+        from omnigent.runner.proxy_mcp_manager import ProxyMcpManager
         from omnigent.runner.tool_dispatch import (
             build_native_relay_tool_schemas,
             filter_workflow_tool_schemas,
@@ -3028,6 +3060,23 @@ async def _auto_create_pi_terminal(
         pi_tools = await filter_native_relay_browser_tools(
             relay_tools, session_id=session_id, server_client=server_client
         )
+        # Pi registers tools only at startup, so the session's MCP tools must be
+        # discovered now; the comment relay's later discovery never reaches Pi.
+        if spec_for_tools is not None and spec_for_tools.mcp_servers and server_client is not None:
+            mcp = await ProxyMcpManager(session_id, server_client).schemas_for(spec_for_tools)
+            registered = {tool["name"] for tool in pi_tools}
+            pi_tools.extend(
+                {key: schema[key] for key in ("name", "description", "parameters")}
+                for schema in mcp.schemas
+                if schema["name"] not in registered
+            )
+            for service, error in mcp.failures.items():
+                _logger.warning(
+                    "Pi-native MCP %r unavailable: %s",
+                    service,
+                    error,
+                    extra={"session_id": session_id},
+                )
     except Exception:  # tool registration is additive
         _logger.warning(
             "Failed to build pi-native tool schemas for session %s; "
@@ -5515,6 +5564,78 @@ async def _relaunch_codex_native_tui_on_thread(
 _CODEX_MISSING_ROLLOUT_RETRY_DELAYS_S: tuple[float, ...] = (0.5, 1.0, 2.0)
 
 
+async def _link_codex_framework_skills(
+    session_id: str,
+    *,
+    bundle_dir: Path | None,
+    agent_spec: object,
+    server_client: httpx.AsyncClient | None,
+    codex_home: Path,
+    skills_filter: str | list[str],
+) -> None:
+    """Reconcile the bundle's and the per-bridge Codex home's skill links.
+
+    Runs on every terminal launch, a TUI recreated on a live app-server included,
+    so a framework skill the server turned on or off since the last one follows.
+    """
+    # Link the bundle's skills into the per-bridge CODEX_HOME before the
+    # app-server boots — Codex discovers ``$CODEX_HOME/skills/<name>/``
+    # at startup. This is the codex-native mirror of the wrapped codex
+    # executor's skill population; the native CLI otherwise sees zero
+    # bundled skills. Best-effort: a skill-link failure must not break
+    # the terminal launch.
+    from omnigent.inner.codex_executor import (
+        _codex_home_config_source_from_env,
+        populate_codex_skills_from_bundle,
+    )
+
+    if bundle_dir is not None:
+        from omnigent.runner.journal_tools import (
+            server_session_triggers_enabled,
+            server_workflows_enabled,
+        )
+
+        spec = _unwrap_resolved_spec(agent_spec)
+        try:
+            # Every fresh launch, a re-ensure after its pane exited included, links the
+            # framework skills the server enables now and removes the ones it turned off.
+            _ensure_orchestrator_skills_in_bundle(
+                bundle_dir,
+                agent_spec,
+                workflows_enabled=(
+                    isinstance(spec, AgentSpec)
+                    and spec.tool_groups.journal
+                    and await server_workflows_enabled(server_client)
+                ),
+                session_triggers_enabled=(
+                    isinstance(spec, AgentSpec)
+                    and spec.tool_groups.scheduled_tasks
+                    and await server_session_triggers_enabled(server_client)
+                ),
+                session_skills=latest_session_skills(session_id),
+            )
+        except OSError:
+            _logger.warning("Could not link framework skills for %s", session_id, exc_info=True)
+        # The per-bridge Codex home outlives a pane; population only adds links.
+        _drop_disabled_framework_skill_links(bundle_dir, codex_home / "skills")
+    try:
+        # Native Codex honors $CODEX_HOME; seed skills from that resolved home
+        # (not a hardcoded ~/.codex) so the terminal and the web menu list the
+        # same host skills.
+        populate_codex_skills_from_bundle(
+            codex_home,
+            bundle_dir,
+            skills_filter,
+            source_codex_home=_codex_home_config_source_from_env(),
+        )
+    except OSError:
+        _logger.warning(
+            "Could not populate codex skills for %s; native Codex will see no bundled skills",
+            session_id,
+            exc_info=True,
+        )
+
+
 async def _auto_create_codex_terminal(
     session_id: str,
     resource_registry: SessionResourceRegistry,
@@ -5631,7 +5752,16 @@ async def _auto_create_codex_terminal(
         and bridge_state.codex_home == str(app_server.codex_home)
     ):
         # The TUI is auxiliary: replacing it must not restart an active turn,
-        # reinitialize MCP, or cancel transcript forwarding.
+        # reinitialize MCP, or cancel transcript forwarding. The skill links still
+        # follow the server's flags, as on a fresh launch.
+        await _link_codex_framework_skills(
+            session_id,
+            bundle_dir=bundle_dir,
+            agent_spec=agent_spec,
+            server_client=server_client,
+            codex_home=codex_home,
+            skills_filter=skills_filter,
+        )
         _logger.info(
             "Recreating Codex terminal on existing app-server for session=%s",
             session_id,
@@ -6027,33 +6157,14 @@ async def _auto_create_codex_terminal(
             codex_path=_codex_cli_path,
             terminal_launch_args=launch_config.terminal_launch_args,
         )
-    # Link the bundle's skills into the per-bridge CODEX_HOME before the
-    # app-server boots — Codex discovers ``$CODEX_HOME/skills/<name>/``
-    # at startup. This is the codex-native mirror of the wrapped codex
-    # executor's skill population; the native CLI otherwise sees zero
-    # bundled skills. Best-effort: a skill-link failure must not break
-    # the terminal launch.
-    from omnigent.inner.codex_executor import (
-        _codex_home_config_source_from_env,
-        populate_codex_skills_from_bundle,
+    await _link_codex_framework_skills(
+        session_id,
+        bundle_dir=bundle_dir,
+        agent_spec=agent_spec,
+        server_client=server_client,
+        codex_home=codex_home,
+        skills_filter=skills_filter,
     )
-
-    try:
-        # Native Codex honors $CODEX_HOME; seed skills from that resolved home
-        # (not a hardcoded ~/.codex) so the terminal and the web menu list the
-        # same host skills.
-        populate_codex_skills_from_bundle(
-            codex_home,
-            bundle_dir,
-            skills_filter,
-            source_codex_home=_codex_home_config_source_from_env(),
-        )
-    except OSError:
-        _logger.warning(
-            "Could not populate codex skills for %s; native Codex will see no bundled skills",
-            session_id,
-            exc_info=True,
-        )
 
     with _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
@@ -8696,7 +8807,9 @@ def _build_claude_native_base_args(
     :param terminal_launch_args: The user's pass-through CLI args,
         e.g. ``["--dangerously-skip-permissions"]``. ``None`` or an
         empty list contributes nothing. A legacy leading positional
-        prompt is omitted when ``skip_initial_prompt`` is set.
+        prompt is omitted when ``skip_initial_prompt`` is set. Codex
+        approval and sandbox selectors before any ``--`` are dropped:
+        Claude exits on them.
     :param resume_external_session_id: Claude-native session id to
         resume, e.g. ``"02857840-6362-408f-b41f-309e396ed7c6"``.
         Prepended as ``--resume <value>`` so Claude reopens the prior
@@ -8711,6 +8824,7 @@ def _build_claude_native_base_args(
     :returns: The assembled base args, e.g.
         ``("--resume", "<sid>", "--effort", "high")``.
     """
+    from omnigent.harnesses.claude_native.caller_settings import _CLAUDE_REQUIRED_VALUE_FLAGS
     from omnigent.util.reasoning_effort import CLAUDE_EFFORTS
 
     args: list[str] = []
@@ -8728,7 +8842,17 @@ def _build_claude_native_base_args(
         passthrough = terminal_launch_args[1:] if skip_leading_prompt else terminal_launch_args
         if resume_external_session_id:
             passthrough = _without_claude_session_id_arg(passthrough)
-        args.extend(passthrough)
+        claude_options = without_codex_permission_args(
+            passthrough,
+            required_value_options=_CLAUDE_REQUIRED_VALUE_FLAGS | {"--settings"},
+            stop_at_separator=True,
+        )
+        if len(claude_options) < len(passthrough):
+            _logger.warning(
+                "Dropped %d Codex permission launch args that claude does not accept",
+                len(passthrough) - len(claude_options),
+            )
+        args.extend(claude_options)
     # model_override is a default: it applies only when the user did
     # not pass their own ``--model`` (in either the long ``--model X``
     # or the joined ``--model=X`` form).
@@ -9039,6 +9163,11 @@ def _native_terminal_configuration_message(exc: BaseException) -> str | None:
     return None
 
 
+def _is_rate_limited(exc: BaseException) -> TypeGuard[OmnigentError]:
+    """Whether *exc* is a rate limit that outlasted its wait, which a later retry clears."""
+    return isinstance(exc, OmnigentError) and exc.code == ErrorCode.RATE_LIMITED
+
+
 def _native_terminal_start_error_payload(
     exc: BaseException, runtime_name: str, *, session_id: str
 ) -> dict[str, str]:
@@ -9132,6 +9261,22 @@ def _native_terminal_start_error_payload(
             "code": ErrorCode.SESSION_AGENT_MISSING,
             "error_id": error_id,
             "message": f"{SESSION_AGENT_MISSING_MESSAGE} Error ID: {error_id}.",
+        }
+    if _is_rate_limited(exc):
+        _logger.warning(
+            "Native %s terminal start rate limited; error_id=%s: %s",
+            runtime_name,
+            error_id,
+            exc,
+            extra=extra,
+        )
+        return {
+            "code": ErrorCode.RATE_LIMITED,
+            "error_id": error_id,
+            "message": (
+                f"Native {runtime_name} terminal couldn't start: rate limited by the server. "
+                f"Try again in a minute. Error ID: {error_id}."
+            ),
         }
     _logger.warning(
         "Native %s terminal start failed; error_id=%s: %s",
@@ -9275,19 +9420,25 @@ def _native_terminal_start_error_response(
     :param runtime_name: Human-readable runtime name, e.g. ``"Codex"``.
     :param session_id: Session whose terminal ensure failed.
     :returns: HTTP 412 for configuration errors, the lifecycle status for a removed
-        agent or workspace, else 500,
+        agent or workspace, 429 for a rate limit, else 500,
         with an ``error`` object carrying the real failure message.
     """
     status_code = 500
     if _native_terminal_configuration_message(exc) is not None:
         status_code = 412
-    elif isinstance(exc, OmnigentError) and exc.code in _NATIVE_TERMINAL_LIFECYCLE_ERROR_CODES:
+    elif _is_rate_limited(exc) or (
+        isinstance(exc, OmnigentError) and exc.code in _NATIVE_TERMINAL_LIFECYCLE_ERROR_CODES
+    ):
         status_code = exc.http_status
     error = _native_terminal_start_error_payload(exc, runtime_name, session_id=session_id)
+    body: dict[str, object] = dict(error)
+    if isinstance(exc, RateLimitedError) and exc.retry_after_s is not None:
+        # The server answers with the limit's own Retry-After.
+        body["retry_after_s"] = exc.retry_after_s
     return JSONResponse(
         status_code=status_code,
         content={
-            "error": error,
+            "error": body,
             "failure_context": _native_terminal_start_failure_context(exc, error["error_id"]),
         },
     )
@@ -9330,11 +9481,49 @@ def _codex_ensure_response_with_policy_notice(
     return JSONResponse(status_code=200, content=body)
 
 
+def _drop_disabled_framework_skill_links(bundle_dir: Path, codex_skills_dir: Path) -> None:
+    """Remove a Codex home's links to framework skills the bundle no longer links.
+
+    Codex skill population links ``CODEX_HOME/skills/<name>`` straight to the
+    framework source and only ever adds links, so a skill turned off since the
+    home's last launch would stay discoverable. Only a link that resolves to the
+    framework's own source is removed; a user's skill of the same name stays.
+
+    :param bundle_dir: Materialized agent-bundle root, already reconciled.
+    :param codex_skills_dir: The per-bridge ``CODEX_HOME/skills`` directory.
+    """
+    from omnigent.spec.skill_sources import FRAMEWORK_SKILLS_DIR, framework_skill_names
+
+    for name in framework_skill_names():
+        if (bundle_dir / "skills" / name).exists():
+            continue
+        link = codex_skills_dir / name
+        try:
+            junction = link.is_junction()
+            if not (link.is_symlink() or junction):
+                continue
+            if link.resolve() != (FRAMEWORK_SKILLS_DIR / name).resolve():
+                continue
+            if junction:
+                os.rmdir(link)
+            else:
+                link.unlink()
+        except OSError:
+            _logger.debug(
+                "Could not remove the disabled %s skill from the Codex home",
+                name,
+                exc_info=True,
+                extra={"session_id": runner_primary_session_id()},
+            )
+
+
 def _ensure_orchestrator_skills_in_bundle(
     bundle_dir: Path,
     agent_spec: object,
     *,
     workflows_enabled: bool = False,
+    session_triggers_enabled: bool = False,
+    session_skills: frozenset[str] = frozenset(),
 ) -> None:
     """
     Link Omnigent's own skills into a bundle's ``skills/`` dir.
@@ -9354,6 +9543,8 @@ def _ensure_orchestrator_skills_in_bundle(
         The runner has already turned off the memory group when the server has
         no memory.
     :param workflows_enabled: Whether the server advertises workflow tools.
+    :param session_skills: The skills the server offers this session, such as
+        ``setup-project`` for a Factory project's Lead.
     """
     # Anchored on the package root, not a ``.parent`` count off this file:
     # moving this module deeper must not silently break the source path.
@@ -9361,6 +9552,8 @@ def _ensure_orchestrator_skills_in_bundle(
     sources = {"build-omnigent": onboarding_skills / "build-omnigent"}
     from omnigent.spec.skill_sources import (
         FRAMEWORK_SKILLS_DIR,
+        SESSION_FRAMEWORK_SKILLS,
+        SESSION_TRIGGER_FRAMEWORK_SKILLS,
         WORKFLOW_FRAMEWORK_SKILLS,
         framework_skill_names,
     )
@@ -9375,6 +9568,9 @@ def _ensure_orchestrator_skills_in_bundle(
         enabled.update(framework_skill_names(spec))
     if not workflows_enabled:
         enabled.difference_update(WORKFLOW_FRAMEWORK_SKILLS)
+    if not session_triggers_enabled:
+        enabled.difference_update(SESSION_TRIGGER_FRAMEWORK_SKILLS)
+    enabled.difference_update(SESSION_FRAMEWORK_SKILLS - session_skills)
     for name, source in sources.items():
         target_dir = bundle_dir / "skills" / name
         try:
@@ -10452,22 +10648,33 @@ async def _auto_create_claude_terminal(
         launch_metadata.auto_harness,
         router_started=subagent_router_dir is not None,
     )
-    if bundle_dir is None:
-        from omnigent.runner.journal_tools import server_workflows_enabled
+    from omnigent.runner.journal_tools import (
+        server_session_triggers_enabled,
+        server_workflows_enabled,
+    )
 
+    if bundle_dir is None:
         # Reuse the bridge's owned directory across retries and terminal transfers.
         # Its dead-owner cleanup also reclaims these generated skill links.
         bundle_dir = bridge_dir / "skill-bundle"
-        spec = _unwrap_resolved_spec(agent_spec)
-        _ensure_orchestrator_skills_in_bundle(
-            bundle_dir,
-            agent_spec,
-            workflows_enabled=(
-                isinstance(spec, AgentSpec)
-                and spec.tool_groups.journal
-                and await server_workflows_enabled(server_client)
-            ),
-        )
+    spec = _unwrap_resolved_spec(agent_spec)
+    # Every fresh launch, a re-ensure after its pane exited included, links the
+    # framework skills the server enables now and removes the ones it turned off.
+    _ensure_orchestrator_skills_in_bundle(
+        bundle_dir,
+        agent_spec,
+        workflows_enabled=(
+            isinstance(spec, AgentSpec)
+            and spec.tool_groups.journal
+            and await server_workflows_enabled(server_client)
+        ),
+        session_triggers_enabled=(
+            isinstance(spec, AgentSpec)
+            and spec.tool_groups.scheduled_tasks
+            and await server_session_triggers_enabled(server_client)
+        ),
+        session_skills=latest_session_skills(session_id),
+    )
     claude_auto_memory_env = await _claude_auto_memory_env(agent_spec, server_client)
 
     # Apply the per-harness startup command/args override from config
@@ -11825,7 +12032,9 @@ async def _ensure_native_terminal(
                     exc,
                     extra={"session_id": ctx.session_id},
                 )
-            elif _native_terminal_configuration_message(exc) is None:
+            elif _native_terminal_configuration_message(exc) is None and not _is_rate_limited(exc):
+                # A configuration error or a rate limit isn't an ensure defect; the
+                # error response below logs it without a stack.
                 _logger.exception(
                     "%s terminal ensure failed for session=%s",
                     agent.display_name,

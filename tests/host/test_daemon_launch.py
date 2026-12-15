@@ -673,3 +673,129 @@ async def test_launch_frame_the_server_gave_up_on_cannot_take_the_retrys_values(
         "timed_out": {},
         "retry": {"ARCATERM_CAPABILITY": "capability-for-pane-b"},
     }
+
+
+def _scripted_network(
+    monkeypatch: pytest.MonkeyPatch, responses: dict[str, list[httpx.Response]]
+) -> list[str]:
+    """Answer the daemon client's network requests from *responses*, keyed by path."""
+    seen: list[str] = []
+
+    async def handle(_transport: object, request: httpx.Request) -> httpx.Response:
+        seen.append(f"{request.method} {request.url.path}")
+        queue = responses[request.url.path]
+        response = queue.pop(0) if len(queue) > 1 else queue[0]
+        return httpx.Response(
+            response.status_code, headers=response.headers, content=response.content
+        )
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", handle)
+    return seen
+
+
+def _rate_limited(retry_after: str) -> httpx.Response:
+    return httpx.Response(
+        429, headers={"Retry-After": retry_after}, json={"error": {"code": "rate_limited"}}
+    )
+
+
+@pytest.fixture
+def _rate_limit_sleeps(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """Record the daemon client's rate-limit waits instead of sleeping them."""
+    from omnigent import sdk_rate_limit
+
+    sleeps: list[float] = []
+
+    async def _sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    monkeypatch.setattr(sdk_rate_limit, "_sleep", _sleep)
+    return sleeps
+
+
+async def test_daemon_client_waits_out_a_rate_limited_launch(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    _rate_limit_sleeps: list[float],
+) -> None:
+    """A 429 on the launch is sent again after Retry-After, telling the user, until it lands."""
+    seen = _scripted_network(
+        monkeypatch,
+        {
+            "/v1/hosts/host_x/runners": [
+                _rate_limited("2"),
+                _rate_limited("2"),
+                httpx.Response(200, json={"runner_id": "runner_x"}),
+            ]
+        },
+    )
+
+    async with open_daemon_client("http://127.0.0.1", {}, "host_x") as client:
+        runner_id = await launch_or_reuse_daemon_runner(
+            client, host_id="host_x", session_id="conv_x", workspace="/tmp", fresh=True
+        )
+
+    assert runner_id == "runner_x"
+    assert seen == ["POST /v1/hosts/host_x/runners"] * 3
+    assert len(_rate_limit_sleeps) == 2 and all(delay >= 2 for delay in _rate_limit_sleeps)
+    assert capsys.readouterr().err.count("Rate limited by the server; retrying in") == 2
+
+
+@pytest.mark.parametrize(
+    ("response", "exit_code", "message"),
+    [
+        (_rate_limited("90"), 75, "Rate limited by the server; retry in 90 s."),
+        (
+            httpx.Response(
+                403, json={"detail": "Execution is temporarily disabled by an administrator."}
+            ),
+            77,
+            "Execution is temporarily disabled by an administrator.",
+        ),
+    ],
+    ids=["limit-outlasts-budget", "banned"],
+)
+async def test_launch_reports_a_rejection_it_cannot_wait_out(
+    monkeypatch: pytest.MonkeyPatch,
+    _rate_limit_sleeps: list[float],
+    response: httpx.Response,
+    exit_code: int,
+    message: str,
+) -> None:
+    """A limit past the wait's budget, or a ban, exits with its rejection, not a failed launch."""
+    from omnigent.server_rejection import ServerRejectionError
+
+    _scripted_network(monkeypatch, {"/v1/hosts/host_x/runners": [response]})
+
+    async with open_daemon_client("http://127.0.0.1", {}, "host_x") as client:
+        with pytest.raises(ServerRejectionError) as raised:
+            await launch_or_reuse_daemon_runner(
+                client, host_id="host_x", session_id="conv_x", workspace="/tmp", fresh=True
+            )
+
+    assert raised.value.rejection.exit_code == exit_code
+    assert raised.value.message == message
+    assert _rate_limit_sleeps == []
+
+
+async def test_runner_status_poll_waits_out_retry_after(
+    monkeypatch: pytest.MonkeyPatch,
+    fast_poll: None,
+    _rate_limit_sleeps: list[float],
+) -> None:
+    """A rate-limited readiness poll waits at least the server's hint before polling again."""
+    seen = _scripted_network(
+        monkeypatch,
+        {
+            "/v1/runners/runner_x/status": [
+                _rate_limited("2"),
+                httpx.Response(200, json={"online": True}),
+            ]
+        },
+    )
+
+    async with open_daemon_client("http://127.0.0.1", {}, "host_x") as client:
+        await wait_for_runner_online(client, "runner_x", timeout_s=5.0)
+
+    assert seen == ["GET /v1/runners/runner_x/status"] * 2
+    assert len(_rate_limit_sleeps) == 1 and _rate_limit_sleeps[0] >= 2

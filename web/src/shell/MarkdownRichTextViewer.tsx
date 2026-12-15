@@ -93,6 +93,9 @@ interface MarkdownRichTextViewerProps {
   searchInputRef?: React.RefObject<HTMLInputElement | null>;
 }
 
+/** Above this length the editor's offscreen blocks skip layout; short documents keep full layout. */
+const MARKDOWN_LARGE_DOC_CHARS = 64 * 1024;
+
 export function MarkdownRichTextViewer({
   content,
   conversationId,
@@ -541,7 +544,9 @@ function MarkdownRichTextViewerInner({
         )}
         <EditorContent
           editor={editor}
-          className="outline-none max-w-none text-ui text-foreground tiptap-md-content"
+          className={`outline-none max-w-none text-ui text-foreground tiptap-md-content${
+            content.length > MARKDOWN_LARGE_DOC_CHARS ? " tiptap-md-large" : ""
+          }`}
         />
       </div>
       {canEdit && editor && (

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
 import threading
 import uuid
@@ -29,7 +30,11 @@ from omnigent.runner.identity import (
 from omnigent.server.app import create_app
 from omnigent.server.auth import LEVEL_OWNER, UnifiedAuthProvider
 from omnigent.server.feature_flags import resolve_feature_flags
-from omnigent.server.routes.inbox_items import MAX_FEEDBACK_CHARS, MAX_ITEMS_PER_SESSION
+from omnigent.server.routes.inbox_items import (
+    MAX_FEEDBACK_CHARS,
+    MAX_ITEMS_PER_SESSION,
+    _item_json,
+)
 from omnigent.spec.types import ToolGroupsConfig
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
@@ -297,6 +302,27 @@ async def test_post_stores_a_chart_block(
     ]
     assert bad.status_code == 422
     assert "one value per x label" in bad.text
+
+    item = stores.inbox.get(ok.json()["item"]["id"], "local")
+    assert item is not None
+    projected = _item_json(item)
+    assert projected == dataclasses.asdict(item) == ok.json()["item"]
+    assert projected is not vars(item)
+    # Stored content is already JSON; projection must not materialize it again.
+    for field in ("links", "actions", "media"):
+        assert projected[field] is getattr(item, field)
+
+    listed = await client.get("/v1/inbox/items")
+    assert listed.status_code == 200, listed.text
+    assert listed.json()["data"] == [projected]
+    updated = await client.patch(f"/v1/inbox/items/{item.id}", json={"status": "read"})
+    assert updated.status_code == 200, updated.text
+    assert updated.json() == {
+        **projected,
+        "status": "read",
+        "unread_count": 0,
+        "unread_count_capped": False,
+    }
 
 
 @pytest.mark.parametrize(
