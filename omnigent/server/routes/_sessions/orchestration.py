@@ -6719,6 +6719,7 @@ async def _maybe_wake_stale_resumable_managed_sandbox(
     conversation_store: ConversationStore,
     request: Any = None,
     unattended: bool = False,
+    before_wake: Callable[[], Awaitable[None]] | None = None,
 ) -> bool:
     """
     Wake a resumable managed host whose persisted liveness has gone stale.
@@ -6736,6 +6737,8 @@ async def _maybe_wake_stale_resumable_managed_sandbox(
     :param request: The client request that triggered the wake, or ``None``.
     :param unattended: Whether no user is waiting on the wake; see
         :func:`_maybe_relaunch_managed_sandbox`.
+    :param before_wake: Awaited once a wake is needed, before any tunnel is torn
+        down; it can refuse the wake by raising.
     :returns: ``True`` when a managed wake ran and settled.
     """
     host_store = getattr(app_state, "host_store", None)
@@ -6778,6 +6781,8 @@ async def _maybe_wake_stale_resumable_managed_sandbox(
         and not runner_tunnel_stale
     ):
         return False
+    if before_wake is not None:
+        await before_wake()
 
     if host_registry is not None:
         host_registry.deregister(conv.host_id)
@@ -9286,6 +9291,30 @@ async def _preflight_auto_harness(
     return conv, None, False, fallback_harness
 
 
+def _allowed_child_routing_candidates(
+    child_harness: str | None, allowed_harnesses: frozenset[str]
+) -> tuple[str, ...]:
+    """The harnesses a routed child turn may land on under the allowlist.
+
+    A pinned child is offered only its own harness; an unpinned one any native
+    auto-routing harness. Either set is narrowed to *allowed_harnesses*.
+
+    :raises OmnigentError: ``INVALID_INPUT`` (HTTP 400) when none is allowed.
+    """
+    from omnigent.server.server_config import _normalize_harness_id
+    from omnigent.server.smart_routing import AUTO_NATIVE_ROUTING_HARNESSES
+
+    pinned = child_harness is not None and child_harness != "auto"
+    base = (child_harness,) if pinned else AUTO_NATIVE_ROUTING_HARNESSES
+    candidates = tuple(h for h in base if _normalize_harness_id(h) in allowed_harnesses)
+    if not candidates:
+        raise OmnigentError(
+            "No harness allowed on this server is available for child harness routing",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    return candidates
+
+
 async def _forward_event_to_runner(
     session_id: str,
     conv: Conversation,
@@ -9396,6 +9425,32 @@ async def _forward_event_to_runner(
             host_store=host_store,
             known_fallback_harness=_declared_harness,
         )
+
+    # Under an allowlist, a child turn its parent routes needs an allowed candidate
+    # harness. Refuse one without any before the message is saved, so the refused
+    # turn leaves nothing behind. The reads here are reused by the routing below.
+    _child_routing_prechecked = (
+        allowed_harnesses is not None
+        and body.type == "message"
+        and conv.parent_conversation_id is not None
+        and conv.harness_override != "auto"
+        and not conv.labels.get(ROUTING_DECISION_LABEL_KEY)
+        and bool(_extract_user_text_for_routing(body))
+    )
+    _prechecked_parent: Conversation | None = None
+    _prechecked_child_harness: str | None = None
+    if _child_routing_prechecked:
+        assert allowed_harnesses is not None and conv.parent_conversation_id is not None
+        _prechecked_parent = await asyncio.to_thread(
+            conversation_store.get_conversation, conv.parent_conversation_id
+        )
+        _prechecked_child_harness = _resolve_harness(conv)
+        if (
+            _prechecked_parent is not None
+            and subagent_routing_enabled(_prechecked_parent.subagent_routing_override)
+            and _prechecked_child_harness != "genie"
+        ):
+            _allowed_child_routing_candidates(_prechecked_child_harness, allowed_harnesses)
 
     # Run controls wait for routing and a fresh guard before entering replayable history.
     persisted_items = await persist_input() if body.workflow_run_id is None else None
@@ -9657,8 +9712,12 @@ async def _forward_event_to_runner(
     _parent_routing_on = False
     _parent_conv: Conversation | None = None
     if conv.parent_conversation_id is not None:
-        _parent_conv = await asyncio.to_thread(
-            conversation_store.get_conversation, conv.parent_conversation_id
+        _parent_conv = (
+            _prechecked_parent
+            if _child_routing_prechecked
+            else await asyncio.to_thread(
+                conversation_store.get_conversation, conv.parent_conversation_id
+            )
         )
         _parent_routing_on = _parent_conv is not None and subagent_routing_enabled(
             _parent_conv.subagent_routing_override
@@ -9667,7 +9726,9 @@ async def _forward_event_to_runner(
     _routing_enabled = (
         (conv.cost_control_mode_override == "on" and conv.parent_conversation_id is None)
         or _parent_routing_on
-    ) and _resolve_harness(conv) != "genie"
+    ) and (
+        _prechecked_child_harness if _child_routing_prechecked else _resolve_harness(conv)
+    ) != "genie"
     _routed_model: str | None = None
     _routed_harness: str | None = None
     _verdict: dict[str, Any] | None = None
@@ -9728,7 +9789,11 @@ async def _forward_event_to_runner(
                 # brain's claude family and a claude worker the codex family;
                 # under an auto parent it dropped the restriction entirely, so
                 # a pi child could be handed a codex verdict it then ran pi on.
-                _child_harness = _resolve_harness(conv)
+                _child_harness = (
+                    _prechecked_child_harness
+                    if _child_routing_prechecked
+                    else _resolve_harness(conv)
+                )
                 _child_pinned = _child_harness is not None and _child_harness != "auto"
                 _child_family = harness_family(_child_harness) if _child_pinned else None
                 # A single-harness candidate set is the honest offer for a
@@ -9738,24 +9803,9 @@ async def _forward_event_to_runner(
                 # family is unknown at all.
                 _child_candidates = (_child_harness,) if _child_pinned else None
                 if allowed_harnesses is not None:
-                    from omnigent.server.server_config import _normalize_harness_id
-
-                    _base_child_candidates = (
-                        _child_candidates
-                        if _child_candidates is not None
-                        else AUTO_NATIVE_ROUTING_HARNESSES
+                    _child_candidates = _allowed_child_routing_candidates(
+                        _child_harness, allowed_harnesses
                     )
-                    _child_candidates = tuple(
-                        h
-                        for h in _base_child_candidates
-                        if _normalize_harness_id(h) in allowed_harnesses
-                    )
-                    if not _child_candidates:
-                        raise OmnigentError(
-                            "No harness allowed on this server is available for "
-                            "child harness routing",
-                            code=ErrorCode.INVALID_INPUT,
-                        )
                 # Which harnesses the pick may land on decides whose gateway
                 # backing must hold: a cross-harness child can go either way, a
                 # pinned one only where it already runs.

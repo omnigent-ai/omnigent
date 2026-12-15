@@ -1228,19 +1228,13 @@ _ALLOWLIST_EXEMPT_EVENT_TYPES = frozenset(
 # Events that can launch, resume, initialize or drive a harness runtime, so a
 # deployment ``allowed_harnesses`` policy admits them before any of that work.
 _ALLOWLIST_ADMISSION_EVENT_TYPES = _IN_FLIGHT_EVENT_TYPES | {_RETRY_SESSION_TYPE, _CLEAR_TYPE}
-# Any other client item (reasoning, error, tool output, ...) can also wake and
-# initialize a runner when a client posts it, so it is admitted too. A live runner
-# reporting the same item types is not admitted again: its harness already runs.
-_CLIENT_ALLOWLIST_ADMISSION_EVENT_TYPES = (
-    CLIENT_SESSION_EVENT_TYPES - _ALLOWLIST_EXEMPT_EVENT_TYPES
-) | _ALLOWLIST_ADMISSION_EVENT_TYPES
-
-
-def _event_needs_allowlist_admission(request: object, event_type: str) -> bool:
-    """Whether an event must pass the deployment's harness allowlist before runner work."""
-    if isinstance(request, _RunnerEventContext):
-        return event_type in _ALLOWLIST_ADMISSION_EVENT_TYPES
-    return event_type in _CLIENT_ALLOWLIST_ADMISSION_EVENT_TYPES
+# Other items (reasoning, error, compaction, ...) only reach a harness through the
+# runner they are forwarded to. A live runner's harness already runs, and a runner
+# reports these same types over HTTP, so they are admitted only right before the
+# route would wake, launch or initialize a runner for them.
+_RUNNER_WORK_ALLOWLIST_EVENT_TYPES = (
+    CLIENT_SESSION_EVENT_TYPES - _ALLOWLIST_EXEMPT_EVENT_TYPES - _ALLOWLIST_ADMISSION_EVENT_TYPES
+)
 
 
 def _legacy_side_chat_attachment(
@@ -1994,7 +1988,7 @@ def register_events_routes(
         # Read once per request, off the loop, and shared by the checks below.
         # Under an allowlist, admission resolves the harness through this same row.
         admission_reads_agent = (
-            _event_needs_allowlist_admission(request, body.type)
+            body.type in _ALLOWLIST_ADMISSION_EVENT_TYPES
             and resolve_allowed_harnesses(request) is not None
         )
         message_agent = (
@@ -2004,9 +1998,19 @@ def register_events_routes(
         )
         admitted_harness, admitted_parent = (
             await _admit_event_under_allowlist(request, conv, agent=message_agent)
-            if _event_needs_allowlist_admission(request, body.type)
+            if body.type in _ALLOWLIST_ADMISSION_EVENT_TYPES
             else (None, None)
         )
+        runner_work_admitted = body.type not in _RUNNER_WORK_ALLOWLIST_EVENT_TYPES
+
+        async def admit_before_runner_work() -> None:
+            """Admit an item the allowlist only checks before it wakes or starts a runner."""
+            nonlocal runner_work_admitted
+            if not runner_work_admitted:
+                assert conv is not None
+                await _admit_event_under_allowlist(request, conv)
+                runner_work_admitted = True
+
         # Resolved at most once per request, off the loop, for every check below.
         native_terminal = _NativeTerminalCheck(agent=message_agent)
         native_harness = (
@@ -4229,6 +4233,7 @@ def register_events_routes(
                 app_state=request.app.state,
                 conversation_store=conversation_store,
                 request=request,
+                before_wake=admit_before_runner_work,
             )
         ):
             # A resumable managed wake may have re-launched the runner and
@@ -4245,6 +4250,8 @@ def register_events_routes(
         dispatch_conv = conv if runner_client is not None else None
         if runner_client is None:
             await refuse_forwarding_unavailable()
+            # Every recovery below can wake, launch or initialize a runner.
+            await admit_before_runner_work()
         # Managed-launch rendezvous: a ``host_type="managed"`` create
         # returns before the sandbox exists, so the first message (the
         # Web UI auto-sends the composer prompt right after navigate)
@@ -4891,6 +4898,7 @@ def register_events_routes(
             # Idle reconnects defer initialization until the next interaction.
             # The initializer coalesces completed handshakes for this generation.
             # Input is already persisted; only this forward should start its turn.
+            await admit_before_runner_work()
             native_terminal_ready = await unless_forward_unavailable(
                 _ensure_runner_session_initialized(
                     session_id,

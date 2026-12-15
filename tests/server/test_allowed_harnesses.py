@@ -2205,16 +2205,6 @@ async def test_scheduled_harness_check_reads_agent_only_when_allowlist_active(
         ),
         pytest.param({"type": "compact", "data": {}}, id="compact"),
         pytest.param({"type": "retry_session", "data": {}}, id="retry"),
-        pytest.param(
-            {"type": "reasoning", "data": {"agent": "demo", "summary": []}}, id="reasoning"
-        ),
-        pytest.param(
-            {
-                "type": "error",
-                "data": {"source": "harness", "code": "client_error", "message": "boom"},
-            },
-            id="error",
-        ),
     ],
 )
 async def test_tightened_policy_refuses_events_before_any_runner_work(
@@ -4398,3 +4388,207 @@ async def test_tightened_policy_keeps_stop_controls_on_a_live_runner(tmp_path: P
     finally:
         set_runner_client(previous)
         await runner.aclose()
+
+
+_REASONING_EVENT = {"type": "reasoning", "data": {"agent": "demo", "summary": []}}
+_ERROR_EVENT = {
+    "type": "error",
+    "data": {"source": "harness", "code": "client_error", "message": "boom"},
+}
+
+
+async def _tightened_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, live_runner: bool
+) -> tuple[Any, dict[str, Any], dict[str, list[Any]]]:
+    """A claude-sdk session created unrestricted, with runner lookups and inits recorded.
+
+    Returns the app, the mutable policy state and the recorded runner work. With
+    *live_runner* every lookup finds a runner that accepts any post.
+    """
+    from omnigent.server.routes.sessions import routes_events
+
+    state: dict[str, Any] = {"allowed": None}
+    app = _build_app(tmp_path, allowed_harnesses=lambda: state["allowed"])
+    seen: dict[str, list[Any]] = {"lookups": [], "inits": [], "forwarded": []}
+    runner_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda req: (seen["forwarded"].append(req), httpx.Response(202, json={}))[1]
+        ),
+        base_url="http://runner",
+    )
+
+    async def _recording_get_runner_client(session_id: str, *_a: Any, **_kw: Any) -> Any:
+        seen["lookups"].append(session_id)
+        return runner_client if live_runner else None
+
+    real_init = routes_events._ensure_runner_session_initialized
+
+    async def _spy_init(*args: Any, **kwargs: Any) -> Any:
+        seen["inits"].append("init")
+        return await real_init(*args, **kwargs)
+
+    monkeypatch.setattr(routes_events, "_get_runner_client", _recording_get_runner_client)
+    monkeypatch.setattr(routes_events, "_ensure_runner_session_initialized", _spy_init)
+    return app, state, seen
+
+
+@pytest.mark.parametrize(
+    "event",
+    [pytest.param(_REASONING_EVENT, id="reasoning"), pytest.param(_ERROR_EVENT, id="error")],
+)
+async def test_tightened_policy_refuses_items_before_recovering_a_runner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, event: dict[str, Any]
+) -> None:
+    """A client item for an excluded session is refused before a missing runner is recovered.
+
+    Waking, launching or initializing that runner would start the excluded harness,
+    so the refusal comes no later than the lookup that found no runner, and nothing
+    is written to the session.
+    """
+    from omnigent.runtime import get_conversation_store
+
+    app, state, seen = await _tightened_session(tmp_path, monkeypatch, live_runner=False)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        agents = {a["name"]: a["id"] for a in (await client.get("/v1/agents")).json()["data"]}
+        created = await client.post("/v1/sessions", json={"agent_id": agents["polly"]})
+        assert created.status_code == 201, created.text
+        sid = created.json()["id"]
+        items_before = get_conversation_store().list_items(sid).data
+        seen["lookups"].clear()
+
+        state["allowed"] = ["codex"]
+        resp = await client.post(f"/v1/sessions/{sid}/events", json=event)
+
+        assert resp.status_code == 400, resp.text
+        assert "claude-sdk" in resp.text
+        # At most the lookup that found no runner: no recovery or init follows it.
+        assert len(seen["lookups"]) <= 1
+        assert seen["inits"] == []
+        assert get_conversation_store().list_items(sid).data == items_before
+
+
+async def test_tightened_policy_still_delivers_tool_results_to_a_live_runner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A client tool result still reaches the live runner of a session the policy now excludes.
+
+    The result completes a turn the harness has already parked; refusing it would
+    strand that turn rather than prevent a launch.
+    """
+    import json
+
+    app, state, seen = await _tightened_session(tmp_path, monkeypatch, live_runner=True)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        agents = {a["name"]: a["id"] for a in (await client.get("/v1/agents")).json()["data"]}
+        created = await client.post("/v1/sessions", json={"agent_id": agents["polly"]})
+        assert created.status_code == 201, created.text
+        sid = created.json()["id"]
+
+        state["allowed"] = ["codex"]
+        resp = await client.post(
+            f"/v1/sessions/{sid}/events",
+            json={"type": "function_call_output", "data": {"call_id": "call_1", "output": "ok"}},
+        )
+
+        assert resp.status_code == 202, resp.text
+        assert resp.json() == {"queued": True, "item_id": "call_1"}
+        assert [json.loads(r.content) for r in seen["forwarded"]] == [
+            {"type": "tool_result", "call_id": "call_1", "output": "ok"}
+        ]
+        assert seen["inits"] == []
+
+
+async def test_tightened_policy_still_records_runner_reports_for_a_live_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Items a live runner reports over HTTP are still recorded for an excluded session.
+
+    The runner posts its harness's compaction over HTTP like a client would; the
+    harness already runs, so the report is persisted rather than refused, and it
+    starts no runner work.
+    """
+    from omnigent.runtime import get_conversation_store
+
+    app, state, seen = await _tightened_session(tmp_path, monkeypatch, live_runner=True)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        agents = {a["name"]: a["id"] for a in (await client.get("/v1/agents")).json()["data"]}
+        created = await client.post("/v1/sessions", json={"agent_id": agents["polly"]})
+        assert created.status_code == 201, created.text
+        sid = created.json()["id"]
+        seen["lookups"].clear()
+
+        state["allowed"] = ["codex"]
+        resp = await client.post(
+            f"/v1/sessions/{sid}/events",
+            json={
+                "type": "compaction",
+                "data": {"summary": "so far", "last_item_id": "msg_1", "token_count": 3},
+            },
+        )
+
+        assert resp.status_code == 202, resp.text
+        assert resp.json() == {"queued": True}
+        items = get_conversation_store().list_items(sid).data
+        assert [item.type for item in items][-1:] == ["compaction"]
+        assert seen["lookups"] == [] and seen["inits"] == [] and seen["forwarded"] == []
+
+
+async def test_child_routing_refusal_persists_nothing(tmp_path: Path) -> None:
+    """A routed child turn with no allowed candidate harness is refused before it is saved."""
+    from omnigent.errors import ErrorCode, OmnigentError
+    from omnigent.server.routes._sessions.orchestration import _forward_event_to_runner
+    from omnigent.server.schemas import SessionEventInput
+
+    db_uri = f"sqlite:///{tmp_path / 'chat.db'}"
+    agent_store = SqlAlchemyAgentStore(db_uri)
+    conversation_store = SqlAlchemyConversationStore(db_uri)
+    file_store = SqlAlchemyFileStore(db_uri)
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    agent_cache = AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache")
+    _ensure_default_agents(agent_store, artifact_store, agent_cache)
+    init_runtime(
+        conversation_store=conversation_store,
+        agent_store=agent_store,
+        agent_cache=agent_cache,
+        file_store=file_store,
+    )
+    polly = agent_store.get_by_name("polly")
+    assert polly is not None
+    parent = conversation_store.create_conversation(
+        title="parent", agent_id=polly.id, subagent_routing_override="on"
+    )
+    child = conversation_store.create_conversation(
+        title="child-claude-sdk", agent_id=polly.id, parent_conversation_id=parent.id
+    )
+    forwarded: list[bytes] = []
+    runner_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda req: (forwarded.append(req.content), httpx.Response(202, json={}))[1]
+        ),
+        base_url="http://runner",
+    )
+    try:
+        with pytest.raises(OmnigentError) as exc:
+            await _forward_event_to_runner(
+                child.id,
+                child,
+                SessionEventInput(
+                    type="message",
+                    data={"role": "user", "content": [{"type": "input_text", "text": "go"}]},
+                ),
+                conversation_store,
+                runner_client,
+                agent_name=polly.name,
+                file_store=file_store,
+                artifact_store=artifact_store,
+                allowed_harnesses=frozenset({"codex"}),
+            )
+        assert exc.value.code == ErrorCode.INVALID_INPUT
+        assert "child harness routing" in exc.value.message
+        assert conversation_store.list_items(child.id).data == []
+        assert forwarded == []
+    finally:
+        await runner_client.aclose()
