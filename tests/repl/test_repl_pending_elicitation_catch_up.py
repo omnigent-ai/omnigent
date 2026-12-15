@@ -259,7 +259,57 @@ async def test_approval_answered_elsewhere_while_queued_is_not_shown() -> None:
     assert [c.args[1] for c in resolve.await_args_list] == ["elic_a", "elic_c"]
 
 
+async def test_url_approval_resolved_in_the_gap_does_not_block_the_next() -> None:
+    # A URL-mode prompt can't be answered here; its resolved event was lost
+    # with the stream, so only the reconnect's snapshot can release it.
+    state = repl_mod._ApprovalState()
+    fmt = SimpleNamespace(warning="yellow", muted="dim", accent="cyan")
+    hook = repl_mod._make_elicitation_prompt(Mock(), fmt, state, server_url="http://srv")
+    url_a = _elicitation("elic_a")
+    url_a["params"] |= {"mode": "url", "url": "/oauth/authorize"}
+    get = AsyncMock(return_value=_snapshot("elic_a"))
+    adapter = _adapter(Mock(), get)
+    adapter._hooks = StreamHooks(on_elicitation_request=hook)
+    resolve = AsyncMock(return_value=None)
+    adapter._client.sessions.resolve_elicitation = resolve
+    tasks: list[asyncio.Task[None]] = []
+
+    def on_event(ev: object) -> None:
+        # As run_repl routes them.
+        if isinstance(ev, ElicitationResolvedEvent):
+            state.resolve_elsewhere(ev.elicitation_id, ev.action)
+        elif isinstance(ev, ElicitationRequestEvent):
+            sdk_event = repl_mod._server_event_to_sdk_event(ev)
+            tasks.append(asyncio.create_task(adapter._handle_elicitation("conv_1", sdk_event)))
+
+    adapter._on_event = on_event
+    adapter._show_pending_elicitations([url_a])
+    await poll_until_async(lambda: state._current_elicitation_id == "elic_a")
+
+    # A failed read, an older server's snapshot without the field, or one
+    # still listing A, proves nothing.
+    get.side_effect = httpx.ConnectError("down")
+    await adapter.show_pending_elicitations()
+    get.side_effect = None
+    get.return_value = Session.from_dict(
+        {"id": "conv_1", "agent_id": "ag_1", "status": "waiting", "created_at": 1}
+    )
+    await adapter.show_pending_elicitations()
+    get.return_value = _snapshot("elic_a")
+    await adapter.show_pending_elicitations()
+    assert state._current_elicitation_id == "elic_a"
+
+    # Resolved in the browser while the stream was down; B is now pending.
+    get.return_value = _snapshot("elic_b")
+    await adapter.show_pending_elicitations()
+    await poll_until_async(lambda: state._current_elicitation_id == "elic_b")
+    state.resolve_verdict(repl_mod._ApprovalVerdict.APPROVE_ONCE)
+    await asyncio.gather(*tasks)
+
+    assert resolve.await_args.args[1:] == ("elic_b", {"action": "accept"})
+
+
 def test_session_snapshot_exposes_pending_elicitations() -> None:
     assert _snapshot("elic_a").pending_elicitations == [_elicitation("elic_a")]
     old_server = Session.from_dict({"id": "c", "agent_id": "a", "status": "idle", "created_at": 1})
-    assert old_server.pending_elicitations == []
+    assert old_server.pending_elicitations is None

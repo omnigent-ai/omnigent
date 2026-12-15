@@ -230,7 +230,8 @@ class Session:
         on, each the original ``response.elicitation_request`` event dict,
         e.g. ``{"elicitation_id": "elic_abc", "params": {...}}``. The
         stream has no replay, so clients read these on attach and after a
-        reconnect. Empty when none are pending or an older server omits it.
+        reconnect. Empty when none are pending; ``None`` when an older
+        server omits the field, so it can't be read as "none pending".
     """
 
     id: str
@@ -261,7 +262,7 @@ class Session:
     total_cost_usd: float | None = None
     usage_by_model: dict[str, dict[str, Any]] | None = None
     usage_included: bool = True
-    pending_elicitations: list[dict[str, Any]] = field(default_factory=list)
+    pending_elicitations: list[dict[str, Any]] | None = None
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> Session:
@@ -309,9 +310,11 @@ class Session:
             usage_included=bool(raw.get("usage_included", True)),
             host_id=raw.get("host_id"),
             sandbox_status=raw.get("sandbox_status"),
-            pending_elicitations=[
-                e for e in raw.get("pending_elicitations") or [] if isinstance(e, dict)
-            ],
+            pending_elicitations=(
+                [e for e in raw["pending_elicitations"] if isinstance(e, dict)]
+                if isinstance(raw.get("pending_elicitations"), list)
+                else None
+            ),
         )
 
 
