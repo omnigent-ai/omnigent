@@ -19,6 +19,7 @@ from collections.abc import Awaitable, Callable, Iterable
 
 from omnigent.inner._subprocess_lifecycle import await_joined
 
+# custom-lint: disable-next=workspace-scoped-cache -- keyed by unique session id; order only
 _queues: dict[str, deque[asyncio.Future[None]]] = {}
 
 
