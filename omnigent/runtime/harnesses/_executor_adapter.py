@@ -906,8 +906,11 @@ class ExecutorAdapter(HarnessApp):
                             self._session_key, content
                         )
                         outcome = "executor_accepted" if accepted else "executor_refused"
-                    except InjectionDeliveryAmbiguous:
+                    except InjectionDeliveryAmbiguous as exc:
                         # The harness may already hold the message; resending could duplicate it.
+                        _logger.warning(
+                            "Live message delivery is ambiguous; not resending: %s", exc
+                        )
                         accepted, outcome = True, "executor_ambiguous"
                     except BaseException as exc:
                         log_input_event(
