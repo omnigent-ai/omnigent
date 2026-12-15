@@ -63,6 +63,7 @@ from omnigent.spaces.telemetry import note
 from omnigent.stores import ConversationStore
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.space_store import (
+    Busy,
     CapacityExceeded,
     Conflict,
     CorruptData,
@@ -70,6 +71,7 @@ from omnigent.stores.space_store import (
     NotFound,
     SpaceStore,
     is_space_id,
+    request_cleanup_state,
 )
 from omnigent.stores.space_store.cache import SpaceCache
 from omnigent.stores.space_store.deadline import (
@@ -137,6 +139,7 @@ _OMNIGENT_CODES = {
 }
 _SPACE_ERRORS = (
     SpaceError,
+    Busy,
     NotFound,
     Conflict,
     InvalidInput,
@@ -183,9 +186,9 @@ def space_failure(error: Exception, request_id: str | None = None) -> JSONRespon
         code, message, status = "CONSTRAINT_VIOLATION", str(error), 409
     elif isinstance(error, NotFound):
         code, message, status = "NOT_FOUND", str(error), 404
-    elif isinstance(error, Conflict) and error.reason == "busy":
-        # Other writers held the space's rule guard; the write changed nothing and is safe
-        # to retry with the same operation ID.
+    elif isinstance(error, Busy) or (isinstance(error, Conflict) and error.reason == "busy"):
+        # A coordination step timed out; retry the same operation ID to recover any
+        # committed result.
         code, message, status = "UNAVAILABLE", str(error), 503
         details = {**(details or {}), "reason": "busy", "retryable": True}
         headers["Retry-After"] = "1"
@@ -308,6 +311,9 @@ class _SpaceRoute(APIRoute):
                 return space_failure(SpaceError("NOT_FOUND", "Not found", 404))
             space_id = request.path_params.get("app_id") or request.path_params.get("space_id")
             note(space_caller=_caller(request), space_id=space_id)
+            # One bounded cleanup step per request: the box is visible to the
+            # handler's threadpool calls (contexts are copied, the box is not).
+            token = request_cleanup_state.set({"drained": False})
             try:
                 decision = self._owner_gate(request, space_id)
                 # An RPC's method is in its body: its handler refuses the writes among them.
@@ -379,7 +385,7 @@ class _SpaceRoute(APIRoute):
                         "PERMISSION_DENIED" if exc.status_code == 403 else "INVALID_ARGUMENT",
                         detail or "Invalid request content or origin",
                         exc.status_code,
-                    )
+                    ),
                 )
             finally:
                 # Refused or cancelled before the handler ran: no worker was started, and what
@@ -392,8 +398,11 @@ class _SpaceRoute(APIRoute):
                     if release is not None:
                         await asyncio.shield(asyncio.ensure_future(release()))
                 finally:
-                    if admission is not None:
-                        admission()
+                    try:
+                        if admission is not None:
+                            admission()
+                    finally:
+                        request_cleanup_state.reset(token)
             response.headers.update(_NO_STORE)
             return response
 
