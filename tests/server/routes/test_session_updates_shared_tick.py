@@ -1119,3 +1119,57 @@ async def test_a_member_joining_a_stale_schedule_starts_one_interval_out(
         ticks.append(last)
         assert stepped_clock.now == last
     assert ticks == [108.0, 109.0, 110.0]
+
+
+async def test_a_member_that_wakes_late_takes_the_tick_a_read_already_served(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A member whose timer fires after another member's read finished takes that tick.
+
+    The follower samples the clock at 100.0 and registers its timer 0.3 s later, so it
+    fires at 101.3. The leader's read for tick 101 finishes at 101.2, and sets the
+    schedule to 102.2. The follower must take tick 101 that read served, not wait
+    again for 102.2 and skip it.
+    """
+    now = {"t": 100.0}
+    timers: list[tuple[float, asyncio.Future[None]]] = []
+    skew = {"next": 0.0}
+
+    def monotonic() -> float:
+        return now["t"]
+
+    async def sleep(seconds: float) -> None:
+        deadline = now["t"] + skew["next"] + seconds
+        skew["next"] = 0.0
+        waiter: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        timers.append((deadline, waiter))
+        await waiter
+
+    def fire_timers_due_by(at: float) -> None:
+        now["t"] = at
+        for deadline, waiter in list(timers):
+            if deadline <= at:
+                timers.remove((deadline, waiter))
+                waiter.set_result(None)
+
+    monkeypatch.setattr(session_updates_hub, "_monotonic", monotonic)
+    monkeypatch.setattr(session_updates_hub, "_sleep", sleep)
+    hub = session_updates_hub.SessionUpdatesHub()
+
+    skew["next"] = 0.3
+    follower = asyncio.create_task(hub.wait_for_tick(1.0, None))
+    await asyncio.sleep(0)
+    assert [deadline for deadline, _ in timers] == [101.3]
+
+    leader = asyncio.create_task(hub.wait_for_tick(1.0, None))
+    await asyncio.sleep(0)
+    fire_timers_due_by(101.0)
+    assert await asyncio.wait_for(leader, timeout=2) == 101.0
+
+    async def read(_ids: list[str]) -> dict[str, None]:
+        now["t"] = 101.2
+        return {}
+
+    await hub.tick(101.0, read)
+    fire_timers_due_by(101.3)
+    assert await asyncio.wait_for(follower, timeout=2) == 101.0

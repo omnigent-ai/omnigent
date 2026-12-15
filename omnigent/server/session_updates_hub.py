@@ -92,8 +92,13 @@ class SessionUpdatesHub:
             member waking for the same read.
         """
         self._interval = interval
+        # The tick this member last slept for. A read for it, or a later one, that
+        # finished while this member's wake-up ran late serves that tick too.
+        awaited: float | None = None
         while True:
             now = _monotonic()
+            if awaited is not None and self._tick is not None and self._tick >= awaited:
+                return awaited
             reading = self._result is not None and not self._result.done()
             if self._due is None:
                 self._due = now + interval
@@ -103,6 +108,7 @@ class SessionUpdatesHub:
                 # schedule): restart the schedule, never replay missed ticks.
                 self._due = due = now + interval
             if due > now:
+                awaited = due
                 await _sleep(due - now)
             elif reading and self._result is not None and (self._tick or 0.0) < due:
                 # An earlier tick's read is still running: wait for it, then take
