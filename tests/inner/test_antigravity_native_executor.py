@@ -540,27 +540,33 @@ def test_run_turn_completes_once_agy_reports_the_turn_finished(
     assert events[0].response is None
 
 
+@pytest.mark.parametrize("started", [True, False], ids=["agy-still-runs", "agy-never-started"])
 def test_run_turn_waits_out_a_running_turn_until_its_budget(
     tmp_path: Path,
     injected: dict[str, object],
     agy_status: _AgyStatusScript,
     monkeypatch: pytest.MonkeyPatch,
+    started: bool,
 ) -> None:
     """
-    A turn agy keeps running, including one parked on a permission prompt, never completes.
+    A turn agy keeps running, including one parked on a permission prompt, stays open.
 
     agy reports a cascade RUNNING while a permission prompt waits, so the turn stays
-    open until its budget, then fails without abandoning agy's still-running work.
+    open until its budget. It then ends without failing, since agy's reader still
+    mirrors the reply and closes the turn. A message agy never started still fails.
     """
     _seed_state(tmp_path)
-    agy_status.entries = [_summary("RUNNING")]
+    agy_status.entries = [_summary("RUNNING" if started else "IDLE")]
+    agy_status.screens = [False]
     monkeypatch.setattr(executor_mod, "_TURN_COMPLETION_TIMEOUT_S", 0.0)
     events = asyncio.run(_run(_executor(tmp_path), "run the tests"))
     assert len(_injected(injected)) == 1
     assert len(events) == 1
-    assert isinstance(events[0], ExecutorError)
-    assert "still working" in events[0].message
-    assert events[0].preserve_session is True
+    if started:
+        assert isinstance(events[0], TurnComplete)
+    else:
+        assert isinstance(events[0], ExecutorError)
+        assert "did not start a turn" in events[0].message
 
 
 @pytest.mark.parametrize(
@@ -716,8 +722,7 @@ def test_run_turn_budget_counts_the_time_spent_delivering(
     events = asyncio.run(_run(_executor(tmp_path), "long task"))
     assert agy_status.reads == 1
     assert len(events) == 1
-    assert isinstance(events[0], ExecutorError)
-    assert "still working" in events[0].message
+    assert isinstance(events[0], TurnComplete)
 
 
 def test_run_turn_reads_agy_idle_twice_a_poll_apart(
