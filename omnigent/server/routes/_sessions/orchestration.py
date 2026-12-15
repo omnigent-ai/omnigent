@@ -185,6 +185,10 @@ from omnigent.server.creation_logging import creation_metadata, creation_stage, 
 from omnigent.server.failed_status_diagnostics import failed_status_intake_attributes
 from omnigent.server.feature_flags import Feature
 from omnigent.server.host_registry import HostConnection, HostRegistry, RunnerExitReports
+from omnigent.server.launch_resolver import (
+    _create_resolved_harness,
+    _derive_terminal_launch_args_from_spec,
+)
 from omnigent.server.managed_hosts import (
     MANAGED_REPO_LABEL_KEY,
     REQUESTED_HOST_ID_LABEL_KEY,
@@ -323,7 +327,6 @@ from omnigent.server.routes._sessions.helpers import (
     _create_and_publish_devin_child,
     _create_session_worktree,
     _delete_stored_session_bundle_after_failure,
-    _derive_terminal_launch_args_from_spec,
     _devin_subagent_labels_from_body,
     _drop_claude_launch_args_from_another_host,
     _emit_server_routing_decision,
@@ -13713,39 +13716,6 @@ async def _routing_host_for_create(
         host_id=body.host_id,
         host_store=host_store,
     )
-
-
-def _create_resolved_harness(
-    agent: Agent,
-    harness_override: str | None,
-    agent_cache: AgentCache | None,
-) -> str | None:
-    """Resolve the harness a create will run on, before any row exists.
-
-    :param agent: The bound agent row.
-    :param harness_override: The request's raw ``harness_override``, if any.
-    :param agent_cache: Cache for loading the agent's parsed spec.
-    :returns: The canonical harness id, or ``None`` when it cannot be resolved.
-    """
-    from omnigent.harness_aliases import canonicalize_harness
-
-    native_agent = native_coding_agent_for_agent_name(agent.name)
-    if native_agent is not None:
-        return native_agent.harness
-    if harness_override:
-        return canonicalize_harness(harness_override) or harness_override
-    if agent_cache is None:
-        return None
-    try:
-        loaded = agent_cache.load(
-            agent.id, agent.bundle_location, expand_env=agent.operator_authored
-        )
-    except (KeyError, AttributeError, ValueError, ImportError, OSError):
-        # An unloadable spec just means "harness unknown"; the create's own
-        # validation reports it.
-        _logger.debug("create-time routing: agent %r failed to load", agent.name, exc_info=True)
-        return None
-    return canonicalize_harness(_spec_harness(loaded.spec)) or None
 
 
 def _fixed_native_routing_harness(
