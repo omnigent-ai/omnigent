@@ -1503,12 +1503,12 @@ class ManagedStartupInputs:
             # Starting the runner starts the session's harness: the allowlist admits it first.
             refusal = await _host_launch_harness_refusal(conv, getattr(app, "state", None))
             if refusal is not None:
-                await self._report_failure(
-                    session_id,
-                    "launch_harness_not_allowed",
-                    f"The agent could not start on the sandbox: {refusal[:1000]}",
-                )
-                return True
+                # Settle the startup as failed, so later scans skip it instead of
+                # refusing and reporting it again.
+                message = f"The agent could not start on the sandbox: {refusal[:1000]}"
+                await self.record_launch_failure(session_id, message)
+                await self._report_failure(session_id, "launch_harness_not_allowed", message)
+                return False
             attempt = await _launch_runner_on_host(
                 conv, self.conversations, self.hosts, connection
             )

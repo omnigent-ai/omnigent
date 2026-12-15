@@ -4806,3 +4806,71 @@ async def test_timer_admits_its_session_harness_before_waking_it(
         assert status == "failed"
         assert details["error_code"] == "harness_not_allowed"
         assert "claude-sdk" in details["error"]
+
+
+async def test_refused_pending_startup_settles_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A pending startup whose harness the allowlist refuses is settled, not rescanned.
+
+    Starting its runner would start the excluded harness, so no runner is launched.
+    The startup is marked failed and reported once; a later scan of the host skips it.
+    """
+    from types import SimpleNamespace
+
+    from omnigent.server.host_registry import HostRegistry
+    from omnigent.server.routes import sessions as sessions_facade
+    from omnigent.server.startup_inputs import STARTUP_LABEL, ManagedStartupInputs
+
+    db_uri = f"sqlite:///{tmp_path / 'chat.db'}"
+    agent_store = SqlAlchemyAgentStore(db_uri)
+    conversation_store = SqlAlchemyConversationStore(db_uri)
+    file_store = SqlAlchemyFileStore(db_uri)
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    agent_cache = AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache")
+    _ensure_default_agents(agent_store, artifact_store, agent_cache)
+    init_runtime(
+        conversation_store=conversation_store,
+        agent_store=agent_store,
+        agent_cache=agent_cache,
+        file_store=file_store,
+    )
+    polly = agent_store.get_by_name("polly")
+    assert polly is not None
+    conv = conversation_store.create_conversation(title="pending start", agent_id=polly.id)
+    conversation_store.set_host_id(conv.id, "ab" * 16, workspace="/tmp/pending-start")
+    conversation_store.set_labels(conv.id, {STARTUP_LABEL: "pending"})
+
+    launches: list[str] = []
+    failures: list[str] = []
+
+    async def _launch(target: Any, *_a: Any, **_kw: Any) -> Any:
+        launches.append(target.id)
+        raise AssertionError("the excluded harness must not be launched")
+
+    async def _no_housekeeping(*_a: Any, **_kw: Any) -> None:
+        return None
+
+    inputs = ManagedStartupInputs(conversation_store, HostRegistry())
+    real_report = inputs._report_failure
+
+    async def _record_failure(session_id: str, failure_id: str, message: str, **kw: Any) -> None:
+        failures.append(message)
+        await real_report(session_id, failure_id, message, **kw)
+
+    monkeypatch.setattr(sessions_facade, "_launch_runner_on_host", _launch)
+    monkeypatch.setattr(inputs, "_housekeeping", _no_housekeeping)
+    monkeypatch.setattr(inputs, "_report_failure", _record_failure)
+    app = SimpleNamespace(state=SimpleNamespace(allowed_harnesses=lambda: ["codex-native"]))
+    connection = SimpleNamespace(host_id="ab" * 16)
+    try:
+        await inputs._recover_session(app, conv.id, connection)  # type: ignore[arg-type]
+        await inputs._recover_session(app, conv.id, connection)  # type: ignore[arg-type]
+    finally:
+        await inputs.shutdown()
+
+    assert launches == []
+    assert len(failures) == 1, failures
+    assert "claude-sdk" in failures[0]
+    settled = conversation_store.get_conversation(conv.id)
+    assert settled is not None and settled.labels.get(STARTUP_LABEL) == "failed"
