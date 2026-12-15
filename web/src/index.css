@@ -3031,6 +3031,12 @@ body {
 .tiptap-md-content .ProseMirror {
   outline: none;
 }
+/* Every resize re-lays out the whole rich document, so a long one stalls. Top-level
+ * blocks skip layout while offscreen; the 3rem estimate is only a placeholder. */
+.tiptap-md-content.tiptap-md-large .ProseMirror > * {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 3rem;
+}
 .tiptap-md-content .ProseMirror h1 {
   font-size: 1.75em;
   font-weight: 700;

@@ -734,6 +734,85 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
       expect(useChatStore.getState().sessionStatus).toBe("waiting");
     });
 
+    it("keeps a saved send, labelled waiting, until the agent takes it", () => {
+      const saved = {
+        tempId: "temp_saved",
+        content: [{ type: "input_text" as const, text: "queued" }],
+        posted: true,
+        pendingId: "pending_saved",
+      };
+      const bubbles = (pending: PendingUserMessage[]) =>
+        withUncommittedUserBubbles([], pending, [], null);
+      // A reload replays it from the snapshot's pending inputs, already waiting.
+      expect(bubbles([{ ...saved, posted: undefined, replayed: true }])).toMatchObject([
+        { waiting: true },
+      ]);
+      useChatStore.setState({
+        conversationId: "conv_abc",
+        sessionStatus: "running",
+        status: "streaming",
+        pendingUserMessages: [saved],
+      });
+      expect(bubbles([saved])[0]).not.toMatchObject({ waiting: true });
+      handleSessionEvent({ type: "session_status", conversationId: "conv_abc", status: "idle" });
+      expect(bubbles(useChatStore.getState().pendingUserMessages)).toMatchObject([
+        { waiting: true },
+      ]);
+      handleSessionEvent({
+        type: "session_input_consumed",
+        itemId: "item_saved",
+        itemType: "message",
+        data: { role: "user", content: saved.content },
+        clearedPendingId: "pending_saved",
+      });
+      expect(useChatStore.getState().pendingUserMessages).toEqual([]);
+      expect(useChatStore.getState().blocks.filter((b) => b.type === "user_message")).toHaveLength(
+        1,
+      );
+      // A /loop run's replayed copy: its consumed event names no entry, so it settles by origin and content.
+      useChatStore.setState({
+        pendingUserMessages: [
+          {
+            tempId: "pending_loop",
+            content: [{ type: "input_text" as const, text: "tick" }],
+            replayed: true,
+            origin: "loop",
+          },
+        ],
+      });
+      handleSessionEvent({
+        type: "session_input_consumed",
+        itemId: "item_loop",
+        itemType: "message",
+        data: { role: "user", content: [{ type: "input_text", text: "tick" }], origin: "loop" },
+      });
+      handleSessionEvent({ type: "session_status", conversationId: "conv_abc", status: "idle" });
+      expect(useChatStore.getState().pendingUserMessages).toEqual([]);
+      expect(useChatStore.getState().blocks.filter((b) => b.type === "user_message")).toHaveLength(
+        2,
+      );
+    });
+
+    it("drops a replayed send that Stop cancelled, when idle follows the interrupt", () => {
+      // Tab B reloaded while the send was queued; the snapshot replays it by its server id.
+      useChatStore.setState({
+        conversationId: "conv_abc",
+        sessionStatus: "running",
+        status: "streaming",
+        pendingUserMessages: [
+          {
+            tempId: "pending_cancelled",
+            content: [{ type: "input_text" as const, text: "queued" }],
+            replayed: true,
+          },
+        ],
+      });
+      // Another tab pressed Stop: the server deleted the unsent input and emitted no receipt.
+      handleSessionEvent({ type: "session_interrupted", requestedAt: 0 });
+      handleSessionEvent({ type: "session_status", conversationId: "conv_abc", status: "idle" });
+      expect(useChatStore.getState().pendingUserMessages).toEqual([]);
+    });
+
     it.each([
       {
         agentName: "claude-native-ui (fork ag_old) (switch ag_current)",

@@ -10,11 +10,12 @@ from sqlalchemy import LargeBinary, event, func, select, type_coerce
 from omnigent.db.compression import decode
 from omnigent.db.db_models import SqlPreference, workspace_scope
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.preference_sync import PreferenceMutation, PreferenceSnapshot
+from omnigent.preference_sync import MAX_CONFLICTS, PreferenceMutation, PreferenceSnapshot
 from omnigent.stores.preference_store.sqlalchemy_store import (
     SqlAlchemyPreferenceStore,
     _fingerprint,
 )
+from tests._helpers.statements import recorded_statements
 
 
 @pytest.fixture
@@ -201,6 +202,68 @@ def test_conflict_alternatives_resolution_and_stale_resolution(store):
     assert store.apply(resolved, user_id="alice") == result
     assert store.apply(alternatives[0], user_id="alice").status == "conflict"
     assert store.read(user_id="alice").conflicts == []
+
+
+@pytest.mark.parametrize("conflict_count", [0, 1, MAX_CONFLICTS])
+def test_resolving_conflicts_uses_one_bounded_read(store, conflict_count):
+    initial = store.apply(mutation(store), user_id="alice")
+    conflicts = [mutation(store, value=f"alternative-{index}") for index in range(conflict_count)]
+    for conflict in conflicts:
+        assert store.apply(conflict, user_id="alice").status == "conflict"
+    resolution = mutation(
+        store, version=1, resolves=[conflict.operation_id for conflict in conflicts]
+    )
+
+    with recorded_statements(engines=[store._engine]) as statements:
+        result = store.apply(resolution, user_id="alice")
+
+    assert result.status == "unchanged"
+    assert result.entry == initial.entry
+    assert result.revision == conflict_count + 2
+    assert store.read(user_id="alice").conflicts == []
+    assert store.apply(resolution, user_id="alice") == result
+    reads = [
+        sql
+        for sql in statements
+        if sql.lstrip().upper().startswith("SELECT") and "FROM preferences" in sql
+    ]
+    # Metadata, receipt and current value, plus one read for all requested conflicts.
+    assert len(reads) == 3 + bool(conflict_count), reads
+    if conflict_count:
+        [batch] = [sql for sql in reads if " IN (" in sql]
+        if store._engine.dialect.name != "sqlite":
+            assert "FOR UPDATE" in batch
+
+
+@pytest.mark.parametrize("invalid", ["missing", "other_key", "other_user", "other_workspace"])
+def test_invalid_conflict_in_resolution_batch_rolls_back(store, invalid):
+    store.apply(mutation(store), user_id="alice")
+    valid = mutation(store, value="alternative")
+    assert store.apply(valid, user_id="alice").status == "conflict"
+    invalid_id = uuid4()
+    if invalid != "missing":
+        user = "bob" if invalid == "other_user" else "alice"
+        workspace = 17 if invalid == "other_workspace" else 0
+        key = {"kind": "harness", "name": "default"} if invalid == "other_key" else None
+        with workspace_scope(workspace):
+            store.apply(mutation(store, user=user, key=key, value="first"), user_id=user)
+            foreign = mutation(store, user=user, key=key, value="second")
+            assert store.apply(foreign, user_id=user).status == "conflict"
+            invalid_id = foreign.operation_id
+    before = store.read(user_id="alice")
+    resolution = mutation(store, version=1, resolves=[valid.operation_id, invalid_id])
+
+    with pytest.raises(OmnigentError, match="Conflict no longer") as error:
+        store.apply(resolution, user_id="alice")
+
+    assert error.value.code == ErrorCode.CONFLICT
+    assert store.read(user_id="alice") == before
+    corrected = resolution.model_copy(update={"resolves": [valid.operation_id]})
+    assert store.apply(corrected, user_id="alice").status == "unchanged"
+    assert valid not in store.read(user_id="alice").conflicts
+    if invalid != "missing":
+        with workspace_scope(workspace):
+            assert foreign in store.read(user_id=user).conflicts
 
 
 def test_reject_invalid_resolution_without_changes(store):
