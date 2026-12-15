@@ -2763,6 +2763,11 @@ def test_a_viewer_write_that_lands_after_deletion_is_still_cleaned_up(
         files.list_page("spaces", after=None, limit=1)
     bobs = store.user_files("bob", owner_registration=bob.registration)
     assert bobs.list_page("spaces", after=None, limit=1)[0] == [app["id"]]
+    # The other viewer's own record is all that is left in the collection, for both endings.
+    progress = bob.rpc(
+        app["id"], app["published_revision"], "data.v1.list", {"collection": "progress"}
+    )
+    assert [item["id"] for item in progress["items"]] == ["b1"]
 
 
 @pytest.mark.parametrize("write", ["draft", "space_session"])

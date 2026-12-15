@@ -286,39 +286,6 @@ def test_the_least_recently_used_file_is_evicted_first(scope: LocalSpaceFiles) -
     assert keyed_files.read_json(f"{long_directory}/a.json") == {"n": "A"}  # evicted: read again
 
 
-def test_the_memory_held_stays_within_the_budget_for_deeply_nested_documents(
-    scope: LocalSpaceFiles,
-) -> None:
-    # Many small containers make a document's Python objects far larger than its JSON: the
-    # memory actually retained by the cache, measured, must stay within the budget it enforces.
-    import gc
-    import tracemalloc
-
-    document = {"items": [{} for _ in range(8000)]}  # about 24 KB of JSON, 8,002 nodes
-    names = [f"data/cards/{index}.json" for index in range(20)]
-    for name in names:
-        _write(scope, name, document)
-    budget = 200_000
-    cache = _cache(max_bytes=budget, per_space_bytes=budget)
-    files = cache.files(scope, SPACE, SHARED)
-
-    gc.collect()
-    tracemalloc.start()
-    try:
-        before = tracemalloc.get_traced_memory()[0]
-        for name in names:
-            assert files.read_json(name) == document
-        gc.collect()
-        retained = tracemalloc.get_traced_memory()[0] - before
-    finally:
-        tracemalloc.stop()
-
-    assert retained <= budget * 1.25, retained
-    # The cache did hold documents: the newest is answered from memory, not from storage.
-    _write_behind_the_cache(scope, names[-1], {"items": []})
-    assert files.read_json(names[-1]) == document
-
-
 def _retained_by(work: Callable[[], None]) -> int:
     """The bytes still allocated after *work*, measured with tracemalloc."""
     import gc
@@ -333,6 +300,31 @@ def _retained_by(work: Callable[[], None]) -> int:
         return tracemalloc.get_traced_memory()[0] - before
     finally:
         tracemalloc.stop()
+
+
+def test_the_memory_held_stays_within_the_budget_for_deeply_nested_documents(
+    scope: LocalSpaceFiles,
+) -> None:
+    # Many small containers make a document's Python objects far larger than its JSON: the
+    # memory actually retained by the cache, measured, must stay within the budget it enforces.
+    document = {"items": [{} for _ in range(8000)]}  # about 24 KB of JSON, 8,002 nodes
+    names = [f"data/cards/{index}.json" for index in range(20)]
+    for name in names:
+        _write(scope, name, document)
+    budget = 200_000
+    cache = _cache(max_bytes=budget, per_space_bytes=budget)
+    files = cache.files(scope, SPACE, SHARED)
+
+    def read_every_document() -> None:
+        for name in names:
+            assert files.read_json(name) == document
+
+    retained = _retained_by(read_every_document)
+
+    assert retained <= budget * 1.25, retained
+    # The cache did hold documents: the newest is answered from memory, not from storage.
+    _write_behind_the_cache(scope, names[-1], {"items": []})
+    assert files.read_json(names[-1]) == document
 
 
 def test_scoped_drops_are_charged_and_past_a_bound_the_whole_space_goes(

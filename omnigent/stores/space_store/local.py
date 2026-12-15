@@ -279,6 +279,7 @@ class LocalSpaceFiles(SpaceFiles):
     def delete_tree(self, path: str) -> None:
         target = self._resolve(path)
         trash = self._tmp_dir.parent / ".trash" / f"tree-{uuid.uuid4().hex}"
+        check_write_fence()
         trash.parent.mkdir(parents=True, exist_ok=True)
         check_write_fence()  # just before the move: preparing the trash can take time
         # Moved out in one rename, so readers never see a partly removed directory.
@@ -315,6 +316,7 @@ class LocalSpaceFiles(SpaceFiles):
 
     def mkdirs(self, path: str) -> None:
         self._resolve(path)
+        check_write_fence()
         if self._create_root:
             self._root.mkdir(parents=True, exist_ok=True)
         # One level at a time below the root, never with ``parents``: if a deletion moves
@@ -322,6 +324,7 @@ class LocalSpaceFiles(SpaceFiles):
         current = self._root
         for part in validate_relative_path(path):
             current = current / part
+            check_write_fence()  # each level is a change, and the one before can take time
             try:
                 current.mkdir(exist_ok=True)
             except FileNotFoundError:
@@ -527,9 +530,11 @@ class LocalSpaceStore(SpaceStore):
         note.parent.mkdir(parents=True, exist_ok=True)
         note.touch()
         with self._owner_index(owner_dir):
+            check_write_fence()  # after the wait for the owner's index
             segment = self._segment_with_room(owner_dir)
             (owner_dir / segment).mkdir(parents=True, exist_ok=True)
             directory = self._space_dir(space.id)
+            check_write_fence()
             (directory / "files").mkdir(parents=True)
             _replace_file(
                 self._tmp_dir, directory / _METADATA_FILE, self._metadata(space, segment)
@@ -659,6 +664,7 @@ class LocalSpaceStore(SpaceStore):
             if found is None:
                 return False
             space, segment = found
+            check_write_fence()  # after the wait for the metadata lock
             trash.parent.mkdir(parents=True, exist_ok=True)
             check_write_fence()  # just before the move: preparing the trash can take time
             try:
