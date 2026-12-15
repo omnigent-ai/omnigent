@@ -1085,6 +1085,13 @@ def create_spaces_router(
         ownership is unknown is dropped; a space acquired recently is served uncached for its grace
         period, then caught up once. Off, it reads only in-memory state.
         """
+        if not enabled:
+            # The drain starts at the first request after the feature turns off, also one that
+            # names no space yet, such as a create: it is admitted under the fence too.
+            if drain_completing[0] and owner_cache.epoch_value == 0:
+                drain_completing[0] = False
+            if owner_cache.epoch_value > 0 and drain_until[0] is None and not drain_completing[0]:
+                drain_until[0] = clock() + drain_seconds
         if space_id is None or not is_space_id(space_id):
             return _OwnerDecision()
         if enabled and (drain_until[0] is not None or drain_completing[0]):
@@ -1100,10 +1107,6 @@ def create_spaces_router(
                 warming=True,
             )
         if not enabled:
-            if drain_completing[0] and owner_cache.epoch_value == 0:
-                drain_completing[0] = False
-            if owner_cache.epoch_value > 0 and drain_until[0] is None and not drain_completing[0]:
-                drain_until[0] = clock() + drain_seconds
             if drain_until[0] is not None and clock() < drain_until[0]:
                 # Draining: owner routing and write refusals stay on, nothing is served or filled.
                 return _uncached_decision(space_id)
@@ -1240,11 +1243,9 @@ def create_spaces_router(
             request.state.admitted_generation, request.state.admitted_stamp = admitted
             if request.state.write_fenced and is_space_id(space_id):
                 request.state.space_admission = _admitted(space_id)
-        # Counted even with the feature off: a write still running when the feature turns on must
-        # bar cached serving until it ends. The count is an in-memory dictionary entry, taken
-        # here, in the step that admits the request, before it awaits anything.
-        # Whether its writes push their commits is decided here too, not when its worker starts.
+        # Whether its writes push their commits is decided here, not when its worker starts.
         request.state.space_pushing = enabled
+        # Count writes even while disabled: an in-flight write bars cached serving after enable.
         if decision.cache is None and decision.routing_key is None and space_id:
             decision = replace(decision, track=_track_uncached)
             _reserve(request, decision.track, space_id)

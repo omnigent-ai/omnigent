@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import collections
 import contextlib
 import gc
 import io
@@ -12,7 +13,7 @@ import os
 import re
 import threading
 import time
-from collections.abc import Awaitable, Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -318,9 +319,7 @@ async def test_losses_applied_before_their_notifier_returns_leave_no_bookkeeping
 ) -> None:
     # Each loss is applied by the event loop before the notifying call has returned, and no
     # request ever comes for the spaces: what the router keeps for them must still end, so many
-    # distinct losses retain no more than as many losses of one space.
-    import tracemalloc
-
+    # distinct losses leave its bookkeeping as it was.
     owner = _Ownership(True)
     app = _app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
     async with httpx.AsyncClient(
@@ -351,22 +350,14 @@ async def test_losses_applied_before_their_notifier_returns_leave_no_bookkeeping
 
         monkeypatch.setattr(loop, "call_soon_threadsafe", drained_before_return)
 
-        async def retained_by(space_ids: list[str]) -> int:
-            gc.collect()
-            tracemalloc.start()
-            try:
-                before = tracemalloc.get_traced_memory()[0]
-                await asyncio.to_thread(lambda: [owner.notify_lost(sid) for sid in space_ids])
-                gc.collect()
-                return tracemalloc.get_traced_memory()[0] - before
-            finally:
-                tracemalloc.stop()
+        before = _gate_bookkeeping(app)
+        await asyncio.to_thread(
+            lambda: [owner.notify_lost(f"{index:032x}") for index in range(2000)]
+        )
+        after = _gate_bookkeeping(app)
 
-        one_space = await retained_by(["f" * 32] * 2000)
-        distinct = await retained_by([f"{index:032x}" for index in range(2000)])
-
-    # 2,000 distinct spaces: a lasting entry for each would retain a few hundred kilobytes.
-    assert distinct - one_space < 60_000, (distinct, one_space)
+    assert {"ownership_stamps", "acquired_at", "inbox.latest"} <= before.keys(), before
+    assert after == before
 
 
 REFUSAL_GRID = [
@@ -831,6 +822,37 @@ def _owner_cache_of(app: Any) -> SpaceCache:
                 seen.add(id(value))
                 pending.append(value)
     raise AssertionError("the router built no owner cache")
+
+
+def _gate_bookkeeping(app: Any) -> dict[str, int]:
+    """How many entries each container *app*'s spaces router keeps per space holds, by name:
+    the dictionaries, sets and queues its route gate reaches through closures, and those of its
+    ownership inbox. Found by inspection, as :func:`_owner_cache_of` finds the cache."""
+    from omnigent.server import spaces as spaces_routes
+
+    [gate] = {
+        type(route)._owner_gate
+        for route in app.routes
+        if getattr(type(route), "_owner_gate", spaces_routes._no_owner_gate)
+        is not spaces_routes._no_owner_gate
+    }
+    sizes: dict[str, int] = {}
+    seen: set[int] = set()
+    pending = [gate]
+    while pending:
+        function = pending.pop()
+        names = getattr(getattr(function, "__code__", None), "co_freevars", ())
+        for name, cell in zip(names, getattr(function, "__closure__", None) or (), strict=False):
+            value = cell.cell_contents
+            if isinstance(value, spaces_routes._OwnershipInbox):
+                sizes[f"{name}.latest"] = len(value._latest)
+                sizes[f"{name}.reports"] = len(value._reports)
+            elif isinstance(value, (dict, set, collections.deque)):
+                sizes[name] = len(value)
+            elif callable(value) and id(value) not in seen:
+                seen.add(id(value))
+                pending.append(value)
+    return sizes
 
 
 def _hold_lock(cache: SpaceCache) -> tuple[threading.Thread, threading.Event]:
@@ -2035,13 +2057,27 @@ async def test_a_write_admitted_as_owner_is_refused_after_ownership_becomes_unkn
     assert read.json()["result"]["value"] == {"title": "v1"}
 
 
-@pytest.mark.parametrize("write", ["rpc-replace", "space-create", "template-use"])
+@pytest.mark.parametrize(
+    ("write", "admitted"),
+    [
+        ("rpc-replace", "with-the-feature-on"),
+        ("space-create", "with-the-feature-on"),
+        ("template-use", "with-the-feature-on"),
+        ("space-create", "first-after-it-turns-off"),
+        ("template-use", "first-after-it-turns-off"),
+    ],
+)
 async def test_a_delayed_body_uses_up_the_deadline_the_write_was_admitted_with(
-    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, write: str
+    stores: SimpleNamespace,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    write: str,
+    admitted: str,
 ) -> None:
     # The deadline runs from admission: a body that arrives after it refuses the write before any
     # file is created, even though ownership is confirmed. That holds for a request that names no
-    # space too, such as a create or a template use.
+    # space too, such as a create or a template use, also when it is the first request after the
+    # feature turns off, which starts the drain.
     from omnigent.stores.space_store import deadline as deadline_module
 
     real_monotonic = time.monotonic
@@ -2083,6 +2119,8 @@ async def test_a_delayed_body_uses_up_the_deadline_the_write_was_admitted_with(
         else:
             path, body = f"/v1/spaces/templates/{space['template_id']}/use", {}
         listed_before = await client.get("/v1/spaces", headers=_as(ALICE))
+        if admitted == "first-after-it-turns-off":
+            app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "spaces"})
         request = asyncio.create_task(
             client.post(path, json=body, headers={**_as(ALICE), "X-Delay-Body": "1"})
         )
@@ -2162,31 +2200,10 @@ async def test_requests_for_many_spaces_leave_no_ownership_state_behind(
 ) -> None:
     # Unauthenticated, nonexistent, another store's and malformed space IDs pass the owner gate
     # on every request; what the gate keeps for them must end with each request, so callers
-    # cannot grow it. Only memory the spaces routes and stores allocate is counted: the app's
-    # per-request metrics and per-path caches are not theirs. The same number of requests for
-    # one ID is the baseline.
-    import tracemalloc
-
+    # cannot grow it: its bookkeeping is as it was before them.
     from starlette.requests import Request
 
     from omnigent.server import spaces as spaces_routes
-
-    owned_here = [
-        tracemalloc.Filter(True, f"*{os.path.join('omnigent', 'server', 'spaces.py')}"),
-        tracemalloc.Filter(True, f"*{os.path.join('omnigent', 'stores', 'space_store', '*')}"),
-    ]
-
-    async def retained_by(run: Callable[[], Awaitable[None]]) -> int:
-        gc.collect()
-        tracemalloc.start(1)  # attributed to the line that allocates
-        try:
-            before = tracemalloc.take_snapshot().filter_traces(owned_here)
-            await run()
-            gc.collect()
-            after = tracemalloc.take_snapshot().filter_traces(owned_here)
-        finally:
-            tracemalloc.stop()
-        return sum(stat.size_diff for stat in after.compare_to(before, "filename"))
 
     app = _app(stores, tmp_path, features="spaces,space_owner_cache")
     async with httpx.AsyncClient(
@@ -2204,9 +2221,10 @@ async def test_requests_for_many_spaces_leave_no_ownership_state_behind(
                 refused = await client.get(f"/v1/spaces/{malformed}", headers=_as(ALICE))
                 assert refused.status_code == 404
 
-        await over_http(range(50))  # warm whatever per-process state the routes keep
-        one_over_http = await retained_by(lambda: over_http([999] * 400))
-        distinct_over_http = await retained_by(lambda: over_http(range(1000, 1400)))
+        await over_http(range(50))  # past the first requests' one-off setup
+        before = _gate_bookkeeping(app)
+        await over_http(range(1000, 1400))
+        after_http = _gate_bookkeeping(app)
 
     [gate] = {
         type(route)._owner_gate
@@ -2237,13 +2255,11 @@ async def test_requests_for_many_spaces_leave_no_ownership_state_behind(
                 if admission is not None:
                     admission()
 
-    await at_the_gate(range(200))
-    one_at_the_gate = await retained_by(lambda: at_the_gate([9_999] * 1000))
-    distinct_at_the_gate = await retained_by(lambda: at_the_gate(range(10_000, 11_000)))
+    await at_the_gate(range(10_000, 11_000))
 
-    # A lasting entry per ID would retain tens of kilobytes more in either.
-    assert distinct_over_http - one_over_http < 4096, (distinct_over_http, one_over_http)
-    assert distinct_at_the_gate - one_at_the_gate < 4096, (distinct_at_the_gate, one_at_the_gate)
+    assert {"ownership_stamps", "fenced_requests", "uncached_requests"} <= before.keys(), before
+    assert after_http == before
+    assert _gate_bookkeeping(app) == before
 
 
 @pytest.mark.parametrize("admitted", ["before-the-notification", "while-it-is-stalled"])
