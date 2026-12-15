@@ -34,7 +34,7 @@ from __future__ import annotations
 import logging
 import threading
 from collections.abc import Callable, Iterator, Mapping, MutableMapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from typing import Any, Generic, TypeVar, overload
 
 from omnigent.db.db_models import current_workspace_id
@@ -94,15 +94,34 @@ class WorkspaceScopedCache(Generic[K, V]):
 
     def _remember_entry(self, scoped: tuple[int, K], value: V) -> None:
         if self._backing is self._indexed_backing:
-            self._workspace_entries.setdefault(scoped[0], {})[scoped[1]] = value
+            try:
+                self._workspace_entries.setdefault(scoped[0], {})[scoped[1]] = value
+            except Exception:
+                self._discard_workspace_index()
+                with suppress(Exception):
+                    _logger.warning(
+                        "Discarding workspace iteration index after a write failed", exc_info=True
+                    )
 
     def _forget_entry(self, scoped: tuple[int, K]) -> None:
         if self._backing is self._indexed_backing:
-            entries = self._workspace_entries.get(scoped[0])
-            if entries is not None:
-                entries.pop(scoped[1], None)
-                if not entries:
-                    del self._workspace_entries[scoped[0]]
+            try:
+                entries = self._workspace_entries.get(scoped[0])
+                if entries is not None:
+                    entries.pop(scoped[1], None)
+                    if not entries:
+                        del self._workspace_entries[scoped[0]]
+            except Exception:
+                self._discard_workspace_index()
+                with suppress(Exception):
+                    _logger.warning(
+                        "Discarding workspace iteration index after removal failed", exc_info=True
+                    )
+
+    def _discard_workspace_index(self) -> None:
+        # The backing is authoritative even if optional bookkeeping fails after a write.
+        self._indexed_backing = None
+        self._workspace_entries.clear()
 
     @contextmanager
     def _reset_on_backing_error(self, operation: str) -> Iterator[None]:

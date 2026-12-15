@@ -562,3 +562,70 @@ def test_update_backing_error_preserves_partial_write_behavior(reset_on_error: b
         with pytest.raises(RuntimeError, match="write failed"):
             cache.update({"first": 1, "fail": 2, "last": 3})
         assert cache.items() == [("first", 1)]
+
+
+@pytest.mark.parametrize("error_type", [MemoryError, RuntimeError])
+@pytest.mark.parametrize(
+    "operation", ["set", "setdefault", "update", "pop", "pop_default", "delete"]
+)
+@pytest.mark.parametrize("reset_on_error", [False, True])
+@pytest.mark.parametrize("log_failure", [False, True])
+def test_index_failure_preserves_authoritative_state(
+    error_type: type[Exception],
+    operation: str,
+    reset_on_error: bool,
+    log_failure: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class FailingIndexBucket(dict[str, int]):
+        def __setitem__(self, key: str, value: int) -> None:
+            raise error_type("index unavailable")
+
+        def pop(self, key: str, default: Any = None) -> Any:
+            raise error_type("index unavailable")
+
+    if log_failure:
+
+        def fail_log(*args: Any, **kwargs: Any) -> None:
+            raise RuntimeError("log sink unavailable")
+
+        # Diagnostics are external to the cache and must not undo its completed write.
+        monkeypatch.setattr("omnigent.db.workspace_cache._logger.warning", fail_log)
+
+    cache: WorkspaceScopedCache[str, int] = WorkspaceScopedCache(reset_on_error=reset_on_error)
+    with workspace_scope(1):
+        cache.update({"existing": 1, "retained": 2})
+        # A secondary-index allocation failure must not discard the authoritative write.
+        cache._workspace_entries[1] = FailingIndexBucket(cache._workspace_entries[1])
+    with workspace_scope(2):
+        cache["foreign"] = 9
+    with workspace_scope(1):
+        expected = {"existing": 1, "retained": 2}
+        if operation == "set":
+            cache["new"] = 3
+            expected["new"] = 3
+        elif operation == "setdefault":
+            assert cache.setdefault("new", 3) == 3
+            expected["new"] = 3
+        elif operation == "update":
+            cache.update({"new": 3, "last": 4})
+            expected.update({"new": 3, "last": 4})
+        elif operation == "pop":
+            assert cache.pop("existing") == 1
+            del expected["existing"]
+        elif operation == "pop_default":
+            assert cache.pop("existing", None) == 1
+            del expected["existing"]
+        else:
+            del cache["existing"]
+            del expected["existing"]
+
+        cache["later"] = 5
+        expected["later"] = 5
+        assert cache.keys() == list(expected)
+        assert cache.values() == list(expected.values())
+        assert cache.items() == list(expected.items())
+        assert len(cache) == len(expected)
+        assert all(cache[key] == value for key, value in expected.items())
+    with workspace_scope(2):
+        assert cache.items() == [("foreign", 9)]
