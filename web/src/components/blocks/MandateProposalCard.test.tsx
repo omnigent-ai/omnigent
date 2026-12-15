@@ -1,3 +1,4 @@
+// Guards the chat's mandate proposal card: when a fenced block becomes one, and its states.
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
@@ -176,12 +177,16 @@ const codeBlocks = (container: HTMLElement) => container.querySelectorAll(".chat
 
 describe("a factory-mandate-proposal block", () => {
   it("renders as the card, with the proposal's text from the server", async () => {
-    serve();
+    const server = serve();
     const { view } = renderTranscript([proposalReply()]);
     await statusOf("Waiting for review");
     expect(within(card()).getByRole("heading", { name: "Goals" })).toBeInTheDocument();
     expect(within(card()).getByText("Ship daily.")).toBeInTheDocument();
     expect(codeBlocks(view.container)).toHaveLength(0);
+    // The pending list has it, so it reads no state of its own.
+    expect(server.requests.map((request) => request.path)).not.toContain(
+      `${PROJECT}/factory/mandate-proposals/${PROPOSAL}`,
+    );
   });
 
   it.each([
@@ -383,8 +388,11 @@ describe("the mandate proposal card", () => {
     expect(server.mandate).toBe("## Goals\nShip weekly.");
   });
 
-  it("offers only Dismiss once a newer proposal replaces it", async () => {
-    serve({ pending: [PROPOSAL, NEWER] });
+  it.each([
+    ["an older server, which doesn't say", undefined],
+    ["a server whose mark couldn't be saved", []],
+  ])("offers only Dismiss once a newer proposal replaces it, on %s", async (_case, replacedIds) => {
+    serve({ pending: [PROPOSAL, NEWER], replacedIds });
     renderTranscript([proposalReply()]);
     await statusOf("Replaced by a newer proposal");
     expect(within(card()).getAllByRole("button", { name: /Dismiss|Edit|Accept/ })).toHaveLength(1);
@@ -542,15 +550,6 @@ describe("the mandate proposal card", () => {
       expect(reads).toHaveLength(1);
     },
   );
-
-  it("reads no state for a waiting proposal", async () => {
-    const server = serve();
-    renderTranscript([proposalReply()]);
-    await statusOf("Waiting for review");
-    expect(server.requests.map((request) => request.path)).not.toContain(
-      `${PROJECT}/factory/mandate-proposals/${PROPOSAL}`,
-    );
-  });
 
   it("reads as no longer waiting when it leaves the list with no outcome on record", async () => {
     const server = serve();

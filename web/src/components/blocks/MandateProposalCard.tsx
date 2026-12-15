@@ -114,10 +114,10 @@ export function MandateProposalCard({
     cardState = resolution.state;
     text = resolution.text;
   } else if (listed !== undefined) {
-    // The server says whether its session has proposed since; an older server can't, so
-    // compare with the same session's other waiting proposals.
+    // The server says whether its session has proposed since; an older server can't, and a
+    // mark can fail to save, so compare with the same session's other waiting proposals too.
     const newer =
-      listed.replaced ??
+      listed.replaced === true ||
       (listed.source_session_id !== null &&
         proposals.data!.items.some(
           (item) =>

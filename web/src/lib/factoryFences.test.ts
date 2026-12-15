@@ -1,3 +1,4 @@
+// Guards the fenced-block format the server writes and the chat reads as a Factory card.
 import { describe, expect, it } from "vitest";
 import { MANDATE_PROPOSAL_FENCE, parseFactoryFence } from "./factoryFences";
 

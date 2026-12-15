@@ -31,6 +31,27 @@ def _path(project: str) -> str:
     return f"/v1/projects/{project}/factory/mandate-proposals"
 
 
+def _use_fake_clock(app: Any, db_uri: str) -> tuple[SqlAlchemyBetaFactoryStore, FakeClock]:
+    """Swap in a beta store on a clock the test moves, so write buckets refill only then."""
+    clock = FakeClock()
+    previous = app.state.factory._stores.get("beta")
+    if previous is not None:
+        previous.close()
+    beta = SqlAlchemyBetaFactoryStore(db_uri, gate=app.state.factory.beta_open, clock=clock)
+    app.state.factory._stores["beta"] = beta
+    return beta, clock
+
+
+async def _tool_propose(client: Any, session_id: str, text: str) -> str:
+    """Propose *text* through the role's tool, as a Lead does; returns the tool's output."""
+    response = await _rpc(
+        client, session_id, "tools/call", {"name": "mandate_propose", "arguments": {"text": text}}
+    )
+    result = response.json()["result"]
+    assert not result.get("isError"), response.text
+    return str(result["content"][0]["text"])
+
+
 @pytest.mark.asyncio
 async def test_propose_list_accept_and_dismiss(make: Any, db_uri: str) -> None:
     """Proposals paginate, update settings on acceptance and disappear on dismissal."""
@@ -79,13 +100,7 @@ async def test_propose_list_accept_and_dismiss(make: Any, db_uri: str) -> None:
 async def test_proposals_stop_at_fifty(make: Any, db_uri: str) -> None:
     """Fifty pending mandate proposals fit; the next request preserves those fifty."""
     app, client, project, _ = await make("factory", opted_in=True)
-    clock = FakeClock()
-    previous = app.state.factory._stores.get("beta")
-    if previous is not None:
-        previous.close()
-    app.state.factory._stores["beta"] = SqlAlchemyBetaFactoryStore(
-        db_uri, gate=app.state.factory.beta_open, clock=clock
-    )
+    _, clock = _use_fake_clock(app, db_uri)
     path = _path(project)
     for number in range(50):
         clock.now += 1
@@ -274,20 +289,10 @@ async def test_a_proposal_stays_replaced_after_the_newer_one_is_accepted(
     the same second or not, and stays so once the newer one is accepted."""
     _, client, project, session_id = await make("factory", opted_in=True)
     path = _path(project)
-
-    async def tool_propose(text: str) -> None:
-        response = await _rpc(
-            client,
-            session_id,
-            "tools/call",
-            {"name": "mandate_propose", "arguments": {"text": text}},
-        )
-        assert not response.json()["result"].get("isError"), response.text
-
-    await tool_propose("Ship weekly.")
+    await _tool_propose(client, session_id, "Ship weekly.")
     first = (await client.get(path)).json()["items"][0]
     assert first["replaced"] is False and first["v"] == 1
-    await tool_propose("Ship daily.")
+    await _tool_propose(client, session_id, "Ship daily.")
     items = {item["text"]: item for item in (await client.get(path)).json()["items"]}
     assert items["Ship weekly."]["replaced"] is True
     # Marking it kept when it was proposed.
@@ -381,6 +386,48 @@ async def test_only_the_request_whose_delete_wins_records_the_outcome(
     monkeypatch.setattr(beta, "delete_doc", dismissed_first)
     assert (await client.post(f"{path}/{key}/accept")).json() == {"accepted": True}
     assert beta.get_doc(project, "mandate_outcome", key) is None
+
+
+@pytest.mark.parametrize("fault", ["write rate spent", "page can't be opened"])
+@pytest.mark.asyncio
+async def test_a_lost_replacement_mark_still_reads_replaced(
+    make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    """When the newer proposal's write takes the last token, or the scan for earlier ones
+    can't open their page, the newer proposal still saves and returns its card, and the
+    earlier one still reads replaced while it waits."""
+    from omnigent.factory.beta import store as beta_store
+    from omnigent.factory.beta.kinds import DOC_KINDS
+    from omnigent.factory.beta.mandates import mandate_proposal_fence
+
+    app, client, project, session_id = await make("factory", opted_in=True)
+    beta, _ = _use_fake_clock(app, db_uri)
+    path = _path(project)
+    await _tool_propose(client, session_id, "Ship weekly.")
+    with monkeypatch.context() as patch:
+        if fault == "write rate spent":
+            # People's proposals spend all but one of the bucket's tokens; the clock stands still.
+            for number in range(DOC_KINDS["mandate_proposal"].burst - 2):
+                response = await client.post(path, json={"text": f"Idea {number}"})
+                assert response.status_code == 200, response.text
+        else:
+
+            def cipher_down(*_args: Any, **_kwargs: Any) -> None:
+                raise EnvelopeCipherUnavailableError("cipher unavailable")
+
+            patch.setattr(beta_store, "open_json_envelope_page", cipher_down)
+        output = await _tool_propose(client, session_id, "Ship daily.")
+        if fault == "write rate spent":
+            with pytest.raises(BetaRateLimitError):
+                beta.put_doc(project, "mandate_proposal", uuid.uuid4().hex, {"v": 1, "text": "x"})
+    items = {item["text"]: item for item in (await client.get(path)).json()["items"]}
+    earlier, newer = items["Ship weekly."], items["Ship daily."]
+    assert output.endswith(mandate_proposal_fence(newer["id"]))
+    stored = beta.get_doc(project, "mandate_proposal", earlier["id"])
+    assert stored is not None and "replaced_by" not in stored.payload
+    assert earlier["replaced"] is True and newer["replaced"] is False
+    state = (await client.get(f"{path}/{earlier['id']}")).json()
+    assert state["state"] == "pending" and state["replaced"] is True
 
 
 @pytest.mark.parametrize("same_moment", [False, True])

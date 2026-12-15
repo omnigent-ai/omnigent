@@ -28,7 +28,7 @@ _log = logging.getLogger(__name__)
 
 Outcome = Literal["accepted", "edited", "dismissed"]
 
-# Writes that only cost a card its outcome or a proposal its "replaced" mark when refused.
+# Failures that only cost a card its outcome or a proposal its "replaced" mark.
 _BEST_EFFORT_ERRORS = (BetaStoreError, SQLAlchemyError, EnvelopeCipherUnavailableError)
 
 
@@ -56,16 +56,17 @@ def _proposal_text(doc: Doc) -> str | None:
         return None
 
 
-def proposal_view(doc: Doc) -> dict[str, Any]:
-    """A proposal for a person's inbox. ``replaced`` when its session has proposed since;
-    ``updated_at`` stays when it was proposed, whatever marks it gets later."""
+def proposal_view(doc: Doc, *, newer_waiting: bool = False) -> dict[str, Any]:
+    """A proposal for a person's inbox. ``replaced`` when its session has proposed since:
+    it's marked so, or *newer_waiting*. ``updated_at`` stays when it was proposed, whatever
+    marks it gets later."""
     return {
         "id": doc.key,
         "v": doc.payload.get("v"),
         "text": doc.payload.get("text"),
         "source_session_id": doc.payload.get("source_session_id"),
         "updated_at": doc.payload.get("proposed_at", doc.updated_at),
-        "replaced": isinstance(doc.payload.get("replaced_by"), str),
+        "replaced": newer_waiting or isinstance(doc.payload.get("replaced_by"), str),
     }
 
 
@@ -77,42 +78,58 @@ def _order(doc: Doc) -> tuple[int, str]:
     return when, doc.key
 
 
+def _newer_waiting(docs: list[Doc]) -> set[str]:
+    """Keys of *docs* with a later proposal from their session among them, so an older one
+    reads replaced while a newer waits, even when its mark couldn't be written."""
+    latest: dict[str, tuple[int, str]] = {}
+    for doc in docs:
+        if isinstance(session := doc.payload.get("source_session_id"), str):
+            latest[session] = max(latest.get(session, _order(doc)), _order(doc))
+    return {
+        doc.key
+        for doc in docs
+        if isinstance(session := doc.payload.get("source_session_id"), str)
+        and latest[session] > _order(doc)
+    }
+
+
 def _mark_replaced(runtime: "FactoryRuntime", newer: Doc) -> None:
     """Mark the proposing session's pending proposals that come before *newer* replaced by
     it, in their own documents, so the mark lasts as long as they do. Only predecessors, so
-    two proposals made at once leave exactly one current. A refused write only costs that
-    proposal its mark."""
+    two proposals made at once leave exactly one current. Best effort: readers also compare
+    a session's waiting proposals, so a lost mark matters only once the newer one is resolved,
+    and then leaves the older one actionable, as any waiting proposal is."""
     session = newer.payload.get("source_session_id")
     if not isinstance(session, str):
         return
     newer_order = _order(newer)
-    page = runtime.beta.list_docs(newer.project_id, "mandate_proposal", limit=PAGE_MAX)
-    for doc in page.items:
-        # Each update spends a write, so only the ones still unmarked: usually just the last.
-        if (
-            doc.key == newer.key
-            or doc.payload.get("source_session_id") != session
-            or "replaced_by" in doc.payload
-            or _order(doc) >= newer_order
-        ):
-            continue
+    try:
+        page = runtime.beta.list_docs(newer.project_id, "mandate_proposal", limit=PAGE_MAX)
+        for doc in page.items:
+            # Each update spends a write, so only the ones still unmarked: usually the last.
+            if (
+                doc.key == newer.key
+                or doc.payload.get("source_session_id") != session
+                or "replaced_by" in doc.payload
+                or _order(doc) >= newer_order
+            ):
+                continue
 
-        def mark(
-            current: dict[str, Any], updated_at: int = doc.updated_at
-        ) -> dict[str, Any] | None:
-            if "replaced_by" in current:
-                return None
-            # Keep when it was proposed: the update moves the row's own time.
-            return {
-                **current,
-                "replaced_by": newer.key,
-                "proposed_at": current.get("proposed_at", updated_at),
-            }
+            def mark(
+                current: dict[str, Any], updated_at: int = doc.updated_at
+            ) -> dict[str, Any] | None:
+                if "replaced_by" in current:
+                    return None
+                # Keep when it was proposed: the update moves the row's own time.
+                return {
+                    **current,
+                    "replaced_by": newer.key,
+                    "proposed_at": current.get("proposed_at", updated_at),
+                }
 
-        try:
             runtime.beta.update_doc(newer.project_id, "mandate_proposal", doc.key, mark)
-        except _BEST_EFFORT_ERRORS:
-            _log.warning("Could not mark a replaced mandate proposal", exc_info=True)
+    except _BEST_EFFORT_ERRORS:
+        _log.warning("Could not mark replaced mandate proposals", exc_info=True)
 
 
 def _record_outcome(
@@ -140,6 +157,11 @@ def proposal_state(
     pending = runtime.beta.get_doc(project_id, "mandate_proposal", proposal_id)
     if pending is not None and (text := _proposal_text(pending)) is not None:
         replaced = isinstance(pending.payload.get("replaced_by"), str)
+        if not replaced and isinstance(pending.payload.get("source_session_id"), str):
+            # The cap is below a page, so this reads every waiting proposal.
+            page = runtime.beta.list_docs(project_id, "mandate_proposal", limit=PAGE_MAX)
+            readable = [doc for doc in page.items if _proposal_text(doc) is not None]
+            replaced = proposal_id in _newer_waiting(readable)
         return {"id": proposal_id, "state": "pending", "text": text, "replaced": replaced}
     resolved = runtime.beta.get_doc(project_id, "mandate_outcome", proposal_id)
     if resolved is None:
@@ -243,8 +265,10 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             after=after,
             limit=limit,
         )
+        items = [doc for doc in page.items if _proposal_text(doc) is not None]
+        newer_waiting = _newer_waiting(items)
         return {
-            "items": [proposal_view(doc) for doc in page.items if _proposal_text(doc) is not None],
+            "items": [proposal_view(doc, newer_waiting=doc.key in newer_waiting) for doc in items],
             "next_cursor": page.next_cursor,
         }
 
@@ -268,8 +292,8 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
 
         The mandate is saved first and the proposal deleted after, so a failed save leaves
         the proposal exactly as it was. Only the request whose delete removes it records
-        the outcome. As before this change, nothing serializes an accept with a dismiss of
-        the same proposal at the same instant.
+        the outcome. Nothing serializes an accept with a concurrent dismiss of the same
+        proposal.
         """
         runtime = request.app.state.factory
         project_id = caller.project.id
