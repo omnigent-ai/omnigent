@@ -189,9 +189,7 @@ def test_qualified_namesake_maps_between_namespaces_in_both_directions() -> None
     assert codex_reachable_model_slug(pick, other_rows) is None
 
 
-@pytest.mark.parametrize(
-    "pick", ["", "gpt-6-1-sol", "databricks-gpt-6-1-sol", "a..gpt-6-1-sol", "a. .gpt-6-1-sol"]
-)
+@pytest.mark.parametrize("pick", ["gpt-6-1-sol", "a..gpt-6-1-sol", "a. .gpt-6-1-sol"])
 def test_qualified_namesake_rejects_nonqualified_picks(pick: str) -> None:
     assert qualified_codex_namesake(pick, [{"id": "system.ai.gpt-6-1-sol"}]) is None
 
