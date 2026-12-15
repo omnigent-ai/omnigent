@@ -962,7 +962,11 @@ class NativeInterruptRunner:
         )
 
         bridge_dir = None if self._cached_bridge_dir is None else self._cached_bridge_dir(conv_id)
-        if bridge_dir is None or bridge_dir.parent != bridge_root():
+        state = None
+        if bridge_dir is not None and bridge_dir.parent == bridge_root():
+            state = await asyncio.to_thread(read_bridge_state, bridge_dir)
+        if state is None or state.session_id != conv_id:
+            # A cached bridge falls back to the session id's when its own lookup failed.
             lookup_s = _SESSION_LABEL_LOOKUP_TIMEOUT_SECONDS
             if deadline is not None:
                 lookup_s = min(lookup_s, deadline - time.monotonic())
@@ -989,8 +993,8 @@ class NativeInterruptRunner:
             bridge_dir = bridge_dir_for_bridge_id(
                 labels.get(ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY) or conv_id
             )
-        state = await asyncio.to_thread(read_bridge_state, bridge_dir)
-        if state is None or state.session_id != conv_id:
+            state = await asyncio.to_thread(read_bridge_state, bridge_dir)
+        if bridge_dir is None or state is None or state.session_id != conv_id:
             # A bridge another session owns (or none yet) is not this session's to type into.
             return None
         if self._has_live_turn is not None and self._has_live_turn(conv_id):
