@@ -873,13 +873,28 @@ class FactoryNotifications:
             self._defer_batch(input_id)
             return True
         names = _sender_names(await asyncio.to_thread(load_roles))
+        try:
+            text = ticket_batch_turn([event], names)
+        except TicketValueTooLargeError:
+            # No digest can hold this event, so retrying would fail on every pass.
+            _logger.warning("Skipped digest activity %s: too large for a digest", event.id)
+            settled = await asyncio.to_thread(
+                self._runtime.tickets.set_notification_state,
+                event,
+                NOTIFICATION_SKIPPED,
+                expected=NOTIFICATION_SINGLETON_PENDING,
+            )
+            if settled:
+                _record_outcome("skipped")
+            self._forget_batch(input_id)
+            return False
         batch = NotificationBatch(
             event.workspace_id,
             event.project_id,
             event.actor.user_id,
             recipient,
             ((event.ticket_id, event.id),),
-            ticket_batch_turn([event], names),
+            text,
             event.created_at,
         )
         return await self._deliver_digest(project, batch, input_id, singleton=event)

@@ -665,6 +665,35 @@ def test_ask_questions_keep_the_cap_the_chat_cards_assume() -> None:
 
 
 @pytest.mark.asyncio
+async def test_oversize_singleton_settles_as_skipped(
+    board: _Board, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A singleton too large for any digest is skipped once, not retried on every pass."""
+    project = board.project()
+    lead = board.lead(project)
+    ticket = board.ticket(project)
+    event = board.factory.tickets.append_event(
+        project.id,
+        ticket,
+        kind="comment",
+        actor=EventActor(user_id=OWNER),
+        payload={
+            "text": "word " * 200,
+            ticket_store.BATCH_PAYLOAD_KEY: {"version": 1, "singleton": lead},
+        },
+        notification_state=ticket_store.NOTIFICATION_SINGLETON_PENDING,
+    )
+    assert event is not None
+    monkeypatch.setattr("omnigent.factory.responder.BATCH_TEXT_MAX_BYTES", 300)
+    monkeypatch.setattr(board.worker, "_clock", lambda: event.created_at + 1)
+    await board.worker.run_pass()
+    assert (
+        board.factory.tickets.notification_event(event).notification_state == NOTIFICATION_SKIPPED
+    )
+    assert board.sent.turns == []
+
+
+@pytest.mark.asyncio
 async def test_large_snapshots_split_into_frozen_parts_without_losing_members(
     board: _Board, monkeypatch: pytest.MonkeyPatch
 ) -> None:
