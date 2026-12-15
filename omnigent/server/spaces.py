@@ -287,6 +287,8 @@ class _OwnerDecision:
     warming: bool = False
     # The feature was just turned on here: served uncached now, without waiting for the warm-up.
     flag_warming: bool = False
+    # Uncached requests that may write are in flight: served uncached until they end.
+    writes_pending: bool = False
     # The grace period is over: the space's cache is reset and caught up before this request.
     catch_up: Callable[[str], Awaitable[bool]] | None = None
     # With catch_up: the tracker a request uses if the catch-up finds ownership has moved.
@@ -1219,10 +1221,11 @@ def create_spaces_router(
                 drop=dropping, watched=owner_cache, warming=True, flag_warming=True
             )
         if uncached_requests.get(space_id):
-            # An uncached write may have a commit this cache has not yet dropped, and one
-            # admitted before the feature turned on carries no publisher: admit nothing, and
-            # a stream waits for it rather than snapshot what it may still replace.
-            return _OwnerDecision(drop=dropping, watched=owner_cache, warming=True)
+            # An uncached write may have a commit this cache has not yet dropped: admit nothing
+            # to the cache until it ends. (A stream waits only for one with no publisher.)
+            return _OwnerDecision(
+                drop=dropping, watched=owner_cache, warming=True, writes_pending=True
+            )
         # Loop-owned state: read and reserve in one step, so a second catch-up cannot be reserved
         # for a generation that is already being retired.
         acquired = acquired_at.get(space_id)
@@ -2339,6 +2342,8 @@ def create_spaces_router(
         or catch-up changes, its last uncached request ends, a known deadline (the grace's or
         the warm-up's end) passes, or the socket's heartbeat *tick*s, which also covers changes
         no event reports (a provider's answer, the flag). The feature is checked at each step.
+        Writes in flight are waited for only when they carry no publisher; with only writes that
+        push their commits left, it returns ``None``: the snapshot reads the store.
         """
         _socket_entered_loop(app_id)
 
@@ -2396,6 +2401,10 @@ def create_spaces_router(
                 started = flag_on_since[0]
                 await until_changed(started + warmup_seconds if started is not None else None)
                 continue
+            if decision.writes_pending:
+                # Only writes with a publisher are left (those without were waited out above):
+                # they push their commits after the snapshot's cursor, so it reads the store now.
+                return None
             if not decision.unknown and not decision.warming:
                 return decision.cache
             await until_changed()

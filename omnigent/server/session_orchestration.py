@@ -4,7 +4,6 @@ from collections.abc import Callable, Sequence
 from typing import Any
 
 from fastapi import Request
-from starlette.requests import HTTPConnection
 
 from omnigent.db.db_models import normalize_uuid
 from omnigent.entities import Conversation
@@ -156,7 +155,7 @@ def require_owned_session(
 
 
 def require_private_bound_source(
-    request: HTTPConnection,
+    request: Request,
     user_id: str,
     conversations: ConversationStore,
     permissions: PermissionStore,
@@ -227,7 +226,7 @@ def require_archive_outside_source_lineage(
 
 
 def require_named_source_private(
-    request: HTTPConnection,
+    request: Request,
     user_id: str | None,
     conversations: ConversationStore,
     permissions: PermissionStore | None,

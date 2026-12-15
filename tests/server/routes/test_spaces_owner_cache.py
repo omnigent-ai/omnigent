@@ -2996,6 +2996,90 @@ def test_an_overflowing_collection_is_reconciled_with_a_snapshot(
                     break
 
 
+def test_a_snapshot_after_the_grace_does_not_wait_for_overlapping_writes_that_push(
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # On an attested provider with the feature on, one write is admitted just before the space's
+    # acquisition grace ends and held at its commit; once the grace is over, a socket subscribes
+    # and a second write is admitted and held while the first still is. Both push their commits,
+    # so the snapshot arrives while both are held, and their changes follow it.
+    offset = _shifted_clock(monkeypatch)
+    owner = _Ownership(True)
+    real_link = os.link
+    entered = [threading.Event(), threading.Event()]
+    resume = threading.Event()
+    arrivals = {"held": 0, "armed": False}
+
+    def held_link(source, target, *args, **kwargs):  # type: ignore[no-untyped-def]
+        path = posix_path(target)
+        if arrivals["armed"] and "/data/cards/" in path and "/.creates/" not in path:
+            index = arrivals["held"]
+            arrivals["held"] += 1
+            if index < 2:  # each write's first record commit
+                entered[index].set()
+                resume.wait(30)
+        return real_link(source, target, *args, **kwargs)
+
+    monkeypatch.setattr(os, "link", held_link)
+    with _one_loop_client(
+        stores, tmp_path, features="spaces,space_owner_cache", ownership=owner
+    ) as client:
+        space = _published_sync(client)
+        records = [_create(client, space, title, f"c-{title}") for title in ("A", "B")]
+        owner.notify_acquired(space["id"])
+        answers: dict[int, Any] = {}
+
+        def replace_record(index: int) -> None:
+            record = records[index]
+            answers[index] = client.post(
+                f"/v1/spaces/{space['id']}/rpc",
+                json=_rpc(
+                    space,
+                    "replace",
+                    id=record["id"],
+                    if_version=record["version"],
+                    value={"title": "after"},
+                    operation_id=f"r{index}",
+                ),
+                headers=_as(ALICE),
+            )
+
+        writers = [threading.Thread(target=replace_record, args=(index,)) for index in (0, 1)]
+        arrivals["armed"] = True
+        writers[0].start()  # inside the grace
+        try:
+            assert entered[0].wait(10)
+            offset[0] += 46  # the grace is over
+            with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
+                socket.send_json(_subscribe(space))
+                writers[1].start()  # overlapping the first
+                assert entered[1].wait(10)
+                snapshot = receive_json_before(socket, time.monotonic() + 10)
+                resume.set()
+                changed: dict[str, str] = {}
+                while len(changed) < 2:
+                    frame = receive_json_before(socket, time.monotonic() + 10)
+                    for item in frame.get("changed", {}).get("cards", []):
+                        changed[item["id"]] = item["version"]
+        finally:
+            resume.set()
+            for writer in writers:
+                if writer.ident is not None:  # started
+                    writer.join(10)
+
+    # The snapshot has both records as they were before the held writes, and the changes give
+    # each one the version its write answered.
+    assert snapshot["type"] == "snapshot"
+    assert {(item["id"], item["version"]) for item in snapshot["collections"]["cards"]} == {
+        (record["id"], record["version"]) for record in records
+    }
+    committed = {
+        answer.json()["result"]["id"]: answer.json()["result"]["version"]
+        for answer in answers.values()
+    }
+    assert committed == changed
+
+
 @pytest.mark.parametrize(
     ("provider", "admitted"),
     [
