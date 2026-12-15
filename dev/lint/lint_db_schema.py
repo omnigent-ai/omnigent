@@ -56,6 +56,7 @@ from __future__ import annotations
 import ast
 import functools
 import inspect
+import itertools
 import json
 import os
 import re
@@ -124,7 +125,7 @@ _TEXT_KEY_PART = re.compile(
 _TEXT_DESC = re.compile(r"\bDESC\b", re.IGNORECASE)
 _STORED_ROUTINE = re.compile(
     r"\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:DEFINER\s*=\s*\S+\s+)?"
-    r"(PROCEDURE|FUNCTION|TRIGGER|EVENT)\b",
+    r"(PROCEDURE|FUNCTION|TRIGGER|EVENT)\b(?:\s+IF\s+NOT\s+EXISTS)?(?:\s+([`\"]?[\w.]+[`\"]?))?",
     re.IGNORECASE,
 )
 
@@ -141,7 +142,9 @@ class Violation:
     :param line: 1-indexed line of the definition or call, when known.
     :param detail: For a column-type finding, the column's MySQL and PostgreSQL
         types, so that a grandfathered column whose type changes on either engine is
-        reported again.
+        reported again. For a migration finding, what it is about where table and item
+        can't say (a routine's kind and name, an unreadable expression), so an edit
+        that replaces one with another is reported.
     """
 
     rule: str
@@ -939,6 +942,10 @@ class _Op:
     :param conditional: Whether the call sits under an ``if``, loop, ``try`` or
         ``match`` (directly or through the helpers that lead to it), so it may not
         run on every engine.
+    :param path: The ``if``/``match`` arms the call sits in, outermost first, as
+        ``(branch, arm)`` pairs. Each branch is numbered where the walk enters it, so a
+        helper called twice gets new numbers; two calls with a branch in common but
+        different arms never both run.
     """
 
     name: str
@@ -948,6 +955,15 @@ class _Op:
     line: int
     names: Mapping[str, str | None] = field(default_factory=dict)
     conditional: bool = False
+    path: tuple[tuple[int, int], ...] = ()
+
+
+def _exclusive(first: _Op, second: _Op) -> bool:
+    """Whether the two calls sit in different arms of one ``if`` or ``match``, so no
+    engine runs both. A ``try`` body and its handlers are not exclusive: the body can
+    run part way, then a handler."""
+    arms = dict(first.path)
+    return any(arms.get(branch, arm) != arm for branch, arm in second.path)
 
 
 # Statements whose body may not run, or may run more than once, on a given engine.
@@ -1006,6 +1022,8 @@ def _operations(migration: _Migration) -> list[_Op]:
             module_functions[name] = module_functions[value.id]
     found: list[_Op] = []
     depth = [0]  # How many branches, loops and `try` blocks enclose the current node.
+    path: list[tuple[int, int]] = []  # The `if`/`match` arms enclosing the current node.
+    branches = itertools.count()
 
     def run(
         function: ast.FunctionDef | ast.AsyncFunctionDef,
@@ -1085,6 +1103,37 @@ def _operations(migration: _Migration) -> list[_Op]:
             for target in ast.walk(node.target):
                 if isinstance(target, ast.Name):
                     names[target.id] = None  # A loop variable has no single value.
+        if isinstance(node, ast.If | ast.IfExp | ast.Match):
+            # Alternatives: each arm gets its own path, so operations in different arms
+            # are never matched as if one engine ran both.
+            depth[0] += 1
+            head = node.subject if isinstance(node, ast.Match) else node.test
+            visit(head, statement, scope, batches, stack, names, single)
+            branch = next(branches)
+            if isinstance(node, ast.Match):
+                arms: list[list[ast.AST]] = [
+                    [*([case.guard] if case.guard is not None else []), *case.body]
+                    for case in node.cases
+                ]
+            elif isinstance(node, ast.If):
+                arms = [list(node.body), list(node.orelse)]
+            else:
+                arms = [[node.body], [node.orelse]]
+            for arm, children in enumerate(arms):
+                path.append((branch, arm))
+                for child in children:
+                    visit(
+                        child,
+                        child if isinstance(child, ast.stmt) else statement,
+                        scope,
+                        batches,
+                        stack,
+                        names,
+                        single,
+                    )
+                path.pop()
+            depth[0] -= 1
+            return
         branching = isinstance(node, _BRANCHING)
         depth[0] += branching
         for child in ast.iter_child_nodes(node):
@@ -1137,7 +1186,17 @@ def _operations(migration: _Migration) -> list[_Op]:
                 and func.args
                 and handles_operations(func.args[0])
             ):
-                found.append(_Op(_DYNAMIC_OPERATION, node, _UNRESOLVED, False, statement.lineno))
+                found.append(
+                    _Op(
+                        _DYNAMIC_OPERATION,
+                        node,
+                        _UNRESOLVED,
+                        False,
+                        statement.lineno,
+                        conditional=depth[0] > 0,
+                        path=tuple(path),
+                    )
+                )
             return
         if isinstance(node.func, ast.Name) and name not in scope:
             name = aliases.get(name, name)
@@ -1153,13 +1212,23 @@ def _operations(migration: _Migration) -> list[_Op]:
                     statement.lineno,
                     dict(names),
                     depth[0] > 0,
+                    tuple(path),
                 )
             )
         else:
             position, keyword = _TABLE_ARGUMENT.get(name, (0, "table_name"))
             table = _string(_argument(node, position, keyword), names) or _UNRESOLVED
             found.append(
-                _Op(name, node, table, False, statement.lineno, dict(names), depth[0] > 0)
+                _Op(
+                    name,
+                    node,
+                    table,
+                    False,
+                    statement.lineno,
+                    dict(names),
+                    depth[0] > 0,
+                    tuple(path),
+                )
             )
         if isinstance(node.func, ast.Name) and name not in stack and name != "downgrade":
             definition = scope.get(name)
@@ -1171,7 +1240,17 @@ def _operations(migration: _Migration) -> list[_Op]:
                 for item in (*node.args, *(keyword.value for keyword in node.keywords))
             ):
                 # `op` handed to a function defined elsewhere, which the walk can't follow.
-                found.append(_Op(_DYNAMIC_OPERATION, node, _UNRESOLVED, False, statement.lineno))
+                found.append(
+                    _Op(
+                        _DYNAMIC_OPERATION,
+                        node,
+                        _UNRESOLVED,
+                        False,
+                        statement.lineno,
+                        conditional=depth[0] > 0,
+                        path=tuple(path),
+                    )
+                )
 
     upgrade = module_functions.get("upgrade")
     if upgrade is not None:
@@ -1252,6 +1331,11 @@ def _renamed_column(op: _Op) -> tuple[str, str] | None:
         return None
     old = _string(_argument(op.call, 0 if op.batch else 1, "column_name"), op.names)
     return old or _UNRESOLVED, _string(new_node, op.names) or _UNRESOLVED
+
+
+def _source(node: ast.AST | None) -> str:
+    """The node's source text on one line, which identifies an otherwise unnamed finding."""
+    return " ".join(ast.unparse(node).split()) if node is not None else ""
 
 
 def _resolved(*names: str) -> bool:
@@ -1413,6 +1497,12 @@ _SQL_CREATE_TABLE = re.compile(
     rf"(?P<name>{_SQL_IDENTIFIER})",
     re.IGNORECASE,
 )
+_SQL_ADD_COLUMN = re.compile(
+    r"\bADD\s+(?:COLUMN\s+)?(?:IF\s+NOT\s+EXISTS\s+)?(?!(?:INDEX|KEY|CONSTRAINT|PRIMARY|"
+    rf"FOREIGN|UNIQUE|CHECK|FULLTEXT|SPATIAL|PARTITION|PERIOD|SYSTEM)\b)({_SQL_IDENTIFIER})",
+    re.IGNORECASE,
+)
+_SQL_REFERENCES = re.compile(rf"\bREFERENCES\s+({_SQL_IDENTIFIER})", re.IGNORECASE)
 
 
 def _sql_renames(sql: str) -> tuple[list[tuple[str, str]], set[str], bool]:
@@ -1526,7 +1616,8 @@ def migration_violations(
       that can't be read, leaves every drop here unstaged. A column swap inside one
       migration, and creating then dropping an object in one migration, are unstaged
       drops too.
-    * Recreating an index under a name this migration also drops is an in-place
+    * Recreating an index under a name this migration also drops, where one engine
+      can run both (not in different arms of one ``if`` or ``match``), is an in-place
       change; an extension goes under a new name.
 
     :param sources: Migration sources by path.
@@ -1590,7 +1681,21 @@ def _migration_findings(
     rename_unreadable = False
     # Tables this migration creates on every path, whose primary key it may still shape.
     created_tables: set[str] = _FoldedSet()
-    for op in operations:
+    # Every table (column "") and column this migration creates or adds, with where:
+    # dropping one later on a path that can follow it is never a staged drop.
+    created_objects: list[tuple[str, str, int, _Op]] = []
+    for position, op in enumerate(operations):
+        if op.name == "create_table":
+            created_objects.append((op.table, "", position, op))
+            for argument in op.call.args[1:]:
+                if isinstance(argument, ast.Call):
+                    column = _column_name(argument, op.names)
+                    if column is not None:
+                        created_objects.append((op.table, column or _UNRESOLVED, position, op))
+        elif op.name == "add_column":
+            column = _added_column(op)
+            if column is not None:
+                created_objects.append((op.table, column, position, op))
         if op.name == "rename_table":
             old = _string(_argument(op.call, 0, "old_table_name"), op.names) or _UNRESOLVED
             new = _string(_argument(op.call, 1, "new_table_name"), op.names) or _UNRESOLVED
@@ -1624,11 +1729,21 @@ def _migration_findings(
                 else:
                     renamed_tables.add(table)
                     table_rename_ends.add(table)
-            if not op.conditional:
-                for match in _SQL_CREATE_TABLE.finditer(_SQL_LITERALS.sub(" ", sql)):
-                    # `IF NOT EXISTS` may keep an existing table; a temporary one shadows it.
-                    if not match.group("reuse") and not match.group("temporary"):
-                        created_tables.add(_sql_name(match.group("name")))
+            clean = _SQL_LITERALS.sub(" ", sql)
+            for match in _SQL_CREATE_TABLE.finditer(clean):
+                created_objects.append((_sql_name(match.group("name")), "", position, op))
+                # `IF NOT EXISTS` may keep an existing table; a temporary one shadows it.
+                if (
+                    not op.conditional
+                    and not match.group("reuse")
+                    and not match.group("temporary")
+                ):
+                    created_tables.add(_sql_name(match.group("name")))
+            for match in _SQL_ALTER_TABLE.finditer(clean):
+                for added in _SQL_ADD_COLUMN.finditer(match.group(2)):
+                    created_objects.append(
+                        (_sql_name(match.group(1)), _sql_name(added.group(1)), position, op)
+                    )
     rename_unreadable = rename_unreadable or _UNRESOLVED in table_rename_ends
     rename_unreadable = rename_unreadable or any(
         column == _UNRESOLVED for _, column in renamed_columns
@@ -1636,12 +1751,14 @@ def _migration_findings(
 
     # (table, name); a raw SQL drop or create whose table isn't read uses "?", which
     # matches any table.
-    dropped_indexes: set[tuple[str, str]] = _FoldedSet()
+    dropped_indexes: list[tuple[str, str, _Op]] = []
     created_indexes: list[tuple[str, str, _Op]] = []
     primary_key_tables: set[str] = _FoldedSet()
 
-    def violation(rule: str, op: _Op, table: str, item: str, message: str) -> Violation:
-        return Violation(rule, table, item, message, migration.name, op.line)
+    def violation(
+        rule: str, op: _Op, table: str, item: str, message: str, detail: str = ""
+    ) -> Violation:
+        return Violation(rule, table, item, message, migration.name, op.line, detail)
 
     def table_drop_staged(table: str) -> bool:
         if not _resolved(table) or rename_unreadable or table in table_rename_ends:
@@ -1657,6 +1774,38 @@ def _migration_findings(
         ) in renamed_columns
         return _deprecated(column) and not renamed_here
 
+    def created_here(table: str, column: str, position: int, op: _Op) -> bool:
+        """Whether this migration creates the dropped table (``column`` ``""``) or adds the
+        dropped column earlier, on a path the drop can follow."""
+
+        def same(created: str, dropped: str) -> bool:
+            return _UNRESOLVED in (created, dropped) or _fold(created) == _fold(dropped)
+
+        return any(
+            earlier <= position
+            and not _exclusive(earlier_op, op)
+            and same(created_table, table)
+            and (
+                created_column == ""
+                if not column
+                else bool(created_column) and same(created_column, column)
+            )
+            for created_table, created_column, earlier, earlier_op in created_objects
+        )
+
+    def created_drop(op: _Op, table: str, column: str, how: str = "") -> Violation:
+        kind = "column" if column else "table"
+        made = "adds" if column else "creates"
+        return violation(
+            "db-rename-before-drop",
+            op,
+            table,
+            column,
+            f"drops a {kind}{how} that this migration {made}. A `deprecated` name stages "
+            "only a drop renamed by an earlier, deployed migration; drop it in a later "
+            f"migration, or don't create it ({GUIDE} > Deployment practices).",
+        )
+
     def primary_key_change(op: _Op, table: str) -> Iterator[Violation]:
         if table in created_tables or table in primary_key_tables:
             return  # A new table's key, or the other half of one drop-and-create change.
@@ -1671,21 +1820,25 @@ def _migration_findings(
             f"and explain the rollout in the PR ({GUIDE} > Primary keys).",
         )
 
-    for op in operations:
+    for position, op in enumerate(operations):
         table = op.table
         if op.name == "drop_table" and not op.batch:
-            if not table_drop_staged(table):
+            if created_here(table, "", position, op):
+                yield created_drop(op, table, "")
+            elif not table_drop_staged(table):
                 yield violation("db-rename-before-drop", op, table, "", _drop_message("table"))
         elif op.name == "drop_column":
             column = _dropped_column(op)
-            if not column_drop_staged(table, column):
+            if created_here(table, column, position, op):
+                yield created_drop(op, table, column)
+            elif not column_drop_staged(table, column):
                 yield violation(
                     "db-rename-before-drop", op, table, column, _drop_message("column")
                 )
         elif op.name == "drop_index":
             name = _string(_argument(op.call, 0, "index_name"), op.names)
             if name:
-                dropped_indexes.add((table, name))
+                dropped_indexes.append((table, name, op))
         elif op.name == "create_index":
             name = _string(_argument(op.call, 0, "index_name"), op.names)
             if name:
@@ -1700,6 +1853,7 @@ def _migration_findings(
                 "",
                 "adds a foreign key. Keep the relationship in bounded application operations "
                 f"({GUIDE} > Types and constraints).",
+                _source(op.call),
             )
         elif op.name in ("ForeignKey", "ForeignKeyConstraint"):
             yield violation(
@@ -1709,6 +1863,7 @@ def _migration_findings(
                 "",
                 "declares a foreign key. Keep the relationship in bounded application "
                 f"operations ({GUIDE} > Types and constraints).",
+                _source(op.call),
             )
         elif op.name == _DYNAMIC_OPERATION:
             yield violation(
@@ -1721,6 +1876,7 @@ def _migration_findings(
                 "Call the operation directly, or suppress this with a reason after "
                 "confirming it drops, renames and creates nothing the rules cover "
                 f"({GUIDE} > Deployment practices).",
+                _source(op.call),
             )
         elif op.name in _SQL_CALLS:
             statement = _sql_argument(op.call)
@@ -1735,6 +1891,7 @@ def _migration_findings(
                         "runs SQL the check cannot read. Resolve it to a constant, or suppress "
                         "this with a reason after confirming it drops, renames and creates "
                         f"nothing the rules cover ({GUIDE} > Deployment practices).",
+                        _source(statement),
                     )
                 continue
             if _sql_unclassified_drop(sql):
@@ -1747,9 +1904,13 @@ def _migration_findings(
                     "temporary table, a schema or a partition). Confirm no data is lost "
                     "and suppress this with a reason, or use an Alembic operation "
                     f"({GUIDE} > Deployment practices).",
+                    " ".join(sql.split()),
                 )
             # Raw `DROP TABLE` / `ALTER TABLE ... DROP COLUMN` follow the same staging.
             for dropped_table, dropped_column in _sql_drops(sql):
+                if created_here(dropped_table, dropped_column, position, op):
+                    yield created_drop(op, dropped_table, dropped_column, " in raw SQL")
+                    continue
                 staged = (
                     column_drop_staged(dropped_table, dropped_column)
                     if dropped_column
@@ -1767,7 +1928,12 @@ def _migration_findings(
             for key_table in _sql_primary_key_tables(sql, primary_key_names):
                 yield from primary_key_change(op, key_table)
             code = _SQL_NOISE.sub(" ", sql)
-            if _SQL_FOREIGN_KEY.search(code):
+            # One finding per reference, so an edit that adds a foreign key to an
+            # existing statement is reported.
+            references = [_sql_name(item.group(1)) for item in _SQL_REFERENCES.finditer(code)]
+            if not references and _SQL_FOREIGN_KEY.search(code):
+                references = [_UNRESOLVED]
+            for referenced in references:
                 yield violation(
                     "db-no-foreign-keys",
                     op,
@@ -1775,28 +1941,34 @@ def _migration_findings(
                     "",
                     "declares a foreign key in raw SQL. Keep the relationship in bounded "
                     f"application operations ({GUIDE} > Types and constraints).",
+                    f"references {referenced}",
                 )
-            dropped_indexes.update(
-                (_UNRESOLVED, name) for name in _sql_indexes(sql, _SQL_DROP_INDEX)
+            dropped_indexes.extend(
+                (_UNRESOLVED, name, op) for name in _sql_indexes(sql, _SQL_DROP_INDEX)
             )
             created_indexes.extend(
                 (name, _UNRESOLVED, op) for name in _sql_indexes(sql, _SQL_CREATE_INDEX)
             )
-            match = _STORED_ROUTINE.search(code)
-            if match:
+            # One finding per routine, named, so an edit that adds a routine to an
+            # existing statement is reported.
+            for match in _STORED_ROUTINE.finditer(code):
+                kind = match.group(1).lower()
+                routine = _sql_name(match.group(2) or "")
                 yield violation(
                     "db-no-stored-procedures",
                     op,
                     "?",
                     "",
-                    f"creates a stored {match.group(1).lower()}. Keep the logic in the "
+                    f"creates a stored {kind} (`{routine}`). Keep the logic in the "
                     f"application data-access layer ({GUIDE} > Stored procedures).",
+                    f"{kind} {_fold(routine)}",
                 )
     for name, table, op in created_indexes:
         if any(
-            dropped == _fold(name)
-            and (dropped_table == _fold(table) or _UNRESOLVED in (dropped_table, table))
-            for dropped_table, dropped in dropped_indexes
+            _fold(dropped) == _fold(name)
+            and (_fold(dropped_table) == _fold(table) or _UNRESOLVED in (dropped_table, table))
+            and not _exclusive(dropped_op, op)
+            for dropped_table, dropped, dropped_op in dropped_indexes
         ):
             yield violation(
                 "db-index-changed-in-place",
@@ -1891,13 +2063,15 @@ def edited_migration_violations(
     found = migration_violations(sources, [path])
     if base_source is None:
         return found
+    # The detail names what a finding is about where table and item can't (which
+    # routine, which unreadable expression), so replacing one with another is new.
     before = Counter(
-        (item.rule, item.table, item.item)
+        (item.rule, item.table, item.item, item.detail)
         for item in migration_violations({**sources, path: base_source}, [path])
     )
     added = []
     for item in found:
-        key = (item.rule, item.table, item.item)
+        key = (item.rule, item.table, item.item, item.detail)
         if before[key]:
             before[key] -= 1
         else:

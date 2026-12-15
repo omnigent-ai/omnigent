@@ -492,6 +492,71 @@ def test_drop_needs_a_deprecated_name_from_an_earlier_migration() -> None:
     # Names an earlier migration marked deprecated may be dropped.
     assert rules('op.drop_column("notes", "body_deprecated")') == set()
     assert rules('op.drop_table("notes_deprecated")') == set()
+    # A `deprecated` name this migration creates or adds was never deployed: unstaged.
+    created = {("db-rename-before-drop", "scratch_deprecated", "")}
+    assert (
+        rules(
+            'op.create_table("scratch_deprecated", sa.Column("id", sa.Integer))\n'
+            'op.drop_table("scratch_deprecated")'
+        )
+        == created
+    )
+    added = {("db-rename-before-drop", "notes", "scratch_deprecated")}
+    assert (
+        rules(
+            'op.add_column("notes", sa.Column("scratch_deprecated", sa.Integer))\n'
+            'op.drop_column("notes", "scratch_deprecated")'
+        )
+        == added
+    )
+    batch_added = """
+        with op.batch_alter_table("notes") as batch_op:
+            batch_op.add_column(sa.Column("scratch_deprecated", sa.Integer))
+            batch_op.drop_column("scratch_deprecated")
+    """
+    assert rules(batch_added) == added
+    assert rules(
+        'op.create_table("notes2", sa.Column("scratch_deprecated", sa.Integer))\n'
+        'op.drop_column("notes2", "scratch_deprecated")'
+    ) == {("db-rename-before-drop", "notes2", "scratch_deprecated")}
+    assert (
+        rules(
+            'op.execute("CREATE TABLE scratch_deprecated (id INT)")\n'
+            'op.execute("DROP TABLE scratch_deprecated")'
+        )
+        == created
+    )
+    assert (
+        rules(
+            'op.execute("ALTER TABLE notes ADD COLUMN scratch_deprecated INT")\n'
+            'op.execute("ALTER TABLE notes DROP COLUMN scratch_deprecated")'
+        )
+        == added
+    )
+    # Added in an arm the drop can't follow, or after the drop: the drop is staged.
+    other_arm = """
+        if op.get_bind().dialect.name == "mysql":
+            op.add_column("notes", sa.Column("body_deprecated", sa.Integer))
+        else:
+            op.drop_column("notes", "body_deprecated")
+    """
+    assert rules(other_arm) == set()
+    assert (
+        rules(
+            'op.drop_column("notes", "body_deprecated")\n'
+            'op.add_column("notes", sa.Column("body_deprecated", sa.Integer))'
+        )
+        == set()
+    )
+    # Adding a different column, or one to another table, doesn't affect the drop.
+    assert (
+        rules(
+            'op.add_column("notes", sa.Column("summary", sa.Integer))\n'
+            'op.add_column("drafts", sa.Column("body_deprecated", sa.Integer))\n'
+            'op.drop_column("notes", "body_deprecated")'
+        )
+        == set()
+    )
     # Dropping a table and creating another under its name loses the old rows.
     assert rules(
         'op.drop_table("notes")\nop.create_table("notes", sa.Column("id", sa.Integer))'
@@ -800,6 +865,60 @@ def test_index_recreated_under_its_name_is_an_in_place_change() -> None:
         )
         == set()
     )
+    # A drop and a create in different arms of one branch never run on one engine.
+    exclusive = """
+        if op.get_bind().dialect.name == "postgresql":
+            op.drop_index("ix_notes_owner", table_name="notes")
+        else:
+            op.create_index("ix_notes_owner", "notes", ["owner", "id"])
+    """
+    assert rules(exclusive) == set()
+    match_arms = """
+        match op.get_bind().dialect.name:
+            case "postgresql":
+                op.drop_index("ix_notes_owner", table_name="notes")
+            case _:
+                op.create_index("ix_notes_owner", "notes", ["owner", "id"])
+    """
+    assert rules(match_arms) == set()
+    # A drop in both arms, then a create after the branch, does recreate it.
+    both_arms = """
+        if op.get_bind().dialect.name == "postgresql":
+            op.drop_index("ix_notes_owner", table_name="notes")
+        else:
+            op.execute("DROP INDEX ix_notes_owner ON notes")
+        op.create_index("ix_notes_owner", "notes", ["owner", "id"])
+    """
+    assert rules(both_arms) == {("db-index-changed-in-place", "notes", "ix_notes_owner")}
+    # A drop and a create in the same arm do too.
+    same_arm = """
+        if op.get_bind().dialect.name == "postgresql":
+            op.drop_index("ix_notes_owner", table_name="notes")
+            op.create_index("ix_notes_owner", "notes", ["owner", "id"])
+    """
+    assert rules(same_arm) == {("db-index-changed-in-place", "notes", "ix_notes_owner")}
+    # A `try` body may run part way before its handler, so the two are not alternatives.
+    try_handler = """
+        try:
+            op.drop_index("ix_notes_owner", table_name="notes")
+        except Exception:
+            op.create_index("ix_notes_owner", "notes", ["owner", "id"])
+    """
+    assert rules(try_handler) == {("db-index-changed-in-place", "notes", "ix_notes_owner")}
+    # A helper that branches, called twice, gets new branches each time.
+    helper_twice = _single(
+        "_rebuild(True)\n_rebuild(False)",
+        helpers="""
+        def _rebuild(drop):
+            if drop:
+                op.drop_index("ix_notes_owner", table_name="notes")
+            else:
+                op.create_index("ix_notes_owner", "notes", ["owner", "id"])
+        """,
+    )
+    assert _rules(helper_twice, ["b2_change.py"]) == {
+        ("db-index-changed-in-place", "notes", "ix_notes_owner")
+    }
 
 
 def test_only_code_that_upgrade_runs_is_checked() -> None:
@@ -846,9 +965,22 @@ def test_stored_routines_are_found_only_in_sql_that_runs() -> None:
     )
     found = lint.migration_violations(history, ["b2_change.py"])
     assert sorted(item.message.split(".")[0] for item in found) == [
-        "creates a stored event",
-        "creates a stored procedure",
-        "creates a stored trigger",
+        "creates a stored event (`e`)",
+        "creates a stored procedure (`p`)",
+        "creates a stored trigger (`t`)",
+    ]
+    # One finding per routine, so a statement that declares two reports both.
+    two = _single(
+        """
+        op.execute(
+            "CREATE FUNCTION old_value() RETURNS integer LANGUAGE SQL AS 'SELECT 1'; "
+            "CREATE FUNCTION new_value() RETURNS integer LANGUAGE SQL AS 'SELECT 2'"
+        )
+        """
+    )
+    assert sorted(item.detail for item in lint.migration_violations(two, ["b2_change.py"])) == [
+        "function new_value",
+        "function old_value",
     ]
 
 
@@ -1040,6 +1172,25 @@ def test_edit_to_an_existing_migration_reports_only_what_it_adds() -> None:
     found = lint.edited_migration_violations({**_HISTORY, path: added}, path, base_source)
     assert [(item.rule, item.table, item.item) for item in found] == [
         ("db-rename-before-drop", "notes", "summary")
+    ]
+    # A routine added to a statement that already declared one is new.
+    one = "op.execute(\"CREATE FUNCTION old_value() RETURNS integer LANGUAGE SQL AS 'SELECT 1'\")"
+    two = (
+        "op.execute(\"CREATE FUNCTION old_value() RETURNS integer LANGUAGE SQL AS 'SELECT 1'; \"\n"
+        "        \"CREATE FUNCTION new_value() RETURNS integer LANGUAGE SQL AS 'SELECT 2'\")"
+    )
+    before = _single(one)
+    after = _single(two)
+    found = lint.edited_migration_violations(after, path, before[path])
+    assert [(item.rule, item.detail) for item in found] == [
+        ("db-no-stored-procedures", "function new_value")
+    ]
+    # So is replacing one unreadable statement with another.
+    found = lint.edited_migration_violations(
+        _single("op.execute(make_other_sql())"), path, _single("op.execute(make_sql())")[path]
+    )
+    assert [(item.rule, item.detail) for item in found] == [
+        ("db-unchecked-sql", "make_other_sql()")
     ]
     # Absent at the merge base: every finding is new.
     assert len(lint.edited_migration_violations(_HISTORY, path, None)) == len(
