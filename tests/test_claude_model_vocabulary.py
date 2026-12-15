@@ -513,3 +513,34 @@ def test_qualified_claude_namesake_declines_listed_bare_and_non_three_part_picks
     assert qualified_claude_namesake("databricks-claude-haiku-5-5", rows) is None
     assert qualified_claude_namesake("my_catalog..claude-haiku-5-5", rows) is None
     assert qualified_claude_namesake(pick, [None, "not-a-row"]) is None  # type: ignore[list-item]
+
+
+def test_qualified_claude_namesake_returns_the_spelling_that_matched() -> None:
+    # Real row shape: the 1M id carries the marker, its wire model is bare.
+    rows = [
+        {
+            "id": "my_catalog.my_schema.claude-opus-5-5[1m]",
+            "model": "my_catalog.my_schema.claude-opus-5-5",
+            "isDefault": True,
+        },
+        {
+            "id": "my_catalog.my_schema.claude-sonnet-5-5[1m]",
+            "model": "my_catalog.my_schema.claude-sonnet-5-5",
+        },
+    ]
+    # A 1M pick matches only the id, so the marker survives into the launch value.
+    assert qualified_claude_namesake("system.ai.claude-opus-5-5[1m]", rows) == (
+        "my_catalog.my_schema.claude-opus-5-5[1m]"
+    )
+    # A bare pick matches only the wire model, so it launches bare.
+    assert qualified_claude_namesake("system.ai.claude-sonnet-5-5", rows) == (
+        "my_catalog.my_schema.claude-sonnet-5-5"
+    )
+    # No row lists the bare Opus id, and the 1M row is not the bare model.
+    assert qualified_claude_namesake("system.ai.claude-opus-5-5", rows) == (
+        "my_catalog.my_schema.claude-opus-5-5"
+    )
+    assert qualified_claude_namesake("system.ai.claude-haiku-5-5[1m]", rows) is None
+    # When both spellings of one row match, the wire model is the launch value.
+    both = [{"id": "a.b.claude-haiku-5-5", "model": "c.d.claude-haiku-5-5"}]
+    assert qualified_claude_namesake("system.ai.claude-haiku-5-5", both) == "c.d.claude-haiku-5-5"

@@ -117,9 +117,12 @@ def qualified_claude_namesake(model: str, rows: Iterable[Mapping[str, Any]]) -> 
 
     A three-part name (``catalog.schema.model``) is the same model as any other
     three-part name with the same last segment, so a saved pick can name a model
-    the catalog lists under a different namespace. Returns the launch spelling
-    of the unique such row, its wire ``model`` when it carries one and its
-    ``id`` otherwise (the spelling :func:`claude_catalog_launch_spelling` uses).
+    the catalog lists under a different namespace. The launch value is the
+    matched spelling itself, as :func:`claude_catalog_launch_spelling` returns
+    for an exactly listed row: the wire ``model`` when it matches (it is what
+    ``--model`` takes), otherwise the picker ``id``. A ``[1m]`` picker id that
+    matches a bare wire model therefore keeps its marker only when the pick
+    spelled it, and a bare pick never takes a ``[1m]`` id.
 
     ``[1m]`` and suffixes such as ``-with-guardrails`` are part of the last
     segment, so they never match a different variant. ``None`` when the pick
@@ -139,14 +142,17 @@ def qualified_claude_namesake(model: str, rows: Iterable[Mapping[str, Any]]) -> 
         values = (row.get("id"), row.get("model"))
         if model in values:
             return None
-        if not any(_is_qualified_namesake(value, pick_parts[2]) for value in values):
+        # Wire model first: when both spellings match, ``--model`` takes the wire id.
+        matched = [
+            value
+            for value in (row.get("model"), row.get("id"))
+            if _is_qualified_namesake(value, pick_parts[2])
+        ]
+        if not matched:
             continue
         if match is not None:
             return None
-        launch = row.get("model") or row.get("id")
-        if not isinstance(launch, str) or not launch.strip():
-            return None
-        match = launch.strip()
+        match = str(matched[0]).strip()
     return match
 
 
