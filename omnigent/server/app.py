@@ -2402,6 +2402,8 @@ def _freeze_startup_heap() -> bool:
 
 
 _SERVER_GIL_SWITCH_INTERVAL_ENV = "OMNIGENT_SERVER_GIL_SWITCH_INTERVAL_MS"
+# Shorter makes busy threads thrash; longer than Python's default starves the event loop.
+_GIL_SWITCH_INTERVAL_RANGE_MS = (0.1, 5.0)
 
 
 def _apply_gil_switch_interval() -> float | None:
@@ -2414,25 +2416,30 @@ def _apply_gil_switch_interval() -> float | None:
     small cost in throughput for threads that are busy in Python.
 
     ``OMNIGENT_SERVER_GIL_SWITCH_INTERVAL_MS`` sets the interval in milliseconds, e.g.
-    ``1``. Unset or blank leaves Python's default alone.
+    ``1``. Unset or blank leaves Python's default alone. So does a value that is not a
+    number from 0.1 to 5, which is logged as an error: a mistyped tuning value must not
+    stop every server that reads it from starting.
 
     :returns: The interval to restore at shutdown, in seconds, or ``None`` when unchanged.
-    :raises RuntimeError: If the setting is not a positive number.
     """
     raw = os.environ.get(_SERVER_GIL_SWITCH_INTERVAL_ENV, "").strip()
     if not raw:
         return None
     try:
         milliseconds = float(raw)
-    except ValueError as exc:
-        raise RuntimeError(
-            f"{_SERVER_GIL_SWITCH_INTERVAL_ENV} must be a number of milliseconds, got {raw!r}."
-        ) from exc
-    if not (math.isfinite(milliseconds) and milliseconds > 0):
-        raise RuntimeError(
-            f"{_SERVER_GIL_SWITCH_INTERVAL_ENV} must be a positive number of milliseconds, "
-            f"got {raw!r}."
+    except ValueError:
+        milliseconds = math.nan
+    shortest, longest = _GIL_SWITCH_INTERVAL_RANGE_MS
+    if not shortest <= milliseconds <= longest:  # Also true for nan.
+        _logger.error(
+            "Ignoring %s=%r: expected a number of milliseconds from %g to %g. "
+            "Keeping Python's default switch interval.",
+            _SERVER_GIL_SWITCH_INTERVAL_ENV,
+            raw,
+            shortest,
+            longest,
         )
+        return None
     previous = sys.getswitchinterval()
     sys.setswitchinterval(milliseconds / 1000)
     _logger.info(

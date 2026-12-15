@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import logging
 import sys
 import threading
 from pathlib import Path
@@ -243,21 +244,33 @@ async def test_lifespan_applies_the_configured_switch_interval_until_shutdown(
     assert sys.getswitchinterval() == pytest.approx(before)
 
 
-@pytest.mark.parametrize("setting", ["fast", "0", "-1", "nan", "inf"])
-async def test_lifespan_refuses_a_switch_interval_that_is_not_a_positive_number(
-    app: FastAPI, monkeypatch: pytest.MonkeyPatch, setting: str
+@pytest.mark.parametrize("setting", ["fast", "0", "-1", "nan", "inf", "0.001", "5000"])
+async def test_lifespan_ignores_a_switch_interval_it_cannot_use(
+    app: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    setting: str,
 ) -> None:
-    """A bad setting stops startup with its name in the error and changes nothing."""
+    """A bad setting is logged as an error and ignored; the server still starts.
+
+    ``0.001`` and ``5000`` are 1 ms written in seconds and 5 ms written in microseconds.
+    """
     monkeypatch.setenv("OMNIGENT_SERVER_GIL_SWITCH_INTERVAL_MS", setting)
     before = sys.getswitchinterval()
-    frozen_before = gc.get_freeze_count()
 
-    with pytest.raises(RuntimeError, match="OMNIGENT_SERVER_GIL_SWITCH_INTERVAL_MS"):
+    with caplog.at_level(logging.ERROR, logger="omnigent.server.app"):
         async with app.router.lifespan_context(app):
-            pytest.fail("the server started with a bad switch interval")
+            running = sys.getswitchinterval()
 
+    assert running == pytest.approx(before)
     assert sys.getswitchinterval() == pytest.approx(before)
-    assert gc.get_freeze_count() <= frozen_before, "the failed startup left the heap frozen"
+    reported = [
+        record.getMessage()
+        for record in caplog.records
+        if "OMNIGENT_SERVER_GIL_SWITCH_INTERVAL_MS" in record.getMessage()
+    ]
+    assert len(reported) == 1
+    assert repr(setting) in reported[0]
 
 
 @pytest.mark.parametrize("failure", ["serving", "shutdown"])
