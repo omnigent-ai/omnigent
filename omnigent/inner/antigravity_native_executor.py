@@ -80,6 +80,7 @@ from omnigent.inner.executor import (
     ExecutorConfig,
     ExecutorError,
     ExecutorEvent,
+    InjectionDeliveryAmbiguous,
     Message,
     ToolSpec,
     TurnComplete,
@@ -135,14 +136,20 @@ class AntigravityNativeExecutor(Executor):
             per conversation.
         :param content: User-supplied content (string or content blocks).
         :returns: ``True`` when agy accepted the steering message, ``False``
-            when there was no text to send or delivery failed.
+            when there was no text to send or agy never got it.
+        :raises InjectionDeliveryAmbiguous: When delivery failed after a submit key,
+            so agy may already hold the message and it must not be resent.
         """
         del session_key
         text = _content_to_text(content, self._bridge_dir)
         if not text:
             return False
         failure = await self._deliver(text)
-        return failure is None
+        if failure is None:
+            return True
+        if failure.undelivered:
+            return False
+        raise InjectionDeliveryAmbiguous(failure.message)
 
     async def interrupt_session(self, session_key: str) -> bool:
         """

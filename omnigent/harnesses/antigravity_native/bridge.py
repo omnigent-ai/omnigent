@@ -1984,14 +1984,18 @@ class AgyMessageNotSentError(RuntimeError):
     """Delivery stopped before any submit key reached agy, so agy cannot have recorded it."""
 
 
+class _AgyMessageMaybeSentError(RuntimeError):
+    """Delivery failed in a way that agy may still have taken the message, e.g. as a turn."""
+
+
 @contextlib.contextmanager
 def _before_submit() -> Iterator[None]:
     """Report a delivery failure raised before the submit key as a message agy never got."""
     try:
         yield
-    except AgyMessageNotSentError:
+    except (AgyMessageNotSentError, _AgyMessageMaybeSentError):
         raise
-    except RuntimeError as exc:
+    except (RuntimeError, OSError) as exc:
         raise AgyMessageNotSentError(str(exc)) from exc
 
 
@@ -2002,6 +2006,10 @@ _UNREADABLE_BEFORE_TYPING = (
 _UNREADABLE_BEFORE_SUBMIT = (
     "could not read the agy terminal after clearing its input box, so the message was "
     "not sent; try again"
+)
+_UNREADABLE_AFTER_PASTE = (
+    "could not read the agy terminal after pasting the message, so it was not sent; "
+    "clear agy's input box in the Terminal, then resend"
 )
 _UNREADABLE_AFTER_SUBMIT = (
     "agy's screen couldn't be read after sending; check the Terminal before resending"
@@ -2546,6 +2554,22 @@ def _draft_left_composer(
     return False
 
 
+def _type_first_submit_key(bridge_dir: Path, socket_path: str, tmux_target: str, key: str) -> None:
+    """
+    Type the first submit key; a failure before tmux types it leaves the message unsent.
+
+    :param bridge_dir: Native Antigravity bridge directory.
+    :param socket_path: tmux server socket path.
+    :param tmux_target: tmux pane target.
+    :param key: The submit key, ``"Enter"`` or :data:`_AGY_STEER_KEY`.
+    :raises AgyMessageNotSentError: When the trust-menu note cannot be dropped first.
+    :raises RuntimeError: When tmux fails to type the key.
+    """
+    with _before_submit():
+        _drop_agy_trust_note(bridge_dir)
+    _type_into_agy(bridge_dir, socket_path, "send-keys", "-t", tmux_target, key)
+
+
 def _submit_and_verify(
     bridge_dir: Path,
     socket_path: str,
@@ -2593,11 +2617,11 @@ def _submit_and_verify(
             )
         # A submit key on agy's trust menu would answer its highlighted "Yes".
         pane = _pane_before_typing(
-            bridge_dir, socket_path, tmux_target, unreadable=_UNREADABLE_BEFORE_SUBMIT
+            bridge_dir, socket_path, tmux_target, unreadable=_UNREADABLE_AFTER_PASTE
         )
     # Mid-turn steer: send the draft into the running turn with Alt+M (see the docstring).
     if _agy_turn_running(pane):
-        _type_into_agy(bridge_dir, socket_path, "send-keys", "-t", tmux_target, _AGY_STEER_KEY)
+        _type_first_submit_key(bridge_dir, socket_path, tmux_target, _AGY_STEER_KEY)
         if draft_seen and not _draft_left_composer(
             socket_path,
             tmux_target,
@@ -2613,7 +2637,7 @@ def _submit_and_verify(
             _type_into_agy(bridge_dir, socket_path, "send-keys", "-t", tmux_target, "Enter")
         return
     if not draft_seen:
-        _type_into_agy(bridge_dir, socket_path, "send-keys", "-t", tmux_target, "Enter")
+        _type_first_submit_key(bridge_dir, socket_path, tmux_target, "Enter")
         return
     last_pane = pane
     for attempt in range(_MAX_SUBMIT_ATTEMPTS):
@@ -2622,7 +2646,9 @@ def _submit_and_verify(
         # fast with the real cause instead of spinning the full budget and then
         # blaming paste-coalescing.
         if not _session_alive(socket_path, tmux_target):
-            raise RuntimeError(
+            # Before the first Enter, agy cannot have recorded the message.
+            exited = AgyMessageNotSentError if attempt == 0 else RuntimeError
+            raise exited(
                 "the agy terminal exited before the message could be submitted; "
                 "restart the session"
             )
@@ -2630,7 +2656,9 @@ def _submit_and_verify(
             last_pane = _pane_before_typing(
                 bridge_dir, socket_path, tmux_target, unreadable=_UNREADABLE_AFTER_SUBMIT
             )
-        _type_into_agy(bridge_dir, socket_path, "send-keys", "-t", tmux_target, "Enter")
+            _type_into_agy(bridge_dir, socket_path, "send-keys", "-t", tmux_target, "Enter")
+        else:
+            _type_first_submit_key(bridge_dir, socket_path, tmux_target, "Enter")
         deadline = time.monotonic() + _SUBMIT_VERIFY_TIMEOUT_S
         while time.monotonic() < deadline:
             if not _session_alive(socket_path, tmux_target):
@@ -2748,6 +2776,7 @@ def _paste_draft(
     :param tmux_target: tmux pane target.
     :param content: User text to paste. Must be non-empty.
     :returns: The pasted draft.
+    :raises AgyMessageNotSentError: When agy's input box still holds an earlier draft.
     :raises RuntimeError: When the pane cannot be read, shows agy's workspace-trust
         menu or no composer, a tmux command fails, or the pasted draft never renders.
     """
@@ -2755,11 +2784,16 @@ def _paste_draft(
     # Clear any leftover draft before typing: Home (C-a) + kill-to-end (C-k).
     _type_into_agy(bridge_dir, socket_path, "send-keys", "-t", tmux_target, "C-a")
     _type_into_agy(bridge_dir, socket_path, "send-keys", "-t", tmux_target, "C-k")
-    baseline_region = _agy_input_region(
-        _pane_before_typing(
-            bridge_dir, socket_path, tmux_target, unreadable=_UNREADABLE_BEFORE_SUBMIT
-        )
+    cleared_pane = _pane_before_typing(
+        bridge_dir, socket_path, tmux_target, unreadable=_UNREADABLE_BEFORE_SUBMIT
     )
+    # That clears only the cursor's row; agy would submit other rows with this message.
+    prompt_box = _agy_prompt_box(cleared_pane)
+    if prompt_box is not None and _agy_draft_candidate_lines(prompt_box):
+        raise AgyMessageNotSentError(
+            "agy's input box still holds an earlier draft; clear it in the Terminal and resend"
+        )
+    baseline_region = _agy_input_region(cleared_pane)
     # ``delete=False`` + name captured BEFORE the write, so a write failure still
     # leaves a path the finally can unlink (no leaked temp file in the bridge dir).
     paste_path: str | None = None
@@ -2814,6 +2848,12 @@ def _paste_draft(
             break
         time.sleep(_TMUX_POLL_INTERVAL_S)
     if not draft_seen and not mid_turn:
+        if _agy_turn_running(last_commit_pane):
+            # agy may have taken the paste itself as a submitted turn.
+            raise _AgyMessageMaybeSentError(
+                "agy started a turn without showing the pasted message in its input box; "
+                "check the Terminal before resending"
+            )
         raise RuntimeError(
             "agy did not render the pasted message in its input box before submit; "
             f"pane_tail:\n{_format_pane_debug_tail(last_commit_pane)}"
