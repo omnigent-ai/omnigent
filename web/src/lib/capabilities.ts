@@ -772,6 +772,11 @@ export function reducedUiPollingEnabled(): boolean {
   return isFeatureEnabled(getCachedServerInfo() ?? "loading", "reduced_ui_polling");
 }
 
+/** Whether hosts report CPU, memory and network stats, read from the cached server info. */
+export function hostStatsEnabled(): boolean {
+  return isFeatureEnabled(getCachedServerInfo() ?? "loading", "host_stats");
+}
+
 /** Whether a listed comparison's diffs come from the host's patch, read at each file load. */
 export function comparisonPatchDiffsEnabled(): boolean {
   return isFeatureEnabled(getCachedServerInfo() ?? "loading", "comparison_patch_diffs");

@@ -7,7 +7,7 @@ import {
 } from "@tanstack/react-query";
 import { useCallback, useEffect, useLayoutEffect, useRef } from "react";
 import { useSessionUpdatesConnected } from "@/hooks/useSessionUpdatesConnected";
-import { reducedUiPollingEnabled } from "@/lib/capabilities";
+import { hostStatsEnabled, reducedUiPollingEnabled } from "@/lib/capabilities";
 import { authenticatedFetch } from "@/lib/identity";
 import { getOmnigentPollIntervals, getOmnigentServerIdentity } from "@/lib/host";
 import { harnessAccountKey } from "@/lib/nativeHarnessModes";
@@ -237,6 +237,9 @@ export function useHosts(options: UseHostsOptions = {}) {
       return !refetchOnFocus &&
         !hostsPollOverride &&
         reducedUiPollingEnabled() &&
+        // Host stats ride the keepalive and reach the browser only on this
+        // poll, so the safety refresh would leave them minutes stale.
+        !hostStatsEnabled() &&
         streamConnected &&
         state.status === "success" &&
         state.fetchFailureCount === 0
