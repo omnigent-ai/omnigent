@@ -17,7 +17,6 @@ import re
 import sys
 import tempfile
 import time
-from collections import Counter
 from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC
@@ -96,8 +95,11 @@ _log = logging.getLogger(__name__)
 # The session stream has no replay, so the REPL waits for the server's
 # subscription heartbeat before posting; the cap covers servers without one.
 _STREAM_READY_TIMEOUT_S: float = 5.0
-# Items read once after the stream reopens, to render what landed while it was down.
+# Items read per page after the stream reopens, to render what landed while it was down.
 _STREAM_CATCH_UP_LIMIT = 100
+# Pages read per reopen. Items already shown count toward the pages, so a long turn
+# can take several; a gap longer than this resumes on the next reopen.
+_STREAM_CATCH_UP_MAX_PAGES = 10
 
 
 def _is_recoverable_sse_transport_error(exc: BaseException) -> bool:
@@ -1327,8 +1329,10 @@ class _StreamGapTracker:
         self.cursor: str | None = None
         # A reopen hasn't caught up yet; live items must not move the cursor.
         self.pending = False
-        self._seen_live: Counter[tuple[str, str]] = Counter()
-        self._caught_up: Counter[tuple[str, str]] = Counter()
+        # One key set per logical item the stream showed, or a catch-up showed
+        # and the stream may still repeat. A match retires the whole item.
+        self._seen_live: list[frozenset[tuple[str, str]]] = []
+        self._caught_up: list[frozenset[tuple[str, str]]] = []
 
     def start_at(self, cursor: str | None) -> None:
         """Mark the transcript position as known, at stored item *cursor*."""
@@ -1342,8 +1346,22 @@ class _StreamGapTracker:
         self.known = False
 
     def is_caught_up_copy(self, item: Mapping[str, object]) -> bool:
-        """Whether a live *item* was already shown by a catch-up (consumes the match)."""
-        return _consume_match(self._caught_up, item)
+        """Whether a live *item* repeats one a catch-up already showed.
+
+        The stream repeats caught-up items in stored order, so a match also
+        retires the entries ahead of it. A live message that matches none
+        ends the overlap, so a later identical reply isn't taken for a copy.
+
+        :param item: A live output item or consumed input.
+        """
+        if item.get("type") not in _CATCH_UP_ITEM_TYPES:
+            return False
+        index = _match_index(self._caught_up, _stored_keys(item))
+        if index is None:
+            self._caught_up.clear()
+            return False
+        del self._caught_up[: index + 1]
+        return True
 
     def note_live(self, item: Mapping[str, object], *, stored_id: bool) -> None:
         """Record an item the stream showed.
@@ -1357,39 +1375,67 @@ class _StreamGapTracker:
         if stored_id and not self.pending and isinstance(item_id, str):
             # Everything shown before it is older than the new cursor.
             self.start_at(item_id)
-        self._seen_live.update(_item_keys(item))
+        keys = _stored_keys(item) if stored_id else _item_keys(item)
+        if keys:
+            self._seen_live.append(frozenset(keys))
 
     def missed(self, items: list[dict[str, object]], *, complete: bool) -> list[dict[str, object]]:
-        """Settle a catch-up page and return the items it should render.
+        """Settle the catch-up pages read so far and return the items to render.
 
-        :param items: The stored items after :attr:`cursor`, oldest first.
-        :param complete: The page holds every such item.
+        :param items: The stored items after :attr:`cursor`, oldest first,
+            across every page read this reopen.
+        :param complete: The pages hold every such item.
         :returns: The renderable items the stream didn't show.
         """
-        missed = [
-            item
-            for item in items
-            if item.get("type") in _CATCH_UP_ITEM_TYPES
-            and not _consume_match(self._seen_live, item)
-        ]
+        missed = []
+        for item in items:
+            if item.get("type") not in _CATCH_UP_ITEM_TYPES:
+                continue
+            index = _match_index(self._seen_live, _stored_keys(item))
+            if index is None:
+                missed.append(item)
+            else:
+                del self._seen_live[index]
         last_id = items[-1].get("id") if items else None
         if isinstance(last_id, str):
             self.cursor = last_id
-        self._seen_live.clear()
-        self._caught_up.clear()
-        for item in missed:
-            self._caught_up.update(_item_keys(item))
+        # Unmatched live items may still match stored items past an incomplete read.
+        if complete:
+            self._seen_live.clear()
+        self._caught_up = [keys for keys in (frozenset(_stored_keys(i)) for i in missed) if keys]
         self.pending = not complete
         return missed
 
 
-def _consume_match(seen: Counter[tuple[str, str]], item: Mapping[str, object]) -> bool:
-    """Consume one of *item*'s keys from *seen*; return whether one matched."""
-    for key in _item_keys(item):
-        if seen[key] > 0:
-            seen[key] -= 1
-            return True
-    return False
+def _stored_keys(item: Mapping[str, object]) -> list[tuple[str, str]]:
+    """Keys that match a stored item against what the stream showed.
+
+    A user message is matched by its id alone: the stream carries the stored
+    id for a consumed input, and the same text can recur in later turns.
+
+    :param item: A stored item, or a live output item or consumed input.
+    :returns: The keys from :func:`_item_keys`, or just the id for a user message.
+    """
+    if item.get("type") == "message" and item.get("role") == "user":
+        item_id = item.get("id")
+        return [("id", item_id)] if isinstance(item_id, str) else []
+    return _item_keys(item)
+
+
+def _match_index(
+    entries: list[frozenset[tuple[str, str]]], keys: list[tuple[str, str]]
+) -> int | None:
+    """Index of the first logical item in *entries* that shares a key with *keys*.
+
+    :param entries: One key set per logical item, oldest first.
+    :param keys: The keys of the item being matched.
+    :returns: The index, or ``None`` when nothing matches.
+    """
+    wanted = frozenset(keys)
+    for index, entry in enumerate(entries):
+        if entry & wanted:
+            return index
+    return None
 
 
 def _missed_item_event(item: dict[str, object]) -> object:
@@ -2678,26 +2724,44 @@ class _SessionsChatReplAdapter:
 
         Reading only after the new stream is accepted means anything saved
         later arrives live. It renders as soon as the read returns, so a
-        stream that stays quiet after reopening still shows the gap. One
-        bounded page per reopen: a gap of seconds holds a few items.
+        stream that stays quiet after reopening still shows the gap. Pages are
+        read up to :data:`_STREAM_CATCH_UP_MAX_PAGES`, because items already
+        shown fill pages too; a failed read changes nothing and the next reopen
+        retries from the same item.
 
         :param opened: Set by the SDK once the server accepts the stream.
         """
         await opened.wait()
         assert self._session_id is not None
+        items: list[dict[str, object]] = []
+        after = self._gap.cursor
+        complete = False
         try:
-            page = await self._client.sessions.list_items(
-                self._session_id,
-                after=self._gap.cursor,
-                limit=_STREAM_CATCH_UP_LIMIT,
-            )
+            for _ in range(_STREAM_CATCH_UP_MAX_PAGES):
+                page = await self._client.sessions.list_items(
+                    self._session_id,
+                    after=after,
+                    limit=_STREAM_CATCH_UP_LIMIT,
+                )
+                page_items = [item for item in page.data if isinstance(item, dict)]
+                items.extend(page_items)
+                if not page.has_more:
+                    complete = True
+                    break
+                last_id = page_items[-1].get("id") if page_items else None
+                if not isinstance(last_id, str):
+                    break
+                after = last_id
         except Exception as exc:  # noqa: BLE001 — best effort; the next reopen retries
             _log.info("Could not read items missed while the stream was down: %s", exc)
             return
-        if page.has_more:
-            _log.info("More than %d items landed while the stream was down", len(page.data))
-        items = [item for item in page.data if isinstance(item, dict)]
-        missed = self._gap.missed(items, complete=not page.has_more)
+        if not complete:
+            _log.info(
+                "More than %d items landed while the stream was down; "
+                "the rest is read on the next reopen",
+                len(items),
+            )
+        missed = self._gap.missed(items, complete=complete)
         if not missed or self._on_event is None:
             return
         finished = self._on_stream_gap(missed) if self._on_stream_gap is not None else set()

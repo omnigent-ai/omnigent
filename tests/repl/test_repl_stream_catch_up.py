@@ -212,3 +212,99 @@ async def test_unknown_position_reads_nothing(monkeypatch: pytest.MonkeyPatch) -
     events = await _pump(stream, list_items, monkeypatch, expect=1)
     list_items.assert_not_awaited()
     assert _shown(events) == ["message:msg_live"]
+
+
+def _stored(*items: dict[str, object]) -> AsyncMock:
+    """A cursor-aware ``list_items``: pages of the catch-up limit after ``after``."""
+
+    async def list_items(session_id: str, *, after: str | None = None, limit: int = 100):
+        ids = [item["id"] for item in items]
+        start = 0 if after is None else ids.index(after) + 1
+        window = list(items[start : start + limit])
+        return PaginatedList(data=window, has_more=start + limit < len(items))
+
+    return AsyncMock(side_effect=list_items)
+
+
+async def test_identical_text_under_distinct_ids_is_neither_merged_nor_hidden(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    opens = 0
+
+    async def stream(session_id: str, *, opened: asyncio.Event | None = None):
+        nonlocal opens
+        opens += 1
+        if opens == 1:
+            yield _consumed("msg_user", "hi")
+            yield _done(_reply("msg_one", "Done."))
+            raise httpx.RemoteProtocolError("peer closed connection")
+        assert opened is not None
+        opened.set()
+        # The next turn's input is consumed before its identical reply.
+        yield _consumed("msg_next", "again")
+        yield _done(_reply("run_two", "Done."))
+        await asyncio.Event().wait()
+        yield  # pragma: no cover
+
+    user = {"id": "msg_user", "type": "message", "role": "user", "content": []}
+    list_items = _stored(user, _reply("msg_one", "Done."), _reply("msg_two", "Done."))
+    events = await _pump(stream, list_items, monkeypatch, expect=5, at_start=True)
+
+    # msg_one was shown live; msg_two is the one the stream missed.
+    assert _shown(events) == [
+        "input:msg_user",
+        "message:msg_one",
+        "message:msg_two",
+        "input:msg_next",
+        "message:run_two",
+    ]
+
+
+async def test_catch_up_reads_past_pages_of_items_already_shown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A long turn: more shown tool items than one page, then one missed reply.
+    shown = [(f"fc_{i}", f"call_{i}") for i in range(150)]
+    opens = 0
+
+    async def stream(session_id: str, *, opened: asyncio.Event | None = None):
+        nonlocal opens
+        opens += 1
+        if opens == 1:
+            yield _consumed("msg_user", "hi")
+            for item_id, call_id in shown:
+                yield _done(
+                    {
+                        "id": f"run_{item_id}",
+                        "type": "function_call",
+                        "call_id": call_id,
+                        "name": "t",
+                        "output": "ok",
+                    }
+                )
+            raise httpx.RemoteProtocolError("peer closed connection")
+        assert opened is not None
+        opened.set()
+        await asyncio.Event().wait()
+        yield  # pragma: no cover
+
+    user = {"id": "msg_user", "type": "message", "role": "user", "content": []}
+    stored = [
+        user,
+        *(
+            {"id": item_id, "type": "function_call", "call_id": call_id, "name": "t"}
+            for item_id, call_id in shown
+        ),
+        _reply("msg_missed", "the missed reply"),
+    ]
+    list_items = _stored(*stored)
+    expected = [
+        "input:msg_user",
+        *(f"function_call:run_{item_id}" for item_id, _ in shown),
+        "message:msg_missed",
+    ]
+    events = await _pump(stream, list_items, monkeypatch, expect=len(expected), at_start=True)
+
+    # Two pages after the newest item shown, the second one carrying the reply.
+    assert [c.kwargs["after"] for c in list_items.await_args_list] == ["msg_user", "fc_99"]
+    assert _shown(events) == expected
