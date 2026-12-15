@@ -13,7 +13,11 @@ import threading
 import httpx
 import pytest
 from fastapi import FastAPI
+from fastapi.routing import APIRoute
 from starlette.requests import Request
+from starlette.responses import Response
+from starlette.routing import Match, Mount, Route
+from starlette.types import Scope
 
 from omnigent import debug_logging as dl
 from omnigent.server.app import _resolve_audit_route
@@ -78,6 +82,86 @@ def test_resolve_audit_route_non_session_route() -> None:
 def test_resolve_audit_route_unmatched() -> None:
     app = _app()
     assert _resolve_audit_route(_request(app, "GET", "/nope")) == (
+        "unmatched",
+        "<unmatched>",
+        None,
+    )
+
+
+@pytest.mark.parametrize("route_type", [Route, APIRoute])
+@pytest.mark.parametrize("method", ["POST", "DELETE", "HEAD"])
+def test_resolve_audit_route_skips_method_incompatible_matchers(
+    route_type: type[Route], method: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = FastAPI()
+    visited: list[str] = []
+
+    async def endpoint() -> Response:
+        return Response()
+
+    def add_route(name: str, methods: list[str]) -> None:
+        route = route_type(
+            "/v1/sessions/{session_id}/events",
+            endpoint=endpoint,
+            methods=methods,
+            name=name,
+        )
+        original = route.matches
+
+        def counted(scope: Scope) -> tuple[Match, Scope]:
+            visited.append(name)
+            return original(scope)
+
+        monkeypatch.setattr(route, "matches", counted)
+        app.router.routes.append(route)
+
+    add_route("put_event", ["PUT"])
+    add_route("patch_event", ["PATCH"])
+    add_route("first_match", [method])
+    add_route("later_match", [method])
+
+    assert _resolve_audit_route(_request(app, method, "/v1/sessions/conv_1/events")) == (
+        "first_match",
+        "/v1/sessions/{session_id}/events",
+        "conv_1",
+    )
+    assert visited == ["first_match"]
+
+
+def test_resolve_audit_route_preserves_custom_matchers_and_mount_order() -> None:
+    async def endpoint() -> Response:
+        return Response()
+
+    class CustomRoute(Route):
+        def matches(self, scope: Scope) -> tuple[Match, Scope]:
+            return Match.FULL, {"path_params": {"session_id": "custom"}}
+
+    app = FastAPI()
+    app.router.routes.insert(
+        0, CustomRoute("/custom", endpoint=endpoint, methods=["GET"], name="custom")
+    )
+    assert _resolve_audit_route(_request(app, "POST", "/other")) == (
+        "custom",
+        "/custom",
+        "custom",
+    )
+
+    app.router.routes.insert(0, Mount("/other", app=FastAPI(), name="mounted"))
+    assert _resolve_audit_route(_request(app, "POST", "/other/child")) == (
+        "mounted",
+        "/other",
+        None,
+    )
+
+
+def test_resolve_audit_route_preserves_implicit_head_and_partial_matches() -> None:
+    async def endpoint() -> Response:
+        return Response()
+
+    app = FastAPI()
+    app.router.routes.append(Route("/head", endpoint=endpoint, methods=["GET"], name="head"))
+    assert _resolve_audit_route(_request(app, "HEAD", "/head")) == ("head", "/head", None)
+    assert _resolve_audit_route(_request(app, "POST", "/head")) == (
         "unmatched",
         "<unmatched>",
         None,

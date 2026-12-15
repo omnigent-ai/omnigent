@@ -1446,7 +1446,11 @@ def _resolve_audit_route(request: Request) -> tuple[str, str, str | None]:
     route (or ``/v1/sessions`` list) resolves to a null session id. Returns
     ``("unmatched", "<unmatched>", None)`` when nothing matches.
     """
+    method = request.method
     for route in request.app.router.routes:
+        # Standard routes cannot fully match another method; avoid their regex/converters.
+        if type(route) in (Route, APIRoute) and route.methods and method not in route.methods:
+            continue
         try:
             match, child_scope = route.matches(request.scope)
         except Exception:  # noqa: BLE001 — route matching must never fail a request
