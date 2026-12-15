@@ -10880,6 +10880,71 @@ def test_session_reads_return_what_orm_row_loads_return(
         assert store.get_conversations(ids, label_keys=label_keys) == {}
 
 
+@pytest.mark.parametrize("page_limit", [1, 2, 10])
+@pytest.mark.parametrize("store_fixture", ["conversation_store", "split_db_conversation_store"])
+def test_session_list_pages_preserve_entities_without_orm_hydration(
+    request: pytest.FixtureRequest, store_fixture: str, page_limit: int
+) -> None:
+    from omnigent.db.db_models import SqlConversation, SqlConversationMetadata, workspace_scope
+
+    store: SqlAlchemyConversationStore = request.getfixturevalue(store_fixture)
+    ids = _seed_session_read_variants(store)
+    store.update_conversation(ids[1], archived=True)
+    expected = [_orm_loaded_conversation(store, cid, None) for cid in sorted(ids)]
+    with workspace_scope(101):
+        other = store.create_conversation(
+            conversation_id=ids[0],
+            title="other workspace",
+            runner_id="other-runner",
+            labels={"tag": "other"},
+        )
+
+    loaded: list[str] = []
+
+    def record_load(_session: Session, instance: object) -> None:
+        if isinstance(instance, SqlConversation | SqlConversationMetadata):
+            loaded.append(type(instance).__name__)
+
+    engines = list(dict.fromkeys([store._conv_engine, store._engine]))
+    event.listen(Session, "loaded_as_persistent", record_load)
+    try:
+        after = None
+        for offset in range(0, len(expected), page_limit):
+            with recorded_statements(engines=engines) as statements:
+                page = store.list_conversations(
+                    limit=page_limit,
+                    after=after,
+                    kind=None,
+                    include_archived=True,
+                    sort_by="id",
+                    order="asc",
+                )
+            assert page.data == expected[offset : offset + page_limit]
+            assert page.first_id == page.data[0].id
+            assert page.last_id == page.data[-1].id
+            assert page.has_more == (offset + page_limit < len(expected))
+            reads = [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]
+            # Conversation, labels and metadata; a continuation adds one cursor lookup.
+            assert len(reads) == 3 + (after is not None), reads
+            assert not any("pull_requests" in sql for sql in reads), reads
+            after = page.last_id
+
+        with workspace_scope(101):
+            assert store.list_conversations(kind=None).data == [other]
+        with workspace_scope(102):
+            with recorded_statements(engines=engines) as statements:
+                empty = store.list_conversations(kind=None)
+            assert empty.data == []
+            assert empty.first_id is None and empty.last_id is None and not empty.has_more
+            assert (
+                len([sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]) == 1
+            )
+    finally:
+        event.remove(Session, "loaded_as_persistent", record_load)
+
+    assert loaded == []
+
+
 @pytest.mark.parametrize(
     ("read", "statements", "checkouts"),
     [

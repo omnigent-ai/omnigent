@@ -7,6 +7,7 @@ import os
 import threading
 import time
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from functools import partial
 from typing import TypeVar, cast
 
@@ -110,6 +111,15 @@ _RESOLVE_ACCESS_CACHE_TTL_ENV = "OMNIGENT_ACL_RESOLVE_CACHE_TTL_S"
 _DEFAULT_RESOLVE_ACCESS_CACHE_TTL_S = 5.0
 _RESOLVE_ACCESS_CACHE_MAX_ENTRIES_ENV = "OMNIGENT_ACL_RESOLVE_CACHE_MAX_ENTRIES"
 _DEFAULT_RESOLVE_ACCESS_CACHE_MAX_ENTRIES = 50_000
+_ResolveAccessCacheKey = tuple[str, str, str | None]
+
+
+@dataclass(slots=True)
+class _ResolveAccessCacheBucket:
+    """A session's keys and their peak count since the last geometric rebuild."""
+
+    keys: set[_ResolveAccessCacheKey]
+    high_watermark: int
 
 
 def _resolve_access_cache_ttl_s() -> float:
@@ -701,8 +711,10 @@ class SqlAlchemyPermissionStore(PermissionStore):
         self._resolve_cache_ttl_s = _resolve_access_cache_ttl_s()
         self._resolve_cache_max_entries = _resolve_access_cache_max_entries()
         self._resolve_cache: collections.OrderedDict[
-            tuple[str, str, str | None], tuple[float, ResolvedAccess]
+            _ResolveAccessCacheKey, tuple[float, ResolvedAccess]
         ] = collections.OrderedDict()
+        # Invalidate one session's viewers without scanning unrelated cached sessions.
+        self._resolve_cache_keys_by_session: dict[str, _ResolveAccessCacheBucket] = {}
         self._resolve_cache_lock = threading.Lock()
         self._resolve_cache_clock: Callable[[], float] = time.monotonic
         # Bumped by every invalidation. resolve_access samples it before its DB
@@ -1281,10 +1293,23 @@ class SqlAlchemyPermissionStore(PermissionStore):
                 return None
             expiry, access = entry
             if now >= expiry:
-                del self._resolve_cache[key]
+                self._remove_resolve_cache_key(key)
                 return None
             self._resolve_cache.move_to_end(key)  # LRU: mark most-recently used
             return access
+
+    def _remove_resolve_cache_key(self, key: _ResolveAccessCacheKey) -> None:
+        """Remove an entry and its session index; the caller holds the cache lock."""
+        del self._resolve_cache[key]
+        bucket = self._resolve_cache_keys_by_session[key[0]]
+        bucket.keys.remove(key)
+        if not bucket.keys:
+            del self._resolve_cache_keys_by_session[key[0]]
+        elif 2 * len(bucket.keys) <= bucket.high_watermark:
+            # Sets retain capacity after removal; geometric rebuilds bound it
+            # to live keys while keeping removal amortized O(1).
+            bucket.keys = set(iter(bucket.keys))
+            bucket.high_watermark = len(bucket.keys)
 
     def _resolve_cache_generation_now(self) -> int:
         """Sample the invalidation generation before a read begins."""
@@ -1311,25 +1336,35 @@ class SqlAlchemyPermissionStore(PermissionStore):
             if generation != self._resolve_cache_generation:
                 return
             self._resolve_cache[key] = (expiry, access)
+            bucket = self._resolve_cache_keys_by_session.get(conversation_id)
+            if bucket is None:
+                self._resolve_cache_keys_by_session[conversation_id] = _ResolveAccessCacheBucket(
+                    {key}, 1
+                )
+            else:
+                bucket.keys.add(key)
+                bucket.high_watermark = max(bucket.high_watermark, len(bucket.keys))
             self._resolve_cache.move_to_end(key)
             max_entries = self._resolve_cache_max_entries
             if max_entries > 0:
                 while len(self._resolve_cache) > max_entries:
-                    self._resolve_cache.popitem(last=False)  # drop least-recently used
+                    self._remove_resolve_cache_key(next(iter(self._resolve_cache)))
 
     def _invalidate_resolve_cache_for_session(self, conversation_id: str) -> None:
         """Drop every cached decision for one session (all users + ``__public__``)."""
         with self._resolve_cache_lock:
             self._resolve_cache_generation += 1
-            stale = [key for key in self._resolve_cache if key[0] == conversation_id]
-            for key in stale:
-                del self._resolve_cache[key]
+            bucket = self._resolve_cache_keys_by_session.pop(conversation_id, None)
+            if bucket is not None:
+                for key in bucket.keys:
+                    del self._resolve_cache[key]
 
     def _invalidate_resolve_cache_all(self) -> None:
         """Drop the whole cache — for admin-flag or bulk-grant changes."""
         with self._resolve_cache_lock:
             self._resolve_cache_generation += 1
             self._resolve_cache.clear()
+            self._resolve_cache_keys_by_session.clear()
 
     def resolve_access(
         self,
