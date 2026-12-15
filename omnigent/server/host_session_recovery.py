@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
@@ -38,8 +38,17 @@ _logger = logging.getLogger(__name__)
 # (workspace_id, session_id) or (workspace_id, host_id); ids are unique per workspace.
 _Scope = tuple[int, str]
 
-# Queued-input launches running at once per (workspace, host); the rest wait for a slot.
+# Queued-input launches running at once per host connection; the rest wait for a slot.
 HOST_RESUME_CONCURRENCY = 4
+
+
+@dataclass(eq=False)
+class _HostDeliveries:
+    """One host connection's queued-input deliveries, bounded by its launch slots."""
+
+    connection: HostConnection
+    slots: asyncio.Semaphore
+    tasks: set[asyncio.Task[None]] = field(default_factory=set)
 
 
 def record_turn(
@@ -205,10 +214,10 @@ class HostSessionRecoverer:
         self.startup_inputs = startup_inputs
         self.app = app
         self._retirement_tasks: set[asyncio.Task[None]] = set()
-        # Queued-input deliveries by (workspace, session), owned by (workspace, host).
-        self._delivery_tasks: dict[_Scope, tuple[_Scope, asyncio.Task[None]]] = {}
-        # Launch slots per (workspace, host); they exist only while that host has deliveries.
-        self._delivery_slots: dict[_Scope, asyncio.Semaphore] = {}
+        # Queued-input delivery per (workspace, session), for the skip-while-running check.
+        self._delivery_tasks: dict[_Scope, asyncio.Task[None]] = {}
+        # Keyed by id(connection); each entry holds its connection, so the id stays unique.
+        self._deliveries: dict[int, _HostDeliveries] = {}
         self._validate_prompt(recovery_prompt)
         for config in sandbox_config.configs if sandbox_config is not None else ():
             settings = (config.host_config or {}).get("host", {})
@@ -311,6 +320,8 @@ class HostSessionRecoverer:
         if not deployment_gate_enabled(self.deployment_gate, "host_session_recovery"):
             # The gate is read live: a pass or connect that finds it off stops every delivery.
             await asyncio.gather(*self._cancel_deliveries(), return_exceptions=True)
+        # A retiring connection's queued deliveries stop; its successor's are untouched.
+        await asyncio.gather(*self._cancel_deliveries(connection), return_exceptions=True)
         host = await asyncio.to_thread(self.host_store.get_host, connection.host_id)
         if (
             not self.store.supports_session_recovery
@@ -319,9 +330,6 @@ class HostSessionRecoverer:
             or await asyncio.to_thread(self.enabled, connection.host_id)
         ):
             return
-        # Opted out: the host's queued deliveries stop with its recovery episodes.
-        owner = (connection.workspace_id, connection.host_id)
-        await asyncio.gather(*self._cancel_deliveries(owner), return_exceptions=True)
         after = None
         while self.hosts.get(connection.host_id) is connection:
             ids = await asyncio.to_thread(
@@ -551,35 +559,38 @@ class HostSessionRecoverer:
                 await self._fail(conv, retry, f"Automatic session recovery stopped: {exc}")
 
     def _delivering(self, key: _Scope) -> bool:
-        entry = self._delivery_tasks.get(key)
-        return entry is not None and not entry[1].done()
+        task = self._delivery_tasks.get(key)
+        return task is not None and not task.done()
 
-    def _cancel_deliveries(self, owner: _Scope | None = None) -> list[asyncio.Task[None]]:
-        """Cancel the deliveries one (workspace, host) owns, or every one, and return them."""
-        tasks = [
-            task
-            for entry_owner, task in self._delivery_tasks.values()
-            if owner is None or entry_owner == owner
-        ]
+    def _cancel_deliveries(
+        self, connection: HostConnection | None = None
+    ) -> list[asyncio.Task[None]]:
+        """Cancel one connection's deliveries, or every connection's, and return them."""
+        if connection is None:
+            states = list(self._deliveries.values())
+        else:
+            state = self._deliveries.get(id(connection))
+            states = [] if state is None else [state]
+        tasks = [task for state in states for task in state.tasks]
         for task in tasks:
             task.cancel()
         return tasks
 
-    def _delivery_done(self, key: _Scope, task: asyncio.Task[None]) -> None:
-        if (entry := self._delivery_tasks.get(key)) is not None and entry[1] is task:
+    def _delivery_done(self, connection_key: int, key: _Scope, task: asyncio.Task[None]) -> None:
+        if (state := self._deliveries.get(connection_key)) is not None:
+            state.tasks.discard(task)
+            # The connection's last delivery drops its slots; its next delivery recreates them.
+            if not state.tasks:
+                del self._deliveries[connection_key]
+        if self._delivery_tasks.get(key) is task:
             del self._delivery_tasks[key]
-            owner = entry[0]
-            # The host's last delivery drops its slots; its next delivery recreates them.
-            if not any(other == owner for other, _ in self._delivery_tasks.values()):
-                self._delivery_slots.pop(owner, None)
         if not task.cancelled() and (error := task.exception()) is not None:
             _logger.error("Queued input delivery failed for %s", key[1], exc_info=error)
 
     async def wait_for_deliveries(self) -> None:
         """Wait until the queued deliveries started so far have finished; failures are logged."""
-        await asyncio.gather(
-            *(task for _, task in list(self._delivery_tasks.values())), return_exceptions=True
-        )
+        tasks = [task for state in list(self._deliveries.values()) for task in list(state.tasks)]
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _deliver_queued_input(
         self,
@@ -591,8 +602,8 @@ class HostSessionRecoverer:
         """Deliver saved input through the send path once its host is back.
 
         Each session delivers in its own task, so a slow launch neither holds the pass
-        nor the other sessions. A host runs at most HOST_RESUME_CONCURRENCY of them at
-        once; the rest wait for a slot. A refused launch fails the input there, so later
+        nor the other sessions. A connection runs at most HOST_RESUME_CONCURRENCY of them
+        at once; the rest wait for a slot. A refused launch fails the input there, so later
         passes skip it. A submitted head waits for its receipt and is never sent again.
         """
         startup = self.startup_inputs
@@ -611,24 +622,33 @@ class HostSessionRecoverer:
             return
         if conv.runner_id in live_runners or runner_seen_is_fresh(conv.runner_last_seen):
             return
-        owner = (connection.workspace_id, connection.host_id)
-        slots = self._delivery_slots.setdefault(owner, asyncio.Semaphore(HOST_RESUME_CONCURRENCY))
+        state = self._deliveries.get(id(connection))
+        if state is None:
+            state = _HostDeliveries(connection, asyncio.Semaphore(HOST_RESUME_CONCURRENCY))
+            self._deliveries[id(connection)] = state
         task = asyncio.create_task(
-            self._deliver_in_slot(slots, startup, conv.id, head),
+            self._deliver_in_slot(state, startup, conv.id, head),
             name=f"host-recovery-deliver-{conv.id}",
         )
-        self._delivery_tasks[key] = (owner, task)
-        task.add_done_callback(lambda done: self._delivery_done(key, done))
+        state.tasks.add(task)
+        self._delivery_tasks[key] = task
+        task.add_done_callback(lambda done: self._delivery_done(id(connection), key, done))
 
     async def _deliver_in_slot(
         self,
-        slots: asyncio.Semaphore,
+        state: _HostDeliveries,
         startup: ManagedStartupInputs,
         session_id: str,
         item: ConversationItem,
     ) -> None:
-        # A waiting delivery holds no launch and has delivered nothing; cancellation drops it.
-        async with slots:
+        # A waiting delivery holds no launch. Once it has a slot it re-checks its connection
+        # and the gate, so input from a retired connection or a closed gate stays queued.
+        async with state.slots:
+            connection = state.connection
+            if self.hosts.get(connection.host_id) is not connection:
+                return
+            if not await asyncio.to_thread(self.enabled, connection.host_id):
+                return
             await startup._deliver(self.app, session_id, item)
 
     async def _continue(
