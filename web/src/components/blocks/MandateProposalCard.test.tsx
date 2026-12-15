@@ -64,6 +64,8 @@ function serve({
     requests: [] as { method: string; path: string; body: unknown }[],
     // Holds list replies, each with the proposals as they stood when it was asked.
     listGate: null as Promise<void> | null,
+    // Holds accept replies, after the server has claimed the proposal and saved.
+    acceptGate: null as Promise<void> | null,
   };
   const settings = () => ({
     project_id: PROJECT_ID,
@@ -113,6 +115,7 @@ function serve({
         const outcome = verb === "dismiss" ? "dismissed" : saved ? "edited" : "accepted";
         state.outcomes.set(id!, { state: outcome, text: listed.text });
         if (verb === "dismiss") return json({ dismissed: true });
+        if (state.acceptGate) await state.acceptGate;
         return json(verb === "accept" ? { accepted: true } : { accepted: true, edited: saved });
       }
       throw new Error(`Unexpected request: ${method} ${url.pathname}`);
@@ -271,6 +274,30 @@ describe("the mandate proposal card", () => {
     fireEvent.click(within(card()).getByRole("button", { name: "Edit" }));
     fireEvent.click(within(card()).getByRole("button", { name: "Save as mandate" }));
     await statusOf("Accepted");
+    expect(within(card()).queryByRole("status")).toBeNull();
+  });
+
+  it("shows no lost-edit note when a list read lands while its own edit saves", async () => {
+    const server = serve();
+    const { client } = renderTranscript([proposalReply()]);
+    await statusOf("Waiting for review");
+    let release = () => {};
+    server.acceptGate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    fireEvent.click(within(card()).getByRole("button", { name: "Edit" }));
+    fireEvent.change(within(card()).getByRole("textbox", { name: "Edited mandate" }), {
+      target: { value: "## Goals\nShip every day." },
+    });
+    fireEvent.click(within(card()).getByRole("button", { name: "Save as mandate" }));
+    await waitFor(() => expect(server.mandate).toBe("## Goals\nShip every day."));
+    // The menu count's background read lands now: the server has already claimed it.
+    await act(() =>
+      client.invalidateQueries({ queryKey: factoryKeys.mandateProposals(PROJECT_ID) }),
+    );
+    await statusOf("Accepted with edits");
+    await act(async () => release());
+    await statusOf("Accepted with edits");
     expect(within(card()).queryByRole("status")).toBeNull();
   });
 

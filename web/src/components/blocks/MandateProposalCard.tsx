@@ -140,10 +140,6 @@ export function MandateProposalCard({
   const [draft, setDraft] = useState("");
   // An edit closed that way keeps its draft to copy, so nothing typed is lost.
   const [lostDraft, setLostDraft] = useState<{ text: string; replaced: boolean } | null>(null);
-  if (editingOpen && cardState !== null && cardState !== "pending") {
-    setEditing(false);
-    setLostDraft({ text: draft, replaced: cardState === "replaced" });
-  }
   const draftCopy = useCopyFeedback();
 
   const settle = async (next: MandateProposalState, proposed: string) => {
@@ -188,6 +184,13 @@ export function MandateProposalCard({
       });
     },
   });
+
+  // Not while this card's own accept is in flight: a list read landing then already lacks the
+  // proposal the server claimed, yet the edit is being saved.
+  if (editingOpen && !resolve.isPending && cardState !== null && cardState !== "pending") {
+    setEditing(false);
+    setLostDraft({ text: draft, replaced: cardState === "replaced" });
+  }
 
   // Nothing to show here: another session, another project, Factory off or an unknown id.
   // A disabled read stays pending, so the state read only counts while it fetches: a failed
