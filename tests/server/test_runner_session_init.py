@@ -29,9 +29,11 @@ from omnigent.server.routing_backend import RoutingBackends
 from omnigent.server.runner_session_init import RunnerSessionInitializer
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.conversation_store import (
+    AUTO_COMPACT_WINDOW_LABEL_KEY,
     FORK_CARRY_HISTORY_LABEL_KEY,
     FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY,
     FORK_SOURCE_LABEL_KEY,
+    PROJECT_IDENTITY_LABEL_KEY,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
@@ -955,3 +957,26 @@ async def test_init_rejection_level_by_status(status: int, level: str) -> None:
     assert rejected["level"] == level
     assert rejected["attributes"]["response_body"] == "nope"
     assert "finished" not in rejected["message"]
+
+
+def test_a_stale_window_label_never_reaches_the_runner(db_uri: str) -> None:
+    """A fork of a role session, or any stored window label on a plain session, launches
+    with no window: only an identity session's window reaches the runner's snapshot.
+    """
+    agent_store = SqlAlchemyAgentStore(db_uri)
+    conversation_store = SqlAlchemyConversationStore(db_uri)
+    agent = agent_store.create(generate_agent_id(), "claude-native-ui", "bundle/loc")
+    role = conversation_store.create_conversation(agent_id=agent.id, workspace="/tmp/ws")
+    conversation_store.set_labels(
+        role.id, {PROJECT_IDENTITY_LABEL_KEY: "role-id", AUTO_COMPACT_WINDOW_LABEL_KEY: "90000"}
+    )
+    plain = conversation_store.create_conversation(agent_id=agent.id, workspace="/tmp/ws")
+    conversation_store.set_labels(plain.id, {AUTO_COMPACT_WINDOW_LABEL_KEY: "90000"})
+    fork = conversation_store.fork_conversation(role.id)
+
+    for conversation_id in (fork.id, plain.id):
+        conversation = conversation_store.get_conversation(conversation_id)
+        payload = build_runner_session_init_payload(conversation, server_version="0.6.0.dev0")
+        envelope = parse_runner_session_init_envelope(payload)
+        assert envelope is not None
+        assert AUTO_COMPACT_WINDOW_LABEL_KEY not in envelope.snapshot.labels, conversation_id

@@ -10,7 +10,10 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 
 from omnigent.entities import Conversation
 from omnigent.runner.identity import EXECUTION_SOURCES
-from omnigent.stores.conversation_store import AUTO_COMPACT_WINDOW_LABEL_KEY
+from omnigent.stores.conversation_store import (
+    AUTO_COMPACT_WINDOW_LABEL_KEY,
+    PROJECT_IDENTITY_LABEL_KEY,
+)
 
 SessionInitProtocolVersion: TypeAlias = Literal[2]
 SESSION_INIT_PROTOCOL_VERSION: SessionInitProtocolVersion = 2
@@ -116,6 +119,21 @@ class RunnerSessionInitEnvelope(BaseModel):  # type: ignore[explicit-any]  # Pyd
         return value if isinstance(value, str) and value in EXECUTION_SOURCES else "unknown"
 
 
+def _launch_labels(conversation: Conversation, auto_compact_window: int | None) -> dict[str, str]:
+    """The labels the runner launches with, with only an identity session's window set.
+
+    A stored window label on any other session, copied by a fork or set by an older
+    server, is dropped, so it never applies. An identity session without a resolved
+    window keeps its stored label.
+    """
+    labels = dict(conversation.labels)
+    if auto_compact_window is not None:
+        labels[AUTO_COMPACT_WINDOW_LABEL_KEY] = str(auto_compact_window)
+    elif PROJECT_IDENTITY_LABEL_KEY not in labels:
+        labels.pop(AUTO_COMPACT_WINDOW_LABEL_KEY, None)
+    return labels
+
+
 def build_runner_session_init_payload(
     conversation: Conversation,
     *,
@@ -175,14 +193,7 @@ def build_runner_session_init_payload(
             created_at=conversation.created_at,
             updated_at=conversation.updated_at,
             workspace=conversation.workspace,
-            labels=(
-                conversation.labels
-                if auto_compact_window is None
-                else {
-                    **conversation.labels,
-                    AUTO_COMPACT_WINDOW_LABEL_KEY: str(auto_compact_window),
-                }
-            ),
+            labels=_launch_labels(conversation, auto_compact_window),
             reasoning_effort=conversation.reasoning_effort,
             model_override=conversation.model_override,
             harness_override=conversation.harness_override,

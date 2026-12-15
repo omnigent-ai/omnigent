@@ -120,6 +120,7 @@ from omnigent.stores.conversation_store import (
     _INSTANCE_SCOPED_LABEL_KEYS,
     _SANDBOX_REPO_LABEL_KEY,
     ARCHIVED_AT_LABEL_KEY,
+    AUTO_COMPACT_WINDOW_LABEL_KEY,
     CREATED_BY_SESSION_LABEL_KEY,
     FACTORY_STOPPED_BY_LABEL_KEY,
     FAMILY_PIN_LABEL_PREFIX,
@@ -8949,7 +8950,12 @@ class SqlAlchemyConversationStore(ConversationStore):
                 key: value
                 for key, value in source_labels.items()
                 if not key.startswith(PROFILE_LABEL_PREFIX)
-                if key not in {PROJECT_IDENTITY_LABEL_KEY, PROJECT_IDENTITY_PENDING_LABEL_KEY}
+                if key
+                not in {
+                    PROJECT_IDENTITY_LABEL_KEY,
+                    PROJECT_IDENTITY_PENDING_LABEL_KEY,
+                    AUTO_COMPACT_WINDOW_LABEL_KEY,
+                }
                 if key
                 not in (
                     _INSTANCE_SCOPED_LABEL_KEYS
