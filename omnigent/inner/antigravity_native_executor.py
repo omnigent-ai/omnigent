@@ -29,8 +29,8 @@ executor:
 * does NOT stream (``supports_streaming() -> False``) — the read driver posts the
   assistant message;
 * yields a single :class:`TurnComplete` with ``response=None`` once agy's own run
-  status shows the turn finished, not when the text is typed (fabricating text
-  here would double the read driver's mirrored message);
+  status shows the turn finished, or at the wait budget, not when the text is typed
+  (fabricating text here would double the read driver's mirrored message);
 * supports a live message queue (``supports_live_message_queue() -> True``) — a
   mid-turn web message is delivered over the same RPC, which is how web steering
   works.
@@ -333,7 +333,8 @@ class AntigravityNativeExecutor(Executor):
         after *typed_at* (a turn that ran between two reads). It has finished once
         agy then reports the cascade idle on consecutive reads, like the reader's
         idle backstop. A permission prompt keeps the cascade running, and a steer
-        being typed holds the turn open.
+        being typed holds the turn open. A turn agy still runs at the wait budget ends
+        without failing, since agy's reader still mirrors its reply and reports its end.
 
         One of agy's own commands, such as ``/clear``, never starts a turn. It is done
         after :data:`_NO_TURN_QUIET_READS` reads that show no turn, both in agy's
@@ -384,7 +385,14 @@ class AntigravityNativeExecutor(Executor):
             if not started and now - began >= _TURN_START_TIMEOUT_S:
                 return f"agy did not start a turn within {_TURN_START_TIMEOUT_S:.0f}s"
             if now - turn_began >= budget_s:
-                return f"agy was still working after {budget_s:.0f}s; its reply will still appear"
+                if not started:
+                    return f"agy did not start a turn within {budget_s:.0f}s"
+                _logger.warning(
+                    "antigravity native turn still running after %.0fs; agy's reader reports "
+                    "the rest",
+                    budget_s,
+                )
+                return None
             await asyncio.sleep(_TURN_POLL_INTERVAL_S)
 
     def _read_agy_run_status(self) -> _AgyRunStatus | None:
