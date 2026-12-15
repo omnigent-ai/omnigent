@@ -1,8 +1,8 @@
 """E2E: the native transcript forwarder honors rate-limit hints and doesn't retry in lockstep.
 
 Journey: four Claude Code sessions mirror their transcripts to a server through a front
-door that rate-limits ``POST /v1/sessions/{id}/events`` with HTTP 429 for 20 s, the shape
-of an org-wide cap tripping many sessions at once. Three sessions are told
+door that rate-limits ``POST /v1/sessions/{id}/events`` with HTTP 429 until each session's
+first transcript item has been rejected three times. Three sessions are told
 ``Retry-After: 6``; the fourth gets ``Retry-After: 1``, what the platform's own limiter
 sends. Each session runs the real transcript forwarder over its own bridge directory and
 transcript, exactly as the runner does; only the transcript lines come from the test.
@@ -45,8 +45,7 @@ _RETRY_AFTER_S = 6
 _SHORT_RETRY_AFTER_S = 1
 # One session per hint; sessions sharing a hint must not retry in lockstep.
 _HINTS = (_RETRY_AFTER_S, _RETRY_AFTER_S, _RETRY_AFTER_S, _SHORT_RETRY_AFTER_S)
-# A shared limit window; startup and polling can leave a session with only three failures.
-_LIMIT_WINDOW_S = 20.0
+_LIMITED_ITEM_ATTEMPTS = 3
 _DELIVERY_TIMEOUT_S = 90.0
 _CLOCK_SLACK_S = 0.05
 _EVENTS_PATH = re.compile(r"^/v1/sessions/([^/?]+)/events")
@@ -59,8 +58,8 @@ class _RateLimitingDoor:
     """HTTP reverse proxy for the live server that can rate-limit sessions' event POSTs.
 
     Every request is forwarded to the server unless it's a ``POST .../events`` for a
-    limited session while the limit lasts; that one gets a 429 with the session's
-    ``Retry-After``. Each event POST for a limited session is recorded with its arrival
+    limited session until its transcript item has failed enough times; that one gets a
+    429 with the session's ``Retry-After``. Each event POST is recorded with its arrival
     time, status and event: a re-post of the same event carries the same body.
     """
 
@@ -70,7 +69,7 @@ class _RateLimitingDoor:
         self._client = httpx.Client(timeout=30.0, trust_env=False)
         self._lock = threading.Lock()
         self._hints: dict[str, int] = {}
-        self._limit_until = 0.0
+        self._remaining_item_rejections: dict[str, int] = {}
         # (monotonic seconds, session id, event, answered status)
         self.posts: list[tuple[float, str, str, int]] = []
         door = self
@@ -91,20 +90,23 @@ class _RateLimitingDoor:
         self.port = self._server.server_address[1]
         threading.Thread(target=self._server.serve_forever, daemon=True).start()
 
-    def limit(self, hints: dict[str, int], *, for_s: float) -> None:
+    def limit(self, hints: dict[str, int]) -> None:
         with self._lock:
             self._hints = dict(hints)
-            self._limit_until = time.monotonic() + for_s
+            self._remaining_item_rejections = dict.fromkeys(hints, _LIMITED_ITEM_ATTEMPTS)
 
     def _forward(self, handler: BaseHTTPRequestHandler) -> None:
         length = int(handler.headers.get("Content-Length") or 0)
         body = handler.rfile.read(length) if length else b""
         match = _EVENTS_PATH.match(handler.path)
         session_id = match.group(1) if match and handler.command == "POST" else None
+        event_payload = json.loads(body) if session_id is not None else {}
         with self._lock:
             hint = self._hints.get(session_id or "")
             tracked = hint is not None
-            limited = tracked and time.monotonic() < self._limit_until
+            limited = tracked and self._remaining_item_rejections[session_id or ""] > 0
+            if limited and event_payload.get("type") == "external_conversation_item":
+                self._remaining_item_rejections[session_id or ""] -= 1
         if limited:
             payload = json.dumps(
                 {"error": {"code": "rate_limited", "message": "Too many requests."}}
@@ -229,7 +231,7 @@ def test_forwarders_honor_retry_after_and_spread_retries_when_rate_limited(
             )
             sessions.append({"id": session_id, "bridge": bridge, "prefix": prefix})
             hints[session_id] = hint
-        door.limit(hints, for_s=_LIMIT_WINDOW_S)
+        door.limit(hints)
 
         async def drive() -> dict[str, list[str]]:
             tasks = [
@@ -246,7 +248,6 @@ def test_forwarders_honor_retry_after_and_spread_retries_when_rate_limited(
                 for session in sessions
             ]
             try:
-                await asyncio.sleep(_LIMIT_WINDOW_S)
                 deadline = time.monotonic() + _DELIVERY_TIMEOUT_S
                 while time.monotonic() < deadline:
                     committed = {
@@ -286,7 +287,7 @@ def test_forwarders_honor_retry_after_and_spread_retries_when_rate_limited(
         statuses = [
             status for posts in door.posts_for(session_id).values() for _at, status in posts
         ]
-        assert 429 in statuses, session_id
+        assert statuses.count(429) >= _LIMITED_ITEM_ATTEMPTS, (session_id, statuses)
         expected = [f"{prefix}{item:02d}" for item in range(_ITEMS)]
         assert committed.get(session_id) == expected, (session_id, committed.get(session_id))
 
