@@ -322,11 +322,14 @@ class _ClaudeCliRetryAdapter:
 
         Claude CLI caps retries at 15 outside its retry-watchdog mode.
         Its request timeout is in milliseconds and ends at response headers.
+        Older supported CLIs leave the stream idle watchdog off by default,
+        so a gateway stream that stops sending events would hang the turn.
 
         :returns: Dict mapping env var names to string values.
         """
         env: dict[str, str] = {
             "CLAUDE_CODE_MAX_RETRIES": str(self.policy.max_retries),
+            "CLAUDE_ENABLE_STREAM_WATCHDOG": "1",
         }
         if self.policy.timeout_per_request_s is not None:
             env["API_TIMEOUT_MS"] = str(max(1, round(self.policy.timeout_per_request_s * 1000)))
