@@ -1554,13 +1554,23 @@ describe("narrow session action panel", () => {
   it.each([false, true])(
     "holds More until dismissal and restores the link (unrelated dialog=%s)",
     async (unrelatedDialog) => {
+      mockConversations([{ ...CONV, shared_with_others: true }]);
       renderSidebar(undefined, undefined, {
         header: unrelatedDialog ? <div role="dialog" aria-label="Unrelated dialog" /> : undefined,
       });
       const link = screen.getByRole("link", { name: "My Session" });
+      const row = within(link.closest("li")!);
+      const badge = row.getByRole("img", { name: "Shared with others" });
       vi.useFakeTimers();
       const panel = hoverIntoActionsPanel(link);
       const menu = openActionsPanelMore(panel);
+      expect(within(panel).getByTestId("conversation-actions")).toHaveAttribute(
+        "aria-expanded",
+        "true",
+      );
+      expect(row.getByTestId("conversation-actions")).toHaveAttribute("aria-expanded", "false");
+      expect(link).not.toHaveClass("md:pr-20");
+      expect(badge).toBeInTheDocument();
       act(() => vi.advanceTimersByTime(1100));
       expect(screen.getByTestId("session-actions-panel")).toBe(panel);
       expect(screen.getByTestId("rename-conversation")).toBeInTheDocument();
@@ -1651,7 +1661,7 @@ describe("narrow session action panel", () => {
 
   it("tabs through inline actions without opening a panel and opens details after the delay", async () => {
     mockConversations([
-      { ...CONV, updated_at: CONV.updated_at + 10 },
+      { ...CONV, shared_with_others: true, updated_at: CONV.updated_at + 10 },
       { ...CONV, id: "conv_2", title: "Other Session" },
     ]);
     renderSidebar();
@@ -1659,6 +1669,7 @@ describe("narrow session action panel", () => {
     const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
     const link = screen.getByRole("link", { name: "My Session" });
     const row = within(link.closest("li")!);
+    const badge = row.getByRole("img", { name: "Shared with others" });
     act(() => screen.getByRole("button", { name: "Filter sessions" }).focus());
     await user.tab();
     expect(link).toHaveFocus();
@@ -1677,7 +1688,31 @@ describe("narrow session action panel", () => {
     await user.tab();
     expect(row.getByTestId("quick-archive-conversation")).toHaveFocus();
     await user.tab();
-    expect(row.getByTestId("conversation-actions")).toHaveFocus();
+    const more = row.getByTestId("conversation-actions");
+    expect(more).toHaveFocus();
+    await user.keyboard("{Enter}");
+    expect(more).toHaveAttribute("aria-expanded", "true");
+    expect(more).toHaveClass(
+      "md:aria-expanded:opacity-100",
+      "md:aria-expanded:pointer-events-auto",
+    );
+    expect(row.getByTestId("quick-pin-conversation")).toHaveClass(
+      "md:group-has-[[data-testid=conversation-actions][aria-expanded=true]]:opacity-100",
+      "md:group-has-[[data-testid=conversation-actions][aria-expanded=true]]:pointer-events-auto",
+    );
+    expect(badge).toHaveClass(
+      "md:group-has-[[data-testid=conversation-actions][aria-expanded=true]]:opacity-0",
+    );
+    expect(link).toHaveClass("md:pr-20");
+    expect(screen.getByRole("menu")).toBeInTheDocument();
+    const copyLink = screen.getByTestId("copy-conversation-link");
+    expect(screen.queryByTestId("session-actions-panel")).toBeNull();
+    mocks.copyText.mockClear();
+    act(() => copyLink.focus());
+    await user.keyboard("{Enter}");
+    expect(mocks.copyText).toHaveBeenCalledExactlyOnceWith(`${window.location.origin}/c/conv_1`);
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    expect(more).toHaveFocus();
     await user.tab();
     expect(screen.getByRole("link", { name: "Other Session" })).toHaveFocus();
     await user.tab({ shift: true });

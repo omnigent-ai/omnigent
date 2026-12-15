@@ -494,9 +494,8 @@ import {
 
 // The state slot yields to inline actions on focus, hover in wide mode, and shortcut hints.
 const SESSION_STATE_SLOT_CLASS =
-  "-translate-y-1/2 pointer-events-none absolute flex h-5 items-center transition-opacity md:group-has-[:focus-visible]:opacity-0 group-has-[[data-session-shortcut-hint]]:opacity-0";
-const SESSION_STATE_SLOT_WIDE_CLASS =
-  "md:group-hover:opacity-0 md:group-has-[[data-testid=conversation-actions][aria-expanded=true]]:opacity-0";
+  "-translate-y-1/2 pointer-events-none absolute flex h-5 items-center transition-opacity md:group-has-[:focus-visible]:opacity-0 md:group-has-[[data-testid=conversation-actions][aria-expanded=true]]:opacity-0 group-has-[[data-session-shortcut-hint]]:opacity-0";
+const SESSION_STATE_SLOT_WIDE_CLASS = "md:group-hover:opacity-0";
 const NARROW_ACTIONS_WIDTH_PX = 400;
 
 // Small markers (running/starting/unseen dot, or the draft pencil when there's
@@ -7291,6 +7290,7 @@ function ConversationRowImpl({
   const [panelContextMenuOpen, setPanelContextMenuOpen] = useState(false);
   const [flyoutOpen, setFlyoutOpen] = useState(false);
   const [pointerFlyout, setPointerFlyout] = useState(false);
+  const inlineMenuOpen = menuOpen && (!narrowActions || !pointerFlyout);
   const [flyoutExpanded, setFlyoutExpanded] = useState(false);
   const previousNarrowActions = useRef(narrowActions);
   const pointerOverRow = useRef(false);
@@ -7861,7 +7861,7 @@ function ConversationRowImpl({
           // under it.
           !selectionMode && "md:group-has-[:focus-visible]:pr-20",
           !selectionMode && !narrowActions && "md:group-hover:pr-20",
-          !selectionMode && !narrowActions && menuOpen && "md:pr-20",
+          !selectionMode && inlineMenuOpen && "md:pr-20",
           // Same room as the hover controls, so a held hint never covers the title.
           shortcutSlot !== undefined && "group-has-[[data-session-shortcut-hint]]:pr-20",
           selectionMode && "pr-2 pl-8",
@@ -8028,7 +8028,7 @@ function ConversationRowImpl({
       ? "inline-flex"
       : narrowActions
         ? cn(
-            "hidden md:inline-flex md:opacity-0 md:pointer-events-none md:group-has-[:focus-visible]:opacity-100 md:group-has-[:focus-visible]:pointer-events-auto",
+            "hidden md:inline-flex md:opacity-0 md:pointer-events-none md:group-has-[:focus-visible]:opacity-100 md:group-has-[:focus-visible]:pointer-events-auto md:group-has-[[data-testid=conversation-actions][aria-expanded=true]]:opacity-100 md:group-has-[[data-testid=conversation-actions][aria-expanded=true]]:pointer-events-auto md:aria-expanded:opacity-100 md:aria-expanded:pointer-events-auto",
             pointerFlyout &&
               flyoutOpen &&
               "md:group-has-[:focus-visible]:opacity-0 md:group-has-[:focus-visible]:pointer-events-none",
