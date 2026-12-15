@@ -510,7 +510,7 @@ under `/releases`.
 - [Chore] perf(inner): import the model catalog lazily in the Databricks executor ([#17437](https://github.com/omnigent-ai/omnigent/pull/17437), [@Edwinhe03](https://github.com/Edwinhe03))
 - [Feature] Send a space's routing key with the runner's space calls ([#17438](https://github.com/omnigent-ai/omnigent/pull/17438), [@Leemoonsoo](https://github.com/Leemoonsoo))
 - [Bug fix] Restart a queued session's runner once when its host returns after a reboot ([#17440](https://github.com/omnigent-ai/omnigent/pull/17440), [@aarondav](https://github.com/aarondav))
-- [UI / Bug fix] fix(desktop): add Cancel to a failed Arca connection and keep its output in view ([#17441](https://github.com/omnigent-ai/omnigent/pull/17441), [@ajayalfred](https://github.com/ajayalfred))
+- [UI / Bug fix] fix(desktop): add Cancel to a failed remote dev host connection and keep its output in view ([#17441](https://github.com/omnigent-ai/omnigent/pull/17441), [@ajayalfred](https://github.com/ajayalfred))
 - Line up pinned space markers with session markers ([#17442](https://github.com/omnigent-ai/omnigent/pull/17442), [@Leemoonsoo](https://github.com/Leemoonsoo))
 - Keep the sidebar out of space full screen and remember each mode ([#17443](https://github.com/omnigent-ai/omnigent/pull/17443), [@Leemoonsoo](https://github.com/Leemoonsoo))
 - [UI / Bug fix / Feature] feat(web): draw nested sessions as a tree and align sidebar titles ([#17445](https://github.com/omnigent-ai/omnigent/pull/17445), [@ajayalfred](https://github.com/ajayalfred))
