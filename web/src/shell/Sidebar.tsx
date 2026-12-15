@@ -7291,6 +7291,7 @@ function ConversationRowImpl({
   const [flyoutOpen, setFlyoutOpen] = useState(false);
   const [pointerFlyout, setPointerFlyout] = useState(false);
   const [flyoutExpanded, setFlyoutExpanded] = useState(false);
+  const previousNarrowActions = useRef(narrowActions);
   const pointerOverRow = useRef(false);
   const pointerOverPanel = useRef(false);
   const panelRef = useRef<HTMLDivElement>(null);
@@ -7343,16 +7344,18 @@ function ConversationRowImpl({
   useEffect(() => {
     if (isMobile || isEditing) {
       cancelHoverOpen();
-      setFlyoutOpen(false);
+      if (flyoutOpen) setFlyoutOpen(false);
     }
-  }, [isMobile, isEditing, cancelHoverOpen]);
+  }, [isMobile, isEditing, flyoutOpen, cancelHoverOpen]);
   useEffect(() => {
+    if (previousNarrowActions.current === narrowActions) return;
+    previousNarrowActions.current = narrowActions;
     cancelHoverOpen();
-    setFlyoutOpen(false);
-    setPointerFlyout(false);
+    if (flyoutOpen) setFlyoutOpen(false);
+    if (pointerFlyout) setPointerFlyout(false);
     pointerOverRow.current = false;
     pointerOverPanel.current = false;
-  }, [narrowActions, cancelHoverOpen]);
+  }, [narrowActions, flyoutOpen, pointerFlyout, cancelHoverOpen]);
   useEffect(() => {
     if (!flyoutOpen) {
       pointerOverRow.current = false;
