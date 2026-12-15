@@ -447,6 +447,52 @@ describe("review handoffs", () => {
 
 describe("router digests", () => {
   const other = "b".repeat(32);
+  const digestCases = [
+    {
+      line: "- stage: Building → Agent review",
+      kind: "updated",
+      payload: {
+        changes: { stage_id: "review" },
+        previous_stage: { name: "Building" },
+        stage: { name: "Agent review" },
+      },
+    },
+    {
+      line: "- labels: waiting=Reviewer",
+      kind: "updated",
+      payload: { changes: { labels: [{ key: "waiting", value: "Reviewer" }] } },
+    },
+    {
+      line: "- comment (agents): Found it.",
+      kind: "comment",
+      payload: { audience: "agents", text: "Found it." },
+    },
+    {
+      line: "- ask (human): Which window?",
+      kind: "comment",
+      payload: { ask: true, audience: "human", text: "Which window?" },
+    },
+    {
+      line: "- created; title: New; stage: Open",
+      kind: "created",
+      payload: { changes: { title: "New" }, stage: { name: "Open" } },
+    },
+    { line: "- output", kind: "output", payload: {} },
+  ];
+  it.each(digestCases)(
+    "summarizes $line as the saved JSON digest does",
+    ({ line, kind, payload }) => {
+      const compact = parseTicketUpdateMessage(
+        digest([`Ticket \`${ticketId}\``, "From Lead (session 1111):", line]),
+      )!.events[0]!;
+      const saved = parseTicketUpdateMessage(frame(JSON.stringify(payload), kind))!.events[0]!;
+      expect(compact.kind).toBe(saved.kind);
+      expect(Object.keys(compact.payload.changes ?? {})).toEqual(
+        Object.keys(saved.payload.changes ?? {}),
+      );
+      expect(ticketUpdateSnippet(compact)).toBe(ticketUpdateSnippet(saved));
+    },
+  );
   it("still reads a saved JSON digest as before", () => {
     expect(parseTicketUpdateMessage(frame('{"text": "Note"}', "comment"))).toEqual({
       events: [{ ticketId, kind: "comment", payload: { text: "Note" } }],
@@ -484,13 +530,17 @@ describe("router digests", () => {
           ticketId,
           kind: "updated",
           payload: {
-            changes: {},
+            changes: { stage_id: true },
             previous_stage: { name: "Building" },
             stage: { name: "Agent review" },
           },
         },
         { ticketId, kind: "updated", payload: { changes: { labels: "waiting=Reviewer" } } },
-        { ticketId: other, kind: "created", payload: {} },
+        {
+          ticketId: other,
+          kind: "created",
+          payload: { changes: { title: "New" }, stage: { name: "Open" } },
+        },
       ],
       ticketIds: [ticketId, other],
     });

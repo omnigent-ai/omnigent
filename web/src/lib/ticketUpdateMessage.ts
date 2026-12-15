@@ -186,7 +186,6 @@ function digestEvent(line: string): Pick<TicketUpdateEvent, "kind" | "payload"> 
   }
   if (!line.startsWith("- ")) return null;
   const parts = line.slice(2).split("; ");
-  if (parts[0] === "created") return { kind: "created", payload: {} };
   if (parts.length === 1 && /^[a-z]+$/.test(parts[0]!)) return { kind: parts[0]!, payload: {} };
   const changes: Record<string, unknown> = {};
   const payload: Record<string, unknown> = { changes };
@@ -198,6 +197,7 @@ function digestEvent(line: string): Pick<TicketUpdateEvent, "kind" | "payload"> 
     if (move) {
       payload.previous_stage = { name: move[1] };
       payload.stage = { name: move[2] };
+      changes.stage_id = true;
     } else if (stage) {
       payload.stage = { name: stage[1] };
     } else if (field) {
@@ -206,7 +206,7 @@ function digestEvent(line: string): Pick<TicketUpdateEvent, "kind" | "payload"> 
       for (const key of changed[1]!.split(", ")) changes[key.replaceAll(" ", "_")] = true;
     }
   }
-  return { kind: "updated", payload };
+  return { kind: parts[0] === "created" ? "created" : "updated", payload };
 }
 
 function parseDigest(text: string): TicketUpdateMessage | null {
