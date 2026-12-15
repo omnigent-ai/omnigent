@@ -2995,7 +2995,8 @@ def create_runner_app(
     ) -> tuple[str | None, list[str] | None]:
         """One uncached session GET for a legacy (no-envelope) init.
 
-        Returns ``model_override`` (mutable, so never cached) and the launch args.
+        Returns ``model_override`` (mutable, so never cached) and the launch args, ``None``
+        when the read failed.
         """
         model_override: str | None = None
         launch_args: list[str] | None = None
@@ -3009,19 +3010,22 @@ def create_runner_app(
                 if isinstance(raw_model, str) and raw_model:
                     model_override = raw_model
                 raw_args = body.get("terminal_launch_args")
-                if isinstance(raw_args, list) and all(isinstance(arg, str) for arg in raw_args):
-                    launch_args = raw_args
+                launch_args = (
+                    raw_args
+                    if isinstance(raw_args, list) and all(isinstance(arg, str) for arg in raw_args)
+                    else []
+                )
             else:
                 _logger.warning(
                     "legacy init fields for %s: session GET returned HTTP %s; a model-pinned "
-                    "first turn may respawn, and a Genie session runs in its unflagged mode",
+                    "first turn may respawn, and a Genie session asks for approval",
                     session_id,
                     resp.status_code,
                 )
         except Exception:
             _logger.warning(
                 "legacy init fields for %s failed; a model-pinned first turn may respawn, "
-                "and a Genie session runs in its unflagged mode",
+                "and a Genie session asks for approval",
                 session_id,
                 exc_info=True,
             )
@@ -3031,18 +3035,18 @@ def create_runner_app(
         """The persisted ``/model`` override, read on a legacy (no-envelope) init."""
         return (await _fetch_session_legacy_fields(session_id))[0]
 
-    def _turn_genie_mode(session_id: str, body: Mapping[str, Any]) -> str | None:
+    def _turn_genie_mode(session_id: str, body: Mapping[str, Any]) -> str:
         """The Genie permission mode a turn runs in: the one it names, else the session's.
 
         :param session_id: The session the turn belongs to.
         :param body: The turn's body; the server names the mode in ``genie_permission_mode``.
-        :returns: A Genie mode, or ``None`` for a session this runner hasn't initialized.
+        :returns: A Genie mode; Ask for approval for a session this runner never initialized.
         """
         named = body.get("genie_permission_mode")
         if isinstance(named, str) and named in PERMISSION_LAUNCH_ARGS["genie"]:
             _session_genie_modes[session_id] = named
             return named
-        return _session_genie_modes.get(session_id)
+        return _session_genie_modes.get(session_id, GENIE_UNKNOWN_PERMISSION_MODE)
 
     async def _session_explicit_workspace(
         session_id: str,
@@ -3513,11 +3517,15 @@ def create_runner_app(
             legacy_model_override, legacy_launch_args = await _fetch_session_legacy_fields(
                 session_id
             )
-        genie_mode = genie_session_permission_mode(
-            init_context.envelope.snapshot.terminal_launch_args
-            if init_context.envelope is not None
-            else legacy_launch_args
-        )
+        if init_context.envelope is not None:
+            genie_mode = genie_session_permission_mode(
+                init_context.envelope.snapshot.terminal_launch_args
+            )
+        elif legacy_launch_args is not None:
+            genie_mode = genie_session_permission_mode(legacy_launch_args)
+        else:
+            # The session's args couldn't be read, so its mode isn't known.
+            genie_mode = GENIE_UNKNOWN_PERMISSION_MODE
         _session_genie_modes[session_id] = genie_mode
         spec: AgentSpec | None = None
         spec_entry: _SpecEntry | None = None
@@ -6955,10 +6963,8 @@ def create_runner_app(
         _model_override = msg_body.get("model_override")
         if isinstance(_model_override, str) and _model_override:
             harness_body["model_override"] = _model_override
-        # The turn's Genie mode, so the spawn that serves it carries the same mode.
-        _genie_permission = msg_body.get("genie_permission_mode")
-        if isinstance(_genie_permission, str) and _genie_permission:
-            harness_body["genie_permission_mode"] = _genie_permission
+        # Record the turn's Genie mode, so a spawn that serves this turn carries it.
+        _turn_genie_mode(conv, msg_body)
         # The web's stable id for this message: stamped on the turn's failure
         # so the server can settle exactly this queued entry, not the oldest.
         _stable_id = msg_body.get("stable_id")

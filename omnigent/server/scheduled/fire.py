@@ -1751,6 +1751,12 @@ def _launch_args_approval_skipping_mode(
     launch_args: Sequence[str], *, harness: str | None = None
 ) -> str | None:
     """Check original arguments first, then permission options using equals spellings."""
+    from omnigent.harness_aliases import canonicalize_harness
+
+    if canonicalize_harness(harness) == "genie":
+        # Genie reads its own flag; with none, a session runs with full access.
+        genie_mode = genie_session_permission_mode(launch_args)
+        return genie_mode if genie_mode in APPROVAL_SKIPPING_PERMISSION_MODES else None
     options = list(launch_args)
     for needle in _APPROVAL_SKIPPING_LAUNCH_ARGS:
         if launch_args_contain(options, needle):
@@ -1768,8 +1774,6 @@ def _launch_args_approval_skipping_mode(
     for needle in _APPROVAL_SKIPPING_LAUNCH_ARGS:
         if launch_args_contain(launch_args, needle):
             return " ".join(needle)
-    from omnigent.harness_aliases import canonicalize_harness
-
     # An unresolved harness keeps the conservative policy check.
     if canonicalize_harness(harness) in (
         None,
@@ -1822,11 +1826,8 @@ def session_approval_skipping_mode(
 
     launch_args = getattr(conv, "terminal_launch_args", None) or ()
     harness = _resolve_harness(conv, agents_by_id=agents_by_id)
-    if harness == "genie":
-        # An unflagged Genie session runs with full access, so it counts as skipping.
-        genie_mode = genie_session_permission_mode(launch_args)
-        return genie_mode if genie_mode in APPROVAL_SKIPPING_PERMISSION_MODES else None
-    if not launch_args:
+    # An unflagged Genie session runs with full access, so its empty args skip approval.
+    if not launch_args and harness != "genie":
         return None
     return _launch_args_approval_skipping_mode(launch_args, harness=harness)
 
@@ -1902,8 +1903,12 @@ def check_continued_session(
     if conv.agent_id != task.agent_id:
         return "the session runs a different agent", "continued_session_incompatible"
     # A task without a mode wakes the session in whatever mode it is in.
-    session_mode = session_approval_skipping_mode(conv, agents_by_id=agents_by_id)
-    if session_mode is not None and _asks_for_approval(task):
+    session_mode = (
+        session_approval_skipping_mode(conv, agents_by_id=agents_by_id)
+        if _asks_for_approval(task)
+        else None
+    )
+    if session_mode is not None:
         return (
             f"the session is in permission mode {session_mode!r}, which skips approval, but the "
             f"automation selects {task.permission_mode!r}, which asks for it; switch the session "

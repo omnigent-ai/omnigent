@@ -21,7 +21,11 @@ ROLE_CONTINUATION_SOURCE_LABEL_KEY = "omnigent.role_continuation_source"
 
 # User pass-through flags need an explicit policy before roles can accept them.
 ROLE_LAUNCH_FLAGS: frozenset[str] = frozenset()
-_DEFAULT_MODES = {"claude-native": "default", "codex-native": "approve-for-me"}
+_DEFAULT_MODES = {
+    "claude-native": "default",
+    "codex-native": "approve-for-me",
+    "genie": "ask-for-approval",
+}
 
 
 def role_requires_approval(labels: Mapping[str, Any]) -> bool:
@@ -58,7 +62,8 @@ def role_permission_args(harness: str | None, mode: str | None) -> list[str] | N
             "A Factory role's session can't use a mode that skips approval",
             code=ErrorCode.INVALID_INPUT,
         )
-    if not harness or not harness.endswith("-native"):
+    # Genie runs with full access without its flag, so it takes explicit args like a native CLI.
+    if not harness or not (harness.endswith("-native") or harness == "genie"):
         return None
     selected = _DEFAULT_MODES.get(harness) if mode in (None, "default", "normal") else mode
     try:

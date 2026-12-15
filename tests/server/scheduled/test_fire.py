@@ -6730,3 +6730,28 @@ def test_an_asking_automation_refuses_a_genie_session_that_runs_with_full_access
     problem = fire_mod.check_continued_session(task, conv, host_store=None, permission_store=None)
 
     assert (problem is not None and problem[1] == "permission_mode_not_allowed") is refused
+
+
+@pytest.mark.parametrize(
+    ("launch_args", "skips"),
+    [
+        # Flagless Genie args mean full access, so clearing them skips approval.
+        ([], True),
+        (["--genie-permission-mode", "full-access"], True),
+        (["--genie-permission-mode=full-access"], True),
+        (
+            [
+                "--genie-permission-mode",
+                "full-access",
+                "--genie-permission-mode",
+                "approve-for-me",
+            ],
+            False,
+        ),
+        (["--genie-permission-mode", "ask-for-approval"], False),
+    ],
+)
+def test_genie_launch_args_skip_approval_as_genie_reads_them(
+    launch_args: list[str], skips: bool
+) -> None:
+    assert fire_mod.launch_args_skip_approval(launch_args, harness="genie") is skips
