@@ -8,6 +8,7 @@ imported by the router in ``sessions.py``."""
 from __future__ import annotations
 
 import asyncio
+import collections
 import contextlib
 import hashlib
 import json
@@ -5416,14 +5417,19 @@ async def _mark_runner_sessions_offline_once(
 ) -> list[Conversation]:
     """Reconcile each session once and return the ones blocked by metadata errors."""
     retry: list[Conversation] = []
-    # One shared status read for this pass's cold sessions, not one read per session.
-    # It is newer than the sweep's snapshot, and the cache is still checked first.
     prefetched: _SharedStatuses | None = None
-    if not fail_idle_top_level:
-        cold = [conv.id for conv in convs if _session_status_cache.get(conv.id) is None]
-        if cold:
-            prefetched = await _shared_session_statuses(conversation_store, cold)
-    for conv in convs:
+    for index, conv in enumerate(convs):
+        if not fail_idle_top_level and index % _SESSION_ACTIVITY_READ_CHUNK == 0:
+            # One shared status read per page of cold sessions, not one read per
+            # session. Each page's loop work stays bounded, and its read yields.
+            # It is newer than the sweep's snapshot, and the cache is still checked first.
+            page = convs[index : index + _SESSION_ACTIVITY_READ_CHUNK]
+            cold = [
+                page_conv.id
+                for page_conv in page
+                if _session_status_cache.get(page_conv.id) is None
+            ]
+            prefetched = await _shared_session_statuses(conversation_store, cold) if cold else None
         handle = _runner_relay_tasks.get(conv.id)
         stopped_runner_id = _intentional_stop_sessions.get(conv.id)
         if handle is not None and handle.runner_id != conv.runner_id:
@@ -10906,7 +10912,9 @@ class _SessionActivityReads:
         self.store = store
         self.loop = loop
         self.key = key
-        self.waiting: list[tuple[list[str], asyncio.Future[_SharedStatuses]]] = []
+        self.waiting: collections.deque[tuple[list[str], asyncio.Future[_SharedStatuses]]] = (
+            collections.deque()
+        )
         self.drain: asyncio.Task[None] | None = None
 
 
@@ -10915,7 +10923,8 @@ class _SessionActivityReads:
 # An entry lives while its drain runs.
 # custom-lint: disable-next=workspace-scoped-cache -- the key already holds the workspace id
 _session_activity_reads: dict[tuple[object, int], _SessionActivityReads] = {}
-# Most ids per store call, so a large runner's read stays an indexed lookup.
+# Most ids per store call, so a large runner's read stays an indexed lookup. It also
+# bounds each shared read's batch of ids and waiters, and each sweep page.
 _SESSION_ACTIVITY_READ_CHUNK = 200
 
 
@@ -10947,13 +10956,26 @@ def _read_session_activity_chunks(
 
 
 async def _drain_session_activity_reads(reads: _SessionActivityReads) -> None:
-    """Serve *reads* in batches: one executor job per batch, the next batch queued meanwhile."""
+    """
+    Serve *reads* in batches: one executor job per batch, the next batch queued meanwhile.
+
+    A batch takes waiting reads in arrival order up to
+    :data:`_SESSION_ACTIVITY_READ_CHUNK` ids, so the loop's work per batch (collecting
+    and deduplicating ids, completing waiters) stays bounded, and each batch's read
+    yields the loop. A single larger read is served alone, in chunks.
+    """
     batch: list[tuple[list[str], asyncio.Future[_SharedStatuses]]] = []
     try:
         # Relays woken by the same runner loss join before the first read.
         await asyncio.sleep(0)
         while reads.waiting:
-            batch, reads.waiting = reads.waiting, []
+            batch = [reads.waiting.popleft()]
+            size = len(batch[0][0])
+            while (
+                reads.waiting and size + len(reads.waiting[0][0]) <= _SESSION_ACTIVITY_READ_CHUNK
+            ):
+                batch.append(reads.waiting.popleft())
+                size += len(batch[-1][0])
             session_ids = list(dict.fromkeys(sid for wanted, _ in batch for sid in wanted))
             try:
                 statuses = await asyncio.to_thread(
@@ -10993,8 +11015,10 @@ async def _shared_session_statuses(
     :meth:`ConversationStore.get_conversation` job per session queued hundreds
     of executor jobs per outage ahead of every other request's thread. Reads that
     arrive together, or while a read is in flight, share the next
-    :meth:`ConversationStore.get_session_activity` call instead, which reads no
-    content or labels. Each read still starts after its request.
+    :meth:`ConversationStore.get_session_activity` call instead, which reads
+    metadata columns and no message content. Each read still starts after its
+    request, and each shared call covers at most
+    :data:`_SESSION_ACTIVITY_READ_CHUNK` ids.
 
     The key is the store's :attr:`ConversationStore.read_sharing_key`, not the
     store object, so callers holding different proxies of one store share reads.

@@ -12,6 +12,7 @@ unchanged.
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
 from pathlib import Path
 from typing import Any, cast
@@ -175,13 +176,7 @@ async def test_reads_of_different_workspaces_never_share_a_read(
     assert all(sorted(call) == sorted(session_ids) for call in activity.calls)
 
 
-@pytest.mark.asyncio
-async def test_a_large_shared_read_stays_chunked_in_one_job(
-    store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A big runner's read is chunked into indexed lookups, all on one executor job."""
-    session_ids = _sessions(store, "idle", 450)
-    activity, full = _count(store, monkeypatch)
+def _count_jobs(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     jobs: list[str] = []
     to_thread = asyncio.to_thread
 
@@ -190,11 +185,65 @@ async def test_a_large_shared_read_stays_chunked_in_one_job(
         return await to_thread(func, *args, **kwargs)
 
     monkeypatch.setattr(orchestration.asyncio, "to_thread", counting_to_thread)
+    return jobs
+
+
+@pytest.mark.asyncio
+async def test_a_large_shared_read_runs_in_bounded_batches(
+    store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A big runner's relays share reads of at most 200 ids, one executor job each."""
+    session_ids = _sessions(store, "idle", 450)
+    activity, full = _count(store, monkeypatch)
+    jobs = _count_jobs(monkeypatch)
 
     assert await _decide(store, session_ids) == [False] * 450
     assert [len(call) for call in activity.calls] == [200, 200, 50]
-    assert jobs == ["_read_session_activity_chunks"]
+    assert sorted(sid for call in activity.calls for sid in call) == sorted(session_ids)
+    assert jobs == ["_read_session_activity_chunks"] * 3
     assert full.calls == []
+    assert orchestration._session_activity_reads == {}
+
+
+@pytest.mark.asyncio
+async def test_a_read_arriving_mid_flight_waits_for_the_next_read(
+    store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A read requested while one is in flight sees the status saved after its request."""
+    first, later = _sessions(store, "idle", 2)
+    store.set_session_live_status(later, "running")
+    read = store.get_session_activity
+    started = threading.Event()
+    release = threading.Event()
+    calls: list[list[str]] = []
+
+    def held_activity(conversation_ids: list[str]) -> Any:
+        calls.append(list(conversation_ids))
+        found = read(conversation_ids)
+        if len(calls) == 1:
+            started.set()
+            assert release.wait(10)
+        return found
+
+    monkeypatch.setattr(store, "get_session_activity", held_activity)
+    first_read = asyncio.ensure_future(orchestration._shared_session_statuses(store, [first]))
+    assert await asyncio.to_thread(started.wait, 10)
+    # The later session goes idle after the first read started, then asks for its status.
+    store.set_session_live_status(later, "idle")
+    later_read = asyncio.ensure_future(orchestration._shared_session_statuses(store, [later]))
+    await asyncio.sleep(0)
+    release.set()
+
+    first_status, later_status = await asyncio.gather(first_read, later_read)
+    assert calls == [[first], [later]]
+    assert first_status.lookup(first)[0] == later_status.lookup(later)[0] == "found"
+    assert first_status.found[first].live_status == "idle"
+    # The later read started after its request, so it saw the status saved before it.
+    assert later_status.found[later].live_status == "idle"
+    assert (
+        await orchestration._runner_disconnect_requires_failure(later, store, origin=_RELAY)
+        is False
+    )
 
 
 @pytest.mark.asyncio
@@ -219,6 +268,33 @@ async def test_the_offline_sweep_reads_its_uncached_sessions_once(
     assert [sorted(call) for call in activity.calls] == [sorted(idle)]
     assert full.calls == []
     assert all(_session_status_cache.get(sid) is None for sid in idle)
+
+
+@pytest.mark.asyncio
+async def test_a_large_sweep_reads_its_uncached_sessions_a_page_at_a_time(
+    store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The sweep prefetches per page of 200 sessions, so each page's loop work is bounded."""
+    idle = _sessions(store, "idle", 450)
+    convs = store.list_conversations_by_runner_id("runner_a")
+    activity, full = _count(store, monkeypatch)
+    jobs = _count_jobs(monkeypatch)
+
+    retry = await orchestration._mark_runner_sessions_offline_once(
+        convs,
+        ErrorDetail(code="runner_disconnected", message="The runner went away."),
+        store,
+        fail_idle_top_level=False,
+        swept_at=int(time.time()),
+    )
+
+    assert retry == []
+    assert activity.calls == [
+        [conv.id for conv in convs[start : start + 200]] for start in (0, 200, 400)
+    ]
+    assert sorted(sid for call in activity.calls for sid in call) == sorted(idle)
+    assert jobs == ["_read_session_activity_chunks"] * 3
+    assert full.calls == []
 
 
 @pytest.mark.asyncio
