@@ -915,8 +915,10 @@ the header menu), and each place is a separate entry point.
   **Dismiss**; others read it. It reads Waiting for review, Replaced by a newer
   proposal (Dismiss only), Accepted, Accepted with edits (pointing to Edit mandate),
   Dismissed, or No longer waiting; once resolved its text folds under **Proposed
-  text**. Outcomes are kept 30 days. An invalid block, or an id unknown to the
-  project, stays a code block, and the `mandate_propose` call stays a tool row
+  text**. An edit closed because the proposal was replaced or resolved elsewhere
+  offers **Copy your edits**. Outcomes are kept 30 days. An invalid block, or an
+  id unknown to the project, stays a code block, and the `mandate_propose` call
+  stays a tool row
   (`web/src/components/blocks/MandateProposalCard.test.tsx`). Resolving it in either
   place updates both.
   Lane headers show each stage's color, icon and, on hover, its instructions. Editors

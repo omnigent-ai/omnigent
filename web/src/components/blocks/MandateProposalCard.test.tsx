@@ -42,6 +42,9 @@ interface Proposal {
   text: string;
   source_session_id: string | null;
   updated_at: number;
+  // Stored fields an older server sends along with the document.
+  proposed_at?: number;
+  replaced_by?: string;
 }
 
 /** Serves the project's settings, its pending proposals and resolved outcomes. */
@@ -413,6 +416,25 @@ describe("the mandate proposal card", () => {
     await statusOf("Replaced by a newer proposal");
     expect(within(card()).queryByRole("button", { name: "Accept" })).toBeNull();
   });
+
+  it.each([
+    ["the earlier proposal", PROPOSAL, "Replaced by a newer proposal"],
+    ["the newer one", NEWER, "Waiting for review"],
+  ])(
+    "reads an older server's stored mark and time, not its row's, for %s",
+    async (_case, id, label) => {
+      // An older server sends the stored document whole, with the row's time, which the mark on
+      // the earlier proposal moved past the newer one's.
+      const server = serve({ pending: [PROPOSAL, NEWER] });
+      const [earlier, newer] = server.proposals;
+      server.proposals = [
+        { ...earlier!, updated_at: 5, proposed_at: 1, replaced_by: NEWER },
+        { ...newer!, updated_at: 2, proposed_at: 2 },
+      ];
+      renderTranscript([proposalReply(id)]);
+      await statusOf(label);
+    },
+  );
 
   it("doesn't take two people's proposals for one session's on an older server", async () => {
     serve({ pending: [PROPOSAL, NEWER], sessions: [null, null] });

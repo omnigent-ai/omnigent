@@ -72,10 +72,13 @@ def proposal_view(doc: Doc, *, newer_waiting: bool = False) -> dict[str, Any]:
 
 def _order(doc: Doc) -> tuple[int, str]:
     """Where a proposal falls among its session's: when it was proposed, in nanoseconds,
-    then its id, so two proposed at the same moment still have one order."""
-    proposed = doc.payload.get("proposed_ns")
-    when = proposed if isinstance(proposed, int) else doc.updated_at * 1_000_000_000
-    return when, doc.key
+    then its id, so two proposed at the same moment still have one order. One an older
+    server made has only the second it was proposed, kept once a mark moves the row's time."""
+    proposed_ns, proposed_at = doc.payload.get("proposed_ns"), doc.payload.get("proposed_at")
+    if isinstance(proposed_ns, int):
+        return proposed_ns, doc.key
+    seconds = proposed_at if isinstance(proposed_at, int) else doc.updated_at
+    return seconds * 1_000_000_000, doc.key
 
 
 def _newer_waiting(docs: list[Doc]) -> set[str]:
@@ -164,7 +167,7 @@ def proposal_state(
             replaced = proposal_id in _newer_waiting(readable)
         return {"id": proposal_id, "state": "pending", "text": text, "replaced": replaced}
     resolved = runtime.beta.get_doc(project_id, "mandate_outcome", proposal_id)
-    if resolved is None:
+    if resolved is None or resolved.payload.get("v") != 1:
         return None
     outcome, text = resolved.payload.get("outcome"), resolved.payload.get("text")
     if outcome not in ("accepted", "edited", "dismissed") or not isinstance(text, str):

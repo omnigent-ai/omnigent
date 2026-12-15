@@ -43,6 +43,22 @@ interface ProposalsPage {
 }
 
 /**
+ * What an older server adds to a listed proposal: it sends the stored document whole, with the
+ * row's time, which a "replaced" mark moves. The document keeps the mark and when it was proposed.
+ */
+interface StoredProposalFields {
+  proposed_ns?: unknown;
+  proposed_at?: unknown;
+  replaced_by?: unknown;
+}
+
+/** When *item* was proposed, in seconds, whatever marks it has had since. */
+function proposedAt(item: MandateProposal & StoredProposalFields): number {
+  if (typeof item.proposed_ns === "number") return item.proposed_ns / 1e9;
+  return typeof item.proposed_at === "number" ? item.proposed_at : item.updated_at;
+}
+
+/**
  * Where the card's proposal stands. `replaced` is pending with a newer pending proposal;
  * `gone` left the pending list while shown, with no record of how.
  */
@@ -118,12 +134,13 @@ export function MandateProposalCard({
     // mark can fail to save, so compare with the same session's other waiting proposals too.
     const newer =
       listed.replaced === true ||
+      typeof (listed as StoredProposalFields).replaced_by === "string" ||
       (listed.source_session_id !== null &&
         proposals.data!.items.some(
           (item) =>
             item.id !== listed.id &&
             item.source_session_id === listed.source_session_id &&
-            item.updated_at > listed.updated_at,
+            proposedAt(item) > proposedAt(listed),
         ));
     cardState = newer ? "replaced" : "pending";
     text = listed.text;

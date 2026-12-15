@@ -163,7 +163,7 @@ async def test_editor_proposes_but_only_a_person_with_manage_accepts(
 @pytest.mark.asyncio
 async def test_a_proposal_reports_how_it_was_resolved(make: Any, db_uri: str) -> None:
     """A proposal's state stays readable after accept, an edited accept or dismiss."""
-    _, client, project, _ = await make("factory", opted_in=True)
+    app, client, project, _ = await make("factory", opted_in=True)
     path = _path(project)
 
     async def state(key: str) -> str:
@@ -200,9 +200,14 @@ async def test_a_proposal_reports_how_it_was_resolved(make: Any, db_uri: str) ->
     assert (await client.get(f"{path}/{dismissed}")).json()["text"] == "Never ship."
     assert (await client.get(f"{path}/{edited}")).json()["text"] == "Ship daily."
 
-    # A proposal with no record, such as one whose outcome expired, isn't guessed at.
+    # A proposal with no record, such as one whose outcome expired, isn't guessed at,
+    # and neither is a record in a version this server doesn't know.
     assert (await client.get(f"{path}/{uuid.uuid4().hex}")).status_code == 404
     assert (await client.get(f"{path}/not-an-id")).status_code == 400
+    newer_version = uuid.uuid4().hex
+    record = {"v": 2, "outcome": "accepted", "text": "Ship weekly."}
+    assert app.state.factory.beta.put_doc(project, "mandate_outcome", newer_version, record)
+    assert (await client.get(f"{path}/{newer_version}")).status_code == 404
 
 
 @pytest.mark.asyncio
@@ -428,6 +433,34 @@ async def test_a_lost_replacement_mark_still_reads_replaced(
     assert earlier["replaced"] is True and newer["replaced"] is False
     state = (await client.get(f"{path}/{earlier['id']}")).json()
     assert state["state"] == "pending" and state["replaced"] is True
+
+
+@pytest.mark.asyncio
+async def test_an_older_servers_proposal_keeps_its_place_once_marked(
+    make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A proposal an older server made has only its row's time. Marking it replaced moves
+    that time past the newer proposal's, and the newer one still reads current."""
+    from omnigent.factory.beta import mandates
+
+    app, client, project, session_id = await make("factory", opted_in=True)
+    beta, clock = _use_fake_clock(app, db_uri)
+    earlier = uuid.uuid4().hex
+    legacy = {"v": 1, "text": "Ship weekly.", "source_session_id": session_id}
+    assert beta.put_doc(project, "mandate_proposal", earlier, legacy)
+    # The newer one is proposed half a second before the mark lands, a second later.
+    proposed_ns = int((clock.now + 5.5) * 10**9)
+    monkeypatch.setattr(mandates.time, "time_ns", lambda: proposed_ns)
+    clock.now += 6
+    newer = mandates.propose(app.state.factory, project, "Ship daily.", session_id=session_id)
+    stored = beta.get_doc(project, "mandate_proposal", earlier)
+    assert stored is not None and stored.payload["replaced_by"] == newer.key
+    assert stored.updated_at > newer.payload["proposed_ns"] // 10**9
+    path = _path(project)
+    items = {item["id"]: item["replaced"] for item in (await client.get(path)).json()["items"]}
+    assert items == {earlier: True, newer.key: False}
+    state = (await client.get(f"{path}/{newer.key}")).json()
+    assert state["state"] == "pending" and state["replaced"] is False
 
 
 @pytest.mark.parametrize("same_moment", [False, True])
