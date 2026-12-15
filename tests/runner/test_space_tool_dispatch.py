@@ -288,6 +288,17 @@ async def test_an_agent_builds_a_space_and_works_with_its_records_and_actions(
 
 
 @pytest.mark.asyncio
+async def test_a_null_session_id_makes_a_space_no_session_shows(
+    server: httpx.AsyncClient,
+) -> None:
+    created = await _call(server, "sys_space_create", name="Board", session_id=None)
+    assert "shown_in_session" not in created
+    shown = (await server.get(f"/v1/spaces/sessions/{SESSION}")).json()["items"]
+    assert created["id"] not in [item["id"] for item in shown]
+    assert (await server.get(f"/v1/spaces/{created['id']}/session")).json()["session_id"] is None
+
+
+@pytest.mark.asyncio
 async def test_record_calls_follow_a_publish_made_meanwhile(server: httpx.AsyncClient) -> None:
     space_id = (await _call(server, "sys_space_create", name="Board", session_id=None))["id"]
     revisions = []
@@ -356,6 +367,68 @@ async def test_a_server_without_spaces_says_so(status: int, body: dict) -> None:
         result = await _call(client, "sys_space_list")
     assert result == {"error": "this Omnigent server has no spaces"}
     assert seen[0].headers[ORCHESTRATION_SOURCE_HEADER] == SESSION
+
+
+@pytest.mark.asyncio
+async def test_an_agent_makes_a_template_that_only_its_owner_publishes(
+    server: httpx.AsyncClient,
+) -> None:
+    template = await _call(server, "sys_space_create", name="Course", as_template=True)
+    assert template["share_mode"] == "template"
+    revision = await _call(
+        server,
+        "sys_space_revision_create",
+        space_id=template["id"],
+        html="<main>Course</main>",
+        sdk_version=1,
+        capabilities=[],
+    )
+    # The call carries the session's orchestration header, so the server refuses it.
+    refused = await _call(
+        server,
+        "sys_space_publish",
+        space_id=template["id"],
+        revision_id=revision["id"],
+        if_version=None,
+    )
+    assert refused["error"]["code"] == "PERMISSION_DENIED", refused
+    assert (await _call(server, "sys_space_get", space_id=template["id"]))[
+        "published_revision"
+    ] is None
+    # Its owner publishes it, without an agent's header.
+    published = await server.post(
+        f"/v1/spaces/{template['id']}/publish",
+        json={"revision_id": revision["id"], "if_version": None},
+    )
+    assert published.status_code == 200, published.text
+    assert published.json()["published_revision"] == revision["id"]
+
+
+@pytest.mark.asyncio
+async def test_a_template_request_is_checked_before_and_after_the_create() -> None:
+    bodies: list[dict] = []
+    methods: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        methods.append(request.method)
+        if request.method == "DELETE":
+            return httpx.Response(200, json={"id": "a" * 32, "deleted": True})
+        bodies.append(json.loads(request.content))
+        # A server from before templates ignores as_template and makes a space.
+        return httpx.Response(201, json={"id": "a" * 32, "share_mode": "space"})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://s"
+    ) as client:
+        refused = await _call(client, "sys_space_create", name="Course", as_template="yes")
+        assert "as_template must be a boolean" in refused["error"]
+        assert bodies == []
+        older = await _call(client, "sys_space_create", name="Course", as_template=True)
+    assert bodies == [{"name": "Course", "as_template": True}]
+    # The space the older server made is removed, so a retry leaves none behind.
+    assert methods == ["POST", "DELETE"]
+    assert "doesn't support template spaces" in older["error"]
+    assert "the space it made was removed" in older["error"]
 
 
 @pytest.mark.asyncio

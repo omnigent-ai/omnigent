@@ -26,6 +26,8 @@ import uuid
 import httpx
 from playwright.sync_api import Locator, Page, expect
 
+from tests.e2e_ui._quick_pick_palette import enable_quick_pick_palette, open_quick_pick_palette
+
 
 def test_search_lists_matching_sessions_in_palette(
     page: Page,
@@ -165,3 +167,58 @@ def test_search_groups_title_matches_above_content_matches(
     expect(title_group).not_to_contain_text(content_title)
     group_headings = dialog.locator("[cmdk-group-heading]").all_text_contents()
     assert group_headings.index("Sessions") < group_headings.index("In messages")
+
+
+def test_quick_pick_palette_shows_the_matching_message_under_its_session(
+    page: Page,
+    seeded_session_pair: tuple[str, str, str],
+) -> None:
+    """With the QuickPick palette, words from an older message show that text under the session.
+
+    One session's name matches the query loosely, letter by letter, so it lists with the name
+    matches; the other's name doesn't match at all, so it lists under "In messages". Both show
+    the message excerpt as a second line, as the classic palette does.
+
+    :param page: Playwright page fixture (fresh context per test).
+    :param seeded_session_pair: ``(base_url, session_a_id, session_b_id)``.
+    """
+    base_url, loose_session_id, message_session_id = seeded_session_pair
+    marker = uuid.uuid4().hex[:6]
+    # "rotate" matches "Refactor the payment retry worker" letter by letter, not as a word.
+    loose_title = f"Refactor the payment retry worker {marker}"
+    message_title = f"Weekly sync {marker}"
+    for session_id, title, text in (
+        (loose_session_id, loose_title, f"We should rotate the {marker} staging keys soon."),
+        (message_session_id, message_title, f"Rotate the {marker} signing keys on Friday."),
+    ):
+        httpx.patch(
+            f"{base_url}/v1/sessions/{session_id}", json={"title": title}, timeout=10.0
+        ).raise_for_status()
+        httpx.post(
+            f"{base_url}/v1/sessions/{session_id}/events",
+            json={
+                "type": "external_assistant_message",
+                "data": {"agent": "hello_world", "text": text},
+            },
+            timeout=10.0,
+        ).raise_for_status()
+
+    enable_quick_pick_palette(page)
+    page.goto(f"{base_url}/c/{loose_session_id}")
+    expect(page.get_by_test_id("sidebar-search-button")).to_be_visible(timeout=30_000)
+    palette_input = open_quick_pick_palette(page)
+    palette_input.fill(f"rotate the {marker}")
+
+    dialog = page.get_by_role("dialog")
+    loose_row = dialog.get_by_role("group", name="Sessions").get_by_role(
+        "option", name=re.compile(re.escape(loose_title))
+    )
+    message_row = dialog.get_by_role("group", name="In messages").get_by_role(
+        "option", name=re.compile(re.escape(message_title))
+    )
+    # The assistant messages are persisted asynchronously, so allow time for the search.
+    expect(loose_row).to_contain_text(f"rotate the {marker} staging keys", timeout=30_000)
+    expect(message_row).to_contain_text(f"Rotate the {marker} signing keys", timeout=30_000)
+    expect(
+        loose_row.locator("mark").filter(has_text=re.compile("rotate", re.I))
+    ).not_to_have_count(0)

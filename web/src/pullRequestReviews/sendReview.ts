@@ -50,7 +50,7 @@ const OWN_ACTION: Record<ReviewEvent, PullRequestOwnAction> = {
 
 /**
  * The page each unsettled submit was sent from, by review key, with the account it was sent
- * as: captured at the click, so a later Check Again from anywhere reports to the same page.
+ * as: captured at the click, so a later Check again from anywhere reports to the same page.
  */
 const submitOrigins = new Map<string, PullRequestActionReport>();
 
@@ -93,7 +93,7 @@ export interface SendReviewOnHostOptions {
   event: ReviewEvent;
   body: string;
   headSha: string;
-  /** The account's latest review state the page showed before the send, for Check Again. */
+  /** The account's latest review state the page showed before the send, for Check again. */
   priorState: string | null;
   /** The pending review it finishes, sent with SubmitPendingReview; absent for a new review. */
   pendingReviewId?: string;
@@ -105,7 +105,7 @@ export interface SendReviewOnHostOptions {
 
 /**
  * Send `event` through the session's host: a comment review with SubmitReview, a verdict with
- * SubmitReviewVerdict. A lost answer holds it as unconfirmed, never sent again; Check Again
+ * SubmitReviewVerdict. A lost answer holds it as unconfirmed, never sent again; Check again
  * reads the PR through the host ({@link checkHostReviewAgain}).
  */
 export function sendReviewOnHost({

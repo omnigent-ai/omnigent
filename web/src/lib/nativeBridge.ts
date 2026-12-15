@@ -252,6 +252,10 @@ interface ElectronDesktopApi extends NativeShellApi, CodeHostDesktopApi {
   chooseDirectory?: (defaultPath?: string) => Promise<string | null>;
   /** This machine's path for a dropped File; "" if none or off the pinned server. */
   getPathForFile?: (file: File) => Promise<string>;
+  /** Own paths of Files dropped on a terminal whose session runs on this machine. */
+  terminalLocalPaths?: (request: TerminalLocalPathsRequest) => Promise<unknown>;
+  /** Stop a terminalLocalPaths request this page started. */
+  cancelTerminalLocalPaths?: (requestId: string) => void;
   /** This machine's identity (CLI installed + host id) — fast, no subprocess. */
   getHostIdentity?: () => Promise<HostIdentity | null>;
   /** Start / stop / restart this machine's host daemon for the window's server. */
@@ -404,18 +408,19 @@ export interface RightSidebarWindowBridge {
 /** Why the shell didn't open a path from the floating panel in a main window. */
 export type FloatingComposerOpenError = "not-composer" | "bad-path" | "window-loading";
 
-/** A panel launch's first message, handed to a main window that sends it. */
-export interface FloatingLaunchMessage {
+/** A panel launch's first message, shown in the main window it opens while the panel posts it. */
+export interface FloatingLaunchNote {
+  sessionId: string;
+  /** The id the panel posts the message under; the server's copy carries it. */
+  stableId: string;
   text: string;
-  skill: { name: string; args: string } | null;
   files: { name: string; type: string; bytes: Uint8Array<ArrayBuffer> }[];
 }
 
-/** A launch's first message the shell offers a main window to send itself. */
-export interface FloatingLaunchOffer {
-  offerId: number;
-  sessionId: string;
-}
+/** What the shell tells a main window about a launch's note: show it, or withdraw it. */
+export type FloatingLaunchNoteEvent =
+  | { kind: "show"; note: FloatingLaunchNote }
+  | { kind: "withdraw"; sessionId: string; stableId: string };
 
 /** The desktop shell's floating New Agent panel. */
 export interface FloatingComposerBridge {
@@ -423,27 +428,28 @@ export interface FloatingComposerBridge {
   announceSupport: (version: number) => void;
   /** From the panel: hide it, keeping its draft. */
   dismiss: () => void;
-  /** From the panel: show `/c/<id>` or an app page in a main window, then hide. */
+  /**
+   * From the panel: show `/c/<id>` or an app page in a main window, then hide. The second
+   * argument is always null; a shell that still reads it would offer the message to a window.
+   * A launch's `note` is shown in that window while the panel posts the message itself.
+   */
   openInMainWindow: (
     path: string,
-    message?: FloatingLaunchMessage | null,
-  ) => Promise<{ ok: true; delivery?: "page" } | { ok: false; error: FloatingComposerOpenError }>;
+    message?: null,
+    note?: FloatingLaunchNote | null,
+  ) => Promise<{ ok: true } | { ok: false; error: FloatingComposerOpenError }>;
   /** From the panel: its native file picker opened or closed. */
   filePicker: (state: "open" | "closed") => void;
   /** From the panel: its composer rendered, so the shell shows it without a loading state. Newer shells only. */
   ready?: () => void;
   /** To the panel: it came on screen or took the keyboard again. Returns an unsubscribe. Newer shells only. */
   onShown?: (callback: () => void) => () => void;
-  /** From the panel: whether a launch's message can go to a main window that sends it. Newer shells only. */
-  canHandOffLaunch?: () => Promise<boolean>;
-  /** From a main window: takes launches' first messages offered to it; returns an unsubscribe. Newer shells only. */
-  onLaunchOffer?: (callback: (offer: FloatingLaunchOffer) => void) => () => void;
-  /** From a main window: the offered message, once; null when it isn't ours. Newer shells only. */
-  takeLaunchOffer?: (offerId: number) => Promise<FloatingLaunchMessage | null>;
-  /** From a main window: whether the taken offer is still ours, so it may be sent. Newer shells only. */
-  confirmLaunchOffer?: (offerId: number) => Promise<boolean>;
-  /** From a main window: won't send the offer, so the panel delivers it now. Newer shells only. */
-  declineLaunchOffer?: (offerId: number) => Promise<boolean>;
+  /** From a main window: subscribes to launch notes and their withdrawals; returns an unsubscribe. Newer shells only. */
+  onLaunchNote?: (callback: (event: FloatingLaunchNoteEvent) => void) => () => void;
+  /** From the panel: its message was posted, so the copy takes the note's place. Newer shells only. */
+  settleLaunchNote?: (sessionId: string, stableId: string) => void;
+  /** From the panel: the launch gave up on its message, so its note leaves the window. Newer shells only. */
+  withdrawLaunchNote?: (sessionId: string, stableId: string) => void;
 }
 
 /** Native menu commands the desktop shell hands to the page (see lib/desktopCommands). */
@@ -656,6 +662,8 @@ export interface DesktopFeatures extends CodeHostDesktopFeatures {
   floatingComposer?: boolean;
   /** This shell's shortcut calls take the "floatingComposer" id (macOS). */
   floatingComposerShortcut?: boolean;
+  /** This shell answers the own paths of items dropped on a terminal on this machine. */
+  terminalLocalPaths?: { version: number };
 }
 
 /** Status of the local `omni` CLI, from the desktop shell. */
@@ -1984,6 +1992,60 @@ export async function droppedFilePath(file: File): Promise<string | null> {
   } catch (err) {
     console.warn("[nativeBridge] electron getPathForFile failed:", err);
     return null;
+  }
+}
+
+export interface TerminalLocalPathsRequest {
+  /** Names the request, so the page can cancel it. */
+  requestId: string;
+  /** The host the gesture's session runs on; the shell checks it is this machine. */
+  sessionHostId: string;
+  /** The dropped Files, in drop order. */
+  files: File[];
+}
+
+/** The shell's answer: every item's own path in drop order, or why none. */
+export type TerminalLocalPathsOutcome =
+  { ok: true; paths: string[] } | { ok: false; refused: string };
+
+/** Whether this shell has both terminal local-path methods; also check the desktop feature. */
+export function hasTerminalLocalPathsBridge(): boolean {
+  const electron = electronApi();
+  return (
+    typeof electron?.terminalLocalPaths === "function" &&
+    typeof electron?.cancelTerminalLocalPaths === "function"
+  );
+}
+
+/** Ask the shell for dropped Files' own paths; a malformed or failed answer reads as a refusal. */
+export async function terminalLocalPaths(
+  request: TerminalLocalPathsRequest,
+): Promise<TerminalLocalPathsOutcome> {
+  const ask = electronApi()?.terminalLocalPaths;
+  if (!ask) return { ok: false, refused: "missing_handler" };
+  let answer: unknown;
+  try {
+    answer = await ask(request);
+  } catch (err) {
+    console.warn("[nativeBridge] electron terminalLocalPaths failed:", err);
+    return { ok: false, refused: "failed" };
+  }
+  if (typeof answer !== "object" || answer === null) return { ok: false, refused: "failed" };
+  const { ok, paths, refused } = answer as { ok?: unknown; paths?: unknown; refused?: unknown };
+  if (ok === true && Array.isArray(paths) && paths.every((item) => typeof item === "string")) {
+    return paths.length === request.files.length
+      ? { ok: true, paths }
+      : { ok: false, refused: "failed" };
+  }
+  return { ok: false, refused: typeof refused === "string" ? refused : "failed" };
+}
+
+/** Stop a terminal local-paths request; a no-op where the shell has no such method. */
+export function cancelTerminalLocalPaths(requestId: string): void {
+  try {
+    electronApi()?.cancelTerminalLocalPaths?.(requestId);
+  } catch (err) {
+    console.warn("[nativeBridge] electron cancelTerminalLocalPaths failed:", err);
   }
 }
 

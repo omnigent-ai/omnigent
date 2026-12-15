@@ -101,6 +101,10 @@ class SkillSourceContext:
         (``$CODEX_HOME``), else ``None`` for the ``home/.codex`` default;
         injected so tests can pin it. Used only for native codex, mirroring
         the terminal, which honors ``$CODEX_HOME`` for its skills.
+    :param pi_agent_dir: Pi's resolved agent directory when configured
+        (``$PI_CODING_AGENT_DIR``), else ``None`` for the ``home/.pi/agent``
+        default; injected so tests can pin it. Relative values resolve against
+        the primary workspace root, matching Pi's runtime behavior.
     :param is_native: Whether the session's harness is a native CLI harness.
         Set by :func:`resolve_harness_skills` from the harness id. Gates the
         terminal-matching resolution (including config-home tiers)
@@ -119,6 +123,7 @@ class SkillSourceContext:
     codex_home: Path | None = None
     is_native: bool = False
     warnings: list[str] | None = None
+    pi_agent_dir: Path | None = None
 
 
 SkillSource = Callable[[SkillSourceContext], list[SkillSpec]]
@@ -134,12 +139,18 @@ def skill_source_context_from_env(
 ) -> SkillSourceContext:
     """Use the same ambient harness configuration for host and runner discovery."""
     configured_claude_dir = os.environ.get("CLAUDE_CONFIG_DIR")
+    family = _harness_family(harness)
     codex_home: Path | None = None
-    if _harness_family(harness) == "codex":
+    if family == "codex":
         from omnigent.inner.codex_executor import _codex_home_config_source_from_env
 
         # Nested runners can inherit a private Codex home; use its original source.
         codex_home = _codex_home_config_source_from_env()
+    pi_agent_dir: Path | None = None
+    if family == "pi":
+        from omnigent.harnesses.pi_native.credentials import global_pi_agent_dir
+
+        pi_agent_dir = global_pi_agent_dir(workspace=roots[0] if roots else None)
     return SkillSourceContext(
         roots=roots,
         home=Path.home(),
@@ -149,6 +160,7 @@ def skill_source_context_from_env(
             Path(configured_claude_dir).expanduser() if configured_claude_dir else None
         ),
         codex_home=codex_home,
+        pi_agent_dir=pi_agent_dir,
         warnings=warnings,
     )
 
@@ -278,17 +290,23 @@ def resolve_harness_skills(ctx: SkillSourceContext, harness: str | None) -> list
     return [s for s in _dedup(provider(native_ctx)) if s.user_invocable]
 
 
-# Skills Omnigent ships, each for agents that have the tool group it drives.
+# Skills Omnigent ships, each for agents that have the tool group it drives. A skill
+# with no group is for the sessions the server offers it to (``SESSION_FRAMEWORK_SKILLS``).
 FRAMEWORK_SKILLS_DIR = Path(__file__).resolve().parent.parent / "resources" / "skills"
-_FRAMEWORK_SKILL_GROUPS = {
+_FRAMEWORK_SKILL_GROUPS: dict[str, str | None] = {
     "workflow": "journal",
     "save-workflow": "journal",
     "import-memory": "memory",
     "space": "spaces",
+    "orchestrator": "scheduled_tasks",
+    "setup-project": None,
 }
-# These also need the server's workflows feature; the others follow their tool group alone
+# These also need their server feature enabled; the others follow their tool group alone
 # (the runner turns ``spaces`` off for a server without spaces).
 WORKFLOW_FRAMEWORK_SKILLS = frozenset({"workflow", "save-workflow"})
+SESSION_TRIGGER_FRAMEWORK_SKILLS = frozenset({"orchestrator"})
+# Offered only to a session whose session-init names them, e.g. a Factory project's Lead.
+SESSION_FRAMEWORK_SKILLS = frozenset({"setup-project"})
 
 
 def framework_skill_names(spec: AgentSpec | None = None) -> list[str]:
@@ -300,11 +318,17 @@ def framework_skill_names(spec: AgentSpec | None = None) -> list[str]:
     return [
         name
         for name, group in _FRAMEWORK_SKILL_GROUPS.items()
-        if spec is None or getattr(spec.tool_groups, group)
+        if spec is None or group is None or getattr(spec.tool_groups, group)
     ]
 
 
-def framework_skills(spec: AgentSpec, *, workflows_enabled: bool = False) -> list[SkillSpec]:
+def framework_skills(
+    spec: AgentSpec,
+    *,
+    workflows_enabled: bool = False,
+    session_triggers_enabled: bool = False,
+    session_skills: frozenset[str] = frozenset(),
+) -> list[SkillSpec]:
     """The skills Omnigent ships for the agent's tool groups, e.g. ``workflow``.
 
     Like bundled skills, they ignore ``skills_filter``; an agent drops one by
@@ -314,11 +338,18 @@ def framework_skills(spec: AgentSpec, *, workflows_enabled: bool = False) -> lis
 
     :param workflows_enabled: Whether the server offers workflows; required for
         the workflow skills only.
+    :param session_triggers_enabled: Whether the server enables omnigent event
+        triggers; required for the ``orchestrator`` skill.
+    :param session_skills: The skills the server offers this session in its
+        session-init, e.g. ``{"setup-project"}``; required for each of
+        ``SESSION_FRAMEWORK_SKILLS``.
     """
     names = {
         name
         for name in framework_skill_names(spec)
-        if workflows_enabled or name not in WORKFLOW_FRAMEWORK_SKILLS
+        if (workflows_enabled or name not in WORKFLOW_FRAMEWORK_SKILLS)
+        and (session_triggers_enabled or name not in SESSION_TRIGGER_FRAMEWORK_SKILLS)
+        and (name in session_skills or name not in SESSION_FRAMEWORK_SKILLS)
     }
     if not names or not FRAMEWORK_SKILLS_DIR.is_dir():
         return []
@@ -336,6 +367,8 @@ def resolve_session_skills(
     *,
     warnings: list[str] | None = None,
     workflows_enabled: bool = False,
+    session_triggers_enabled: bool = False,
+    session_skills: frozenset[str] = frozenset(),
 ) -> list[SkillSpec]:
     """Use identical precedence and filters for menu discovery and invocation."""
     from omnigent.harness_aliases import canonicalize_harness
@@ -363,6 +396,12 @@ def resolve_session_skills(
                 continue
             if resolved_dir in seen_dirs:
                 continue
+            # A native bundle's link to a session skill the server no longer offers.
+            if (
+                skill.name in SESSION_FRAMEWORK_SKILLS - session_skills
+                and resolved_dir == (FRAMEWORK_SKILLS_DIR / skill.name).resolve()
+            ):
+                continue
         seen.add(skill.name)
         if resolved_dir is not None:
             seen_dirs.add(resolved_dir)
@@ -370,7 +409,12 @@ def resolve_session_skills(
     # Last, so an agent's or user's own skill of the same name wins.
     merged.extend(
         skill
-        for skill in framework_skills(spec, workflows_enabled=workflows_enabled)
+        for skill in framework_skills(
+            spec,
+            workflows_enabled=workflows_enabled,
+            session_triggers_enabled=session_triggers_enabled,
+            session_skills=session_skills,
+        )
         if skill.user_invocable and skill.name not in seen
     )
     return merged
@@ -1066,12 +1110,12 @@ def _agy_skill_dirs(ctx: SkillSourceContext) -> list[tuple[Path, str | None]]:
     """
     agy's skill directories with their namespace, in discovery order.
 
-    The five sources agy's own ``/skills`` panel lists (live-verified, agy
-    1.1.9 — the panel prints these paths verbatim)::
+    The supported skill sources, in Omnigent's first-match order::
 
         <workspace>/.agents/skills/<skill>/SKILL.md          "Workspace"
         ~/.gemini/antigravity-cli/skills/<skill>/SKILL.md    "Global"
         ~/.gemini/skills/<skill>/SKILL.md                    "Shared"
+        ~/.gemini/config/skills/<skill>/SKILL.md             global config
         ~/.gemini/config/plugins/<plugin>/skills/<skill>/…   imported plugins
         ~/.gemini/antigravity-cli/builtin/skills/<skill>/…   shipped builtins
 
@@ -1089,7 +1133,7 @@ def _agy_skill_dirs(ctx: SkillSourceContext) -> list[tuple[Path, str | None]]:
 
     :param ctx: Session discovery context. ``home`` is the real user home, which
         is truthful for every source above even though agy runs under a
-        bridge-owned ``--gemini_dir``: the plugin, Global and Shared trees are
+        bridge-owned ``--gemini_dir``: the plugin and home skill trees are
         linked back to the real home by ``_seed_isolated_agy_plugins`` /
         ``_seed_isolated_agy_skills``; the workspace tree is not under the Gemini
         dir at all; and agy recreates its builtins in whatever Gemini dir it is
@@ -1108,6 +1152,7 @@ def _agy_skill_dirs(ctx: SkillSourceContext) -> list[tuple[Path, str | None]]:
     for bare in (
         gemini / "antigravity-cli" / "skills",
         gemini / "skills",
+        gemini / "config" / "skills",
     ):
         if bare.is_dir():
             dirs.append((bare, None))
@@ -1132,7 +1177,7 @@ def _agy_skill_dirs(ctx: SkillSourceContext) -> list[tuple[Path, str | None]]:
 
 def antigravity_host_skills(ctx: SkillSourceContext) -> list[SkillSpec]:
     """
-    agy's own skills: enabled ``~/.gemini`` plugins plus shipped builtins.
+    agy's workspace, home, plugin and builtin skills.
 
     agy owns a host-skill mechanism (a ``/skills`` TUI listing backed by
     :func:`_agy_skill_dirs`), and unlike Pi's that mechanism is enumerable — so
@@ -1180,31 +1225,26 @@ def antigravity_host_skills(ctx: SkillSourceContext) -> list[SkillSpec]:
 
 
 def pi_host_skills(ctx: SkillSourceContext) -> list[SkillSpec]:
+    """Discover enabled Pi host skills using Pi's own offline resource loader.
+
+    Pi loads bundled skills via ``--skill`` (already carried by ``spec.skills``)
+    and auto-discovers global, workspace, configured-path, and installed-package
+    skills at runtime when ``skills_filter == "all"``. For ``"none"`` and
+    named-list filters, the Pi executor passes ``--no-skills`` so host
+    auto-discovery is suppressed; this provider matches that boundary by
+    returning ``[]`` for those filters.
+
+    Returned entries are named ``skill:<pi_name>`` so selecting a skill in the
+    composer emits ``/skill:<pi_name>`` matching Pi's invocation syntax and
+    preserving Pi's frontmatter naming and precedence rules.
+
+    :param ctx: Session discovery context.
+    :returns: Enabled Pi host skills in Pi precedence order, or ``[]`` (with a
+        warning appended to ``ctx.warnings`` when discovery is unavailable).
     """
-    Pi exposes no *extra* discoverable skills to the menu.
+    from omnigent.spec.pi_skill_sources import discover_pi_host_skills
 
-    Pi has its **own** host-skill mechanism: it loads bundle skills via
-    ``--skill`` (already carried by ``spec.skills``, which the runner
-    unions in separately) and runs its own auto-discovery at runtime,
-    sourcing from Pi's internal extension layout. omnigent can't enumerate
-    that layout to name/resolve those skills for the menu, so listing any
-    would risk surfacing a command Pi can't invoke. Hence the explicit
-    no-op (under-report when unsure).
-
-    This is why Pi gets a dedicated provider rather than the generic
-    ``~/.claude/skills`` fallback: the fallback's skills are resolvable by
-    omnigent on harnesses that have *no* host-skill mechanism of their own
-    (the unregistered SDK/CLI harnesses — antigravity, qwen — which route a
-    typed skill through omnigent's own resolve+inject), but Pi's competing,
-    unenumerable mechanism makes that fallback unsafe. The distinction is
-    "does the harness own an unenumerable host-skill mechanism", not the
-    vendor.
-
-    :param ctx: Session discovery context (unused).
-    :returns: Always an empty list.
-    """
-    del ctx
-    return []
+    return discover_pi_host_skills(ctx)
 
 
 def devin_host_skills(ctx: SkillSourceContext) -> list[SkillSpec]:
@@ -1274,17 +1314,16 @@ def devin_host_skills(ctx: SkillSourceContext) -> list[SkillSpec]:
 # _generic_host_skills in resolve_harness_skills — the ~/.claude/skills walk,
 # whose skills omnigent resolves+injects regardless of vendor.
 #
-# The dividing line is whether the harness owns a host-skill mechanism, and if
-# so whether omnigent can enumerate it:
+# The dividing line is whether the harness owns a host-skill mechanism:
 #
-#   no mechanism            -> generic walk (omnigent injects the skill text)
-#   mechanism, enumerable   -> dedicated provider listing what the agent has
-#                              (claude, codex, cursor, antigravity/agy)
-#   mechanism, unenumerable -> explicit no-op (pi) — listing anything would
-#                              risk surfacing a command the harness can't run
+#   no mechanism -> generic walk (omnigent injects the skill text)
+#   mechanism    -> dedicated provider listing what the agent actually loads
+#                   (claude, codex, cursor, devin, pi, antigravity/agy)
 #
 # agy moved from the first row to the second when it gained plugin + builtin
 # skills; it is enumerable (see antigravity_host_skills), so it lists its own.
+# pi uses the installed Pi package's offline resource resolver so discovery
+# matches Pi's own settings, packages, frontmatter naming, and precedence.
 _SKILL_SOURCES: dict[str | None, SkillSource] = {
     "claude": claude_host_skills,
     "codex": codex_host_skills,

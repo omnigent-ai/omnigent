@@ -20,6 +20,11 @@ reattach when the session moves to another host.
   can use Claude inference automatically while parent credentials stay hidden.
 - `scrollback`: scroll back with the mouse wheel (including programs that track
   the mouse), by touch on phones, and by keyboard.
+- `find`: on macOS, ⌘F with focus in a terminal opens a find bar over it (⌘K
+  **Find…** opens it on every platform; elsewhere Ctrl+F stays the shell's). It
+  searches the scrollback newest match first, with case, whole-word and regular
+  expression toggles; Enter and Shift+Enter step, Esc closes and returns focus.
+  An older desktop app opens its own find bar instead, which can't see terminal text.
 - `reconnect`: after the terminal connection drops, the terminal shows that it
   is reconnecting and then reattaches without user action.
 - `host-switch-reattach`: after "Switch host…", both the terminal strip and the
@@ -45,6 +50,22 @@ reattach when the session moves to another host.
   when it has one (e.g. Claude native), and its chat otherwise.
 - `split-panes`: behind `splittable_terminal_view_ui`, split the Terminal view
   into shell panes, resize them (each side stays within 25–75%), and close them.
+- `file-input`: behind `terminal_file_upload`, a file pasted or dropped on any
+  terminal is taken by the page instead of being lost or typed as its bare name.
+  In the desktop app on macOS or Linux, items dropped on a terminal whose session
+  runs on this computer's host are typed as their own paths, files and folders
+  alike, as escaped shell words with no Enter; the drop cue says "Drop to add the
+  path". Elsewhere (a session on another host, a session with no host, a pasted
+  file, the browser, or an older desktop app) up to 10 files are sent one at a
+  time to the terminal's host, staged there owner-only, and their staged paths
+  typed the same way; the drop cue says "Drop to add the file", and a progress
+  notice offers Cancel. Unsandboxed shells stage under the data dir's
+  `omnigent-terminal-files/`, sandboxed ones under their own private directory,
+  and a sandbox without one is refused. Staged files go when the shell closes or
+  exits. Folders, more than 10 files, files over 10 MB, Windows hosts and
+  refused types get a notice instead. Text pastes are unchanged, including a copy that carries text
+  beside an image (spreadsheet cells, rich text). With the flag off every gesture
+  behaves as before.
 
 ## How to get to it (user POV)
 
@@ -67,25 +88,32 @@ with their own terminal retain the switcher.
 - On desktop with `grid_sessions_display_ui` on (the default), use each grid cell's header switch.
   The shortcut targets the active cell; shells remain in the shared Workspace.
 - On desktop with `splittable_terminal_view_ui` enabled, use the header's "Split
-  right" / "Split down" buttons in Terminal view and pick a shell type. Drag a
-  divider (or focus it and use the arrow keys along its axis) to resize. "Close
-  pane" kills the focused shell at once when it's idle, and asks first otherwise; the agent pane
-  cannot be closed. Panes are saved per session in this browser and show only
+  right" / "Split down" buttons in the classic Terminal view and pick a shell type.
+  They and their chords don't show in the panes view below, which splits from its
+  panes; they do while the classic view stands in for a panes view that failed to
+  render. Drag a divider (or focus it and use the arrow keys along its axis) to
+  resize. "Close pane" kills the focused shell at once when it's idle, and asks
+  first otherwise; the agent pane cannot be closed. Panes are saved per session in
+  this browser and show only
   for desktop owners outside grid cells. ⌘/Ctrl+Alt+Shift+\ splits right and
   ⌘/Ctrl+Alt+- splits down with the default shell, skipping the picker; the
   chords work only while those buttons show. ⌘/Ctrl+Alt+Shift+] / [ focus the
   next / previous pane. All of them work with focus inside a terminal.
-- On desktop with `workspace_sidebar_v2` on (and the `spaces` feature off: with it
-  on, sessions keep the classic sidebar), a session owner's Terminal view is
+- On desktop with `workspace_sidebar_v2` on, a session owner's Terminal view is
   the panes view: the agent's terminal is one pane, ⌘D splits it with a shell,
   ⌘⌥ plus an arrow key moves between panes, ⌘K lists the pane commands, and each
-  pane's title strip has a menu with Close Pane. While a split shows, Chat keeps
+  pane's title strip has a menu with Close pane. While a split shows, Chat keeps
   the panes on screen with the web chat as the agent's pane, and ⌘D from its
-  composer splits again. With the flag off, the classic Terminal view above stays.
-- With `floating_panes` on as well (off by default), a split's panes float as cards. Drag a
-  pane by the band around its title strip's handle; a double-click elsewhere on the strip
-  maximizes it, and a strip too narrow for both zones moves and maximizes from anywhere. A
-  pane whose shell exits closes at once, and the pane beside it takes the keyboard.
+  composer splits again. Before any split, ⌘D and ⇧⌘D in Chat split the lone chat
+  too, from its composer or after a click on its transcript, unless a fullscreen
+  view is open over it. With the flag off, the classic Terminal view above stays.
+- A split pane's title (its icon and name) is its drag grip: hovering it shows a pill with a
+  move icon. A strip too narrow for its name keeps the icon as the grip; one too narrow for the
+  icon too moves from anywhere. Move pane in the strip's menu and in ⌘K moves it from the keyboard.
+- With `floating_panes` on as well (off by default), a split's panes float as cards. With
+  workspace sidebar v2, in either Pane corners choice, only the title moves a pane, and a
+  double-click elsewhere on the strip maximizes it; without it the whole strip does both. There
+  too, a pane whose shell exits closes at once, and the pane beside it takes the keyboard.
 
 **User shells:**
 
@@ -116,7 +144,7 @@ with their own terminal retain the switcher.
   after one confirmation ("Close N shells?"). The batch's other tabs close
   right away, so cancelling keeps only the shells open.
   Closing the last open tab leaves the rail open on its page, such as Files.
-- Tabs sidebar: with `workspace_sidebar_v2` on and the `spaces` feature off, in a desktop app or desktop browser (not a
+- Tabs sidebar: with `workspace_sidebar_v2` on, in a desktop app or desktop browser (not a
   touch client), shells open as tabs in the workspace sidebar. The
   session-actions menu's **Shells** shows the session's selected or last shell tab,
   or a New tab to start one. A shell tab that can't show its terminal yet says why:
@@ -132,16 +160,16 @@ with their own terminal retain the switcher.
   The split shows as one strip entry named for its focused shell, such as "zsh +1", and
   focusing a pane selects its shell's tab. Closing the entry, from its ×, its menu's **Close
   split** or Close tab's chord (⌥⌘W), asks once ("Close 2 shells?") and ends every shell in it;
-  a pane's own **Close Pane** ends just that pane's shell. Move Tab Left and Right move the
+  a pane's own **Close pane** ends just that pane's shell. Move Tab Left and Right move the
   entry whole. Its panes take the panes view's keys and ⌘K commands: ⌘⌥ plus an arrow key
-  moves between them, and ⌘K lists Maximize Pane (Restore Panes while one fills the split),
-  Equalize Panes, Move Pane…, the Swap and Focus commands, and Close Pane. A close that
+  moves between them, and ⌘K lists Maximize pane (Restore panes while one fills the split),
+  Equalize panes, Move pane…, the Swap and Focus commands, and Close pane. A close that
   can't end its shells keeps their tabs and says so once, naming each, such as "Couldn't
   close zsh and bash. They're still running."
 - Tabs as panes: in a terminal-first session's panes view, a session owner can show a
   workspace sidebar tab as a pane beside the chat and the agent's terminal. Right-click the tab
-  and choose **Open as Pane**, or run ⌘K's **Open workspace tab as pane** for the selected tab;
-  an ended shell or a split with no room left says why it can't. Or drag the tab out of the
+  and choose **Move out of sidebar**, or run ⌘K's **Move workspace tab out of sidebar** for the
+  selected tab; an ended shell or a split with no room left says why it can't. Or drag the tab out of the
   strip onto the panes: a preview marks the spot under the pointer, the release opens it there,
   and Escape puts it back. A shell opens as the same running shell. While a tab is a pane it
   leaves the strip, All tabs and ⌘K's tab rows; its pane can close it or move it back to the
@@ -215,6 +243,21 @@ verify-env run -- python -m pytest <test> --ui-skip-build --video=on \
   `tests/e2e_ui/shells/test_sidebar_tab_as_pane.py` opens a sidebar shell as a pane from its
   tab menu, and drags a shell's tab over a split and over a lone chat, where it previews and
   opens beside them.
+- **`file-input`:** `tests/e2e_ui/shells/test_terminal_file_input.py` pastes a
+  file with its name as text, pastes cells beside an image, and drops a file on a
+  real shell with the flag on and off, and reads what the shell received: with
+  the flag on, each file's escaped staged path, a 0600 file that the session's
+  files list doesn't show, removed when the shell closes. Unit tests cover the
+  drop on the agent terminal not reaching the chat composer. A third journey gives the
+  page a desktop bridge that answers a path with spaces, a quote and shell syntax,
+  and checks a real shell reads the typed word back as that exact path.
+  `web/electron/e2e/desktop_terminal_local_paths.e2e.js` drags a file and a folder
+  onto the real desktop shell and checks main answers their own paths. A real
+  Finder drag isn't automated: in the desktop app with the flag on, drag a file
+  from Finder onto a shell of a session on this Mac and expect its escaped path at
+  the prompt. For a session on another host, expect "Adding file" with a
+  percentage and Cancel, then the staged path at the prompt; Cancel before it
+  finishes types nothing. With the flag off, expect neither.
 - **`agent-terminal-view`, `user-shell`, `split-panes`, keyboard:** no e2e
   coverage; component tests `web/src/hooks/useViewModeToggleHotkey.test.tsx`,
   `web/src/hooks/useNewShellHotkey.test.tsx`,

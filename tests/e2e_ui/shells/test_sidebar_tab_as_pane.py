@@ -1,7 +1,7 @@
 """E2E: a workspace sidebar tab shown as a pane beside the chat, behind ``workspace_sidebar_v2``.
 
 In the panes view, a shell opened in a sidebar tab can leave the sidebar for a pane of the
-session's split: from Open as Pane in its tab menu, or by dragging its tab out of the strip
+session's split: from Move out of sidebar in its tab menu, or by dragging its tab out of the strip
 onto the panes, which previews the spot it takes. The tab then leaves the strip. The session,
 flag and page setup are the panes view's own (``test_panes_view.py``). The previews here are
 checked only to sit over the pane or chat they split; their exact areas, and the other tab
@@ -18,7 +18,9 @@ from tests.e2e_ui.conftest import open_right_rail
 from tests.e2e_ui.shells import test_panes_view as panes_view
 from tests.e2e_ui.shells.test_panes_view import (
     _AGENT_PANE,
+    _TWO_FRAMES,
     _capture,
+    _capture_both_schemes,
     _connected,
     _main_panes,
     _open,
@@ -77,7 +79,7 @@ def _inside(inner: dict[str, float], outer: dict[str, float]) -> bool:
 def test_a_sidebar_shell_opens_as_a_pane_from_its_tab_menu(
     page: Page, panes_session: tuple[str, str]
 ) -> None:
-    """A sidebar shell's tab menu offers Open as Pane, which opens the same shell beside the
+    """A sidebar shell's tab menu offers Move out of sidebar, which opens the same shell beside the
     agent's terminal and takes its tab out of the strip, without dragging."""
     base_url, session_id = panes_session
     _open(page, base_url, session_id, floating=True)
@@ -89,7 +91,7 @@ def test_a_sidebar_shell_opens_as_a_pane_from_its_tab_menu(
     shell_id = _sidebar_shell_id(sidebar)
 
     tab.click(button="right")
-    page.get_by_role("menuitem", name="Open as Pane").click()
+    page.get_by_role("menuitem", name="Move out of sidebar").click()
 
     shell_pane = panes.locator(f"[data-terminal-pane]:not({_AGENT_PANE})")
     expect(shell_pane).to_have_count(1, timeout=30_000)
@@ -99,6 +101,51 @@ def test_a_sidebar_shell_opens_as_a_pane_from_its_tab_menu(
     # The pane runs that same shell, not a new one.
     expect(pane_view).to_have_attribute("data-terminal-id", shell_id)
     expect(sidebar.get_by_role("tab", name=re.compile(r"^zsh"))).to_have_count(0)
+
+
+def test_a_shell_pane_dragged_onto_the_sidebar_rings_it_and_goes_back_there(
+    page: Page, panes_session: tuple[str, str]
+) -> None:
+    """A sidebar shell opened as a pane, dragged by its row over the workspace sidebar, rings the
+    sidebar as the spot it would go; the ring clears off it, and the drop makes it a tab again."""
+    base_url, session_id = panes_session
+    _open(page, base_url, session_id, floating=True)
+    _select_view(page, "terminal")
+    panes = _main_panes(page)
+    _connected(panes.locator(_AGENT_PANE).get_by_test_id("terminal-view"))
+    sidebar, tab = _open_sidebar_shell(page)
+    shell_id = _sidebar_shell_id(sidebar)
+    tab.click(button="right")
+    page.get_by_role("menuitem", name="Move out of sidebar").click()
+    shell_pane = panes.locator(f"[data-terminal-pane]:not({_AGENT_PANE})")
+    expect(shell_pane).to_have_count(1, timeout=30_000)
+    _connected(shell_pane.get_by_test_id("terminal-view"))
+    expect(sidebar.get_by_role("tab", name=re.compile(r"^zsh"))).to_have_count(0)
+
+    row = _box(shell_pane.locator("[data-pane-strip]"))
+    page.mouse.move(row["x"] + 10, row["y"] + row["height"] / 2)
+    page.mouse.down()
+    page.mouse.move(row["x"] + 40, row["y"] + row["height"] / 2, steps=4)
+    rail = _box(sidebar)
+    page.mouse.move(rail["x"] + rail["width"] / 2, rail["y"] + rail["height"] / 2, steps=12)
+    expect(sidebar).to_have_attribute("data-app-pane-drop-target", "")
+    _capture(page, "pane-drop-over-sidebar")
+    expect(sidebar).not_to_have_css("box-shadow", "none")
+    # Back over the panes, the sidebar is no longer the drop's spot.
+    panes_box = _box(panes)
+    page.mouse.move(panes_box["x"] + 20, panes_box["y"] + panes_box["height"] / 2, steps=8)
+    expect(sidebar).not_to_have_attribute("data-app-pane-drop-target", "")
+    expect(sidebar).to_have_css("box-shadow", "none")
+    page.mouse.move(rail["x"] + rail["width"] / 2, rail["y"] + rail["height"] / 2, steps=8)
+    expect(sidebar).not_to_have_css("box-shadow", "none")
+
+    page.mouse.up()
+    expect(sidebar).to_have_css("box-shadow", "none")
+    expect(shell_pane).to_have_count(0, timeout=30_000)
+    expect(sidebar.get_by_role("tab", name=re.compile(r"^zsh"))).to_have_count(1)
+    expect(
+        sidebar.locator(f'[data-testid="terminal-view"][data-terminal-id="{shell_id}"]')
+    ).to_have_count(1, timeout=30_000)
 
 
 def test_a_sidebar_shell_dragged_over_a_split_previews_once_in_the_main_column(
@@ -177,3 +224,157 @@ def test_a_sidebar_shell_dragged_over_a_lone_chat_previews_and_opens_beside_it(
         "data-terminal-id", shell_id
     )
     expect(sidebar.get_by_role("tab", name=re.compile(r"^zsh"))).to_have_count(0)
+
+
+def test_a_tab_drag_whose_release_goes_unseen_drops_its_preview(
+    page: Page, panes_session: tuple[str, str]
+) -> None:
+    """A sidebar tab dragged over a lone chat whose button comes up where the page doesn't see
+    it, as in another app: the next move, with no button held, ends the drag. The preview goes
+    and stops following the pointer, the tab stays in the strip, and nothing opens."""
+    base_url, session_id = panes_session
+    _open(page, base_url, session_id, floating=True)
+    _select_view(page, "terminal")
+    _connected(_main_panes(page).locator(_AGENT_PANE).get_by_test_id("terminal-view"))
+    _select_view(page, "chat")
+    expect(page.get_by_placeholder("Send a message…")).to_be_visible(timeout=30_000)
+    sidebar, tab = _open_sidebar_shell(page)
+
+    chat = _box(page.locator("[data-main-view] > main[data-session-id]").first)
+    x, y = chat["x"] + chat["width"] * 0.85, chat["y"] + chat["height"] / 2
+    _drag_tab_over(page, tab, x, y)
+    preview = page.locator("[data-pane-drop]")
+    expect(preview).to_be_visible()
+
+    # The page sees no release, only the moves after it, with no button held.
+    input_events = page.context.new_cdp_session(page)
+    for step in range(1, 4):
+        input_events.send(
+            "Input.dispatchMouseEvent",
+            {"type": "mouseMoved", "x": x - 40 * step, "y": y, "button": "none", "buttons": 0},
+        )
+    page.evaluate(_TWO_FRAMES)
+    _capture_both_schemes(page, "unseen-release")
+    expect(preview).to_have_count(0)
+    expect(sidebar.get_by_role("tab", name=re.compile(r"^zsh"))).to_have_count(1)
+    # The pointer moving on draws no preview, and the button's own release opens nothing.
+    page.mouse.move(chat["x"] + chat["width"] * 0.7, y, steps=4)
+    expect(preview).to_have_count(0)
+    page.mouse.up()
+    # The chat still shows alone: the panes view under it, hidden, holds no pane for the tab.
+    panes = page.get_by_test_id("split-panes-main-view")
+    expect(panes.locator(f"[data-terminal-pane]:not({_AGENT_PANE})")).to_have_count(0)
+    expect(sidebar.get_by_role("tab", name=re.compile(r"^zsh"))).to_have_count(1)
+
+
+# A stand-in for the desktop shell's embedded browser. The real page is a native view the shell
+# paints over the window at the bounds the web app reports, so this one paints a box there while
+# a view is attached and not suppressed.
+_NATIVE_BROWSER_STAND_IN = """
+(() => {
+  const view = { active: null, bounds: {}, suppressed: false };
+  window.__nativeBrowserView = view;
+  const paint = () => {
+    let box = document.getElementById("native-browser-view");
+    const bounds = view.active !== null ? view.bounds[view.active] : undefined;
+    if (!bounds || view.suppressed) {
+      box?.remove();
+      return;
+    }
+    if (!box) {
+      box = document.createElement("div");
+      box.id = "native-browser-view";
+      box.textContent = "Native browser view";
+      box.style.cssText =
+        "position:fixed;z-index:2147483647;pointer-events:none;display:flex;" +
+        "align-items:center;justify-content:center;background:#e8f0fe;color:#1a3d8f;" +
+        "font:600 18px system-ui;border:2px solid #1a3d8f;box-sizing:border-box";
+      document.documentElement.appendChild(box);
+    }
+    Object.assign(box.style, {
+      left: `${bounds.x}px`,
+      top: `${bounds.y}px`,
+      width: `${bounds.width}px`,
+      height: `${bounds.height}px`,
+    });
+  };
+  const unsubscribe = () => () => {};
+  window.omnigentDesktop = {
+    kind: "electron",
+    setBadgeCount() {},
+    notify: () => Promise.resolve(false),
+    onNotificationActivated: unsubscribe,
+    getServerPicker: () => Promise.resolve(null),
+    switchServer: () => Promise.resolve(),
+    openServerSetup() {},
+    browserOpenOrNavigate: () => Promise.resolve({ ok: true }),
+    browserHasView: () => Promise.resolve({ exists: true, url: "https://example.com/" }),
+    browserSetActive(viewId) {
+      view.active = viewId;
+      paint();
+      return Promise.resolve({ ok: true });
+    },
+    browserResize(viewId, bounds) {
+      view.bounds[viewId] = bounds;
+      paint();
+      return Promise.resolve({ ok: true });
+    },
+    browserSetSuppressed(suppressed) {
+      view.suppressed = suppressed;
+      paint();
+      return Promise.resolve({ ok: true });
+    },
+    onBrowserViewCreated: unsubscribe,
+    onBrowserHostActiveChanged: unsubscribe,
+    onBrowserViewClosed: unsubscribe,
+    onBrowserUrlChanged: unsubscribe,
+    onBrowserNavState: unsubscribe,
+  };
+})();
+"""
+
+
+def test_a_browser_tab_shown_as_a_pane_hides_its_page_while_another_pane_is_maximized(
+    page: Page, panes_session: tuple[str, str]
+) -> None:
+    """A sidebar Browser tab opened as a pane beside the chat shows its page in that pane; with
+    the chat's pane maximized, the page leaves the window, and restoring the panes brings it back.
+    """
+    base_url, session_id = panes_session
+    page.add_init_script(_NATIVE_BROWSER_STAND_IN)
+    _open(page, base_url, session_id, floating=True)
+    _select_view(page, "terminal")
+    panes = _main_panes(page)
+    _connected(panes.locator(_AGENT_PANE).get_by_test_id("terminal-view"))
+    _select_view(page, "chat")
+    expect(page.get_by_placeholder("Send a message…")).to_be_visible(timeout=30_000)
+
+    open_right_rail(page)
+    sidebar = page.get_by_role("complementary", name="Workspace")
+    expect(sidebar.get_by_role("group", name="Workspace history")).to_be_visible(timeout=60_000)
+    sidebar.get_by_role("button", name="New tab", exact=True).click()
+    sidebar.get_by_role("option", name=re.compile(r"^Browser", re.IGNORECASE)).click()
+    tab = sidebar.get_by_role("tab", selected=True)
+    tab.click(button="right")
+    page.get_by_role("menuitem", name="Move out of sidebar").click()
+
+    browser_pane = panes.locator(f"[data-terminal-pane]:not({_AGENT_PANE})")
+    expect(browser_pane).to_have_count(1, timeout=30_000)
+    native_view = page.locator("#native-browser-view")
+    expect(native_view).to_be_visible(timeout=10_000)
+    assert _inside(_box(native_view), _box(browser_pane)), (_box(native_view), _box(browser_pane))
+    _capture(page, "browser-pane-beside-chat")
+
+    chat_pane = panes.locator(_AGENT_PANE)
+    chat_pane.locator("[data-pane-strip]").hover()
+    chat_pane.get_by_test_id("pane-strip-maximize").click()
+    expect(chat_pane).to_have_attribute("data-pane-zoomed", "", timeout=10_000)
+    expect(browser_pane).to_have_attribute("data-pane-hidden", "")
+    page.evaluate(_TWO_FRAMES)
+    _capture(page, "chat-pane-maximized")
+    expect(native_view).to_have_count(0, timeout=5_000)
+
+    chat_pane.locator("[data-pane-strip]").dblclick(position={"x": 200, "y": 10})
+    expect(browser_pane).not_to_have_attribute("data-pane-hidden", "", timeout=10_000)
+    expect(native_view).to_be_visible(timeout=10_000)
+    assert _inside(_box(native_view), _box(browser_pane)), (_box(native_view), _box(browser_pane))
