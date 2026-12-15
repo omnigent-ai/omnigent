@@ -184,7 +184,6 @@ function lastWatched(): string[] {
 beforeEach(() => {
   setWatched.mockClear();
   start.mockClear();
-  refreshRouting.mockClear();
   subscribe.mockClear();
   subscribeStatus.mockClear();
   refreshRouting.mockReset();
@@ -2321,7 +2320,9 @@ describe("SessionUpdatesProvider list reconcile after a reconnect", () => {
   const pastReconcileDelay = () =>
     act(() => vi.advanceTimersByTimeAsync(RECONNECT_RECONCILE_JITTER_MS + 1_000));
 
-  it("refetches the lists once after a reconnect that followed a drop", async () => {
+  const snapshot = () => act(() => frameHandler()({ type: "snapshot", items: [conv("conv_a")] }));
+
+  it("refetches the lists once on the first snapshot after a reconnect", async () => {
     // A session created while the socket was down is in no watch-set, so only a list fetch finds it.
     vi.useFakeTimers();
     try {
@@ -2331,28 +2332,53 @@ describe("SessionUpdatesProvider list reconcile after a reconnect", () => {
       const invalidate = vi.spyOn(client, "invalidateQueries");
 
       setSocketConnected(true);
+      snapshot();
       await pastReconcileDelay();
       expect(listInvalidations(invalidate)).toHaveLength(0);
 
       setSocketConnected(false);
+      setSocketConnected(true);
       await pastReconcileDelay();
       expect(listInvalidations(invalidate)).toHaveLength(0);
-      setSocketConnected(true);
+      snapshot();
       await pastReconcileDelay();
       expect(invalidate).toHaveBeenCalledWith(
         expect.objectContaining({ queryKey: ["conversations"] }),
       );
       const afterFirst = listInvalidations(invalidate).length;
 
-      // One round per reconnect, not per frame.
-      act(() => frameHandler()({ type: "snapshot", items: [conv("conv_a")] }));
+      // One round per reconnect, not per snapshot.
+      snapshot();
       await pastReconcileDelay();
       expect(listInvalidations(invalidate)).toHaveLength(afterFirst);
 
       setSocketConnected(false);
       setSocketConnected(true);
+      snapshot();
       await pastReconcileDelay();
       expect(listInvalidations(invalidate).length).toBeGreaterThan(afterFirst);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not refetch the lists for connections dropped before the server answers", async () => {
+    // A server that accepts and closes again (a restart, a limiter) must not drive list reads.
+    vi.useFakeTimers();
+    try {
+      const client = new QueryClient();
+      seedConversations(client, ["conv_a"]);
+      renderProvider(client, ["/"]);
+      setSocketConnected(true);
+      snapshot();
+      const invalidate = vi.spyOn(client, "invalidateQueries");
+
+      for (let i = 0; i < 3; i++) {
+        setSocketConnected(false);
+        setSocketConnected(true);
+      }
+      await pastReconcileDelay();
+      expect(listInvalidations(invalidate)).toHaveLength(0);
     } finally {
       vi.useRealTimers();
     }
@@ -2381,6 +2407,7 @@ describe("SessionUpdatesProvider list reconcile after a reconnect", () => {
       rerender(tree);
       expect(refreshRouting).toHaveBeenCalledOnce();
       setSocketConnected(true);
+      snapshot();
       await pastReconcileDelay();
       expect(listInvalidations(invalidate)).toHaveLength(0);
     } finally {

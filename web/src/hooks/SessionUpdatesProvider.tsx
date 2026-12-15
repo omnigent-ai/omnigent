@@ -617,29 +617,29 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
       if (targets.size > 0) reconciler.schedule(targets);
     });
 
-    // A session created while the socket was down never joined the watch-set, so the
-    // snapshot after the reconnect can't announce it, and the connected lists poll
-    // only every few minutes. Reconcile every list once after each reconnect that
-    // followed a dropped connection.
+    // A session created while the socket was down never joined the watch-set, so the first
+    // snapshot after a reconnect can't announce it, and the connected lists poll only every
+    // few minutes. That snapshot reconciles every list once, after a jittered delay.
     let wasConnected = sessionUpdatesSocket.isConnected();
-    let droppedSinceConnected = false;
+    let droppedSinceSnapshot = false;
     let reconnectReconcileTimer: ReturnType<typeof setTimeout> | null = null;
-    const unsubscribeStatus = sessionUpdatesSocket.subscribeStatus(() => {
-      if (!sessionUpdatesSocket.isConnected()) {
-        childRowFingerprintsRef.current.clear();
-        setStreamedIds(new Set());
-        if (wasConnected && !restartingSocket) droppedSinceConnected = true;
-        return;
-      }
-      wasConnected = true;
-      if (!droppedSinceConnected) return;
-      droppedSinceConnected = false;
+    const reconcileAfterReconnect = () => {
+      droppedSinceSnapshot = false;
       // A reconcile still pending from an earlier reconnect fires after this one.
       if (reconnectReconcileTimer !== null) return;
       reconnectReconcileTimer = setTimeout(() => {
         reconnectReconcileTimer = null;
         reconciler.schedule();
       }, Math.random() * RECONNECT_RECONCILE_JITTER_MS);
+    };
+    const unsubscribeStatus = sessionUpdatesSocket.subscribeStatus(() => {
+      if (sessionUpdatesSocket.isConnected()) {
+        wasConnected = true;
+        return;
+      }
+      childRowFingerprintsRef.current.clear();
+      setStreamedIds(new Set());
+      if (wasConnected && !restartingSocket) droppedSinceSnapshot = true;
     });
 
     const unsubscribeFrames = sessionUpdatesSocket.subscribe((frame, discovered = []) => {
@@ -702,6 +702,7 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
           noteStreamPendingState(frame.items);
           syncCommentsFingerprints(frame.items);
           if (frame.type === "snapshot") {
+            if (droppedSinceSnapshot) reconcileAfterReconnect();
             // A snapshot restates the full watch-set, so fingerprints for
             // sessions outside it are de-watched leftovers — prune them to
             // keep the map bounded. A pruned session that re-enters the
