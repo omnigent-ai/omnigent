@@ -16257,6 +16257,7 @@ async def _handle_mcp_tools_call(
         call_identity = pending.mcp_call_identity
         if not pending.from_mcp or call_identity is None:
             return _mcp_error_response(rpc_id, -32000, "Approval does not match this call")
+        # Stored run_as always matches; session, tool and credentials must still match.
         identity = (session_id, namespaced_name, call_identity[2], credential_user)
         if call_identity != identity:
             return _mcp_error_response(rpc_id, -32000, "Approval does not match this call")
@@ -16274,6 +16275,20 @@ async def _handle_mcp_tools_call(
         if call_identity[2] is not None:
             actor["run_as"] = call_identity[2]
         actor = actor or None
+
+        permission_store = (
+            getattr(request.app.state, "permission_store", None) if request is not None else None
+        )
+        if permission_store is not None and not await asyncio.to_thread(
+            check_session_access,
+            (actor or {}).get("run_as"),
+            session_id,
+            LEVEL_EDIT,
+            permission_store,
+            conversation_store,
+            conversation=conv,
+        ):
+            return _mcp_error_response(rpc_id, -32000, "Approval does not match this call")
 
         # Re-evaluate policy on every retry; approval cannot override a denial.
         retry_ctx = EvaluationContext(

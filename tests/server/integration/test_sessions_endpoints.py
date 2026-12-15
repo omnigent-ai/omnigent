@@ -9599,14 +9599,19 @@ async def test_relay_tool_call_ask_decline_does_not_record_checkpoint(
     assert (await _evaluate_tool(client, sid)).get("verdict") == "pending"
 
 
+@pytest.mark.parametrize(
+    "actor_access_revoked", [False, True], ids=["actor-authorized", "actor-revoked"]
+)
 async def test_mcp_relay_tool_call_ask_approval_persists_checkpoint(
     auth_client: httpx.AsyncClient,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
+    actor_access_revoked: bool,
 ) -> None:
     """A shared-session approval retains its stored actor and executes only once."""
     from omnigent.policies.builtins.cost import _ASK_APPROVED_KEY
     from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
+    from omnigent.server.auth import LEVEL_EDIT
     from omnigent.server.routes import sessions as sessions_mod
     from omnigent.server.routes._sessions import orchestration
     from omnigent.server.routes._sessions.common import (
@@ -9614,11 +9619,13 @@ async def test_mcp_relay_tool_call_ask_approval_persists_checkpoint(
         _pending_policy_ask_writes,
     )
     from omnigent.spec.types import Phase
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
     from tests.server.integration.test_session_agent_owner import _share_editor
     from tests.server.test_factory_turn_actor import _forward_user_input
 
     monkeypatch.delenv("OMNIGENT_LOCAL_SINGLE_USER", raising=False)
     alice, bob = "alice@example.test", "bob@example.test"
+    credential_user = bob if actor_access_revoked else alice
     auth_client.headers["X-Forwarded-Email"] = alice
     agent = await create_test_agent(
         auth_client, user=alice, guardrails=_COST_GUARD_SOFT_GUARDRAILS
@@ -9631,7 +9638,13 @@ async def test_mcp_relay_tool_call_ask_approval_persists_checkpoint(
     store.set_runner_id(sid, token_bound_runner_id(binding))
     executions: list[dict[str, Any]] = []
     evaluations = []
+    actor_access_checks = []
     evaluate = orchestration._evaluate_policy_with_fresh_engine
+    check_access = orchestration.check_session_access
+
+    def capture_actor_access(user_id, session_id, required_level, *args, **kwargs):
+        actor_access_checks.append((user_id, session_id, required_level))
+        return check_access(user_id, session_id, required_level, *args, **kwargs)
 
     async def capture_evaluation(session_id, spec, conversation_store, conv, context):
         evaluations.append(context)
@@ -9644,6 +9657,7 @@ async def test_mcp_relay_tool_call_ask_approval_persists_checkpoint(
         return httpx.Response(202, json={"queued": True})
 
     monkeypatch.setattr(orchestration, "_evaluate_policy_with_fresh_engine", capture_evaluation)
+    monkeypatch.setattr(orchestration, "check_session_access", capture_actor_access)
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(runner_response), base_url="http://runner.test"
     ) as runner:
@@ -9656,7 +9670,7 @@ async def test_mcp_relay_tool_call_ask_approval_persists_checkpoint(
         await _forward_user_input(store, sid, created_by=alice)
         headers = {RUNNER_TUNNEL_TOKEN_HEADER: binding}
 
-        async def call(params, session_id=sid, *, caller=alice):
+        async def call(params, session_id=sid, *, caller=credential_user):
             response = await auth_client.post(
                 f"/v1/sessions/{session_id}/mcp",
                 headers={**headers, "X-Forwarded-Email": caller},
@@ -9672,14 +9686,18 @@ async def test_mcp_relay_tool_call_ask_approval_persists_checkpoint(
             assert result["resultType"] == "input_required", result
             elicitation_id = next(iter(result["inputRequests"]))
             pending = _pending_policy_ask_writes[elicitation_id]
-            assert pending.mcp_call_identity == (sid, "mcp__test__echo", alice, alice)
+            assert pending.mcp_call_identity == (sid, "mcp__test__echo", alice, credential_user)
             assert not executions
+            assert not actor_access_checks
             assert (store.get_conversation(sid).session_state or {}).get(_ASK_APPROVED_KEY) is None
 
             await _forward_user_input(store, sid, created_by=bob)
             assert store.get_conversation(sid).labels[_TURN_ACTOR_LABEL] == bob
+            if actor_access_revoked:
+                SqlAlchemyPermissionStore(db_uri).revoke(alice, sid)
             approval = await auth_client.post(
                 f"/v1/sessions/{sid}/events",
+                headers={"X-Forwarded-Email": credential_user},
                 json={
                     "type": "approval",
                     "data": {"elicitation_id": elicitation_id, "action": "accept"},
@@ -9692,6 +9710,18 @@ async def test_mcp_relay_tool_call_ask_approval_persists_checkpoint(
                 "requestState": result["requestState"],
                 "inputResponses": {elicitation_id: {"action": "accept"}},
             }
+            if actor_access_revoked:
+                refused = await call(retry)
+                assert "error" in refused, refused
+                assert refused["error"]["code"] == -32000, refused
+                assert not executions
+                assert _pending_policy_ask_writes.get(elicitation_id) is pending
+                assert (store.get_conversation(sid).session_state or {}).get(
+                    _ASK_APPROVED_KEY
+                ) is None
+                assert actor_access_checks == [(alice, sid, LEVEL_EDIT)]
+                assert len(evaluations) == 1
+                return
             for params, target in [
                 (retry, other_session["id"]),
                 ({**retry, "name": "mcp__test__different"}, sid),
@@ -9723,6 +9753,7 @@ async def test_mcp_relay_tool_call_ask_approval_persists_checkpoint(
             replay = await call(retry)
             assert replay["error"]["message"] == "Elicitation not found or already resolved"
             assert len(executions) == 1
+            assert actor_access_checks == [(alice, sid, LEVEL_EDIT)]
         finally:
             if elicitation_id is not None:
                 _pending_policy_ask_writes.pop(elicitation_id, None)
