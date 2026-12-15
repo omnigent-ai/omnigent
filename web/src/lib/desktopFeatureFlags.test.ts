@@ -105,6 +105,8 @@ describe("subscribeDesktopFeatureFlag", () => {
       { value: true, resolved: true },
     ]);
     expect(readings.at(-1)).toEqual({ value: true, resolved: true, source: "shell" });
+    // Both readers of the flag share one shell subscription.
+    expect(shell.subscribe).toHaveBeenCalledTimes(1);
   });
 
   it("shows nothing before the shell answers in resolved mode", async () => {
@@ -397,18 +399,6 @@ describe("readDesktopFeatureFlag", () => {
     });
     await vi.waitFor(() => expect(error).toHaveBeenCalled());
     error.mockRestore();
-  });
-
-  it("shares one shell subscription with the flag's other readers", async () => {
-    const shell = installShell({ names: [FLAG] });
-    const reading = read("resolved");
-    const state = collect(FLAG, false, "resolved");
-    await vi.waitFor(() => expect(shell.subscribe).toHaveBeenCalledTimes(1));
-    shell.send(FLAG, true);
-    expect(reading.readings.at(-1)).toEqual({ value: true, resolved: true, source: "shell" });
-    // The older state reader still hears only value and resolved.
-    expect(state.states.at(-1)).toEqual({ value: true, resolved: true });
-    expect(shell.subscribe).toHaveBeenCalledTimes(1);
   });
 });
 

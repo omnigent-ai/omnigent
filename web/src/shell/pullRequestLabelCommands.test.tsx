@@ -1,5 +1,5 @@
 // The label commands a PR offers ⌘K: Add Label rows from the user's recent labels in its
-// repository, sent as the Labels section sends a change, and Edit Labels…, which opens the
+// repository, sent as the Labels section sends a change, and Edit labels…, which opens the
 // section's picker with its filter focused.
 
 import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
@@ -66,8 +66,8 @@ describe("addRecentLabelCommands", () => {
       waiting: false,
     });
     expect(commands.map((command) => command.paletteLabel)).toEqual([
-      "Add Label: automerge",
-      "Add Label: Docs",
+      "Add label: automerge",
+      "Add label: Docs",
     ]);
     expect(commands[0]!.keywords).toEqual(
       expect.arrayContaining(["label", "add", "automerge", "Merge when green"]),
@@ -81,7 +81,7 @@ describe("addRecentLabelCommands", () => {
       applied: new Set(["automerge", "docs"]),
       waiting: false,
     });
-    expect(commands.map((command) => command.paletteLabel)).toEqual(["Add Label: bug"]);
+    expect(commands.map((command) => command.paletteLabel)).toEqual(["Add label: bug"]);
     expect(commands[0]!.id).toBe("add-label:bug");
   });
 
@@ -104,8 +104,8 @@ describe("addRecentLabelCommands", () => {
 
 describe("editLabelsPaletteLabel", () => {
   it("names the PR only where ⌘K lists more than one", () => {
-    expect(editLabelsPaletteLabel(null)).toBe("Edit Labels…");
-    expect(editLabelsPaletteLabel("#7 Build")).toBe("Edit Labels on #7 Build…");
+    expect(editLabelsPaletteLabel(null)).toBe("Edit labels…");
+    expect(editLabelsPaletteLabel("#7 Build")).toBe("Edit labels on #7 Build…");
   });
 });
 
@@ -207,14 +207,14 @@ describe("PullRequestLabelPaletteCommands", () => {
     const posts = stubFetch([]);
     const page = renderPage({ labels: [label("bug")] });
     // The PR has bug already, so only automerge is offered.
-    expect(paletteLabels()).toEqual(["Edit Labels…", "Add Label: automerge"]);
+    expect(paletteLabels()).toEqual(["Edit labels…", "Add label: automerge"]);
 
-    runCommand("Add Label: automerge");
+    runCommand("Add label: automerge");
     await waitFor(() => expect(posts).toHaveLength(1));
     expect(posts[0]!.body).toEqual({ pr_url: PR_URL, add: ["automerge"], remove: [] });
     expect(chips()).toEqual(["automerge: Adding…", "bug"]);
     // Sent, the label is no longer one to add.
-    expect(paletteLabels()).toEqual(["Edit Labels…"]);
+    expect(paletteLabels()).toEqual(["Edit labels…"]);
 
     await act(async () =>
       posts[0]!.respond(json({ object: "list", data: [label("automerge"), label("bug")] })),
@@ -222,15 +222,15 @@ describe("PullRequestLabelPaletteCommands", () => {
     // The panel's read now has it, as the answer patched it.
     page.rerender([label("automerge"), label("bug")]);
     await waitFor(() => expect(chips()).toEqual(["automerge", "bug"]));
-    expect(paletteLabels()).toEqual(["Edit Labels…"]);
+    expect(paletteLabels()).toEqual(["Edit labels…"]);
   });
 
-  it("opens the Labels picker with its filter focused from Edit Labels…", async () => {
+  it("opens the Labels picker with its filter focused from Edit labels…", async () => {
     stubFetch([label("bug"), label("ready")]);
     renderPage({ labels: [] });
     expect(screen.queryByPlaceholderText("Filter labels…")).toBeNull();
 
-    runCommand("Edit Labels…");
+    runCommand("Edit labels…");
     const filter = await screen.findByPlaceholderText("Filter labels…");
     await waitFor(() => expect(filter).toHaveFocus());
   });

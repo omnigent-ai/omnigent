@@ -270,6 +270,39 @@ describe("MarkdownComposer completion", () => {
     expect(harness.text()).toBe("email me@ex");
   });
 
+  it("lists GitHub's emoji for `:` and writes the pick as its `:name:`", () => {
+    const harness = mount("");
+    type("Hmm :thinkin");
+    expect(within(menu()!).getByRole("listbox")).toHaveAccessibleName("Emoji");
+    expect(options()[0]).toBe("🤔:thinking:");
+    key({ key: "Enter" });
+    expect(harness.text()).toBe("Hmm :thinking: ");
+    expect(menu()).toBeNull();
+    type("Hmm :zzzzqx");
+    expect(within(menu()!).getByText("No emoji match")).toBeInTheDocument();
+  });
+
+  it("reopens on Control+Space for the token at the caret, even one a blur or Escape closed", () => {
+    mount("");
+    type("Hmm :thinkin");
+    act(() => textarea().blur());
+    expect(menu()).toBeNull();
+    type("Hmm :thinkin");
+    expect(menu()).toBeNull();
+    expect(key({ key: " ", code: "Space", ctrlKey: true })).toBe(false);
+    expect(options()[0]).toBe("🤔:thinking:");
+
+    type("@oc");
+    key({ key: "Escape" });
+    expect(menu()).toBeNull();
+    key({ key: " ", code: "Space", ctrlKey: true });
+    expect(options()).toEqual(["@octocatOcto Cat"]);
+    // Where the caret ends no token, Control+Space stays the editor's.
+    type("plain text");
+    expect(key({ key: " ", code: "Space", ctrlKey: true })).toBe(true);
+    expect(menu()).toBeNull();
+  });
+
   it("closes on a caret move out of the token, on blur and on Preview", () => {
     mount("");
     type("@oc and more", 3);

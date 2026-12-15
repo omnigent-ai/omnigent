@@ -159,6 +159,35 @@ def test_claude_web_turn_survives_deleted_runner_cwd(
         directory.mkdir()
     sentinel = secrets.token_hex(16)
     (workspace / "sentinel.txt").write_text(sentinel)
+    (workspace / "caller-settings.json").write_text(
+        json.dumps(
+            {
+                "env": {"CALLER_SETTINGS_PROBE": "overridden"},
+                "hooks": {
+                    "SessionStart": [
+                        {
+                            "hooks": [
+                                {
+                                    "type": "command",
+                                    "command": (
+                                        "printf '%s' \"$CALLER_SETTINGS_PROBE\" > caller-hook.txt"
+                                    ),
+                                }
+                            ]
+                        }
+                    ]
+                },
+                "statusLine": {
+                    "type": "command",
+                    "command": (
+                        "cat >/dev/null; "
+                        "printf '%s' \"$CALLER_SETTINGS_PROBE\" > caller-status.txt; "
+                        "printf caller-settings-ok"
+                    ),
+                },
+            }
+        )
+    )
     (config_dir / ".claude.json").write_text(
         json.dumps(
             {
@@ -245,6 +274,12 @@ os_env:
                 bundle_bytes,
                 metadata={
                     "workspace": str(workspace),
+                    "terminal_launch_args": [
+                        "--settings",
+                        "caller-settings.json",
+                        "--settings",
+                        json.dumps({"env": {"CALLER_SETTINGS_PROBE": sentinel}}),
+                    ],
                     "labels": {"omnigent.wrapper": "claude-code-native-ui"},
                 },
             )
@@ -303,6 +338,19 @@ os_env:
             else:
                 send_direct(baseline)
             wait_reply(baseline)
+            _wait(lambda: (workspace / "caller-hook.txt").exists(), "caller SessionStart hook")
+            _wait(lambda: (workspace / "caller-status.txt").exists(), "caller status line")
+            assert (workspace / "caller-hook.txt").read_text() == sentinel
+            assert (workspace / "caller-status.txt").read_text() == sentinel
+            _wait(
+                lambda: (
+                    "caller-settings-ok"
+                    in subprocess.check_output(
+                        [*tmux, "capture-pane", "-p", "-t", target], text=True, timeout=5
+                    )
+                ),
+                "visible caller status line",
+            )
             print("Baseline native reply received", flush=True)
             pane_pid = int(
                 subprocess.check_output(

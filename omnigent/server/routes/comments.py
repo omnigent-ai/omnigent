@@ -17,6 +17,7 @@ from omnigent.db.enum_codecs import COMMENT_STATUS
 from omnigent.entities import Comment
 from omnigent.entities.comment import PullRequestCommentAnchor
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ, AuthProvider
 from omnigent.server.routes._auth_helpers import (
     attribution_user,
@@ -24,6 +25,7 @@ from omnigent.server.routes._auth_helpers import (
     require_access,
 )
 from omnigent.server.routes._errors import session_not_found
+from omnigent.server.scheduled import session_triggers
 from omnigent.stores import ConversationStore
 from omnigent.stores.comment_store import (
     MAX_COMMENT_PAGE_SIZE,
@@ -246,7 +248,10 @@ def create_comments_router(
         """
         user_id = get_user_id(request, auth_provider)
         await _require_session_access(user_id, session_id, LEVEL_EDIT)
-        comment = store.add(
+        # Store writes run in a worker thread so a slow database doesn't stall the
+        # event loop. Joined: a cancelled request still waits for its write to land.
+        comment = await to_thread_joined(
+            store.add,
             conversation_id=session_id,
             path=body.path,
             body=body.body,
@@ -261,6 +266,7 @@ def create_comments_router(
             # client's Edit/Delete affordances key off ``created_by is None``.
             created_by=attribution_user(user_id),
         )
+        session_triggers.notify("comment.created", session_id, occurrence=comment.id)
         return asdict(comment)
 
     @router.get("/sessions/{session_id}/comments")
@@ -299,7 +305,7 @@ def create_comments_router(
                 comments=[c for c in comments if path is None or c.path == path],
                 next_cursor=next_cursor,
             )
-        comments = store.list_for_conversation(session_id, path=path)
+        comments = await asyncio.to_thread(store.list_for_conversation, session_id, path=path)
         return [asdict(c) for c in comments if c.anchor_metadata is None]
 
     @router.patch("/sessions/{session_id}/comments/{comment_id}")
@@ -340,13 +346,15 @@ def create_comments_router(
         # an unknown status out of the store, where the enum codec would raise
         # into an opaque 500; the column is a closed enum (draft/addressed).
         if body.status is not None and body.status not in COMMENT_STATUS:
-            if store.get(comment_id, session_id) is None:
+            if await asyncio.to_thread(store.get, comment_id, session_id) is None:
                 raise OmnigentError("Comment not found", code=ErrorCode.NOT_FOUND)
             raise OmnigentError(
                 f"invalid status {body.status!r}; must be one of {sorted(COMMENT_STATUS)}",
                 code=ErrorCode.INVALID_INPUT,
             )
-        comment = store.update_comment(comment_id, session_id, status=body.status, body=body.body)
+        comment = await to_thread_joined(
+            store.update_comment, comment_id, session_id, status=body.status, body=body.body
+        )
         if comment is None:
             raise OmnigentError("Comment not found", code=ErrorCode.NOT_FOUND)
         return asdict(comment)
@@ -375,7 +383,7 @@ def create_comments_router(
         await _require_session_access(user_id, session_id, LEVEL_EDIT)
         if permission_store is not None:
             await _require_comment_author(user_id, comment_id, session_id)
-        deleted = store.delete(comment_id, session_id)
+        deleted = await to_thread_joined(store.delete, comment_id, session_id)
         if deleted is None:
             raise OmnigentError("Comment not found", code=ErrorCode.NOT_FOUND)
         return {"deleted": True}

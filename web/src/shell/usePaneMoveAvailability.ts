@@ -1,4 +1,4 @@
-// Move Pane…'s availability for a host's ⌘K, kept current: measured with the panes' size rule as
+// Move pane…'s availability for a host's ⌘K, kept current: measured with the panes' size rule as
 // the split, its maximized pane or the panes' size change, and as their terminals fit, so a split
 // with no room to move a pane lists the command greyed with why, as the drag offers no spot there.
 

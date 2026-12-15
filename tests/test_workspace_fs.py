@@ -73,6 +73,79 @@ def test_list_dir_returns_entries(tmp_path: Path) -> None:
     assert by_path["sub"]["type"] == "directory"
 
 
+@pytest.mark.parametrize("path", ["", "nested"])
+@pytest.mark.parametrize(
+    ("after_name", "start", "limit"),
+    [
+        (None, 0, 5),
+        (None, 0, 0),
+        ("before-first", 0, 5),
+        ("entry-0049.txt", 50, 5),
+        ("entry-0049.txt.missing", 50, 5),
+        ("entry-0096.txt", 97, 5),
+        ("entry-0099.txt", 100, 5),
+        ("past-the-end", 100, 5),
+    ],
+)
+def test_list_directory_stats_only_the_page_and_one_lookahead(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+    after_name: str | None,
+    start: int,
+    limit: int,
+) -> None:
+    directory = tmp_path / path
+    directory.mkdir(exist_ok=True)
+    names = [f"entry-{index:04d}.txt" for index in range(100)]
+    for name in names:
+        (directory / name).touch()
+    reader = WorkspaceReader(tmp_path)
+    original_stat = Path.stat
+    statted: list[str] = []
+
+    def counted_stat(entry: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+        if entry.parent == directory:
+            statted.append(entry.name)
+        return original_stat(entry, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(Path, "stat", counted_stat)
+    after = os.path.join(path, after_name) if after_name else None
+
+    page = reader.list_directory(path, limit=limit, after=after)
+
+    expected = [os.path.join(path, name) for name in names[start : start + limit]]
+    assert [entry["path"] for entry in page.data] == expected
+    assert page.first_id == (expected[0] if expected else None)
+    assert page.last_id == (expected[-1] if expected else None)
+    assert page.has_more is (start + limit < len(names))
+    assert statted == names[start : start + limit + 1]
+
+
+def test_list_directory_reads_past_entries_without_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name in ("a.txt", "b.txt", "c.txt", "d.txt", "e.txt"):
+        (tmp_path / name).touch()
+    reader = WorkspaceReader(tmp_path)
+    original_stat = Path.stat
+
+    def unreadable_stat(entry: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+        if entry.parent == tmp_path and entry.name in {"b.txt", "e.txt"}:
+            raise PermissionError(entry)
+        return original_stat(entry, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(Path, "stat", unreadable_stat)
+
+    first = reader.list_directory("", limit=2, after=None)
+    last = reader.list_directory("", limit=2, after=first.last_id)
+
+    assert [entry["name"] for entry in first.data] == ["a.txt", "c.txt"]
+    assert first.has_more is True
+    assert [entry["name"] for entry in last.data] == ["d.txt"]
+    assert last.has_more is False
+
+
 def test_read_text_file_returns_utf8_content(tmp_path: Path) -> None:
     """Reading a text file returns its UTF-8 content inline.
 
