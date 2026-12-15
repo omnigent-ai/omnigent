@@ -2036,6 +2036,7 @@ def _pane_before_typing(
     *,
     unreadable: str = _UNREADABLE_BEFORE_TYPING,
     interaction: bool = False,
+    pasted: str = "",
 ) -> str:
     """
     Capture agy's pane for a decision to type into it.
@@ -2046,6 +2047,7 @@ def _pane_before_typing(
     :param unreadable: Error when the capture fails, saying what was already typed,
         e.g. :data:`_UNREADABLE_AFTER_SUBMIT` once a submit key went out.
     :param interaction: Only an explicit interaction verdict can target a menu.
+    :param pasted: First line of the message Omnigent pasted, see :func:`_agy_prompt_row_at`.
     :returns: The pane text, which does not show agy's trust menu.
     :raises RuntimeError: When the capture fails, since keys sent blind could answer the
         trust menu, or when the menu is up.
@@ -2054,7 +2056,7 @@ def _pane_before_typing(
     if pane is None:
         raise RuntimeError(unreadable)
     _raise_if_agy_trust_prompt(bridge_dir, socket_path, tmux_target, pane)
-    if not interaction and not _agy_composer_ready(pane):
+    if not interaction and not _agy_composer_ready(pane, pasted=pasted):
         raise RuntimeError(
             "agy's input box is not showing, so delivery stopped; "
             f"pane_tail:\n{_format_pane_debug_tail(pane)}"
@@ -2200,7 +2202,7 @@ def _format_pane_debug_tail(pane: str) -> str:
     return _redact_pane_secrets(tail) or "<empty pane>"
 
 
-def _agy_input_region(pane: str) -> str:
+def _agy_input_region(pane: str, *, pasted: str = "") -> str:
     """
     Return agy's live bottom composer region, excluding transcript history.
 
@@ -2211,8 +2213,9 @@ def _agy_input_region(pane: str) -> str:
     up looking for the active prompt box (> ...), properly skipping any background
     task or subagent status widgets below it. Only the box's rows from the prompt
     row down count, so a queued message agy shows above the prompt is not the draft.
+    *pasted* is the first line Omnigent pasted, see :func:`_agy_prompt_row_at`.
     """
-    box_rows = _agy_input_box_rows(pane)
+    box_rows = _agy_input_box_rows(pane, pasted=pasted)
     if box_rows is not None:
         return box_rows
     lines = pane.splitlines()
@@ -2224,32 +2227,71 @@ def _agy_input_region(pane: str) -> str:
     return "\n".join(lines[-8:])
 
 
-def _agy_input_box_marker_row(line: str) -> bool:
-    """Return whether *line* is agy's prompt row, a paste placeholder, or a draft's scroll row.
-
-    A numbered ``> 1. Yes`` row is a menu's cursor, not the prompt.
+def _agy_prompt_row_at(
+    rows: list[str], index: int, *, pasted: str = "", opens_box: bool = False
+) -> bool:
     """
-    stripped = line.strip()
+    Return whether ``rows[index]`` is agy's ``>`` prompt row.
+
+    A numbered ``> 1. Yes`` row is a menu's cursor, unless no menu key hints are drawn
+    from it down and it opens agy's ruled box or shows the first line Omnigent pasted,
+    as a message such as ``1. run the tests`` does.
+
+    :param rows: Screen rows.
+    :param index: Row to check.
+    :param pasted: First line of the message Omnigent pasted, or ``""`` before a paste.
+    :param opens_box: Whether the row is the first one inside agy's ruled box.
+    :returns: Whether the row is agy's prompt row.
+    """
+    stripped = rows[index].strip()
+    if _AGY_UNFRAMED_PROMPT_RE.match(stripped):
+        return True
+    if not _AGY_MENU_CURSOR_RE.match(stripped) or any(
+        hint in row for row in rows[index:] for hint in _AGY_MENU_KEY_HINTS
+    ):
+        return False
+    shown = _collapse_ws(stripped[1:])
+    return opens_box or (bool(pasted) and _collapse_ws(pasted).startswith(shown))
+
+
+def _agy_input_box_marker_at(
+    rows: list[str], index: int, *, pasted: str = "", opens_box: bool = False
+) -> bool:
+    """Return whether ``rows[index]`` is agy's prompt row, a paste placeholder or a scroll row."""
+    line = rows[index]
     return bool(
-        _AGY_UNFRAMED_PROMPT_RE.match(stripped)
+        _agy_prompt_row_at(rows, index, pasted=pasted, opens_box=opens_box)
         or _AGY_PASTE_PLACEHOLDER_RE.search(line)
-        or _AGY_SCROLL_INDICATOR_RE.match(stripped)
+        or _AGY_SCROLL_INDICATOR_RE.match(line.strip())
     )
 
 
-def _agy_prompt_box_bounds(lines: list[str]) -> tuple[int, int] | None:
-    """Return the indexes of the rules around the bottom-most box holding agy's ``>`` prompt.
+def _agy_prompt_box(lines: list[str], *, pasted: str = "") -> tuple[int, int, int] | None:
+    """
+    Find the bottom-most ruled box holding agy's ``>`` prompt.
 
     A tall draft can scroll the prompt row away, leaving its ``↑ 3 more lines`` row.
-    ``None`` means no composer is structurally visible (agy still booting, or a
-    layout this detector does not know).
+
+    :param lines: Screen rows.
+    :param pasted: First line of the message Omnigent pasted, or ``""`` before a paste.
+    :returns: The indexes of the top rule, the bottom rule and the box's first prompt,
+        placeholder or scroll row, or ``None`` when no composer is structurally visible
+        (agy still booting, or a layout this detector does not know).
     """
     separator_indexes = [index for index, line in enumerate(lines) if _agy_separator_line(line)]
     for index in range(len(separator_indexes) - 2, -1, -1):
         top, bottom = separator_indexes[index], separator_indexes[index + 1]
-        if any(_agy_input_box_marker_row(line) for line in lines[top + 1 : bottom]):
-            return top, bottom
+        filled = [row for row in range(top + 1, bottom) if lines[row].strip()]
+        for row in filled:
+            if _agy_input_box_marker_at(lines, row, pasted=pasted, opens_box=row == filled[0]):
+                return top, bottom, row
     return None
+
+
+def _agy_prompt_box_bounds(lines: list[str], *, pasted: str = "") -> tuple[int, int] | None:
+    """Return the indexes of the rules around the bottom-most box holding agy's ``>`` prompt."""
+    box = _agy_prompt_box(lines, pasted=pasted)
+    return None if box is None else (box[0], box[1])
 
 
 def _agy_footer_rows(lines: list[str], box: tuple[int, int] | None) -> list[str]:
@@ -2289,18 +2331,19 @@ def _agy_turn_running(pane: str) -> bool:
     return any(_AGY_ACTIVITY_ROW_RE.match(row) for row in [*above, *footer])
 
 
-def _agy_composer_ready(pane: str) -> bool:
+def _agy_composer_ready(pane: str, *, pasted: str = "") -> bool:
     """Return whether agy's composer is mounted and can take a paste, idle or mid-turn.
 
     Accepts a structurally visible prompt box, so a footer replaced by a status line
     does not stall delivery, or the idle footer in agy's footer rows. A running footer
     counts only under an unframed ``>`` prompt row, never under a menu such as a tool
     approval. agy's trust menu is never ready, even when it is boxed like a composer.
+    *pasted* is the first line Omnigent pasted, see :func:`_agy_prompt_row_at`.
     """
     if _agy_trust_prompt_shown(pane):
         return False
     lines = pane.splitlines()
-    box = _agy_prompt_box_bounds(lines)
+    box = _agy_prompt_box_bounds(lines, pasted=pasted)
     # A boxed approval also has a '>' cursor. Check the menu and any rows below
     # an old composer, leaving quoted choices in the transcript alone.
     bottom = lines[box[0] + 1 :] if box else lines[-_AGY_MENU_ROWS:]
@@ -2315,28 +2358,28 @@ def _agy_composer_ready(pane: str) -> bool:
         return True
     for index in range(len(rows) - 1, len(rows) - 1 - len(footer), -1):
         if any(marker in rows[index] for marker in _AGY_RUNNING_FOOTER_MARKERS):
-            return index > 0 and _AGY_UNFRAMED_PROMPT_RE.match(rows[index - 1]) is not None
+            return index > 0 and _agy_prompt_row_at(rows, index - 1, pasted=pasted)
     return False
 
 
-def _agy_input_box_showing(pane: str) -> bool:
+def _agy_input_box_showing(pane: str, *, pasted: str = "") -> bool:
     """Return whether agy's input box is on screen to type into, with no menu under it.
 
     A menu drawn under the box would take a submit key as its highlighted choice. Rows
     above the box are not read, since agy echoes earlier prompts there as ``> …`` rows.
+    *pasted* is the first line Omnigent pasted, see :func:`_agy_prompt_row_at`.
     """
-    if not _agy_composer_ready(pane) or _agy_input_box_rows(pane) is None:
+    if (
+        not _agy_composer_ready(pane, pasted=pasted)
+        or _agy_input_box_rows(pane, pasted=pasted) is None
+    ):
         return False
     lines = pane.splitlines()
-    bounds = _agy_prompt_box_bounds(lines)
+    bounds = _agy_prompt_box_bounds(lines, pasted=pasted)
     if bounds is not None:
         below = lines[bounds[1] + 1 :]
     else:
-        prompt_rows = [
-            index
-            for index, line in enumerate(lines)
-            if _AGY_UNFRAMED_PROMPT_RE.match(line.strip())
-        ]
+        prompt_rows = _agy_unframed_prompt_rows(lines, pasted=pasted)
         below = lines[prompt_rows[-1] + 1 :]
     return not any(
         _AGY_MENU_CURSOR_RE.match(row.strip()) or any(hint in row for hint in _AGY_MENU_KEY_HINTS)
@@ -2383,15 +2426,17 @@ def _draft_in_input_region(
     needle: str,
     baseline_region: str,
     extra_needles: tuple[str, ...] = (),
+    *,
+    pasted: str = "",
 ) -> bool:
     """
     Return whether the pasted draft is still visible in agy's composer.
 
     The baseline region prevents matching the empty prompt or stale text that was
     already present before this paste. Candidate lines are normalized by removing
-    agy's leading ``>`` prompt glyph.
+    agy's leading ``>`` prompt glyph. *pasted* is the first line Omnigent pasted.
     """
-    region = _agy_input_region(pane)
+    region = _agy_input_region(pane, pasted=pasted)
     if region == baseline_region:
         return False
     candidates = _agy_draft_candidate_lines(region)
@@ -2586,6 +2631,7 @@ def _draft_left_composer(
     needle: str,
     baseline_region: str,
     extra_needles: tuple[str, ...],
+    pasted: str,
     timeout_s: float,
 ) -> bool:
     """Poll until the submitted draft is gone from agy's composer, up to *timeout_s*."""
@@ -2593,7 +2639,7 @@ def _draft_left_composer(
     while time.monotonic() < deadline:
         pane = _capture_pane(socket_path, tmux_target)
         if pane and not _draft_in_input_region(
-            pane, needle, baseline_region, extra_needles=extra_needles
+            pane, needle, baseline_region, extra_needles=extra_needles, pasted=pasted
         ):
             return True
         time.sleep(_TMUX_POLL_INTERVAL_S)
@@ -2617,7 +2663,13 @@ def _type_first_submit_key(bridge_dir: Path, socket_path: str, tmux_target: str,
 
 
 def _pane_for_submit_key(
-    bridge_dir: Path, socket_path: str, tmux_target: str, *, unreadable: str, no_input_box: str
+    bridge_dir: Path,
+    socket_path: str,
+    tmux_target: str,
+    *,
+    unreadable: str,
+    no_input_box: str,
+    pasted: str = "",
 ) -> str:
     """
     Capture agy's pane for a submit key, which a menu shown instead of the input box would take.
@@ -2628,12 +2680,15 @@ def _pane_for_submit_key(
     :param unreadable: Error when the capture fails, e.g. :data:`_UNREADABLE_AFTER_PASTE`.
     :param no_input_box: Error when agy's input box is not on screen,
         e.g. :data:`_NO_INPUT_BOX_AFTER_PASTE`.
+    :param pasted: First line of the message Omnigent pasted, see :func:`_agy_prompt_row_at`.
     :returns: The pane text, which shows agy's input box.
     :raises RuntimeError: When the capture fails, or agy shows its trust menu or another
         screen without its input box, such as a tool-approval menu.
     """
-    pane = _pane_before_typing(bridge_dir, socket_path, tmux_target, unreadable=unreadable)
-    if not _agy_input_box_showing(pane):
+    pane = _pane_before_typing(
+        bridge_dir, socket_path, tmux_target, unreadable=unreadable, pasted=pasted
+    )
+    if not _agy_input_box_showing(pane, pasted=pasted):
         raise RuntimeError(f"{no_input_box}; pane_tail:\n{_format_pane_debug_tail(pane)}")
     return pane
 
@@ -2647,6 +2702,7 @@ def _submit_and_verify(
     baseline_region: str = "",
     draft_seen: bool = False,
     extra_needles: tuple[str, ...] = (),
+    pasted: str = "",
 ) -> None:
     """
     Submit the pasted draft (Enter idle, Alt+M mid-turn), verifying by composer state.
@@ -2676,6 +2732,7 @@ def _submit_and_verify(
     :param bridge_dir: Native Antigravity bridge directory.
     :param socket_path: tmux server socket path.
     :param tmux_target: tmux pane target.
+    :param pasted: First line of the pasted message, see :func:`_agy_prompt_row_at`.
     :returns: None.
     :raises AgyMessageNotSentError: When delivery stops before the first submit key.
     :raises RuntimeError: When agy's trust menu or another screen without its input box
@@ -2696,17 +2753,24 @@ def _submit_and_verify(
             tmux_target,
             unreadable=_UNREADABLE_AFTER_PASTE,
             no_input_box=_NO_INPUT_BOX_AFTER_PASTE,
+            pasted=pasted,
         )
         running = _agy_turn_running(pane)
-        if not running and not draft_seen:
+        shown = _draft_in_input_region(
+            pane, needle, baseline_region, extra_needles=extra_needles, pasted=pasted
+        )
+        if draft_seen and not shown:
+            # The draft went without a key from Omnigent; something else on screen has the box.
+            raise _AgyMessageMaybeSentError(
+                "the pasted message left agy's input box before Omnigent sent it; "
+                "check the Terminal before resending"
+            )
+        if not running and not shown:
             # A steer's paste never showed and the turn has ended; Enter needs the draft on screen.
-            if not _draft_in_input_region(
-                pane, needle, baseline_region, extra_needles=extra_needles
-            ):
-                raise RuntimeError(
-                    "agy never showed the pasted message in its input box, so it was not sent; "
-                    "check the Terminal, clear agy's input box, then resend"
-                )
+            raise RuntimeError(
+                "agy never showed the pasted message in its input box, so it was not sent; "
+                "check the Terminal, clear agy's input box, then resend"
+            )
     # Mid-turn steer: send the draft into the running turn with Alt+M (see the docstring).
     if running:
         _type_first_submit_key(bridge_dir, socket_path, tmux_target, _AGY_STEER_KEY)
@@ -2716,6 +2780,7 @@ def _submit_and_verify(
             needle=needle,
             baseline_region=baseline_region,
             extra_needles=extra_needles,
+            pasted=pasted,
             timeout_s=_STEER_VERIFY_TIMEOUT_S,
         ):
             return
@@ -2726,8 +2791,11 @@ def _submit_and_verify(
             tmux_target,
             unreadable=_UNREADABLE_AFTER_SUBMIT,
             no_input_box=_NO_INPUT_BOX_AFTER_SUBMIT,
+            pasted=pasted,
         )
-        if _draft_in_input_region(pane, needle, baseline_region, extra_needles=extra_needles):
+        if _draft_in_input_region(
+            pane, needle, baseline_region, extra_needles=extra_needles, pasted=pasted
+        ):
             _type_into_agy(bridge_dir, socket_path, "send-keys", "-t", tmux_target, "Enter")
         return
     # Only a screen read after the latest Enter shows what agy did with it.
@@ -2751,9 +2819,10 @@ def _submit_and_verify(
                 tmux_target,
                 unreadable=_UNREADABLE_AFTER_SUBMIT,
                 no_input_box=_NO_INPUT_BOX_AFTER_SUBMIT,
+                pasted=pasted,
             )
             if not _draft_in_input_region(
-                pane, needle, baseline_region, extra_needles=extra_needles
+                pane, needle, baseline_region, extra_needles=extra_needles, pasted=pasted
             ):
                 return  # agy took the earlier Enter just after the last look
             _type_into_agy(bridge_dir, socket_path, "send-keys", "-t", tmux_target, "Enter")
@@ -2771,7 +2840,7 @@ def _submit_and_verify(
             if pane:
                 seen_after_enter = pane
                 if not _draft_in_input_region(
-                    pane, needle, baseline_region, extra_needles=extra_needles
+                    pane, needle, baseline_region, extra_needles=extra_needles, pasted=pasted
                 ):
                     return
             time.sleep(_TMUX_POLL_INTERVAL_S)
@@ -2822,6 +2891,8 @@ class _PastedDraft:
     baseline_region: str
     draft_seen: bool
     extra_needles: tuple[str, ...]
+    # The message's first line, which agy's prompt row shows, e.g. ``1. run the tests``.
+    pasted: str
 
 
 def _paste_and_submit(
@@ -2860,10 +2931,18 @@ def _paste_and_submit(
         baseline_region=draft.baseline_region,
         draft_seen=draft.draft_seen,
         extra_needles=draft.extra_needles,
+        pasted=draft.pasted,
     )
 
 
-def _agy_input_box_rows(pane: str) -> str | None:
+def _agy_unframed_prompt_rows(lines: list[str], *, pasted: str = "") -> list[int]:
+    """Return the indexes of agy's ``>`` prompt rows on a screen drawn without rules."""
+    return [
+        index for index in range(len(lines)) if _agy_prompt_row_at(lines, index, pasted=pasted)
+    ]
+
+
+def _agy_input_box_rows(pane: str, *, pasted: str = "") -> str | None:
     """
     Return the rows of agy's input box that can hold a draft: its prompt row and below.
 
@@ -2871,19 +2950,14 @@ def _agy_input_box_rows(pane: str) -> str | None:
     so status rows agy draws above the prompt, such as a queued message, are left out.
 
     :param pane: Pane text.
+    :param pasted: First line of the message Omnigent pasted, see :func:`_agy_prompt_row_at`.
     :returns: The box rows, or ``None`` when no prompt row is visible.
     """
     lines = pane.splitlines()
-    bounds = _agy_prompt_box_bounds(lines)
-    if bounds is not None:
-        box = lines[bounds[0] + 1 : bounds[1]]
-        first = next(
-            (index for index, line in enumerate(box) if _agy_input_box_marker_row(line)), 0
-        )
-        return "\n".join(box[first:])
-    prompt_rows = [
-        index for index, line in enumerate(lines) if _AGY_UNFRAMED_PROMPT_RE.match(line.strip())
-    ]
+    box = _agy_prompt_box(lines, pasted=pasted)
+    if box is not None:
+        return "\n".join(lines[box[2] : box[1]])
+    prompt_rows = _agy_unframed_prompt_rows(lines, pasted=pasted)
     if not prompt_rows:
         return None
     footer_markers = (_AGY_IDLE_MARKER, *_AGY_RUNNING_FOOTER_MARKERS)
@@ -3048,6 +3122,7 @@ def _paste_draft(
     needles = _submit_needles(content)
     needle = needles[0] if needles else ""
     extra_needles = tuple(needles[1:]) if len(needles) > 1 else ()
+    pasted = content.replace("\r\n", "\n").replace("\r", "\n").split("\n", 1)[0]
     # A mid-turn steer (agy already running a turn) is delivered best-effort: agy
     # may not surface the draft in the composer the same way an idle turn does,
     # so a non-render is NOT a swallowed message here.
@@ -3062,7 +3137,7 @@ def _paste_draft(
         commit_pane = _capture_pane(socket_path, tmux_target)
         last_commit_pane = commit_pane or last_commit_pane
         if commit_pane is not None and _draft_in_input_region(
-            commit_pane, needle, baseline_region, extra_needles=extra_needles
+            commit_pane, needle, baseline_region, extra_needles=extra_needles, pasted=pasted
         ):
             draft_seen = True
             break
@@ -3079,7 +3154,7 @@ def _paste_draft(
             f"pane_tail:\n{_format_pane_debug_tail(last_commit_pane)}"
         )
     time.sleep(_PASTE_SETTLE_S)
-    return _PastedDraft(needle, baseline_region, draft_seen, extra_needles)
+    return _PastedDraft(needle, baseline_region, draft_seen, extra_needles, pasted)
 
 
 def inject_user_message_via_tui(
