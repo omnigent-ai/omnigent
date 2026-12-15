@@ -1668,6 +1668,28 @@ def test_agy_activity_row_in_the_input_box_is_not_an_earlier_draft(
     assert agy_pane.typed[-1][-1] == key
 
 
+def test_message_agy_queues_as_a_chip_above_the_prompt_was_taken(
+    tmp_path: Path, agy_pane: _FakeAgyPane, _fast_tmux_timeouts: None
+) -> None:
+    """A status line hides the running footer; agy shows the queued message above the prompt."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    rule = "─" * 60
+    content = "do the thing please and report back when done"
+    agy_pane.screen = f"{rule}\n>\n{rule}\n  Hindsight"
+    agy_pane.reactions = {
+        "paste-buffer": f"{rule}\n> {content}\n{rule}\n  Hindsight",
+        "Enter": (
+            f"{rule}\n▸ do the thing please and report back\n"
+            f"  when done (alt+m to send immediately)\n>\n{rule}\n  Hindsight"
+        ),
+    }
+
+    inject_user_message_via_tui(bridge_dir, content=content, timeout_s=0.5)
+
+    assert [typed[-1] for typed in agy_pane.typed if "send-keys" in typed] == ["Enter"]
+
+
 @pytest.mark.parametrize(
     ("draft", "secrets"),
     [
