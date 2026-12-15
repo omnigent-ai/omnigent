@@ -155,6 +155,24 @@ def _is_recoverable_sse_transport_error(exc: BaseException) -> bool:
     return False
 
 
+def _transient_stream_open_status(exc: BaseException) -> int | None:
+    """Return the HTTP status when *exc* is a transient stream-open rejection.
+
+    A gateway 5xx during a deploy, or a 429 from the limiter, on
+    ``GET /v1/sessions/{id}/stream`` reaches ``_stream_pump`` as an
+    :class:`OmnigentError` with a status code. The pump reopens with
+    backoff either way, so each failed reopen should cost one quiet line,
+    not a traceback painted over the REPL.
+
+    :param exc: The exception caught by ``_stream_pump``.
+    :returns: The status code (429 or 5xx), else ``None``.
+    """
+    status = exc.status_code if isinstance(exc, OmnigentError) else None
+    if status is not None and (status == 429 or status >= 500):
+        return status
+    return None
+
+
 class _SessionSnapshot(Protocol):
     """
     Minimal snapshot shape returned by ``client.sessions``.
@@ -2422,6 +2440,9 @@ class _SessionsChatReplAdapter:
                 if _is_recoverable_sse_transport_error(exc):
                     _log.info("SSE transport interrupted, reconnecting")
                     _log.debug("recoverable SSE disconnect", exc_info=exc)
+                elif (status := _transient_stream_open_status(exc)) is not None:
+                    _log.info("SSE stream open got HTTP %d, reconnecting", status)
+                    _log.debug("transient SSE stream open failure", exc_info=exc)
                 else:
                     _log.warning("SSE stream error, reconnecting", exc_info=exc)
                 if self._runner_recover is not None:
