@@ -272,6 +272,7 @@ export function classifyAndRemapComments(
   return { open, addressed };
 }
 
+export const PROJECT_COMMENT_LINK_MAX_PAGES = 10;
 /** Floor (px) always reserved for the file-path label, so even a 1-char name
  * keeps a little breathing room before the toolbar collapses. */
 const TOOLBAR_MIN_TITLE_PX = 48;
@@ -640,6 +641,7 @@ function FileViewerBody({
       ? navigableFiles[currentNavIdx + 1]
       : null;
   const commentsQuery = useComments(conversationId, path);
+  const projectPaging = commentsQuery.projectPaging;
   const sessionCommentsQuery = useComments(conversationId);
   const addComment = useAddComment(conversationId);
   const updateComment = useUpdateComment(conversationId);
@@ -676,6 +678,13 @@ function FileViewerBody({
   ]);
   const commentsInitializedRef = useRef(false);
   const linkedCommentAppliedRef = useRef(false);
+  const [linkedCommentStatus, setLinkedCommentStatus] = useState<string | null>(null);
+  useEffect(() => {
+    if (!projectDocument) return;
+    initialCommentIdRef.current = linkedCommentId ?? null;
+    linkedCommentAppliedRef.current = false;
+    setLinkedCommentStatus(null);
+  }, [projectDocument, linkedCommentId, project?.commentActivation]);
   const viewModeInitializedRef = useRef(false);
   const prevOpenRef = useRef(open);
   const [activeSelection, setActiveSelection] = useState<ActiveSelection | null>(null);
@@ -700,6 +709,20 @@ function FileViewerBody({
   const pendingBodyRef = useRef("");
   const selectionRef = useRef(activeSelection);
   selectionRef.current = activeSelection;
+  const pendingCommentEdits = useRef(new Set<string>());
+  useLayoutEffect(() => {
+    const reader = project?.pendingComment;
+    if (!reader) return;
+    const fileId = project?.file.id;
+    reader.current = (targetFileId) =>
+      Boolean(
+        pendingCommentEdits.current.size ||
+        (targetFileId !== fileId && pendingBodyRef.current.trim()),
+      );
+    return () => {
+      reader.current = null;
+    };
+  }, [project?.pendingComment, project?.file.id]);
   const [isEditorDirty, setIsEditorDirty] = useState(false);
   // Acceptance clears this synchronously before entering another navigation guard.
   const isEditorDirtyRef = useRef(false);
@@ -1217,15 +1240,33 @@ function FileViewerBody({
     [filePosition, openComments, project],
   );
 
-  // Apply the linked comment (from ?comment= URL param) once per lifecycle.
+  // Apply the linked comment from the URL once per explicit activation.
   // Waits for fileQuery.data so classifyAndRemapComments has run with real content,
   // ensuring activeSelection uses remapped indices that match open comments.
   useEffect(() => {
     if (linkedCommentAppliedRef.current) return;
+    if (project && (projectReadDenied || readRecoveryPending)) return;
     const commentId = initialCommentIdRef.current;
-    if (!commentId || fileQuery.data === undefined) return;
-    const comment = openComments.find((c) => c.id === commentId);
-    if (!comment) return;
+    if (!commentId || (fileQuery.data === undefined && !(project && projectFallback))) return;
+    let comment = (project ? [...openComments, ...addressedComments] : openComments).find(
+      (c) => c.id === commentId,
+    );
+    if (!comment && project && unanchoredIds.has(commentId))
+      comment = allComments.find((candidate) => candidate.id === commentId);
+    if (!comment) {
+      if (!project || !open || !projectPaging) return;
+      setLinkedCommentStatus("Finding linked comment…");
+      if (projectPaging.loading) return;
+      if (
+        projectPaging.error ||
+        !projectPaging.hasMore ||
+        projectPaging.pageCount >= PROJECT_COMMENT_LINK_MAX_PAGES
+      )
+        setLinkedCommentStatus("Linked comment could not be resolved.");
+      else projectPaging.load();
+      return;
+    }
+    setLinkedCommentStatus(null);
     linkedCommentAppliedRef.current = true;
     commentsInitializedRef.current = true;
     setCommentsOpen(true);
@@ -1235,7 +1276,24 @@ function FileViewerBody({
       anchor_content: comment.anchor_content ?? "",
       comment_id: comment.id,
     });
-  }, [openComments]); // eslint-disable-line react-hooks/exhaustive-deps
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    fileQuery.data,
+    projectFallback,
+    projectReadDenied,
+    readRecoveryPending,
+    openComments,
+    addressedComments,
+    allComments,
+    unanchoredIds,
+    linkedCommentId,
+    project?.commentActivation,
+    open,
+    projectPaging?.loading,
+    projectPaging?.error,
+    projectPaging?.hasMore,
+    projectPaging?.pageCount,
+  ]);
 
   // Find-in-file state lifted here so the toolbar button can open it.
   const [searchOpen, setSearchOpen] = useState(false);
@@ -1319,12 +1377,13 @@ function FileViewerBody({
     source: boolean | undefined;
     noPreview: boolean;
   }>({ conversationId, path, source: undefined, noPreview: false });
-  // Large Markdown has no rich editor, so its Preview/Edit choice lasts only for
-  // this file visit; persisting it would change how every small file opens.
-  const [largeMarkdownMode, setLargeMarkdownMode] = useState<{
+  // A Markdown file always opens in its default view, so a Preview/Edit/Source
+  // choice lasts only for this file visit; persisting it would change how every
+  // later Markdown file opens.
+  const [markdownMode, setMarkdownMode] = useState<{
     conversationId: string;
     path: string;
-    mode: "preview" | "source";
+    mode: PreviewableViewMode;
   } | null>(null);
   // Choose once per file visit so an autosave crossing the limit cannot
   // replace the editor while it contains newer unsaved edits.
@@ -1350,7 +1409,7 @@ function FileViewerBody({
     });
     // Reset the per-visit Preview/Edit choice when the file changes.
     if (markdownRouting.conversationId !== conversationId || markdownRouting.path !== path) {
-      setLargeMarkdownMode(null);
+      setMarkdownMode(null);
     }
   }
   // Vega-Lite files preview as a chart, like notebooks: preview or JSON source.
@@ -1485,18 +1544,11 @@ function FileViewerBody({
     }
   }
 
-  // Switch a markdown file to the rich-text editor — the surface where text-
-  // selection commenting works. Used by the preview's "switch to edit mode"
-  // hint. Coming from preview/source there are no edits to guard, so it applies
-  // directly (mirrors the toolbar's switchTo for the non-editor case).
+  // Switch large markdown to Source for the preview's "switch to edit mode" hint.
   const handleRequestEditMode = useCallback(() => {
     setDeepLinkBiasPath(null);
-    if (markdownSourceFallback) {
-      setLargeMarkdownMode({ conversationId, path, mode: "source" });
-    } else {
-      setPreviewableViewMode("editor");
-    }
-  }, [markdownSourceFallback, conversationId, path]);
+    setMarkdownMode({ conversationId, path, mode: "source" });
+  }, [conversationId, path]);
 
   // Persist this viewer's own preferences so they survive a refresh. commentsOpen
   // is intentionally excluded — it's contextual (per-open), not a sticky
@@ -1506,20 +1558,19 @@ function FileViewerBody({
     if (projectDocument) return;
     writeFileViewPreferences({ ...readFileViewPreferences(), diffActive, previewableViewMode });
   }, [diffActive, previewableViewMode, projectDocument]);
-  // Markdown supports all three previewable modes (preview / editor / source).
+  // Markdown supports all three previewable modes but takes them per visit only.
   // HTML and notebooks have no rich-text editor, so their "editor" preference
-  // falls back to the rendered preview; "preview" / "source" pass through. The shared
-  // preference still carries across file types — opening markdown in source
-  // then switching to an HTML file keeps you in source, etc.
-  const largeMarkdownVisitMode =
-    largeMarkdownMode?.conversationId === conversationId && largeMarkdownMode.path === path
-      ? largeMarkdownMode.mode
+  // falls back to the rendered preview; "preview" / "source" pass through and
+  // carry across those files.
+  const markdownVisitMode =
+    markdownMode?.conversationId === conversationId && markdownMode.path === path
+      ? markdownMode.mode
       : undefined;
   const fileViewMode = resolveFileViewMode({
     isPreviewable,
     lang,
     largeMarkdown: markdownSourceFallback ?? false,
-    largeMarkdownVisitMode,
+    markdownVisitMode,
     deepLinkedComment: deepLinkBiasPath === path && (!projectDocument || lang !== "markdown"),
     previewHidesComments: previewHidesComments(path),
     preference: previewableViewMode,
@@ -1545,7 +1596,7 @@ function FileViewerBody({
   const citedPreviewSource = viewMode === "source" && fileViewMode === "preview";
   useEffect(() => {
     if (citedPreviewSource) {
-      if (markdownSourceFallback) setLargeMarkdownMode({ conversationId, path, mode: "source" });
+      if (markdownSourceFallback) setMarkdownMode({ conversationId, path, mode: "source" });
       else if (isChartFile) setDeepLinkBiasPath(path);
     }
   }, [citedPreviewSource, markdownSourceFallback, isChartFile, conversationId, path]);
@@ -1840,11 +1891,13 @@ function FileViewerBody({
         setDeepLinkBiasPath(null);
         dismissFilePosition(position);
         setDismissedPosition(position);
-        if (largeMarkdown) {
-          setLargeMarkdownMode({
+        // Only Markdown takes its mode per visit; other project files (CSV, TSV, ...)
+        // still resolve theirs from the shared preference.
+        if (lang === "markdown") {
+          setMarkdownMode({
             conversationId,
             path,
-            mode: mode === "preview" ? "preview" : "source",
+            mode: largeMarkdown && mode !== "preview" ? "source" : mode,
           });
         } else {
           setPreviewableViewMode(mode);
@@ -2699,7 +2752,11 @@ function FileViewerBody({
                     wrapLines={wrapLines}
                     tocOpen={tocOpen}
                     onTocToggle={() => setTocOpen((prev) => !prev)}
-                    onRequestEditMode={lang === "markdown" ? handleRequestEditMode : undefined}
+                    onRequestEditMode={
+                      lang === "markdown" && markdownSourceFallback
+                        ? handleRequestEditMode
+                        : undefined
+                    }
                     attachToAgent={attachToAgent}
                   />
                 )
@@ -2715,6 +2772,9 @@ function FileViewerBody({
               Draft is unanchored: the selected text is no longer available. Your comment text is
               kept.
             </p>
+          )}
+          {project && linkedCommentStatus && !projectReadDenied && (
+            <p role="status">{linkedCommentStatus}</p>
           )}
           {(commentsOpen || projectDocument) && !projectReadDenied && (
             <CommentsPanel
@@ -2741,6 +2801,7 @@ function FileViewerBody({
                 project
                   ? {
                       level: project.level,
+                      pendingEdits: pendingCommentEdits.current,
                       selectionTooLong: (activeSelection?.anchor_content.length ?? 0) > 2000,
                       selectionUnavailable: activeSelection !== null && viewerSelection === null,
                       paging: commentsQuery.projectPaging,
@@ -2770,7 +2831,7 @@ function FileViewerBody({
               activeSelection={activeSelection}
               viewedSelection={viewedSelection ?? activeSelection}
               pendingBodyRef={pendingBodyRef}
-              onCopyCommentLink={project ? undefined : copyCommentLink}
+              onCopyCommentLink={copyCommentLink}
               onAddComment={(body) => {
                 if (project) {
                   if (activeSelection !== null && viewerSelection === null)
@@ -2836,8 +2897,7 @@ function FileViewerBody({
               onClickComment={(comment) => {
                 if (unanchoredIds.has(comment.id)) return;
                 if (project && detectLang(path) === "markdown") {
-                  setPreviewableViewMode("source");
-                  setLargeMarkdownMode({ conversationId, path, mode: "source" });
+                  setMarkdownMode({ conversationId, path, mode: "source" });
                 }
                 // A data table or chart can't show comment anchors, so picking a comment
                 // opens Source as a ?comment= link does; the toggle still reaches the preview.

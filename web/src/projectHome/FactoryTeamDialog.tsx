@@ -1103,6 +1103,7 @@ function IdentityPane({
             agentId={agentId}
             agentSelectionSupported={agentSelectionSupported}
             ownerSet={identity.owner_set}
+            permission={identity}
             onAgentChange={(next) => {
               setAgentId(next);
               setSaved(null);

@@ -82,12 +82,12 @@ beforeEach(() => {
   toast.dismiss();
 });
 
-afterEach(async () => {
-  resetArchiveUndoBatchForTests();
-  act(() => toast.dismiss());
-  // Sonner queues removal callbacks during its exit animation.
-  await waitFor(() => expect(document.querySelector("[data-sonner-toast]")).toBeNull());
+afterEach(() => {
+  // Unmount before dismissing so Sonner doesn't schedule an uncancelled
+  // exit-animation setTimeout that can fire after jsdom teardown.
   cleanup();
+  resetArchiveUndoBatchForTests();
+  toast.dismiss();
   vi.useRealTimers();
 });
 
@@ -184,6 +184,7 @@ describe("showArchiveUndoToast", () => {
       fireEvent.click(screen.getByRole("button", { name: "View archived" }));
     });
     expect(navigate).toHaveBeenCalledWith("/settings/archived");
+    await waitFor(() => expect(screen.queryByText(/^Archived/)).not.toBeInTheDocument());
   });
 
   it("bounds the merged pill by an absolute deadline instead of resetting it", async () => {
@@ -216,10 +217,11 @@ describe("showArchiveUndoToast", () => {
       //   t=4 → min(3000, 5000-4000) = 1000  (closes at t=5s, not t=4+3=7s)
       expect(mocks.toastDurations).toEqual([3000, 3000, 1000]);
     } finally {
+      cleanup();
       resetArchiveUndoBatchForTests();
       toast.dismiss();
       await act(async () => {
-        await vi.runOnlyPendingTimersAsync();
+        await vi.runAllTimersAsync();
       });
       vi.useRealTimers();
     }
@@ -248,10 +250,11 @@ describe("showArchiveUndoToast", () => {
       // Only the fresh id, never the expired "old".
       expect(mocks.undoArchiveConversations).toHaveBeenLastCalledWith(queryClient, convs("new"));
     } finally {
+      cleanup();
       resetArchiveUndoBatchForTests();
       toast.dismiss();
       await act(async () => {
-        await vi.runOnlyPendingTimersAsync();
+        await vi.runAllTimersAsync();
       });
       vi.useRealTimers();
     }

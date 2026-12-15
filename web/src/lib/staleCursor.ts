@@ -59,6 +59,13 @@ export function useRestartOnStaleCursor(queryKey: readonly unknown[]): void {
       if (restarts >= STALE_CURSOR_MAX_RESTARTS) return;
       restarts += 1;
       void queryClient.resetQueries({ queryKey: keyRef.current, exact: true });
+      // Static snapshots opt out of resetQueries' automatic refetch. A rejected
+      // continuation still needs an explicit restart while the view is active.
+      if (query.isStatic() && query.isActive()) {
+        void query.fetch().catch(() => {
+          // The query retains the error for its observer and the restart budget.
+        });
+      }
     };
     check(cache.find({ queryKey: keyRef.current, exact: true }));
     return cache.subscribe((event) => {

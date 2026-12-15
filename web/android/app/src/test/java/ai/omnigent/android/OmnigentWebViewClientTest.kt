@@ -437,6 +437,35 @@ class OmnigentWebViewClientTest {
     }
 
     @Test
+    fun `stale native page finish does not re-arm the root bounce`() {
+        val webView = RecordingWebView(ApplicationProvider.getApplicationContext())
+        var invalid = 0
+        var ready = 0
+        val client =
+            client(
+                pinnedOrigin = DATABRICKS_ORIGIN,
+                workspaceSession = { workspaceSession() },
+                onWorkspaceSessionInvalid = { invalid++ },
+                onPageReady = { ready++ },
+            )
+        val root = "$DATABRICKS_ORIGIN/?o=42"
+        client.onPageStarted(webView, root, null)
+        idleMainLooper()
+        assertEquals("$DATABRICKS_ORIGIN/omnigent?o=42", webView.loadedUrl)
+
+        webView.currentUrl = root
+        webView.loadedUrl = null
+        client.onPageFinished(webView, "$DATABRICKS_ORIGIN/omnigent?o=42")
+        assertEquals(0, ready)
+        assertTrue(webView.evaluatedScripts.isEmpty())
+        client.onPageStarted(webView, root, null)
+        client.doUpdateVisitedHistory(webView, root, false)
+        idleMainLooper()
+        assertEquals(1, invalid)
+        assertNull(webView.loadedUrl)
+    }
+
+    @Test
     fun `the budget is re-armed once an app page loads`() {
         val webView = RecordingWebView(ApplicationProvider.getApplicationContext())
         val client = client(pinnedOrigin = DATABRICKS_ORIGIN)

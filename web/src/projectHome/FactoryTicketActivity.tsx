@@ -403,7 +403,9 @@ function ActivityEntry({
             <SessionUpdatedLabel updatedAt={event.created_at} />
           </span>
         </div>
-        {event.kind === "output" && <FactoryTicketOutputLink payload={event.payload} />}
+        {event.kind === "output" && (
+          <FactoryTicketOutputLink payload={event.payload} projectId={projectId} />
+        )}
         {body !== null && (
           <FoldedTicketMarkdown
             sessionId={fileSessionId}

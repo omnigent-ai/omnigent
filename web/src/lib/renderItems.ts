@@ -146,6 +146,9 @@ export type RenderItem =
       attempt: number;
       maxAttempts: number;
       delaySeconds: number;
+      toolName?: string;
+      errorCode?: string;
+      errorMessage?: string;
     }
   | {
       kind: "elicitation";
@@ -1873,6 +1876,9 @@ function buildAssistantItems(
         attempt: b.attempt,
         maxAttempts: b.maxAttempts,
         delaySeconds: b.delaySeconds,
+        ...(b.toolName ? { toolName: b.toolName } : {}),
+        ...(b.errorCode ? { errorCode: b.errorCode } : {}),
+        ...(b.errorMessage ? { errorMessage: b.errorMessage } : {}),
       });
       i += 1;
       continue;

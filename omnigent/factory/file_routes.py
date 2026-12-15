@@ -27,7 +27,7 @@ from omnigent.factory import file_comments, file_folders, files
 from omnigent.factory.access import FactoryAccess, FactoryCaller, factory_for
 from omnigent.factory.module import gate
 from omnigent.factory.ticket_routes import Cursor, TicketId
-from omnigent.runtime.content_resolver import _COMPRESSIBLE_IMAGE_MIMES
+from omnigent.runtime.content_resolver import _COMPRESSIBLE_IMAGE_MIMES, MAX_IMAGE_UPLOAD_BYTES
 from omnigent.server.auth import LEVEL_EDIT
 from omnigent.server.routes._origin import require_trusted_origin
 from omnigent.server.routes._sessions.helpers import (
@@ -123,21 +123,35 @@ def create_file_router(access: FactoryAccess) -> APIRouter:
         return await asyncio.to_thread(action, factory, caller, *args, **kwargs)
 
     async def upload(
-        request: Request, caller: FactoryCaller, ticket_id: str | None
+        request: Request,
+        caller: FactoryCaller,
+        ticket_id: str | None,
+        *,
+        require_image: bool = False,
     ) -> dict[str, Any]:
         """Read one multipart ``file``, with an optional ``title``, ``description`` and
         ``folder``."""
         # Multipart bodies are CORS-safelisted, so a cross-site page could post one.
         require_trusted_origin(request)
         try:
-            async with request.form(max_files=1, max_fields=4) as form:
+            async with request.form(max_files=1, max_fields=5) as form:
                 sent = form.get("file")
                 if not isinstance(sent, UploadFile) or not sent.filename:
                     raise OmnigentError(
                         "Send the file, with its name, as the multipart field file",
                         code=ErrorCode.INVALID_INPUT,
                     )
-                content_type, limit = files.upload_type(sent.filename, sent.content_type)
+                image_only = "true" if require_image else _form_text(form, "image_only")
+                if image_only not in (None, "true") or (image_only and ticket_id is None):
+                    raise OmnigentError(
+                        "image_only needs a ticket and the value true",
+                        code=ErrorCode.INVALID_INPUT,
+                    )
+                content_type, limit = (
+                    ("image/png", MAX_IMAGE_UPLOAD_BYTES)
+                    if image_only
+                    else files.upload_type(sent.filename, sent.content_type)
+                )
                 # Large images hold memory, so they share the session uploads' admission gate.
                 admission = (
                     _get_image_compression_gate()
@@ -146,7 +160,11 @@ def create_file_router(access: FactoryAccess) -> APIRouter:
                 )
                 async with admission:
                     content = await _read_upload_capped(sent, limit)
-                new = files.Upload(sent.filename, sent.content_type, content)
+                    if image_only:
+                        content_type = await asyncio.to_thread(files.image_content_type, content)
+                new = files.Upload(
+                    sent.filename, content_type if image_only else sent.content_type, content
+                )
                 title, description = _form_text(form, "title"), _form_text(form, "description")
                 folder = _form_text(form, "folder")
                 replace_id = _form_text(form, "replace_id")
@@ -344,6 +362,13 @@ def create_file_router(access: FactoryAccess) -> APIRouter:
         """Delete a comment: its author or a Manager, in person."""
         await run(request, caller, file_comments.delete_comment, file_id, comment_id)
         return {"id": comment_id, "object": "factory.file_comment.deleted", "deleted": True}
+
+    @router.post(attachments_path + "/images/v1", status_code=201)
+    async def attach_image(
+        request: Request, ticket_id: TicketId, caller: editor
+    ) -> dict[str, Any]:
+        """Attach a verified raster image; older servers do not serve this path."""
+        return await upload(request, caller, ticket_id, require_image=True)
 
     @router.post(attachments_path, status_code=201)
     async def attach_file(request: Request, ticket_id: TicketId, caller: editor) -> dict[str, Any]:
