@@ -230,6 +230,9 @@ def test_session_row_uses_full_title_width_until_actions_are_revealed(
     page.keyboard.press("Tab")
     page.keyboard.press("Tab")
     expect(inline_more).to_be_focused()
+    # The mouse arriving on the row doesn't take it from the keyboard.
+    row.hover()
+    expect(panel).to_have_count(0)
     page.keyboard.press("Enter")
     expect(inline_more).to_have_attribute("aria-expanded", "true")
     expect(inline_more).to_have_css("opacity", "1")

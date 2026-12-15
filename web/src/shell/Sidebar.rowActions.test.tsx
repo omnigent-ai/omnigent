@@ -1823,6 +1823,9 @@ describe("narrow session action panel", () => {
     await settle(user.tab());
     const more = row.getByTestId("conversation-actions");
     expect(more).toHaveFocus();
+    // The mouse arriving on the row doesn't take it from the keyboard.
+    fireEvent.pointerEnter(link, { pointerType: "mouse" });
+    expect(screen.queryByTestId("session-actions-panel")).toBeNull();
     await settle(user.keyboard("{Enter}"));
     expect(more).toHaveAttribute("aria-expanded", "true");
     expect(more).toHaveClass(

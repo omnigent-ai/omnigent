@@ -8225,6 +8225,8 @@ function ConversationRowImpl({
         pointerOnRow.current = true;
         // Back on its own row from the panel: keep the panel and its running delay.
         if (narrowActions && pointerFlyout && flyoutOpen) return;
+        // A keyboard-focused inline action keeps the row; the mouse doesn't hide it.
+        if (narrowActions && event.currentTarget.querySelector("button:focus-visible")) return;
         if (
           !menuOpen &&
           !contextMenuOpen.current &&
