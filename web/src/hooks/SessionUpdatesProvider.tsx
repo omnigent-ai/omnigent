@@ -88,6 +88,12 @@ export const StreamedSessionIdsContext = createContext<ReadonlySet<string>>(new 
  */
 export const CHILD_ROW_RECHECK_MS = 5 * 60_000;
 
+/**
+ * Upper bound of the random delay before the list reconcile that follows a
+ * reconnect, so the tabs a server restart reconnects together don't refetch in step.
+ */
+export const RECONNECT_RECONCILE_JITTER_MS = 5_000;
+
 /** Query hash of the Archived view's project-picker scan. */
 const ARCHIVED_PROJECT_NAMES_HASH = hashKey(ARCHIVED_PROJECT_NAMES_KEY);
 
@@ -507,6 +513,8 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (!identityReady) return;
     let cacheUnsub: (() => void) | null = null;
+    // Set while the provider restarts the socket for a new routing key, which drops nothing.
+    let restartingSocket = false;
     const tryResolveAndStart = (): boolean => {
       // Only the user's own unarchived, unfiltered list decides the modal host:
       // shared, archived, search and project rows are not this user's home hosts.
@@ -535,7 +543,12 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
         );
       });
       resolveModalHost(ownHostIds.filter((id): id is string => id !== null));
-      sessionUpdatesSocket.refreshRouting();
+      restartingSocket = true;
+      try {
+        sessionUpdatesSocket.refreshRouting();
+      } finally {
+        restartingSocket = false;
+      }
       return true;
     };
     // Already succeeded (cache warm from a prior mount)? Latch immediately.
@@ -604,11 +617,29 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
       if (targets.size > 0) reconciler.schedule(targets);
     });
 
+    // A session created while the socket was down never joined the watch-set, so the
+    // snapshot after the reconnect can't announce it, and the connected lists poll
+    // only every few minutes. Reconcile every list once after each reconnect that
+    // followed a dropped connection.
+    let wasConnected = sessionUpdatesSocket.isConnected();
+    let droppedSinceConnected = false;
+    let reconnectReconcileTimer: ReturnType<typeof setTimeout> | null = null;
     const unsubscribeStatus = sessionUpdatesSocket.subscribeStatus(() => {
       if (!sessionUpdatesSocket.isConnected()) {
         childRowFingerprintsRef.current.clear();
         setStreamedIds(new Set());
+        if (wasConnected && !restartingSocket) droppedSinceConnected = true;
+        return;
       }
+      wasConnected = true;
+      if (!droppedSinceConnected) return;
+      droppedSinceConnected = false;
+      // A reconcile still pending from an earlier reconnect fires after this one.
+      if (reconnectReconcileTimer !== null) return;
+      reconnectReconcileTimer = setTimeout(() => {
+        reconnectReconcileTimer = null;
+        reconciler.schedule();
+      }, Math.random() * RECONNECT_RECONCILE_JITTER_MS);
     });
 
     const unsubscribeFrames = sessionUpdatesSocket.subscribe((frame, discovered = []) => {
@@ -807,6 +838,7 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
       unsubscribeCache();
       reconciler.dispose();
       if (watchTimer !== null) clearTimeout(watchTimer);
+      if (reconnectReconcileTimer !== null) clearTimeout(reconnectReconcileTimer);
       sessionUpdatesSocket.stop();
     };
   }, [identityReady, queryClient, pushWatched]);
