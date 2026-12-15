@@ -674,3 +674,20 @@ def test_the_read_budget_stamp_follows_the_flag_the_server_serves(
 
     monkeypatch.setattr(feature_flags, "_serving_feature_flags", failing)
     assert feature_flags.github_read_budget_stamp() is True
+
+
+def test_the_etag_reads_stamp_is_off_unless_turned_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    from omnigent.server import feature_flags
+
+    assert feature_flags.github_etag_reads_stamp() is None
+    for environ, stamp in [({}, False), ({FEATURES_ENV_VAR: "github_etag_reads"}, True)]:
+        flags = resolve_feature_flags(environ)
+        monkeypatch.setattr(feature_flags, "_serving_feature_flags", lambda flags=flags: flags)
+        assert feature_flags.github_etag_reads_stamp() is stamp
+
+    def failing() -> FeatureFlags:
+        raise RuntimeError("rollout service down")
+
+    # A failing provider stamps the default: off, which adds no calls.
+    monkeypatch.setattr(feature_flags, "_serving_feature_flags", failing)
+    assert feature_flags.github_etag_reads_stamp() is False

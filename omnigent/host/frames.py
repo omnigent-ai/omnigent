@@ -1427,6 +1427,8 @@ class HostWorkspaceCallFrame:
         and did. The server asks only for the session's owner; an older one never asks.
     :param github_read_budget: The server's ``github_read_budget`` flag on a pull request
         call, or ``None`` from an older server, which counts as on.
+    :param github_etag_reads: The server's ``github_etag_reads`` flag on a pull request call,
+        or ``None`` from an older server, which counts as off.
     """
 
     request_id: str
@@ -1437,6 +1439,7 @@ class HostWorkspaceCallFrame:
     vouch: PullRequestVouch | None = None
     account_rights: bool = False
     github_read_budget: bool | None = None
+    github_etag_reads: bool | None = None
 
 
 @dataclass
@@ -2709,6 +2712,11 @@ def encode_host_frame(frame: HostFrame) -> str:
                     if frame.github_read_budget is not None
                     else {}
                 ),
+                **(
+                    {"github_etag_reads": frame.github_etag_reads}
+                    if frame.github_etag_reads is not None
+                    else {}
+                ),
             }
         )
     if isinstance(frame, HostWorkspaceCancelFrame):
@@ -3499,6 +3507,11 @@ def _decode_known_host_frame(
                 github_read_budget=(
                     _optional_bool(msg, "github_read_budget")
                     if msg.get("github_read_budget") is not None
+                    else None
+                ),
+                github_etag_reads=(
+                    _optional_bool(msg, "github_etag_reads")
+                    if msg.get("github_etag_reads") is not None
                     else None
                 ),
             )

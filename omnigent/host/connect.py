@@ -4717,7 +4717,9 @@ class HostProcess:
                     pr_resource.server_tracking(
                         params.get("server_tracked"), params.get("default_pr_url")
                     ),
-                    pr_resource.github_read_budget_scope(params.get("github_read_budget")),
+                    pr_resource.github_read_budget_scope(
+                        params.get("github_read_budget"), params.get("github_etag_reads")
+                    ),
                 ):
                     payload = self._dispatch_fs_op(reader, frame.op, frame.session_id, params)
         except WorkspaceReaderError as exc:
@@ -5400,7 +5402,9 @@ class HostProcess:
                 pr_resource.server_tracking(
                     params.get("server_tracked"), params.get("default_pr_url")
                 ),
-                pr_resource.github_read_budget_scope(params.get("github_read_budget")),
+                pr_resource.github_read_budget_scope(
+                    params.get("github_read_budget"), params.get("github_etag_reads")
+                ),
             ):
                 payload = self._dispatch_fs_write_op(expanded, frame.op, params)
         except ValueError as exc:

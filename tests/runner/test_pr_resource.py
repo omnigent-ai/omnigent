@@ -781,3 +781,38 @@ async def test_the_runner_serves_each_github_request_under_its_read_budget_stamp
     scope = {"type": "http", "path": path, "query_string": query}
     await _GitHubReadBudget(route)(scope, receive, send)  # type: ignore[arg-type]
     assert seen == [on]
+
+
+@pytest.mark.parametrize(
+    ("query", "on"),
+    [
+        (b"github_read_budget=true", False),
+        (b"github_read_budget=true&github_etag_reads=true", True),
+        (b"github_etag_reads=true", True),
+        (b"github_read_budget=false&github_etag_reads=true", False),
+        (b"github_read_budget=true&github_etag_reads=false", False),
+    ],
+    ids=["older-server", "on", "budget-unstamped", "budget-off", "off"],
+)
+async def test_the_runner_serves_each_github_request_under_its_etag_reads_stamp(
+    query: bytes, on: bool
+) -> None:
+    from omnigent.runner import github_etag_reads
+    from omnigent.runner.resource_routes import _GitHubReadBudget
+    from omnigent.runner.slow_io import run_provider_cli
+
+    seen: list[bool] = []
+
+    async def route(_scope: object, _receive: object, _send: object) -> None:
+        seen.append(await run_provider_cli(github_etag_reads.enabled))
+
+    async def receive() -> dict[str, object]:
+        return {"type": "http.request"}
+
+    async def send(_message: object) -> None:
+        return None
+
+    scope = {"type": "http", "path": "/v1/sessions/s/resources/github", "query_string": query}
+    await _GitHubReadBudget(route)(scope, receive, send)  # type: ignore[arg-type]
+    assert seen == [on]
+    assert github_etag_reads.enabled() is False

@@ -179,7 +179,8 @@ def _invalid_write_body(message: str) -> JSONResponse:
 
 
 class _GitHubReadBudget:
-    """Serve each GitHub resource request under the server's ``github_read_budget`` stamp.
+    """Serve each GitHub resource request under the server's ``github_read_budget`` and
+    ``github_etag_reads`` stamps.
 
     Pure ASGI, so the stamp's context reaches the route and the worker thread it runs ``gh`` on.
     """
@@ -195,7 +196,8 @@ class _GitHubReadBudget:
 
         query = urllib.parse.parse_qs(scope.get("query_string", b"").decode("latin-1"))
         stamp = query.get("github_read_budget", [None])[-1]
-        with pr_resource.github_read_budget_scope(stamp):
+        etag_reads = query.get("github_etag_reads", [None])[-1]
+        with pr_resource.github_read_budget_scope(stamp, etag_reads):
             await self.app(scope, receive, send)
 
 
