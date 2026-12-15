@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, Mock
@@ -10,10 +11,11 @@ from unittest.mock import AsyncMock, Mock
 import httpx
 import pytest
 from omnigent_client import OmnigentClient, StreamHooks
+from omnigent_client._errors import ServerError
 from omnigent_client._sessions import Session
 
 from omnigent.repl import _repl as repl_mod
-from omnigent.server.schemas import ElicitationRequestEvent
+from omnigent.server.schemas import ElicitationRequestEvent, ElicitationResolvedEvent
 from tests._helpers.polling import poll_until_async
 
 
@@ -179,27 +181,82 @@ async def test_overlapping_snapshot_reads_and_live_copy_prompt_once() -> None:
     assert _prompted(events) == ["elic_x"]
 
 
+@pytest.mark.parametrize(
+    "failure",
+    [httpx.ConnectError("down"), ServerError("Bad Gateway", 502)],
+    ids=["transport", "http-502"],
+)
 async def test_undelivered_answer_prompts_again_after_reconnect(
-    monkeypatch: pytest.MonkeyPatch,
+    failure: Exception, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     real_sleep = asyncio.sleep
     monkeypatch.setattr(repl_mod.asyncio, "sleep", lambda _s: real_sleep(0))
     get = AsyncMock(return_value=_snapshot("elic_x"))
     adapter = _adapter(Mock(), get)
     adapter._hooks = StreamHooks(on_elicitation_request=AsyncMock(return_value=True))
-    adapter._client.sessions.resolve_elicitation = AsyncMock(
-        side_effect=httpx.ConnectError("down")
-    )
+    resolve = AsyncMock(side_effect=failure)
+    adapter._client.sessions.resolve_elicitation = resolve
     events: list[object] = []
     adapter._on_event = events.append
 
     await adapter.show_pending_elicitations()
-    await adapter._handle_elicitation(
-        "conv_1", repl_mod._server_event_to_sdk_event(_prompts_of(events)[0])
-    )
+    with contextlib.suppress(ServerError):
+        await adapter._handle_elicitation(
+            "conv_1", repl_mod._server_event_to_sdk_event(_prompts_of(events)[0])
+        )
+    # The reconnect's read shows it again, and this answer gets through.
     await adapter.show_pending_elicitations()
+    resolve.side_effect = None
+    await adapter._handle_elicitation(
+        "conv_1", repl_mod._server_event_to_sdk_event(_prompts_of(events)[1])
+    )
 
     assert _prompted(events) == ["elic_x", "elic_x"]
+    assert resolve.await_args.args[1] == "elic_x"
+
+
+async def test_approval_answered_elsewhere_while_queued_is_not_shown() -> None:
+    # A is open; B, queued behind it, is answered on another client.
+    answer_a = asyncio.Event()
+    prompted: list[str] = []
+
+    async def hook(ctx: Any) -> bool:
+        prompted.append(ctx.elicitation_id)
+        if ctx.elicitation_id == "elic_a":
+            await answer_a.wait()
+        return True
+
+    async def stream(session_id: str, *, opened: asyncio.Event | None = None):
+        yield ElicitationRequestEvent.model_validate(_elicitation("elic_a"))
+        yield ElicitationRequestEvent.model_validate(_elicitation("elic_b"))
+        yield ElicitationResolvedEvent(
+            type="response.elicitation_resolved", elicitation_id="elic_b", action="accept"
+        )
+        yield ElicitationRequestEvent.model_validate(_elicitation("elic_c"))
+        await asyncio.Event().wait()
+
+    adapter = _adapter(stream, AsyncMock())
+    adapter._hooks = StreamHooks(on_elicitation_request=hook)
+    resolve = AsyncMock(return_value=None)
+    adapter._client.sessions.resolve_elicitation = resolve
+    tasks: list[asyncio.Task[None]] = []
+
+    def on_event(ev: object) -> None:
+        if isinstance(ev, ElicitationRequestEvent):
+            sdk_event = repl_mod._server_event_to_sdk_event(ev)
+            tasks.append(asyncio.create_task(adapter._handle_elicitation("conv_1", sdk_event)))
+
+    adapter._on_event = on_event
+    pump = asyncio.create_task(adapter._stream_pump())
+    try:
+        await poll_until_async(lambda: len(tasks) == 3 and prompted == ["elic_a"])
+        answer_a.set()
+        await asyncio.gather(*tasks)
+    finally:
+        pump.cancel()
+
+    assert prompted == ["elic_a", "elic_c"]
+    assert [c.args[1] for c in resolve.await_args_list] == ["elic_a", "elic_c"]
 
 
 def test_session_snapshot_exposes_pending_elicitations() -> None:

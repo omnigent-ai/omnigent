@@ -181,8 +181,9 @@ def ask_session(mock_llm_server_url: str, tmp_path: Path) -> Iterator[_AskSessio
 def _pending_count(sess: _AskSession) -> int:
     """Return how many approval prompts the server says the session is waiting on."""
     with httpx.Client(base_url=sess.server_url, timeout=30.0) as client:
-        snap = client.get(f"/v1/sessions/{sess.session_id}").json()
-    return len(snap.get("pending_elicitations") or [])
+        resp = client.get(f"/v1/sessions/{sess.session_id}")
+        resp.raise_for_status()
+    return len(resp.json().get("pending_elicitations") or [])
 
 
 def _wait_for_pending(sess: _AskSession, timeout: float) -> None:
