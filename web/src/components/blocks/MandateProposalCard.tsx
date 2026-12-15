@@ -151,8 +151,11 @@ export function MandateProposalCard({
 
   const settle = async (next: MandateProposalState, proposed: string) => {
     if (tracked === null) return;
-    // A list read that started before the resolution would put the proposal back.
+    // A list or state read that started before the resolution would put the proposal back.
     await client.cancelQueries({ queryKey: factoryKeys.mandateProposals(tracked) });
+    await client.cancelQueries({
+      queryKey: factoryKeys.mandateProposalState(tracked, proposalId),
+    });
     client.setQueryData<MandateProposalStatus>(
       factoryKeys.mandateProposalState(tracked, proposalId),
       { id: proposalId, state: next, text: proposed },
@@ -193,7 +196,7 @@ export function MandateProposalCard({
   });
 
   // Not while this card's own accept is in flight: a list read landing then already lacks the
-  // proposal the server claimed, yet the edit is being saved.
+  // proposal, which the server removes once the edit saves.
   if (editingOpen && !resolve.isPending && cardState !== null && cardState !== "pending") {
     setEditing(false);
     setLostDraft({ text: draft, replaced: cardState === "replaced" });
@@ -330,10 +333,7 @@ export function MandateProposalCard({
         <p role="alert" className="text-sm text-destructive">
           {factoryFilesUnsupported(resolve.error)
             ? "This server can’t save an edited proposal yet. Accept it as written, or change the mandate in Edit mandate."
-            : // Someone else holds it: the server's own words say to try again later.
-              resolve.error instanceof ApiError && resolve.error.status === 409
-              ? resolve.error.message
-              : writeErrorMessage(resolve.error)}
+            : writeErrorMessage(resolve.error)}
         </p>
       )}
       {open && canAccept && (

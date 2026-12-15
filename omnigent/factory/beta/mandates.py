@@ -69,13 +69,23 @@ def proposal_view(doc: Doc) -> dict[str, Any]:
     }
 
 
+def _order(doc: Doc) -> tuple[int, str]:
+    """Where a proposal falls among its session's: when it was proposed, in nanoseconds,
+    then its id, so two proposed at the same moment still have one order."""
+    proposed = doc.payload.get("proposed_ns")
+    when = proposed if isinstance(proposed, int) else doc.updated_at * 1_000_000_000
+    return when, doc.key
+
+
 def _mark_replaced(runtime: "FactoryRuntime", newer: Doc) -> None:
-    """Mark the proposing session's earlier pending proposals replaced by *newer*, in their
-    own documents, so the mark lasts as long as they do. A refused write only costs that
+    """Mark the proposing session's pending proposals that come before *newer* replaced by
+    it, in their own documents, so the mark lasts as long as they do. Only predecessors, so
+    two proposals made at once leave exactly one current. A refused write only costs that
     proposal its mark."""
     session = newer.payload.get("source_session_id")
     if not isinstance(session, str):
         return
+    newer_order = _order(newer)
     page = runtime.beta.list_docs(newer.project_id, "mandate_proposal", limit=PAGE_MAX)
     for doc in page.items:
         # Each update spends a write, so only the ones still unmarked: usually just the last.
@@ -83,6 +93,7 @@ def _mark_replaced(runtime: "FactoryRuntime", newer: Doc) -> None:
             doc.key == newer.key
             or doc.payload.get("source_session_id") != session
             or "replaced_by" in doc.payload
+            or _order(doc) >= newer_order
         ):
             continue
 
@@ -121,38 +132,6 @@ def _record_outcome(
         _log.warning("Could not record a mandate proposal's outcome", exc_info=True)
 
 
-def _claim(runtime: "FactoryRuntime", project_id: str, proposal_id: str) -> str:
-    """Hold the proposal for this request, so only one accept or dismiss resolves it.
-
-    The claim has no lapse anyone could take over, so no stalled request can commit after
-    another has resolved the proposal. One a crash leaves behind goes with its TTL. The
-    proposal itself is left untouched until the resolution succeeds.
-
-    :returns: This request's token, which releasing the claim checks.
-    :raises OmnigentError: ``CONFLICT`` while another request holds it.
-    """
-    token = uuid.uuid4().hex
-    claim = {"v": 1, "token": token}
-    if runtime.beta.put_doc(project_id, "mandate_claim", proposal_id, claim, insert_only=True):
-        return token
-    # Refused either because a claim exists, or because Factory went off for the project.
-    if runtime.beta.get_doc(project_id, "mandate_claim", proposal_id) is None:
-        raise OmnigentError("Proposal not found", code=ErrorCode.NOT_FOUND)
-    raise OmnigentError(
-        "Someone is already resolving this proposal. Try again later.", code=ErrorCode.CONFLICT
-    )
-
-
-def _release(runtime: "FactoryRuntime", project_id: str, proposal_id: str, token: str) -> None:
-    """Let go of this request's own claim; a claim that can't be removed goes with its TTL."""
-    try:
-        held = runtime.beta.get_doc(project_id, "mandate_claim", proposal_id)
-        if held is not None and held.payload.get("token") == token:
-            runtime.beta.delete_doc(project_id, "mandate_claim", proposal_id)
-    except _BEST_EFFORT_ERRORS:
-        _log.warning("Could not release a mandate proposal's claim", exc_info=True)
-
-
 def proposal_state(
     runtime: "FactoryRuntime", project_id: str, proposal_id: str
 ) -> dict[str, Any] | None:
@@ -180,11 +159,13 @@ def propose(
     except OmnigentError as exc:
         raise BetaStoreError(str(exc)) from exc
     key = uuid.uuid4().hex
+    proposed_ns = time.time_ns()
     payload = {
         "v": 1,
         "text": text,
         "source_session_id": session_id,
-        "proposed_at": int(time.time()),
+        "proposed_at": proposed_ns // 1_000_000_000,
+        "proposed_ns": proposed_ns,
     }
     if not runtime.beta.put_doc(project_id, "mandate_proposal", key, payload):
         raise BetaStoreError("Factory is off for this project")
@@ -285,32 +266,29 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
     ) -> tuple[Outcome, Any]:
         """Make the proposal, or *edited* text in its place, the mandate.
 
-        Under its claim, the proposal is deleted only once the mandate is saved. A failed
-        save leaves it exactly as it was, and a concurrent resolution gets CONFLICT while
-        this one runs, or NOT_FOUND after it.
+        The mandate is saved first and the proposal deleted after, so a failed save leaves
+        the proposal exactly as it was. Only the request whose delete removes it records
+        the outcome. As before this change, nothing serializes an accept with a dismiss of
+        the same proposal at the same instant.
         """
         runtime = request.app.state.factory
         project_id = caller.project.id
-        token = _claim(runtime, project_id, proposal_id)
-        try:
-            doc = runtime.beta.get_doc(project_id, "mandate_proposal", proposal_id)
-            if doc is None or (text := _proposal_text(doc)) is None:
-                raise OmnigentError("Proposal not found", code=ErrorCode.NOT_FOUND)
-            mandate = text if edited is None else edited
-            project = runtime.settings.update(
-                project_id,
-                actor_user_id=caller.user_id,
-                actor_level=caller.level,
-                changes={"mandate": mandate},
-            )
-            if project is None:
-                raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
-            runtime.beta.delete_doc(project_id, "mandate_proposal", proposal_id)
-            outcome: Outcome = "accepted" if mandate == text else "edited"
+        doc = runtime.beta.get_doc(project_id, "mandate_proposal", proposal_id)
+        if doc is None or (text := _proposal_text(doc)) is None:
+            raise OmnigentError("Proposal not found", code=ErrorCode.NOT_FOUND)
+        mandate = text if edited is None else edited
+        project = runtime.settings.update(
+            project_id,
+            actor_user_id=caller.user_id,
+            actor_level=caller.level,
+            changes={"mandate": mandate},
+        )
+        if project is None:
+            raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+        outcome: Outcome = "accepted" if mandate == text else "edited"
+        if runtime.beta.delete_doc(project_id, "mandate_proposal", proposal_id):
             _record_outcome(runtime, project_id, proposal_id, outcome, text)
-            return outcome, project
-        finally:
-            _release(runtime, project_id, proposal_id, token)
+        return outcome, project
 
     @router.post(path + "/{proposal_id}/accept")
     async def accept(
@@ -348,17 +326,14 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         def drop() -> bool:
             runtime = request.app.state.factory
             project_id = caller.project.id
-            token = _claim(runtime, project_id, proposal_id)
-            try:
-                doc = runtime.beta.get_doc(project_id, "mandate_proposal", proposal_id)
-                if not runtime.beta.delete_doc(project_id, "mandate_proposal", proposal_id):
-                    return False
-                text = _proposal_text(doc) if doc is not None else None
-                if text is not None:
-                    _record_outcome(runtime, project_id, proposal_id, "dismissed", text)
-                return True
-            finally:
-                _release(runtime, project_id, proposal_id, token)
+            doc = runtime.beta.get_doc(project_id, "mandate_proposal", proposal_id)
+            if not runtime.beta.delete_doc(project_id, "mandate_proposal", proposal_id):
+                return False
+            # Only the request whose delete removed it says how it ended.
+            text = _proposal_text(doc) if doc is not None else None
+            if text is not None:
+                _record_outcome(runtime, project_id, proposal_id, "dismissed", text)
+            return True
 
         if not await asyncio.to_thread(drop):
             raise OmnigentError("Proposal not found", code=ErrorCode.NOT_FOUND)

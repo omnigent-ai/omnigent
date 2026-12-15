@@ -51,7 +51,7 @@ function serve({
   mandate = "## Goals\nShip weekly.",
   sessions = [] as (string | null)[],
   listRefused = false,
-  claimed = false,
+  hiddenFromFirstList = false,
   // Proposals the server says their session has replaced; unset, it says nothing, as an
   // older server doesn't.
   replacedIds = undefined as string[] | undefined,
@@ -68,8 +68,11 @@ function serve({
     requests: [] as { method: string; path: string; body: unknown }[],
     // Holds list replies, each with the proposals as they stood when it was asked.
     listGate: null as Promise<void> | null,
-    // Holds accept replies, after the server has claimed the proposal and saved.
+    // Holds accept replies, after the server has saved and deleted the proposal.
     acceptGate: null as Promise<void> | null,
+    // Holds state replies, each with the proposal's state as it was when asked.
+    stateGate: null as Promise<void> | null,
+    listReads: 0,
   };
   const settings = () => ({
     project_id: PROJECT_ID,
@@ -94,6 +97,9 @@ function serve({
         return json({ data: [{ id: PROJECT_ID, name: "Payments" }], next_cursor: null });
       if (url.pathname === proposals && method === "GET") {
         if (listRefused) return json({ error: { code: "forbidden", message: "No access" } }, 403);
+        state.listReads += 1;
+        if (hiddenFromFirstList && state.listReads === 1)
+          return json({ items: [], next_cursor: null });
         const snapshot = state.proposals.map((item) =>
           replacedIds === undefined ? item : { ...item, replaced: replacedIds.includes(item.id) },
         );
@@ -107,22 +113,16 @@ function serve({
         const [, id, verb] = action;
         const listed = state.proposals.find((item) => item.id === id);
         if (verb === undefined) {
-          if (listed) return json({ id, state: "pending", text: listed.text });
+          if (listed) {
+            const asked = { id, state: "pending", text: listed.text };
+            if (state.stateGate) await state.stateGate;
+            return json(asked);
+          }
           const outcome = state.outcomes.get(id!);
           return outcome ? json({ id, ...outcome }) : notFound();
         }
         // A server from before edited accepts has no such route.
         if (verb === "accept-edited" && !editedAccepts) return json({ detail: "Not Found" }, 404);
-        if (claimed)
-          return json(
-            {
-              error: {
-                code: "conflict",
-                message: "Someone is already resolving this proposal. Try again later.",
-              },
-            },
-            409,
-          );
         if (!listed) return notFound();
         state.proposals = state.proposals.filter((item) => item !== listed);
         const edited = verb === "accept-edited" ? (body as { text: string }).text : undefined;
@@ -317,7 +317,7 @@ describe("the mandate proposal card", () => {
     });
     fireEvent.click(within(card()).getByRole("button", { name: "Save as mandate" }));
     await waitFor(() => expect(server.mandate).toBe("## Goals\nShip every day."));
-    // The menu count's background read lands now: the server has already claimed it.
+    // The menu count's background read lands now: the server has already removed it.
     await act(() =>
       client.invalidateQueries({ queryKey: factoryKeys.mandateProposals(PROJECT_ID) }),
     );
@@ -369,18 +369,6 @@ describe("the mandate proposal card", () => {
     );
     expect(within(card()).getByRole("textbox", { name: "Edited mandate" })).toHaveValue(
       "## Goals\nShip every day.",
-    );
-    await statusOf("Waiting for review");
-    expect(server.mandate).toBe("## Goals\nShip weekly.");
-  });
-
-  it("says plainly when someone else is already resolving it", async () => {
-    const server = serve({ claimed: true });
-    renderTranscript([proposalReply()]);
-    await statusOf("Waiting for review");
-    fireEvent.click(within(card()).getByRole("button", { name: "Accept" }));
-    expect(await within(card()).findByRole("alert")).toHaveTextContent(
-      /^Someone is already resolving this proposal\. Try again later\.$/,
     );
     await statusOf("Waiting for review");
     expect(server.mandate).toBe("## Goals\nShip weekly.");
@@ -458,6 +446,31 @@ describe("the mandate proposal card", () => {
     fireEvent.click(within(card()).getByRole("button", { name: "Copy your edits" }));
     expect(await within(card()).findByRole("button", { name: "Copied" })).toBeVisible();
     expect(copyTextMock).toHaveBeenCalledWith("## Goals\nShip twice a day.");
+  });
+
+  it("stays accepted when a state read from before the accept lands after it", async () => {
+    const server = serve({ hiddenFromFirstList: true });
+    let release = () => {};
+    server.stateGate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const { client } = renderTranscript([proposalReply()]);
+    // The first list lacks it, so its own state read starts, and is held.
+    await waitFor(() =>
+      expect(server.requests.map((request) => request.path)).toContain(
+        `${PROJECT}/factory/mandate-proposals/${PROPOSAL}`,
+      ),
+    );
+    await act(() =>
+      client.invalidateQueries({ queryKey: factoryKeys.mandateProposals(PROJECT_ID) }),
+    );
+    await statusOf("Waiting for review");
+    fireEvent.click(within(card()).getByRole("button", { name: "Accept" }));
+    await statusOf("Accepted");
+    server.stateGate = null;
+    await act(async () => release());
+    await statusOf("Accepted");
+    expect(within(card()).queryByRole("button", { name: "Accept" })).toBeNull();
   });
 
   it("stays accepted when a list read from before the accept lands after it", async () => {

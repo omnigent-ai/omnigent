@@ -262,40 +262,8 @@ async def test_a_refused_save_leaves_the_proposal_exactly_as_it_was(
     assert response.status_code == 400, response.text
     assert response.json()["error"]["message"].startswith("Not enough room")
     assert (await client.get(path)).json()["items"] == before
-    assert beta.get_doc(project, "mandate_claim", key) is None
-    # Nothing holds it, so trying again meets the same refusal, not a conflict.
+    # Nothing changed, so trying again meets the same refusal.
     assert (await client.post(f"{path}/{key}/accept")).status_code == 400
-
-
-@pytest.mark.asyncio
-async def test_a_held_proposal_refuses_another_resolution_in_plain_words(
-    make: Any, db_uri: str
-) -> None:
-    """While one request holds a proposal, another accept or dismiss is refused with words a
-    person can act on and changes nothing. Nothing takes a held claim over, however long
-    it's held, so no stalled request can commit after another resolved it."""
-    from omnigent.factory.beta import mandates
-
-    app, client, project, _ = await make("factory", opted_in=True)
-    path = _path(project)
-    key = (await client.post(path, json={"text": "Ship daily."})).json()["id"]
-    beta = app.state.factory.beta
-    beta.put_doc(project, "mandate_claim", key, {"v": 1, "token": "another-request"})
-    for action in ("accept", "dismiss"):
-        response = await client.post(f"{path}/{key}/{action}")
-        assert response.status_code == 409, response.text
-        assert response.json()["error"]["message"] == (
-            "Someone is already resolving this proposal. Try again later."
-        )
-    assert (await client.get(f"{path}/{key}")).json()["state"] == "pending"
-    stored = SqlAlchemyProjectStore(db_uri).get(project, user_id=None)
-    assert stored is not None and stored.config["factory"].get("mandate", "") != "Ship daily."
-    # A request only ever releases its own claim.
-    mandates._release(app.state.factory, project, key, "this-request")
-    assert beta.get_doc(project, "mandate_claim", key) is not None
-    mandates._release(app.state.factory, project, key, "another-request")
-    assert (await client.post(f"{path}/{key}/accept")).json() == {"accepted": True}
-    assert beta.get_doc(project, "mandate_claim", key) is None
 
 
 @pytest.mark.asyncio
@@ -392,22 +360,52 @@ async def test_a_database_error_writing_the_outcome_still_accepts_and_refreshes(
 
 
 @pytest.mark.asyncio
-async def test_a_claim_refused_with_factory_turned_off_reads_as_not_found(
+async def test_only_the_request_whose_delete_wins_records_the_outcome(
     make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A claim the store refuses because Factory went off mid-request isn't blamed on
-    another person."""
+    """An accept whose proposal another request deleted first still saves, as on a server
+    without outcomes, but leaves the outcome to the request that removed it."""
     app, client, project, _ = await make("factory", opted_in=True)
     path = _path(project)
     key = (await client.post(path, json={"text": "Ship daily."})).json()["id"]
     beta = app.state.factory.beta
-    real_put = beta.put_doc
+    real_delete = beta.delete_doc
 
-    def gated_off(project_id: str, kind: str, *args: Any, **kwargs: Any) -> bool:
-        if kind == "mandate_claim":
+    def dismissed_first(project_id: str, kind: str, doc_key: str) -> bool:
+        if kind == "mandate_proposal":
+            # A dismiss removed it between this accept's read and its delete.
+            real_delete(project_id, kind, doc_key)
             return False
-        return real_put(project_id, kind, *args, **kwargs)
+        return real_delete(project_id, kind, doc_key)
 
-    monkeypatch.setattr(beta, "put_doc", gated_off)
-    assert (await client.post(f"{path}/{key}/accept")).status_code == 404
-    assert (await client.get(f"{path}/{key}")).json()["state"] == "pending"
+    monkeypatch.setattr(beta, "delete_doc", dismissed_first)
+    assert (await client.post(f"{path}/{key}/accept")).json() == {"accepted": True}
+    assert beta.get_doc(project, "mandate_outcome", key) is None
+
+
+@pytest.mark.parametrize("same_moment", [False, True])
+@pytest.mark.asyncio
+async def test_two_proposals_made_at_once_leave_exactly_one_current(
+    make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, same_moment: bool
+) -> None:
+    """Two proposals from one session whose markings interleave leave exactly the later
+    one current, even made in the same nanosecond."""
+    from omnigent.factory.beta import mandates
+
+    app, client, project, session_id = await make("factory", opted_in=True)
+    runtime = app.state.factory
+    real_mark = mandates._mark_replaced
+    # Both inserts land before either marks, as when two calls interleave.
+    monkeypatch.setattr(mandates, "_mark_replaced", lambda _runtime, _doc: None)
+    if same_moment:
+        monkeypatch.setattr(mandates.time, "time_ns", lambda: 1_800_000_000_000_000_000)
+    first = mandates.propose(runtime, project, "Ship weekly.", session_id=session_id)
+    second = mandates.propose(runtime, project, "Ship daily.", session_id=session_id)
+    later = max((first, second), key=mandates._order)
+    # Marking finishes in the opposite order to the inserts.
+    real_mark(runtime, second)
+    real_mark(runtime, first)
+    items = (await client.get(_path(project))).json()["items"]
+    assert sorted((item["id"], item["replaced"]) for item in items) == sorted(
+        [(later.key, False), ((second if later is first else first).key, True)]
+    )
