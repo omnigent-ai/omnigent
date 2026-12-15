@@ -1334,6 +1334,8 @@ class _StreamGapTracker:
         self.cursor: str | None = None
         # A reopen hasn't caught up yet; live items must not move the cursor.
         self.pending = False
+        # A catch-up rendered a reply: drop live text deltas until the next item.
+        self.drop_live_text = False
         # One key set per logical item the stream showed, or a catch-up showed
         # and the stream may still repeat. A match retires the whole item.
         self._seen_live: list[frozenset[tuple[str, str]]] = []
@@ -1342,6 +1344,7 @@ class _StreamGapTracker:
     def start_at(self, cursor: str | None) -> None:
         """Mark the transcript position as known, at stored item *cursor*."""
         self.known, self.cursor, self.pending = True, cursor, False
+        self.drop_live_text = False
         self._seen_live.clear()
         self._caught_up.clear()
 
@@ -2619,6 +2622,7 @@ class _SessionsChatReplAdapter:
         Cancelled on REPL exit via ``_stream_task.cancel()``.
         """
         from omnigent.server.schemas import OutputItemDoneEvent as _OIDE
+        from omnigent.server.schemas import OutputTextDeltaEvent as _TextDeltaEv
         from omnigent.server.schemas import SessionStatusEvent as _StatusEv
 
         _dbg = bool(os.environ.get("OMNIGENT_SESSIONS_ADAPTER_DEBUG"))
@@ -2653,6 +2657,13 @@ class _SessionsChatReplAdapter:
                         catch_up = None
                     self._stream_ready.set()
                     item = _stream_event_item(event)
+                    if self._gap.drop_live_text:
+                        # Text held while the catch-up read ran may repeat the
+                        # reply it rendered; a message it completes arrives whole.
+                        if isinstance(event, _TextDeltaEv):
+                            continue
+                        if item is not None or isinstance(event, _StatusEv):
+                            self._gap.drop_live_text = False
                     if item is not None:
                         if self._gap.is_caught_up_copy(item):
                             continue
@@ -2772,6 +2783,9 @@ class _SessionsChatReplAdapter:
         missed = self._gap.missed(items, complete=complete)
         if not missed or self._on_event is None:
             return
+        self._gap.drop_live_text = any(
+            item.get("type") == "message" and item.get("role") == "assistant" for item in missed
+        )
         finished = self._on_stream_gap(missed) if self._on_stream_gap is not None else set()
         for item in missed:
             if item.get("id") not in finished:

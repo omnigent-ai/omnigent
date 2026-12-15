@@ -38,6 +38,7 @@ _BAD_GATEWAY = (
     b"Content-Length: 11\r\nConnection: close\r\n\r\nBad Gateway"
 )
 _STREAM_REQUEST = re.compile(rb"^GET /v1/sessions/[^/ ?]+/stream[ ?]")
+_ITEMS_REQUEST = re.compile(rb"^GET /v1/sessions/[^/ ?]+/items[ ?]")
 _CONTENT_LENGTH = re.compile(rb"\r\ncontent-length:\s*(\d+)", re.IGNORECASE)
 _CHUNKED = re.compile(rb"\r\ntransfer-encoding:[^\r]*chunked", re.IGNORECASE)
 
@@ -57,6 +58,8 @@ class _StreamFaultProxy:
         self.rejected_opens = 0
         self.stream_opens = 0
         self._failing = False
+        self.held_reads = 0
+        self._holding_reads = False
         self._live_streams: set[asyncio.StreamWriter] = set()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
@@ -77,6 +80,14 @@ class _StreamFaultProxy:
 
         self._loop.call_soon_threadsafe(_apply)
         assert done.wait(timeout=10), "proxy loop did not apply the fault"
+
+    def hold_item_reads(self) -> None:
+        """Hold the REPL's item-list requests until :meth:`release_item_reads`."""
+        self._holding_reads = True
+
+    def release_item_reads(self) -> None:
+        """Forward held item-list requests."""
+        self._holding_reads = False
 
     def allow_reopens(self) -> None:
         """Let stream opens through again."""
@@ -116,6 +127,10 @@ class _StreamFaultProxy:
                             break
                         head = buf[: end + 4]
                         buf = buf[end + 4 :]
+                        if _ITEMS_REQUEST.match(head) and self._holding_reads:
+                            self.held_reads += 1
+                            while self._holding_reads:
+                                await asyncio.sleep(0.05)
                         if _STREAM_REQUEST.match(head):
                             if self._failing:
                                 self.rejected_opens += 1
@@ -366,28 +381,30 @@ def _stored_reply(server_url: str, session_id: str, marker: str) -> bool:
     return marker in resp.text
 
 
-@pytest.mark.parametrize("cut", ["before_first_token", "mid_reply"])
+@pytest.mark.parametrize("cut", ["before_first_token", "mid_reply", "finished_during_catch_up"])
 def test_repl_shows_reply_that_landed_while_stream_was_down(
     proxied_session: _ProxiedSession,
     tmp_path: Path,
     cut: str,
 ) -> None:
-    """Cut the stream mid-turn, keep reopens failing until the reply is saved, then lift.
+    """Cut the stream mid-turn and fail reopens; the whole reply must end up on screen once.
 
-    ``before_first_token``: the reply is held 6 s and the cut comes at +2 s.
-    ``mid_reply``: the reply streams word by word and the cut comes once its
-    first words are on screen. Either way, the whole reply must end up on
-    screen exactly once.
+    ``before_first_token``: the reply is held 6 s, the cut comes at +2 s, and
+    reopens fail until the reply is saved. ``mid_reply``: the reply streams word
+    by word, the cut comes once its first words are on screen, and reopens fail
+    until it is saved. ``finished_during_catch_up``: as ``mid_reply``, but the
+    stream reopens while the reply is still streaming, and the REPL's catch-up
+    read is held until the reply is saved, so live text queues behind it.
     """
     sess = proxied_session
     token = uuid.uuid4().hex[:8]
     first, last = f"GAP_START_{token}", f"GAP_END_{token}"
-    words = " ".join(f"w{i}" for i in range(30))
+    words = " ".join(f"w{i}" for i in range(60 if cut == "finished_during_catch_up" else 30))
     response: dict[str, object] = {"text": f"{first} {words} {last}"}
-    if cut == "mid_reply":
-        response.update(stream=True, chunk_delay=0.3)
-    else:
+    if cut == "before_first_token":
         response["delay"] = 6.0
+    else:
+        response.update(stream=True, chunk_delay=0.3)
     configure_mock_llm(sess.mock_url, [response], key=sess.model)
     env = _build_repl_env(tmp_path / "home")
     child = pexpect.spawn(
@@ -406,18 +423,34 @@ def test_repl_shows_reply_that_landed_while_stream_was_down(
     try:
         screen.wait_for(lambda text: "❯" in text, timeout=90, what="the REPL prompt")
         child.send(f"please answer {token}\r")
-        if cut == "mid_reply":
+        if cut == "before_first_token":
+            _watch(screen, _CUT_AFTER_S)
+        else:
             screen.wait_for(lambda text: first in text, timeout=60, what="the reply's first words")
             assert last not in screen.text(), "the reply finished before the cut"
-        else:
-            _watch(screen, _CUT_AFTER_S)
         sess.proxy.cut_streams_and_fail_reopens()
+        if cut == "finished_during_catch_up":
+            _watch(screen, 1.5)
+            opens = sess.proxy.stream_opens
+            sess.proxy.hold_item_reads()
+            sess.proxy.allow_reopens()
+            deadline = time.monotonic() + 20.0
+            while sess.proxy.stream_opens == opens:
+                assert time.monotonic() < deadline, "the REPL never reopened the stream"
+                _watch(screen, 0.2)
+            # Give a catch-up read time to reach the proxy, where it is held.
+            _watch(screen, 1.0)
+            assert not _stored_reply(sess.server_url, sess.session_id, last), (
+                "the reply finished before the stream reopened"
+            )
         deadline = time.monotonic() + 60.0
         while not _stored_reply(sess.server_url, sess.session_id, last):
             assert time.monotonic() < deadline, "the reply was never saved on the server"
             _watch(screen, 0.5)
-        assert last not in screen.text(), "the reply reached the screen while the stream was cut"
+        if cut != "finished_during_catch_up":
+            assert last not in screen.text(), "the reply reached the screen while reopens failed"
         _watch(screen, 2.0)
+        sess.proxy.release_item_reads()
         sess.proxy.allow_reopens()
         # The REPL's reopen backoff is up to 5 s.
         with contextlib.suppress(TimeoutError):
