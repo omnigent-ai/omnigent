@@ -1158,3 +1158,60 @@ def test_transient_read_failure_is_not_memoized_as_an_empty_scan(
     assert forwarder._subagent_parents_by_tool_use(transcript_path, subagents_dir) == {
         "toolu_child": None
     }
+
+
+def test_spawn_id_memo_invalidates_on_same_size_same_mtime_inode_replacement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An atomic replacement with equal size and mtime_ns changes the inode and
+    must not serve stale spawn tool-use IDs from the replaced file."""
+    scans = _count_transcript_scans(monkeypatch)
+    transcript_path = tmp_path / "transcript.jsonl"
+    old_payload = json.dumps(_spawn_record("toolu_old", "spawn", sidechain=False)) + "\n"
+    new_payload = json.dumps(_spawn_record("toolu_new", "spawn", sidechain=False)) + "\n"
+    assert len(old_payload) == len(new_payload)
+
+    fixed_ns = 1_700_000_000_000_000_000
+    transcript_path.write_text(old_payload, encoding="utf-8")
+    os.utime(transcript_path, ns=(fixed_ns, fixed_ns))
+    before = transcript_path.stat()
+
+    assert forwarder._spawn_tool_use_ids_cached(transcript_path, include_sidechains=False) == {
+        "toolu_old"
+    }
+
+    replacement = tmp_path / "replacement.jsonl"
+    replacement.write_text(new_payload, encoding="utf-8")
+    os.utime(replacement, ns=(fixed_ns, fixed_ns))
+    os.replace(replacement, transcript_path)
+    after = transcript_path.stat()
+    assert after.st_size == before.st_size
+    assert after.st_mtime_ns == before.st_mtime_ns
+    assert (after.st_dev, after.st_ino) != (before.st_dev, before.st_ino)
+
+    assert forwarder._spawn_tool_use_ids_cached(transcript_path, include_sidechains=False) == {
+        "toolu_new"
+    }
+    assert scans == [transcript_path, transcript_path]
+
+
+def test_spawn_id_scan_preserves_json_strings_with_unicode_line_separators(
+    tmp_path: Path,
+) -> None:
+    """Literal U+2028/U+2029 inside valid JSON strings must not split a JSONL
+    spawn record, and CRLF-delimited lines must still parse."""
+    transcript_path = tmp_path / "unicode.jsonl"
+    u2028_record = _spawn_record("toolu_u2028", "line1\u2028line2\u2029line3", sidechain=False)
+    crlf_record = _spawn_record("toolu_crlf", "crlf prompt", sidechain=False)
+    transcript_path.write_text(
+        json.dumps(u2028_record, ensure_ascii=False)
+        + "\n"
+        + json.dumps(crlf_record, ensure_ascii=False)
+        + "\r\n",
+        encoding="utf-8",
+    )
+
+    assert forwarder._spawn_tool_use_ids_cached(transcript_path, include_sidechains=False) == {
+        "toolu_u2028",
+        "toolu_crlf",
+    }

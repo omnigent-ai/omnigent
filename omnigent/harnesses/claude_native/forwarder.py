@@ -3035,11 +3035,15 @@ def _tool_use_ids_in_transcript(
         # ``errors="replace"`` tolerates a snapshot that ends mid-multibyte char
         # while Claude is writing; the mangled tail line fails JSON parse below
         # and is skipped, and the completed record is read on the next poll.
-        lines = transcript_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        # Split on LF rather than ``splitlines()`` so literal U+2028/U+2029
+        # inside valid JSON strings do not split a JSONL record in half.
+        lines = transcript_path.read_text(encoding="utf-8", errors="replace").split("\n")
     except OSError:
         return None
     tool_use_ids: set[str] = set()
     for line in lines:
+        if not line:
+            continue
         try:
             record = json.loads(line)
         except (json.JSONDecodeError, TypeError):
@@ -3070,8 +3074,10 @@ def _tool_use_ids_in_transcript(
 
 @dataclass(frozen=True)
 class _TranscriptSpawnIdCacheEntry:
-    """Spawn tool-use IDs cached for a transcript's size, mtime and sidechain mode."""
+    """Spawn tool-use IDs cached for a transcript's stat identity and sidechain mode."""
 
+    dev: int
+    ino: int
     size: int
     mtime_ns: int
     include_sidechains: bool
@@ -3109,6 +3115,8 @@ def _spawn_tool_use_ids_cached(
         cached = _SPAWN_TOOL_USE_ID_CACHE.pop(transcript_path, None)
         if (
             cached is not None
+            and cached.dev == stat.st_dev
+            and cached.ino == stat.st_ino
             and cached.size == stat.st_size
             and cached.mtime_ns == stat.st_mtime_ns
             and cached.include_sidechains == include_sidechains
@@ -3126,6 +3134,8 @@ def _spawn_tool_use_ids_cached(
     tool_use_ids = frozenset(scanned)
     with _SPAWN_TOOL_USE_ID_CACHE_LOCK:
         _SPAWN_TOOL_USE_ID_CACHE[transcript_path] = _TranscriptSpawnIdCacheEntry(
+            dev=stat.st_dev,
+            ino=stat.st_ino,
             size=stat.st_size,
             mtime_ns=stat.st_mtime_ns,
             include_sidechains=include_sidechains,
