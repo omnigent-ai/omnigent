@@ -3553,6 +3553,18 @@ async def test_an_outage_s_relays_share_the_host_offline_probe_reads(
     side_chat = session(
         labels={SIDE_CHAT_LABEL_KEY: "1", SIDE_CHAT_SOURCE_LABEL_KEY: offline_root}
     )
+    # Sixteen nested sub-agents under a hostless side chat of the offline root: the
+    # walk's 16-read budget runs out at the side chat, before its source's host.
+    deep_root = session(
+        labels={SIDE_CHAT_LABEL_KEY: "1", SIDE_CHAT_SOURCE_LABEL_KEY: offline_root}
+    )
+    chain = [deep_root]
+    for _ in range(16):
+        chain.append(session(kind="sub_agent", parent_conversation_id=chain[-1]))
+    deepest = chain[-1]
+    from omnigent.runner.routing import routing_host_id
+
+    assert routing_host_id(store.get_conversation(deepest), store) is None
     expected = {
         offline_root: True,
         online_root: False,
@@ -3564,6 +3576,7 @@ async def test_an_outage_s_relays_share_the_host_offline_probe_reads(
         rehosted: False,
         hostless: False,
         side_chat: True,
+        deepest: False,
     }
     if recovery_host:
         # The online host now owns its root's turn through recovery. Its sub-agents
@@ -3592,6 +3605,7 @@ async def test_an_outage_s_relays_share_the_host_offline_probe_reads(
                 runner_id=runner_id,
                 host_id=conv.host_id,
                 updated_at=conv.updated_at,
+                root_conversation_id=conv.root_conversation_id,
             ),
         )
     # After the relays bound: a hostless session moves onto the offline host, another
@@ -3619,12 +3633,21 @@ async def test_an_outage_s_relays_share_the_host_offline_probe_reads(
         # One host lookup per host left the registry; the online host needs none.
         assert sorted(host_rows) == sorted({offline_host, moved_to})
         recovery_sessions = [online_root] if recovery_host else []
-        # Full rows: each sub-agent parent once for its children, the deleted session
-        # (no binding), the side chat and its source (it routes through them) and each
-        # session whose host recovers interrupted sessions. The hostless session is
-        # neither a sub-agent nor a side chat, so it routes nowhere without a read.
+        # Full rows: each sub-agent parent once for its children, the deepest
+        # sub-agent's 16 ancestors once, the deleted session (no binding), the side
+        # chat and its source (it routes through them) and each session whose host
+        # recovers interrupted sessions. The hostless session is neither a sub-agent
+        # nor a side chat, so it routes nowhere without a read.
         assert sorted(full_reads) == sorted(
-            [offline_root, online_root, deleted, side_chat, offline_root, *recovery_sessions]
+            [
+                offline_root,
+                online_root,
+                *chain[:-1],
+                deleted,
+                side_chat,
+                offline_root,
+                *recovery_sessions,
+            ]
         )
         assert sorted(recovery_reads) == sorted(recovery_sessions)
         reconnect = await _connect_runner_tunnel(ap_app, runner_id)

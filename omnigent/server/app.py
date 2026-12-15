@@ -6145,15 +6145,6 @@ def create_app(
     )
     _relay_probe_shared: InflightShare[tuple[object, ...]] = InflightShare()
 
-    def _routing_host_via_parent(parent_id: str) -> tuple[bool, str | None]:
-        """A sub-agent's routing host from its parent's chain: ``(known, host_id)``."""
-        from omnigent.runner.routing import routing_host_id
-
-        parent = conversation_store.get_conversation(parent_id)
-        if parent is None:
-            return False, None  # the sub-agent's own walk falls back to its root
-        return True, routing_host_id(parent, conversation_store)
-
     async def _relay_routing_host(
         scope: tuple[object, ...],
         session_id: str,
@@ -6178,17 +6169,34 @@ def create_app(
                 snapshot is not None
                 and snapshot.kind == "sub_agent"
                 and snapshot.parent_conversation_id is not None
+                and snapshot.root_conversation_id is not None
             ):
-                parent_id = snapshot.parent_conversation_id
+                from omnigent.entities import Conversation as _Conversation
+                from omnigent.runner.routing import routing_host_id
+
+                # The sub-agent's own walk, from the fields it reads: siblings with the
+                # same parent and root walk the same ancestors with the same budget.
+                walk_from = _Conversation(
+                    id=session_id,
+                    created_at=0,
+                    updated_at=0,
+                    root_conversation_id=snapshot.root_conversation_id,
+                    kind="sub_agent",
+                    parent_conversation_id=snapshot.parent_conversation_id,
+                    runner_id=snapshot.runner_id,
+                )
                 try:
-                    known, routed = await _relay_probe_shared.run(
-                        ("route", *scope, parent_id),
-                        lambda: asyncio.to_thread(_routing_host_via_parent, parent_id),
+                    return await _relay_probe_shared.run(
+                        (
+                            "route",
+                            *scope,
+                            snapshot.parent_conversation_id,
+                            snapshot.root_conversation_id,
+                        ),
+                        lambda: asyncio.to_thread(routing_host_id, walk_from, conversation_store),
                     )
                 except Exception:  # noqa: BLE001 — retried below on the session's own row
-                    known, routed = False, None
-                if known:
-                    return routed
+                    pass
             try:
                 conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
             except Exception:  # noqa: BLE001 — unreadable: the relay fails the turn as before

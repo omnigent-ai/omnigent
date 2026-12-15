@@ -1,10 +1,8 @@
 """Shared reads for the relay host-offline probe at a runner outage's grace expiry.
 
-When a runner drops, every relay streaming from it reaches the same grace deadline
-and asks whether the runner's disconnect task is holding its turn for an offline
-host. Each used to read its own full conversation, its host's row and, for a
-sub-agent, its ancestors', so one outage put several executor jobs per session on
-the default executor at once. These helpers let the relays share those reads:
+Every relay of a dropped runner asks the probe the same question at the same deadline:
+is the runner's disconnect task holding this session's turn for an offline host? The
+relays share the probe's reads instead of each issuing its own:
 
 * :class:`InflightBatch` batches per-id lookups issued while an earlier batch is in
   flight, so each id is read after its caller asked, in one call per batch;
@@ -18,6 +16,7 @@ caller's context (workspace, user and, in managed deployments, background lease)
 from __future__ import annotations
 
 import asyncio
+import itertools
 from collections.abc import Awaitable, Callable, Hashable, Mapping
 from typing import Generic, TypeVar
 
@@ -81,7 +80,7 @@ class InflightBatch(Generic[V]):
         pending = self._pending.get(scope)
         if not pending:
             return
-        items = list(pending)[: self._max_batch]
+        items = list(itertools.islice(pending, self._max_batch))
         taken = {item: pending.pop(item) for item in items}
         if not pending:
             del self._pending[scope]
@@ -130,9 +129,10 @@ class InflightShare(Generic[K]):
             try:
                 return await asyncio.shield(flight)  # type: ignore[return-value]
             except asyncio.CancelledError:
-                if not flight.cancelled():
-                    raise  # this caller was cancelled
-                # The leader was cancelled: start over, leading if nobody else does.
+                current = asyncio.current_task()
+                if not flight.cancelled() or (current is not None and current.cancelling()):
+                    raise  # this caller was cancelled, alone or with the leader
+                # Only the leader was cancelled: start over, leading if nobody else does.
         flight = asyncio.get_running_loop().create_future()
         self._flights[key] = flight
         try:

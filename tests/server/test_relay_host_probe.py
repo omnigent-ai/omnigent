@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import threading
 
 import pytest
@@ -49,17 +50,31 @@ async def test_batch_reads_ids_that_arrive_during_a_read_in_the_next_call() -> N
     assert read.calls == [["a"], ["b", "c", "gone"]]
 
 
+_CALLER: contextvars.ContextVar[str] = contextvars.ContextVar("caller", default="?")
+
+
 @pytest.mark.asyncio
 async def test_batch_scopes_never_share_a_call_and_cap_its_size() -> None:
-    read = _GatedRead()
-    read.release.set()
+    calls: list[list[str]] = []
+
+    def read(ids: list[str]) -> dict[str, str]:
+        # Runs in the leading caller's context, so a shared call would leak it.
+        calls.append(list(ids))
+        return {item: f"{_CALLER.get()}:{item}" for item in ids}
+
     batch = InflightBatch(read, max_batch=2)
+
+    async def get(caller: str, item: str) -> str | None:
+        _CALLER.set(caller)
+        return await batch.get(caller, item)
+
     results = await asyncio.gather(
-        *(batch.get("ws-1", item) for item in "pqrs"), batch.get("ws-2", "p")
+        *(asyncio.create_task(get("ws-1", item)) for item in "pqrs"),
+        asyncio.create_task(get("ws-2", "p")),
     )
-    assert results == ["row-p", "row-q", "row-r", "row-s", "row-p"]
-    assert all(len(call) <= 2 for call in read.calls)
-    assert sorted(item for call in read.calls for item in call) == sorted("ppqrs")
+    assert results == ["ws-1:p", "ws-1:q", "ws-1:r", "ws-1:s", "ws-2:p"]
+    assert all(len(call) <= 2 for call in calls)
+    assert sorted(item for call in calls for item in call) == sorted("ppqrs")
 
 
 @pytest.mark.asyncio
@@ -148,3 +163,28 @@ async def test_share_failures_reach_joined_callers_and_a_cancelled_leader_is_rep
     with pytest.raises(asyncio.CancelledError):
         await leader
     assert await follower == "fresh"
+
+
+@pytest.mark.asyncio
+async def test_share_a_follower_cancelled_with_its_leader_stays_cancelled() -> None:
+    started: list[str] = []
+    blocked = asyncio.Event()
+
+    async def read(who: str) -> str:
+        started.append(who)
+        await blocked.wait()
+        return who
+
+    share: InflightShare[str] = InflightShare()
+    leader = asyncio.create_task(share.run("h", lambda: read("leader")))
+    await asyncio.sleep(0)
+    follower = asyncio.create_task(share.run("h", lambda: read("replacement")))
+    await asyncio.sleep(0)
+    # A relay teardown cancels both at once: the follower must not start a new read.
+    leader.cancel()
+    follower.cancel()
+    for task in (leader, follower):
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert started == ["leader"]
+    assert share._flights == {}
