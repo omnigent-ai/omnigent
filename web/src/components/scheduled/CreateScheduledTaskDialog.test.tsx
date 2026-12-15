@@ -9073,6 +9073,10 @@ describe("CreateScheduledTaskDialog policies", () => {
     });
     expect(screen.getByTestId("task-policies-list").textContent).toContain("allowed_tools");
     expect(screen.getByTestId("task-policies-hint").textContent).toContain("starts with these");
+    // Not one of the Advanced settings rows: the defaults are meant to be reviewed.
+    expect(
+      screen.getByTestId("task-policies-field").closest('[data-testid="task-top-level-controls"]'),
+    ).toBeNull();
 
     fireEvent.click(screen.getByRole("button", { name: "Remove policy slack_watched_channels" }));
     fireEvent.change(screen.getByLabelText("Automation title"), { target: { value: "Review" } });

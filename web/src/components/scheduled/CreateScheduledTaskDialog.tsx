@@ -1422,7 +1422,7 @@ function ScheduledTaskDialogContent({
   let policyRegistryBlockedReason: string | null = null;
   if (needsPolicyRegistry && policyRegistry === undefined) {
     policyRegistryBlockedReason = policyRegistryQuery.isError
-      ? "Couldn't load the policies. Retry under Advanced settings."
+      ? "Couldn't load the policies. Retry in the Policies row."
       : "Loading policies…";
   }
   // A schedule's saved workflow, sent as itself to a server that stores it: the server
@@ -1799,7 +1799,6 @@ function ScheduledTaskDialogContent({
       Boolean(pollingBlockedReason) ||
       (workerSettings !== null && Boolean(workerHarnessSettings.blockedReason)) ||
       (!isEdit && agents !== undefined && effectiveAgentId === null) ||
-      (policyRegistryBlockedReason !== null && policyRegistryQuery.isError) ||
       (mcpBlockedReason !== null && !mcpCatalog.loading));
   useEffect(() => {
     if (open && advancedBlocksSubmit) setAdvancedOpen(true);
@@ -2586,6 +2585,45 @@ function ScheduledTaskDialogContent({
                       </Select>
                     )}
 
+                    {/* Outside Advanced settings: a new automation starts with policies to review. */}
+                    {(policiesSupported || (savedPolicies?.length ?? 0) > 0) && (
+                      <div className="sm:col-span-6" data-testid="task-policies-section">
+                        {policiesSupported ? (
+                          <AutomationPoliciesField
+                            policies={shownPolicies}
+                            onPoliciesChange={(next) => {
+                              if (editingTask) {
+                                setPolicies(next);
+                                setPoliciesTouched(true);
+                              } else {
+                                setPolicyDraft((draft) =>
+                                  changedPolicyDraft(defaultPolicies, draft, next),
+                                );
+                              }
+                            }}
+                            hint={
+                              [
+                                !editingTask && defaultPolicies.length > 0
+                                  ? "A new automation starts with these. Remove one to lift its limits, or replace it to change them."
+                                  : null,
+                                unlistedServicesNote,
+                              ]
+                                .filter(Boolean)
+                                .join(" ") || undefined
+                            }
+                          />
+                        ) : (
+                          <AutomationPoliciesClearField
+                            policies={policies}
+                            onClear={() => {
+                              setPolicies([]);
+                              setPoliciesTouched(true);
+                            }}
+                          />
+                        )}
+                      </div>
+                    )}
+
                     <Collapsible
                       open={advancedOpen}
                       onOpenChange={setAdvancedOpen}
@@ -2875,42 +2913,6 @@ function ScheduledTaskDialogContent({
                               onChange={setOverlapMode}
                               triggerClassName={AUTOMATION_ADVANCED_CONTROL_TRIGGER_CLASS_NAME}
                             />
-                          )}
-
-                          {policiesSupported ? (
-                            <AutomationPoliciesField
-                              policies={shownPolicies}
-                              onPoliciesChange={(next) => {
-                                if (editingTask) {
-                                  setPolicies(next);
-                                  setPoliciesTouched(true);
-                                } else {
-                                  setPolicyDraft((draft) =>
-                                    changedPolicyDraft(defaultPolicies, draft, next),
-                                  );
-                                }
-                              }}
-                              hint={
-                                [
-                                  !editingTask && defaultPolicies.length > 0
-                                    ? "A new automation starts with these. Remove one to lift its limits, or replace it to change them."
-                                    : null,
-                                  unlistedServicesNote,
-                                ]
-                                  .filter(Boolean)
-                                  .join(" ") || undefined
-                              }
-                            />
-                          ) : (
-                            (savedPolicies?.length ?? 0) > 0 && (
-                              <AutomationPoliciesClearField
-                                policies={policies}
-                                onClear={() => {
-                                  setPolicies([]);
-                                  setPoliciesTouched(true);
-                                }}
-                              />
-                            )
                           )}
 
                           {(!sandboxMode || sandboxRepoCatalog.length > 0) && (

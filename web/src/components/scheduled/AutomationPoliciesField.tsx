@@ -13,7 +13,7 @@ interface AutomationPoliciesFieldProps {
 }
 
 /**
- * Advanced-settings row for the policies every session a run starts is given, picked
+ * Dialog row for the policies every session a run starts is given, picked
  * from the same registry as a session's own policies.
  */
 export function AutomationPoliciesField({
