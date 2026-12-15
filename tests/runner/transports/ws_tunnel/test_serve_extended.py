@@ -461,6 +461,51 @@ async def test_serve_tunnel_recycle_502_status_spreads_reconnect_delay(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("kill_switch", [False, True])
+async def test_serve_tunnel_backs_off_after_ten_recycles_in_a_row(
+    monkeypatch: pytest.MonkeyPatch,
+    kill_switch: bool,
+) -> None:
+    """From the 11th recycle in a row the runner climbs the normal ladder.
+
+    ``-runner_tunnel_recycle_backoff`` keeps the prompt recycle spread for every attempt.
+    """
+    streak = serve_module._RECYCLE_PROMPT_MAX_STREAK
+    sleeps: list[float] = []
+
+    async def _serve_once(app: Any, **kwargs: Any) -> None:
+        raise InvalidStatus(Response(502, "Bad Gateway", [], b""))  # type: ignore[arg-type]
+
+    async def _sleep(delay: float) -> None:
+        sleeps.append(delay)
+        if len(sleeps) >= streak + 3:
+            raise asyncio.CancelledError
+
+    def _uniform(a: float, b: float) -> float:
+        # The recycle spread is a marker value; the ladder's jitter is none.
+        return 1.75 if (a, b) == (0.5, 3.0) else 0.0
+
+    if kill_switch:
+        monkeypatch.setenv("OMNIGENT_FEATURES", "-runner_tunnel_recycle_backoff")
+    else:
+        monkeypatch.delenv("OMNIGENT_FEATURES", raising=False)
+    monkeypatch.setattr(serve_module, "_serve_tunnel_once", _serve_once)
+    monkeypatch.setattr(serve_module.asyncio, "sleep", _sleep)
+    monkeypatch.setattr(serve_module.random, "uniform", _uniform)
+
+    with pytest.raises(asyncio.CancelledError):
+        await serve_tunnel(
+            _noop_app,
+            server_url="http://localhost:8000",
+            runner_id="r1",
+            runner_version="0.1.0",
+        )
+
+    prompt = [1.75] * streak
+    assert sleeps == (prompt + [1.75] * 3 if kill_switch else prompt + [0.5, 1.0, 2.0])
+
+
+@pytest.mark.asyncio
 async def test_serve_tunnel_4003_close_code_still_escalates(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

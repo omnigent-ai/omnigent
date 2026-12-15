@@ -37,7 +37,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from tests._helpers.server_runner import server_runner
+from tests._helpers.server_runner import ServerRunner, server_runner
 
 _HINT_S = 6
 # The platform limiter's hint: a floor for the wait, which must still back off.
@@ -54,10 +54,11 @@ _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 @dataclass(frozen=True)
 class _Limit:
-    """How the front door answers tunnel upgrades: reject with 429, or accept then close."""
+    """How the front door answers tunnel upgrades: reject with *status*, or accept then close."""
 
     reject: bool
     retry_after_s: int | None = None
+    status: int = 429
     close_code: int = 1000
     close_reason: str = ""
     close_after_s: float = 0.0
@@ -109,7 +110,9 @@ class _TunnelFrontDoor:
         with self._lock:
             limit = self._limit if tunnel else None
             if tunnel:
-                outcome = "open" if limit is None else ("429" if limit.reject else "closed")
+                outcome = (
+                    "open" if limit is None else (str(limit.status) if limit.reject else "closed")
+                )
                 self.attempts.append((time.monotonic(), outcome))
         if limit is not None:
             headers = {
@@ -148,6 +151,17 @@ class _TunnelFrontDoor:
 
     @staticmethod
     def _answer(client: socket.socket, limit: _Limit, key: str) -> None:
+        if limit.reject and limit.status == 502:
+            # What an ingress answers while the app behind it is down.
+            body = b"Bad Gateway"
+            lines = [
+                b"HTTP/1.1 502 Bad Gateway",
+                b"content-type: text/plain",
+                b"content-length: " + str(len(body)).encode(),
+                b"connection: close",
+            ]
+            client.sendall(b"\r\n".join(lines) + b"\r\n\r\n" + body)
+            return
         if limit.reject:
             body = b'{"error":{"code":"rate_limited","message":"Too many requests."}}'
             lines = [
@@ -295,4 +309,93 @@ def test_runner_tunnel_honors_hints_and_backs_off_from_short_lived_closes(
                 f"{name}: {len(limited)} limited attempts in {_CLOSE_WINDOW_S:.0f} s, "
                 f"gaps {during} s; the delay never grew past 3 s"
             )
+    assert not failures, "\n".join(failures)
+
+
+# A long front-door outage: every tunnel upgrade is answered 502, as an ingress does
+# while the app behind it is down.
+_OUTAGE_S = 60.0
+# Consecutive recycles the runner retries promptly before backing off.
+_PROMPT_RECYCLES = 10
+# The prompt recycle redial waits 0.5-3 s; a gap past this one came from the backoff.
+_PROMPT_GAP_MAX_S = 3.0
+_BACKOFF_GAP_MIN_S = 4.5
+# The prompt cadence alone makes about 34 attempts in a minute; backing off makes about 18.
+_OUTAGE_MAX_ATTEMPTS = 25
+# The longest backed-off wait is 10 s plus 50% jitter.
+_OUTAGE_RECOVERY_S = 20.0
+
+
+def _wait_online(stack: ServerRunner, what: str) -> float:
+    """Wait until the runner is online again; return when it was, on the monotonic clock."""
+    deadline = time.monotonic() + _RECOVERY_TIMEOUT_S
+    while not _runner_online(stack.base_url, stack.runner_id):
+        assert time.monotonic() < deadline, (
+            f"runner did not reconnect after {what}:\n{stack.log_tail()}"
+        )
+        time.sleep(0.1)
+    return time.monotonic()
+
+
+@pytest.mark.timeout(300)
+# Released runners before this fix redial a sustained 502 promptly forever.
+@pytest.mark.min_runner_version("0.26.0")
+def test_runner_tunnel_backs_off_from_a_sustained_502_and_still_recycles_promptly(
+    tmp_path: Path,
+) -> None:
+    """A minute of 502 upgrades slows the runner down; a lone 1012 recycle stays prompt."""
+    with server_runner(tmp_path / "stack") as stack:
+        door = _TunnelFrontDoor(stack.port)
+        try:
+            stack.start_runner(env={"RUNNER_SERVER_URL": f"http://127.0.0.1:{door.port}"})
+            assert _runner_online(stack.base_url, stack.runner_id)
+            time.sleep(_STABLE_S)
+
+            started = door.limit(_Limit(reject=True, status=502))
+            time.sleep(_OUTAGE_S)
+            outage = door.attempts_between(started, time.monotonic())
+            door.lift()
+            lifted = time.monotonic()
+            recovered = _wait_online(stack, "the 502 outage")
+            assert stack.runner is not None and stack.runner.poll() is None, stack.log_tail()
+
+            # Long enough to count as a healthy tunnel, which ends the recycle streak.
+            time.sleep(_STABLE_S)
+            kicked = door.limit(
+                _Limit(reject=False, close_code=1012, close_reason="service restart")
+            )
+            deadline = kicked + 10.0
+            while not [
+                a for a in door.attempts_between(kicked, time.monotonic()) if a[1] != "open"
+            ]:
+                assert time.monotonic() < deadline, (
+                    f"no tunnel attempt after the kick:\n{stack.log_tail()}"
+                )
+                time.sleep(0.02)
+            door.lift()
+            _wait_online(stack, "the 1012 recycle")
+            kick = door.attempts_between(kicked, time.monotonic())
+        finally:
+            door.close()
+
+    failed = [at for at, outcome in outage if outcome == "502"]
+    gaps = [round(later - earlier, 2) for earlier, later in itertools.pairwise(failed)]
+    prompt, backed_off = gaps[: _PROMPT_RECYCLES - 1], gaps[_PROMPT_RECYCLES:]
+    failures: list[str] = []
+    # Positive evidence that the outage met the runner, and that a short one is unchanged.
+    if len(failed) <= _PROMPT_RECYCLES:
+        failures.append(f"only {len(failed)} attempts met the outage: {gaps}")
+    if any(gap > _PROMPT_GAP_MAX_S + 0.3 for gap in prompt):
+        failures.append(f"the first {_PROMPT_RECYCLES} recycles were not prompt: {prompt}")
+    if len(failed) > _OUTAGE_MAX_ATTEMPTS or max(backed_off, default=0.0) < _BACKOFF_GAP_MIN_S:
+        failures.append(
+            f"{len(failed)} attempts in {_OUTAGE_S:.0f} s of 502s; gaps after the "
+            f"{_PROMPT_RECYCLES}th: {backed_off} s; the redial never backed off"
+        )
+    if recovered - lifted > _OUTAGE_RECOVERY_S:
+        failures.append(f"back online {recovered - lifted:.1f} s after the outage lifted")
+    closed = [at for at, outcome in kick if outcome == "closed"]
+    reopened = [at for at, outcome in kick if outcome == "open" and closed and at > closed[0]]
+    if not closed or not reopened or reopened[0] - closed[0] > _PROMPT_GAP_MAX_S + 0.3:
+        failures.append(f"a 1012 recycle after a healthy tunnel was not prompt: {kick}")
     assert not failures, "\n".join(failures)
