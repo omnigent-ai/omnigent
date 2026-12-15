@@ -126,3 +126,45 @@ async def test_a_cancelled_writer_keeps_its_place_until_its_thread_write_finishe
     await asyncio.wait_for(second, timeout=5)
     assert order == ["first write done", "second write started"]
     assert session_write_order._queues == {}
+
+
+async def test_equal_ids_in_different_workspaces_do_not_share_a_queue() -> None:
+    from omnigent.db.db_models import workspace_scope
+
+    with workspace_scope(1):
+        holder = enqueue_session_writes(["s1"])
+    with workspace_scope(2):
+        other = enqueue_session_writes(["s1"])
+    await asyncio.wait_for(other.wait(), timeout=5)
+    other.release()
+    holder.release()
+    assert session_write_order._queues == {}
+
+
+async def test_a_bulk_ticket_gives_each_place_back_once_its_item_is_done() -> None:
+    """A later writer on the first id runs while the bulk ticket still holds the second."""
+    order: list[str] = []
+    second_item = asyncio.Event()
+    bulk = enqueue_session_writes(["a", "b"])
+
+    async def write_a() -> None:
+        order.append("bulk a")
+
+    await bulk.run("a", write_a)
+    later_on_a = asyncio.create_task(_run(enqueue_session_writes(["a"]), order, "later a"))
+    later_on_b = asyncio.create_task(_run(enqueue_session_writes(["b"]), order, "later b"))
+    await asyncio.wait_for(later_on_a, timeout=5)
+    assert order == ["bulk a", "later a"]
+    assert not later_on_b.done(), "b is still the bulk ticket's"
+
+    async def write_b() -> None:
+        await second_item.wait()
+        order.append("bulk b")
+
+    running_b = asyncio.create_task(bulk.run("b", write_b))
+    second_item.set()
+    await asyncio.wait_for(running_b, timeout=5)
+    bulk.release()
+    await asyncio.wait_for(later_on_b, timeout=5)
+    assert order == ["bulk a", "later a", "bulk b", "later b"]
+    assert session_write_order._queues == {}

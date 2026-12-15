@@ -22,6 +22,7 @@ from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server import session_write_order
 from omnigent.server.app import create_app
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
+from omnigent.server.routes.sessions import routes_core
 from omnigent.server.scheduled import session_triggers
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
@@ -85,7 +86,9 @@ def arrivals(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
         seen.append(ids)
         return real(ids)
 
+    # The single PATCH enqueues through session_write_order, the bulk route directly.
     monkeypatch.setattr(session_write_order, "enqueue_session_writes", record)
+    monkeypatch.setattr(routes_core, "enqueue_session_writes", record)
     return seen
 
 
@@ -386,7 +389,7 @@ async def test_malformed_and_provisional_ids_are_item_404s_beside_a_committed_ar
     auth_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Ids no row can match fail on their own items as the single PATCH does; the valid
-    archive commits and is read back label-free, alone."""
+    archive commits and is read back without labels."""
     valid = (await _create_session_as(auth_client, "", OWNER))["id"]
     bad_ids = ["temp:0123456789abcdef0123456789abcdef", "not-a-session-id"]
     singles = [
@@ -395,14 +398,14 @@ async def test_malformed_and_provisional_ids_are_item_404s_beside_a_committed_ar
         )
         for bad in bad_ids
     ]
-    reads: list[tuple[list[str], tuple[str, ...] | None]] = []
-    real_read = SqlAlchemyConversationStore.get_conversations
+    reads: list[tuple[str, tuple[str, ...] | None]] = []
+    real_read = SqlAlchemyConversationStore.get_conversation
 
-    def spy(self: Any, ids: list[str], *, label_keys: tuple[str, ...] | None = None) -> Any:
-        reads.append((list(ids), label_keys))
-        return real_read(self, ids, label_keys=label_keys)
+    def spy(self: Any, session_id: str, *args: Any, **kwargs: Any) -> Any:
+        reads.append((session_id, kwargs.get("label_keys")))
+        return real_read(self, session_id, *args, **kwargs)
 
-    monkeypatch.setattr(SqlAlchemyConversationStore, "get_conversations", spy)
+    monkeypatch.setattr(SqlAlchemyConversationStore, "get_conversation", spy)
 
     resp = await _bulk(
         auth_client,
@@ -416,8 +419,70 @@ async def test_malformed_and_provisional_ids_are_item_404s_beside_a_committed_ar
     for item, single in zip(failed, singles, strict=True):
         assert item["status"] == single.status_code == 404, (item, single.text)
         assert item["error"]["code"] == single.json()["error"]["code"]
+    # The closing read, after the write, is the last read of the valid row and loads no labels.
+    assert [keys for sid, keys in reads if sid == valid][-1] == (), reads
     assert (await _get(auth_client, valid, user=OWNER))["archived"] is True
-    assert ([valid], ()) in reads, reads
+
+
+async def test_a_database_error_on_one_item_leaves_the_items_around_it_committed(
+    auth_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A driver failure on the middle item is that item's 500; both neighbours commit."""
+    from sqlalchemy.exc import OperationalError
+
+    ids = [(await _create_session_as(auth_client, "", OWNER))["id"] for _ in range(3)]
+    real = SqlAlchemyConversationStore.update_conversation
+
+    def failing(self: Any, session_id: str, *args: Any, **kwargs: Any) -> Any:
+        if session_id == ids[1] and kwargs.get("archived") is True:
+            raise OperationalError("UPDATE conversations", {}, Exception("connection lost"))
+        return real(self, session_id, *args, **kwargs)
+
+    monkeypatch.setattr(SqlAlchemyConversationStore, "update_conversation", failing)
+    resp = await _bulk(auth_client, [{"session_id": s, "archived": True} for s in ids], user=OWNER)
+
+    assert resp.status_code == 200, resp.text
+    results = resp.json()["results"]
+    assert [r["session_id"] for r in results] == ids
+    assert [r["status"] for r in results] == [200, 500, 200], results
+    assert results[1]["error"]["code"] == "internal_error"
+    archived = [(await _get(auth_client, s, user=OWNER))["archived"] for s in ids]
+    assert archived == [True, False, True]
+
+
+async def test_a_grant_revoked_during_the_write_fails_the_closing_check_as_on_a_patch(
+    auth_app: FastAPI, auth_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The caller loses access while its archive is being written: the single PATCH's
+    closing access check answers 404, and so does the bulk item."""
+    from omnigent.server.auth import LEVEL_OWNER
+
+    caller = "co-owner-user"
+    permissions = auth_app.state.permission_store
+    single_id = (await _create_session_as(auth_client, "", OWNER))["id"]
+    bulk_id = (await _create_session_as(auth_client, "", OWNER))["id"]
+    for session_id in (single_id, bulk_id):
+        permissions.grant(caller, session_id, LEVEL_OWNER)
+    real = SqlAlchemyConversationStore.update_conversation
+
+    def revoking(self: Any, session_id: str, *args: Any, **kwargs: Any) -> Any:
+        written = real(self, session_id, *args, **kwargs)
+        if kwargs.get("archived") is True:
+            permissions.revoke(caller, session_id)
+        return written
+
+    monkeypatch.setattr(SqlAlchemyConversationStore, "update_conversation", revoking)
+    single = await auth_client.patch(
+        f"/v1/sessions/{single_id}", json={"archived": True}, headers={"X-Forwarded-Email": caller}
+    )
+    bulk = await _bulk(auth_client, [{"session_id": bulk_id, "archived": True}], user=caller)
+
+    assert single.status_code == 404, single.text
+    assert bulk.status_code == 200, bulk.text
+    item = bulk.json()["results"][0]
+    assert item["status"] == single.status_code, item
+    assert item["error"]["code"] == single.json()["error"]["code"]
+    assert "updated_at" not in item or item["updated_at"] is None
 
 
 # ── Events ───────────────────────────────────────────────────

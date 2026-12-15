@@ -326,7 +326,10 @@ from omnigent.server.session_orchestration import (
 )
 from omnigent.server.session_provenance import with_execution_source
 from omnigent.server.session_sharing import drop_disallowed_continuation_grants
-from omnigent.server.session_write_order import run_in_session_write_order
+from omnigent.server.session_write_order import (
+    enqueue_session_writes,
+    run_in_session_write_order,
+)
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.comment_store import CommentStore
@@ -4668,9 +4671,12 @@ def register_core_routes(
         return await _update_session(request, session_id, body, include_usage)
 
     async def _bulk_update_session_one(
-        request: Request, item: BulkUpdateSessionItem
+        request: Request, item: BulkUpdateSessionItem, user_id: str | None
     ) -> dict[str, Any]:
-        """Run one bulk item through the single PATCH's write path and report its outcome."""
+        """Run one bulk item through the single PATCH's checks and write path.
+
+        Every failure stays on this item, so the other items still run and report.
+        """
         from omnigent.server.app import omnigent_error_body
 
         fields = {key: getattr(item, key) for key in item.model_fields_set if key != "session_id"}
@@ -4684,29 +4690,48 @@ def register_core_routes(
                     fields,
                 )
             await _write_session_update(request, item.session_id, UpdateSessionRequest(**fields))
+            # The single PATCH's closing check: grants are read live after the write, and
+            # its row, read without labels, carries the response fields.
+            access = await _require_access_and_level(
+                user_id,
+                item.session_id,
+                LEVEL_READ,
+                permission_store,
+                conversation_store,
+                label_keys=(),
+            )
+            row = access.conversation or await asyncio.to_thread(
+                conversation_store.get_conversation, item.session_id, label_keys=()
+            )
+            if row is None:
+                raise OmnigentError("Session not found", code=ErrorCode.NOT_FOUND)
         except OmnigentError as exc:
             return {
                 "session_id": item.session_id,
                 "status": exc.http_status,
                 "error": omnigent_error_body(request, exc),
             }
-        except StatementError as exc:
-            if not isinstance(exc.orig, InvalidUuidError):
-                raise
-            # A malformed id addresses no row: the app's 404 for the single PATCH.
-            return {
-                "session_id": item.session_id,
-                "status": 404,
-                "error": {"code": ErrorCode.NOT_FOUND, "message": "Not found."},
-            }
-        except Exception:
+        except Exception as exc:
+            if isinstance(exc, StatementError) and isinstance(exc.orig, InvalidUuidError):
+                # A malformed id addresses no row: the app's 404 for the single PATCH.
+                return {
+                    "session_id": item.session_id,
+                    "status": 404,
+                    "error": {"code": ErrorCode.NOT_FOUND, "message": "Not found."},
+                }
             _logger.exception("Bulk session update failed for %s", item.session_id)
             return {
                 "session_id": item.session_id,
                 "status": 500,
                 "error": {"code": ErrorCode.INTERNAL_ERROR, "message": "Internal error"},
             }
-        return {"session_id": item.session_id, "status": 200}
+        return {
+            "session_id": item.session_id,
+            "status": 200,
+            "updated_at": row.updated_at,
+            "archived": row.archived,
+            "project_id": row.project_id,
+        }
 
     @router.post(
         "/sessions/bulk-update",
@@ -4719,10 +4744,12 @@ def register_core_routes(
     ) -> dict[str, list[dict[str, Any]]]:
         """Apply the same session PATCH to up to 100 sessions in one request.
 
-        Each item runs through the single PATCH's scope checks and decide-and-write path,
-        so its outcome matches a single PATCH on that session. Items apply independently,
-        in request order, and a failed item can be retried on its own; a request is never
-        replayed whole, since its other items already committed.
+        Each item runs through the single PATCH's scope checks, decide-and-write path and
+        closing access check, so its outcome matches a single PATCH on that session. Items
+        apply independently, in request order, and a failed item can be retried on its own;
+        a request is never replayed whole, since its other items already committed. Writes
+        to one session apply in handler-entry order across bulk requests and single PATCHes
+        on this replica.
 
         :returns: One result per item, in request order. A success carries the committed
             row's ``updated_at``, ``archived`` and ``project_id``. A failure carries the
@@ -4742,33 +4769,18 @@ def register_core_routes(
                 "bulk-update lists a session more than once", code=ErrorCode.INVALID_INPUT
             )
 
-        async def write_all() -> tuple[list[dict[str, Any]], dict[str, Conversation]]:
-            results = [await _bulk_update_session_one(request, item) for item in body.items]
-            # Only written rows, which have valid ids, and no labels: the response needs
-            # three scalar columns.
-            written = [
-                key for key, result in zip(keys, results, strict=True) if result["status"] == 200
-            ]
-            rows = await asyncio.to_thread(
-                conversation_store.get_conversations, written, label_keys=()
-            )
-            return results, rows
-
-        results, committed = await run_in_session_write_order(keys, write_all)
-        for key, result in zip(keys, results, strict=True):
-            if result["status"] != 200:
-                continue
-            row = committed.get(key)
-            if row is None:
-                result.update(
-                    status=404, error={"code": ErrorCode.NOT_FOUND, "message": "Session not found"}
+        user_id = _get_user_id(request, auth_provider)
+        # Places are taken now, on arrival, and each is given back once its item is done.
+        ticket = enqueue_session_writes(keys)
+        try:
+            results = [
+                await ticket.run(
+                    key, lambda item=item: _bulk_update_session_one(request, item, user_id)
                 )
-                continue
-            result.update(
-                updated_at=row.updated_at,
-                archived=row.archived,
-                project_id=row.project_id,
-            )
+                for key, item in zip(keys, body.items, strict=True)
+            ]
+        finally:
+            ticket.release()
         return {"results": results}
 
     async def _set_session_archived(
@@ -4944,8 +4956,8 @@ def register_core_routes(
     ) -> bool:
         """Decide and write one session PATCH: every check, guard, write, stop and event.
 
-        This is the whole decide-and-write path of the single PATCH, moved here unchanged so
-        the bulk route can call it once per id with identical results. It returns ``True``
+        The single PATCH and each bulk-update item share this path, so both decide and
+        write identically. It returns ``True``
         when a runner confirmed inherited placement and nothing was written, so the caller
         reads the snapshot without writing. Otherwise it returns ``False`` after the writes
         commit and the caller builds the response snapshot.

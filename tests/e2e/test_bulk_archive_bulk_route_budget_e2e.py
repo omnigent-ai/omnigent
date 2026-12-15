@@ -19,11 +19,12 @@ bulk path's cost must fit under it.
 Measured (single server per run, traced requests, ``N_SESSIONS`` sessions, OSS SQLite):
 
 * fallback, one PATCH per session: 55.0 SQL statements and 13.0 connection checkouts per session;
-* bulk route, chunks of 100: 34.1 SQL statements and 8.03 connection checkouts per session.
+* bulk route, chunks of 100: 41.0 SQL statements and 9.0 connection checkouts per session,
+  including each item's closing access check.
 
-Both counts were identical across three alternating runs per path.
+The counts are deterministic: repeated runs per path gave identical numbers.
 
-Budget: 44 statements and 10 checkouts per session. That leaves the bulk route about a quarter
+Budget: 44 statements and 10 checkouts per session. The bulk route fits with about a tenth
 of headroom on each count, and the fallback exceeds each budget by about a quarter.
 
 Server CPU per session is recorded but not asserted. The traced requests add export work,
