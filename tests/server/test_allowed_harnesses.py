@@ -2739,13 +2739,24 @@ async def test_allowed_codex_side_chat_reads_parent_once(
     monkeypatch.setattr(
         SqlAlchemyConversationStore, "get_conversation", _counting_get_conversation
     )
+    agent_reads: list[str] = []
+    real_agent_get = SqlAlchemyAgentStore.get
+
+    def _counting_agent_get(self: Any, agent_id: str, *a: Any, **kw: Any) -> Any:
+        if agent_id == watched.get("agent_id"):
+            agent_reads.append(agent_id)
+        return real_agent_get(self, agent_id, *a, **kw)
+
+    monkeypatch.setattr(SqlAlchemyAgentStore, "get", _counting_agent_get)
     transport = httpx.ASGITransport(app=app)
     message = {
         "type": "message",
         "data": {"role": "user", "content": [{"type": "input_text", "text": "follow up"}]},
     }
 
-    async def _parent_reads_for_one_message(client: httpx.AsyncClient, store: Any) -> int:
+    async def _parent_reads_for_one_message(
+        client: httpx.AsyncClient, store: Any
+    ) -> tuple[int, int]:
         agents = {a["name"]: a["id"] for a in (await client.get("/v1/agents")).json()["data"]}
         parent = await client.post(
             "/v1/sessions", json={"agent_id": agents["codex-native-ui"], "title": "parent"}
@@ -2769,22 +2780,27 @@ async def test_allowed_codex_side_chat_reads_parent_once(
         # the parent on another task; name it so the count covers only this request.
         store.set_task_summary(child.id, "Side chat")
         watched["parent_id"] = parent_id
+        watched["agent_id"] = agents["codex-native-ui"]
         before = len(parent_reads)
+        agents_before = len(agent_reads)
         resp = await client.post(f"/v1/sessions/{child.id}/events", json=message)
         assert resp.status_code < 300, resp.text
-        return len(parent_reads) - before
+        return len(parent_reads) - before, len(agent_reads) - agents_before
 
     try:
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
             store = get_conversation_store()
-            unrestricted = await _parent_reads_for_one_message(client, store)
+            unrestricted, unrestricted_agent = await _parent_reads_for_one_message(client, store)
             state["allowed"] = ["codex-native"]
-            restricted = await _parent_reads_for_one_message(client, store)
+            restricted, restricted_agent = await _parent_reads_for_one_message(client, store)
     finally:
         await runner_client.aclose()
 
     assert unrestricted == 1, unrestricted
     assert restricted == unrestricted, (unrestricted, restricted)
+    # Parent and side chat share the agent: admitting the parent reuses the row the
+    # message already loaded instead of reading it again.
+    assert restricted_agent == unrestricted_agent, (unrestricted_agent, restricted_agent)
 
 
 @pytest.mark.parametrize("recovery", ["closed", "unbound"])
@@ -4874,3 +4890,88 @@ async def test_refused_pending_startup_settles_once(
     assert "claude-sdk" in failures[0]
     settled = conversation_store.get_conversation(conv.id)
     assert settled is not None and settled.labels.get(STARTUP_LABEL) == "failed"
+
+
+async def test_pending_startup_retries_after_a_transient_harness_read_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A harness that can't be read for a moment leaves the startup pending for a retry.
+
+    Only a harness that is read and refused settles the startup as failed. When the
+    read fails, nothing is reported or launched, and the next scan admits the session
+    and starts its runner.
+    """
+    from types import SimpleNamespace
+
+    from omnigent.server.host_registry import HostRegistry
+    from omnigent.server.routes import sessions as sessions_facade
+    from omnigent.server.routes._sessions import helpers
+    from omnigent.server.startup_inputs import STARTUP_LABEL, ManagedStartupInputs
+
+    db_uri = f"sqlite:///{tmp_path / 'chat.db'}"
+    agent_store = SqlAlchemyAgentStore(db_uri)
+    conversation_store = SqlAlchemyConversationStore(db_uri)
+    file_store = SqlAlchemyFileStore(db_uri)
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    agent_cache = AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache")
+    _ensure_default_agents(agent_store, artifact_store, agent_cache)
+    init_runtime(
+        conversation_store=conversation_store,
+        agent_store=agent_store,
+        agent_cache=agent_cache,
+        file_store=file_store,
+    )
+    polly = agent_store.get_by_name("polly")
+    assert polly is not None
+    host_id = "cd" * 16
+    conv = conversation_store.create_conversation(title="pending start", agent_id=polly.id)
+    conversation_store.set_host_id(conv.id, host_id, workspace="/tmp/pending-start")
+    conversation_store.set_labels(conv.id, {STARTUP_LABEL: "pending"})
+    polly_harness = helpers._resolve_harness(conv)
+    assert polly_harness
+
+    real_resolve = helpers._resolve_harness
+    reads = {"failed": False}
+
+    def _fails_once(target: Any, *a: Any, **kw: Any) -> str | None:
+        if target.id == conv.id and not reads["failed"]:
+            reads["failed"] = True
+            return None  # as when the agent or bundle read fails for a moment
+        return real_resolve(target, *a, **kw)
+
+    launches: list[str] = []
+    failures: list[str] = []
+
+    async def _launch(target: Any, *_a: Any, **_kw: Any) -> Any:
+        launches.append(target.id)
+        return SimpleNamespace(error=None, error_code=None, runner_id="runner_started")
+
+    async def _no_housekeeping(*_a: Any, **_kw: Any) -> None:
+        return None
+
+    inputs = ManagedStartupInputs(conversation_store, HostRegistry())
+
+    async def _record_failure(
+        _session_id: str, _failure_id: str, message: str, **_kw: Any
+    ) -> None:
+        failures.append(message)
+
+    monkeypatch.setattr(helpers, "_resolve_harness", _fails_once)
+    monkeypatch.setattr(sessions_facade, "_launch_runner_on_host", _launch)
+    monkeypatch.setattr(inputs, "_housekeeping", _no_housekeeping)
+    monkeypatch.setattr(inputs, "_report_failure", _record_failure)
+    app = SimpleNamespace(state=SimpleNamespace(allowed_harnesses=lambda: [polly_harness]))
+    connection = SimpleNamespace(host_id=host_id)
+    try:
+        await inputs._recover_session(app, conv.id, connection)  # type: ignore[arg-type]
+        after_failed_read = conversation_store.get_conversation(conv.id)
+        assert after_failed_read is not None
+        assert after_failed_read.labels.get(STARTUP_LABEL) == "pending"
+        assert launches == [] and failures == []
+
+        await inputs._recover_session(app, conv.id, connection)  # type: ignore[arg-type]
+    finally:
+        await inputs.shutdown()
+
+    assert launches == [conv.id]
+    assert failures == []

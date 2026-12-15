@@ -6075,7 +6075,7 @@ def create_app(
                     _logger.warning(
                         "Not relaunching session=%s after its host returned: %s",
                         conv.id,
-                        refusal,
+                        refusal.message,
                         extra={"session_id": conv.id},
                     )
                     continue

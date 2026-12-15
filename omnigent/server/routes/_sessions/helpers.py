@@ -7475,7 +7475,23 @@ async def _note_workspace_recreated_on_host(
         _publish_external_conversation_item(conv.id, persisted[0])
 
 
-async def _host_launch_harness_refusal(conv: Conversation, app_state: Any) -> str | None:
+@dataclass(frozen=True)
+class _HostLaunchRefusal:
+    """Why the allowlist refused a request-less runner launch.
+
+    :param message: The refusal, e.g. ``"Harness 'claude-sdk' is not allowed ..."``.
+    :param unresolved: The harness couldn't be determined, as when an agent or bundle
+        read fails for a moment, rather than determined and refused. A later attempt
+        may succeed, so a caller retries instead of settling the session.
+    """
+
+    message: str
+    unresolved: bool = False
+
+
+async def _host_launch_harness_refusal(
+    conv: Conversation, app_state: Any
+) -> _HostLaunchRefusal | None:
     """Why the allowlist refuses launching *conv*'s harness, or ``None`` if it may launch.
 
     For runner launches no request admitted, such as a relaunch after a host
@@ -7500,16 +7516,21 @@ async def _host_launch_harness_refusal(conv: Conversation, app_state: Any) -> st
     routes_auto = conv.harness_override == "auto"
     try:
         require_wrapper_label_allowed(allowed, conv.labels)
-        if routes_auto and not any(
-            _normalize_harness_id(h) in allowed for h in _AUTO_ROUTING_HARNESSES
-        ):
-            return "No harness allowed on this server is available for auto harness selection"
-        harness = await asyncio.to_thread(
-            _resolve_harness, replace(conv, harness_override=None) if routes_auto else conv
+    except OmnigentError as exc:
+        return _HostLaunchRefusal(exc.message)
+    if routes_auto and not any(
+        _normalize_harness_id(h) in allowed for h in _AUTO_ROUTING_HARNESSES
+    ):
+        return _HostLaunchRefusal(
+            "No harness allowed on this server is available for auto harness selection"
         )
+    harness = await asyncio.to_thread(
+        _resolve_harness, replace(conv, harness_override=None) if routes_auto else conv
+    )
+    try:
         require_harness_in_allowlist(allowed, harness)
     except OmnigentError as exc:
-        return exc.message
+        return _HostLaunchRefusal(exc.message, unresolved=harness is None)
     return None
 
 

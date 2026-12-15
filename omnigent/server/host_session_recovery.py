@@ -495,10 +495,14 @@ class HostSessionRecoverer:
             return
         from omnigent.server.routes._sessions.helpers import _host_launch_harness_refusal
 
-        # A recovery launch starts the session's harness; a refused one stops for good.
+        # A recovery launch starts the session's harness; a refused one stops for good,
+        # while one whose harness can't be read yet waits for the next pass.
         refusal = await _host_launch_harness_refusal(conv, getattr(self.app, "state", None))
         if refusal is not None:
-            await self._fail(conv, recovery, f"Automatic session recovery stopped: {refusal}")
+            if not refusal.unresolved:
+                await self._fail(
+                    conv, recovery, f"Automatic session recovery stopped: {refusal.message}"
+                )
             return
         attempt = replace(
             recovery,

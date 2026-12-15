@@ -1847,7 +1847,7 @@ def register_events_routes(
                 conversation_store.get_conversation, conv.parent_conversation_id
             )
             if parent is not None:
-                await _check(parent)
+                await _check(parent, agent)
         return declared, parent
 
     async def _post_event_impl(
