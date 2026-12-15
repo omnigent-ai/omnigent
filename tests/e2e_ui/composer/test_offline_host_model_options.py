@@ -132,15 +132,18 @@ def test_offline_host_chat_stops_asking_for_host_models(
             f"was offline (seconds after open, status): {offline}"
         )
 
+        # Snapshot before the restart: the tab can ask again as soon as the push lands,
+        # which may be before wait_online returns.
+        before = len(seen)
+        restarted = time.monotonic()
         with isolated_host(
             tmp_path / "host-again", live_server, env=_host_env(tmp_path), host_id=host_id
         ) as again:
             again.wait_online(client, timeout=60)
-            back = time.monotonic()
-            deadline = back + _RECONNECT_TIMEOUT_S
-            while time.monotonic() < deadline and not any(t >= back for t, _ in seen):
+            deadline = time.monotonic() + _RECONNECT_TIMEOUT_S
+            while time.monotonic() < deadline and len(seen) <= before:
                 page.wait_for_timeout(500)
-            after = [(round(t - back, 1), status) for t, status in seen if t >= back]
+            after = [(round(t - restarted, 1), status) for t, status in seen[before:]]
             assert after, (
                 f"no model-options request within {_RECONNECT_TIMEOUT_S} s of the host "
                 "reconnecting"
