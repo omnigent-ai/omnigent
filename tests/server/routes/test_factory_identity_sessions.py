@@ -370,6 +370,52 @@ async def test_launch_window_statement_budget(
     assert len(statements) == expected, statements
 
 
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        ("disabled-owner", None),
+        ("factory-off", None),
+        ("no-lead", None),
+        ("open", 250_000),  # the default window, so a None above names the gate that closed
+    ],
+)
+async def test_launch_window_is_none_only_for_a_closed_gate(
+    client_for: Any,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    expected: int | None,
+) -> None:
+    client = client_for("factory")
+    # Factory is switched off after its Lead exists, so only the active check closes the gate.
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    if case == "factory-off":
+        SqlAlchemyFactorySettingsStore(db_uri).update(
+            project_id, actor_user_id=ALICE, changes={"enabled": False}
+        )
+    factory = client._transport.app.state.factory
+    if case == "disabled-owner":
+        monkeypatch.setattr(factory, "_enabled_for", lambda owner_id: False)
+    if case == "no-lead":
+        from omnigent.db.db_models import SqlProjectIdentity
+        from omnigent.db.utils import get_or_create_engine
+
+        with get_or_create_engine(db_uri).begin() as connection:
+            connection.execute(
+                sa.delete(SqlProjectIdentity).where(
+                    SqlProjectIdentity.workspace_id == 0,
+                    SqlProjectIdentity.project_id == project_id,
+                    SqlProjectIdentity.id == LEAD_IDENTITY_UUID,
+                )
+            )
+    session = SimpleNamespace(
+        id="launch-window-gate",
+        project_id=project_id,
+        labels={PROJECT_IDENTITY_LABEL_KEY: identity_id},
+    )
+    assert factory.identity_launch_window(session) == expected
+
+
 async def test_a_session_started_as_an_identity_takes_its_overrides_label_and_binding(
     client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
