@@ -2961,6 +2961,30 @@ def _host_status_reports_offline(result: _HostHttpResult | None) -> bool:
     return result.status_code == 404 and result.body.get("detail") == "host not found"
 
 
+def _host_status_state(
+    result: _HostHttpResult | None,
+) -> Literal["online", "offline", "unknown"]:
+    """
+    Classify a host-row probe result as online, offline, or unknown.
+
+    The server's own offline answer counts as offline, and so does a refused
+    connection at a loopback address (``result.unreachable``): the local
+    server is gone, so its host cannot be connected. A timeout, a remote
+    connection error, a 5xx, an auth rejection, or a body that can't be read
+    says nothing about the host, so it is ``"unknown"``: a busy server must
+    not be mistaken for a dead tunnel.
+
+    :param result: Probe result from :func:`_daemon_host_status_probe`.
+    :returns: ``"online"``, ``"offline"`` (see
+        :func:`_host_status_reports_offline`), or ``"unknown"``.
+    """
+    if _host_status_reports_online(result):
+        return "online"
+    if _host_status_reports_offline(result) or (result is not None and result.unreachable):
+        return "offline"
+    return "unknown"
+
+
 def _daemon_host_online(record: _HostDaemonRecord, *, timeout_s: float = 2.0) -> bool:
     """
     Probe whether a daemon's host is currently online on its server.
@@ -3163,24 +3187,37 @@ def _daemon_tunnel_recovers(
     grace_s: float = _DAEMON_RECONNECT_GRACE_S,
 ) -> bool:
     """
-    Return whether a daemon's host tunnel is (or quickly becomes) online.
+    Return whether a daemon's host is online, or its status unknown, within a grace window.
 
     Probes the host status immediately, then polls for up to *grace_s* to
     let a daemon mid-reconnect (after a transient tunnel drop) re-register
     before we judge it a zombie.
 
+    Only an offline answer (the server's own, or a refused connection to the
+    local server), held for the whole window, counts against the daemon. A
+    probe whose outcome is unknown (timeout, remote connection error, 5xx,
+    auth rejection) gives no definitive answer, so the daemon is kept.
+
     :param record: Daemon record to probe.
     :param grace_s: Seconds to keep polling for recovery, e.g. ``5.0``.
-    :returns: ``True`` if the host reports online within the grace window.
+    :returns: ``False`` only if every probe through the grace window is
+        offline (the server reports the host offline, or the local server
+        refuses the connection, i.e. ``unreachable``); ``True`` otherwise.
     """
-    if _daemon_host_online(record):
-        return True
     deadline = time.monotonic() + grace_s
-    while time.monotonic() < deadline:
-        time.sleep(0.5)
-        if _daemon_host_online(record):
+    while True:
+        state = _host_status_state(_daemon_host_status_probe(record))
+        if state == "online":
             return True
-    return False
+        if state == "unknown":
+            logging.getLogger(__name__).warning(
+                "host status unknown (no definitive answer from server); reusing daemon pid %s",
+                record.pid,
+            )
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.5)
 
 
 def _daemon_host_identity_changed(record: _HostDaemonRecord) -> bool:
