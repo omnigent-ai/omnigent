@@ -15,6 +15,7 @@ from typing import Annotated, Any
 from fastapi import APIRouter, Depends, FastAPI, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt
 
+from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.access import (
     FactoryAccess,
@@ -30,6 +31,7 @@ from omnigent.factory.project_settings import (
     FactorySettingsSnapshot,
     factory_turned_on,
 )
+from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.share_provider import SHARE_PAGE_MAX
 from omnigent.factory.stages import (
     STAGES_MAX,
@@ -40,16 +42,21 @@ from omnigent.factory.stages import (
 )
 from omnigent.factory.work_rules import WorkRules, project_work_rules
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ, canonical_grantee_id
+from omnigent.server.project_text_refresh import refresh_after_project_text_edit
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes._session_create_validation import (
     validate_factory_project_runtime_config,
 )
 from omnigent.server.routes.projects import shared_project_response
+from omnigent.server.routes.scheduled_task_permissions import scheduled_task_owner_id
 from omnigent.server.session_sharing import is_reserved_grantee
 from omnigent.stores.project_store.access import MAX_LEVELS_BATCH
 
 #: Default page of ``GET /v1/factory/shared-projects``.
 SHARED_PROJECTS_PAGE = 100
+CONNECTION_TASK_PAGE = 100
+CONNECTION_TASK_SCAN_MAX = 200
+CONNECTION_SOURCES = {"Jira", "Linear", "GitHub", "PagerDuty"}
 SHARE_LEVELS = {"viewer": LEVEL_READ, "editor": LEVEL_EDIT, "manager": LEVEL_MANAGE}
 SHARE_LEVEL_NAMES = {level: name for name, level in SHARE_LEVELS.items()}
 
@@ -138,6 +145,20 @@ def settings_view(
     return view
 
 
+def _settings_response(
+    factory: FactoryRuntime, project: Project, caller: FactoryCaller
+) -> dict[str, Any]:
+    """The settings response for *project*. Opening its seal may call the key service,
+    so routes run this in a thread rather than on the event loop."""
+    return settings_view(
+        factory.settings.snapshot(project),
+        caller,
+        factory.tickets.filter_groups,
+        beta_available=factory.beta_ready(),
+        owner_handoffs_available=factory.owner_handoffs_enabled(),
+    )
+
+
 def gate(
     access: FactoryAccess,
     *,
@@ -178,14 +199,72 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
     async def get_factory_settings(request: Request, caller: reader) -> dict[str, Any]:
         """The project's Factory settings."""
         factory = factory_for(request, caller.project.user_id)
-        return await asyncio.to_thread(
-            settings_view,
-            factory.settings.snapshot(caller.project),
-            caller,
-            factory.tickets.filter_groups,
-            beta_available=factory.beta_ready(),
-            owner_handoffs_available=factory.owner_handoffs_enabled(),
-        )
+        return await asyncio.to_thread(_settings_response, factory, caller.project, caller)
+
+    @router.get("/projects/{project_id}/factory/connections")
+    async def get_project_connections(request: Request, caller: reader) -> dict[str, Any]:
+        """Sanitized connection metadata for anyone who can read the project."""
+        from omnigent.factory.beta.slack_link import list_links
+        from omnigent.server.scheduled.schedule import trigger_service_name
+
+        factory = factory_for(request, caller.project.user_id)
+        tasks = getattr(request.app.state, "scheduled_task_store", None)
+        counts: dict[str, int] = {}
+        states: dict[str, set[str]] = {}
+        cursor = None
+        examined = 0
+        if tasks is not None:
+            while examined < CONNECTION_TASK_SCAN_MAX:
+                page, cursor, page_examined = await asyncio.to_thread(
+                    tasks.list_owner_page,
+                    scheduled_task_owner_id(caller.project.user_id),
+                    after=cursor,
+                    limit=min(CONNECTION_TASK_PAGE, CONNECTION_TASK_SCAN_MAX - examined),
+                    kinds=("automation",),
+                )
+                examined += page_examined
+                for task in page:
+                    service = trigger_service_name(task.prompt)
+                    if (
+                        task.project_id != caller.project.id
+                        or task.session_mode != "continue"
+                        or service is None
+                        or service not in CONNECTION_SOURCES
+                    ):
+                        continue
+                    counts[service] = counts.get(service, 0) + 1
+                    states.setdefault(service, set()).add(task.state)
+                if cursor is None:
+                    break
+
+        slack_count = 0
+        slack_more = False
+        if factory.beta_ready():
+            slack_page = await asyncio.to_thread(
+                list_links, factory.beta, caller.project.id, limit=CONNECTION_TASK_PAGE
+            )
+            slack_count = len(slack_page.items)
+            slack_more = slack_page.next_cursor is not None
+        sources = [
+            {
+                "provider": service.lower(),
+                "automation_count": counts[service],
+                "states": sorted(states[service]),
+            }
+            for service in ("Jira", "Linear", "GitHub", "PagerDuty")
+            if service in counts
+        ]
+        count = sum(counts.values()) + slack_count
+        more = cursor is not None or slack_more
+        return {
+            "object": "project.connections",
+            "configured_count": count,
+            "configured_count_more": more,
+            "source_scan_complete": cursor is None,
+            "sources": sources,
+            "slack_count": slack_count,
+            "slack_count_more": slack_more,
+        }
 
     @router.put("/projects/{project_id}/factory")
     async def set_factory(request: Request, body: FactoryOptIn, caller: owner) -> dict[str, Any]:
@@ -209,14 +288,7 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
         )
         if project is None:
             raise not_found()
-        return await asyncio.to_thread(
-            settings_view,
-            factory.settings.snapshot(project),
-            caller,
-            factory.tickets.filter_groups,
-            beta_available=factory.beta_ready(),
-            owner_handoffs_available=factory.owner_handoffs_enabled(),
-        )
+        return await asyncio.to_thread(_settings_response, factory, project, caller)
 
     @router.patch("/projects/{project_id}/factory/settings")
     async def update_factory_settings(
@@ -227,14 +299,7 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
         changes = body.model_dump(exclude_unset=True)
         factory = factory_for(request, caller.project.user_id)
         if not changes:
-            return await asyncio.to_thread(
-                settings_view,
-                factory.settings.snapshot(caller.project),
-                caller,
-                factory.tickets.filter_groups,
-                beta_available=factory.beta_ready(),
-                owner_handoffs_available=factory.owner_handoffs_enabled(),
-            )
+            return await asyncio.to_thread(_settings_response, factory, caller.project, caller)
         project = await asyncio.to_thread(
             factory.settings.update,
             caller.project.id,
@@ -244,14 +309,9 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
         )
         if project is None:
             raise not_found()
-        return await asyncio.to_thread(
-            settings_view,
-            factory.settings.snapshot(project),
-            caller,
-            factory.tickets.filter_groups,
-            beta_available=factory.beta_ready(),
-            owner_handoffs_available=factory.owner_handoffs_enabled(),
-        )
+        if "mandate" in changes:
+            refresh_after_project_text_edit(request.app, project)
+        return await asyncio.to_thread(_settings_response, factory, project, caller)
 
     @router.put("/projects/{project_id}/factory/stages")
     async def edit_stages(request: Request, body: StageEdit, caller: editor) -> dict[str, Any]:
@@ -269,6 +329,7 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
             caller.project.id,
             actor=caller.actor,
             actor_level=caller.level,
+            authority=caller.authority,
             # Leave unsent fields out, so stage_change keeps completion flags and outcomes.
             document=body.model_dump(mode="json", exclude={"moves"}, exclude_unset=True),
             moves=body.moves,

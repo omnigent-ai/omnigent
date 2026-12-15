@@ -32,6 +32,7 @@ class Feature(StrEnum):
     SESSION_ORCHESTRATION = "session_orchestration"
     SCRIPTED_SESSIONS = "scripted_sessions"
     SIBLING_SESSIONS = "sibling_sessions"
+    SIBLING_ROOM_PRECHECK = "sibling_room_precheck"
     PEER_SESSION_MESSAGING = "peer_session_messaging"
     CODEX_PLAN_AT_LAUNCH = "codex_plan_at_launch"
     USAGE_PAGE = "usage_page"
@@ -48,6 +49,7 @@ class Feature(StrEnum):
     GRID_SESSIONS_DISPLAY_UI = "grid_sessions_display_ui"
     AUTOMATIONS = "automations"
     AUTOMATIONS_V2 = "automations_v2"
+    SESSION_TRIGGERS = "session_triggers"
     ONE_TIME_AUTOMATIONS = "one_time_automations"
     AUTOMATION_RETRIES = "automation_retries"
     AUTOMATION_DEFERRED_STARTS = "automation_deferred_starts"
@@ -75,6 +77,7 @@ class Feature(StrEnum):
     WORKSPACE_SIDEBAR_V2 = "workspace_sidebar_v2"
     SIDEBAR_SAVED_VIEWS = "sidebar_saved_views"
     CHROME_BROWSER = "chrome_browser"
+    CHROME_BROWSER_AGENT_TOOLS = "chrome_browser_agent_tools"
     FLOATING_PANES = "floating_panes"
     SPACES = "spaces"
     SPACE_SHARING = "space_sharing"
@@ -91,9 +94,11 @@ class Feature(StrEnum):
     TERMINAL_FILE_UPLOAD = "terminal_file_upload"
     WORKING_COPY_SNAPSHOT = "working_copy_snapshot"
     COMPARISON_PATCH_DIFFS = "comparison_patch_diffs"
+    GITHUB_READ_BUDGET = "github_read_budget"
     HOST_SAVED_INPUT_SCAN = "host_saved_input_scan"
     SERVING_CAPACITY = "serving_capacity"
     SAVED_MESSAGE_DELIVERY = "saved_message_delivery"
+    TRANSIENT_ERROR_RETRIES = "transient_error_retries"
 
 
 class FeatureIntent(StrEnum):
@@ -196,6 +201,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         owner="server",
         review_by_release="0.24.0",
         default_enabled=True,
+    ),
+    FeatureDefinition(
+        feature=Feature.SIBLING_ROOM_PRECHECK,
+        description=(
+            "Refuse a create into a full session family before storing the session, with "
+            "the error the family join gives"
+        ),
+        owner="server",
+        review_by_release="0.32.0",
+        frontend_visible=False,
+        follows=Feature.SERVING_CAPACITY,
     ),
     FeatureDefinition(
         feature=Feature.PEER_SESSION_MESSAGING,
@@ -313,6 +329,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
             "only once every server sharing the database runs a release that reads them; an "
             "older one fails to decode the rows. Turning it off stops new timers, not "
             "existing ones"
+        ),
+        owner="server",
+        review_by_release="0.26.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.SESSION_TRIGGERS,
+        description=(
+            "Automations that run on Omnigent session and project events; needs "
+            "automations_v2. Turn it on only once every server on the database runs a "
+            "release with it, and off, with the event automations paused, before a rollback"
         ),
         owner="server",
         review_by_release="0.26.0",
@@ -555,11 +582,19 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         review_by_release="0.28.0",
     ),
     FeatureDefinition(
+        feature=Feature.CHROME_BROWSER_AGENT_TOOLS,
+        description=(
+            "With chrome_browser on, agents' browser tools drive the session host's own "
+            "Chrome instead of the desktop app's embedded browser"
+        ),
+        owner="server",
+        review_by_release="0.30.0",
+    ),
+    FeatureDefinition(
         feature=Feature.FLOATING_PANES,
         description="Float the session's panes as rounded cards on the sidebar's color",
         owner="web",
         review_by_release="0.27.0",
-        follows=Feature.WORKSPACE_SIDEBAR_V2,
     ),
     FeatureDefinition(
         feature=Feature.REDUCED_UI_POLLING,
@@ -654,12 +689,32 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         frontend_visible=False,
     ),
     FeatureDefinition(
+        feature=Feature.TRANSIENT_ERROR_RETRIES,
+        description=(
+            "In the CLI's and host's SDK client, also ride out 502, 503, 504, a reset or a read "
+            "timeout on reads and idempotent writes, within the 429 retry budget"
+        ),
+        owner="server",
+        review_by_release="0.32.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
         feature=Feature.COMPARISON_PATCH_DIFFS,
         description=(
             "Show the Changes review's diffs from the host's patch of the comparison, "
             "reading whole files only to expand them"
         ),
         owner="web",
+        review_by_release="0.33.0",
+        default_enabled=True,
+    ),
+    FeatureDefinition(
+        feature=Feature.GITHUB_READ_BUDGET,
+        description=(
+            "Spend less of the host's GitHub API budget: slower pull request polls, fewer "
+            "repeat reads, and a pause until GitHub's rate limit resets"
+        ),
+        owner="server",
         review_by_release="0.33.0",
         default_enabled=True,
     ),
@@ -721,6 +776,53 @@ class FeatureFlags:
 DeploymentGate = bool | Callable[[], bool]
 HarnessInstallGate = DeploymentGate
 McpDisabledServersGate = DeploymentGate
+
+
+# The flags this process serves with, read live, so what it sends runners can carry
+# its current answers; unset outside a server.
+_serving_feature_flags: Callable[[], FeatureFlags] | None = None
+
+
+def serve_feature_flags(current: Callable[[], FeatureFlags]) -> None:
+    """Record where this server's flags are read, for :func:`host_chrome_agent_tools_stamp`."""
+    global _serving_feature_flags
+    _serving_feature_flags = current
+
+
+def host_chrome_agent_tools_stamp() -> bool | None:
+    """
+    Whether agents' browser tools may drive the session host's Chrome, right now.
+
+    Stamped on what a server sends a runner, so a connected runner hears the feature
+    turned on without asking. ``None`` outside a server; a failing provider is off.
+    """
+    current = _serving_feature_flags
+    if current is None:
+        return None
+    try:
+        flags = current()
+        return flags.enabled(Feature.CHROME_BROWSER) and flags.enabled(
+            Feature.CHROME_BROWSER_AGENT_TOOLS
+        )
+    except Exception:  # a live provider fails closed
+        _logger.warning("Couldn't read the host Chrome agent flags; stamping off", exc_info=True)
+        return False
+
+
+def github_read_budget_stamp() -> bool | None:
+    """
+    Whether ``github_read_budget`` is on right now, stamped on the GitHub reads a server
+    forwards to a runner or host. ``None`` outside a server; a failing provider answers the
+    flag's default, on.
+    """
+    current = _serving_feature_flags
+    if current is None:
+        return None
+    try:
+        return current().enabled(Feature.GITHUB_READ_BUDGET)
+    except Exception:  # the default is the safe side: it only removes reads
+        _logger.warning("Couldn't read github_read_budget; stamping on", exc_info=True)
+        return True
 
 
 def deployment_gate_enabled(gate: DeploymentGate, name: str) -> bool:

@@ -1358,6 +1358,10 @@ export async function launchManagedHost(
  * `silent: true` persists without forwarding a live command into a native
  * harness. Use it only for persistence-only updates, such as detaching a
  * runner while clearing its model override.
+ *
+ * A change a rate limiter refuses (429) is sent again once the limit allows, like
+ * other user writes. A newer change of any of the same settings supersedes one still
+ * waiting, which then rejects with a superseded-write error (`isSupersededWrite`).
  */
 export async function updateSession(
   sessionId: string,
@@ -1427,6 +1431,9 @@ export async function updateSession(
     // (e.g. the pinned flag on unpin — see PATCH /v1/sessions handler).
     body.labels = updates.labels;
   }
+  // A newer change of any of these settings supersedes this one while it waits out a
+  // rate limit: its late retry would otherwise land after the newer pick and undo it.
+  const replaces = Object.keys(body).map((field) => `session:${sessionId}:setting:${field}`);
   if (updates.silent) {
     body.silent = true;
   }
@@ -1434,6 +1441,8 @@ export async function updateSession(
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
+    retryRateLimited: true,
+    replaces,
   });
   return sessionFromWire(await readJsonOrThrow<SessionResponseWire>(res));
 }
@@ -1972,6 +1981,14 @@ export function interrupt(
     // the user started meanwhile. Its caller resends it only while that turn lasts.
     { retryRateLimited: false, signal: opts?.signal },
   );
+}
+
+/**
+ * Move a running Claude Code native task (such as a shell command) to the background, as
+ * Ctrl+B does in its terminal. The turn continues while the task keeps running.
+ */
+export function runInBackground(sessionId: string): Promise<PostEventResponse> {
+  return postEvent(sessionId, { type: "run_in_background", data: {} });
 }
 
 /**

@@ -24,10 +24,12 @@ from omnigent.automations_availability import (
     SPACES_HEADER,
     USER_INBOX_HEADER,
 )
-from omnigent.entities import Conversation
+from omnigent.db.utils import shared_read_scope
+from omnigent.entities import Agent, Conversation
 from omnigent.errors import SESSION_AGENT_MISSING_MESSAGE, ErrorCode, OmnigentError
 from omnigent.factory.role_launch import role_requires_approval
 from omnigent.host.identity import MANAGED_HOST_TOKEN_HEADER
+from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.mcp_selection import (
     FACTORY_MCP_SELECTION,
     MCP_SELECTION_HEADER,
@@ -75,6 +77,7 @@ from omnigent.server.routes._auth_helpers import (
 from omnigent.server.routes._auth_helpers import (
     require_access_and_level as _require_access_and_level,
 )
+from omnigent.server.routes._auth_helpers import require_access_and_level_sync
 from omnigent.server.routes._auth_helpers import (
     require_agent_owner as _require_agent_owner,
 )
@@ -147,6 +150,10 @@ def register_agent_routes(
     host_registry: HostRegistry | None = None,
 ) -> None:
     """Register the agent sub-resource routes on router."""
+    # ``AgentCache.replace`` swaps an agent's extracted directory and asks its
+    # callers to coordinate. It runs in a worker thread, so keep replacements
+    # one at a time, as they were on the event loop.
+    replace_lock = asyncio.Lock()
 
     @router.get("/sessions/{session_id}/agent")
     async def get_session_agent(
@@ -201,7 +208,9 @@ def register_agent_routes(
             and host_registry is not None
             and native_coding_agent_for_agent_name(agent.name) is not None
         ):
-            normalized = host_interactive_shells_for_request(
+            # A host on another replica is detected from the host store, a DB read.
+            normalized = await asyncio.to_thread(
+                host_interactive_shells_for_request,
                 conv.host_id,
                 host_registry=host_registry,
                 runner_router=runner_router or get_server_runner_router(),
@@ -257,6 +266,34 @@ def register_agent_routes(
         :raises OmnigentError: If the session, agent, or bundle is
             not found.
         """
+
+        def _read_for_user(user_id: str | None) -> tuple[Conversation, bool, Agent | None]:
+            # One worker hop and one pool checkout: the access check, the edit
+            # check that decides redaction, the session row and its agent.
+            with shared_read_scope():
+                access = require_access_and_level_sync(
+                    user_id, session_id, LEVEL_READ, permission_store, conversation_store
+                )
+                conv = access.conversation
+                # The bundle can carry its author's credentials, so only EDIT
+                # callers get it verbatim; READ views elsewhere mask them too.
+                redacted = permission_store is not None and not check_session_access(
+                    user_id,
+                    session_id,
+                    LEVEL_EDIT,
+                    permission_store,
+                    conversation_store,
+                    conversation=conv,
+                )
+                conv = conv or conversation_store.get_conversation(session_id)
+                if conv is None:
+                    raise OmnigentError(
+                        f"Session not found: {session_id!r}",
+                        code=ErrorCode.NOT_FOUND,
+                    )
+                agent = agent_store.get(conv.agent_id) if conv.agent_id is not None else None
+                return conv, redacted, agent
+
         managed_token = request.headers.get(MANAGED_HOST_TOKEN_HEADER)
         redacted = False
         if managed_token:
@@ -268,39 +305,22 @@ def register_agent_routes(
                 managed = await asyncio.to_thread(
                     host_store.resolve_launch_token, conv.host_id, managed_token
                 )
-            if managed is None:
+            if conv is None or managed is None:
                 raise HTTPException(status_code=401, detail="unauthenticated host")
-        else:
-            user_id = _require_user(request, auth_provider)
-            access = await _require_access_and_level(
-                user_id, session_id, LEVEL_READ, permission_store, conversation_store
+            agent = (
+                await asyncio.to_thread(agent_store.get, conv.agent_id)
+                if conv.agent_id is not None
+                else None
             )
-            conv = access.conversation
-            # The bundle can carry its author's credentials, so only EDIT
-            # callers get it verbatim; READ views elsewhere mask them too.
-            if permission_store is not None:
-                redacted = not await asyncio.to_thread(
-                    check_session_access,
-                    user_id,
-                    session_id,
-                    LEVEL_EDIT,
-                    permission_store,
-                    conversation_store,
-                    conversation=conv,
-                )
-        if conv is None:
-            conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
-            if conv is None:
-                raise OmnigentError(
-                    f"Session not found: {session_id!r}",
-                    code=ErrorCode.NOT_FOUND,
-                )
+        else:
+            conv, redacted, agent = await asyncio.to_thread(
+                _read_for_user, _require_user(request, auth_provider)
+            )
         if conv.agent_id is None:
             raise OmnigentError(
                 "Session has no agent binding",
                 code=ErrorCode.INTERNAL_ERROR,
             )
-        agent = await asyncio.to_thread(agent_store.get, conv.agent_id)
         if agent is None:
             raise OmnigentError(SESSION_AGENT_MISSING_MESSAGE, code=ErrorCode.NOT_FOUND)
         if artifact_store is None:
@@ -543,10 +563,13 @@ def register_agent_routes(
             uses_tcp_egress,
         )
 
-        require_runtime_support(
+        routed_host_id = await asyncio.to_thread(routing_host_id, conv, conversation_store)
+        # The wrong-replica check reads the host store; keep it off the event loop.
+        await asyncio.to_thread(
+            require_runtime_support,
             registry_services(selected_mcp_spec(spec, conv.labels)),
             tcp_egress_required=uses_tcp_egress(spec),
-            host_id=await asyncio.to_thread(routing_host_id, conv, conversation_store),
+            host_id=routed_host_id,
             runner_id=conv.runner_id,
             host_registry=getattr(request.app.state, "host_registry", None),
             tunnel_registry=getattr(request.app.state, "tunnel_registry", None),
@@ -570,7 +593,7 @@ def register_agent_routes(
                 "Artifact store not configured",
                 code=ErrorCode.INTERNAL_ERROR,
             )
-        artifact_store.put(new_loc, bundle_bytes)
+        await asyncio.to_thread(artifact_store.put, new_loc, bundle_bytes)
         if agent_store.supports_config_edit:
             updated = await asyncio.to_thread(
                 agent_store.update, agent.id, new_loc, user_id, description=spec.description
@@ -585,10 +608,18 @@ def register_agent_routes(
 
         if agent_cache is not None:
             # Only server agents may expand ${VAR} against the server env;
-            # user agents are tenant input.
-            agent_cache.replace(
-                agent.id, new_loc, bundle_bytes, expand_env=agent.operator_authored
-            )
+            # user agents are tenant input. The swap re-extracts the whole
+            # bundle and deletes the old one, so it runs off the loop; a
+            # cancelled request still waits for it, leaving the cache in step
+            # with the stored bundle.
+            async with replace_lock:
+                await to_thread_joined(
+                    agent_cache.replace,
+                    agent.id,
+                    new_loc,
+                    bundle_bytes,
+                    expand_env=agent.operator_authored,
+                )
 
         return await asyncio.to_thread(
             _to_agent_object,

@@ -44,7 +44,11 @@ import { ShellCommandContext, ShellCommandDraftContext } from "./ShellCommandCon
 import { useSplitOnScreen } from "./chatPaneToolbarHost";
 import { ChatPaneStrip } from "./ChatPaneStrip";
 import { usePanesView } from "./panesViewGate";
-import { useFloatingPanes, useFloatingPanesShown } from "./useFloatingPanes";
+import {
+  useFloatingLayoutShown,
+  useFloatingPanes,
+  useFloatingPanesShown,
+} from "./useFloatingPanes";
 import {
   Outlet,
   useLocation,
@@ -176,7 +180,7 @@ import { isFeatureEnabled, isSingleUserMode, SHARING_OFF_REASON } from "@/lib/ca
 import { useProjectKanbanEnabled } from "@/lib/projectKanbanPreferences";
 import { isCurrentServerLocal } from "@/lib/serverOrigin";
 import { holdsInitialDraft, isTempConvId, useChatStore } from "@/store/chatStore";
-import { tasksRequestSelectsTab, useSessionTasksActions } from "@/store/sessionTasksActions";
+import { useSessionTasksActions } from "@/store/sessionTasksActions";
 import { useCanStartSideChat } from "@/hooks/usePermissions";
 import { supportsSideChat } from "@/lib/sideChat";
 import { subagentTabId } from "@/lib/subagentTabs";
@@ -239,7 +243,6 @@ import { ForkDialogContextProvider, type ForkDialogContextValue } from "./ForkDi
 import { resolveDefaultShell } from "./preferredShell";
 import { type ShellCloseCallbacks, WorkspacePanel } from "./WorkspacePanel";
 import { SessionRail } from "./SessionRail";
-import { TasksTabOnOpen } from "./TasksTabOnOpen";
 import {
   SessionCostButton,
   SessionOverview,
@@ -424,6 +427,7 @@ function sessionActionGates({
 }
 
 function useHeaderConversation(conversationId: string | undefined, conversationsLoading: boolean) {
+  const serverInfo = useServerInfo();
   const hasFixedFactoryProject = useFactorySessionProjectFixed();
   const serverConversationId = isTempConvId(conversationId) ? undefined : conversationId;
   // By-id reads, so other sessions' row updates skip the shell.
@@ -549,7 +553,6 @@ function useHeaderConversation(conversationId: string | undefined, conversations
     openSessionRow,
     permissionLevel,
   ]);
-  const serverInfo = useServerInfo();
   const { canShare, canFork, shareDisabledReason } = sessionActionGates({
     conversationId,
     isKnownTopLevel,
@@ -695,6 +698,7 @@ function AppShellImpl() {
   const pullRequestsV2 = usePullRequestsV2();
   const floatingPanes = useFloatingPanes();
   const floatingPanesShown = useFloatingPanesShown();
+  const floatingLayoutShown = useFloatingLayoutShown();
   const panesView = usePanesView();
   // The panes view shows the incoming session's panes from the store's switch, before the route
   // commits; its column switches with them, so they never paint in the outgoing session's card.
@@ -2132,6 +2136,7 @@ function AppShellImpl() {
         const leftFullScreen =
           tabsLinkRestoreRef.current !== restoredWorkspace && !!restoredWorkspace?.exitedMaximized;
         if (!leftFullScreen) sidebarOpenBeforeMaximizeRef.current = sidebarOpen;
+        maximizeKeptSidebarRef.current = false;
         setSidebarOpen(false);
         setRightPanelMaximized(true);
       }
@@ -2411,26 +2416,24 @@ function AppShellImpl() {
     }
     setSidebarOpen(sidebarOpenBeforeMaximizeRef.current);
   }, [setSidebarOpen]);
-  // A space opened from inside Omnigent or maximized from its right-sidebar tab fills the screen
-  // and leaves the sidebar as it was, open or closed, and leaving full screen leaves it as the
-  // viewer then has it. A space tab never has a file selected, so the file URL is left alone.
+  // A space that fills the screen leaves the sidebar as it was, open or closed, and leaving full
+  // screen leaves it as the viewer then has it. A space tab never has a file selected, so the file
+  // URL is left alone.
   const maximizeRightPanelKeepingSidebar = useCallback(() => {
     if (rightPanelMaximized) return;
     maximizeKeptSidebarRef.current = true;
     setRightPanelMaximized(true);
   }, [rightPanelMaximized]);
-  // A space link opened fresh in a new tab fills the screen and collapses the sidebar, without
-  // reopening the sidebar when the viewer later exits full screen.
-  const maximizeRightPanelCollapsingSidebar = useCallback(() => {
-    maximizeKeptSidebarRef.current = true;
-    setSidebarOpen(false);
-    if (!rightPanelMaximized) setRightPanelMaximized(true);
-  }, [rightPanelMaximized, setSidebarOpen]);
+  // Full screen for a file collapses the sidebar and exit reopens it. A space shown in the panel
+  // never changes the sidebar, whichever control entered full screen.
   const toggleRightPanelMaximized = useCallback(() => {
     if (!rightPanelMaximized) {
-      maximizeKeptSidebarRef.current = false;
-      sidebarOpenBeforeMaximizeRef.current = sidebarOpen;
-      setSidebarOpen(false);
+      const spaceShown = useSpaceRailRequest.getState().shownSpaceId !== null;
+      maximizeKeptSidebarRef.current = spaceShown;
+      if (!spaceShown) {
+        sidebarOpenBeforeMaximizeRef.current = sidebarOpen;
+        setSidebarOpen(false);
+      }
     } else {
       restoreSidebarAfterMaximize();
     }
@@ -2761,15 +2764,14 @@ function AppShellImpl() {
         : [],
     [conversationId, sessionSpaces],
   );
-  // A click on the task preview or a task's marker, the agent's first plan, or opening a
-  // session with tasks asks for its Tasks tab; clear the one-shot request, then show it.
+  // A click on the task preview or a task's marker, or the agent's first plan, asks for its
+  // Tasks tab; clear the one-shot request, then show it. Opening a session keeps its own tab.
   const tasksTabToOpen = useSessionTasksActions((state) => state.tasksTabToOpen);
   useEffect(() => {
     if (tasksTabToOpen === null || tasksTabToOpen !== conversationId) return;
     const requestedBy = useSessionTasksActions.getState().tasksTabRequestedBy;
     useSessionTasksActions.setState({ tasksTabToOpen: null, tasksTabRequestedBy: "click" });
-    if (!railTabsAvailable.tasks || !tasksRequestSelectsTab(requestedBy, tabsModeRef.current))
-      return;
+    if (!railTabsAvailable.tasks) return;
     if (isMobileViewport()) {
       // Only a click opens the phone drawer; automatic requests would cover the chat.
       if (requestedBy !== "click") return;
@@ -2779,8 +2781,6 @@ function AppShellImpl() {
       }
     }
     selectRightRailTab("tasks");
-    // The rail keeps the session's saved open state, else the Workspace panel default.
-    if (requestedBy === "session-open") return;
     if (tabsModeRef.current) revealTabsSidebar();
     else setRightPanelOpenAnimated(true);
   });
@@ -3724,10 +3724,6 @@ function AppShellImpl() {
             data-ios-native={isIOSShell() ? "true" : undefined}
             data-android-native={isAndroidShell() ? "true" : undefined}
           >
-            <TasksTabOnOpen
-              conversationId={serverConversationId}
-              skip={canvasMode || hasWorkspaceUrlSignal(searchParams)}
-            />
             {/* Frameless-window titlebar stand-in (macOS Electron only): the
           sidebar's electron top margin (see index.css) frees this strip of
           canvas for the traffic lights, and the strip is the window's one
@@ -3901,9 +3897,9 @@ function AppShellImpl() {
                     hasRailContent={hasRailContent}
                     rightPanelOpen={rightPanelOpen}
                     onToggleRightPanel={toggleRightPanel}
-                    // The floating tabs sidebar collapses from its own corner button, where the toggle sits.
+                    // In the floating design the tabs sidebar collapses from its own corner button, where the toggle sits.
                     rightPanelCollapsesItself={rightPanelCollapsesItself({
-                      floatingPanesShown,
+                      floatingLayoutShown,
                       tabsSidebar,
                       tabsInDrawer,
                       rightPanelOpen,
@@ -4143,7 +4139,6 @@ function AppShellImpl() {
                     maximized={rightPanelMaximized}
                     onToggleMaximized={toggleRightPanelMaximized}
                     onMaximizeKeepingSidebar={maximizeRightPanelKeepingSidebar}
-                    onMaximizeCollapsingSidebar={maximizeRightPanelCollapsingSidebar}
                     sidebarOpen={sidebarOpen}
                     onOpenSidebar={handleSidebarOpen}
                     permissionLevel={permissionLevel}
@@ -4165,7 +4160,6 @@ function AppShellImpl() {
                   active={!conversationId}
                   sidebarOpen={sidebarOpen}
                   onOpenSidebar={handleSidebarOpen}
-                  onSidebarOpenChange={setSidebarOpen}
                 />
               </div>
 

@@ -16,6 +16,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { showToast } from "@/components/ui/toast";
+import { TooltipProvider } from "@/components/ui/tooltip";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO, type ServerInfo } from "@/lib/capabilities";
 import * as api from "@/lib/scheduledTasksApi";
@@ -122,16 +123,18 @@ function renderPanel({
   return render(
     <QueryClientProvider client={client}>
       <CapabilitiesProvider info={info}>
-        <MemoryRouter initialEntries={["/projects/Payments"]}>
-          <FactoryProjectAutomations
-            projectId={PROJECT_ID}
-            projectName="Payments"
-            owner={owner}
-            focusOnOpen={false}
-            onClose={() => {}}
-          />
-          <LocationProbe />
-        </MemoryRouter>
+        <TooltipProvider>
+          <MemoryRouter initialEntries={["/projects/Payments"]}>
+            <FactoryProjectAutomations
+              projectId={PROJECT_ID}
+              projectName="Payments"
+              owner={owner}
+              focusOnOpen={false}
+              onClose={() => {}}
+            />
+            <LocationProbe />
+          </MemoryRouter>
+        </TooltipProvider>
       </CapabilitiesProvider>
     </QueryClientProvider>,
   );

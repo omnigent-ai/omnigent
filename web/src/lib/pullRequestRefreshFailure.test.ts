@@ -1,7 +1,12 @@
 // Which reads that come back without a shown PR keep it, and why the page says they failed.
 
 import { describe, expect, it } from "vitest";
-import { lostLoadedPullRequest, lostPullRequestReason } from "@/lib/pullRequestRefreshFailure";
+import {
+  keepsShownPullRequest,
+  lostLoadedPullRequest,
+  lostPullRequestReason,
+  refreshFailureReason,
+} from "@/lib/pullRequestRefreshFailure";
 import {
   normalizePullRequestInfo,
   type PullRequestInfo,
@@ -91,6 +96,18 @@ describe("lostLoadedPullRequest", () => {
     expect(lostLoadedPullRequest(SHOWN, info(overrides as Partial<PullRequestInfo>))).toBe(lost);
   });
 
+  it.each([
+    ["no answer", "no_answer", "rate_limited"],
+    ["a refusal", "failed", "not_found"],
+  ])("never keeps the shown PR for %s about another PR", (_case, pr_read, pr_read_reason) => {
+    const other = info({ ...UNOPENED, selected_pr_url: `${PR}0`, pr_read, pr_read_reason });
+    expect(keepsShownPullRequest(SHOWN, other)).toBe(false);
+    // The same PR's failed read keeps it, whatever the case of its URL.
+    const same = info({ ...UNOPENED, selected_pr_url: PR.toUpperCase(), pr_read, pr_read_reason });
+    expect(keepsShownPullRequest(SHOWN, same)).toBe(true);
+    expect(keepsShownPullRequest(info(UNOPENED), same)).toBe(false);
+  });
+
   it("lets the next read through once the page forgot the PR's account", () => {
     // After an account switch, the new account's answer shows even when it can't open the PR.
     const forgotten = { ...SHOWN, account_changed: true as const };
@@ -121,5 +138,66 @@ describe("lostLoadedPullRequest", () => {
         }),
       ),
     ).toMatch(/in time/);
+  });
+});
+
+describe("refreshFailureReason", () => {
+  const read = (pr_read: string, pr_read_reason?: string) =>
+    info({ ...UNOPENED, pr_read, ...(pr_read_reason ? { pr_read_reason } : {}) });
+
+  it("fails every read GitHub gave no answer for, first or later, with retrying copy", () => {
+    const rateLimited = read("no_answer", "rate_limited");
+    expect(refreshFailureReason(undefined, rateLimited)).toBe(
+      "GitHub is rate limiting the session’s host. Retrying.",
+    );
+    expect(refreshFailureReason(SHOWN, rateLimited)).toBe(
+      "GitHub is rate limiting the session’s host. Retrying.",
+    );
+  });
+
+  it("keeps a shown PR through a refused read, with the host's reason", () => {
+    expect(refreshFailureReason(SHOWN, read("failed", "not_found"))).toBe(
+      "GitHub says this pull request doesn’t exist, or the account can’t see it.",
+    );
+    expect(refreshFailureReason(SHOWN, read("failed", "<b>x</b>"))).toBe(
+      "GitHub couldn’t open this pull request.",
+    );
+  });
+
+  it("takes a refused first read, and a refused sign-in, as the answer", () => {
+    expect(refreshFailureReason(undefined, read("failed", "not_found"))).toBeNull();
+    expect(refreshFailureReason(SHOWN, read("failed", "bad_credentials"))).toBeNull();
+    expect(refreshFailureReason(SHOWN, read("failed", "auth_required"))).toBeNull();
+  });
+
+  it("takes an answer, and keeps the older guess for a host that doesn't classify", () => {
+    expect(refreshFailureReason(SHOWN, info({ pr_read: "answered" }))).toBeNull();
+    expect(refreshFailureReason(SHOWN, info(UNOPENED))).toBe(lostPullRequestReason(info(UNOPENED)));
+    expect(refreshFailureReason(undefined, info(UNOPENED))).toBeNull();
+  });
+});
+
+describe("refreshFailureReason when gh auth status says the sign-in is broken", () => {
+  const broken = { ...UNOPENED, accounts: [{ ...ACCOUNT, state: "error" }] };
+
+  it.each([
+    ["failed", "other"],
+    ["failed", "forbidden"],
+    ["no_answer", "unavailable"],
+  ])(
+    "replaces a shown PR, and takes a first read, over a %s/%s PR read",
+    (pr_read, pr_read_reason) => {
+      const next = info({ ...broken, pr_read, pr_read_reason });
+      expect(refreshFailureReason(SHOWN, next)).toBeNull();
+      expect(refreshFailureReason(undefined, next)).toBeNull();
+    },
+  );
+});
+
+describe("refreshFailureReason after an account switch", () => {
+  it("takes a no-answer read as the new account's answer, not the old account's PR", () => {
+    const switched = { ...SHOWN, account_changed: true as const };
+    const next = info({ ...UNOPENED, pr_read: "no_answer", pr_read_reason: "rate_limited" });
+    expect(refreshFailureReason(switched, next)).toBeNull();
   });
 });

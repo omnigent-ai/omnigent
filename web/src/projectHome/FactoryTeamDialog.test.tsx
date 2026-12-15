@@ -429,7 +429,7 @@ function renderOptIn(factory: boolean) {
 }
 
 /**
- * Opens the Team on the Lead through the rail's Team panel, opening the panel unless it's
+ * Opens Agent teams on the Lead through the rail's Team panel, opening the panel unless it's
  * already open; most tests read its settings, so this unfolds them too.
  */
 async function openTeam({ unfold = true }: { unfold?: boolean } = {}) {
@@ -437,7 +437,8 @@ async function openTeam({ unfold = true }: { unfold?: boolean } = {}) {
     fireEvent.click(await screen.findByRole("tab", { name: "Team" }));
   const panel = await screen.findByRole("tabpanel", { name: "Team" });
   fireEvent.click(within(panel).getByRole("button", { name: "Edit team" }));
-  const dialog = await screen.findByTestId("factory-team-dialog");
+  const editor = await screen.findByTestId("factory-team-editor");
+  const dialog = editor.closest<HTMLElement>('[role="dialog"]') ?? editor;
   await within(dialog).findByRole("navigation", { name: "Team" });
   if (unfold) unfoldSettings(dialog);
   return dialog;
@@ -617,6 +618,7 @@ describe("a role's session settings", () => {
           ...(redacted ? { model: "gpt-5" } : PLACED.session_overrides),
           ...(legacyAgent ? { agent_id: PLACED.agent_id } : {}),
         },
+        saved_permission_mode: "approve-for-me",
       };
       const recorded = serve({ owned: false, level: MANAGER, identities: [LEAD, role] });
       renderHome();
@@ -627,8 +629,10 @@ describe("a role's session settings", () => {
           (call) => call.method === "GET" && call.path.startsWith(`${PROJECT}/identities`),
         )?.path,
       ).toBe(`${PROJECT}/identities?limit=100`);
+      expect(within(dialog).getByText("Set by owner: Agent, Workspace.")).toBeInTheDocument();
+      expect(within(dialog).getByText("Saved: approve-for-me")).toBeInTheDocument();
       expect(
-        within(dialog).getByText("Set by owner: Agent, Permission mode, Workspace."),
+        within(dialog).getByText("Only the project owner can change this."),
       ).toBeInTheDocument();
       expect(dialog).not.toHaveTextContent("ag_codex");
 
@@ -776,6 +780,40 @@ describe("a role's session settings", () => {
     fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
     await waitFor(() => expect(writes(recorded)).toHaveLength(2));
     expect(JSON.parse(writes(recorded)[1].body!)).toMatchObject({ agent_id: null });
+  });
+
+  it("offers the owner the modes a role's harness accepts, and resets to inherit", async () => {
+    const supported = {
+      ...DESIGNER,
+      agent_id: "ag_claude",
+      session_overrides: { permission_mode: "plan", workspace: "/work/design" },
+      saved_permission_mode: "plan",
+    };
+    const recorded = serve({ owned: true, identities: [LEAD, supported] });
+    renderHome();
+    const dialog = await openTeam();
+    pick(dialog, "Designer");
+    expect(await optionsOf(dialog, "Permission mode")).toEqual([
+      "Project / agent default",
+      "Manual",
+      "Plan",
+      "Accept edits",
+      "Auto",
+    ]);
+
+    await pickOption(dialog, "Permission mode", "Accept edits");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(writes(recorded)).toHaveLength(1));
+    expect(JSON.parse(writes(recorded)[0].body!)).toEqual({
+      session_overrides: { permission_mode: "acceptEdits", workspace: "/work/design" },
+    });
+
+    await pickOption(dialog, "Permission mode", "Project / agent default");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(writes(recorded)).toHaveLength(2));
+    expect(JSON.parse(writes(recorded)[1].body!)).toEqual({
+      session_overrides: { workspace: "/work/design" },
+    });
   });
 
   it("never offers a stored mode that skips approval, even one an older server kept", async () => {
@@ -1371,7 +1409,7 @@ describe("the Factory Team", () => {
     const panel = await screen.findByRole("tabpanel", { name: "Team" });
     await within(panel).findByText("Couldn’t load this project’s team.");
     expect(within(panel).queryByRole("list", { name: "Team members" })).toBeNull();
-    // Edit team opens the dialog before the roster loads, so the dialog's own load fails too.
+    // On an older server, Edit team opens the dialog before the roster loads, so it fails too.
     fireEvent.click(within(panel).getByRole("button", { name: "Edit team" }));
     const dialog = await screen.findByTestId("factory-team-dialog");
     await within(dialog).findByText("Couldn’t load this project’s team.");
@@ -1380,10 +1418,29 @@ describe("the Factory Team", () => {
     fireEvent.click(within(dialog).getByRole("button", { name: "Try again" }));
     await within(dialog).findByRole("navigation", { name: "Team" });
     expect(within(dialog).queryByRole("alert")).toBeNull();
-    // The roster the dialog loaded also fills the panel behind it.
+    // The dialog's shared roster also recovers the compact panel behind it.
     fireEvent.keyDown(dialog, { key: "Escape" });
     await within(panel).findByRole("list", { name: "Team members" });
     expect(within(panel).queryByRole("alert")).toBeNull();
+  });
+
+  it("keeps legacy-dialog access denials retryable instead of refusing Rules", async () => {
+    serve({
+      owned: true,
+      override: (method, path) =>
+        method === "GET" && path === `${PROJECT}/identities`
+          ? [403, { error: { message: "Access refused" } }]
+          : undefined,
+    });
+    renderHome();
+    fireEvent.click(await screen.findByRole("tab", { name: "Team" }));
+    const panel = await screen.findByRole("tabpanel", { name: "Team" });
+    await within(panel).findByText("Couldn’t load this project’s team.");
+    fireEvent.click(within(panel).getByRole("button", { name: "Edit team" }));
+    const dialog = await screen.findByTestId("factory-team-dialog");
+    expect(await within(dialog).findByText("Couldn’t load this project’s team.")).toBeVisible();
+    expect(within(dialog).getByRole("button", { name: "Try again" })).toBeVisible();
+    expect(within(dialog).queryByText(/Rules are unavailable/)).toBeNull();
   });
 
   it("keeps a newly created role available when refreshing the team fails", async () => {
@@ -2815,8 +2872,18 @@ describe("Factory routing and opt-in", () => {
       expect(await screen.findByRole("alert")).toHaveTextContent("Settings unavailable");
       expect(toggle).toHaveAttribute("aria-checked", String(!enabled));
       expect(toggle).toBeDisabled();
+      // Turning Factory on also starts the Lead; turning it off starts nothing.
       expect(writes(recorded)).toEqual([
         { method: "PUT", path: `${PROJECT}/factory`, body: JSON.stringify({ enabled: !enabled }) },
+        ...(enabled
+          ? []
+          : [
+              {
+                method: "POST",
+                path: `${PROJECT}/identities/orchestrator/session`,
+                body: undefined,
+              },
+            ]),
       ]);
     },
   );
@@ -3208,6 +3275,49 @@ describe("the Team's layout", () => {
       "Build what's planned.",
     );
     expect(writes(recorded)).toEqual([]);
+  });
+
+  it("keeps Routing open when a delayed member creation finishes", async () => {
+    let finishCreate: () => void = () => undefined;
+    const pendingCreate = new Promise<void>((resolve) => {
+      finishCreate = resolve;
+    });
+    const recorded = serve({
+      owned: true,
+      override: async (method, path) => {
+        if (method === "POST" && path === `${PROJECT}/identities`) await pendingCreate;
+        return undefined;
+      },
+    });
+    renderHome();
+    const dialog = await openTeam();
+    pick(dialog, "New team member");
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Name" }), {
+      target: { value: "Builder" },
+    });
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Instructions" }), {
+      target: { value: "Build what's planned." },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Add member" }));
+    await waitFor(() => expect(writes(recorded)).toHaveLength(1));
+
+    pick(dialog, "Routing");
+    await act(async () => {
+      finishCreate();
+      await pendingCreate;
+    });
+    await waitFor(() =>
+      expect(within(dialog).queryByRole("button", { name: "Add member", hidden: true })).toBeNull(),
+    );
+
+    expect(within(dialog).getByRole("heading", { name: "Routing" })).toBeVisible();
+    expect(
+      within(within(dialog).getByRole("navigation")).getByRole("button", { name: "Builder" }),
+    ).toBeVisible();
+    pick(dialog, "New team member");
+    expect(within(dialog).getByRole("textbox", { name: "Name" })).toHaveValue("");
+    expect(within(dialog).getByRole("textbox", { name: "Instructions" })).toHaveValue("");
+    expect(within(dialog).getByRole("button", { name: "Add member" })).toBeDisabled();
   });
 
   it("says why Save is off while the settings that block it are folded away", async () => {

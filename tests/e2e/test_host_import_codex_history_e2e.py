@@ -143,7 +143,7 @@ main()
             base_url,
             base_env=base_env,
             command=[sys.executable, "-c", host_bootstrap, "--server", base_url],
-            ready=lambda host: host.wait_online(server_client),
+            ready=lambda host: host.wait_online(server_client, require_readiness=False),
         ) as host,
     ):
         try:

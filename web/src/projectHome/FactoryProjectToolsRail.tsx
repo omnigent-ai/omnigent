@@ -1,5 +1,5 @@
-// A Factory board's project tools, Files and Team, opened from a rail of tabs on the board's
-// right edge. The open tool is the `tool` search parameter; the panel's width persists.
+// A Factory board's project tools open from tabs on its right edge.
+// The open tool is the `tool` search parameter; the panel's width persists.
 // On desktop the rail and open tool run the window's full height, beside the shell header.
 // Phones have no rail: a tool fills the screen.
 
@@ -11,13 +11,14 @@ import {
   type ReactNode,
   type RefObject,
 } from "react";
-import { ClockIcon, FolderIcon, MessageCircleIcon, UsersIcon } from "lucide-react";
+import { BrainIcon, ClockIcon, FolderIcon, MessageCircleIcon, UsersIcon } from "lucide-react";
 import { create } from "zustand";
-import { skipToken, useQuery } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useResizablePanel } from "@/hooks/useResizablePanel";
+import { sessionQueryOptions } from "@/hooks/useSession";
 import { useProjects } from "@/hooks/useConversations";
 import type { Session } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -26,7 +27,7 @@ import { AttentionDot } from "./FactoryAttentionBadges";
 import { FactoryAvatar } from "./FactoryAvatar";
 import { useProjectLeadToggle } from "./ProjectLeadButton";
 import { PROJECT_LEAD_TRIGGER_ATTRIBUTE, PROJECT_ID_PARAM } from "./projectHomeNavigation";
-import { FACTORY_SHARED_PROJECT_KEY } from "./useFactoryProject";
+import { resolvedSharedProjectId, sharedProjectLookupOptions } from "./useFactoryProject";
 
 /**
  * The tools in tab order. A tool marked unavailable keeps its entry but leaves the rail; a board
@@ -37,6 +38,7 @@ import { FACTORY_SHARED_PROJECT_KEY } from "./useFactoryProject";
 export const FACTORY_PROJECT_TOOLS = [
   { id: "files", label: "Files", Icon: FolderIcon, available: true, ownsEscape: true },
   { id: "team", label: "Team", Icon: UsersIcon, available: true, ownsEscape: false },
+  { id: "memory", label: "Memory", Icon: BrainIcon, available: true, ownsEscape: false },
   {
     id: "automations",
     label: "Automations",
@@ -139,15 +141,12 @@ export function FactoryProjectToolsRail({
   const { projectName = "" } = useParams<{ projectName: string }>();
   const [search] = useSearchParams();
   const projects = useProjects({ enabled: false });
-  const shared = useQuery<string | null>({
-    queryKey: [...FACTORY_SHARED_PROJECT_KEY, projectName],
-    queryFn: skipToken,
-    enabled: false,
-  });
+  // Reads the board's lookup without fetching; the shared options keep any refetch real.
+  const shared = useQuery({ ...sharedProjectLookupOptions(projectName), enabled: false });
   const projectId =
     search.get(PROJECT_ID_PARAM) ??
     projects.data?.find((project) => project.name === projectName)?.id ??
-    shared.data;
+    resolvedSharedProjectId(shared);
   // Wider screens open the Lead from here, so the board view reads the roster; phones use
   // the header's button instead.
   const leadToggle = useProjectLeadToggle(projectId ?? "", {
@@ -160,9 +159,10 @@ export function FactoryProjectToolsRail({
   const leadAttention = attention.lead;
   const leadLabel = leadAttention ? `Lead chat: ${leadAttention}` : "Lead chat";
   // Reads the Lead session's harness only from the cache, so the badge never adds a request.
+  // It shares useSession's options so an invalidation refetch still runs the real fetch.
   const { data: leadSession } = useQuery<Session>({
-    queryKey: ["session", leadSessionId ?? null],
-    queryFn: skipToken,
+    ...sessionQueryOptions(leadSessionId ?? null),
+    enabled: false,
   });
   const panelId = useId();
   const tools = FACTORY_PROJECT_TOOLS.filter(
