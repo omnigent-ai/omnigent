@@ -992,11 +992,22 @@ def test_run_boundary_pages_share_one_bounded_read(
         )
     plans = [second, other, first, third, replan, legacy, first]
     sealed.calls.clear()
-    with recorded_statements(engines=[engine]) as statements:
-        if operation == "current":
-            assert sealed.current_run_plan_ids(plans) == {third.id, other.id, legacy.id}
-        else:
-            assert sealed.next_run_starts(plans) == [100, None, 300, None, 300, None, 300]
+
+    def check_mysql_hints(connection, _cursor, statement, *_args):
+        if engine.dialect.name == "mysql" and statement.startswith("SELECT"):
+            warnings = connection.exec_driver_sql("SHOW WARNINGS").mappings().all()
+            # A deadline on a non-leading UNION arm is rejected with warning 3125.
+            assert all(warning["Code"] != 3125 for warning in warnings), warnings
+
+    sa.event.listen(engine, "after_cursor_execute", check_mysql_hints)
+    try:
+        with recorded_statements(engines=[engine]) as statements:
+            if operation == "current":
+                assert sealed.current_run_plan_ids(plans) == {third.id, other.id, legacy.id}
+            else:
+                assert sealed.next_run_starts(plans) == [100, None, 300, None, 300, None, 300]
+    finally:
+        sa.event.remove(engine, "after_cursor_execute", check_mysql_hints)
     reads = [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]
     probes = (
         len({plan.conversation_id for plan in plans}) if operation == "current" else len(plans)

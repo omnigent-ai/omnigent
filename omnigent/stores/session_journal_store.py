@@ -845,9 +845,13 @@ class SessionJournalStore:
                             .limit(1),
                             "ix_session_journal_entries_kind",
                         ).scalar_subquery(),
-                    ).prefix_with("/*+ MAX_EXECUTION_TIME(1000) */", dialect="mysql")
+                    )
                     for conversation_id in batch
                 ]
+                # MySQL applies a UNION deadline only on its first SELECT.
+                probes[0] = probes[0].prefix_with(
+                    "/*+ MAX_EXECUTION_TIME(1000) */", dialect="mysql"
+                )
                 boundaries.update(session.execute(union_all(*probes)).tuples().all())
             return {
                 plan.id
@@ -1000,9 +1004,12 @@ class SessionJournalStore:
                             .limit(1),
                             "ix_session_journal_entries_kind",
                         ).scalar_subquery(),
-                    ).prefix_with("/*+ MAX_EXECUTION_TIME(1000) */", dialect="mysql")
+                    )
                     for index, plan in batch
                 ]
+                probes[0] = probes[0].prefix_with(
+                    "/*+ MAX_EXECUTION_TIME(1000) */", dialect="mysql"
+                )
                 for index, created_at in session.execute(union_all(*probes)):
                     starts[index] = created_at
         return starts
