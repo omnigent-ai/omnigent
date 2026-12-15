@@ -2493,8 +2493,12 @@ async def require_session_harness_admitted(
     # A harness override short-circuits the resolver, so the agent row is needed
     # only when the harness comes from the agent (no override, or an auto override
     # that resolves through the declared harness).
-    needs_agent_row = (routes_auto or not conv.harness_override) and conv.agent_id is not None
-    if agent is None and needs_agent_row and agent_store is not None:
+    if (
+        agent is None
+        and agent_store is not None
+        and conv.agent_id is not None
+        and (routes_auto or not conv.harness_override)
+    ):
         agent = await asyncio.to_thread(agent_store.get, conv.agent_id)
     launch_harness = await asyncio.to_thread(
         _resolve_harness,
