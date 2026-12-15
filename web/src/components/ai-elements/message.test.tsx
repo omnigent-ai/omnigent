@@ -631,9 +631,12 @@ it("leaves Escape to the fullscreen diagram while a question waits", async () =>
         />
       </>,
     );
-    await waitFor(() => expect(document.querySelector('svg[id^="mermaid-"]')).not.toBeNull(), {
-      timeout: 10_000,
-    });
+    await waitFor(
+      () => expect(document.querySelector('.chat-mermaid svg[id^="mermaid-"]')).not.toBeNull(),
+      {
+        timeout: 10_000,
+      },
+    );
     fireEvent.click(screen.getByTitle("View fullscreen"));
     expect(screen.getByTitle("Exit fullscreen")).toBeInTheDocument();
     // Focus stays on the page, outside the overlay.

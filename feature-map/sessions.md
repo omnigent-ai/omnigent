@@ -129,10 +129,9 @@ the header menu), and each place is a separate entry point.
   `web/src/canvas/useCanvasHeaderPaletteCommands.test.tsx`,
   `web/src/grid/useGridPaletteCommands.test.tsx`).
   On the Inbox, ⌘K lists under **Inbox** the **Inbox filter** setting (the tabs)
-  and, for each card, what the card itself offers: Open, Open to respond, Mark
-  as read, Reply…, which expands the card and focuses its reply field where the
-  viewer can reply, an automation's Open or Mark failed as read, and an
-  interrupted run's Open or Dismiss. Under
+  and, for each card, what the card itself offers: Open to respond for an
+  approval or question, Open for a file comment, an automation's Open or Mark
+  failed as read, and an interrupted run's Open or Dismiss. Under
   **Sessions**, Mark all as read clears every loaded unread session, and the
   open session's **Conversation** group adds Resume sandbox while its sandbox
   sleeps or failed to wake (`web/src/pages/InboxPage.test.tsx`,
@@ -342,6 +341,11 @@ the header menu), and each place is a separate entry point.
   in-page chat panel and shows its pressed state, reusing the panel's URL state.
   It's hidden without an active Lead session.
   `web/src/projectHome/FactoryProjectToolsRail.test.tsx` covers it.
+  A board link with `lead=open`, which a new Factory project's page gets, opens the
+  same chat once a fresh roster read names the Lead's session. It waits while the
+  Lead's session starts, and a panel the viewer opens meanwhile cancels it. A Lead
+  with no session opens Team instead, with a toast giving the start's reason
+  (`web/src/projectHome/FactoryTicketBoard.test.tsx`, "Factory team session panel").
   **Files**, on the same rail (`?tool=files`), opens a closable panel beside the
   board, with a loaded-file count, Upload, a New menu (Folder… and Link…) and
   folder navigation. Old `?view=files` links open it in place, keeping their
@@ -455,6 +459,9 @@ the header menu), and each place is a separate entry point.
   including for the session being viewed. Its dot appears once the turn is
   idle; approval and error indicators can take precedence. A row showing the
   unread dot offers Mark as read instead. Bulk selection also offers these actions.
+  Unread sessions are not listed in the Inbox and add nothing to its sidebar
+  badge; their approvals and questions still are and do
+  (`tests/e2e_ui/approvals/test_inbox_unread.py`).
   Behind `automations_v2`, an automation's detail page shows the same unread state
   on each run that started a session: a run that succeeds while the page is open
   is marked unread, and opening its session from the run row clears it there and
@@ -463,6 +470,9 @@ the header menu), and each place is a separate entry point.
   work before notifying** holds a finished turn's notification and unread dot
   while the session's background work outlives the turn, then delivers them
   once it ends. Approvals, questions, failures and Mark as unread are not held.
+  The separate macOS desktop delivery mode, sound, preview, test notification,
+  and system-settings controls are mapped under `desktop-notifications` in
+  [Preferences and config defaults](./preferences.md).
 - `project`: **Move session → Projects** in the sidebar (Add to project in the header) puts a session in a
   project folder from the row menu, the header menu, or the header's folder tag.
   Agents file sessions the same way with `sys_session_update` (see
@@ -485,7 +495,9 @@ the header menu), and each place is a separate entry point.
   creating the project. If setup cannot be confirmed, it keeps the created project
   for retry, including when the open dialog is reopened from ⌘K. Turning the switch
   off creates the project without a Factory request
-  (`web/src/shell/NewProjectButton.test.tsx`).
+  (`web/src/shell/NewProjectButton.test.tsx`). With project pages on, the sidebar
+  then opens a new Factory project's page with its Lead's chat beside the board;
+  other projects only expand (`web/src/shell/Sidebar.newProject.test.tsx`).
 - `project-rename`: the project menu opens a dialog with the name selected;
   typing replaces it without losing characters as the menu closes.
   Double-clicking the folder's name renames it inline instead, like a session
@@ -573,7 +585,7 @@ the header menu), and each place is a separate entry point.
   a server restart. Embedded deployments stay off until their deployment gate allows it.
 - `interrupted-run-inbox`: when a host or runner disconnect stops a top-level
   session's turn (or automatic recovery fails), the Inbox lists a red **Run
-  interrupted** card in place of its unread card, counted in the badge. It stays
+  interrupted** card, counted in the badge. It stays
   after the host reconnects, until the agent produces output, a new turn starts,
   the user stops it, or the viewer dismisses it. **Resume** (editors only) sends the
   same system-tagged continue prompt host recovery uses; an offline host keeps the
@@ -1093,7 +1105,7 @@ an idle row shows a muted bell in its trailing status slot, while active status
 indicators and unsent drafts take priority. A muted
 session sends no browser or desktop notifications, shows no unread dot in the
 sidebar, Kanban board, or Canvas, counts toward no app badge, and stays out of
-the Unread status group, the Kanban Unread lane, and the Inbox's Unread list.
+the Unread status group and the Kanban Unread lane.
 It can still be marked read, but not unread: the menus hide Mark as unread,
 bulk Mark as unread skips it, the unread shortcut declines, and its Kanban card
 can't be dragged into Unread. Its approvals
@@ -1128,6 +1140,9 @@ Mark all as read skips a held session, as it skips a running one.
 Sub-agents and async waits already show the session as running, so their parent
 never notifies early. Approvals, questions, failed turns and Mark as unread
 notify or show as before. Turning the setting off releases held notifications.
+This browser-local hold applies before either browser or desktop delivery. It is
+independent of Settings → Notifications in the macOS desktop app, which decides
+whether the focused active conversation notifies and configures its native sound.
 
 **Project folder:** right-click its header or open its three-dot menu, then
 choose Rename project. Start typing as soon as the dialog opens. Or double-click

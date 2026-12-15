@@ -270,6 +270,25 @@ def test_session_catalog_gates_orchestrator_skill_on_session_triggers_and_automa
     assert [skill["name"] for skill in catalog] == expected
 
 
+def test_session_catalog_follows_the_offer_each_request_carries(tmp_path: Path) -> None:
+    """The same discovery lists ``setup-project`` only while the server's request offers it."""
+    bundle = _bundle(
+        {"skills/bundled/SKILL.md": _skill("bundled")}, tool_groups={"journal": False}
+    )
+    discovery = HostSkillDiscovery(lambda _: _response(bundle))
+
+    def names(offer: list[str]) -> list[str]:
+        frame = HostSkillsFrame(
+            "request", "session", str(tmp_path), "session", "agent", "1", session_skills=offer
+        )
+        return [skill["name"] for skill in discovery.discover(frame, tmp_path)]
+
+    # Each offer is its own cached catalog, so a change shows on the next request.
+    assert names([]) == ["bundled"]
+    assert names(["setup-project"]) == ["bundled", "setup-project"]
+    assert names([]) == ["bundled"]
+
+
 @pytest.mark.parametrize("remove_link", [True, False], ids=["removed", "permission-denied"])
 def test_session_catalog_handles_host_skill_symlink_race(
     tmp_path: Path,

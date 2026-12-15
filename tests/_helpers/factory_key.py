@@ -1,4 +1,4 @@
-"""An audit that fails a test whose sealed Factory settings open on an event loop's thread."""
+"""Audits for Factory envelope opens on an event loop's thread."""
 
 from __future__ import annotations
 
@@ -10,12 +10,12 @@ from typing import Any
 
 import pytest
 
+from omnigent.db import envelope_rows
 from omnigent.stores.project_store import factory_seal
 
 
-@pytest.fixture(autouse=True)
-def sealed_settings_open_audit() -> Iterator[None]:
-    """Fail the test when a cold sealed-settings open, a key call, runs on an event loop."""
+@contextlib.contextmanager
+def _open_audit(targets: list[tuple[Any, str]], description: str) -> Iterator[None]:
     stacks: list[str] = []
 
     def recording(open_sealed: Callable[..., Any]) -> Callable[..., Any]:
@@ -29,7 +29,24 @@ def sealed_settings_open_audit() -> Iterator[None]:
 
     # Its own patcher, so a test's monkeypatch.undo() leaves the audit in place.
     with pytest.MonkeyPatch.context() as patcher:
-        for name in ("open_envelope", "open_envelope_values"):
-            patcher.setattr(factory_seal, name, recording(getattr(factory_seal, name)))
+        for module, name in targets:
+            patcher.setattr(module, name, recording(getattr(module, name)))
         yield
-    assert not stacks, "Sealed Factory settings opened on an event loop:\n" + "\n".join(stacks)
+    assert not stacks, description + " opened on an event loop:\n" + "\n".join(stacks)
+
+
+@pytest.fixture(autouse=True)
+def sealed_settings_open_audit() -> Iterator[None]:
+    """Fail the test when a cold sealed-settings open, a key call, runs on an event loop."""
+    with _open_audit(
+        [(factory_seal, name) for name in ("open_envelope", "open_envelope_values")],
+        "Sealed Factory settings",
+    ):
+        yield
+
+
+@pytest.fixture
+def factory_row_open_audit() -> Iterator[None]:
+    """Audit row opens in route scenarios; sync store unit tests may open rows directly."""
+    with _open_audit([(envelope_rows, "open_envelope_values")], "Factory rows"):
+        yield

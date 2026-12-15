@@ -10025,8 +10025,11 @@ describe("pull requests while the session's machine comes back", () => {
     });
   });
 
-  /** Let reads, retries and renders run for `ms`. */
-  const wait = (ms = 0) => act(() => vi.advanceTimersByTimeAsync(ms));
+  /** Let reads and retries run, then flush their queued notifications. */
+  const wait = async (ms = 0) => {
+    await act(() => vi.advanceTimersByTimeAsync(ms));
+    await act(() => vi.advanceTimersByTimeAsync(1));
+  };
   const blamesAccess = () => screen.queryByText(/can’t see|may not have access/);
 
   it("walks a resumed machine from asleep to its pull request without blaming access", async () => {

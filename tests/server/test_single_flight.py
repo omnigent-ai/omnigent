@@ -332,6 +332,55 @@ async def test_board_poll_burst_executes_one_store_read(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/health",
+        "/v1/hosts",
+        "/v1/hosts/host",
+        "/v1/sessions/session/child_sessions",
+        "/v1/sessions/session/descendants",
+        "/v1/sessions/session/agent_costs",
+    ],
+)
+async def test_liveness_and_tree_poll_bursts_share_only_in_flight_reads(path: str) -> None:
+    # Hold the downstream read so both requests overlap, without replacing the coalescer.
+    entered, release = asyncio.Event(), asyncio.Event()
+    executions = 0
+
+    async def endpoint(scope: Scope, receive: Any, send: Any) -> None:
+        nonlocal executions
+        executions += 1
+        number = executions
+        entered.set()
+        await release.wait()
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": json.dumps({"read": number}).encode()})
+
+    app = PollSingleFlightMiddleware(endpoint)
+    leader, follower = _Poll(app, path), _Poll(app, path)
+    tasks = [asyncio.create_task(leader.run())]
+    try:
+        await asyncio.wait_for(entered.wait(), budget(5))
+        tasks.append(asyncio.create_task(follower.run()))
+        await follower.started.wait()
+        release.set()
+        await asyncio.wait_for(asyncio.gather(*tasks), budget(5))
+        assert leader.body() == follower.body() == {"read": 1}
+        assert executions == 1
+
+        later = _Poll(app, path)
+        await later.run()
+        assert later.body() == {"read": 2}
+        assert executions == 2
+    finally:
+        release.set()
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("boundary", ["non_200", "exception", "set_cookie", "oversized"])
 async def test_poll_sharing_boundaries_execute_followers_independently(boundary: str) -> None:
     # These branches decide whether a response crosses callers.
