@@ -148,8 +148,12 @@ def test_status_online_returns_exactly_the_live_hosts(
     assert {h["host_id"] for h in filtered_hosts} == live_ids, (
         f"?status=online returned {len(filtered_hosts)} hosts, expected the {LIVE_HOSTS} live ones"
     )
-    # Same entries, same order, as the default list reports for the live hosts.
-    assert filtered_hosts == [h for h in every_hosts if h["host_id"] in live_ids]
+    # Same entries as the default list reports for the live hosts. Compared by id: hosts
+    # that connected in the same second tie on updated_at, and SQL leaves tie order open.
+    by_id = sorted(filtered_hosts, key=lambda h: h["host_id"])
+    assert by_id == sorted(
+        (h for h in every_hosts if h["host_id"] in live_ids), key=lambda h: h["host_id"]
+    )
 
 
 @pytest.mark.skipif(
