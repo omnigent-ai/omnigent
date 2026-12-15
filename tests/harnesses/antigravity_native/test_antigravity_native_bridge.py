@@ -1616,30 +1616,70 @@ def test_draft_agy_is_still_redrawing_away_does_not_block_delivery(
 
 
 @pytest.mark.parametrize(
-    "activity",
+    ("activity", "footer", "key"),
     [
-        "▸ earlier steer (alt+m to send immediately)",
-        "⎿  Sending to agent...",
-        "Thinking... (Enter/Esc to cancel)",
+        ("▸ earlier steer (alt+m to send immediately)", "esc to cancel", "M-m"),
+        ("⎿  Sending to agent...", "esc to cancel", "M-m"),
+        ("Thinking... (Enter/Esc to cancel)", "esc to cancel", "M-m"),
+        (
+            "▸ a queued message long enough that agy wraps it\n"
+            "  onto a second row (alt+m to send immediately)",
+            "esc to cancel",
+            "M-m",
+        ),
+        # Queued messages wait in an idle box after a failed turn.
+        ("▸ queued message", "? for shortcuts", "Enter"),
+        ("Interrupted", "? for shortcuts", "Enter"),
     ],
-    ids=["queued-chip", "sending-to-agent", "thinking"],
+    ids=[
+        "queued-chip",
+        "sending-to-agent",
+        "thinking",
+        "wrapped-queued-chip",
+        "chip-without-hint",
+        "interrupted",
+    ],
 )
 def test_agy_activity_row_in_the_input_box_is_not_an_earlier_draft(
-    tmp_path: Path, agy_pane: _FakeAgyPane, _fast_tmux_timeouts: None, activity: str
+    tmp_path: Path,
+    agy_pane: _FakeAgyPane,
+    _fast_tmux_timeouts: None,
+    activity: str,
+    footer: str,
+    key: str,
 ) -> None:
-    """agy draws a running turn's status inside the box; a steer still goes into the turn."""
+    """agy draws status rows above the prompt row inside the box; they hold no draft."""
     bridge_dir = tmp_path / "bridge"
     write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
     rule = "─" * 60
-    agy_pane.screen = f"{rule}\n{activity}\n>\n{rule}\nesc to cancel"
+    agy_pane.screen = f"{rule}\n{activity}\n>\n{rule}\n{footer}"
     agy_pane.reactions = {
-        "paste-buffer": f"{rule}\n{activity}\n> hi\n{rule}\nesc to cancel",
-        "M-m": agy_pane.screen,
+        "paste-buffer": f"{rule}\n{activity}\n> hi\n{rule}\n{footer}",
+        key: agy_pane.screen,
     }
 
     inject_user_message_via_tui(bridge_dir, content="hi", timeout_s=0.5)
 
-    assert agy_pane.typed[-1][-1] == "M-m"
+    assert agy_pane.typed[-1][-1] == key
+
+
+def test_refused_draft_is_quoted_in_the_error_with_secrets_redacted(
+    tmp_path: Path, agy_pane: _FakeAgyPane, _fast_tmux_timeouts: None
+) -> None:
+    """The person needs to see which draft to clear, but never a secret it holds."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    token = "ghp_" + "a" * 24
+    rule = "─" * 60
+    agy_pane.screen = f"{rule}\n> deploy with {token}\n  then tell me\n{rule}\n? for shortcuts"
+
+    with pytest.raises(AgyMessageNotSentError, match="still holds an earlier draft") as raised:
+        inject_user_message_via_tui(bridge_dir, content="hi", timeout_s=0.5)
+
+    assert "deploy with [REDACTED_SECRET]" in str(raised.value)
+    assert "then tell me" in str(raised.value)
+    assert token not in str(raised.value)
+    assert agy_pane.typed == []
 
 
 def test_unreadable_pane_after_the_paste_says_the_draft_may_still_be_there(

@@ -1732,6 +1732,9 @@ _MAX_SUBMIT_ATTEMPTS = 3
 _STEER_VERIFY_TIMEOUT_S = 2.0
 # How long a draft in agy's input box is re-read, in case agy is still redrawing it away.
 _DRAFT_RECHECK_TIMEOUT_S = 1.0
+# How much of a refused draft its error quotes: the first rows, each cut to a length.
+_DRAFT_QUOTE_ROWS = 3
+_DRAFT_QUOTE_ROW_CHARS = 80
 # Named tmux buffer used to stream the paste (avoids the ~16KB send-keys argv cap).
 _PASTE_BUFFER = "omnigent-agy-paste"
 # agy TUI footer when idle (input box mounted, ready for a turn).
@@ -2846,15 +2849,22 @@ def _paste_and_submit(
 
 def _agy_input_box_rows(pane: str) -> str | None:
     """
-    Return the rows of agy's input box: the framed box, else the unframed prompt row and below.
+    Return the rows of agy's input box that can hold a draft: its prompt row and below.
+
+    In a framed box the rows start at the first prompt, paste-placeholder or scroll row,
+    so status rows agy draws above the prompt, such as a queued message, are left out.
 
     :param pane: Pane text.
     :returns: The box rows, or ``None`` when no prompt row is visible.
     """
-    prompt_box = _agy_prompt_box(pane)
-    if prompt_box is not None:
-        return prompt_box
     lines = pane.splitlines()
+    bounds = _agy_prompt_box_bounds(lines)
+    if bounds is not None:
+        box = lines[bounds[0] + 1 : bounds[1]]
+        first = next(
+            (index for index, line in enumerate(box) if _agy_input_box_marker_row(line)), 0
+        )
+        return "\n".join(box[first:])
     prompt_rows = [
         index for index, line in enumerate(lines) if _AGY_UNFRAMED_PROMPT_RE.match(line.strip())
     ]
@@ -2867,6 +2877,20 @@ def _agy_input_box_rows(pane: str) -> str | None:
             break
         rows.append(line)
     return "\n".join(rows)
+
+
+def _quote_draft_rows(rows: list[str]) -> str:
+    """Quote a refused draft's first rows, redacted, so the person knows what to clear."""
+    quoted = []
+    for row in rows[:_DRAFT_QUOTE_ROWS]:
+        # Redact before cutting, so a cut never leaves part of a secret unrecognised.
+        row = _redact_pane_secrets(row)
+        if len(row) > _DRAFT_QUOTE_ROW_CHARS:
+            row = row[: _DRAFT_QUOTE_ROW_CHARS - 1] + "…"
+        quoted.append(f"  {row}")
+    if len(rows) > _DRAFT_QUOTE_ROWS:
+        quoted.append(f"  (+{len(rows) - _DRAFT_QUOTE_ROWS} more rows)")
+    return "\n".join(quoted)
 
 
 def _no_input_box_before_paste(pane: str) -> str:
@@ -2902,13 +2926,15 @@ def _pane_with_empty_input_box(
     while True:
         # Without agy's prompt row, an empty box and a half-written draft look the same.
         box = _agy_input_box_rows(pane) if _agy_composer_ready(pane) else None
-        if box is not None and not _agy_draft_candidate_lines(box):
+        draft_rows = [] if box is None else _agy_draft_candidate_lines(box)
+        if box is not None and not draft_rows:
             return pane
         if time.monotonic() >= deadline:
             if box is None:
                 raise AgyMessageNotSentError(_no_input_box_before_paste(pane))
             raise AgyMessageNotSentError(
-                "agy's input box still holds an earlier draft; clear it in the Terminal and resend"
+                "agy's input box still holds an earlier draft; clear it in the Terminal and "
+                f"resend. It shows:\n{_quote_draft_rows(draft_rows)}"
             )
         time.sleep(_TMUX_POLL_INTERVAL_S)
         pane = _pane_before_typing(bridge_dir, socket_path, tmux_target)
