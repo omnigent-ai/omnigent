@@ -619,18 +619,14 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
 
     // A session created while the socket was down never joined the watch-set, so the first
     // snapshot after a reconnect can't announce it, and the connected lists poll only every
-    // few minutes. That snapshot reconciles every list once, after a jittered delay.
+    // few minutes. That snapshot reconciles every list once, after a jittered delay. That
+    // round is the tab's one full round for the reconnect: it stands in for the activity
+    // round an idle tab's snapshot would start, and a full round that starts first replaces it.
     let wasConnected = sessionUpdatesSocket.isConnected();
     let droppedSinceSnapshot = false;
-    let reconnectReconcileTimer: ReturnType<typeof setTimeout> | null = null;
     const reconcileAfterReconnect = () => {
       droppedSinceSnapshot = false;
-      // A reconcile still pending from an earlier reconnect fires after this one.
-      if (reconnectReconcileTimer !== null) return;
-      reconnectReconcileTimer = setTimeout(() => {
-        reconnectReconcileTimer = null;
-        reconciler.schedule();
-      }, Math.random() * RECONNECT_RECONCILE_JITTER_MS);
+      reconciler.scheduleDeferred(Math.random() * RECONNECT_RECONCILE_JITTER_MS);
     };
     const unsubscribeStatus = sessionUpdatesSocket.subscribeStatus(() => {
       if (sessionUpdatesSocket.isConnected()) {
@@ -839,7 +835,6 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
       unsubscribeCache();
       reconciler.dispose();
       if (watchTimer !== null) clearTimeout(watchTimer);
-      if (reconnectReconcileTimer !== null) clearTimeout(reconnectReconcileTimer);
       sessionUpdatesSocket.stop();
     };
   }, [identityReady, queryClient, pushWatched]);

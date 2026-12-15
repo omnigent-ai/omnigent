@@ -2362,6 +2362,44 @@ describe("SessionUpdatesProvider list reconcile after a reconnect", () => {
     }
   });
 
+  // Rounds over every list: only those invalidate the whole "conversations" prefix.
+  const fullRounds = (invalidate: { mock: { calls: unknown[][] } }) =>
+    invalidate.mock.calls.filter(([filters]: unknown[]) => {
+      const { queryKey } = (filters ?? {}) as { queryKey?: unknown[] };
+      return queryKey?.length === 1 && queryKey[0] === "conversations";
+    }).length;
+
+  it.each([
+    ["recently refreshed", 10_000],
+    ["idle past the activity minute", 61_000],
+  ])("runs one full round per reconnect on a tab %s", async (_label, idleMs) => {
+    // An idle tab's snapshot would start the activity round; the reconnect round replaces it.
+    vi.useFakeTimers();
+    const random = vi.spyOn(Math, "random").mockReturnValue(0.9);
+    try {
+      const client = new QueryClient();
+      seedConversations(client, ["conv_a"]);
+      renderProvider(client, ["/"]);
+      setSocketConnected(true);
+      snapshot();
+      await act(() => vi.advanceTimersByTimeAsync(idleMs));
+      const invalidate = vi.spyOn(client, "invalidateQueries");
+
+      setSocketConnected(false);
+      setSocketConnected(true);
+      snapshot();
+      // Frames while the jittered round waits don't start another.
+      await act(() => vi.advanceTimersByTimeAsync(1_000));
+      act(() => frameHandler()({ type: "changed", items: [conv("conv_a")] }));
+      await pastReconcileDelay();
+      await act(() => vi.advanceTimersByTimeAsync(30_000));
+      expect(fullRounds(invalidate)).toBe(1);
+    } finally {
+      random.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
   it("does not refetch the lists for connections dropped before the server answers", async () => {
     // A server that accepts and closes again (a restart, a limiter) must not drive list reads.
     vi.useFakeTimers();

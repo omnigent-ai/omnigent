@@ -172,6 +172,49 @@ describe("createListReconcileScheduler", () => {
     expect(run).toHaveBeenCalledTimes(1);
   });
 
+  it("runs a deferred round once, in place of the activity round", async () => {
+    const run = vi.fn(async () => {});
+    const scheduler = createListReconcileScheduler(run);
+    await vi.advanceTimersByTimeAsync(RECONCILE_WHILE_ACTIVE_MS);
+
+    scheduler.scheduleDeferred(4_000);
+    scheduler.scheduleDeferred(1_000);
+    scheduler.noteActivity();
+    await vi.advanceTimersByTimeAsync(4_000 - 1);
+    expect(run).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1 + RECONCILE_DEBOUNCE_MS);
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(run).toHaveBeenLastCalledWith("all");
+
+    scheduler.noteActivity();
+    await vi.advanceTimersByTimeAsync(RECONCILE_WHILE_ACTIVE_MS - RECONCILE_DEBOUNCE_MS - 1);
+    expect(run).toHaveBeenCalledTimes(1);
+  });
+
+  it("drops a deferred round when a round over every list starts first", async () => {
+    const run = vi.fn(async () => {});
+    const scheduler = createListReconcileScheduler(run);
+
+    scheduler.scheduleDeferred(4_000);
+    scheduler.schedule(new Set(["a"]));
+    await vi.advanceTimersByTimeAsync(RECONCILE_DEBOUNCE_MS);
+    expect(run).toHaveBeenCalledTimes(1);
+    scheduler.schedule();
+    await vi.advanceTimersByTimeAsync(RECONCILE_MIN_GAP_MS);
+    expect(run).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(run).toHaveBeenCalledTimes(2);
+  });
+
+  it("never runs a deferred round after disposal", async () => {
+    const run = vi.fn(async () => {});
+    const scheduler = createListReconcileScheduler(run);
+    scheduler.scheduleDeferred(1_000);
+    scheduler.dispose();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(run).not.toHaveBeenCalled();
+  });
+
   it("never runs a round requested before disposal", async () => {
     const run = vi.fn(async () => {});
     const scheduler = createListReconcileScheduler(run);
