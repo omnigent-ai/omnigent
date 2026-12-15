@@ -1,5 +1,5 @@
 import { act, render, screen } from "@testing-library/react";
-import { type RefObject, useRef } from "react";
+import { type RefObject, useRef, version } from "react";
 import { describe, expect, it } from "vitest";
 import { useInertRef } from "./useInertRef";
 
@@ -90,6 +90,27 @@ describe("useInertRef", () => {
 
     unmount();
     expect(seen).toEqual([panel, null]);
+  });
+
+  it("detaches its own element and a forwarded cleanup ref", () => {
+    const seen: (HTMLElement | null)[] = [];
+    let cleanups = 0;
+    const forward = (element: HTMLElement | null) => {
+      seen.push(element);
+      if (!element) return undefined;
+      return () => {
+        cleanups += 1;
+      };
+    };
+    const { rerender } = render(<Panel inert={false} forward={forward} />);
+    const panel = getPanel();
+    rerender(<Panel inert={false} forward={forward} mounted={false} />);
+    // React 18 calls the ref with null; React 19 calls its cleanup.
+    expect(seen).toEqual(version.startsWith("18.") ? [panel, null] : [panel]);
+    expect(cleanups).toBe(version.startsWith("18.") ? 0 : 1);
+
+    rerender(<Panel inert forward={forward} mounted={false} />);
+    expect(panel).not.toHaveAttribute("inert");
   });
 
   it("assigns a forwarded object ref", () => {

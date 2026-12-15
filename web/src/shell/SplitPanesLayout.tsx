@@ -5,11 +5,12 @@ import {
   Fragment,
   type ReactNode,
   type RefObject,
-  useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
+import { composeRefs } from "radix-ui/internal";
 
 import { useTerminalSurfaceColors } from "@/components/theme/useTerminalIsDark";
 import { APP_PANE_HOST, CHAT_PANE_BODY, TERMINAL_SURFACE } from "@/lib/paneSurfaces";
@@ -560,13 +561,7 @@ function ChatPaneBodyHost({
     host.addEventListener("click", onClick);
     return () => host.removeEventListener("click", onClick);
   }, [host]);
-  const setHostRef = useCallback(
-    (element: HTMLElement | null) => {
-      hostRef(element);
-      setHost(element);
-    },
-    [hostRef],
-  );
+  const setHostRef = useMemo(() => composeRefs(hostRef, setHost), [hostRef]);
   return (
     <div
       ref={setHostRef}

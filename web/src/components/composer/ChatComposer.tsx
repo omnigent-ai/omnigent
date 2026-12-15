@@ -1,9 +1,9 @@
 import {
   createContext,
   forwardRef,
-  useCallback,
   useContext,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type ComponentPropsWithRef,
@@ -11,9 +11,9 @@ import {
   type KeyboardEvent,
   type MouseEvent,
   type ReactNode,
-  type Ref,
   type RefObject,
 } from "react";
+import { composeRefs } from "radix-ui/internal";
 import { ArrowUpIcon, Loader2Icon, SquareIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { OmniGlassSurface } from "@/components/OmniGlassSurface";
@@ -189,13 +189,7 @@ export const ChatComposer = forwardRef<HTMLDivElement, ChatComposerProps>(functi
   ref,
 ) {
   const rootRef = useRef<HTMLDivElement | null>(null);
-  const setRoot = useCallback(
-    (element: HTMLDivElement | null) => {
-      rootRef.current = element;
-      assignRef(ref, element);
-    },
-    [ref],
-  );
+  const setRoot = useMemo(() => composeRefs(rootRef, ref), [ref]);
   const isMobile = useIsMobileViewport();
   // The editor renders only once its chunk has loaded; until then the textarea stays.
   const chunkReady = useCodeMirrorComposerLoad().status === "ready";
@@ -230,13 +224,7 @@ export const ChatComposer = forwardRef<HTMLDivElement, ChatComposerProps>(functi
   useCollapsedComposerLabels(actionRowRef, actionWidthRef, leadingRef, trailingRef, isMobile);
   // Kept so a click on the body's empty space can focus whichever engine is rendered.
   const inputHandle = useRef<ComposerTextTarget | null>(null);
-  const bindInput = useCallback(
-    (element: ComposerTextTarget | null) => {
-      inputHandle.current = element;
-      assignRef(input.ref, element);
-    },
-    [input.ref],
-  );
+  const bindInput = useMemo(() => composeRefs(inputHandle, input.ref), [input.ref]);
   const focusInputOnBodyClick = (event: MouseEvent<HTMLDivElement>) => {
     // Only the body's own empty space: its text, chips, controls and editor keep their clicks.
     if (event.target !== event.currentTarget || event.button !== 0) return;
@@ -564,10 +552,7 @@ export function ComposerEngineInput({
   const autoFocusOnMount = autoFocus && !inputMounted.current;
   const handleKeyDown = (event: ComposerKeyboardEvent) =>
     handleComposerKeyDown(event, keyboard, onKeyDown);
-  const setTextarea = useCallback(
-    (element: HTMLTextAreaElement | null) => assignRef(ref, element),
-    [ref],
-  );
+  const setTextarea = useMemo(() => composeRefs(ref), [ref]);
   if (engine === "codemirror" && load.status === "ready") {
     const CodeMirrorInput = load.Component;
     return (
@@ -595,11 +580,6 @@ export function ComposerEngineInput({
       onKeyDown={handleKeyDown}
     />
   );
-}
-
-function assignRef<T>(ref: Ref<T> | undefined, value: T | null) {
-  if (typeof ref === "function") ref(value);
-  else if (ref) (ref as { current: T | null }).current = value;
 }
 
 function composerListStartEdit(target: ComposerTextTarget) {
