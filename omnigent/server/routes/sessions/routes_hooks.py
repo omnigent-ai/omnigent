@@ -85,6 +85,7 @@ from omnigent.server.routes._sessions.common import (
 from omnigent.server.routes._sessions.helpers import (
     _allow_all_edits_eligible,
     _allow_auto_mode_eligible,
+    _allow_directory_edits_eligible,
     _allow_remember_eligible,
     _build_actor,
     _build_evaluation_context,
@@ -453,10 +454,9 @@ def register_hooks_routes(
         # permission card with the gated tool name and distinguish
         # simultaneous prompts from different tools.
         extras: dict[str, Any] = {"tool_name": tool_name}
+        permission_suggestions = payload.get("permission_suggestions")
         permission_directories = (
-            _claude_native_permission_directories(payload.get("permission_suggestions"))
-            if is_claude
-            else None
+            _claude_native_permission_directories(permission_suggestions) if is_claude else None
         )
         if permission_directories:
             extras["permission_directories"] = permission_directories
@@ -473,11 +473,13 @@ def register_hooks_routes(
         # Edit tools → "Accept & allow all edits" (switches the session to
         # acceptEdits via setMode). Stamped only for edit-tool prompts
         # under a still-prompting mode — see _allow_all_edits_eligible.
-        # The verdict site re-checks the same predicate before honoring it.
-        if (
-            is_claude
-            and not permission_directories
-            and _allow_all_edits_eligible(tool_name, permission_mode)
+        # On a directory prompt it also grants the offered directories — see
+        # _allow_directory_edits_eligible. The verdict site re-checks the same
+        # predicates before honoring it.
+        if is_claude and (
+            _allow_directory_edits_eligible(tool_name, permission_mode, permission_suggestions)
+            if permission_directories
+            else _allow_all_edits_eligible(tool_name, permission_mode)
         ):
             extras["allow_all_edits"] = True
         # Non-edit eligible tools → "don't ask again" (installs a
@@ -626,19 +628,30 @@ def register_hooks_routes(
         ):
             decision["updatedInput"] = tool_input
         if permission_directories:
-            # Only the explicit directory action grants the scope offered by Claude.
-            # Browser-supplied paths and generic permission-mode flags cannot widen it.
+            # Only the directory and accept-edits actions grant the scope offered by
+            # Claude. Browser-supplied paths and other mode flags cannot widen it.
+            directory_grant = {
+                "type": "addDirectories",
+                "directories": permission_directories,
+                "destination": "session",
+            }
             if (
                 behavior == "allow"
                 and isinstance(result.content, dict)
                 and result.content.get("allow_directories") is True
             ):
+                decision["updatedPermissions"] = [directory_grant]
+            elif (
+                behavior == "allow"
+                and isinstance(result.content, dict)
+                and result.content.get("allow_all_edits") is True
+                and _allow_directory_edits_eligible(
+                    tool_name, permission_mode, permission_suggestions
+                )
+            ):
                 decision["updatedPermissions"] = [
-                    {
-                        "type": "addDirectories",
-                        "directories": permission_directories,
-                        "destination": "session",
-                    }
+                    {"type": "setMode", "mode": "acceptEdits", "destination": "session"},
+                    directory_grant,
                 ]
         elif (
             behavior == "allow"

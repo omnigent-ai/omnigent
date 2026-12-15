@@ -706,9 +706,16 @@ export function ApprovalCard({
     hasPermissionDirectories &&
     response?.action === "accept" &&
     response.content?.allow_directories === true;
+  // Accepting all edits on a directory prompt grants the directories too.
+  const allowedDirectories =
+    acceptedDirectories ||
+    (hasPermissionDirectories &&
+      allowAllEdits === true &&
+      response?.action === "accept" &&
+      acceptedAllEdits);
   const directoryScope = hasPermissionDirectories ? (
     <div className="flex flex-col gap-1 text-sm">
-      <span>{acceptedDirectories ? "Allowed directories:" : "Requested directory access:"}</span>
+      <span>{allowedDirectories ? "Allowed directories:" : "Requested directory access:"}</span>
       <ul className="flex flex-col gap-1">
         {permissionDirectories!.map((directory) => (
           <li key={directory}>
@@ -815,7 +822,7 @@ export function ApprovalCard({
           Approve &amp; switch to auto mode
         </Button>
       )}
-      {!hasPermissionDirectories && allowAllEdits && (
+      {allowAllEdits && (
         <Button
           size="sm"
           variant="outline"
@@ -1135,7 +1142,7 @@ export function ApprovalCard({
                 )}
               </>
             ) : null}
-            {acceptedDirectories && directoryScope}
+            {allowedDirectories && directoryScope}
             {submittedAnswers !== null && (
               <ul className="flex flex-col gap-0.5">
                 {Object.entries(submittedAnswers).map(([q, ans]) => (

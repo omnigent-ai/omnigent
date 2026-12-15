@@ -684,19 +684,26 @@ async def test_permission_request_hook_deny_round_trip(
     assert body["hookSpecificOutput"]["decision"]["behavior"] == "deny"
 
 
+@pytest.mark.parametrize("accept_all_edits", [False, True])
 @pytest.mark.parametrize(
-    ("tool_name", "permission_mode", "standalone"),
+    ("tool_name", "permission_mode", "standalone", "offers_all_edits"),
     [
-        ("Edit", "auto", False),
-        ("Edit", "acceptEdits", False),
-        ("Write", "default", True),
-        ("Bash", "default", False),
+        ("Edit", "auto", False, False),
+        ("Edit", "acceptEdits", False, False),
+        ("Edit", "default", False, True),
+        ("Write", "default", True, True),
+        ("Bash", "default", False, False),
     ],
 )
 async def test_permission_request_hook_directory_grant_round_trip(
-    client: httpx.AsyncClient, tool_name: str, permission_mode: str, standalone: bool
+    client: httpx.AsyncClient,
+    tool_name: str,
+    permission_mode: str,
+    standalone: bool,
+    offers_all_edits: bool,
+    accept_all_edits: bool,
 ) -> None:
-    """Offer both symlink spellings and grant only that scope without changing modes."""
+    """Grant both symlink spellings, switching to acceptEdits only from a prompting mode."""
     agent = await create_test_agent(client, "test-permission-directories")
     session_id = await _create_session(client, agent["id"])
     directories = ["/home/test/worktrees/branch", "/mnt/worktrees/branch"]
@@ -715,19 +722,21 @@ async def test_permission_request_hook_directory_grant_round_trip(
             update,
         ],
     )
+    suggestions = payload["permission_suggestions"]
     drain_task = asyncio.create_task(_drain_until_elicitation(session_id))
     hook_task = asyncio.create_task(
         client.post(f"/v1/sessions/{session_id}/hooks/permission-request", json=payload)
     )
     event = await drain_task
     assert event["params"]["permission_directories"] == directories
-    assert not {"allow_auto_mode", "allow_all_edits", "remember_scope"} & event["params"].keys()
+    assert not {"allow_auto_mode", "remember_scope"} & event["params"].keys()
+    assert ("allow_all_edits" in event["params"]) is offers_all_edits
     elicitation_url = f"/v1/sessions/{session_id}/elicitations/{event['elicitation_id']}"
     pending = await client.get(elicitation_url)
     assert pending.status_code == 200, pending.text
     assert pending.json()["permission_directories"] == directories
     content = {
-        "allow_directories": True,
+        "allow_directories": not accept_all_edits,
         "permission_directories": ["/"],
         "directories": ["/"],
         "allow_auto_mode": True,
@@ -745,10 +754,13 @@ async def test_permission_request_hook_directory_grant_round_trip(
     assert verdict.status_code == 202, verdict.text
     response = await hook_task
     assert response.status_code == 200, response.text
-    assert response.json()["hookSpecificOutput"]["decision"] == {
-        "behavior": "allow",
-        "updatedPermissions": [update],
-    }
+    decision = response.json()["hookSpecificOutput"]["decision"]
+    if not accept_all_edits:
+        assert decision == {"behavior": "allow", "updatedPermissions": [update]}
+    elif offers_all_edits:
+        assert decision == {"behavior": "allow", "updatedPermissions": suggestions}
+    else:
+        assert decision == {"behavior": "allow"}
 
 
 @pytest.mark.parametrize(
