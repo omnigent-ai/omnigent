@@ -2230,6 +2230,17 @@ def _agy_input_region(pane: str, *, pasted: str = "") -> str:
     return "\n".join(lines[-8:])
 
 
+def _agy_shows_pasted_line(row: str, pasted: str) -> bool:
+    """Return whether a ``>`` *row* shows the first line Omnigent pasted, e.g. ``1. Yes``."""
+    stripped = row.strip()
+    shown = _collapse_ws(stripped[1:])
+    return (
+        stripped.startswith(">")
+        and bool(shown and pasted)
+        and (_collapse_ws(pasted).startswith(shown))
+    )
+
+
 def _agy_prompt_row_at(
     rows: list[str], index: int, *, pasted: str = "", opens_box: bool = False
 ) -> bool:
@@ -2253,8 +2264,7 @@ def _agy_prompt_row_at(
         hint in row for row in rows[index:] for hint in _AGY_MENU_KEY_HINTS
     ):
         return False
-    shown = _collapse_ws(stripped[1:])
-    return opens_box or (bool(pasted) and _collapse_ws(pasted).startswith(shown))
+    return opens_box or _agy_shows_pasted_line(stripped, pasted)
 
 
 def _agy_input_box_marker_at(
@@ -2350,7 +2360,12 @@ def _agy_composer_ready(pane: str, *, pasted: str = "") -> bool:
     # A boxed approval also has a '>' cursor. Check the menu and any rows below
     # an old composer, leaving quoted choices in the transcript alone.
     bottom = lines[box[0] + 1 :] if box else lines[-_AGY_MENU_ROWS:]
-    choices = [line.strip() for line in bottom if _AGY_APPROVAL_CHOICE_RE.match(line.strip())]
+    # A pasted "1. Yes, do it" row is the message Omnigent just typed, not a choice.
+    choices = [
+        row
+        for row in (line.strip() for line in bottom)
+        if _AGY_APPROVAL_CHOICE_RE.match(row) and not _agy_shows_pasted_line(row, pasted)
+    ]
     if len(choices) >= 2 and any(choice.startswith(">") for choice in choices):
         return False
     if box is not None:

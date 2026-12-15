@@ -2301,6 +2301,13 @@ _THINKING_ROW = "Thinking... (Enter/Esc to cancel)"
             "Enter",
         ),
         ("2. sounds good", _IDLE, f"{_RULE}\n> 2. sounds good\n{_RULE}\n? for shortcuts", "Enter"),
+        # Rows shaped like an approval's "> 1. Yes" and "2. No" choices.
+        (
+            "1. Yes, do it\n2. No tests",
+            _IDLE,
+            f"{_RULE}\n> 1. Yes, do it\n  2. No tests\n{_RULE}\n? for shortcuts",
+            "Enter",
+        ),
         # A steer under agy's status row, so the numbered row is not the box's first row.
         (
             "1. also check lint",
@@ -2309,7 +2316,12 @@ _THINKING_ROW = "Thinking... (Enter/Esc to cancel)"
             "M-m",
         ),
     ],
-    ids=["numbered-list", "numbered-reply", "numbered-steer-under-a-status-row"],
+    ids=[
+        "numbered-list",
+        "numbered-reply",
+        "numbered-yes-and-no",
+        "numbered-steer-under-a-status-row",
+    ],
 )
 def test_message_starting_with_a_number_is_delivered(
     tmp_path: Path,
@@ -2347,7 +2359,9 @@ def test_boxed_menu_that_replaces_the_pasted_draft_gets_no_submit_key(
         """Draw a boxed menu in place of the draft once the submit starts."""
         if "has-session" in cmd and any("paste-buffer" in typed for typed in agy_pane.typed):
             # Not a Yes/No approval, which agy's composer check already refuses.
-            agy_pane.screen = f"{_RULE}\n> 1. Allow once\n  2. Always allow\n{_RULE}\nesc to cancel"
+            agy_pane.screen = (
+                f"{_RULE}\n> 1. Allow once\n  2. Always allow\n{_RULE}\nesc to cancel"
+            )
         return agy_pane.run(cmd, **kwargs)
 
     monkeypatch.setattr("subprocess.run", _run)
