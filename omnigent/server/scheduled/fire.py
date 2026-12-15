@@ -99,6 +99,7 @@ from omnigent.factory.slack_manager_fire import (
     skip_disabled_manager_fire,
 )
 from omnigent.factory.slack_trigger import factory_target, manager_marker_policy
+from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.mcp_selection import mcp_selection_revision
 from omnigent.native.permission_modes import (
     APPROVAL_SKIPPING_PERMISSION_MODES,
@@ -1811,21 +1812,12 @@ async def _pause_for_unreachable_session(deps: FireDeps, task: ScheduledTask) ->
                 "The automation changed after this run was claimed", code=ErrorCode.CONFLICT
             )
 
-    pause = asyncio.ensure_future(
-        asyncio.to_thread(
+    try:
+        # A cancelled fire waits for the write, so it never lands after the run's
+        # startup lease is recovered.
+        paused = await to_thread_joined(
             deps.scheduled_task_store.update, task.id, state="paused", guard=unchanged
         )
-    )
-    try:
-        try:
-            paused = await asyncio.shield(pause)
-        except asyncio.CancelledError:
-            # A cancelled fire waits for the write, so it never lands after the
-            # run's startup lease is recovered.
-            await asyncio.wait([pause])
-            if not pause.cancelled() and pause.exception() is not None:
-                _logger.warning("scheduled fire: could not pause task %s", task.id)
-            raise
     except Exception as exc:
         if isinstance(exc, OmnigentError) and exc.code == ErrorCode.CONFLICT:
             _logger.info("scheduled fire: did not pause task %s: %s", task.id, exc)

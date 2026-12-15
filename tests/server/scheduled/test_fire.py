@@ -4803,9 +4803,11 @@ async def test_a_cancelled_fire_waits_for_its_auto_pause_write() -> None:
         assert await asyncio.to_thread(entered.wait, 10)
         fires = [fire for fire in fire_mod._PENDING_FIRES if not fire.done()]
         assert len(fires) == 1
-        fires[0].cancel()
-        done, _ = await asyncio.wait(fires, timeout=0.2)
-        assert not done, "the cancelled fire ended while its pause write was still running"
+        # Cleanup cancels the fire, and recovery may cancel it again.
+        for _ in range(2):
+            fires[0].cancel()
+            done, _ = await asyncio.wait(fires, timeout=0.2)
+            assert not done, "the cancelled fire ended while its pause write was still running"
     finally:
         release.set()
     await asyncio.wait(fires, timeout=10)
