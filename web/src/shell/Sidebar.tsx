@@ -332,7 +332,6 @@ import { IconButton } from "@/shell/PullRequestPanelControls";
 import { useChatPullRequestLinkBehavior } from "@/shell/pullRequestLinks/chatPullRequestLinkBehavior";
 import { useRegisterPullRequestTabOpener } from "@/shell/pullRequestLinks/linkRequests";
 import { sessionCodeHostLinks } from "@/shell/pullRequestReview";
-import { useFloatingPanes } from "@/shell/useFloatingPanes";
 import { useOmnigentAnalytics } from "@/lib/analytics";
 import { isDesktopLayout, useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useOpenSessionWindow } from "@/hooks/useOpenSessionWindow";
@@ -1375,7 +1374,6 @@ function SidebarImpl({
     resizing,
     handleProps: resizeHandleProps,
   } = useResizableSidebar({ onCollapse: sideBySide ? onClose : undefined });
-  const floatingPanes = useFloatingPanes();
 
   // On the mobile layout, a leftward swipe on the open drawer slides it shut and
   // a rightward swipe across the chat slides the closed one open, both under
@@ -1789,9 +1787,6 @@ function SidebarImpl({
             className={cn(
               "absolute inset-y-0 right-0 z-10 hidden w-1 cursor-col-resize touch-none transition-colors hover:bg-primary/30 active:bg-primary/50 md:block",
               sideBySide && "max-md:block",
-              // Where the panes float, 48rem and wider, the cursor band spans the gap with no bar.
-              floatingPanes &&
-                "min-[48rem]:w-[calc(var(--pane-gap)+5px)] min-[48rem]:hover:bg-transparent min-[48rem]:active:bg-transparent",
             )}
           />
         )}

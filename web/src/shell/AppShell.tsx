@@ -25,6 +25,7 @@ import {
   showWorkspaceTabOrChooser,
   useTabsSidebar,
 } from "@/shell/workspaceTabsRouting";
+import { useWideTabsSidebar } from "@/shell/useTabsSidebar";
 import {
   type ComponentProps,
   type CSSProperties,
@@ -41,14 +42,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { getProject, projectByIdKey } from "@/lib/projectsApi";
 import { toast } from "sonner";
 import { ShellCommandContext, ShellCommandDraftContext } from "./ShellCommandContext";
-import { useSplitOnScreen } from "./chatPaneToolbarHost";
-import { ChatPaneStrip } from "./ChatPaneStrip";
 import { usePanesView } from "./panesViewGate";
-import {
-  useFloatingLayoutShown,
-  useFloatingPanes,
-  useFloatingPanesShown,
-} from "./useFloatingPanes";
 import {
   Outlet,
   useLocation,
@@ -696,14 +690,11 @@ function AppShellImpl() {
   const tabsSidebar = useTabsSidebar();
   // Pull Requests v2 shows each pull request in its own sidebar tab, and gives chat PR links a menu.
   const pullRequestsV2 = usePullRequestsV2();
-  const floatingPanes = useFloatingPanes();
-  const floatingPanesShown = useFloatingPanesShown();
-  const floatingLayoutShown = useFloatingLayoutShown();
+  const wideTabsSidebar = useWideTabsSidebar();
   const panesView = usePanesView();
   // The panes view shows the incoming session's panes from the store's switch, before the route
   // commits; its column switches with them, so they never paint in the outgoing session's card.
   const columnConversationId = panesView ? headerConversationId : conversationId;
-  const splitOnScreen = useSplitOnScreen(columnConversationId);
   const tabsModeRef = useRef(false);
   tabsModeRef.current = tabsSidebar;
   const tabsSessionRef = useRef<string | null>(null);
@@ -3478,25 +3469,9 @@ function AppShellImpl() {
   // affordance. The PANEL_NO_TERMINAL_KEY sentinel ("") is falsy, so
   // "open with no target" keeps the switcher.
   const isShellView = terminalFirst && !!panelInitialKey && !isAgentTerminalKey(panelInitialKey);
-  // With floating panes a split on screen draws cards of its own, so the session's column is no
-  // card then; marking it "terminal" takes the chat card's styling off, as the Terminal view's does.
-  const panesDrawCards = floatingPanesShown && panesView && splitOnScreen;
-  let mainColumnView: "chat" | "terminal" | undefined;
-  if (columnConversationId) mainColumnView = panesDrawCards ? "terminal" : "chat";
-  // The column's session's own labels and view, also while a warm switch is pending.
+  const mainColumnView = columnConversationId ? "chat" : undefined;
+  // The column's session, also while a warm switch is pending.
   const columnPending = columnConversationId !== conversationId;
-  const columnTerminalFirst = columnPending
-    ? { ...header.activeConv?.labels, ...header.activeSession?.labels }["omnigent.ui"] ===
-      "terminal"
-    : terminalFirst;
-  // A terminal-first chat's card has a row of its own, which takes the Chat/Terminal switch
-  // wherever the cards float. A sidebar shell in the main view has no switch to hold.
-  const chatPaneStrip =
-    floatingPanesShown &&
-    !!columnConversationId &&
-    columnTerminalFirst &&
-    !(isShellView && !columnPending) &&
-    !panesDrawCards;
   const shellViewTargetAvailable =
     isShellView && terminals.some((terminal) => terminalTabKey(terminal) === panelInitialKey);
 
@@ -3722,7 +3697,6 @@ function AppShellImpl() {
             // maximized workspace rail's tab strip in index.css): with the
             // sidebar open over the window corner there are no lights to clear.
             data-sidebar-open={sidebarOpen ? "true" : undefined}
-            data-floating-panes={floatingPanes ? "" : undefined}
             data-ios-native={isIOSShell() ? "true" : undefined}
             data-android-native={isAndroidShell() ? "true" : undefined}
           >
@@ -3899,9 +3873,9 @@ function AppShellImpl() {
                     hasRailContent={hasRailContent}
                     rightPanelOpen={rightPanelOpen}
                     onToggleRightPanel={toggleRightPanel}
-                    // In the floating design the tabs sidebar collapses from its own corner button, where the toggle sits.
+                    // In a wide window the tabs sidebar collapses from its own corner button, where the toggle sits.
                     rightPanelCollapsesItself={rightPanelCollapsesItself({
-                      floatingLayoutShown,
+                      wideTabsSidebar,
                       tabsSidebar,
                       tabsInDrawer,
                       rightPanelOpen,
@@ -3961,12 +3935,7 @@ function AppShellImpl() {
                   data-flyout-boundary=""
                   data-shell-header={extensionOwnsHeader ? "hidden" : "visible"}
                   data-session-id={columnConversationId}
-                  data-chat-pane-strip={chatPaneStrip ? "" : undefined}
-                  data-chat-pane-strip-over-chat={chatPaneStrip && !panelOpen ? "" : undefined}
                 >
-                  {chatPaneStrip && columnConversationId && (
-                    <ChatPaneStrip conversationId={columnConversationId} overChat={!panelOpen} />
-                  )}
                   <SubagentPanelOpenerContext.Provider value={openSubagentInPanel}>
                     <RenderErrorBoundary name="this page" resetKey={location.pathname}>
                       <ShellCommandContext.Provider value={shellCommandAction}>
