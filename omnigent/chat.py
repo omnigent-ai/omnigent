@@ -1396,12 +1396,18 @@ def _wrapper_label_for_conversation(
         the retry budget is spent, or the user is banned.
     """
     try:
-        resp = _server_get(
-            f"{base_url}/v1/sessions/{conversation_id}",
-            headers=_remote_headers(server_url=base_url, host_id=None),
-            timeout=10.0,
-            wait_out_rate_limits=True,
-        )
+        # A server rollout answers 502/503/504 for a few seconds; keep asking until it
+        # comes back so the resume isn't misrouted.
+        while True:
+            resp = _server_get(
+                f"{base_url}/v1/sessions/{conversation_id}",
+                headers=_remote_headers(server_url=base_url, host_id=None),
+                timeout=10.0,
+                wait_out_rate_limits=True,
+            )
+            if resp.status_code not in (502, 503, 504):
+                break
+            time.sleep(1.0)
     except (httpx.HTTPError, httpx.InvalidURL) as exc:
         logger.warning(
             "wrapper-label probe failed for %s on %s: %s",
