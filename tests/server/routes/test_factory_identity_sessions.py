@@ -435,6 +435,80 @@ async def test_a_role_start_posts_the_current_window_to_its_runner(
         assert labels[AUTO_COMPACT_WINDOW_LABEL_KEY] == "120000"
 
 
+@pytest.mark.parametrize("identity", [True, False])
+async def test_a_terminal_ensure_forwards_only_the_servers_window(
+    client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, identity: bool
+) -> None:
+    """The terminal ensure proxies the server's window, never a client's, only for a role."""
+    from omnigent.server.routes.sessions import routes_resources
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+    client = client_for("factory")
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    SqlAlchemyProjectIdentityStore(db_uri).update_identity(
+        project_id,
+        identity_id,
+        actor_user_id=ALICE,
+        session_overrides={"workspace": "/work/reviewer", "auto_compact_window": 120_000},
+    )
+    created = await client.post("/v1/sessions", json={"project_id": project_id}, headers=HEADERS)
+    assert created.status_code == 201, created.text
+    session_id = created.json()["id"]
+    if identity:
+        SqlAlchemyConversationStore(db_uri).set_labels(
+            session_id, {PROJECT_IDENTITY_LABEL_KEY: identity_id}
+        )
+    proxied: list[dict[str, Any]] = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/resources/terminals"):
+            proxied.append(json.loads(request.content))
+        return httpx.Response(201, json={"id": "term_auto", "type": "terminal"})
+
+    runner = httpx.AsyncClient(transport=httpx.MockTransport(respond), base_url="http://runner")
+
+    async def runner_client(*_args: object, **_kwargs: object) -> httpx.AsyncClient:
+        return runner
+
+    async def ensure(**kwargs: Any) -> tuple[None, Any]:
+        return None, kwargs["conv"]
+
+    window_reads: list[str] = []
+    real_window = routes_resources.session_init_launch_window
+
+    async def counted_window(conv: Any) -> int | None:
+        window_reads.append(conv.id)
+        return await real_window(conv)
+
+    monkeypatch.setattr(routes_resources, "_get_runner_client_for_resource_access", runner_client)
+    monkeypatch.setattr(routes_resources, "ensure_runner_connected", ensure)
+    monkeypatch.setattr(routes_resources, "session_init_launch_window", counted_window)
+    unregister = register_session_instructions_provider(
+        FactoryInstructionsProvider(client._transport.app.state.factory)
+    )
+    try:
+        response = await client.post(
+            f"/v1/sessions/{session_id}/resources/terminals",
+            json={
+                "terminal": "claude",
+                "session_key": "main",
+                "ensure_native_terminal": True,
+                "auto_compact_window": 90_000,
+            },
+            headers=HEADERS,
+        )
+    finally:
+        unregister()
+    assert response.status_code < 400, response.text
+    [body] = proxied
+    if identity:
+        assert body["auto_compact_window"] == 120_000
+        assert window_reads == [session_id]
+    else:
+        assert "auto_compact_window" not in body
+        assert window_reads == []
+
+
 @pytest.mark.parametrize(
     ("case", "expected"),
     [
