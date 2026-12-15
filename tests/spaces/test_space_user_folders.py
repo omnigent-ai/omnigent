@@ -13,7 +13,7 @@ from omnigent.spaces.access import PermissionStoreSpaceAccess
 from omnigent.spaces.service import SpaceService
 from omnigent.stores.space_store import Conflict, NotFound
 from omnigent.stores.space_store.local import LocalSpaceStore
-from tests.spaces.conftest import EDIT, READ, Fixture, person
+from tests.spaces.conftest import EDIT, ON_EACH_STORE, READ, Fixture, person
 from tests.spaces.grant_store import SpaceGrantStore
 
 CARDS = {"cards": {"type": "object"}, "progress": {"type": "object"}}
@@ -39,10 +39,9 @@ def published(spaces: Fixture) -> dict:
     return owner.publish(app["id"], {"revision_id": created["id"], "if_version": None})
 
 
-def user_folder(spaces: Fixture, user: int, app: dict) -> list[Path]:
+def user_folder(spaces: Fixture, user: int, app: dict) -> list[str]:
     """Every file *user* keeps for *app*, in their own files."""
-    root = spaces.store._user_dir(person(user)) / "spaces" / app["id"]
-    return [path for path in root.rglob("*") if path.is_file()]
+    return spaces.user_folder(person(user), app)
 
 
 def test_each_editor_sees_and_builds_on_only_their_own_drafts(spaces: Fixture) -> None:
@@ -104,15 +103,15 @@ def test_a_viewer_reaches_no_ones_drafts_or_space_session(spaces: Fixture) -> No
     assert viewer.get_space_session(app["id"])["session_id"] is None
     assert owner.get_space_session(app["id"])["session_id"] == "s_owner"
     # Neither is in the space's files, which is all a store backed by folder permissions
-    # gives a Can view grant: they're in the owner's own files.
-    space_files = [
-        path for path in (spaces.root / "spaces" / app["id"]).rglob("*") if path.is_file()
-    ]
-    assert not [path for path in space_files if pending["id"] in path.name]
-    assert not [path for path in space_files if "s_owner" in path.read_text(errors="ignore")]
+    # gives a Can view grant: they're in the owner's own files. The check is
+    # the raw snapshot: no file of the space, live or retired, holds them.
+    raw = spaces.snapshot()
+    space_files = [path for path in raw if path.startswith(f"spaces/{app['id']}/")]
+    assert not [path for path in space_files if pending["id"] in path.rsplit("/", 1)[-1]]
+    assert not [path for path in space_files if b"s_owner" in raw[path]]
     mine = user_folder(spaces, 1, app)
-    assert [path for path in mine if f"/drafts/{pending['id']}.json" in str(path)]
-    assert [path for path in mine if "/session/" in str(path)]
+    assert [path for path in mine if f"/drafts/{pending['id']}.json" in path]
+    assert [path for path in mine if "/session/" in path]
 
 
 def test_the_viewer_secret_stays_in_the_spaces_shared_bookkeeping(spaces: Fixture) -> None:
@@ -122,10 +121,13 @@ def test_the_viewer_secret_stays_in_the_spaces_shared_bookkeeping(spaces: Fixtur
     other = spaces.service(1).content(app["id"])
 
     assert first["viewer"]["id"] == again["viewer"]["id"] != other["viewer"]["id"]
-    salt = spaces.root / "spaces" / app["id"] / "files" / "data" / "_sessions" / "meta"
-    assert list(salt.rglob("*.json"))
+    salt = spaces.store.space_files(app["id"])
+    assert "viewer-salt" in salt.list_paths("data/_sessions/meta")
+    revisions = salt.list_paths("data/_sessions/meta/viewer-salt")
+    assert [name for name in revisions if name.endswith(".json")], revisions
 
 
+@ON_EACH_STORE
 def test_a_deleted_spaces_folder_goes_the_next_time_its_user_asks_for_it(
     spaces: Fixture,
 ) -> None:
@@ -140,6 +142,7 @@ def test_a_deleted_spaces_folder_goes_the_next_time_its_user_asks_for_it(
     )
     draft(owner, app, "<main>pending</main>")
     assert user_folder(spaces, 2, app)
+    assert spaces.stored_user_folder(person(1), app) and spaces.stored_user_folder(person(2), app)
 
     owner.delete(app["id"])
     # The deleter's own folder goes with the space; the viewer's stays until they ask.
@@ -148,6 +151,16 @@ def test_a_deleted_spaces_folder_goes_the_next_time_its_user_asks_for_it(
     with pytest.raises(NotFound):
         viewer.content(app["id"])
     assert not user_folder(spaces, 2, app)
+    if spaces.layout.fake is not None:
+        # The volume removes the bytes in deferred steps, through the bounded
+        # drain helper, so a stalled cleanup fails rather than hanging.
+        from tests.stores.fake_databricks_files import SpaceStoreCase
+
+        SpaceStoreCase(
+            kind="volume", store=spaces.store, fake=spaces.layout.fake
+        ).drain_to_completion()
+    assert not spaces.stored_user_folder(person(1), app)
+    assert not spaces.stored_user_folder(person(2), app)
 
 
 def test_an_opened_space_deleted_since_loses_its_folder_when_the_list_prunes_it(
@@ -172,7 +185,7 @@ def test_an_opened_space_deleted_since_loses_its_folder_when_the_list_prunes_it(
     assert user_folder(spaces, 2, app)
 
     assert viewer.shared()["items"] == []
-    assert not user_folder(spaces, 2, app)
+    assert not spaces.stored_user_folder(person(2), app)
 
 
 def test_the_permission_store_checks_grant_levels_against_a_mode(

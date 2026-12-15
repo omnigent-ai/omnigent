@@ -281,6 +281,7 @@ _CLAUDE_TOOL_ENV_SCRIPT = "claude_tool_env.sh"
 # Claude Code waits 10 minutes by default for response headers, so a request
 # whose connection died silently (e.g. across host sleep) stalls the turn.
 _CLAUDE_CODE_API_TIMEOUT_ENV = "API_TIMEOUT_MS"
+_CLAUDE_CODE_AUTO_COMPACT_WINDOW_ENV = "CLAUDE_CODE_AUTO_COMPACT_WINDOW"
 # Claude Code env vars that pin each model-tier alias to a provider-specific
 # model ID.  When set, the /model picker shows these IDs as options rather
 # than normalising to canonical Anthropic names (which the Databricks gateway
@@ -1716,6 +1717,7 @@ def build_native_claude_terminal_env(
     claude_config: ClaudeNativeUcodeConfig | None,
     *,
     client_surface: str | None = None,
+    auto_compact_window: int | None = None,
 ) -> dict[str, str]:
     """
     Build env overrides for a native Claude Code terminal process.
@@ -1735,6 +1737,9 @@ def build_native_claude_terminal_env(
     :param claude_config: Optional provider/ucode launch config, e.g.
         one carrying ``{"ANTHROPIC_BASE_URL": "https://example.com"}``.
         ``None`` means use Claude Code's own native auth.
+    :param auto_compact_window: Token count to auto-compact at, e.g. ``250000``;
+        ``None`` leaves Claude Code's own window. An explicit value already in the
+        terminal env or the process env wins.
     :returns: Environment overrides for the terminal process, e.g.
         ``{"ENABLE_TOOL_SEARCH": "true"}``.
     """
@@ -1776,6 +1781,12 @@ def build_native_claude_terminal_env(
 
         retry_env = RetryPolicy().claude_cli.env()
         terminal_env[_CLAUDE_CODE_API_TIMEOUT_ENV] = retry_env[_CLAUDE_CODE_API_TIMEOUT_ENV]
+    if (
+        auto_compact_window is not None
+        and _CLAUDE_CODE_AUTO_COMPACT_WINDOW_ENV not in terminal_env
+        and not os.environ.get(_CLAUDE_CODE_AUTO_COMPACT_WINDOW_ENV)
+    ):
+        terminal_env[_CLAUDE_CODE_AUTO_COMPACT_WINDOW_ENV] = str(auto_compact_window)
     # A raw credential can override the helper or open Claude's API-key menu.
     for name in native_claude_auth_env_unset(claude_config):
         if name in terminal_env:

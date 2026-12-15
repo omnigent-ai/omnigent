@@ -12,12 +12,13 @@ import asyncio
 import logging
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from typing import TYPE_CHECKING, Any
 
 from pydantic import ValidationError
 
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
-from omnigent.factory.session_overlay import SANDBOX_HOST_CHOICE
+from omnigent.factory.session_overlay import SANDBOX_HOST_CHOICE, identity_launch_label_updates
 from omnigent.models.model_override import validate_model_override
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.auth import LEVEL_EDIT, RESERVED_USER_LOCAL, local_single_user_enabled
@@ -50,6 +51,8 @@ class ProjectCreateResolution:
     project_identity_active_session_id: str | None = None
     project: Project | None = None
     factory_active: bool | None = None
+    # Server-set labels, applied after the create's reserved-label check.
+    launch_labels: dict[str, str] = dataclass_field(default_factory=dict)
 
 
 class IdentitySessionTaken(OmnigentError):
@@ -178,6 +181,8 @@ async def resolve_project_session_create(
         and saved_provider in launchable_sandbox_providers
     ):
         updates["sandbox_provider"] = saved_provider
+    # Kept out of the request's labels, which the create's reserved-label check reads.
+    launch_labels = identity_launch_label_updates(updates.pop("labels", None))
     resolved_data = body.model_dump()
     resolved_data.update(updates)
     # Re-validate project hints because config is intentionally stored as
@@ -211,6 +216,7 @@ async def resolve_project_session_create(
         project_identity_active_session_id=identity_active,
         project=project,
         factory_active=factory_active,
+        launch_labels=launch_labels,
     )
 
 

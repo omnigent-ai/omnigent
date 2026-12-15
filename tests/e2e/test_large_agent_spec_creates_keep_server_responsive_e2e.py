@@ -9,9 +9,9 @@ and socket message on the server waits with it.
 
 The server is real and nothing is slowed. The bundle is an agent with three
 sub-agents, each with a prompt of about 200 KB. Eight clients create a session
-from it at once while a probe GETs ``/health`` every 10 ms. Every create must
-succeed, and every probe call that overlaps the burst must answer within the
-limit.
+from it at once while a separate process probes ``/health`` every 25 ms. Every
+create must succeed, and every probe call that overlaps the burst must answer
+within the limit.
 
 Run:
     uv run --no-sync pytest \\
@@ -32,9 +32,9 @@ import yaml
 
 from omnigent.runner.identity import OMNIGENT_INTERNAL_WS_ORIGIN
 from tests._helpers.loop_responsiveness import (
-    ResponsivenessProbe,
+    ProbeWindow,
     assert_responsive,
-    rest_probe,
+    out_of_process_probe,
 )
 from tests._helpers.server_runner import server_runner
 from tests._helpers.session import bundle_files, post_session_bundle
@@ -47,8 +47,6 @@ _PROMPT_BYTES = 200 * 1024
 # specs with the pure-Python parser held calls for several hundred.
 _MAX_PROBE_LATENCY_S = 0.1
 _MIN_PROBE_CALLS = 5
-# Probe calls 10 ms apart, so a stall shows at about its full length.
-_PROBE_INTERVAL_S = 0.01
 _INTERNAL = {"Origin": OMNIGENT_INTERNAL_WS_ORIGIN}
 
 
@@ -99,20 +97,19 @@ def test_a_burst_of_large_spec_session_creates_keeps_other_requests_fast(
                 start_together.wait()
                 return post_session_bundle(own.post, "/v1/sessions", bundle, headers=_INTERNAL)
 
-        with (
-            rest_probe(stack.base_url, "/health") as health_call,
-            ResponsivenessProbe(
-                health_call, interval_s=_PROBE_INTERVAL_S, name="health"
-            ) as health,
-        ):
-            health.wait_for_samples(5)
-            started, started_wall = ResponsivenessProbe.mark(), time.time()
+        with out_of_process_probe(
+            f"{stack.base_url}/health", tmp_path / "health-subprocess.jsonl"
+        ) as independent_samples:
+            started, started_wall = time.monotonic(), time.time()
             with ThreadPoolExecutor(_CREATES) as pool:
                 responses = list(pool.map(create, range(_CREATES)))
-            ended, ended_wall = ResponsivenessProbe.mark(), time.time()
-            window = health.window(
-                started, ended, label="GET /health while creating sessions from large specs"
-            )
+            ended, ended_wall = time.monotonic(), time.time()
+        window = ProbeWindow(
+            "subprocess GET /health while creating sessions from large specs",
+            started,
+            ended,
+            tuple(s for s in independent_samples if s.started <= ended and s.finished >= started),
+        )
         created = [
             str(response.json()["session_id"])
             for response in responses

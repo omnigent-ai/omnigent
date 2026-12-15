@@ -192,7 +192,9 @@ from omnigent.runner.session_init_protocol import (
 )
 from omnigent.runner.session_instructions import (
     forget_session_instructions,
+    latest_session_skills,
     remember_session_instructions,
+    remember_session_skills,
 )
 from omnigent.runner.sign_in_watch import build_sign_in_watch
 from omnigent.runner.subagent_recovery import build_subagent_recovery
@@ -1658,7 +1660,9 @@ def create_runner_app(
     # snapshot and updated by ``effort_change``. In-process harnesses learn the
     # effort only from the forwarded turn body, which is built field by field.
     _session_reasoning_effort: dict[str, str] = {}
-    _session_skills_cache: dict[str, tuple[float, list[SkillSpec], bool, bool]] = {}
+    _session_skills_cache: dict[
+        str, tuple[float, list[SkillSpec], bool, bool, frozenset[str]]
+    ] = {}
     _session_workspace_cache: dict[str, str | None] = {}  # session_id → workspace path
     _session_cursor_model_names: dict[str, dict[str, str]] = {}
     _session_claude_launch_configs: dict[str, ClaudeNativeUcodeConfig | None] = {}
@@ -2228,7 +2232,10 @@ def create_runner_app(
     app.state.last_event_published_at = lambda: _last_event_published_at[0]
 
     def _publish_event(session_id: str, event: Mapping[str, object]) -> None:
+        from omnigent.runtime import pending_elicitations
+
         event_body = cast(_JsonObject, event)
+        pending_elicitations.record_publish(session_id, event_body)
         if not str(event_body.get("type", "")).startswith("session."):
             _last_event_published_at[0] = time.monotonic()
         queue = _session_event_queues.get(session_id)
@@ -3080,6 +3087,7 @@ def create_runner_app(
         # Save the session's instructions so that every launch after this one adds them.
         # An empty string clears the saved text; a message without the field keeps it.
         remember_session_instructions(session_id, envelope.session_instructions)
+        remember_session_skills(session_id, envelope.session_skills)
         return _SessionInitContext(envelope=envelope)
 
     def _fresh_session_init_envelope(session_id: str) -> RunnerSessionInitEnvelope | None:
@@ -3810,6 +3818,7 @@ def create_runner_app(
                             session_triggers_enabled=await server_session_triggers_enabled(
                                 server_client
                             ),
+                            session_skills=latest_session_skills(session_id),
                         )
                     return dataclasses.replace(
                         ctx,
@@ -3878,6 +3887,7 @@ def create_runner_app(
                             session_triggers_enabled=await server_session_triggers_enabled(
                                 server_client
                             ),
+                            session_skills=latest_session_skills(session_id),
                         )
                     # Preserve the inline arm's use of the outer spec_entry (not the
                     # locally-resolved spec) as agent_spec.
@@ -4308,6 +4318,7 @@ def create_runner_app(
             # request's value as well, so that its newer text or clear is not lost, but
             # only when its envelope names the same session, as init itself requires.
             remember_session_instructions(session_id, envelope.session_instructions)
+            remember_session_skills(session_id, envelope.session_skills)
         return JSONResponse(
             status_code=response.status_code,
             content=json.loads(bytes(response.body)),
@@ -4328,12 +4339,18 @@ def create_runner_app(
             _wake_input_report_delivery()
 
         async def _event_generator() -> AsyncIterator[bytes]:
+            from omnigent.runtime import pending_elicitations
+
             queue = _session_event_queues.get(session_id)
             if queue is None:
                 queue = asyncio.Queue()
                 _session_event_queues[session_id] = queue
             heartbeat_frame = b'data: {"type": "session.heartbeat"}\n\n'
             yield heartbeat_frame
+            # The server may have restarted while a harness still awaits an answer.
+            # Replaying only live prompts restores its index without replaying turns.
+            for pending in pending_elicitations.snapshot_for(session_id):
+                yield _encode_sse_event(pending)
             while True:
                 # Held input-only reports go only to a server that accepts them; one
                 # that does not leaves them held (and the watchdog with them).
@@ -4466,6 +4483,8 @@ def create_runner_app(
 
     @app.delete("/v1/sessions/{session_id}")
     async def delete_session(session_id: str) -> JSONResponse:
+        from omnigent.runtime import pending_elicitations
+
         await _cancel_session_compaction(session_id)
         resource_registry.note_terminal_control_request(session_id, "delete_session")
         _cancel_claude_prompt_waiter(session_id)
@@ -4611,6 +4630,8 @@ def create_runner_app(
             _binding.relay.close()
         _session_histories.pop(session_id, None)
         _last_server_item_id.pop(session_id, None)
+        for pending in pending_elicitations.snapshot_for(session_id):
+            pending_elicitations.resolve(session_id, pending["elicitation_id"])
         if torn_down_event_queue := _session_event_queues.pop(session_id, None):
             # A suspended event stream may still re-put its event on cancellation.
             retire_bounded_queue(torn_down_event_queue)
@@ -7600,6 +7621,7 @@ def create_runner_app(
                 _arm_native_completion(conv_id)
             _response_id: str | None = None
             _native_acceptance: NativeTurnAcceptance | None = None
+            _sdk_turn_elicitations: set[str] = set()
 
             def _owns_live_turn() -> bool:
                 return _turn_bind_epoch.get(conv_id, 0) == stream_turn_epoch and (
@@ -8336,6 +8358,23 @@ def create_runner_app(
                                     frame_lines[data_index] = f"data: {_json.dumps(event)}"
                                     raw_sse_bytes = ("\n".join(frame_lines) + "\n\n").encode()
                             if not _defer_publish and event.get("type") != "response.created":
+                                elicitation_id = event.get("elicitation_id")
+                                if isinstance(elicitation_id, str):
+                                    if event.get("type") == "response.elicitation_request":
+                                        params = event.get("params")
+                                        # The executor adapter stamps permissions and questions
+                                        # that await this turn's ctx.elicit with this policy name.
+                                        sdk_permission = (
+                                            isinstance(params, dict)
+                                            and params.get("policy_name")
+                                            == "claude_sdk_permission"
+                                        )
+                                        if sdk_permission or elicitation_id.startswith(
+                                            "elicit_claude_mcp_"
+                                        ):
+                                            _sdk_turn_elicitations.add(elicitation_id)
+                                    elif event.get("type") == "response.elicitation_resolved":
+                                        _sdk_turn_elicitations.discard(elicitation_id)
                                 _publish_event(conv_id, event)
                             if dispatch is not None and event.get(_RUNNER_DISPATCHED_FIELD):
                                 pass
@@ -8482,6 +8521,17 @@ def create_runner_app(
                     _report_held_refusal()
                 raise
             finally:
+                # A dead harness cannot run its elicitation awaiter's finally block.
+                # Only this stream's SDK tools died; other approval owners may survive.
+                for elicitation_id in _sdk_turn_elicitations:
+                    _publish_event(
+                        conv_id,
+                        {
+                            "type": "response.elicitation_resolved",
+                            "elicitation_id": elicitation_id,
+                            "reason": "unanswered",
+                        },
+                    )
                 if acceptance_request is not None:
                     _subagent_work.finish_subagent_child_acceptance(acceptance_request)
 
@@ -9484,10 +9534,12 @@ def create_runner_app(
             )
             # Ordinary Pi dialog rejection is an answer, not a tool denial.
             pi_dialog = str(_data.get("elicitation_id", "")).startswith("elicit_pi_")
+            # MCP form verdicts belong to the awaiting tool, including stale replies.
+            claude_mcp_form = str(_data.get("elicitation_id", "")).startswith("elicit_claude_mcp_")
             if (
                 _elicit_action == "decline"
                 and not answer_by_message
-                and (runner_owned_approval or not pi_dialog)
+                and (runner_owned_approval or not (pi_dialog or claude_mcp_form))
             ):
                 try:
                     _int_client = await process_manager.get_client(conversation_id, "any")
@@ -9654,13 +9706,21 @@ def create_runner_app(
     async def _resolve_session_skills(session_id: str) -> list[SkillSpec]:
         workflows_enabled = await server_workflows_enabled(server_client)
         session_triggers_enabled = await server_session_triggers_enabled(server_client)
+        session_skills = latest_session_skills(session_id)
         cached = _session_skills_cache.get(session_id)
         if cached is not None:
-            expires_at, cached_skills, cached_workflows_enabled, cached_triggers_enabled = cached
+            (
+                expires_at,
+                cached_skills,
+                cached_workflows_enabled,
+                cached_triggers_enabled,
+                cached_session_skills,
+            ) = cached
             if (
                 time.monotonic() < expires_at
                 and cached_workflows_enabled == workflows_enabled
                 and cached_triggers_enabled == session_triggers_enabled
+                and cached_session_skills == session_skills
             ):
                 return cached_skills
         entry = await _resolve_session_spec_entry(session_id)
@@ -9691,12 +9751,14 @@ def create_runner_app(
             _resolved_spec_workdir(entry),
             workflows_enabled=workflows_enabled,
             session_triggers_enabled=session_triggers_enabled,
+            session_skills=session_skills,
         )
         _session_skills_cache[session_id] = (
             time.monotonic() + _SESSION_SKILLS_CACHE_TTL_SECONDS,
             skills,
             workflows_enabled,
             session_triggers_enabled,
+            session_skills,
         )
         return skills
 

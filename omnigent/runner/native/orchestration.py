@@ -126,7 +126,10 @@ from omnigent.runner.resource_registry import (
 from omnigent.runner.session_init_protocol import (
     RunnerSessionInitEnvelope,
 )
-from omnigent.runner.session_instructions import latest_session_instructions
+from omnigent.runner.session_instructions import (
+    latest_session_instructions,
+    latest_session_skills,
+)
 from omnigent.runner.transports.ws_tunnel.event_delivery import RunnerEventDispatcher
 from omnigent.spec.types import AgentSpec
 
@@ -1580,6 +1583,8 @@ async def _codex_native_launch_config(
     session_id: str,
     server_client: httpx.AsyncClient | None,
     session_init: RunnerSessionInitEnvelope | None = None,
+    auto_compact_window: int | None = None,
+    auto_compact_disabled: bool = False,
 ) -> _CodexNativeLaunchConfig:
     """
     Load and validate persisted Codex launch config for a session.
@@ -1637,7 +1642,12 @@ async def _codex_native_launch_config(
         not isinstance(external_session_id, str) or not external_session_id
     ):
         raise RuntimeError(f"Invalid external_session_id for Codex session {session_id!r}.")
+    from omnigent.harnesses.codex_native.app_server import (
+        _configured_app_server_command,
+        codex_auto_compact_launch_args,
+    )
     from omnigent.harnesses.codex_native.bridge import CODEX_NATIVE_BRIDGE_ID_LABEL_KEY
+    from omnigent.stores.conversation_store import auto_compact_window_for_launch
     from omnigent.util.reasoning_effort import CODEX_NATIVE_EFFORTS, validate_effort
 
     reasoning_effort = snapshot.get("reasoning_effort")
@@ -1708,10 +1718,22 @@ async def _codex_native_launch_config(
         harness_override=_harness_override if isinstance(_harness_override, str) else None,
         labels=labels if isinstance(labels, dict) else None,
     )
+    window = auto_compact_window_for_launch(
+        labels if isinstance(labels, dict) else None,
+        requested_window=auto_compact_window,
+        requested_off=auto_compact_disabled,
+    )
+    # The configured wrapper's args precede the generated overrides, so an explicit limit
+    # there wins.
+    configured_app_server_args = _configured_app_server_command()[1:] if window is not None else ()
     return _CodexNativeLaunchConfig(
         workspace=_codex_session_workspace(session_workspace),
         policy_server_url=_required_runner_env("RUNNER_SERVER_URL"),
-        terminal_launch_args=terminal_launch_args,
+        terminal_launch_args=codex_auto_compact_launch_args(
+            terminal_launch_args,
+            window,
+            configured_args=configured_app_server_args,
+        ),
         model_override=model_override,
         external_session_id=external_session_id,
         fork_source_id=fork_source_id,
@@ -5609,6 +5631,7 @@ async def _link_codex_framework_skills(
                     and spec.tool_groups.scheduled_tasks
                     and await server_session_triggers_enabled(server_client)
                 ),
+                session_skills=latest_session_skills(session_id),
             )
         except OSError:
             _logger.warning("Could not link framework skills for %s", session_id, exc_info=True)
@@ -5643,6 +5666,8 @@ async def _auto_create_codex_terminal(
     server_client: httpx.AsyncClient | None = None,
     session_init: RunnerSessionInitEnvelope | None = None,
     ensure_comment_relay: _EnsureCommentRelay | None = None,
+    auto_compact_window: int | None = None,
+    auto_compact_disabled: bool = False,
 ) -> SessionResourceView:
     """
     Auto-create a Codex terminal for a codex-native session.
@@ -5725,6 +5750,8 @@ async def _auto_create_codex_terminal(
         session_id=session_id,
         server_client=server_client,
         session_init=session_init,
+        auto_compact_window=auto_compact_window,
+        auto_compact_disabled=auto_compact_disabled,
     )
     original_external_session_id = launch_config.external_session_id
     workspace = str(launch_config.workspace)
@@ -9519,6 +9546,7 @@ def _ensure_orchestrator_skills_in_bundle(
     *,
     workflows_enabled: bool = False,
     session_triggers_enabled: bool = False,
+    session_skills: frozenset[str] = frozenset(),
 ) -> None:
     """
     Link Omnigent's own skills into a bundle's ``skills/`` dir.
@@ -9538,6 +9566,8 @@ def _ensure_orchestrator_skills_in_bundle(
         The runner has already turned off the memory group when the server has
         no memory.
     :param workflows_enabled: Whether the server advertises workflow tools.
+    :param session_skills: The skills the server offers this session, such as
+        ``setup-project`` for a Factory project's Lead.
     """
     # Anchored on the package root, not a ``.parent`` count off this file:
     # moving this module deeper must not silently break the source path.
@@ -9545,6 +9575,7 @@ def _ensure_orchestrator_skills_in_bundle(
     sources = {"build-omnigent": onboarding_skills / "build-omnigent"}
     from omnigent.spec.skill_sources import (
         FRAMEWORK_SKILLS_DIR,
+        SESSION_FRAMEWORK_SKILLS,
         SESSION_TRIGGER_FRAMEWORK_SKILLS,
         WORKFLOW_FRAMEWORK_SKILLS,
         framework_skill_names,
@@ -9562,6 +9593,7 @@ def _ensure_orchestrator_skills_in_bundle(
         enabled.difference_update(WORKFLOW_FRAMEWORK_SKILLS)
     if not session_triggers_enabled:
         enabled.difference_update(SESSION_TRIGGER_FRAMEWORK_SKILLS)
+    enabled.difference_update(SESSION_FRAMEWORK_SKILLS - session_skills)
     for name, source in sources.items():
         target_dir = bundle_dir / "skills" / name
         try:
@@ -9631,6 +9663,8 @@ def _routed_spawn_launch_args(
 class _ClaudeSessionLaunchMetadata:
     """Persisted values consumed by Claude terminal launch."""
 
+    #: The session's labels, read on the no-envelope path, for the identity-gated window.
+    labels: dict[str, str] | None = None
     reasoning_effort: str | None = None
     model_override: str | None = None
     terminal_launch_args: list[str] | None = None
@@ -9742,6 +9776,7 @@ async def _load_legacy_claude_launch_metadata(
         labels={str(key): str(value) for key, value in labels.items()},
     )
     metadata = _ClaudeSessionLaunchMetadata(
+        labels={str(key): str(value) for key, value in labels.items()},
         routing_enabled=routing_class.routing_enabled,
         auto_harness=routing_class.auto_harness,
         turn_routing=routing_class.turn_routing,
@@ -9880,6 +9915,8 @@ async def _auto_create_claude_terminal(
     resolve_launch_config: Callable[[], Awaitable[ClaudeNativeUcodeConfig | None]] | None = None,
     record_launch_config: Callable[[str, ClaudeNativeUcodeConfig | None], None] | None = None,
     rebind_bridge: Callable[[str, str], Awaitable[None]] | None = None,
+    auto_compact_window: int | None = None,
+    auto_compact_disabled: bool = False,
 ) -> SessionResourceView:
     """
     Auto-create a Claude Code terminal for a claude-native session.
@@ -10078,6 +10115,7 @@ async def _auto_create_claude_terminal(
         resolve_claude_native_model_selection,
         resolve_native_claude_config,
     )
+    from omnigent.stores.conversation_store import auto_compact_window_for_launch
 
     launch_metadata = await _load_claude_launch_metadata(
         server_client=server_client,
@@ -10664,6 +10702,7 @@ async def _auto_create_claude_terminal(
             and spec.tool_groups.scheduled_tasks
             and await server_session_triggers_enabled(server_client)
         ),
+        session_skills=latest_session_skills(session_id),
     )
     claude_auto_memory_env = await _claude_auto_memory_env(agent_spec, server_client)
 
@@ -10740,6 +10779,15 @@ async def _auto_create_claude_terminal(
         if offer_claim is not None:
             release_claude_memory_import_offer(*offer_claim)
 
+    # The labels come from the init envelope, or from the launch metadata's own read.
+    claude_labels = (
+        session_init.snapshot.labels if session_init is not None else launch_metadata.labels
+    )
+    claude_window = auto_compact_window_for_launch(
+        claude_labels,
+        requested_window=auto_compact_window,
+        requested_off=auto_compact_disabled,
+    )
     claude_args = augment_claude_args(
         base_claude_args,
         active_harnesses=runner_mcp_disabled_servers_active_harnesses(),
@@ -10794,6 +10842,7 @@ async def _auto_create_claude_terminal(
             **build_native_claude_terminal_env(
                 claude_config,
                 client_surface=resource_registry.client_surface(session_id),
+                auto_compact_window=claude_window,
             ),
             **claude_terminal_relay_env(bridge_dir),
             **claude_auto_memory_env,
@@ -11523,6 +11572,10 @@ class NativeLaunchContext:
     resolve_launch_config: Callable[[], Awaitable[ClaudeNativeUcodeConfig | None]] | None = None
     record_launch_config: Callable[[str, ClaudeNativeUcodeConfig | None], None] | None = None
     rebind_bridge: Callable[[str, str], Awaitable[None]] | None = None
+    # The window the server resolved for an ensure, when it sent one.
+    auto_compact_window: int | None = None
+    # Set when the server says Factory's window is off, so no stored label applies.
+    auto_compact_disabled: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -11672,6 +11725,8 @@ async def _launch_codex(ctx: NativeLaunchContext) -> SessionResourceView:
             server_client=ctx.server_client,
             session_init=ctx.session_init,
             ensure_comment_relay=ctx.ensure_comment_relay,
+            auto_compact_window=ctx.auto_compact_window,
+            auto_compact_disabled=ctx.auto_compact_disabled,
         )
 
     try:
@@ -11718,6 +11773,8 @@ async def _launch_claude(ctx: NativeLaunchContext) -> SessionResourceView:
         agent_spec=ctx.agent_spec,
         skills_filter=ctx.skills_filter,
         session_init=ctx.session_init,
+        auto_compact_window=ctx.auto_compact_window,
+        auto_compact_disabled=ctx.auto_compact_disabled,
         auth_token_factory=ctx.auth_token_factory,
         resolve_launch_config=ctx.resolve_launch_config,
         record_launch_config=ctx.record_launch_config,

@@ -10,6 +10,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -34,6 +35,7 @@ from omnigent.factory import notifications, ticket_store, tickets
 from omnigent.factory.access import FactoryCaller
 from omnigent.factory.asks import ASK_QUESTION_MAX_CHARS, normalize_question
 from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
+from omnigent.factory.board_scan import SYSTEM_ACTOR
 from omnigent.factory.identity_store import (
     LEAD_IDENTITY_UUID,
     REVIEWER_SETTING,
@@ -56,7 +58,7 @@ from omnigent.factory.responder import (
 )
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.share_provider import SqlProjectShareProvider
-from omnigent.factory.stages import REVIEW_STAGE_SETTING
+from omnigent.factory.stages import REVIEW_STAGE_SETTING, project_stages, review_stage
 from omnigent.factory.ticket_store import (
     ACTOR_LEVEL_CAP_PAYLOAD_KEY,
     NOTIFICATION_AWAITING_WORKER,
@@ -842,35 +844,18 @@ async def test_indented_list_mentions_reach_the_named_role(board: _Board) -> Non
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("router_name", "overlapping_role"),
-    [
-        ("Product Manager", None),
-        ("PM-2.1+beta", None),
-        ("Ops `Lead`", None),
-        # The default router is the Lead; "Lead Wake" is a longer name that starts with it.
-        ("Lead", "Lead Wake"),
-    ],
-    ids=["spaced", "punctuated", "backtick", "lead-overlap"],
-)
-async def test_wake_comment_reaches_a_custom_router_by_name(
-    board: _Board, router_name: str, overlapping_role: str | None
-) -> None:
-    """A Wake comment reaches its router by name, and a backtick name never does."""
+async def test_wake_comment_reaches_a_custom_router_by_name(board: _Board) -> None:
+    """A Wake comment reaches a custom router by name; the name grid is in test_mentions."""
     from omnigent.factory.assignees import identity_assignee
     from omnigent.factory.identity_store import ROUTER_SETTING
 
     project = board.project()
-    if router_name == "Lead":
-        router_session = board.lead(project)
-    else:
-        router = board.role(project, router_name)
-        router_session = router.active_session_id
-        board.factory.settings.update(
-            project.id, actor_user_id=OWNER, changes={ROUTER_SETTING: router.id}
-        )
-    if overlapping_role is not None:
-        board.role(project, overlapping_role)
+    router_name = "Product Manager"
+    router = board.role(project, router_name)
+    router_session = router.active_session_id
+    board.factory.settings.update(
+        project.id, actor_user_id=OWNER, changes={ROUTER_SETTING: router.id}
+    )
     builder = board.role(project, "Builder")
     # The card's Wake text: the router's name alone on its line, then the note.
     wake = (
@@ -889,14 +874,9 @@ async def test_wake_comment_reaches_a_custom_router_by_name(
 
     await board.worker.run_pass()
 
-    if "`" in router_name:
-        # The mention resolves to no role, so the assignee gets the comment and it awaits them.
-        assert board.sent.to() == [builder.active_session_id]
-        assert board.states(project, ticket) == [NOTIFICATION_AWAITING_WORKER]
-    else:
-        assert board.sent.to() == [router_session]
-        assert MENTIONED in board.sent.turns[0].text
-        assert board.states(project, ticket) == [NOTIFICATION_QUEUED]
+    assert board.sent.to() == [router_session]
+    assert MENTIONED in board.sent.turns[0].text
+    assert board.states(project, ticket) == [NOTIFICATION_QUEUED]
 
 
 @pytest.mark.asyncio
@@ -1169,21 +1149,31 @@ async def test_a_reply_and_the_handoff_it_settles_are_saved_together(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("review", "stage_ids", "chosen"),
+    ("review", "stage_ids", "chosen", "stage_names", "expected_handoff"),
     [
         # A project on the default stages, with no setting, uses its review stage.
-        ("review", None, None),
-        ("code_review", ["open", "code_review", "done"], None),
+        ("review", None, None, {}, True),
+        ("code_review", ["open", "code_review", "done"], None, {}, True),
+        ("qa", ["open", "qa", "done"], None, {"qa": "review"}, True),
+        (
+            "done",
+            ["open", "qa", "done"],
+            None,
+            {"done": "Review"},
+            False,
+        ),
         # The setting wins over a stage called review.
-        ("qa", ["open", "qa", "review", "done"], "qa"),
+        ("qa", ["open", "qa", "review", "done"], "qa", {}, True),
     ],
-    ids=["default-stages", "code-review", "setting"],
+    ids=["default-stages", "code-review", "renamed-review-id", "complete-review-name", "setting"],
 )
 async def test_a_move_into_the_review_stage_hands_the_ticket_to_the_reviewer(
     board: _Board,
     review: str,
     stage_ids: list[str] | None,
     chosen: str | None,
+    stage_names: dict[str, str],
+    expected_handoff: bool,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Review transitions route work between reviewer and workers within the relay cap."""
@@ -1205,7 +1195,9 @@ async def test_a_move_into_the_review_stage_hands_the_ticket_to_the_reviewer(
                 "stages": [
                     {
                         "id": stage_id,
-                        "name": review_name if stage_id == chosen else stage_id.title(),
+                        "name": review_name
+                        if stage_id == chosen
+                        else stage_names.get(stage_id, stage_id.title()),
                     }
                     for stage_id in stage_ids
                 ]
@@ -1225,6 +1217,13 @@ async def test_a_move_into_the_review_stage_hands_the_ticket_to_the_reviewer(
     board.share(project, EDITOR, LEVEL_EDIT)
     as_editor = FactoryCaller(EDITOR, project, LEVEL_EDIT, worker)
     tickets.update_ticket(factory, as_editor, ticket, stage_id=review)
+    if not expected_handoff:
+        settings = factory.settings.snapshot(project).settings
+        assert review_stage(settings, project_stages(settings)) is None
+        await board.worker.run_pass()
+        assert board.sent.turns == []
+        assert board.states(project, ticket, "updated") == [NOTIFICATION_DIGEST_PENDING]
+        return
     tickets.comment_on_ticket(factory, as_editor, ticket, text="Ready: commit abc1234.")
     board.comment(project, ticket, "One blocking finding.", by=reviewing)
     await board.worker.run_pass()
@@ -1257,7 +1256,8 @@ async def test_a_move_into_the_review_stage_hands_the_ticket_to_the_reviewer(
         assert "Retry after reconnect" in board.sent.turns[-1].text
         board.comment(project, ticket, "Budget reached", by=worker)
         await board.worker.run_pass()
-        assert board.states(project, ticket)[-1] == NOTIFICATION_DIGEST_PENDING
+        # A routine agent comment past the relay budget is skipped, not digested.
+        assert board.states(project, ticket)[-1] == NOTIFICATION_SKIPPED
 
 
 @pytest.mark.asyncio
@@ -1313,9 +1313,14 @@ async def test_listed_reviewers_are_left_out_of_the_worker_relay(board: _Board) 
     # A worker's comment still goes to the first reviewer, but the second reviewer's
     # doesn't, just as the first reviewer's own comments don't.
     board.comment(project, ticket, "Ready: commit abc1234.", by=worker)
-    board.comment(project, ticket, "Second opinion: looks fine.", by=also_listed)
-    await board.worker.run_pass()
+    board.comment(project, ticket, "Second opinion: @Lead looks fine.", by=also_listed)
+    with recorded_statements(engines=[sa.Engine]) as statements:
+        await board.worker.run_pass()
+    # The mention wakes the router by digest. One role listing serves the whole pass, the
+    # planning hop and the digest's router lookup alike.
     assert board.states(project, ticket)[1] == NOTIFICATION_DIGEST_PENDING
+    role_listings = [sql for sql in statements if "ORDER BY project_identities.created_at" in sql]
+    assert len(role_listings) == 1
     # The first reviewer's reply goes to the worker, not to the other reviewer, even
     # though the other reviewer commented last.
     board.comment(project, ticket, "One blocking finding.", by=reviewing)
@@ -2855,6 +2860,156 @@ async def test_new_tickets_reach_the_configured_router_without_a_comment(
         assert board.states(project, second["id"], "created") == [NOTIFICATION_QUEUED]
 
 
+_WAKE_START = 1_800_000_001
+# Woken at the act, at 300 seconds, and at a full digest window.
+_WOKEN = {"now": (True, True, True), "window": (False, False, True), "never": (False,) * 3}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("event", "expected"),
+    [
+        ("agent comment", "never"),
+        ("agent move to review", "never"),
+        ("agent move to done", "window"),
+        ("person comment", "now"),
+        ("needs-human change", "window"),
+        ("scanner stall reminder", "window"),
+        ("person files a ticket", "now"),
+        ("agent mentions the router", "window"),
+        ("agent label edit", "never"),
+        ("agent label edit without the marker", "window"),
+        ("agent assignee change", "window"),
+        ("agent clears needs-human", "window"),
+    ],
+)
+async def test_only_people_needs_human_and_escalations_wake_the_router(
+    board: _Board, monkeypatch: pytest.MonkeyPatch, event: str, expected: str
+) -> None:
+    """Routine agent activity is skipped; people, needs-human, moves past review and scanner
+    reminders still wake the router."""
+    clock = [_WAKE_START]
+    monkeypatch.setattr(ticket_store, "now_epoch", lambda: clock[0])
+    monkeypatch.setattr(board.worker, "_clock", lambda: clock[0])
+    project = board.project()
+    router = board.lead(project)
+    worker = board.session(project)
+    ticket = board.ticket(project, worker)
+    factory, agent = board.factory, board.agent(project, worker)
+    comment = partial(tickets.comment_on_ticket, factory, agent, ticket)
+    update = partial(tickets.update_ticket, factory, agent, ticket)
+    person = partial(tickets.comment_on_ticket, factory, board.person(project), ticket)
+    acts = {
+        "agent comment": lambda: comment(text="Hi."),
+        "agent move to review": lambda: update(stage_id="review"),
+        "agent move to done": lambda: update(stage_id="done"),
+        "person comment": lambda: person(text="Check?"),
+        "needs-human change": lambda: update(add_labels=[{"key": "needs-human", "value": "Why?"}]),
+        "person files a ticket": lambda: tickets.create_ticket(
+            factory, board.person(project), title="Login fails"
+        ),
+        "agent mentions the router": lambda: comment(text="@Lead please look."),
+        "agent assignee change": lambda: update(add_labels=[{"key": "assignee", "value": "Lead"}]),
+        "agent label edit": lambda: update(add_labels=[{"key": "area", "value": "login"}]),
+        # An edit written by an older server carries no marker, so it wakes as it did before.
+        "agent label edit without the marker": lambda: factory.tickets.append_event(
+            project.id,
+            ticket,
+            kind="updated",
+            actor=EventActor(user_id=OWNER, session_id=worker),
+            payload={"changes": {"labels": [{"key": "area", "value": "login"}]}},
+        ),
+        "agent clears needs-human": lambda: update(remove_labels=["needs-human"]),
+        "scanner stall reminder": lambda: factory.tickets.append_scan_reminder(
+            factory.tickets.get_ticket(project.id, ticket),
+            event_id=uuid.uuid4().hex,
+            actor=EventActor(user_id=OWNER, agent_id=SYSTEM_ACTOR),
+            text="Stalled.",
+        ),
+    }
+    if event == "agent clears needs-human":
+        update(add_labels=[{"key": "needs-human", "value": "Which?"}])
+    clock[0] += notifications.BACKGROUND_DIGEST_SECONDS
+    await board.worker.run_pass()
+    board.sent.turns.clear()
+    acts[event]()
+    steps = (0, 300, notifications.BACKGROUND_DIGEST_SECONDS - 300)
+    for step, woken in zip(steps, _WOKEN[expected], strict=True):
+        clock[0] += step
+        await board.worker.run_pass()
+        assert bool(board.sent.turns) is woken
+    if expected == "window":
+        assert board.sent.to() == [router]
+
+
+@pytest.mark.asyncio
+async def test_routine_label_edit_reads_no_history_and_roles_load_once_per_pass(
+    board: _Board, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A label edit's delivery reads no event history, and two mentions share one role listing."""
+    clock = [_WAKE_START]
+    monkeypatch.setattr(ticket_store, "now_epoch", lambda: clock[0])
+    monkeypatch.setattr(board.worker, "_clock", lambda: clock[0])
+    project = board.project()
+    board.lead(project)
+    worker = board.session(project)
+    first, second = board.ticket(project, worker), board.ticket(project, worker)
+    agent = board.agent(project, worker)
+    clock[0] += notifications.BACKGROUND_DIGEST_SECONDS
+    await board.worker.run_pass()
+    history_reads = []
+    original = board.factory.tickets.recent_events
+
+    def counting(*args: Any, **kwargs: Any) -> Any:
+        history_reads.append(args)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(board.factory.tickets, "recent_events", counting)
+    tickets.update_ticket(
+        board.factory, agent, first, add_labels=[{"key": "area", "value": "login"}]
+    )
+    await board.worker.run_pass()
+    assert history_reads == []
+    assert board.states(project, first, "updated")[-1] == NOTIFICATION_SKIPPED
+    # The marker is read by the worker only; the event's payload shows nothing new.
+    (edit,) = [
+        e
+        for e in board.factory.tickets.list_events(project.id, first).items
+        if e.kind == "updated"
+    ][-1:]
+    assert edit.label_routine is True and "label_routine" not in edit.payload
+
+    tickets.comment_on_ticket(board.factory, agent, first, text="Hi @Lead.")
+    tickets.comment_on_ticket(board.factory, agent, second, text="Hi @Lead, too.")
+    with recorded_statements(engines=[sa.Engine]) as statements:
+        await board.worker.run_pass()
+    role_listings = [sql for sql in statements if "ORDER BY project_identities.created_at" in sql]
+    assert len(role_listings) == 1
+
+
+@pytest.mark.asyncio
+async def test_skipped_agent_activity_is_not_carried_into_a_persons_wake(
+    board: _Board, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Routine agent activity stays on the board; a later person's wake doesn't carry it."""
+    clock = [_WAKE_START]
+    monkeypatch.setattr(ticket_store, "now_epoch", lambda: clock[0])
+    monkeypatch.setattr(board.worker, "_clock", lambda: clock[0])
+    project = board.project()
+    board.lead(project)
+    worker = board.session(project)
+    ticket = board.ticket(project, worker)
+    tickets.comment_on_ticket(board.factory, board.agent(project, worker), ticket, text="Login.")
+    clock[0] += notifications.BACKGROUND_DIGEST_SECONDS
+    await board.worker.run_pass()
+    assert board.sent.turns == []
+
+    board.comment(project, ticket, "Can you check the login flow?")
+    await board.worker.run_pass()
+    texts = "\n".join(turn.text for turn in board.sent.turns)
+    assert "Can you check the login flow?" in texts and "Login." not in texts
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("configured", [False, True], ids=["lead", "configured-router"])
 async def test_digest_does_not_send_the_router_its_own_edits(
@@ -2872,7 +3027,6 @@ async def test_digest_does_not_send_the_router_its_own_edits(
         board.factory.settings.update(
             project.id, actor_user_id=OWNER, changes={ROUTER_SETTING: role.id}
         )
-    worker = board.session(project)
     clock = [1_800_000_001]
     monkeypatch.setattr(ticket_store, "now_epoch", lambda: clock[0])
     monkeypatch.setattr(board.worker, "_clock", lambda: clock[0])
@@ -2886,13 +3040,12 @@ async def test_digest_does_not_send_the_router_its_own_edits(
     assert board.sent.turns == []
     assert board.states(project, ticket, "updated") == [NOTIFICATION_SKIPPED]
 
-    # A mixed batch still carries another session's work, without echoing the router.
+    # A mixed batch still carries a person's edit, without echoing the router. Agents'
+    # routine edits are skipped, so they don't make a batch.
     tickets.update_ticket(
         board.factory, board.agent(project, router), ticket, title="Another router edit"
     )
-    tickets.update_ticket(
-        board.factory, board.agent(project, worker), ticket, title="Worker's edit"
-    )
+    tickets.update_ticket(board.factory, board.person(project), ticket, title="Owner's edit")
     clock[0] += notifications.BACKGROUND_DIGEST_SECONDS
     board.sent.refused.add(router)
     await board.worker.run_pass()
@@ -2913,7 +3066,7 @@ async def test_digest_does_not_send_the_router_its_own_edits(
     assert board.sent.to() == [router]
     assert board.sent.turns[0].stable_id == input_id
     assert not board.worker._retry_at
-    assert "Worker's edit" in board.sent.turns[0].text
+    assert "Owner's edit" in board.sent.turns[0].text
     assert "Another router edit" not in board.sent.turns[0].text
     assert board.states(project, ticket, "updated") == [
         NOTIFICATION_SKIPPED,
@@ -2947,7 +3100,14 @@ async def test_digest_windows_keep_authors_separate_and_recheck_their_access(
         notification_state=NOTIFICATION_DIGEST_PENDING,
     )
     agent = board.session(project)
-    board.comment(project, ticket, "Background activity", by=agent)
+    board.factory.tickets.append_event(
+        project.id,
+        ticket,
+        kind="execution",
+        actor=EventActor(user_id=OWNER, session_id=agent),
+        payload={"text": "Background activity"},
+        notification_state=NOTIFICATION_DIGEST_PENDING,
+    )
     await board.worker.run_pass()
     assert board.sent.turns == []
     board.share(project, EDITOR, LEVEL_READ)
@@ -2966,9 +3126,9 @@ async def test_digest_windows_keep_authors_separate_and_recheck_their_access(
     assert all(turn.session_id == lead for turn in board.sent.turns)
     assert all(len(turn.text.encode()) <= 8192 for turn in board.sent.turns)
     assert all(turn.text.count("Ticket `") <= 32 for turn in board.sent.turns)
-    assert board.states(project, ticket, "comment") == [NOTIFICATION_DIGEST_PENDING]
+    assert board.states(project, ticket, "execution")[-1] == NOTIFICATION_DIGEST_PENDING
     board.sent.turns.clear()
-    clock[0] = 1_800_000_180
+    clock[0] = 1_800_000_600
     await board.worker.run_pass()
     assert board.sent.to() == [lead]
     assert "Background activity" in board.sent.turns[0].text

@@ -15845,6 +15845,17 @@
             "title": "Object",
             "type": "string"
           },
+          "owner_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Owner Id"
+          },
           "permission_level": {
             "format": "int64",
             "title": "Permission Level",
@@ -23166,7 +23177,7 @@
     },
     "/v1/scheduled-tasks/inbox": {
       "get": {
-        "description": "Latest sessionless failures; session-linked failures use the session Inbox.",
+        "description": "Latest sessionless failures; a session-linked failure shows on its session instead.",
         "operationId": "list_automation_inbox_v1_scheduled_tasks_inbox_get",
         "parameters": [
           {

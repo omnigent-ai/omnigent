@@ -67,6 +67,7 @@ from omnigent.harnesses.opencode_native.client import (
     OpenCodeClient,
     opencode_version_check_skipped,
 )
+from omnigent.harnesses.opencode_native.provider import build_opencode_config_gate_content
 from omnigent.inner.agent_env import forwarded_session_env_names
 from omnigent.process_logging import harness_stderr_capture_enabled
 
@@ -331,6 +332,10 @@ def filtered_server_env(
     with contextlib.suppress(RuntimeError):
         env["GH_CONFIG_DIR"] = gh_config_dir()
     env.update(extra_env or {})
+    # Pin the session gate after project config while preserving other caller settings.
+    env["OPENCODE_CONFIG_CONTENT"] = build_opencode_config_gate_content(
+        env.get("OPENCODE_CONFIG_CONTENT")
+    )
     env["XDG_DATA_HOME"] = str(xdg_data_home_for_bridge_dir(bridge_dir))
     env["XDG_CONFIG_HOME"] = str(xdg_config_home_for_bridge_dir(bridge_dir))
     env[OPENCODE_DB_ENV_VAR] = str(opencode_db_path_for_bridge_dir(bridge_dir))

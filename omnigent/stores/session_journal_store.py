@@ -24,7 +24,7 @@ from collections.abc import Mapping, Sequence
 from itertools import batched
 from typing import Any, TypeVar
 
-from sqlalchemy import Select, delete, func, select, tuple_, update
+from sqlalchemy import Row, Select, delete, func, literal, select, tuple_, union_all, update
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -77,6 +77,8 @@ _KINDS_A_FORK_LEAVES = frozenset(
 JOURNAL_DELETE_BATCH = 200
 # Journal copies read and write at most this many entries per transaction.
 JOURNAL_COPY_BATCH = 200
+# Keep compound statements below engine limits while bounding each index probe.
+_RUN_BOUNDARY_BATCH_SIZE = 100
 
 _Statement = TypeVar("_Statement", bound=Select[Any])
 
@@ -175,6 +177,13 @@ class SessionJournalStore:
             engine, query_name_prefix="omnigent.session_journal", immediate=True
         )
 
+    @property
+    def _run_boundary_batch_size(self) -> int:
+        # D1 allows only 100 bind parameters, including each probe's LIMIT and OFFSET.
+        if self._dialect == "cloudflare_d1":
+            return min(_RUN_BOUNDARY_BATCH_SIZE, 10)
+        return _RUN_BOUNDARY_BATCH_SIZE
+
     def _encode_contents(self, texts: Sequence[str]) -> list[bytes]:
         """Encode entries' JSON for the ``content`` column, one value per text, in order.
 
@@ -208,7 +217,7 @@ class SessionJournalStore:
                 )
         return stored
 
-    def _entries(self, rows: Sequence[SqlSessionJournalEntry]) -> list[JournalEntry]:
+    def _entries(self, rows: Sequence[SqlSessionJournalEntry | Row[Any]]) -> list[JournalEntry]:
         """Decode rows into entries, their contents in one batch."""
         contents = self._decode_contents([row.content for row in rows]) if rows else []
         return [
@@ -686,7 +695,7 @@ class SessionJournalStore:
         before_id = _entry_id(before, "before") if before is not None else None
         ascending = order == "asc"
         position = SqlSessionJournalEntry.position
-        stmt = select(SqlSessionJournalEntry).where(
+        stmt = select(SqlSessionJournalEntry.__table__).where(
             SqlSessionJournalEntry.workspace_id == current_workspace_id(),
             SqlSessionJournalEntry.conversation_id == conversation_id,
         )
@@ -703,7 +712,7 @@ class SessionJournalStore:
                 stmt = stmt.where(position < cut if ascending else position > cut)
             stmt = stmt.order_by(position.asc() if ascending else position.desc())
             stmt = _using(stmt, _page_index(kind=kind is not None, step=step is not None))
-            rows = list(session.execute(stmt.limit(limit + 1)).scalars())
+            rows = session.execute(stmt.limit(limit + 1)).all()
         return JournalPage(entries=self._entries(rows[:limit]), has_more=len(rows) > limit)
 
     def current_plan(self, conversation_id: str) -> JournalEntry | None:
@@ -811,18 +820,44 @@ class SessionJournalStore:
     def current_run_plan_ids(self, plans: Sequence[JournalEntry]) -> set[str]:
         """Which plans belong to their session's latest run, including its replans.
 
-        Uses one indexed run-boundary lookup per distinct session in the page.
+        Batches single-row index probes without reading boundary content.
         """
+        if not plans:
+            return set()
+        entries = SqlSessionJournalEntry
+        boundaries: dict[str, int | None] = {}
         with self._session("read_current_run_plans") as session:
-            boundaries = {
-                conversation_id: self._newest_kind_row(session, conversation_id, _PLAN_STATUS_KIND)
-                for conversation_id in dict.fromkeys(plan.conversation_id for plan in plans)
-            }
+            for batch in batched(
+                dict.fromkeys(plan.conversation_id for plan in plans),
+                self._run_boundary_batch_size,
+            ):
+                probes = [
+                    select(
+                        literal(conversation_id),
+                        _using(
+                            select(entries.position)
+                            .where(
+                                entries.workspace_id == current_workspace_id(),
+                                entries.conversation_id == conversation_id,
+                                entries.kind == _PLAN_STATUS_KIND,
+                            )
+                            .order_by(entries.position.desc())
+                            .limit(1),
+                            "ix_session_journal_entries_kind",
+                        ).scalar_subquery(),
+                    )
+                    for conversation_id in batch
+                ]
+                # MySQL applies a UNION deadline only on its first SELECT.
+                probes[0] = probes[0].prefix_with(
+                    "/*+ MAX_EXECUTION_TIME(1000) */", dialect="mysql"
+                )
+                boundaries.update(session.execute(union_all(*probes)).tuples().all())
             return {
                 plan.id
                 for plan in plans
                 if (boundary := boundaries[plan.conversation_id]) is None
-                or plan.position > boundary.position
+                or plan.position > boundary
             }
 
     def is_current_run(
@@ -942,20 +977,42 @@ class SessionJournalStore:
     def next_run_starts(self, plans: Sequence[JournalEntry]) -> list[int | None]:
         """When each plan's session began its next run, if it has.
 
-        One single-row index read per plan, e.g. for a page of workflow runs.
+        Batches single-row index probes, e.g. for a page of workflow runs.
 
         :param plans: Plans that started runs.
         :returns: Unix epoch seconds of the first run boundary after each plan,
             in order, or ``None`` while the plan's run is its session's latest.
         """
+        starts: list[int | None] = [None] * len(plans)
+        if not plans:
+            return starts
+        entries = SqlSessionJournalEntry
         with self._session("read_next_run_starts") as session:
-            boundaries = [
-                self._oldest_kind_row(
-                    session, plan.conversation_id, _PLAN_STATUS_KIND, after_position=plan.position
+            for batch in batched(enumerate(plans), self._run_boundary_batch_size):
+                probes = [
+                    select(
+                        literal(index),
+                        _using(
+                            select(entries.created_at)
+                            .where(
+                                entries.workspace_id == current_workspace_id(),
+                                entries.conversation_id == plan.conversation_id,
+                                entries.kind == _PLAN_STATUS_KIND,
+                                entries.position > plan.position,
+                            )
+                            .order_by(entries.position)
+                            .limit(1),
+                            "ix_session_journal_entries_kind",
+                        ).scalar_subquery(),
+                    )
+                    for index, plan in batch
+                ]
+                probes[0] = probes[0].prefix_with(
+                    "/*+ MAX_EXECUTION_TIME(1000) */", dialect="mysql"
                 )
-                for plan in plans
-            ]
-        return [None if boundary is None else boundary.created_at for boundary in boundaries]
+                for index, created_at in session.execute(union_all(*probes)):
+                    starts[index] = created_at
+        return starts
 
     def first_workflow_runs(self, conversation_ids: Sequence[str]) -> dict[str, JournalEntry]:
         """The workflow run each session began with: its first plan, if that named a workflow.

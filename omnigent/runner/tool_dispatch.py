@@ -86,6 +86,7 @@ from omnigent.runner.journal_tools import (
     server_session_triggers_enabled,
     server_workflows_enabled,
 )
+from omnigent.runner.session_instructions import latest_session_skills
 from omnigent.runner.session_requests import remember_session_host
 from omnigent.runner.space_tools import SPACE_TOOL_NAMES, execute_space_tool
 from omnigent.runtime.mcp_tool_result import encode_mcp_image_result, native_image_payload
@@ -9208,6 +9209,9 @@ async def execute_tool(
                 runner_workspace=runner_workspace,
                 workflows_enabled=await server_workflows_enabled(server_client),
                 session_triggers_enabled=await server_session_triggers_enabled(server_client),
+                session_skills=(
+                    latest_session_skills(conversation_id) if conversation_id else frozenset()
+                ),
             )
         elif tool_name in _COMMENT_TOOLS:
             output = await _execute_comment_tool(
@@ -11729,6 +11733,7 @@ def _execute_skill_tool(
     runner_workspace: Path | None,
     workflows_enabled: bool = False,
     session_triggers_enabled: bool = False,
+    session_skills: frozenset[str] = frozenset(),
 ) -> str:
     """
     Runner-local handler for ``load_skill`` and ``read_skill_file``.
@@ -11744,6 +11749,8 @@ def _execute_skill_tool(
         host-scope skill discovery.
     :param workflows_enabled: Whether the server enables workflow skills; the
         others, such as ``space``, follow the spec's tool groups.
+    :param session_skills: The skills the server offers this session, such as
+        ``setup-project`` for a Factory project's Lead.
     :returns: Tool output string.
     """
     from omnigent.spec.skill_sources import framework_skills
@@ -11770,6 +11777,7 @@ def _execute_skill_tool(
                 agent_spec,
                 workflows_enabled=workflows_enabled,
                 session_triggers_enabled=session_triggers_enabled,
+                session_skills=session_skills,
             )
             if isinstance(agent_spec, AgentSpec)
             else []
