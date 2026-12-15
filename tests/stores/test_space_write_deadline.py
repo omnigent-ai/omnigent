@@ -37,32 +37,26 @@ def _slow_filesystem_while_staging(monkeypatch: pytest.MonkeyPatch) -> list[floa
     return now
 
 
-def test_a_replace_whose_deadline_passes_while_staged_leaves_the_target_and_no_temp_file(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("operation", ["replace", "create"])
+def test_a_write_whose_deadline_passes_while_staged_leaves_the_store_as_it_was_and_no_temp_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str
 ) -> None:
-    _slow_filesystem_while_staging(monkeypatch)
-    temporary = tmp_path / "tmp"
-    temporary.mkdir()
-    target = tmp_path / "space.json"
-    target.write_text('{"name": "Board"}')
-
-    with pytest.raises(WriteDeadlineExceeded), write_fence(1.0):
-        local_module._replace_file(temporary, target, {"name": "Renamed"})
-
-    assert target.read_text() == '{"name": "Board"}'
-    assert list(temporary.iterdir()) == []
-
-
-def test_a_create_whose_deadline_passes_while_staged_leaves_no_file_and_no_temp_file(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _slow_filesystem_while_staging(monkeypatch)
+    # The deadline passes while the temp file is written: a replace keeps its target, a create
+    # leaves no file, and neither leaves its temp file behind.
     files = _files(tmp_path)
+    target = tmp_path / "space" / "a.json"
+    before = '{"name": "Board"}' if operation == "replace" else None
+    if before is not None:
+        target.write_text(before)
+    _slow_filesystem_while_staging(monkeypatch)
 
     with pytest.raises(WriteDeadlineExceeded), write_fence(1.0):
-        files.create_json("a.json", {"x": 1})
+        if operation == "replace":
+            local_module._replace_file(tmp_path / "tmp", target, {"name": "Renamed"})
+        else:
+            files.create_json("a.json", {"x": 1})
 
-    assert not (tmp_path / "space" / "a.json").exists()
+    assert (target.read_text() if target.exists() else None) == before
     assert list((tmp_path / "tmp").iterdir()) == []
 
 
@@ -99,12 +93,9 @@ def test_a_refused_document_create_changes_nothing_in_the_store_not_even_a_direc
 def test_a_deadline_that_passes_while_a_directory_is_made_stops_before_the_next_one(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Past its deadline from the start, mkdirs makes no directory at all; one whose deadline
-    # passes while a level is made stops before the next.
+    # A deadline that passes while a level is made stops before the next. (One past its deadline
+    # from the start makes no directory at all: see the refused document create above.)
     files = _files(tmp_path)
-    with pytest.raises(WriteDeadlineExceeded), write_fence(-1.0):
-        files.mkdirs("data/.capacity/cards")
-    assert _tree(tmp_path / "space") == []
     clock = [1000.0]
     monkeypatch.setattr(deadline_module, "time", SimpleNamespace(monotonic=lambda: clock[0]))
     real_mkdir = os.mkdir

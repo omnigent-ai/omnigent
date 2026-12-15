@@ -11,7 +11,8 @@ next flush takes.
 The benefit is for stores whose creates are slow round trips (a remote workspace filesystem,
 about 0.5–3 s each): a burst of writes overlaps them on a bounded pool (``workers``, at most
 ``max_batch`` per flush) instead of queueing them one after another, while the concurrency the
-store sees stays bounded. It does not merge writes into one durable commit. On the local store a
+store sees stays bounded: at most ``workers`` operations run at once, a lone write on its own
+caller's thread included. It does not merge writes into one durable commit. On the local store a
 lone write runs at once, and the linger applies only while a flush is already running.
 """
 
@@ -68,6 +69,8 @@ class GroupCommit:
         self._workers = workers
         self._pool: ThreadPoolExecutor | None = None
         self._pool_lock = threading.Lock()
+        # One budget for every operation, run inline or on the pool.
+        self._running = threading.BoundedSemaphore(workers)
 
     def run(self, operation: Callable[[], _T]) -> _T:
         """Run *operation* in a batch and return its result, or raise its error."""
@@ -102,13 +105,13 @@ class GroupCommit:
 
     def _execute(self, batch: list[_Slot]) -> None:
         if len(batch) == 1:
-            _run_slot(batch[0])
+            self._run(batch[0])
             return
         futures = []
         try:
             executor = self._executor()
             for slot in batch:
-                futures.append(executor.submit(_run_slot, slot))
+                futures.append(executor.submit(self._run, slot))
         except Exception as error:  # noqa: BLE001 - every caller in the batch hears of it
             # Submission failed part way: the callers never submitted get this error, and the
             # submitted ones are waited for below, so no caller is left waiting.
@@ -116,6 +119,10 @@ class GroupCommit:
                 slot.error = error
                 slot.done.set()
         wait(futures)
+
+    def _run(self, slot: _Slot) -> None:
+        with self._running:
+            _run_slot(slot)
 
     def _executor(self) -> ThreadPoolExecutor:
         with self._pool_lock:
