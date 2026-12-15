@@ -1730,6 +1730,8 @@ _SUBMIT_VERIFY_TIMEOUT_S = 5.0
 _MAX_SUBMIT_ATTEMPTS = 3
 # How long a mid-turn Alt+M is given to take the draft before falling back to Enter.
 _STEER_VERIFY_TIMEOUT_S = 2.0
+# How long agy is given to redraw its input box empty after the line clear.
+_COMPOSER_CLEAR_TIMEOUT_S = 1.0
 # Named tmux buffer used to stream the paste (avoids the ~16KB send-keys argv cap).
 _PASTE_BUFFER = "omnigent-agy-paste"
 # agy TUI footer when idle (input box mounted, ready for a turn).
@@ -1752,6 +1754,8 @@ _AGY_ACTIVITY_ROW_RE = re.compile(
 )
 # agy's bare generating label, which counts only on the row right above the composer.
 _AGY_GENERATING_ROW_RE = re.compile(r"^Generating\.\.\.(?:\s|$)")
+# agy's status row while it thinks, e.g. ``Thinking... (Enter/Esc to cancel)``.
+_AGY_THINKING_ROW_PREFIX = "Thinking..."
 # Rows above the composer's top rule that can hold agy's activity rows.
 _AGY_ACTIVITY_WINDOW_ROWS = 3
 # Bottom rows that can hold agy's footer when no prompt box is visible.
@@ -2219,8 +2223,9 @@ def _agy_prompt_box_bounds(lines: list[str]) -> tuple[int, int] | None:
     separator_indexes = [index for index, line in enumerate(lines) if _agy_separator_line(line)]
     for index in range(len(separator_indexes) - 2, -1, -1):
         top, bottom = separator_indexes[index], separator_indexes[index + 1]
+        # A numbered ``> 1. Yes`` row is a framed menu's cursor, not the prompt.
         if any(
-            line.strip().startswith(">") or _AGY_PASTE_PLACEHOLDER_RE.search(line)
+            _AGY_UNFRAMED_PROMPT_RE.match(line.strip()) or _AGY_PASTE_PLACEHOLDER_RE.search(line)
             for line in lines[top + 1 : bottom]
         ):
             return top, bottom
@@ -2386,6 +2391,9 @@ def _agy_draft_candidate_lines(region: str) -> list[str]:
         if _AGY_IDLE_MARKER in line or _agy_turn_running(line):
             continue
         if "Generating" in line:
+            continue
+        # A running turn's status rows can be drawn inside the box, e.g. a queued chip.
+        if _AGY_ACTIVITY_ROW_RE.match(line) or line.startswith(_AGY_THINKING_ROW_PREFIX):
             continue
         candidates.append(line)
     return candidates
@@ -2676,7 +2684,9 @@ def _submit_and_verify(
     draft_visible = _draft_in_input_region(
         last_pane, needle, baseline_region, extra_needles=extra_needles
     )
-    raise RuntimeError(
+    # A draft every Enter left in the box was never taken; a resend stops at that draft.
+    not_taken = AgyMessageNotSentError if draft_visible else RuntimeError
+    raise not_taken(
         "agy did not accept the submitted message; the draft is still visible "
         "in the input box; "
         f"draft_visible={draft_visible}; pane_tail:\n{_format_pane_debug_tail(last_pane)}"
@@ -2761,6 +2771,61 @@ def _paste_and_submit(
     )
 
 
+def _agy_input_box_rows(pane: str) -> str | None:
+    """
+    Return the rows of agy's input box: the framed box, else the unframed prompt row and below.
+
+    :param pane: Pane text.
+    :returns: The box rows, or ``None`` when no prompt row is visible.
+    """
+    prompt_box = _agy_prompt_box(pane)
+    if prompt_box is not None:
+        return prompt_box
+    lines = pane.splitlines()
+    prompt_rows = [
+        index for index, line in enumerate(lines) if _AGY_UNFRAMED_PROMPT_RE.match(line.strip())
+    ]
+    if not prompt_rows:
+        return None
+    footer_markers = (_AGY_IDLE_MARKER, *_AGY_RUNNING_FOOTER_MARKERS)
+    rows: list[str] = []
+    for line in lines[prompt_rows[-1] :]:
+        if any(marker in line for marker in footer_markers):
+            break
+        rows.append(line)
+    return "\n".join(rows)
+
+
+def _pane_after_line_clear(bridge_dir: Path, socket_path: str, tmux_target: str) -> str:
+    """
+    Return agy's pane once its input box shows no draft after the line clear.
+
+    The clear empties only the cursor's row, and agy would submit other rows with the
+    next message. agy may redraw a moment after the keys, so the box is read again for
+    up to :data:`_COMPOSER_CLEAR_TIMEOUT_S` before a draft still in it is refused.
+
+    :param bridge_dir: Native Antigravity bridge directory.
+    :param socket_path: tmux server socket path.
+    :param tmux_target: tmux pane target.
+    :returns: The pane with an empty input box.
+    :raises AgyMessageNotSentError: When a draft is still in agy's input box at the deadline.
+    :raises RuntimeError: When the pane cannot be read or shows agy's trust menu.
+    """
+    deadline = time.monotonic() + _COMPOSER_CLEAR_TIMEOUT_S
+    while True:
+        pane = _pane_before_typing(
+            bridge_dir, socket_path, tmux_target, unreadable=_UNREADABLE_BEFORE_SUBMIT
+        )
+        box = _agy_input_box_rows(pane)
+        if box is None or not _agy_draft_candidate_lines(box):
+            return pane
+        if time.monotonic() >= deadline:
+            raise AgyMessageNotSentError(
+                "agy's input box still holds an earlier draft; clear it in the Terminal and resend"
+            )
+        time.sleep(_TMUX_POLL_INTERVAL_S)
+
+
 def _paste_draft(
     bridge_dir: Path,
     socket_path: str,
@@ -2784,15 +2849,7 @@ def _paste_draft(
     # Clear any leftover draft before typing: Home (C-a) + kill-to-end (C-k).
     _type_into_agy(bridge_dir, socket_path, "send-keys", "-t", tmux_target, "C-a")
     _type_into_agy(bridge_dir, socket_path, "send-keys", "-t", tmux_target, "C-k")
-    cleared_pane = _pane_before_typing(
-        bridge_dir, socket_path, tmux_target, unreadable=_UNREADABLE_BEFORE_SUBMIT
-    )
-    # That clears only the cursor's row; agy would submit other rows with this message.
-    prompt_box = _agy_prompt_box(cleared_pane)
-    if prompt_box is not None and _agy_draft_candidate_lines(prompt_box):
-        raise AgyMessageNotSentError(
-            "agy's input box still holds an earlier draft; clear it in the Terminal and resend"
-        )
+    cleared_pane = _pane_after_line_clear(bridge_dir, socket_path, tmux_target)
     baseline_region = _agy_input_region(cleared_pane)
     # ``delete=False`` + name captured BEFORE the write, so a write failure still
     # leaves a path the finally can unlink (no leaked temp file in the bridge dir).
