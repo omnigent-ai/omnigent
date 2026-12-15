@@ -6343,15 +6343,17 @@ async def _ensure_local_claude_resume_transcript(
     except _ResumeHistoryUnavailableError:
         # After bounded read retries, an intact local transcript can recover
         # unavailable history. Permanent rejections bypass this fallback.
-        if _is_resumable_claude_transcript(target, sandboxed_transcript_root(resolved_bridge_dir)):
+        # Only this launch's sandbox confines the read; a record left by an earlier
+        # sandboxed launch doesn't apply, and a sandboxed launch without a root reads nothing.
+        sandboxed = transcript_project_dir is not None
+        root = sandboxed_transcript_root(resolved_bridge_dir) if sandboxed else None
+        if (not sandboxed or root is not None) and _is_resumable_claude_transcript(target, root):
             if resume_copy:
                 marker = target.with_suffix(RESUME_COPY_MARKER_SUFFIX)
-                if transcript_project_dir is None:
+                if not sandboxed:
                     marker.touch(mode=0o600)
                 else:
-                    _create_confined_marker(
-                        target_dir, sandboxed_transcript_root(resolved_bridge_dir), marker.name
-                    )
+                    _create_confined_marker(target_dir, root, marker.name)
             _logger.warning(
                 "Could not fetch server history for %r; resuming from the "
                 "existing local transcript %s",

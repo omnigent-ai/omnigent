@@ -3789,15 +3789,23 @@ async def test_resume_transcript_falls_back_to_local_file_when_history_unfetchab
     When every page size fails, or throttling outlasts the 429 retries, a
     previous run's local ``~/.claude/projects/<ws>/<sid>.jsonl`` still holds
     the conversation; resuming from it beats silently launching a blank
-    session.
+    session. A transcript root left by an earlier sandboxed launch doesn't
+    confine this unsandboxed one.
     """
+    from omnigent.harnesses.claude_native import bridge as claude_native_bridge
+
     projects = tmp_path / "projects"
     monkeypatch.setattr(claude_native, "_CLAUDE_PROJECTS_DIR", projects)
+    monkeypatch.setattr(claude_native_bridge, "_BRIDGE_ROOT", tmp_path / "bridges")
     workspace = Path("/work/some-repo")
     target_dir = projects / claude_native._sanitize_claude_project_name(str(workspace))
     target_dir.mkdir(parents=True)
     local = target_dir / "sid123.jsonl"
     local.write_text('{"type":"user"}\n', encoding="utf-8")
+    bridge_dir = claude_native_bridge.bridge_dir_for_conversation_id("conv_abc")
+    stale_root = tmp_path / "earlier-sandbox" / "projects" / "-launch"
+    stale_root.mkdir(parents=True)
+    claude_native_bridge.set_sandboxed_transcript_root(bridge_dir, stale_root)
 
     async def no_sleep(delay: float) -> None:
         del delay
@@ -3815,6 +3823,7 @@ async def test_resume_transcript_falls_back_to_local_file_when_history_unfetchab
             session_id="conv_abc",
             external_session_id="sid123",
             workspace=workspace,
+            bridge_dir=bridge_dir,
             resume_copy=resume_copy,
         )
 
@@ -14977,6 +14986,7 @@ async def test_cold_resume_reads_a_sandboxed_local_transcript_only_under_its_roo
                     external_session_id=source_uuid,
                     workspace=workspace,
                     bridge_dir=bridge_dir,
+                    transcript_project_dir=target_dir,
                 )
         else:
             result = await claude_native._ensure_local_claude_resume_transcript(
@@ -14985,5 +14995,6 @@ async def test_cold_resume_reads_a_sandboxed_local_transcript_only_under_its_roo
                 external_session_id=source_uuid,
                 workspace=workspace,
                 bridge_dir=bridge_dir,
+                transcript_project_dir=target_dir,
             )
             assert result == target
