@@ -1,6 +1,7 @@
 import type { Decorator, Meta, StoryObj } from "@storybook/react-vite";
 import { userEvent } from "storybook/test";
 import { childSessionsQueryKey, type ChildSessionInfo } from "@/hooks/useChildSessions";
+import { subagentTreeSeedQueryKey } from "@/hooks/useSubagentTreeSeed";
 import type { Session } from "@/lib/types";
 import { StoryQueryRouter } from "@/storybook/StoryProviders";
 import { SubagentsPanel } from "./SubagentsPanel";
@@ -58,6 +59,10 @@ function panelEnvironment({
       route={`/c/${activeId}`}
       seed={(queryClient) => {
         queryClient.setQueryData(["session", session.id], session);
+        queryClient.setQueryData(subagentTreeSeedQueryKey(session.id), {
+          rows: [],
+          truncated: false,
+        });
         for (const [id, children] of Object.entries(tree)) {
           queryClient.setQueryData(childSessionsQueryKey(id), children);
         }
