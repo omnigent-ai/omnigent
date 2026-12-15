@@ -7288,6 +7288,7 @@ function ConversationRowImpl({
   // The kebab menu is controlled so the project submenu can close the whole
   // menu after a pick (a plain click inside the submenu wouldn't otherwise).
   const [menuOpen, setMenuOpen] = useState(false);
+  const [panelContextMenuOpen, setPanelContextMenuOpen] = useState(false);
   const [flyoutOpen, setFlyoutOpen] = useState(false);
   const [pointerFlyout, setPointerFlyout] = useState(false);
   const [flyoutExpanded, setFlyoutExpanded] = useState(false);
@@ -7312,12 +7313,18 @@ function ConversationRowImpl({
     closeTimer.current = null;
   }, []);
   const closePointerFlyout = useCallback(() => {
-    if (pointerOverRow.current || pointerOverPanel.current || menuOpenRef.current) return;
+    if (
+      pointerOverRow.current ||
+      pointerOverPanel.current ||
+      menuOpenRef.current ||
+      contextMenuOpen.current
+    )
+      return;
     cancelHoverOpen();
     setFlyoutOpen(false);
   }, [cancelHoverOpen]);
   useEffect(() => {
-    if (!menuOpen || !pointerFlyout) return;
+    if ((!menuOpen && !panelContextMenuOpen) || !pointerFlyout) return;
     const trackPointer = (event: PointerEvent) => {
       if (event.pointerType === "touch") return;
       const containsPointer = (element: Element | null) => {
@@ -7335,7 +7342,7 @@ function ConversationRowImpl({
     };
     document.addEventListener("pointermove", trackPointer);
     return () => document.removeEventListener("pointermove", trackPointer);
-  }, [menuOpen, pointerFlyout]);
+  }, [menuOpen, panelContextMenuOpen, pointerFlyout]);
   const endPointerPress = useCallback(() => {
     pointerDown.current = false;
     document.removeEventListener("pointerup", endPointerPress);
@@ -7360,8 +7367,12 @@ function ConversationRowImpl({
     if (!flyoutOpen) {
       pointerOverRow.current = false;
       pointerOverPanel.current = false;
+      if (panelContextMenuOpen) {
+        contextMenuOpen.current = false;
+        setPanelContextMenuOpen(false);
+      }
     }
-  }, [flyoutOpen]);
+  }, [flyoutOpen, panelContextMenuOpen]);
   useEffect(() => {
     if (!flyoutOpen) return;
     const close = () => {
@@ -8003,9 +8014,12 @@ function ConversationRowImpl({
       restoringMenuFocus.current = false;
     });
   };
-  const handleContextMenuOpenChange = (open: boolean) => {
+  const handleContextMenuOpenChange = (open: boolean, inPanel = false) => {
     contextMenuOpen.current = open;
-    if (open) {
+    if (inPanel && narrowActions && pointerFlyout) {
+      setPanelContextMenuOpen(open);
+      if (!open) closePointerFlyout();
+    } else if (open) {
       cancelHoverOpen();
       setFlyoutOpen(false);
     }
@@ -8022,7 +8036,7 @@ function ConversationRowImpl({
           )
         : "hidden md:inline-flex md:opacity-0 md:group-hover:opacity-100 md:group-has-[:focus-visible]:opacity-100 md:group-has-[[data-testid=conversation-actions][aria-expanded=true]]:opacity-100 md:aria-expanded:opacity-100";
   const renderRowActions = (inPanel: boolean) => (
-    <ContextMenu onOpenChange={handleContextMenuOpenChange}>
+    <ContextMenu onOpenChange={(open) => handleContextMenuOpenChange(open, inPanel)}>
       <ContextMenuTrigger asChild>
         <div
           className={cn(
@@ -8411,7 +8425,8 @@ function ConversationRowImpl({
         onOpenChange={(open) => {
           // Only the row's hover timer and link focus open the card.
           if (!open) {
-            if (narrowActions && pointerFlyout && menuOpenRef.current) return;
+            if (narrowActions && pointerFlyout && (menuOpenRef.current || contextMenuOpen.current))
+              return;
             cancelHoverOpen();
             setFlyoutOpen(false);
           }

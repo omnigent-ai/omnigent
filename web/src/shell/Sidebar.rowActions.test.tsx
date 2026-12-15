@@ -1562,33 +1562,35 @@ describe("narrow session action panel", () => {
     },
   );
 
-  it("keeps the panel when More closes over the row", () => {
-    renderSidebar();
-    const link = screen.getByRole("link", { name: "My Session" });
-    vi.useFakeTimers();
-    fireEvent.pointerEnter(link, { pointerType: "mouse" });
-    const panel = screen.getByTestId("session-actions-panel");
-    vi.spyOn(link.closest("li")!, "getBoundingClientRect").mockReturnValue(
-      DOMRect.fromRect({ x: 0, y: 0, width: 200, height: 30 }),
-    );
-    vi.spyOn(panel, "getBoundingClientRect").mockReturnValue(
-      DOMRect.fromRect({ x: 200, y: 0, width: 80, height: 30 }),
-    );
-    fireEvent.pointerLeave(link, { pointerType: "mouse", relatedTarget: panel });
-    fireEvent.pointerEnter(panel, { pointerType: "mouse", relatedTarget: link });
-    fireEvent.pointerDown(within(panel).getByTestId("conversation-actions"), {
-      button: 0,
-      pointerType: "mouse",
-    });
-    const menu = screen.getByRole("menu");
-    fireEvent.pointerLeave(panel, { pointerType: "mouse", relatedTarget: menu });
-    fireEvent.pointerMove(document, { pointerType: "mouse", clientX: 100, clientY: 15 });
-    fireEvent.keyDown(menu, { key: "Escape" });
-    expect(screen.getByTestId("session-actions-panel")).toBe(panel);
-    fireEvent.pointerLeave(link, { pointerType: "mouse", relatedTarget: document.body });
-    act(() => vi.advanceTimersByTime(150));
-    expect(screen.queryByTestId("session-actions-panel")).toBeNull();
-  });
+  it.each(["More", "context menu"] as const)(
+    "keeps the panel when %s closes over the row",
+    (kind) => {
+      renderSidebar();
+      const link = screen.getByRole("link", { name: "My Session" });
+      vi.useFakeTimers();
+      fireEvent.pointerEnter(link, { pointerType: "mouse" });
+      const panel = screen.getByTestId("session-actions-panel");
+      vi.spyOn(link.closest("li")!, "getBoundingClientRect").mockReturnValue(
+        DOMRect.fromRect({ x: 0, y: 0, width: 200, height: 30 }),
+      );
+      vi.spyOn(panel, "getBoundingClientRect").mockReturnValue(
+        DOMRect.fromRect({ x: 200, y: 0, width: 80, height: 30 }),
+      );
+      fireEvent.pointerLeave(link, { pointerType: "mouse", relatedTarget: panel });
+      fireEvent.pointerEnter(panel, { pointerType: "mouse", relatedTarget: link });
+      const more = within(panel).getByTestId("conversation-actions");
+      if (kind === "More") fireEvent.pointerDown(more, { button: 0, pointerType: "mouse" });
+      else fireEvent.contextMenu(more);
+      const menu = screen.getByRole("menu");
+      fireEvent.pointerLeave(panel, { pointerType: "mouse", relatedTarget: menu });
+      fireEvent.pointerMove(document, { pointerType: "mouse", clientX: 100, clientY: 15 });
+      fireEvent.keyDown(menu, { key: "Escape" });
+      expect(screen.getByTestId("session-actions-panel")).toBe(panel);
+      fireEvent.pointerLeave(link, { pointerType: "mouse", relatedTarget: document.body });
+      act(() => vi.advanceTimersByTime(150));
+      expect(screen.queryByTestId("session-actions-panel")).toBeNull();
+    },
+  );
 
   it("keeps a Delete dialog after the panel closes and restores the link on Cancel", async () => {
     renderSidebar();
@@ -2345,6 +2347,47 @@ describe("right-click context menu", () => {
       expect(fireEvent.contextMenu(screen.getByTestId(testId))).toBe(false);
 
       expect(screen.getByTestId("rename-conversation")).toBeInTheDocument();
+    },
+  );
+
+  it.each(["rename", "dismiss", "delete"] as const)(
+    "keeps the narrow panel context menu open for %s",
+    async (action) => {
+      setSidebarWidth(320);
+      renderSidebar();
+      vi.useFakeTimers();
+      try {
+        const link = screen.getByRole("link", { name: "My Session" });
+        fireEvent.pointerEnter(link, { pointerType: "mouse" });
+        const panel = screen.getByTestId("session-actions-panel");
+        fireEvent.pointerLeave(link, { pointerType: "mouse", relatedTarget: panel });
+        fireEvent.pointerEnter(panel, { pointerType: "mouse", relatedTarget: link });
+        fireEvent.contextMenu(within(panel).getByTestId("conversation-actions"));
+        const menu = screen.getByRole("menu");
+        fireEvent.pointerLeave(panel, { pointerType: "mouse", relatedTarget: menu });
+        act(() => vi.advanceTimersByTime(1100));
+        expect(screen.getByTestId("session-actions-panel")).toBe(panel);
+        expect(screen.getByTestId("rename-conversation")).toBeInTheDocument();
+        if (action === "rename") {
+          fireEvent.click(screen.getByTestId("rename-conversation"));
+          expect(screen.getByTestId("rename-conversation-input")).toHaveFocus();
+        } else if (action === "dismiss") {
+          fireEvent.keyDown(menu, { key: "Escape" });
+          await act(() => vi.advanceTimersByTimeAsync(0));
+          expect(screen.queryByTestId("session-actions-panel")).toBeNull();
+          expect(link).toHaveFocus();
+        } else {
+          fireEvent.click(screen.getByTestId("delete-conversation"));
+          await act(() => vi.advanceTimersByTimeAsync(0));
+          expect(screen.getByRole("dialog")).toBeInTheDocument();
+          expect(screen.queryByTestId("session-actions-panel")).toBeNull();
+          fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+          await act(() => vi.advanceTimersByTimeAsync(0));
+          expect(link).toHaveFocus();
+        }
+      } finally {
+        vi.useRealTimers();
+      }
     },
   );
 
