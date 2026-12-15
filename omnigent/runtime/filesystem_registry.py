@@ -1564,7 +1564,8 @@ class GitFilesystemRegistry(FilesystemRegistry):
                 f"fatal: path '{git_path}' exists on disk, but not in 'HEAD'\n".encode(),
                 b"fatal: invalid object name 'HEAD'.\n",
             )
-            if _is_missing_object_error(result.stderr):
+            # A submodule gitlink can report a missing object without a missing baseline.
+            if _is_missing_object_error(result.stderr) and not self._is_head_gitlink(git_path):
                 # Reporting the file as new would show its whole content as added.
                 raise GitStatusUnavailable("the HEAD baseline is not available locally")
             if self._run_git_command is not None and result.stderr not in missing:
@@ -1596,6 +1597,56 @@ class GitFilesystemRegistry(FilesystemRegistry):
         if result.returncode != 0 and _is_missing_object_error(result.stderr):
             result = self._run_git([*argv[:2], "--no-renames", *argv[2:]])
         return result
+
+    def _is_head_gitlink(self, git_path: str) -> bool:
+        """Return whether HEAD records *git_path* as a submodule (a gitlink, mode 160000).
+
+        Uses ``git status`` rather than ``ls-tree`` because the sandbox helper behind
+        session-backed readers runs only ``status``, ``diff`` and ``show``. A diff is only asked
+        for a path status lists as changed, so a clean submodule needs no answer here.
+        """
+        argv = [
+            "git",
+            "status",
+            "--porcelain=v2",
+            "-z",
+            "--no-renames",
+            "--",
+            f":(literal){git_path}",
+        ]
+        try:
+            result = self._run_git(argv)
+        except (subprocess.TimeoutExpired, OSError):
+            # Unknown: keep reporting the missing baseline rather than an empty one.
+            _logger.warning(
+                "GitFilesystemRegistry._is_head_gitlink: %r in %s failed",
+                argv,
+                self._git_root,
+                exc_info=True,
+            )
+            return False
+        if result.returncode != 0:
+            _logger.warning(
+                "GitFilesystemRegistry._is_head_gitlink: %r in %s exited %d: %s",
+                argv,
+                self._git_root,
+                result.returncode,
+                result.stderr.decode("utf-8", errors="replace").strip(),
+            )
+            return False
+        # Changed entries are "1 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <path>"; mH is the HEAD mode.
+        # A literal pathspec also lists entries beneath a directory, so the path must be git_path.
+        path = os.fsencode(git_path)
+        for record in result.stdout.split(b"\0"):
+            fields = record.split(b" ", 8)
+            if (
+                len(fields) == 9
+                and fields[0] == b"1"
+                and fields[3] == b"160000"
+                and fields[8] == path
+            ):
+                return True
+        return False
 
     def _run_git(self, argv: list[str]) -> subprocess.CompletedProcess[bytes]:
         if self._run_git_command is not None:

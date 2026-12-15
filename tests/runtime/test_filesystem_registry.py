@@ -3097,3 +3097,159 @@ def test_a_rename_with_a_missing_blob_still_lists_the_changes(blobless_clone: Pa
         ("a.txt", "deleted"),
         ("c.txt", "created"),
     }
+
+
+def _modified_submodule_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A repository whose submodule ``sub`` has a new commit checked out."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.delenv("OMNIGENT_GIT_READS_ALLOW_FETCH", raising=False)
+    commit = ("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q")
+    library = tmp_path / "library"
+    library.mkdir()
+    _git(library, "init", "-q")
+    (library / "lib.txt").write_text("v1\n")
+    _git(library, "add", ".")
+    _git(library, *commit, "-m", "v1")
+    repo = tmp_path / "workspace"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    _git(repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(library), "sub")
+    _git(repo, *commit, "-m", "add submodule")
+    (repo / "sub" / "lib.txt").write_text("v2\n")
+    _git(repo / "sub", "add", ".")
+    _git(repo / "sub", *commit, "-m", "v2")
+
+    return repo
+
+
+def test_a_modified_submodule_is_not_a_missing_baseline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _modified_submodule_repo(tmp_path, monkeypatch)
+
+    assert GitFilesystemRegistry(repo, repo).get_baseline("sub") is None
+
+
+def test_session_backed_reader_reports_unavailable_submodule_baseline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Session-backed readers go through the sandbox helper, which runs only these three commands.
+    repo = _modified_submodule_repo(tmp_path, monkeypatch)
+
+    def helper(argv: list[str], cwd: Path, timeout: float) -> subprocess.CompletedProcess[bytes]:
+        assert argv[0] in {"status", "diff", "show"}, argv
+        return subprocess.run(
+            ["git", *argv],
+            cwd=cwd,
+            capture_output=True,
+            timeout=timeout,
+            env={**os.environ, "LC_ALL": "C"},
+        )
+
+    registry = GitFilesystemRegistry(repo, repo, run_git=helper)
+
+    with pytest.raises(GitStatusUnavailable, match="could not read the HEAD baseline"):
+        registry.get_baseline("sub")
+
+
+def _proxy_git(argv: list[str], cwd: Path, timeout: float) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.run(
+        ["git", *argv],
+        cwd=cwd,
+        capture_output=True,
+        timeout=timeout,
+        env={**os.environ, "LC_ALL": "C", "GIT_NO_LAZY_FETCH": "1"},
+    )
+
+
+def test_a_deleted_submodule_is_not_a_missing_baseline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # HEAD still records the gitlink (160000) while the index has none (000000).
+    repo = _modified_submodule_repo(tmp_path, monkeypatch)
+    _git(repo, "rm", "-q", "-f", "sub")
+
+    assert GitFilesystemRegistry(repo, repo).get_baseline("sub") is None
+
+
+def test_a_moved_submodule_in_a_blobless_clone_is_told_apart_from_a_missing_blob(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # In a blobless superproject both a gitlink and a missing blob fail `show` with "bad object";
+    # only the gitlink is no baseline.
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.delenv("OMNIGENT_GIT_READS_ALLOW_FETCH", raising=False)
+    commit = ("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q")
+    server = tmp_path / "server"
+    server.mkdir()
+    _git(server, "init", "-q")
+    _git(server, "config", "uploadpack.allowFilter", "true")
+    (server / "a.txt").write_text("v1\n")
+    _git(server, "add", ".")
+    gitlink = "1" * 40
+    _git(server, "update-index", "--add", "--cacheinfo", f"160000,{gitlink},sub")
+    _git(server, *commit, "-m", "init")
+    repo = tmp_path / "workspace"
+    _git(
+        tmp_path,
+        "clone",
+        "-q",
+        "--no-local",
+        "--filter=blob:none",
+        "--no-checkout",
+        f"file://{server}",
+        str(repo),
+    )
+    env = {**os.environ, "GIT_NO_LAZY_FETCH": "1"}
+    subprocess.run(
+        ["git", "-C", str(repo), "read-tree", "HEAD"], check=True, capture_output=True, env=env
+    )
+    # Move the submodule: with --no-renames, status lists sub as deleted and sub2 as added.
+    subprocess.run(
+        ["git", "-C", str(repo), "rm", "-q", "--cached", "sub"],
+        check=True,
+        capture_output=True,
+        env=env,
+    )
+    subprocess.run(
+        ["git", "-C", str(repo), "update-index", "--add", "--cacheinfo", f"160000,{gitlink},sub2"],
+        check=True,
+        capture_output=True,
+        env=env,
+    )
+    (repo / "a.txt").write_text("changed\n")
+    registry = GitFilesystemRegistry(repo, repo)
+
+    assert registry.get_baseline("sub") is None
+    with pytest.raises(GitStatusUnavailable, match="not available locally"):
+        registry.get_baseline("a.txt")
+
+
+def test_a_gitlink_check_that_times_out_keeps_the_missing_baseline_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Unknown is not "a submodule": the read still fails closed.
+    repo = _modified_submodule_repo(tmp_path, monkeypatch)
+
+    def helper(argv: list[str], cwd: Path, timeout: float) -> subprocess.CompletedProcess[bytes]:
+        if argv[0] == "status":
+            raise subprocess.TimeoutExpired(["git", *argv], timeout)
+        return _proxy_git(argv, cwd, timeout)
+
+    with pytest.raises(GitStatusUnavailable, match="not available locally"):
+        GitFilesystemRegistry(repo, repo, run_git=helper).get_baseline("sub")
+
+
+def test_a_gitlink_beneath_the_path_is_not_a_gitlink_at_the_path(tmp_path: Path) -> None:
+    # A literal pathspec for a directory also lists the gitlinks beneath it.
+    record = b"1 A. N... 000000 160000 160000 " + b"0" * 40 + b" " + b"1" * 40 + b" dir/sub2\0"
+
+    def helper(argv: list[str], cwd: Path, timeout: float) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.CompletedProcess(["git", *argv], 0, stdout=record, stderr=b"")
+
+    registry = GitFilesystemRegistry(tmp_path, tmp_path, run_git=helper)
+
+    assert registry._is_head_gitlink("dir") is False
+    assert registry._is_head_gitlink("dir/sub2") is False  # added: HEAD mode is 000000
