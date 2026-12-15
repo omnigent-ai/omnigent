@@ -1982,17 +1982,22 @@ def _agy_launch_id(bridge_dir: Path) -> str | None:
     return launch_id if isinstance(launch_id, str) and launch_id else None
 
 
-def _wait_for_tmux_info(bridge_dir: Path, *, timeout_s: float) -> dict[str, str]:
+def _wait_for_tmux_info(
+    bridge_dir: Path, *, timeout_s: float, stop: threading.Event | None = None
+) -> dict[str, str]:
     """
     Block until the agy terminal's tmux target is advertised, or raise.
 
     :param bridge_dir: Native Antigravity bridge directory.
     :param timeout_s: Maximum seconds to wait for ``tmux.json``.
+    :param stop: Set when the turn is interrupted, which ends the wait at once.
     :returns: The advertised ``{socket_path, tmux_target}``.
+    :raises AgyDeliveryStoppedError: When *stop* is set while waiting.
     :raises RuntimeError: When the target is not advertised within *timeout_s*.
     """
     deadline = time.monotonic() + timeout_s
     while True:
+        _raise_if_stopped(stop)
         info = read_tmux_info(bridge_dir)
         if info is not None:
             return info
@@ -3382,7 +3387,7 @@ def inject_user_message_via_tui(
     # timeout_s, so a stuck launch cost 2x before delivery even began).
     deadline = time.monotonic() + timeout_s
     with _before_submit():
-        info = _wait_for_tmux_info(bridge_dir, timeout_s=timeout_s)
+        info = _wait_for_tmux_info(bridge_dir, timeout_s=timeout_s, stop=stop)
         socket_path = info["socket_path"]
         tmux_target = info["tmux_target"]
         # Fast-fail if the TUI already exited: otherwise the readiness gate polls a
