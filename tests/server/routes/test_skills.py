@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -559,3 +560,29 @@ async def test_a_session_s_offered_skills_go_only_to_a_host_whose_runners_keep_t
             HostSkillsResultFrame(frame.request_id, "ok", session_id=conv.id)
         )
         assert (await task).status_code == 200
+
+
+@pytest.mark.parametrize("offer", [None, [], ["setup-project"]], ids=["older", "off", "on"])
+async def test_an_invocation_sends_the_runner_the_live_offer_it_is_given(
+    offer: list[str] | None,
+) -> None:
+    """The runner saves this offer before it resolves; without one it keeps its own."""
+    from omnigent.server.routes._sessions.helpers import _resolve_skill_meta_text_via_runner
+
+    bodies: list[dict[str, object]] = []
+
+    def runner(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        return httpx.Response(200, json={"meta_text": "<skill>Set up.</skill>"})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(runner), base_url="http://runner"
+    ) as client:
+        text = await _resolve_skill_meta_text_via_runner(
+            "conv", "setup-project", "", client, session_skills=offer
+        )
+
+    assert text == "<skill>Set up.</skill>"
+    [body] = bodies
+    assert body.get("session_skills") == offer
+    assert ("session_skills" in body) is (offer is not None)

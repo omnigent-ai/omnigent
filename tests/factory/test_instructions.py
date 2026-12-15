@@ -388,6 +388,21 @@ async def test_only_the_lead_is_offered_setup_project_and_only_while_beta_is_ope
     assert await offered(lead) == []
 
 
+def test_a_cold_offer_check_reads_the_project_and_its_lead_once(
+    db_uri: str, runtime: FactoryRuntime
+) -> None:
+    """The skill menu asks with no cached gate, so its one check reads each row once."""
+    lead = _session(_project(db_uri), LEAD_IDENTITY_UUID)
+
+    with recorded_statements(db_uri) as statements:
+        offered = FactoryInstructionsProvider(runtime).current_skills(lead)
+
+    assert offered == {"setup-project"}
+    reads = [statement for statement in statements if not statement.startswith("PRAGMA")]
+    assert sum("FROM projects" in statement for statement in reads) == 1
+    assert sum("FROM project_identities" in statement for statement in reads) == 1
+
+
 HOME_SPACE_HEADING = "## Home space"
 
 

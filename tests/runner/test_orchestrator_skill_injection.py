@@ -181,25 +181,19 @@ def test_native_orchestrator_skill_requires_flag_and_scheduled_tasks_group(
         assert not (tmp_path / "skills" / "orchestrator").exists()
 
 
-@pytest.mark.parametrize("offered", [False, True])
-def test_native_setup_project_skill_follows_only_the_session_s_own_offer(
-    tmp_path: Path, offered: bool
-) -> None:
-    """``setup-project`` is linked only for a session whose init offers it, e.g. a Lead."""
+def test_native_setup_project_skill_follows_only_the_session_s_own_offer(tmp_path: Path) -> None:
+    """``setup-project`` is linked only while the session's init offers it, e.g. to a Lead."""
     from omnigent.spec.types import AgentSpec, ToolGroupsConfig
 
     spec = AgentSpec(
         spec_version=1,
         tool_groups=ToolGroupsConfig(journal=False, memory=False, spaces=False),
     )
-    offer = frozenset({"setup-project"}) if offered else frozenset()
-    _ensure_orchestrator_skills_in_bundle(tmp_path, spec, session_skills=offer)
-
-    assert (tmp_path / "skills" / "setup-project" / "SKILL.md").is_file() is offered
-    if offered:
+    skill = tmp_path / "skills" / "setup-project" / "SKILL.md"
+    for offer in (frozenset(), frozenset({"setup-project"}), frozenset()):
+        _ensure_orchestrator_skills_in_bundle(tmp_path, spec, session_skills=offer)
         # A later init that no longer offers it removes the framework symlink.
-        _ensure_orchestrator_skills_in_bundle(tmp_path, spec)
-        assert not (tmp_path / "skills" / "setup-project").exists()
+        assert skill.is_file() is bool(offer)
 
 
 def test_a_disabled_orchestrator_skill_leaves_the_persistent_codex_home(tmp_path: Path) -> None:

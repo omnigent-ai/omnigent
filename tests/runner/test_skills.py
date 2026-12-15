@@ -183,6 +183,31 @@ async def test_workflow_slash_resolution_follows_the_server_flag(
 
 
 @pytest.mark.asyncio
+async def test_a_session_skill_resolves_by_the_offer_its_invocation_carries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The server's menu offers ``setup-project`` live, and each invocation carries that offer.
+
+    The same initialized session follows it off, on and off again; an older server's
+    request without the field keeps the offer the runner last saved.
+    """
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
+    app = _make_app(tmp_path, [], "none")
+    path = "/v1/sessions/conv_offer/skills/resolve"
+    async for client in _client(app):
+        assert (await client.post(path, json={"name": "setup-project"})).status_code == 404
+        for offered, status in ((["setup-project"], 200), ([], 404)):
+            body = {"name": "setup-project", "session_skills": offered}
+            response = await client.post(path, json=body)
+            assert response.status_code == status
+            if status == 200:
+                assert "omnigent_factory__mandate_propose" in response.json()["meta_text"]
+                # An older server sends no offer, so the saved one stands.
+                kept = await client.post(path, json={"name": "setup-project"})
+                assert kept.status_code == 200
+
+
+@pytest.mark.asyncio
 async def test_invocation_available_skills_returns_bundled_skills(tmp_path: Path) -> None:
     """Unknown invocations list the visible bundled skills available to resolve."""
     bundle = tmp_path / "bundle"
