@@ -1743,9 +1743,10 @@ class _SessionsChatReplAdapter:
         # slot, and a second prompt would decline the one still open.
         self._elicitation_lock = asyncio.Lock()
         # Approval handlers queued for or holding the prompt: elicitation id ->
-        # the session whose stream delivered it. That session's snapshot lists
-        # the prompt (its own or a descendant's) until it is resolved.
-        self._awaiting_elicitations: dict[str, str] = {}
+        # (the session whose stream delivered it, the handler task). That
+        # session's snapshot lists the prompt (its own or a descendant's) until
+        # it is resolved.
+        self._awaiting_elicitations: dict[str, tuple[str, asyncio.Task[Any] | None]] = {}
         self._recover_task: asyncio.Task[None] | None = None
         self._recover_lock = asyncio.Lock()
         self._bind_lock = asyncio.Lock()
@@ -2506,6 +2507,7 @@ class _SessionsChatReplAdapter:
             self._stream_task = None
 
         self._session_id = new_session_id
+        self._suspend_other_sessions_prompts()
 
         session = await self._client.sessions.get(new_session_id)
         self._hydrate_from_session_snapshot(session)
@@ -2553,6 +2555,7 @@ class _SessionsChatReplAdapter:
         self._session_id = new_session_id
         self._readonly_view = read_only
         self._interactive_child = interactive and read_only
+        self._suspend_other_sessions_prompts()
         if self._stream_task is not None:
             self._stream_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -2904,13 +2907,13 @@ class _SessionsChatReplAdapter:
         session_id = self._session_id
         # Delivered on this session's stream before the read, so the read
         # lists each one unless it was resolved.
-        awaiting = {e for e, sid in self._awaiting_elicitations.items() if sid == session_id}
+        awaiting = {e for e, (sid, _) in self._awaiting_elicitations.items() if sid == session_id}
         pending = await self._read_pending_elicitations(opened)
         if pending is None or self._session_id != session_id:
             return
         listed = {raw.get("elicitation_id") for raw in pending}
         for elicitation_id in awaiting - listed:
-            if self._awaiting_elicitations.get(elicitation_id) != session_id:
+            if self._awaiting_elicitations.get(elicitation_id, (None,))[0] != session_id:
                 continue
             # Resolved while the stream was down: settle it as its lost
             # resolved event would, so prompts behind it aren't stuck (a
@@ -2925,6 +2928,18 @@ class _SessionsChatReplAdapter:
                 )
             )
         self._show_pending_elicitations(pending)
+
+    def _suspend_other_sessions_prompts(self) -> None:
+        """Withdraw approval prompts delivered on another session's stream, sending no verdict.
+
+        After a switch their resolutions no longer arrive here, so they would
+        hold the one prompt slot. The prompt stays pending on the server and
+        that session's snapshot shows it again on return.
+        """
+        for elicitation_id, (session_id, task) in list(self._awaiting_elicitations.items()):
+            if session_id != self._session_id and task is not None:
+                self._shown_elicitation_ids.discard(elicitation_id)
+                task.cancel()
 
     async def _wait_for_turn_done(self, session_id: str) -> None:
         """Wait for the in-flight turn, checking the snapshot as a backstop.
@@ -3252,7 +3267,10 @@ class _SessionsChatReplAdapter:
 
         elicitation_id = getattr(event, "elicitation_id", "")
         if elicitation_id and self._session_id is not None:
-            self._awaiting_elicitations[elicitation_id] = self._session_id
+            self._awaiting_elicitations[elicitation_id] = (
+                self._session_id,
+                asyncio.current_task(),
+            )
         try:
             # Wait for any open approval prompt to be answered first.
             async with self._elicitation_lock:

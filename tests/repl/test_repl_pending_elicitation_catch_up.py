@@ -15,7 +15,11 @@ from omnigent_client._errors import ServerError
 from omnigent_client._sessions import Session
 
 from omnigent.repl import _repl as repl_mod
-from omnigent.server.schemas import ElicitationRequestEvent, ElicitationResolvedEvent
+from omnigent.server.schemas import (
+    ElicitationRequestEvent,
+    ElicitationResolvedEvent,
+    SessionHeartbeatEvent,
+)
 from tests._helpers.polling import poll_until_async
 
 
@@ -361,6 +365,40 @@ async def test_queued_approval_resolved_in_the_gap_is_not_shown() -> None:
     await asyncio.gather(*tasks)
 
     assert [c.args[1] for c in resolve.await_args_list] == ["elic_a", "elic_c"]
+
+
+async def test_viewing_a_child_withdraws_the_parent_prompt_without_a_verdict() -> None:
+    # Parent URL prompt A is open; the user dives into a child. A's resolution
+    # would no longer reach this stream, so A must not hold the child's B.
+    async def stream(session_id: str, *, opened: asyncio.Event | None = None):
+        yield SessionHeartbeatEvent(type="session.heartbeat")
+        await asyncio.Event().wait()
+
+    get = AsyncMock(return_value=_snapshot("elic_a"))
+    adapter, state, resolve, tasks = _with_real_prompt(get)
+    adapter._client.sessions.stream = stream
+    adapter._show_pending_elicitations([_url_elicitation("elic_a")])
+    await poll_until_async(lambda: state._current_elicitation_id == "elic_a")
+
+    get.return_value = _snapshot()
+    await adapter.view_session("conv_child", read_only=True)
+    adapter._show_pending_elicitations([_elicitation("elic_b")])
+    await poll_until_async(lambda: state._current_elicitation_id == "elic_b")
+    state.resolve_verdict(repl_mod._ApprovalVerdict.APPROVE_ONCE)
+    await poll_until_async(lambda: resolve.await_count == 1)
+    assert resolve.await_args.args[1] == "elic_b"
+
+    # Back on the parent, A is still pending there, so its snapshot shows it again.
+    get.return_value = _snapshot("elic_a")
+    await adapter.view_session("conv_1", read_only=False)
+    await adapter.show_pending_elicitations()
+    await poll_until_async(lambda: state._current_elicitation_id == "elic_a")
+    for task in [*tasks, adapter._stream_task]:
+        if task is not None:
+            task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+    # A was withdrawn locally, never answered: the only verdict sent is B's.
+    assert [c.args[1] for c in resolve.await_args_list] == ["elic_b"]
 
 
 def test_session_snapshot_exposes_pending_elicitations() -> None:
