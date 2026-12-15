@@ -162,25 +162,82 @@ def test_codex(native_codex_mock_session):
     assert "secret" not in result.stdout.str()
 
 
+def _drive_makereport_hook(item: object, report: object) -> None:
+    """Run the real ``pytest_runtest_makereport`` hookwrapper for a failed call phase."""
+    from types import SimpleNamespace
+
+    from tests.e2e_ui import conftest as fixtures
+
+    hook = fixtures.pytest_runtest_makereport(item, SimpleNamespace(when="call"))
+    next(hook)
+    try:
+        hook.send(SimpleNamespace(get_result=lambda: report))
+    except StopIteration:
+        return
+    raise AssertionError("hook did not finish after the outcome was sent")
+
+
+def _failed_item(output_dir: Path, stash: object) -> object:
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        stash=stash,
+        fixturenames=["live_server"],
+        funcargs={"output_path": str(output_dir)},
+        config=SimpleNamespace(getoption=lambda name, default=None: default),
+        get_closest_marker=lambda name: None,
+    )
+
+
 def test_failed_artifact_capture_notes_the_error_without_raising(tmp_path: Path) -> None:
-    """A failed evidence write is recorded on the test report, and the hook still returns."""
+    """A failed evidence write through the real hook is noted on the report, not raised."""
     from types import SimpleNamespace
 
     from tests.e2e_ui import conftest as fixtures
 
     blocker = tmp_path / "blocker"
     blocker.write_text("a file, not a directory", encoding="utf-8")
-    item = SimpleNamespace(
-        stash=pytest.Stash(),
-        fixturenames=["live_server"],
-        funcargs={"output_path": str(blocker / "case")},
-    )
+    item = _failed_item(blocker / "case", pytest.Stash())
     item.stash[fixtures._TEST_LOG_START_KEY] = fixtures._TestLogStart(
         offsets={}, respawns_before=0
     )
-    report = SimpleNamespace(sections=[])
+    report = SimpleNamespace(failed=True, skipped=False, sections=[])
 
-    fixtures._capture_shared_server_failure_artifacts(item, report)
+    _drive_makereport_hook(item, report)
 
     assert report.sections
     assert "mkdir" in report.sections[0][1]
+
+
+def test_one_failed_copy_does_not_skip_the_other_logs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A copy that cannot be written is noted, and the remaining logs are still copied."""
+    from types import SimpleNamespace
+
+    from tests.e2e_ui import conftest as fixtures
+
+    stdio_dir = tmp_path / "stdio"
+    stdio_dir.mkdir()
+    (stdio_dir / "a.log").write_text("first\n", encoding="utf-8")
+    (stdio_dir / "b.log").write_text("second\n", encoding="utf-8")
+    output_dir = tmp_path / "case"
+    output_dir.mkdir()
+    # The copy target for a.log is a directory, so writing it fails.
+    (output_dir / "shared-a.log").mkdir()
+    monkeypatch.setitem(
+        fixtures._server_state,
+        "shared_runner_logs",
+        fixtures._RunnerLogFiles(stdio_dir, tmp_path / "runner-process.log"),
+    )
+    monkeypatch.setitem(fixtures._server_state, "server_process_log", tmp_path / "server.log")
+    item = _failed_item(output_dir, pytest.Stash())
+    item.stash[fixtures._TEST_LOG_START_KEY] = fixtures._TestLogStart(
+        offsets={}, respawns_before=0
+    )
+    report = SimpleNamespace(failed=True, skipped=False, sections=[])
+
+    _drive_makereport_hook(item, report)
+
+    assert (output_dir / "shared-b.log").read_text(encoding="utf-8") == "second\n"
+    assert any("shared-a.log" in text for _, text in report.sections)

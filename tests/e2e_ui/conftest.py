@@ -2610,12 +2610,21 @@ def _write_shared_server_failure_artifacts(item: pytest.Item) -> None:
             for path in sorted(respawn.stdio_dir.glob("*.log"))
         ]
         sources.append((f"respawn-{number}-runner-process.log", respawn.process_log))
+    failures: list[str] = []
     for name, source in sources:
-        _write_log_tail(output_dir / name, source, start.offsets.get(source, 0))
+        try:
+            _write_log_tail(output_dir / name, source, start.offsets.get(source, 0))
+        except OSError as exc:
+            failures.append(f"{name}: {exc}")
     native_session = item.funcargs.get("native_claude_mock_session")
     if native_session is not None:
         base_url, session_id = native_session
-        _write_session_status(output_dir / "session-status.json", base_url, session_id)
+        try:
+            _write_session_status(output_dir / "session-status.json", base_url, session_id)
+        except OSError as exc:
+            failures.append(f"session-status.json: {exc}")
+    if failures:
+        raise OSError("; ".join(failures))
 
 
 def _capture_shared_server_failure_artifacts(item: pytest.Item, report: pytest.TestReport) -> None:
