@@ -84,13 +84,16 @@ async def test_batch_failure_reaches_each_waiter_of_that_call() -> None:
     batch = InflightBatch(read)
     first = asyncio.create_task(batch.get("ws", "a"))
     await _started(read)
-    joined = asyncio.create_task(batch.get("ws", "b"))
+    # Both join the next call, which fails too: each of its waiters sees the error.
+    joined = [asyncio.create_task(batch.get("ws", item)) for item in ("b", "c")]
     await asyncio.sleep(0)
     read.release.set()
     with pytest.raises(RuntimeError):
         await first
-    with pytest.raises(RuntimeError):
-        await joined  # its own call failed the same way
+    for task in joined:
+        with pytest.raises(RuntimeError):
+            await task
+    assert read.calls[1:] == [["b", "c"]]
     read.fail = None
     assert await batch.get("ws", "a") == "row-a"
 
@@ -113,23 +116,68 @@ async def test_a_cancelled_leader_hands_its_ids_to_a_waiter() -> None:
 
 
 @pytest.mark.asyncio
+async def test_cancelled_callers_of_a_taken_batch_leave_nothing_pending() -> None:
+    calls: list[list[str]] = []
+    gates: list[threading.Event] = []
+    started = threading.Event()
+
+    def read(ids: list[str]) -> dict[str, str]:
+        gate = threading.Event()
+        calls.append(list(ids))
+        gates.append(gate)
+        started.set()
+        assert gate.wait(timeout=10)
+        return {item: f"row-{item}" for item in ids}
+
+    async def next_call() -> None:
+        assert await asyncio.to_thread(started.wait, 10)
+        started.clear()
+
+    batch = InflightBatch(read)
+    first = asyncio.create_task(batch.get("ws", "a"))
+    await next_call()
+    leader = asyncio.create_task(batch.get("ws", "b"))
+    follower = asyncio.create_task(batch.get("ws", "c"))
+    await asyncio.sleep(0)
+    gates[0].set()
+    assert await first == "row-a"
+    await next_call()
+    assert calls[1] == ["b", "c"]
+    # Both callers of the taken batch leave: the follower first, then its leader.
+    follower.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await follower
+    leader.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await leader
+    assert batch._pending == {}
+    gates[1].set()
+    later = asyncio.create_task(batch.get("ws", "d"))
+    await next_call()
+    gates[2].set()
+    assert await later == "row-d"
+    assert calls[2] == ["d"]
+
+
+@pytest.mark.asyncio
 async def test_share_runs_one_call_per_key_while_in_flight_only() -> None:
     calls: list[str] = []
     gate = asyncio.Event()
 
     async def read(key: str) -> str:
         calls.append(key)
+        generation = len(calls)
         await gate.wait()
-        return f"host-{key}"
+        return f"host-{key}-{generation}"
 
     share: InflightShare[str] = InflightShare()
     pending = [asyncio.create_task(share.run(k, lambda k=k: read(k))) for k in "aab"]
     await asyncio.sleep(0)
     gate.set()
-    assert await asyncio.gather(*pending) == ["host-a", "host-a", "host-b"]
+    assert await asyncio.gather(*pending) == ["host-a-1", "host-a-1", "host-b-2"]
     assert calls == ["a", "b"]
-    # A finished result is never reused: the next caller reads again.
-    assert await share.run("a", lambda: read("a")) == "host-a"
+    # A finished result is never reused: the next caller sees a fresh read's value.
+    assert await share.run("a", lambda: read("a")) == "host-a-3"
     assert calls == ["a", "b", "a"]
 
 

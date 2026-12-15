@@ -63,6 +63,8 @@ class InflightBatch(Generic[V]):
                     wakeup = self._wakeups[scope] = loop.create_future()
                 await asyncio.wait({future, wakeup}, return_when=asyncio.FIRST_COMPLETED)
         except asyncio.CancelledError:
+            # Done now, so a leader that already took it never hands it back.
+            future.cancel()
             self._discard(scope, item, future)
             raise
         return future.result()
@@ -88,10 +90,11 @@ class InflightBatch(Generic[V]):
         try:
             rows = await asyncio.to_thread(self._read, items)
         except asyncio.CancelledError:
-            # The leader went away: hand its ids back so another waiter reads them.
-            restored = self._pending.setdefault(scope, {})
+            # The leader went away: hand back the ids someone still waits for.
             for item, futures in taken.items():
-                restored.setdefault(item, []).extend(f for f in futures if not f.done())
+                waiting = [f for f in futures if not f.done()]
+                if waiting:
+                    self._pending.setdefault(scope, {}).setdefault(item, []).extend(waiting)
             raise
         except Exception as exc:  # noqa: BLE001 — every waiter of this batch sees it
             for futures in taken.values():
