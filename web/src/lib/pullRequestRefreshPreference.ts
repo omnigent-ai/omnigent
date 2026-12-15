@@ -2,7 +2,10 @@
 // reads every 10 s as before the budget, and spends more of the host's GitHub API budget.
 
 import { githubReadBudgetEnabled } from "./capabilities";
-import { SELECTED_PULL_REQUEST_BUDGET_POLL_MS } from "./pullRequestPolling";
+import {
+  SELECTED_PULL_REQUEST_BUDGET_POLL_MS,
+  UNBUDGETED_SELECTED_PULL_REQUEST_POLL_MS,
+} from "./pullRequestPolling";
 import { createStoredChoicePreference } from "./storedChoicePreference";
 
 /** Persisted as the user's choice, so renaming one is a stored-preference migration. */
@@ -26,7 +29,7 @@ export const PULL_REQUEST_REFRESH_LABELS: Record<PullRequestRefreshChoice, strin
 /** The open PR's poll in a session that tracks its PRs, before pausing and idle pacing. */
 const PULL_REQUEST_REFRESH_MS: Record<PullRequestRefreshChoice, number> = {
   standard: SELECTED_PULL_REQUEST_BUDGET_POLL_MS,
-  faster: 10_000,
+  faster: UNBUDGETED_SELECTED_PULL_REQUEST_POLL_MS,
 };
 
 export function isPullRequestRefreshChoice(value: string): value is PullRequestRefreshChoice {
@@ -37,5 +40,5 @@ export function isPullRequestRefreshChoice(value: string): value is PullRequestR
 export function selectedPullRequestPollMs(): number {
   return githubReadBudgetEnabled()
     ? PULL_REQUEST_REFRESH_MS[pullRequestRefreshPreference.read()]
-    : 10_000;
+    : UNBUDGETED_SELECTED_PULL_REQUEST_POLL_MS;
 }
