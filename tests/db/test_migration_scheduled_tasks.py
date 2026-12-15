@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager
 from importlib import import_module
@@ -1847,17 +1848,19 @@ def test_owner_team_migration_leaves_existing_tasks_unowned_and_round_trips(
         conn.execute(tasks.insert().values(id=b"c" * 16, owner_team="platform", **values))
         teams = dict(conn.execute(sa.select(tasks.c.id, tasks.c.owner_team)).tuples().all())
     assert teams == {b"a" * 16: None, b"b" * 16: None, b"c" * 16: "platform"}
+    # A compatibility downgrade keeps the column, every stored team and the size bound.
     _migrate_on_one_connection(engine, _OWNER_TEAM_PREVIOUS, downgrade=True)
-    columns = {c["name"] for c in sa.inspect(engine).get_columns("scheduled_tasks")}
-    assert "owner_team" not in columns
     with engine.begin() as conn:
-        assert conn.execute(sa.select(sa.func.count()).select_from(before)).scalar_one() == 3
-    _migrate_on_one_connection(engine, _OWNER_TEAM_REVISION)
-    with engine.begin() as conn:
-        assert conn.execute(sa.select(tasks.c.owner_team)).scalars().all() == [None] * 3
-    # The re-added column keeps its size bound.
+        stored = sa.select(tasks.c.id, tasks.c.owner_team)
+        assert dict(conn.execute(stored).tuples().all()) == teams
     with pytest.raises(DBAPIError), engine.begin() as conn:
         conn.execute(tasks.update().values(owner_team="a" * 16_384))
+    _migrate_on_one_connection(engine, _OWNER_TEAM_REVISION)
+    columns = [c["name"] for c in sa.inspect(engine).get_columns("scheduled_tasks")]
+    assert columns.count("owner_team") == 1
+    with engine.begin() as conn:
+        stored = sa.select(tasks.c.id, tasks.c.owner_team)
+        assert dict(conn.execute(stored).tuples().all()) == teams
 
 
 @pytest.mark.parametrize("dispatch_migration_engine", [_OWNER_TEAM_PREVIOUS], indirect=True)
@@ -1879,8 +1882,105 @@ def test_owner_team_migration_reruns_after_an_unsaved_stamp(
     _migrate_on_one_connection(engine, _OWNER_TEAM_REVISION)
     columns = [c["name"] for c in sa.inspect(engine).get_columns("scheduled_tasks")]
     assert columns.count("owner_team") == 1
+    # The downgrade keeps the column, so rerunning it after a lost stamp changes nothing.
     _migrate_on_one_connection(engine, _OWNER_TEAM_PREVIOUS, downgrade=True)
     stamp(_OWNER_TEAM_REVISION)
     _migrate_on_one_connection(engine, _OWNER_TEAM_PREVIOUS, downgrade=True)
     columns = [c["name"] for c in sa.inspect(engine).get_columns("scheduled_tasks")]
-    assert "owner_team" not in columns
+    assert columns.count("owner_team") == 1
+
+
+@pytest.fixture(params=["sqlite", "cloudflare_d1+local_sqlite"])
+def owner_team_autocommit_engine(
+    tmp_path: Path, request: pytest.FixtureRequest
+) -> Iterator[Engine]:
+    """SQLite and the D1 shim with every statement committed, at the owner-team revision."""
+    # Reuse the local D1 dialect and Alembic registration from the migration tests.
+    import_module("tests.db.test_migration_conversation_metadata_sidebar_live_state")
+    path = tmp_path / "autocommit.db"
+    command.upgrade(_build_alembic_config(f"sqlite:///{path}"), _OWNER_TEAM_REVISION)
+    engine = sa.create_engine(f"{request.param}:///{path}").execution_options(
+        isolation_level="AUTOCOMMIT"
+    )
+    try:
+        yield engine
+    finally:
+        engine.dispose()
+
+
+def _scheduled_tasks_schema_and_rows(engine: Engine) -> dict[str, object]:
+    inspector = sa.inspect(engine)
+    with engine.connect() as conn:
+        rows = [tuple(row) for row in conn.execute(sa.text("SELECT * FROM scheduled_tasks"))]
+    return {
+        "columns": [
+            (column["name"], str(column["type"]), column["nullable"])
+            for column in inspector.get_columns("scheduled_tasks")
+        ],
+        "indexes": sorted(
+            (index["name"], tuple(index["column_names"]))
+            for index in inspector.get_indexes("scheduled_tasks")
+        ),
+        "checks": sorted(
+            (check.get("name") or "", check["sqltext"])
+            for check in inspector.get_check_constraints("scheduled_tasks")
+        ),
+        "rows": rows,
+    }
+
+
+@pytest.mark.parametrize("event", ["before_cursor_execute", "after_cursor_execute"])
+def test_owner_team_downgrade_leaves_the_table_alone_across_interruption(
+    owner_team_autocommit_engine: Engine, event: str
+) -> None:
+    """With every statement committed, as on D1, an interrupted downgrade and its retry
+    never rebuild the table, so its columns, indexes, checks and rows stay as they were."""
+    engine = owner_team_autocommit_engine
+    tasks = sa.Table("scheduled_tasks", sa.MetaData(), autoload_with=engine)
+    with engine.connect() as conn:
+        conn.execute(
+            tasks.insert().values(
+                id=b"t" * 16,
+                name="nightly",
+                prompt=b"p",
+                rrule="FREQ=DAILY;BYHOUR=9",
+                agent_id=b"g" * 16,
+                timezone="UTC",
+                created_at=1,
+                owner_team="platform",
+            )
+        )
+    upgraded = _scheduled_tasks_schema_and_rows(engine)
+    statements: list[str] = []
+
+    def record(_conn: object, _cursor: object, statement: str, *_: object) -> None:
+        statements.append(" ".join(statement.replace('"', "").split()).upper())
+
+    def interrupt(_conn: object, _cursor: object, statement: str, *_: object) -> None:
+        if statement.upper().startswith("UPDATE ALEMBIC_VERSION"):
+            raise RuntimeError("injected version-stamp interruption")
+
+    sa.event.listen(engine, "before_cursor_execute", record)
+    sa.event.listen(engine, event, interrupt)
+    try:
+        with pytest.raises(RuntimeError, match="injected version-stamp interruption"):
+            _migrate_on_one_connection(engine, _OWNER_TEAM_PREVIOUS, downgrade=True)
+    finally:
+        sa.event.remove(engine, event, interrupt)
+    try:
+        assert _scheduled_tasks_schema_and_rows(engine) == upgraded
+        _migrate_on_one_connection(engine, _OWNER_TEAM_PREVIOUS, downgrade=True)
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", record)
+    assert any(statement.startswith("UPDATE ALEMBIC_VERSION") for statement in statements)
+    assert not [
+        statement
+        for statement in statements
+        if "SCHEDULED_TASKS" in statement
+        and re.match(r"(CREATE|ALTER|DROP|INSERT|UPDATE|DELETE)\b", statement)
+    ]
+    assert not sa.inspect(engine).has_table("_alembic_tmp_scheduled_tasks")
+    assert _scheduled_tasks_schema_and_rows(engine) == upgraded
+    with engine.connect() as conn:
+        version = conn.execute(sa.text("SELECT version_num FROM alembic_version")).scalar_one()
+    assert version == _OWNER_TEAM_PREVIOUS

@@ -11,8 +11,10 @@ same byte-bound CHECK as ``sqlite_value_checks``.
 
 Additive and unused by earlier releases, so this schema can ship before the
 application code that reads it. DDL can commit before the revision stamp, so
-each direction inspects the column and a rerun skips what's already done.
-Downgrade drops the column and every stored team with it.
+the upgrade inspects the column and a rerun skips one that already exists.
+Downgrade is a compatibility rollback that keeps the column and its values:
+earlier releases don't read it, and dropping it would rebuild the table, which
+D1 runs without a transaction. Removing it takes a separate migration.
 """
 
 from __future__ import annotations
@@ -53,16 +55,4 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    """Drop the owning team."""
-    if not _has_column():
-        return
-    bind = op.get_bind()
-    if bind.dialect.name == "sqlite" and not getattr(
-        bind.connection.driver_connection, "in_transaction", False
-    ):
-        # Keep the batch table rebuild and version stamp in the same transaction.
-        bind.exec_driver_sql("BEGIN")
-    with op.batch_alter_table(_TABLE) as batch:
-        if bind.dialect.name in _SQLITE_FAMILY:
-            batch.drop_constraint(_CHECK, type_="check")
-        batch.drop_column(_COLUMN)
+    """Keep the owning team; a compatibility rollback leaves additive schema in place."""
