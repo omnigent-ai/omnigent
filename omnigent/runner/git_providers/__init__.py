@@ -494,9 +494,10 @@ class PullRequestFacet(Protocol):
         """
         ...
 
-    def verify_accessible(self, root: str, reference: PullRequestRef) -> None:
+    def verify_accessible(self, root: str, reference: PullRequestRef) -> PullRequestStatus | None:
         """Check that the host's credentials can read the PR before it is attached.
 
+        :returns: The PR's title and state when the check read them, else ``None``.
         :raises ValueError: With a user-facing message when they cannot.
         """
         ...

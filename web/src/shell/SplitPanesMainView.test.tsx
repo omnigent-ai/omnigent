@@ -72,7 +72,7 @@ vi.mock("@/hooks/useIsMobileViewport", () => ({ useIsMobileViewport: () => false
 vi.mock("@/lib/CapabilitiesContext", () => ({ useServerInfo: () => ({}) }));
 vi.mock("@/lib/capabilities", async (importOriginal) => ({
   ...(await importOriginal<typeof CapabilitiesModule>()),
-  // Spaces keep the classic sidebar instead of these panes.
+  // Every feature but spaces, whose tabs this suite doesn't cover.
   isFeatureEnabled: (_info: unknown, key: string) => key !== "spaces" && listed.splitsAllowed,
 }));
 // The Terminal view stands in for every state with nothing to show as panes.
@@ -93,7 +93,7 @@ const surfaces = vi.hoisted(
 );
 vi.mock("./TerminalPaneSurface", () => ({
   TerminalPaneSurface: (props: TerminalPaneSurfaceProps) => {
-    const { terminal, active, focusRequest } = props;
+    const { terminal, active, shown, focusRequest } = props;
     useEffect(() => {
       surfaces.set(terminal.id, props);
     });
@@ -101,6 +101,7 @@ vi.mock("./TerminalPaneSurface", () => ({
       <div
         data-testid={`terminal-${terminal.id}`}
         data-active={String(active)}
+        data-shown={String(shown ?? active)}
         data-focus-request={focusRequest ?? ""}
       >
         <div {...{ [TERMINAL_SURFACE_ATTRIBUTE]: "" }}>
@@ -175,20 +176,23 @@ describe("SplitPanesMainView", () => {
     );
   };
 
-  it("with floating panes, closes a pane as soon as its shell exits, before the list drops it", () => {
+  it.each([
+    ["floating panes", true],
+    ["sharp corners", false],
+  ])("with %s, closes a pane as soon as its shell exits, before the list drops it", (_, cards) => {
     const conversationId = nextConversation();
     threePanes(conversationId);
-    render(<View conversationId={conversationId} cards />);
+    render(<View conversationId={conversationId} cards={cards} floatingLayout />);
     endShell();
     // Still listed: the runner reports the exit seconds later.
     expect(screen.queryByTestId(`terminal-${SHELL_ID}`)).toBeNull();
     expect(screen.getByTestId(`terminal-${OTHER_ID}`)).toBeInTheDocument();
   });
 
-  it("asks again about a shell back in its pane after floating panes turn off", async () => {
+  it("asks again about a shell back in its pane after the floating design turns off", async () => {
     const conversationId = nextConversation();
     threePanes(conversationId);
-    const { rerender } = render(<View conversationId={conversationId} cards />);
+    const { rerender } = render(<View conversationId={conversationId} cards floatingLayout />);
     endShell();
     expect(screen.queryByTestId(`terminal-${SHELL_ID}`)).toBeNull();
 
@@ -207,14 +211,14 @@ describe("SplitPanesMainView", () => {
   it("forgets an ended shell once the sidebar's pane for it connects", async () => {
     const conversationId = nextConversation();
     threePanes(conversationId);
-    const { rerender } = render(<View conversationId={conversationId} cards />);
+    const { rerender } = render(<View conversationId={conversationId} cards floatingLayout />);
     endShell();
     expect(isPaneShellEnded(conversationId, SHELL)).toBe(true);
 
     // The same shell, back as the sidebar's tab, connects there.
     rerender(
       <>
-        <View conversationId={conversationId} cards />
+        <View conversationId={conversationId} cards floatingLayout />
         <SidebarTerminalPanes
           conversationId={conversationId}
           shownKey={SHELL}
@@ -230,7 +234,7 @@ describe("SplitPanesMainView", () => {
     expect(isPaneShellEnded(conversationId, SHELL)).toBe(false);
   });
 
-  it("without floating panes, leaves an exited shell's pane to the terminals list", () => {
+  it("without the floating design, leaves an exited shell's pane to the terminals list", () => {
     const conversationId = nextConversation();
     threePanes(conversationId);
     render(<View conversationId={conversationId} />);
@@ -241,7 +245,7 @@ describe("SplitPanesMainView", () => {
   it("keeps a pane whose attach the server accepts and then refuses", () => {
     const conversationId = nextConversation();
     updatePaneSplit(conversationId, () => SIDE_BY_SIDE);
-    render(<View conversationId={conversationId} cards />);
+    render(<View conversationId={conversationId} cards floatingLayout />);
     const shell = surfaces.get(SHELL_ID)!;
     act(() => shell.onStateChange?.({ kind: "connected" }));
     act(() =>
@@ -319,7 +323,7 @@ describe("SplitPanesMainView", () => {
       return (
         <>
           {!splitOnScreen && <ChatPaneStrip conversationId={conversationId} overChat={false} />}
-          <View conversationId={conversationId} cards />
+          <View conversationId={conversationId} cards floatingLayout />
         </>
       );
     }
@@ -346,11 +350,13 @@ describe("SplitPanesMainView", () => {
   it("with floating panes, puts the switch in a lone pane's row in Terminal, not in Chat", async () => {
     const conversationId = nextConversation();
     const toggleHosts = () => document.querySelectorAll("[data-pane-strip-view-toggle-host]");
-    const { rerender } = render(<View conversationId={conversationId} cards />);
+    const { rerender } = render(<View conversationId={conversationId} cards floatingLayout />);
     expect(await screen.findByTestId(`terminal-${AGENT_ID}`)).toBeInTheDocument();
     // The chat card's own row gives the switch up, so the card has one toolbar.
     expect(toggleHosts()).toHaveLength(1);
-    rerender(<View conversationId={conversationId} cards chatShown visible={false} />);
+    rerender(
+      <View conversationId={conversationId} cards floatingLayout chatShown visible={false} />,
+    );
     expect(toggleHosts()).toHaveLength(0);
   });
 
@@ -371,8 +377,10 @@ describe("SplitPanesMainView", () => {
     expect(await screen.findByTestId(`terminal-${SHELL_ID}`)).toBeInTheDocument();
     expect(screen.getByTestId("tasks-spot")).toHaveTextContent("chat pane row");
     const tasksSlot = document.querySelector("[data-pane-strip-tasks-host]")!;
-    // After the pane's name, and before its switch at the row's end.
-    expect(tasksSlot.previousElementSibling).toHaveAttribute("data-testid", "pane-strip-name");
+    // After the pane's title, which holds its name, and before its switch at the row's end.
+    expect(
+      tasksSlot.previousElementSibling?.querySelector("[data-testid=pane-strip-name]"),
+    ).toHaveTextContent("Chat");
     expect(
       tasksSlot.compareDocumentPosition(
         document.querySelector("[data-pane-strip-view-toggle-host]")!,
@@ -423,6 +431,8 @@ describe("SplitPanesMainView", () => {
     rerender(<View conversationId={conversationId} />);
     expect(screen.getByTestId(`terminal-${SHELL_ID}`).dataset.active).toBe("true");
     expect(screen.getByTestId(`terminal-${AGENT_ID}`).dataset.active).toBe("false");
+    // The unfocused agent pane is still on screen, so a drop on it is for it.
+    expect(screen.getByTestId(`terminal-${AGENT_ID}`).dataset.shown).toBe("true");
   });
 
   it("tells the sidebar which shells it shows, so they never mount there too", async () => {
@@ -614,8 +624,9 @@ describe("SplitPanesMainView", () => {
     await screen.findByTestId(`terminal-${AGENT_ID}`);
     expect(document.querySelector("[data-chat-pane-body-host]")).not.toBeNull();
     expect(document.querySelector(`[data-pane-strip="${AGENT}"]`)?.textContent).toContain("Chat");
-    // Under the web chat, the agent's terminal keeps no keyboard.
+    // Under the web chat, the agent's terminal keeps no keyboard and isn't on screen.
     expect(screen.getByTestId(`terminal-${AGENT_ID}`).dataset.active).toBe("false");
+    expect(screen.getByTestId(`terminal-${AGENT_ID}`).dataset.shown).toBe("false");
   });
 
   it("holds a focus request for the chat pane until its composer is there to take it", async () => {

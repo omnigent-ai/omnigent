@@ -721,6 +721,31 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         except attribution_snapshot.SnapshotUnavailable as exc:
             return _refusal(409, "conflict", str(exc))
 
+    @router.get(
+        "/v1/projects/{project_id}/factory/beta/spend/attribution/tickets/{ticket_id}",
+        response_model=None,
+    )
+    async def read_ticket_attribution(
+        ticket_id: str,
+        request: Request,
+        caller: Annotated[BetaCaller, Depends(gate.project())],
+        days: int = Query(30, ge=1, le=SPEND_DAYS_MAX),
+    ) -> dict[str, Any] | JSONResponse:
+        runtime = request.app.state.factory
+        ticket = await asyncio.to_thread(runtime.tickets.get_ticket, caller.project.id, ticket_id)
+        if ticket is None:
+            return _refusal(404, "not_found", "Ticket not found")
+        try:
+            return await asyncio.to_thread(
+                attribution_snapshot.read_ticket_snapshot,
+                runtime,
+                caller.project.id,
+                ticket.id,
+                days=days,
+            )
+        except attribution_snapshot.SnapshotUnavailable as exc:
+            return _refusal(409, "conflict", str(exc))
+
     @router.post(
         "/v1/projects/{project_id}/factory/beta/kpis/attribution/refresh", response_model=None
     )

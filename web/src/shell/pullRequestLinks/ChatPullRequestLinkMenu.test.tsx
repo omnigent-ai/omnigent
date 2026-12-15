@@ -2,11 +2,14 @@
 // its context menu and from ⌘K while it has focus. Rendered through the real chat
 // markdown, menu, link host and attach store; the link mutation is stubbed.
 
+import type * as IdentityModule from "@/lib/identity";
+import type * as PullRequestRpcModule from "@/lib/pullRequestRpc";
 import type * as AttachHooksModule from "@/hooks/useAttachSessionPullRequest";
 import type * as SessionPullRequestsModule from "@/newPullRequestPage/hooks/useSessionPullRequests";
 import type * as WorkspaceChangedFilesModule from "@/hooks/useWorkspaceChangedFiles";
 import type * as SandboxResumeModule from "@/hooks/useSandboxResume";
 import type * as LinkAvailabilityModule from "@/shell/linkPullRequestAvailability";
+import type * as PermissionsModule from "@/hooks/usePermissions";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -25,13 +28,39 @@ const state = vi.hoisted(() => ({
   attachedThrough: [] as string[],
   attachers: new Map<string, (url: string) => Promise<string | undefined>>(),
   access: { available: true } as CommandAvailability,
-  stored: [] as PullRequestAssociation[],
+  /** The session's stored list; null while it hasn't loaded, or on a server that keeps none. */
+  stored: [] as PullRequestAssociation[] | null,
   hostOffline: false,
   sandboxAsleep: false,
   sandboxResuming: false,
   pullRequestsV2: true,
+  canChange: true,
+  unlinkPending: false,
+  unlink: vi.fn<(url: string) => Promise<unknown>>(),
 }));
 
+// Counts every read of a session's PR overview, the classic REST one and Pull Requests v2's.
+const overviewReads = vi.hoisted(() => ({ count: 0 }));
+vi.mock("@/lib/pullRequestRpc", async (importOriginal) => {
+  const actual = await importOriginal<typeof PullRequestRpcModule>();
+  return {
+    ...actual,
+    readPullRequestRpc: ((...args: Parameters<typeof actual.readPullRequestRpc>) => {
+      if (args[1] === "getPullRequest") overviewReads.count += 1;
+      return actual.readPullRequestRpc(...args);
+    }) as typeof actual.readPullRequestRpc,
+  };
+});
+vi.mock("@/lib/identity", async (importOriginal) => {
+  const actual = await importOriginal<typeof IdentityModule>();
+  return {
+    ...actual,
+    authenticatedFetch: (...args: Parameters<typeof actual.authenticatedFetch>) => {
+      if (String(args[0]).includes("/resources/github")) overviewReads.count += 1;
+      return actual.authenticatedFetch(...args);
+    },
+  };
+});
 vi.mock("@/hooks/useAttachSessionPullRequest", async (importOriginal) => ({
   ...(await importOriginal<typeof AttachHooksModule>()),
   // One stable mutation per session, so a test can tell which session a link went through.
@@ -55,7 +84,15 @@ vi.mock("@/shell/linkPullRequestAvailability", async (importOriginal) => ({
 }));
 vi.mock("@/newPullRequestPage/hooks/useSessionPullRequests", async (importOriginal) => ({
   ...(await importOriginal<typeof SessionPullRequestsModule>()),
-  useSessionPullRequests: () => ({ data: { prs: state.stored, synced: true } }),
+  useSessionPullRequests: () => ({
+    data: state.stored ? { prs: state.stored, synced: true } : undefined,
+  }),
+  useSessionUnlinkPending: () => state.unlinkPending,
+  useUnlinkSessionPr: () => ({ mutateAsync: state.unlink }),
+}));
+vi.mock("@/hooks/usePermissions", async (importOriginal) => ({
+  ...(await importOriginal<typeof PermissionsModule>()),
+  useCanChangePullRequests: () => state.canChange,
 }));
 vi.mock("@/hooks/useWorkspaceChangedFiles", async (importOriginal) => ({
   ...(await importOriginal<typeof WorkspaceChangedFilesModule>()),
@@ -79,10 +116,14 @@ import { usePullRequestAttachStore } from "@/store/pullRequestAttach";
 import { registeredPaletteCommands } from "@/test/paletteCommands";
 import { toast } from "sonner";
 
+import { pullRequestOpenIntentPreference } from "@/lib/pullRequestOpenDestination";
 import { pullRequestPanelViewKey } from "../pullRequestPanelView";
 import { SESSION_PULL_REQUEST_LIMIT_REASON } from "@/lib/sessionPullRequestMembership";
-import { focusedPullRequestLinkStore } from "./linkRequests";
+import { referenceQueryKey } from "@/lib/pullRequestReferences/useReferencedPullRequest";
+import { sessionPullRequestsKey } from "@/newPullRequestPage/hooks/useSessionPullRequests";
+import { type FocusedPullRequestLink, focusedPullRequestLinkStore } from "./linkRequests";
 import { ALREADY_LINKED_REASON, LINK_PENDING_REASON } from "./model";
+import { REMOVAL_PENDING_REASON } from "../pullRequestCommands/model";
 import { PullRequestLinkHost } from "./PullRequestLinkHost";
 import { resetPullRequestIntentsForTests } from "@/store/sessionPullRequestIntents";
 import { EXAMPLE_DEVICE_HOST, withPullRequestIntegrations } from "@/test/pullRequestIntegrations";
@@ -176,6 +217,8 @@ function deferred<Value>() {
 }
 
 beforeEach(() => {
+  overviewReads.count = 0;
+  pullRequestOpenIntentPreference.write("automatic");
   resetPullRequestIntentsForTests();
   state.attach.mockReset().mockImplementation(async (url) => url);
   state.attachedThrough = [];
@@ -187,6 +230,9 @@ beforeEach(() => {
   state.sandboxAsleep = false;
   state.sandboxResuming = false;
   state.pullRequestsV2 = true;
+  state.canChange = true;
+  state.unlinkPending = false;
+  state.unlink.mockReset().mockResolvedValue({ prs: [] });
   openGithubTab.mockReset();
   shellOpenGithubTab.mockReset();
   otherPaneOpenGithubTab.mockReset();
@@ -196,22 +242,30 @@ beforeEach(() => {
   usePullRequestAttachStore.setState({ attempts: {}, lastAttached: null });
 });
 
-afterEach(cleanup);
+const originalClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+
+afterEach(() => {
+  cleanup();
+  if (originalClipboard) Object.defineProperty(navigator, "clipboard", originalClipboard);
+  else Reflect.deleteProperty(navigator, "clipboard");
+});
 
 describe("a chat PR link's menu", () => {
   it.each([
-    [
-      "Example Host",
-      deviceHostLink,
-      ["Link to this session", "Open on Example Host", "Copy Example Host link"],
-    ],
-    ["github.com", githubLink, ["Link to this session", "Open on GitHub", "Copy GitHub link"]],
-  ])("offers linking, opening and copying for a %s PR", async (_host, link, labels) => {
-    renderChat();
-    await openMenu(link());
-    for (const label of labels) expect(menuItem(label)).toBeVisible();
-    expect(menuItem("Link to this session")).not.toHaveAttribute("aria-disabled");
-  });
+    ["Example Host", deviceHostLink, "Example Host"],
+    ["github.com", githubLink, "GitHub"],
+  ])(
+    "offers linking and copying for a %s PR, whose click opens it there",
+    async (_host, link, label) => {
+      renderChat();
+      await openMenu(link());
+      for (const item of ["Link to this session", `Copy ${label} link`]) {
+        expect(menuItem(item)).toBeVisible();
+      }
+      expect(menuItem("Link to this session")).not.toHaveAttribute("aria-disabled");
+      expect(screen.queryByRole("menuitem", { name: new RegExp(`Open on ${label}`) })).toBeNull();
+    },
+  );
 
   it("leaves every link with the platform's own menu without Pull Requests v2", () => {
     state.pullRequestsV2 = false;
@@ -329,7 +383,8 @@ describe("a chat PR link's menu", () => {
     expect(toast.error).not.toHaveBeenCalled();
   });
 
-  it("names a PR the session already links, by host, repository and number", async () => {
+  it("names a PR the session already links, by host, repository and number, to a viewer who can't remove it", async () => {
+    state.canChange = false;
     state.stored = [
       {
         url: "https://github.com/ACME/app/pull/12",
@@ -346,6 +401,135 @@ describe("a chat PR link's menu", () => {
     expect(item).toHaveAccessibleDescription(ALREADY_LINKED_REASON);
     fireEvent.click(item);
     expect(state.attach).not.toHaveBeenCalled();
+  });
+
+  describe("on a PR the session links", () => {
+    // Stored as the server lists it, in other case than the chat's link.
+    const linked: PullRequestAssociation = {
+      url: "https://github.com/ACME/app/pull/12",
+      host: "github.com",
+      repository: "ACME/app",
+      number: 12,
+      relationship: "attached",
+    };
+    beforeEach(() => {
+      state.stored = [linked];
+    });
+    // The stored list as the app has it cached, where every reader of the session's PRs finds it.
+    const renderLinked = () => {
+      const view = renderChat();
+      act(() => {
+        view.client.setQueryData(sessionPullRequestsKey("conv_1"), { synced: true, prs: [linked] });
+      });
+      return view;
+    };
+
+    it("ends with removing it from the session, after a separator, and offers no linking", async () => {
+      renderLinked();
+      const menu = await openMenu(githubLink());
+      expect(screen.queryByRole("menuitem", { name: /Link to this session/ })).toBeNull();
+      const entries = [...menu.querySelectorAll('[role="menuitem"], [role="separator"]')];
+      expect(entries.at(-1)).toHaveAccessibleName("Remove from this session");
+      expect(entries.at(-2)).toHaveAttribute("role", "separator");
+      expect(menuItem("Remove from this session")).not.toHaveAttribute("aria-disabled");
+    });
+
+    it.each([
+      ["online", false],
+      ["offline", true],
+    ])(
+      "removes the PR by the URL the session stores, and says so, with the host %s",
+      async (_label, offline) => {
+        state.hostOffline = offline;
+        renderLinked();
+        await openMenu(githubLink());
+        expect(menuItem("Remove from this session")).not.toHaveAttribute("aria-disabled");
+        fireEvent.click(menuItem("Remove from this session"));
+        await waitFor(() =>
+          expect(showToast).toHaveBeenCalledWith("Removed acme/app#12 from this session"),
+        );
+        expect(state.unlink).toHaveBeenCalledWith(linked.url);
+        expect(state.attach).not.toHaveBeenCalled();
+      },
+    );
+
+    it("says why a removal failed", async () => {
+      state.unlink.mockRejectedValue(new Error("The session's host is offline."));
+      renderLinked();
+      await openMenu(githubLink());
+      fireEvent.click(menuItem("Remove from this session"));
+      await waitFor(() =>
+        expect(toast.error).toHaveBeenCalledWith("Couldn’t remove acme/app#12", {
+          description: "The session's host is offline.",
+        }),
+      );
+    });
+
+    it("waits while another removal from the session is under way", async () => {
+      state.unlinkPending = true;
+      renderLinked();
+      await openMenu(githubLink());
+      const item = menuItem("Remove from this session");
+      expect(item).toHaveAttribute("aria-disabled", "true");
+      expect(item).toHaveAccessibleDescription(REMOVAL_PENDING_REASON);
+      fireEvent.click(item);
+      expect(state.unlink).not.toHaveBeenCalled();
+    });
+
+    it("isn't offered to someone who can't change the session's pull requests", async () => {
+      state.canChange = false;
+      renderLinked();
+      await openMenu(githubLink());
+      expect(screen.queryByRole("menuitem", { name: /Remove from this session/ })).toBeNull();
+    });
+
+    it("is offered in ⌘K while the link has focus, in place of linking it", async () => {
+      renderLinked();
+      act(() => githubLink().focus());
+      await waitFor(() =>
+        expect(registeredPaletteCommands().map((command) => command.label)).toContain(
+          "Remove #12 from this session",
+        ),
+      );
+      expect(
+        registeredPaletteCommands().find((command) => command.label === "Link #12 to this session"),
+      ).toBeUndefined();
+    });
+
+    it("removes the PR by the URL the session's live info names, before its stored list loads", async () => {
+      state.stored = null;
+      const { client } = renderChat();
+      act(() => {
+        client.setQueryData(["pr-page-github-info", "conv_1"], {
+          object: "session.github.info",
+          tracking_available: true,
+          prs: [linked],
+        });
+      });
+      await openMenu(githubLink());
+      fireEvent.click(menuItem("Remove from this session"));
+      await waitFor(() => expect(state.unlink).toHaveBeenCalledWith(linked.url));
+    });
+
+    it("waits while linking it is still being checked", async () => {
+      usePullRequestAttachStore.setState({
+        attempts: { conv_1: { id: 1, status: "pending", draft: "", url: GITHUB_PR } },
+      });
+      renderLinked();
+      await openMenu(githubLink());
+      const item = menuItem("Remove from this session");
+      expect(item).toHaveAttribute("aria-disabled", "true");
+      expect(item).toHaveAccessibleDescription(LINK_PENDING_REASON);
+      fireEvent.click(item);
+      expect(state.unlink).not.toHaveBeenCalled();
+    });
+  });
+
+  it("offers no removal for a PR the session doesn't link", async () => {
+    renderChat();
+    await openMenu(githubLink());
+    expect(menuItem("Link to this session")).toBeVisible();
+    expect(screen.queryByRole("menuitem", { name: /Remove from this session/ })).toBeNull();
   });
 
   it("still links a PR only the host's raw rows name, once the server's synced list lacks it", async () => {
@@ -459,10 +643,120 @@ describe("a chat PR link's menu", () => {
     });
   });
 
-  it("offers Open in workspace sidebar beside Open on GitHub where the sidebar shows pull request tabs", async () => {
+  it("offers the PR's title and branch to copy where the session's overview has them", async () => {
+    const { client } = renderChat();
+    act(() => {
+      client.setQueryData(["pr-page-github-info", "conv_1"], {
+        object: "session.github.info",
+        available: true,
+        dispatched_at: 1,
+        pr: {
+          url: GITHUB_PR,
+          number: 12,
+          title: "Teach the parser to strip input",
+          state: "OPEN",
+          is_draft: false,
+          head_ref: "strip-input",
+        },
+      });
+    });
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    await openMenu(githubLink());
+    fireEvent.click(menuItem("Copy title"));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith("Teach the parser to strip input"));
+    await openMenu(githubLink());
+    fireEvent.click(menuItem("Copy branch name"));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith("strip-input"));
+    // ⌘K names the focused link's PR by its title too.
+    act(() => githubLink().focus());
+    expect(registeredPaletteCommands().map((command) => command.label)).toEqual(
+      expect.arrayContaining([
+        "Open #12 Teach the parser to strip input on GitHub",
+        "Copy branch name of #12 Teach the parser to strip input",
+      ]),
+    );
+    // Nothing went out to read the session's PR data for it.
+    expect(client.isFetching()).toBe(0);
+    expect(overviewReads.count).toBe(0);
+  });
+
+  it("offers the title the session's stored list has", async () => {
+    const { client } = renderChat();
+    act(() => {
+      client.setQueryData(sessionPullRequestsKey("conv_1"), {
+        synced: true,
+        prs: [{ url: GITHUB_PR, number: 12, title: "Stored title", relationship: "attached" }],
+      });
+    });
+    await openMenu(githubLink());
+    expect(menuItem("Copy title")).toBeVisible();
+    expect(screen.queryByRole("menuitem", { name: /Copy branch name/ })).toBeNull();
+  });
+
+  it("offers the title its card read, and no branch, for a PR the session doesn't have", async () => {
+    const { client } = renderChat();
+    act(() => {
+      client.setQueryData(referenceQueryKey(GITHUB_PR, "conv_1"), {
+        kind: "found",
+        pr: {
+          url: GITHUB_PR,
+          number: 12,
+          title: "Split words",
+          state: "OPEN",
+          is_draft: false,
+          repository: "acme/app",
+          updated_at: null,
+        },
+        readAt: 1,
+      });
+    });
+    await openMenu(githubLink());
+    expect(menuItem("Copy title")).toBeVisible();
+    expect(screen.queryByRole("menuitem", { name: /Copy branch name/ })).toBeNull();
+  });
+
+  it("offers neither while nothing has read the PR", async () => {
+    renderChat();
+    await openMenu(githubLink());
+    expect(screen.queryByRole("menuitem", { name: /Copy title/ })).toBeNull();
+    expect(screen.queryByRole("menuitem", { name: /Copy branch name/ })).toBeNull();
+  });
+
+  it.each([
+    ["Omnigent", "Open on GitHub", "Open in workspace sidebar", "omnigent"],
+    ["GitHub", "Open in workspace sidebar", "Open on GitHub", "github"],
+    ["GitHub by Automatic", "Open in workspace sidebar", "Open on GitHub", "automatic"],
+  ] as const)(
+    "with clicks opening in %s, leads with %s and leaves out %s",
+    async (_setting, first, duplicate, intent) => {
+      pullRequestOpenIntentPreference.write(intent);
+      renderChat("conv_tabs");
+      await openMenu(githubLink());
+      expect(screen.getAllByRole("menuitem")[0]).toHaveTextContent(first);
+      expect(screen.queryByRole("menuitem", { name: new RegExp(duplicate) })).toBeNull();
+      expect(screen.getAllByRole("menuitem").map((item) => item.textContent)).toEqual([
+        first,
+        "Link to this session",
+        "Copy GitHub link",
+        "Copy pull request number",
+      ]);
+    },
+  );
+
+  it("follows a change to where clicks open while the menu is open", async () => {
+    pullRequestOpenIntentPreference.write("github");
     renderChat("conv_tabs");
     await openMenu(githubLink());
-    expect(menuItem("Open on GitHub")).toBeVisible();
+    act(() => void pullRequestOpenIntentPreference.write("omnigent"));
+    expect(screen.getAllByRole("menuitem")[0]).toHaveTextContent("Open on GitHub");
+    expect(screen.queryByRole("menuitem", { name: /Open in workspace sidebar/ })).toBeNull();
+  });
+
+  it("opens the PR in the workspace sidebar from the menu where clicks open it on GitHub", async () => {
+    pullRequestOpenIntentPreference.write("github");
+    renderChat("conv_tabs");
+    await openMenu(githubLink());
     fireEvent.click(menuItem("Open in workspace sidebar"));
     expect(tabsShowPullRequests).toHaveBeenCalledWith(
       { kind: "pull", url: GITHUB_PR },
@@ -470,11 +764,13 @@ describe("a chat PR link's menu", () => {
     );
   });
 
-  it("leaves Open in workspace sidebar out where the sidebar doesn't show pull request tabs", async () => {
+  it("offers no other place where the sidebar doesn't show pull request tabs", async () => {
+    pullRequestOpenIntentPreference.write("omnigent");
     renderChat();
     await openMenu(githubLink());
     expect(screen.queryByRole("menuitem", { name: /Open in workspace sidebar/ })).toBeNull();
-    expect(menuItem("Open on GitHub")).toBeVisible();
+    expect(screen.queryByRole("menuitem", { name: /Open on GitHub/ })).toBeNull();
+    expect(screen.getAllByRole("menuitem")[0]).toHaveTextContent("Link to this session");
   });
 
   it("shows the linked pull request itself in the tabs sidebar, even with several linked", async () => {
@@ -640,7 +936,8 @@ describe("a chat PR link on a GitHub Enterprise host", () => {
     const nearby = screen.getByRole("link", { name: "7" });
     expect(nearby).toHaveAttribute("href", "https://git.example.com/acme/app/pull/7");
     await openMenu(linked);
-    expect(menuItem("Link to this session")).toHaveAttribute("aria-disabled", "true");
+    expect(menuItem("Remove from this session")).toBeVisible();
+    expect(screen.queryByRole("menuitem", { name: /Link to this session/ })).toBeNull();
     fireEvent.keyDown(screen.getByTestId("chat-pull-request-link-menu"), { key: "Escape" });
     await waitFor(() => expect(screen.queryByTestId("chat-pull-request-link-menu")).toBeNull());
     await openMenu(nearby);
@@ -694,7 +991,7 @@ describe("a chat PR link on a GitHub Enterprise host", () => {
 });
 
 describe("a focused chat PR link in ⌘K", () => {
-  it("keeps the same target while the reply around it streams in", () => {
+  it("offers nothing while the reply around it streams in, then the same link again", async () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const chat = (text: string) => (
       <QueryClientProvider client={client}>
@@ -707,18 +1004,23 @@ describe("a focused chat PR link in ⌘K", () => {
     act(() => githubLink().focus());
     const focused = focusedPullRequestLinkStore.getState().target;
     expect(focused?.url).toBe(GITHUB_PR);
-    let updates = 0;
-    const unsubscribe = focusedPullRequestLinkStore.subscribe(() => {
-      updates += 1;
+    const seen: (FocusedPullRequestLink | null)[] = [];
+    const unsubscribe = focusedPullRequestLinkStore.subscribe((focusedLink) => {
+      seen.push(focusedLink.target);
     });
     try {
       view.rerender(chat(`${MESSAGE} More text is streaming`));
       view.rerender(chat(`${MESSAGE} More text is streaming in.`));
+      // Once it settles, the link, still focused, is ⌘K's target again with no new focus event.
+      await waitFor(() => expect(focusedPullRequestLinkStore.getState().target).toEqual(focused));
     } finally {
       unsubscribe();
     }
-    expect(updates).toBe(0);
-    expect(focusedPullRequestLinkStore.getState().target).toBe(focused);
+    expect(githubLink()).toHaveFocus();
+    // While the text was still coming in, ⌘K had no actions for the link, whose URL may change,
+    // and nothing else ever took its place.
+    expect(seen).toContain(null);
+    expect(seen.every((target) => target === null || target.url === GITHUB_PR)).toBe(true);
   });
 
   const linkCommand = () =>
@@ -738,7 +1040,8 @@ describe("a focused chat PR link in ⌘K", () => {
     expect(state.attachedThrough).toEqual(["conv_1"]);
   });
 
-  it("greys the command out with the menu's reason", async () => {
+  it("greys the command out with the menu's reason for a viewer who can't remove the PR", async () => {
+    state.canChange = false;
     state.stored = [
       {
         url: GITHUB_PR,

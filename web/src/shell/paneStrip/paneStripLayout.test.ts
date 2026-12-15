@@ -8,6 +8,7 @@ import {
   paneStripShownWidth,
   STRIP_BUTTON_WIDTH,
   STRIP_GAP,
+  STRIP_ICON_WIDTH,
   STRIP_PADDING,
   type PaneStripParts,
 } from "./paneStripLayout";
@@ -45,7 +46,10 @@ describe("paneStripLayout", () => {
     "below the floor keeps only the controls, still inside the row: %s",
     (_name, parts) => {
       const floor = paneStripMinWidth(parts);
-      const controls = paneStripShownWidth({ compact: true, title: false, actions: 0 }, parts);
+      const controls = paneStripShownWidth(
+        { compact: true, title: false, actions: 0, icon: false },
+        parts,
+      );
       for (let width = 0; width < floor; width += 1) {
         const layout = paneStripLayout(width, parts);
         expect(layout.compact, `at ${width}`).toBe(true);
@@ -54,6 +58,25 @@ describe("paneStripLayout", () => {
         const shown = paneStripShownWidth(layout, parts);
         if (width >= controls) expect(shown, `at ${width}`).toBeLessThanOrEqual(width);
         else expect(shown, `at ${width}`).toBe(controls);
+      }
+    },
+  );
+
+  it.each(ROWS)(
+    "below the floor keeps the icon only while it fits beside the controls: %s",
+    (_name, parts) => {
+      const controls = paneStripShownWidth(
+        { compact: true, title: false, actions: 0, icon: false },
+        parts,
+      );
+      const withIcon = controls + STRIP_ICON_WIDTH + STRIP_GAP;
+      for (let width = 0; width < paneStripMinWidth(parts); width += 1) {
+        const layout = paneStripLayout(width, parts);
+        expect(layout.icon, `at ${width}`).toBe(width >= withIcon);
+        // Kept, the icon never pushes the controls out of the row.
+        if (layout.icon) {
+          expect(paneStripShownWidth(layout, parts), `at ${width}`).toBeLessThanOrEqual(width);
+        }
       }
     },
   );

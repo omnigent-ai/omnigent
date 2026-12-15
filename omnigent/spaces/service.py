@@ -152,10 +152,11 @@ MAX_SESSION_CHOICES = MAX_SESSION_SPACES + MAX_HIDDEN_SESSION_SPACES
 MAX_DRAFT_DESCRIPTION_BYTES = 16 * 1024
 COMMENT_STATUSES = frozenset({"draft", "addressed"})
 MAX_COMMENT_CHARS = 4000
-_KNOWN_CAPABILITIES = frozenset({"data.read", "data.write", "sessions.read"})
+_KNOWN_CAPABILITIES = frozenset({"data.read", "data.write", "sessions.read", "tickets.read"})
 # The web app answers session reads with the viewer's own session list after asking
 # them; publishing a revision that requests new ones still needs manage permission.
-_SUPPORTED_CAPABILITIES = frozenset({"data.read", "data.write", "sessions.read"})
+# Ticket reads come from the Factory project whose Home tab shows the space.
+_SUPPORTED_CAPABILITIES = frozenset({"data.read", "data.write", "sessions.read", "tickets.read"})
 _SCHEMA_KEYS = frozenset(
     {
         "$schema",
@@ -314,10 +315,10 @@ def _requested_by(value: Any) -> str | None:
 
 
 def _requested_by_viewer(value: Any, viewer: SpaceViewer) -> bool:
-    """Whether *viewer* asked for a ledger entry; one that names no requester is anyone's."""
+    """Whether *viewer* asked for a ledger entry. One that names no requester belongs to nobody."""
     requester = _requested_by(value)
     if requester is None:
-        return True
+        return False
     return viewer.wrote(requester, value.get("requester_registration"))
 
 
@@ -433,7 +434,8 @@ def _frontend_input(
         raise InvalidInput("Invalid capabilities")
     if any(not isinstance(item, str) or item not in _KNOWN_CAPABILITIES for item in capabilities):
         raise InvalidInput(
-            "Unknown capability: use data.read, data.write or sessions.read; actions need "
+            "Unknown capability: use data.read, data.write, sessions.read or tickets.read; "
+            "actions need "
             "none, only an entry in actions"
         )
     collections = body.get("collections", {})
@@ -3121,7 +3123,12 @@ class SpaceService:
             else None
         )
         if method == "data.v1.list":
-            return store.list(collection, params.get("limit", 100), params.get("cursor")).to_dict()
+            # The only list that rides a user's turn: read it through the files' batch
+            # hooks, which a store can answer together; copying, comments and the
+            # ledger keep the one-at-a-time read.
+            return store.list(
+                collection, params.get("limit", 100), params.get("cursor"), bulk=True
+            ).to_dict()
         record_id = params.get("id")
         if method == "data.v1.create" and record_id is None:
             # Stable across retries of one logical operation, unlike a fresh record ID.

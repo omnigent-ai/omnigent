@@ -364,3 +364,66 @@ def test_snapshot_reset_preserves_other_windows_and_replays(
                 ),
             )
             snapshots.refresh_snapshot(runtime, project, days=7, now=NOW)
+
+
+@pytest.mark.parametrize("state", ["present", "zero", "absent", "partial", "damaged", "replaced"])
+def test_ticket_snapshot_uses_exact_group_and_rechecks_head(
+    runtime: FactoryRuntime, project: str, monkeypatch: pytest.MonkeyPatch, state: str
+) -> None:
+    from omnigent.factory.beta import attribution_snapshot as snapshots
+
+    build_attribution(runtime, project, days=1, now=NOW)
+    head = runtime.beta.get_doc(project, snapshots.HEAD_KIND, "1")
+    assert head is not None
+    ticket = uuid.uuid4().hex
+    key = head.payload["generation"] + ":t:" + ticket
+    if state in {"present", "zero", "damaged"}:
+        runtime.beta.put_doc(
+            project,
+            snapshots.ROWS_KIND,
+            key,
+            {
+                "v": 1,
+                "micros": "unreadable"
+                if state == "damaged"
+                else 1234567
+                if state == "present"
+                else 0,
+            },
+        )
+    if state == "partial":
+        runtime.beta.put_doc(project, snapshots.HEAD_KIND, "1", {**head.payload, "partial": True})
+    get = runtime.beta.get_doc
+    reads = []
+
+    def exact(scope: str, kind: str, group: str, **kwargs: Any) -> Any:
+        reads.append((scope, kind, group))
+        if state == "replaced" and kind == snapshots.ROWS_KIND:
+            runtime.beta.put_doc(
+                project, snapshots.HEAD_KIND, "1", {**head.payload, "generation": uuid.uuid4().hex}
+            )
+        return get(scope, kind, group, **kwargs)
+
+    def no_scan(*args: Any, **kwargs: Any) -> Any:
+        pytest.fail("Ticket read must not list groups or rebuild sources")
+
+    monkeypatch.setattr(runtime.beta, "get_doc", exact)
+    monkeypatch.setattr(runtime.beta, "list_docs", no_scan)
+    monkeypatch.setattr(snapshots, "refresh_snapshot", no_scan)
+    if state == "replaced":
+        with pytest.raises(snapshots.SnapshotUnavailable, match="changed"):
+            snapshots.read_ticket_snapshot(runtime, project, ticket, days=1)
+    else:
+        result = snapshots.read_ticket_snapshot(runtime, project, ticket, days=1)
+        assert result["ticket_id"] == ticket
+        assert result["micros"] == (
+            1234567 if state == "present" else None if state in {"partial", "damaged"} else 0
+        )
+        assert result["first_day"] == head.payload["first_day"]
+        assert result["as_of"] == head.payload["as_of"]
+        assert result["partial"] == (state in {"partial", "damaged"})
+    assert reads == [
+        (project, snapshots.HEAD_KIND, "1"),
+        (project, snapshots.ROWS_KIND, key),
+        (project, snapshots.HEAD_KIND, "1"),
+    ]

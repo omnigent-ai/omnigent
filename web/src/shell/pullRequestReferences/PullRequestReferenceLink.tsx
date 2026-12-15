@@ -5,11 +5,14 @@
 
 import {
   type ComponentProps,
+  createContext,
   type MouseEvent,
   type ReactElement,
   type ReactNode,
   type RefObject,
+  useContext,
   useEffect,
+  useId,
   useRef,
   useState,
 } from "react";
@@ -49,7 +52,40 @@ export interface PullRequestReferenceLinkBehavior {
   wrapTrigger: (pullRequest: CodeHostPullRequest, trigger: ReactElement) => ReactElement;
   onClick: (pullRequest: CodeHostPullRequest, event: MouseEvent<HTMLAnchorElement>) => void;
   /** Null where it offers none, so a reference with no details either stays a plain link. */
-  cardAction: (pullRequest: CodeHostPullRequest) => ReactNode;
+  /** `linkHref` is the page the link names, such as the PR's Files, which the action keeps. */
+  cardAction: (pullRequest: CodeHostPullRequest, linkHref?: string) => ReactNode;
+  /** Where a plain click opens the PR, when that isn't the link itself; else undefined. */
+  clickDescription?: (pullRequest: CodeHostPullRequest) => string | undefined;
+}
+
+const PullRequestReferenceBehaviorContext = createContext<
+  PullRequestReferenceLinkBehavior | undefined
+>(undefined);
+
+/** Gives the PR references inside it, in Markdown drawn with these components, a behavior. */
+export const PullRequestReferenceBehaviorProvider = PullRequestReferenceBehaviorContext.Provider;
+
+/**
+ * Where a plain click opens a PR link, when that isn't the link itself: in its title beside
+ * `title`, and as its accessible description, given by the hidden `description` element.
+ */
+export function usePullRequestClickDescription(
+  behavior: PullRequestReferenceLinkBehavior | undefined,
+  pullRequest: CodeHostPullRequest,
+  title: string | undefined,
+): { title: string | undefined; describedBy: string | undefined; description: ReactNode } {
+  const id = useId();
+  const where = behavior?.clickDescription?.(pullRequest);
+  if (!where) return { title, describedBy: undefined, description: null };
+  return {
+    title: title ? `${where} · ${title}` : where,
+    describedBy: id,
+    description: (
+      <span id={id} hidden>
+        {where}
+      </span>
+    ),
+  };
 }
 
 /** The card's state, by what the read said: the PR's lifecycle, or why there's none. */
@@ -184,6 +220,7 @@ export function PullRequestReferenceLink({
   plain,
   wrapTrigger = asWritten,
   cardAction,
+  settled = true,
 }: {
   reference: PullRequestReference;
   href: string;
@@ -192,15 +229,20 @@ export function PullRequestReferenceLink({
   plain?: PlainReferenceLook;
   wrapTrigger?: (trigger: ReactElement) => ReactElement;
   cardAction?: ReactNode;
+  /**
+   * False while the reference may still change, as in a reply streaming in: it reads nothing and
+   * keeps the plain look with no card, as the same element, so focus stays once it settles.
+   */
+  settled?: boolean;
 }) {
   const scope = usePullRequestReferenceScope();
   const anchor = useRef<HTMLAnchorElement>(null);
   const near = useHasBeenNearViewport(anchor);
-  const lookup = useReferencedPullRequest(reference.target, scope, near);
+  const lookup = useReferencedPullRequest(reference.target, scope, near && settled);
   const text = children ?? reference.label;
-  const pr = lookup.pr?.state ? lookup.pr : null;
+  const pr = settled && lookup.pr?.state ? lookup.pr : null;
   // While nothing is known or offered, there's no card to open.
-  const hasCard = pr !== null || Boolean(cardAction);
+  const hasCard = settled && (pr !== null || Boolean(cardAction));
   const visual = pr ? pullRequestLifecycleVisual(pr.state!, pr.is_draft) : null;
   // A PR the read hasn't described keeps the renderer's plain look; its card still offers the action.
   const trigger = visual ? (
@@ -279,6 +321,15 @@ function WithLeadingIcon({ icon, children }: { icon: ReactNode; children: ReactN
   );
 }
 
+/**
+ * Whether the link is on screen, not in a hidden tab or panel, which a workspace tab does with
+ * `visibility: hidden`; true where that can't be told.
+ */
+function isShown(link: HTMLElement | null): boolean {
+  if (link === null || typeof link.checkVisibility !== "function") return true;
+  return link.checkVisibility({ visibilityProperty: true });
+}
+
 /** Whether an open dialog or menu that doesn't hold the link covers it. */
 function coveredByLayer(link: HTMLElement | null): boolean {
   return link !== null && isBehindOpenLayer(link);
@@ -316,6 +367,8 @@ function ReferenceHoverCard({
     // Focus in the card keeps it open, though the link it came from lost it.
     if (!next && content.current?.contains(document.activeElement)) return;
     if (next && (dismissed.current || !hasCard || coveredByLayer(anchor.current))) return;
+    // The open delay can end after a click hid the link, as when it showed the PR in a new tab.
+    if (next && !isShown(anchor.current)) return;
     setOpen(next);
   };
   // A dialog or menu opening over the link, such as the PR sheet a ⌘-click opens, closes its card.
@@ -332,6 +385,13 @@ function ReferenceHoverCard({
     });
     return () => observer.disconnect();
   }, [open, anchor]);
+  // A click on the link or the card's action may show the PR in another tab, which hides the
+  // link; its card closes with it, even with focus inside.
+  const closeOnceHidden = () => {
+    requestAnimationFrame(() => {
+      if (!isShown(anchor.current)) setOpen(false);
+    });
+  };
   const backToLink = () => {
     dismissed.current = true;
     anchor.current?.focus();
@@ -352,6 +412,7 @@ function ReferenceHoverCard({
             event.preventDefault();
             target.focus();
           }}
+          onClick={closeOnceHidden}
           onPointerEnter={() => {
             dismissed.current = false;
           }}
@@ -381,7 +442,9 @@ function ReferenceHoverCard({
           if (next !== anchor.current && !content.current?.contains(next)) setOpen(false);
         }}
       >
-        <div ref={content}>{children}</div>
+        <div ref={content} onClickCapture={closeOnceHidden}>
+          {children}
+        </div>
       </HoverCardContent>
     </HoverCard>
   );
@@ -392,6 +455,53 @@ function isAutolink(href: string, children: ReactNode): boolean {
   return typeof children === "string" && children === href;
 }
 
+/**
+ * A reference whose renderer gives it a behavior: its menu, a plain click, the card's action and
+ * where the click opens it, which both looks carry so the status arriving keeps it.
+ */
+function ReferenceWithBehavior({
+  reference,
+  href,
+  behavior,
+  linkProps,
+  children,
+}: {
+  reference: PullRequestReference;
+  href: string;
+  behavior: PullRequestReferenceLinkBehavior;
+  linkProps?: Omit<ComponentProps<"a">, "href" | "children">;
+  children?: ReactNode;
+}) {
+  // The PR as the scope recognized it, with the hosts it knows, never parsed again.
+  const pullRequest = reference.target;
+  // The hint goes beside the link's own title, else its URL, as a chat link's does.
+  const hinted = usePullRequestClickDescription(behavior, pullRequest, linkProps?.title ?? href);
+  const click = hinted.describedBy ? hinted : { ...hinted, title: linkProps?.title };
+  return (
+    <>
+      <PullRequestReferenceLink
+        reference={reference}
+        href={href}
+        linkProps={{
+          ...linkProps,
+          onClick: (event) => {
+            behavior.onClick(pullRequest, event);
+            linkProps?.onClick?.(event);
+          },
+          title: click.title,
+          "aria-describedby": click.describedBy,
+        }}
+        plain={{ title: click.title }}
+        wrapTrigger={(trigger) => behavior.wrapTrigger(pullRequest, trigger)}
+        cardAction={behavior.cardAction(pullRequest, href)}
+      >
+        {children}
+      </PullRequestReferenceLink>
+      {click.description}
+    </>
+  );
+}
+
 /** A Markdown link: a PR reference when it opens a PR on a page that reads them, else plain. */
 function PullRequestMarkdownLink({
   node: _node,
@@ -400,6 +510,7 @@ function PullRequestMarkdownLink({
   ...props
 }: ComponentProps<"a"> & { node?: unknown }) {
   const scope = usePullRequestReferenceScope();
+  const behavior = useContext(PullRequestReferenceBehaviorContext);
   const resolved = scope && href ? scope.link(href) : null;
   if (!resolved || !href) {
     return (
@@ -414,38 +525,46 @@ function PullRequestMarkdownLink({
       </a>
     );
   }
+  const written = isAutolink(href, children) ? undefined : children;
+  if (behavior) {
+    return (
+      <ReferenceWithBehavior
+        reference={resolved.reference}
+        href={href}
+        behavior={behavior}
+        linkProps={props}
+      >
+        {written}
+      </ReferenceWithBehavior>
+    );
+  }
   return (
     <PullRequestReferenceLink reference={resolved.reference} href={href} linkProps={props}>
-      {isAutolink(href, children) ? undefined : children}
+      {written}
     </PullRequestReferenceLink>
   );
 }
 
 /**
  * A `#123` written in prose: a reference in a view that reads them, else the text as written.
- * `behavior` gives it its renderer's menu, click and card.
+ * The behavior its view provides gives it the view's menu, click and card.
  */
-export function PullRequestShorthand({
-  children,
-  behavior,
-}: {
-  children?: ReactNode;
-  behavior?: PullRequestReferenceLinkBehavior;
-}): ReactNode {
+export function PullRequestShorthand({ children }: { children?: ReactNode }): ReactNode {
   const scope = usePullRequestReferenceScope();
+  const behavior = useContext(PullRequestReferenceBehaviorContext);
   const written = typeof children === "string" ? children : null;
   const resolved = scope && written ? scope.shorthand(written) : null;
   if (!resolved) return children;
-  // The PR as the scope recognized it, with the hosts it knows, never parsed again.
-  const pullRequest = resolved.reference.target;
+  const href = resolved.reference.target.url;
+  if (behavior) {
+    return (
+      <ReferenceWithBehavior reference={resolved.reference} href={href} behavior={behavior}>
+        {written}
+      </ReferenceWithBehavior>
+    );
+  }
   return (
-    <PullRequestReferenceLink
-      reference={resolved.reference}
-      href={pullRequest.url}
-      linkProps={behavior && { onClick: (event) => behavior.onClick(pullRequest, event) }}
-      wrapTrigger={behavior && ((trigger) => behavior.wrapTrigger(pullRequest, trigger))}
-      cardAction={behavior?.cardAction(pullRequest)}
-    >
+    <PullRequestReferenceLink reference={resolved.reference} href={href}>
       {written}
     </PullRequestReferenceLink>
   );

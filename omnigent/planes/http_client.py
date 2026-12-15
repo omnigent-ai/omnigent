@@ -1,30 +1,55 @@
-"""Bounded HTTP turn delivery without access to session storage."""
+"""Bounded HTTP requests between the planes without access to their storage."""
 
 import asyncio
 import logging
 import time
 from collections.abc import Callable
+from typing import Self
 from urllib.parse import quote
 
 import httpx
+from opentelemetry import metrics as otel_metrics
 from pydantic import ValidationError
 
+from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
+from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.planes.api import (
+    DELEGATED_ROLE_SESSION_PATH,
     PLANE_API_HEADER,
     PLANE_API_VERSION,
     PLANE_TOKEN_HEADER,
+    ROLE_DELEGATION_HEADER,
+    ROLE_SESSION_PATH,
     PlaneError,
+    RoleSessionAuthority,
+    RoleSessionReply,
+    RoleSessionRequest,
     SessionEventsRequest,
     SessionEventsUnsupported,
     TurnDeliveryReply,
     TurnDeliveryRequest,
+    WithdrawForwardsReply,
+    WithdrawForwardsRequest,
 )
+from omnigent.runtime.telemetry import telemetry_guarded
 
 _logger = logging.getLogger(__name__)
 
 
-class HttpTurnDelivery:
-    """Accept a turn through the private API, keeping ambiguous outcomes pending."""
+@telemetry_guarded
+def _record_kept_role_session() -> None:
+    """Count role sessions retained after a losing start."""
+    otel_metrics.get_meter("omnigent.planes").create_counter(
+        "omnigent.planes.role_sessions.kept",
+        unit="{session}",
+        description="Role sessions retained after a losing start.",
+    ).add(1)
+
+
+class _HttpPlaneClient:
+    """Share authenticated transport and cleanup for private plane requests."""
+
+    _timeout = 5.0
 
     def __init__(
         self,
@@ -39,12 +64,25 @@ class HttpTurnDelivery:
         self._client = httpx.AsyncClient(
             base_url=base_url,
             transport=transport,
-            timeout=5.0,
+            timeout=self._timeout,
             headers={PLANE_TOKEN_HEADER: token},
             trust_env=False,
         )
         self._clock = clock
         self._auth_retry_at = 0.0
+
+    async def aclose(self) -> None:
+        await self._client.aclose()
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        await self.aclose()
+
+
+class HttpTurnDelivery(_HttpPlaneClient):
+    """Accept a turn through the private API, keeping ambiguous outcomes pending."""
 
     async def deliver(self, session_id: str, request: TurnDeliveryRequest) -> bool | None:
         if self._clock() < self._auth_retry_at:
@@ -103,14 +141,248 @@ class HttpTurnDelivery:
             return None
         return None
 
-    async def aclose(self) -> None:
-        await self._client.aclose()
+    async def withdraw_forwards(
+        self, session_id: str, workspace_id: int, project_id: str, binding_id: str
+    ) -> int:
+        """Ask the session plane to drop queued forwards; ``0`` from one that predates it.
 
-    async def __aenter__(self) -> "HttpTurnDelivery":
-        return self
+        :raises RuntimeError: When the session plane refuses or can't be reached.
+        """
+        if self._clock() < self._auth_retry_at:
+            raise RuntimeError("Plane requests are paused after authentication failed")
+        request = WithdrawForwardsRequest(
+            workspace_id=workspace_id,
+            project_id=project_id,
+            session_id=session_id,
+            binding_id=binding_id,
+        )
+        async with asyncio.timeout(5):
+            response = await self._client.post(
+                "/internal/v1/turns/withdraw-forwards", json=request.model_dump()
+            )
+        if response.status_code in (401, 403):
+            self._auth_retry_at = self._clock() + 60.0
+            _logger.error("Plane authentication failed; turn delivery paused for 60 seconds")
+            raise RuntimeError("Plane authentication failed")
+        if response.status_code == 200:
+            try:
+                return WithdrawForwardsReply.model_validate(response.json()).dropped
+            except (ValueError, ValidationError) as exc:
+                raise RuntimeError("Invalid reply to withdrawing queued forwards") from exc
+        if response.status_code in (404, 405) and response.headers.get(PLANE_API_HEADER):
+            try:
+                code = PlaneError.model_validate(response.json()).code
+            except (ValueError, ValidationError):
+                code = None
+            if response.status_code == 405 or code != "gone":
+                _logger.warning("The session plane can't withdraw queued forwards; skipped")
+            return 0
+        raise RuntimeError(f"Withdrawing queued forwards was refused ({response.status_code})")
 
-    async def __aexit__(self, *_exc: object) -> None:
-        await self.aclose()
+
+class HttpRoleSessions(_HttpPlaneClient):
+    """Start a role session, preserving its join key across bounded retries."""
+
+    _timeout = 40.0
+
+    async def discard(self, session_id: str) -> None:
+        """Keep the unused session until a remote discard endpoint is available."""
+        _record_kept_role_session()
+        _logger.debug("Remote discard is unavailable; keeping role session %s", session_id)
+
+    async def _require_delegation_support(
+        self, headers: dict[str, str], *, recovering: bool
+    ) -> None:
+        response = await self._client.options(DELEGATED_ROLE_SESSION_PATH, headers=headers)
+        if response.status_code in (401, 403):
+            self._auth_retry_at = self._clock() + 60.0
+            raise OmnigentError("Plane authentication failed", code=ErrorCode.FORBIDDEN)
+        try:
+            supported = (
+                response.status_code == 200 and response.json().get("starter_authority") is True
+            )
+        except (ValueError, AttributeError):
+            supported = False
+        if not supported:
+            unsupported = bool(response.headers.get(PLANE_API_HEADER)) and (
+                response.status_code in (404, 405, 200)
+            )
+            raise OmnigentError(
+                "The session plane does not support Manager role starts",
+                code=ErrorCode.INVALID_INPUT
+                if unsupported and not recovering
+                else ErrorCode.RUNNER_UNAVAILABLE,
+            )
+
+    async def create(
+        self, request: RoleSessionRequest, *, recovering: bool = False
+    ) -> RoleSessionReply:
+        if self._clock() < self._auth_retry_at:
+            raise OmnigentError("Plane authentication failed", code=ErrorCode.FORBIDDEN)
+        if request.authority is None:
+            request = request.model_copy(update={"authority": RoleSessionAuthority.capture()})
+        slice_key = request.fields.get("host_id")
+        headers = {OMNIGENT_SLICE_KEY_HEADER: slice_key} if isinstance(slice_key, str) else {}
+        delegated = request.starter_authority is not None or (
+            request.started_by is not None and request.identity_source is None
+        )
+        path = DELEGATED_ROLE_SESSION_PATH if delegated else ROLE_SESSION_PATH
+        try:
+            async with asyncio.timeout(self._timeout):
+                for attempt in range(2):
+                    dispatched = False
+                    try:
+                        if delegated:
+                            await self._require_delegation_support(headers, recovering=recovering)
+                        # The distinct route also refuses an old receiver after the probe.
+                        dispatched = True
+                        response = await self._client.post(
+                            path,
+                            json=request.model_dump(
+                                exclude={
+                                    field
+                                    for field in (
+                                        "client_surface",
+                                        "browser_agent_tools",
+                                        "started_by",
+                                        "starter_authority",
+                                    )
+                                    if getattr(request, field) is None
+                                }
+                            ),
+                            headers=headers,
+                        )
+                    except httpx.RequestError:
+                        recovering = recovering or dispatched
+                        if attempt == 0:
+                            continue
+                        break
+                    except OmnigentError as exc:
+                        if exc.code != ErrorCode.RUNNER_UNAVAILABLE:
+                            raise
+                        if attempt == 0:
+                            continue
+                        break
+                    if (
+                        delegated
+                        and response.status_code in (404, 405)
+                        and response.headers.get(ROLE_DELEGATION_HEADER) != "1"
+                    ):
+                        # An old disabled receiver's "gone" cannot settle a prior dispatch.
+                        if recovering or not response.headers.get(PLANE_API_HEADER):
+                            break
+                        raise OmnigentError(
+                            "The session plane does not support Manager role starts",
+                            code=ErrorCode.INVALID_INPUT,
+                        )
+                    if response.status_code == 400:
+                        try:
+                            remedy = response.json()
+                        except ValueError:
+                            break
+                        if (
+                            isinstance(remedy, dict)
+                            and remedy.get("code") == ErrorCode.WRONG_REPLICA
+                            and remedy.get("slice_key_header") == OMNIGENT_SLICE_KEY_HEADER
+                            and "slice_key" in remedy
+                            and (
+                                remedy["slice_key"] is None or isinstance(remedy["slice_key"], str)
+                            )
+                        ):
+                            headers = (
+                                {OMNIGENT_SLICE_KEY_HEADER: remedy["slice_key"]}
+                                if remedy["slice_key"] is not None
+                                else {}
+                            )
+                            if attempt == 0:
+                                continue
+                            raise WrongReplicaError(
+                                "The role session's host is on another replica",
+                                host_id=str(request.fields.get("host_id", "")),
+                            )
+                        break
+                    if response.status_code == 401:
+                        try:
+                            error = PlaneError.model_validate(response.json())
+                            account_revoked = error.code == "account_revoked"
+                        except ValueError:
+                            account_revoked = False
+                        if account_revoked:
+                            raise OmnigentError(
+                                "Account authority has been revoked", code=ErrorCode.UNAUTHORIZED
+                            )
+                    if response.status_code in (401, 403):
+                        self._auth_retry_at = self._clock() + 60.0
+                        _logger.error(
+                            "Plane authentication failed; role starts paused for 60 seconds"
+                        )
+                        raise OmnigentError(
+                            "Plane authentication failed", code=ErrorCode.FORBIDDEN
+                        )
+                    if response.status_code == 200:
+                        try:
+                            reply = RoleSessionReply.model_validate(response.json())
+                        except ValueError:
+                            break
+                        return reply
+                    if response.status_code == 503 and attempt == 0:
+                        recovering = True
+                        continue
+                    if response.status_code in (404, 405) and response.headers.get(
+                        PLANE_API_HEADER
+                    ):
+                        try:
+                            unknown_route = (
+                                PlaneError.model_validate(response.json()).code == "not_found"
+                            )
+                        except ValueError:
+                            unknown_route = False
+                        if response.status_code == 405 or unknown_route:
+                            raise OmnigentError(
+                                "The session plane is too old to start role sessions",
+                                code=ErrorCode.RUNNER_UNAVAILABLE
+                                if delegated and recovering
+                                else ErrorCode.INVALID_INPUT,
+                            )
+                    if response.status_code in (404, 409, 422):
+                        major, separator, minor = response.headers.get(
+                            PLANE_API_HEADER, ""
+                        ).partition(".")
+                        if (
+                            major != PLANE_API_VERSION.partition(".")[0]
+                            or not separator
+                            or not minor.isdecimal()
+                        ):
+                            break
+                        try:
+                            refusal = PlaneError.model_validate(response.json())
+                        except ValueError:
+                            break
+                        expected = {404: "gone", 409: "conflict", 422: "invalid"}[
+                            response.status_code
+                        ]
+                        if refusal.code != expected:
+                            break
+                    code = {
+                        404: ErrorCode.NOT_FOUND,
+                        409: ErrorCode.CONFLICT,
+                        422: ErrorCode.INVALID_INPUT,
+                    }.get(response.status_code)
+                    if code is not None:
+                        try:
+                            message = PlaneError.model_validate(response.json()).message
+                        except ValueError:
+                            message = "Role session creation was refused"
+                        if code == ErrorCode.INVALID_INPUT:
+                            _logger.error("Role session settings were refused as invalid")
+                        raise OmnigentError(message, code=code)
+                    break
+        except TimeoutError:
+            pass
+        raise OmnigentError(
+            "The role session has not finished starting; retry the request",
+            code=ErrorCode.RUNNER_UNAVAILABLE,
+        )
 
 
 class HttpSessionEvents:

@@ -8,7 +8,12 @@ const fs = require("node:fs");
 const http = require("node:http");
 const os = require("node:os");
 const path = require("node:path");
-const { desktopDepsAvailable, launchDesktop, saveRecording } = require("./desktopHarness");
+const {
+  desktopBrowserWindow,
+  desktopDepsAvailable,
+  launchDesktop,
+  saveRecording,
+} = require("./desktopHarness");
 const { eventually, startDesignBackend, startMacCapture } = require("./desktopDesignPromptHarness");
 const { openSessionBrowserTab } = require("./desktopBrowserTabHarness");
 
@@ -149,6 +154,10 @@ for (const trustSource of trustSources) {
             win.focus();
             return {
               windowId: win.id,
+              webContentsId: win.webContents.id,
+              url: win.webContents.getURL(),
+              bounds: win.getBounds(),
+              visible: win.isVisible(),
               pid: process.pid,
               electron: process.versions.electron,
               appPath: app.getAppPath(),
@@ -156,6 +165,24 @@ for (const trustSource of trustSources) {
               profile: app.getPath("userData"),
             };
           });
+          try {
+            const pageWindow = await desktopBrowserWindow(window);
+            try {
+              const pageWebContentsId = await pageWindow.evaluate((win) => win.webContents.id);
+              evidence.phases.push({
+                phase: `${phase}:before-browser-tab`,
+                ...details,
+                pageWebContentsId,
+              });
+            } finally {
+              await pageWindow.dispose();
+            }
+          } catch (error) {
+            evidence.phases.push({
+              phase: `${phase}:before-browser-tab`,
+              error: error.message,
+            });
+          }
           await openSessionBrowserTab(window, backend.serverUrl, backend.sessionId);
           evidence.phases.push({ phase, ...details });
           stopCapture = await startMacCapture(electronApp, details.windowId, recordDir);

@@ -188,6 +188,16 @@ describe("DiffReviewToolbar's line counts in a narrow review", () => {
       </TooltipProvider>,
     );
     expect(screen.getByRole("button", { name: "More view options" })).toBeInTheDocument();
+    // Narrow, the filters still lead; the test file toggle and collapsing fold into the menu.
+    const bar = screen.getByRole("toolbar", { name: "Diff review" });
+    expect([...bar.children].slice(0, 3)).toEqual([
+      screen.getByRole("button", { name: "Filter changed files" }),
+      bar.querySelector('[data-slot="separator"]'),
+      screen.getByTestId("diff-review-file-count"),
+    ]);
+    // After the divider the count needs no inset of its own.
+    expect(screen.getByTestId("diff-review-file-count")).not.toHaveClass("pl-1");
+    expect(screen.queryByRole("button", { name: "Skip test files" })).toBeNull();
     await user.click(screen.getByTestId("diff-review-line-counts"));
     expect(setLanguagesOpen).toHaveBeenCalledWith(true);
   });

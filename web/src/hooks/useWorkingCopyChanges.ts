@@ -93,9 +93,11 @@ export function useWorkingCopyChanges(
   const { session } = useSession(sessionId);
   const permitted = canBrowseWorkspaceFiles(session);
   const allowed = enabled && permitted;
-  // The runner lists only the workspace; a repository folder's changes come from the host.
-  const { repository } = owner;
-  const head = useWorkspaceChangedFiles(sessionId, { enabled: allowed && !repository });
+  // The runner lists only the workspace; a repository folder's changes come from the host, as
+  // do the workspace's where the host lists them from snapshot commits, without walking it.
+  const snapshot = useOwnerSnapshot(owner, sessionId);
+  const hostListsHead = snapshot.hostListsHead;
+  const head = useWorkspaceChangedFiles(sessionId, { enabled: allowed && !hostListsHead });
   const serveable = useWorkspaceServeable(sessionId);
   const environment = useWorkspaceEnvironment(sessionId, { enabled: allowed });
   const sessionHostId = useSessionHostId(sessionId);
@@ -126,10 +128,9 @@ export function useWorkingCopyChanges(
     if (current) owner.update(current.sessionId, current.token, consumer);
   }, [owner, consumer]);
 
-  const snapshot = useOwnerSnapshot(owner, sessionId);
   const multipleRepositories = useMemo(
-    () => (!repository && head.data?.data.some((file) => !!file.repository_root)) || false,
-    [repository, head.data],
+    () => (!hostListsHead && head.data?.data.some((file) => !!file.repository_root)) || false,
+    [hostListsHead, head.data],
   );
   const comparison = useMemo((): EffectiveComparison => {
     const effective = effectiveComparison({
@@ -142,14 +143,14 @@ export function useWorkingCopyChanges(
       headOverride: snapshot.headOverride,
       custom: snapshot.custom,
       revisionSupport: snapshot.revisionSupport,
-      lastCommitSpec: repository ? LAST_COMMIT_SPEC : null,
+      lastCommitSpec: hostListsHead ? LAST_COMMIT_SPEC : null,
     });
     // The workspace can't be reached for now: the comparison stays on screen until it's back.
     if (effective.base === "branch-point" && !effective.status && allowed && !readable) {
       return { ...effective, status: { kind: "reconnecting", message: RECONNECTING } };
     }
     return effective;
-  }, [intent, snapshot, multipleRepositories, allowed, readable, repository]);
+  }, [intent, snapshot, multipleRepositories, allowed, readable, hostListsHead]);
   const listing = hostListing(comparison);
   const hostData = useMemo<WorkspaceChangedFilesResult | undefined>(
     () => (listing ? { available: true, data: listing.entries } : undefined),
@@ -159,9 +160,9 @@ export function useWorkingCopyChanges(
   const { refetch: refetchHead } = head;
   const refetch = useCallback(() => {
     if (sessionId) owner.invalidate(sessionId);
-    // A repository folder's changes are all the host's, so the runner isn't asked.
-    return repository ? Promise.resolve() : refetchHead();
-  }, [owner, sessionId, refetchHead, repository]);
+    // Changes the host lists are all the host's, so the runner isn't asked.
+    return hostListsHead ? Promise.resolve() : refetchHead();
+  }, [owner, sessionId, refetchHead, hostListsHead]);
   const shared = {
     comparison,
     support: snapshot.support,

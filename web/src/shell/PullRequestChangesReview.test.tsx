@@ -379,7 +379,7 @@ describe("PullRequestChangesReview", () => {
     expect(source().expandContext).toEqual({ load: loadDiffFiles, lineCount: 10 });
   });
 
-  it("puts unresolved navigation and find in the review's toolbar", () => {
+  it("puts unresolved navigation in the review's toolbar, and leaves find to ⌘F", () => {
     const onNavigateUnresolved = vi.fn();
     renderReview({
       unresolvedCount: 2,
@@ -393,11 +393,8 @@ describe("PullRequestChangesReview", () => {
     fireEvent.click(screen.getByRole("button", { name: "Next unresolved conversation" }));
     fireEvent.click(screen.getByRole("button", { name: "Previous unresolved conversation" }));
     expect(onNavigateUnresolved.mock.calls).toEqual([[1], [-1]]);
-    expect(review.props!.findOpen).toBe(false);
-    fireEvent.click(screen.getByRole("button", { name: "Find in changes" }));
-    expect(review.props!.findOpen).toBe(true);
-    act(() => review.props!.onFindClose());
-    expect(review.props!.findOpen).toBe(false);
+    // As in a session's diff review, find has no toolbar button; ⌘F opens it.
+    expect(screen.queryByRole("button", { name: "Find in changes" })).toBeNull();
   });
 
   it("opens find from the platform's find chord while the reader works in the review", () => {
@@ -604,6 +601,12 @@ describe("PullRequestChangesReview", () => {
       "noopener,noreferrer",
     );
     open.mockRestore();
+  });
+
+  it("marks files viewed without the review's own filter rows, so ⌘K offers Viewed files alone", () => {
+    renderReview();
+    expect(review.props!.viewedMarks).not.toBe(false);
+    expect(review.props!.presentation?.filterCommands).toBeFalsy();
   });
 
   it("offers the review's commands only while the panel is showing", () => {

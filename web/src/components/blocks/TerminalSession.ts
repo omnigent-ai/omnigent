@@ -12,10 +12,12 @@
 //     text frames for JSON control messages (currently only resize).
 
 import { FitAddon } from "@xterm/addon-fit";
+import { type ISearchOptions, SearchAddon } from "@xterm/addon-search";
 import { WebglAddon } from "@xterm/addon-webgl";
 import { type FontWeight, type IBufferCell, type ITheme, Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 import { withBasePath } from "@/lib/basePath";
+import { isMacPlatform } from "@/lib/hotkeys";
 import type { DraftTerminal, TerminalScreen } from "@/lib/claudeTerminalDraft";
 import { type CodeFont, codeFontFamilyForEditor, readCodeFont } from "@/lib/codeFontPreferences";
 import { parseHttpUrl } from "@/lib/openLinkInApp";
@@ -24,6 +26,7 @@ import { splitWorkspaceFileCitation } from "@/components/ai-elements/streamdown-
 import { resolveChatFilePath } from "@/hooks/useWorkspaceChangedFiles";
 import { CodexTerminalPalette, codexTerminalTheme } from "./CodexTerminalPalette";
 import { TerminalLinkProvider } from "./TerminalLinkProvider";
+import { TERMINAL_FIND_LIMIT, type TerminalFindResults } from "./terminalFind";
 import { parseTmuxRepliesMessage, suppressRepliesTmuxSends } from "./TerminalQueryReplies";
 
 const TERMINAL_BOLD_WEIGHT_OFFSET = 300;
@@ -259,10 +262,14 @@ export const CMD_BACKSPACE_LINE_KILL = "\x15"; // Ctrl-U: kill to line start
 export const CMD_LEFT_LINE_START = "\x01"; // Ctrl-A: cursor to line start
 export const CMD_RIGHT_LINE_END = "\x05"; // Ctrl-E: cursor to line end
 
+/** Readline's word moves, which macOS terminals send for Option+Left and Option+Right. */
+export const OPTION_LEFT_WORD_BACK = "\x1bb"; // ESC b: back a word
+export const OPTION_RIGHT_WORD_FORWARD = "\x1bf"; // ESC f: forward a word
+
 /**
  * Return the terminal bytes to send for a browser key event.
  *
- * Two key families need synthesized bytes because neither xterm.js nor the
+ * These key families need synthesized bytes because neither xterm.js nor the
  * browser produces them:
  *
  * - **Shift+Enter** — xterm does not emit Kitty Keyboard Protocol sequences
@@ -270,19 +277,25 @@ export const CMD_RIGHT_LINE_END = "\x05"; // Ctrl-E: cursor to line end
  *   mirroring native terminals that support CSI-u while keeping plain Enter
  *   and modified Enter variants on xterm's default path.
  * - **macOS Cmd+Backspace / Cmd+Left / Cmd+Right** — the standard
- *   readline-style line shortcuts. The Option (Alt) equivalents work because
- *   xterm encodes Alt-modified keys as ESC-prefixed sequences that
- *   readline/zsh read as word operations; Cmd (metaKey) combos get no
- *   encoding at all — the browser eats them and nothing reaches the PTY.
- *   Each maps to the Ctrl control character a native terminal sends. Only
- *   bare Cmd combos are mapped: Cmd+C/V/K/R and friends keep their
- *   browser/xterm meaning (copy/paste/clear/reload).
+ *   readline-style line shortcuts. Cmd (metaKey) combos get no encoding at
+ *   all — the browser eats them and nothing reaches the PTY. Each maps to the
+ *   Ctrl control character a native terminal sends. Only bare Cmd combos are
+ *   mapped: Cmd+C/V/K/R and friends keep their browser/xterm meaning
+ *   (copy/paste/clear/reload).
+ * - **macOS Option+Left / Option+Right** — word moves. xterm.js sends the
+ *   modified cursor keys (ESC [1;3D / ESC [1;3C), which a default zsh or bash
+ *   prompt doesn't bind; Ghostty and iTerm send ESC b / ESC f on macOS, which
+ *   readline reads as back and forward a word. Other platforms keep xterm's.
  *
  * :param event: Browser keyboard event from xterm's custom key handler.
+ * :param mac: Whether this is macOS, where Option+Left/Right move a word.
  * :returns: Bytes to send instead of xterm's default handling, or ``null``
  *     to let xterm handle the event normally.
  */
-export function terminalKeyEventPayload(event: KeyboardEvent): string | null {
+export function terminalKeyEventPayload(
+  event: KeyboardEvent,
+  mac: boolean = isMacPlatform(),
+): string | null {
   // An in-flight IME composition owns the keyboard: xterm consults this
   // handler BEFORE its CompositionHelper, so claiming a key mid-conversion
   // would drop the composed text. Return null so xterm runs composition
@@ -303,6 +316,10 @@ export function terminalKeyEventPayload(event: KeyboardEvent): string | null {
     if (event.key === "Backspace") return CMD_BACKSPACE_LINE_KILL;
     if (event.key === "ArrowLeft") return CMD_LEFT_LINE_START;
     if (event.key === "ArrowRight") return CMD_RIGHT_LINE_END;
+  }
+  if (mac && event.altKey && !event.metaKey && !event.ctrlKey && !event.shiftKey) {
+    if (event.key === "ArrowLeft") return OPTION_LEFT_WORD_BACK;
+    if (event.key === "ArrowRight") return OPTION_RIGHT_WORD_FORWARD;
   }
   return null;
 }
@@ -662,6 +679,8 @@ export class TerminalSession implements DraftTerminal {
   private readonly container: HTMLElement;
   private readonly term: Terminal;
   private readonly fit: FitAddon;
+  /** Finds text in the scrollback and highlights the matches. */
+  private readonly search: SearchAddon;
   /** WebGL renderer addon, or ``null`` when WebGL is unavailable. */
   private readonly webgl: WebglAddon | null;
   private readonly ws: WebSocket;
@@ -771,6 +790,8 @@ export class TerminalSession implements DraftTerminal {
     this.osc52Dispose = this.term.parser.registerOscHandler(52, () => true);
     this.fit = new FitAddon();
     this.term.loadAddon(this.fit);
+    this.search = new SearchAddon({ highlightLimit: TERMINAL_FIND_LIMIT });
+    this.term.loadAddon(this.search);
     // Turn bare URLs in terminal output into clickable links; xterm alone
     // renders them as plain text.
     this.term.registerLinkProvider(new TerminalLinkProvider(this.term, activateLink));
@@ -1026,6 +1047,31 @@ export class TerminalSession implements DraftTerminal {
    */
   focus(): void {
     this.term.focus();
+  }
+
+  /**
+   * Select the next or previous match of `query` in the scrollback, highlighting every match.
+   * A changed query keeps the selected match while it still matches; the first search starts
+   * from the newest output. Output that arrives later updates the matches.
+   */
+  find(query: string, options: ISearchOptions, direction: "next" | "previous"): void {
+    if (this.disposed) return;
+    if (direction === "next") this.search.findNext(query, options);
+    else this.search.findPrevious(query, options);
+  }
+
+  /** Remove find's highlights; the selected match stays selected. */
+  clearFind(): void {
+    if (this.disposed) return;
+    this.search.clearDecorations();
+  }
+
+  /** Call `listener` with the selected match and the match count after each search. */
+  onFindResults(listener: (results: TerminalFindResults) => void): () => void {
+    const subscription = this.search.onDidChangeResults(({ resultIndex, resultCount }) =>
+      listener({ index: resultIndex, count: resultCount }),
+    );
+    return () => subscription.dispose();
   }
 
   /** The visible rows, and the same rows with faint (dim) text such as TUI hints blanked out. */

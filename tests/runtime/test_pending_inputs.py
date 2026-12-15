@@ -402,6 +402,24 @@ def test_resolve_removes_entry_idempotently() -> None:
     assert pending_inputs.resolve("conv_a", drop) is None
     assert [e["pending_id"] for e in pending_inputs.snapshot_for("conv_a")] == [keep]
 
+    # A late duplicate acknowledgement must not remove a newer attempt at the same stable id.
+    original = pending_inputs.record("conv_a", [_text_block("retry")], stable_id="a" * 32)
+    attempt = str(
+        pending_inputs.delivery_attributes_for("conv_a", original)["delivery_attempt_id"]
+    )
+    assert pending_inputs.resolve("conv_a", original) is not None
+    replacement = pending_inputs.record("conv_a", [_text_block("retry")], stable_id="a" * 32)
+    assert replacement == original
+    before = pending_inputs.snapshot_for("conv_a")
+    assert pending_inputs.resolve("conv_a", original, delivery_attempt_id=attempt) is None
+    assert pending_inputs.snapshot_for("conv_a") == before
+    current = str(
+        pending_inputs.delivery_attributes_for("conv_a", replacement)["delivery_attempt_id"]
+    )
+    assert current != attempt
+    assert pending_inputs.resolve("conv_a", replacement, delivery_attempt_id=current) is not None
+    assert [e["pending_id"] for e in pending_inputs.snapshot_for("conv_a")] == [keep]
+
 
 def test_entries_are_scoped_per_conversation() -> None:
     """
@@ -509,6 +527,27 @@ def test_stale_entries_evicted_after_ttl(monkeypatch: pytest.MonkeyPatch) -> Non
     # Past the TTL: the lazy sweep on the next access evicts the ghost.
     clock["t"] = 1000.0 + pending_inputs._TTL_S + 0.1
     assert pending_inputs.snapshot_for("conv_a") == []
+
+
+def test_runner_hold_reports_renew_only_the_held_entrys_lease(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = [1000.0]
+    monkeypatch.setattr(pending_inputs, "_now", lambda: clock[0])
+    stable_id = "a" * 32
+    held = pending_inputs.record("conv", [_text_block("held")], stable_id=stable_id)
+    pending_inputs.record("conv", [_text_block("idle")])
+    assert pending_inputs.seconds_since_delivery_held("conv", held) is None
+
+    clock[0] += pending_inputs._TTL_S - 1
+    assert pending_inputs.mark_delivery_held("conv", stable_id) == held
+    clock[0] += 2
+    assert [entry["pending_id"] for entry in pending_inputs.snapshot_for("conv")] == [held]
+    assert pending_inputs.seconds_since_delivery_held("conv", held) == 2
+
+    clock[0] += pending_inputs._TTL_S
+    assert pending_inputs.snapshot_for("conv") == []
+    assert pending_inputs.mark_delivery_held("conv", stable_id) is None
 
 
 @pytest.mark.parametrize(

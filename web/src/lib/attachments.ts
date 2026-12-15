@@ -191,9 +191,23 @@ export function attachmentAccept(policy?: FilesystemAttachmentsInfo | null): str
 
 /** File-picker filter for Factory uploads, which accept only inline-readable types. */
 export function factoryFileAccept(): string {
-  return ["image/*", "application/pdf", "text/*", "application/json", ...TEXT_CODE_EXTENSIONS].join(
-    ",",
-  );
+  return [
+    "image/*",
+    "video/mp4",
+    "video/webm",
+    "video/quicktime",
+    "video/ogg",
+    "video/x-m4v",
+    ".mp4",
+    ".webm",
+    ".mov",
+    ".ogv",
+    ".m4v",
+    "application/pdf",
+    "text/*",
+    "application/json",
+    ...TEXT_CODE_EXTENSIONS,
+  ].join(",");
 }
 
 function extensionOf(filename: string): string {

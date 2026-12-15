@@ -376,7 +376,9 @@ async def test_tool_call_deny_with_default_policy(
     assert resp.status_code == 200
     body = resp.json()
     assert body["result"] == "POLICY_ACTION_DENY"
-    assert body["reason"] == "Bash is blocked by admin policy."
+    assert (
+        body["reason"] == "Denied by policy 'admin__deny_bash': Bash is blocked by admin policy."
+    )
 
     # Read → ALLOW (the policy only denies Bash).
     resp2 = await client.post(
@@ -472,7 +474,10 @@ async def test_tool_result_deny_with_default_policy(
     assert resp.status_code == 200
     body = resp.json()
     assert body["result"] == "POLICY_ACTION_DENY"
-    assert body["reason"] == "Output contains sensitive data."
+    assert (
+        body["reason"]
+        == "Denied by policy 'admin__deny_sensitive_output': Output contains sensitive data."
+    )
 
     # Clean tool result → ALLOW.
     resp2 = await client.post(
@@ -481,6 +486,82 @@ async def test_tool_result_deny_with_default_policy(
     )
     assert resp2.status_code == 200
     assert resp2.json()["result"] == "POLICY_ACTION_ALLOW"
+
+
+async def test_cost_gate_judges_each_sub_agent_flush_once_it_returns(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    The cost gate sees a sub-agent's spend as soon as its usage post returns.
+
+    A sub-agent's back-to-back posts move its tree's cost. The root's next
+    tool call is judged on the latest one, even while the tree's badges are
+    still catching up, and the root's badge then settles on the same total.
+    """
+    from tests._helpers.polling import poll_until_async
+    from tests.budgets import budget
+
+    published: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions.session_stream.publish",
+        lambda session_id, event: published.append(event),
+    )
+    agent = await create_test_agent(
+        client,
+        guardrails={
+            "policies": {
+                "session_cost_guard": {
+                    "type": "function",
+                    "function": {
+                        "path": "omnigent.policies.builtins.cost.cost_budget",
+                        "arguments": {"max_cost_usd": 1.0},
+                    },
+                }
+            }
+        },
+    )
+    root_id = await _create_session(client, agent["id"])
+    store = SqlAlchemyConversationStore(db_uri)
+    child = store.create_conversation(
+        kind="sub_agent",
+        title="worker",
+        parent_conversation_id=root_id,
+        agent_id=agent["id"],
+    )
+
+    async def flush(cost: float) -> None:
+        resp = await client.post(
+            f"/v1/sessions/{child.id}/events",
+            json={"type": "external_session_usage", "data": {"cumulative_cost_usd": cost}},
+        )
+        assert resp.status_code == 202, resp.text
+
+    async def root_verdict() -> str:
+        resp = await client.post(
+            f"/v1/sessions/{root_id}/policies/evaluate",
+            json=_tool_call_request("Bash"),
+        )
+        assert resp.status_code == 200, resp.text
+        return resp.json()["result"]
+
+    def root_badge() -> float | None:
+        costs = [
+            event["total_cost_usd"]
+            for event in published
+            if event.get("type") == "session.usage"
+            and event.get("conversation_id") == root_id
+            and "total_cost_usd" in event
+        ]
+        return costs[-1] if costs else None
+
+    await flush(0.25)
+    await flush(0.5)
+    assert await root_verdict() == "POLICY_ACTION_ALLOW"
+    await flush(3.0)
+    assert await root_verdict() == "POLICY_ACTION_DENY"
+    await poll_until_async(lambda: root_badge() == 3.0, timeout_s=budget(10))
 
 
 async def test_missing_session_returns_404(
@@ -612,7 +693,7 @@ async def test_evaluate_endpoint_passes_actor_to_policy(
     assert resp.status_code == 200
     body = resp.json()
     assert body["result"] == "POLICY_ACTION_DENY"
-    assert body["reason"] == "Blocked user"
+    assert body["reason"] == "Denied by policy 'admin__deny_blocked_actor': Blocked user"
 
 
 async def test_evaluate_server_stashed_turn_actor_overrides_request_user_id(
@@ -669,7 +750,7 @@ async def test_evaluate_server_stashed_turn_actor_overrides_request_user_id(
     assert body["result"] == "POLICY_ACTION_DENY", (
         "persisted turn actor label should override the request user_id"
     )
-    assert body["reason"] == "Blocked user"
+    assert body["reason"] == "Denied by policy 'admin__deny_blocked_actor': Blocked user"
 
 
 async def test_evaluate_body_actor_field_is_ignored(
@@ -754,7 +835,7 @@ async def test_evaluate_falls_back_to_request_user_id_when_no_turn_actor(
     assert resp.status_code == 200
     body = resp.json()
     assert body["result"] == "POLICY_ACTION_DENY"
-    assert body["reason"] == "Blocked user"
+    assert body["reason"] == "Denied by policy 'admin__deny_blocked_actor': Blocked user"
 
 
 # ── Native ASK gate (URL-based elicitation) ──────────────────
@@ -1654,7 +1735,9 @@ async def _seed_authenticated_session(auth_client: httpx.AsyncClient, db_uri: st
 # Measured (both dialects) for the seed below: one owner grant, one agent
 # declaring one tool_call policy, one conversation, no declared labels, no
 # children. Composition: the handler's conversation load 3, session-policy
-# lookup, agent row, spawn-tree scan 3.
+# lookup, agent row, spawn-tree read 4: the walk of the tree's ids and usage,
+# then full rows for the session and its root as one bulk triplet, at any tree
+# size within a page. (It was a 3-statement listing that hydrated every member.)
 #
 # ACL resolution used to add 3 more (users + the user and public grants). The
 # warm-up request below now also warms the permission store's resolve_access
@@ -1667,7 +1750,7 @@ async def _seed_authenticated_session(auth_client: httpx.AsyncClient, db_uri: st
 # ``conversation=`` argument makes the builder re-read the conversation and
 # pushes this up, which no behavioural assertion can see because both
 # variants return the same verdict.
-_EVALUATE_ROUTE_SQL_BUDGET = 8
+_EVALUATE_ROUTE_SQL_BUDGET = 9
 
 
 @pytest.mark.asyncio

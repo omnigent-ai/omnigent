@@ -113,6 +113,7 @@ import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { iconForAgent } from "@/components/agentIcon";
 import claudeCodeLogo from "@/assets/claude-code-logo.svg";
+import genieCodeLogo from "@/assets/genie-code-logo.svg";
 import { showToast } from "@/components/ui/toast";
 import {
   CLAUDE_NATIVE_EFFORTS,
@@ -271,7 +272,13 @@ import {
   writeLastSandboxRepos,
 } from "@/lib/repoPreferences";
 import { readLastSandboxProfile, writeLastSandboxProfile } from "@/lib/sandboxProfilePreferences";
-import { readHarnessOptions, writeHarnessOption, type HarnessOptions } from "@/lib/modePreferences";
+import {
+  readHarnessOptions,
+  readSmartRoutingApproval,
+  writeHarnessOption,
+  writeSmartRoutingApproval,
+  type HarnessOptions,
+} from "@/lib/modePreferences";
 import {
   getNewChatPickerCacheKey,
   readNewChatPermissionCache,
@@ -304,6 +311,7 @@ import {
   type SmartRoutingUnavailableCause,
 } from "@/lib/smartRoutingAvailability";
 import {
+  isBuiltInGenie,
   partitionAgentsByKind,
   partitionPickerEntries,
   selectableSessionAgents,
@@ -337,10 +345,14 @@ import {
   CURSOR_NATIVE_EXEC_MODES,
   DEVIN_NATIVE_DEFAULT_PERMISSION_MODE,
   DEVIN_NATIVE_PERMISSION_MODES,
+  SMART_ROUTING_APPROVAL_OPTIONS,
+  SMART_ROUTING_MANUAL,
+  type SmartRoutingApproval,
 } from "@/lib/nativeHarnessModes";
 import { CODEX_NATIVE_COLLABORATION_MODE_LABEL_KEY } from "@/lib/codexPlanMode";
 import {
   fetchHostsNow,
+  useHostFileMentions,
   useHostModelOptions,
   useHosts,
   withoutSandboxHosts,
@@ -423,7 +435,9 @@ import {
 import {
   composerInlineMentions,
   expandMentionTokens,
+  hostAllowsAcpFileMentions,
   presentMentions,
+  readTaggedMentions,
   type TaggedMentions,
   withSessionMentionHint,
   detectMentionAt,
@@ -448,7 +462,13 @@ import { useComposerPresentation, type ComposerAppPage } from "./composerPresent
 import { panelAllowsHost, panelDestinations } from "./floatingComposer/panelDestinations";
 import { buildAgentBundle, type AgentBundleInput } from "@/lib/agentBundle";
 import { installAgentBundle } from "@/lib/agentsApi";
-import { createBundledSession, getSessionSlim, launchRunner } from "@/lib/sessionsApi";
+import {
+  createBundledSession,
+  getSessionSlim,
+  launchRunner,
+  parseRetryAfterMs,
+} from "@/lib/sessionsApi";
+import { createWithRateLimitRetries, rateLimitedCreateMessage } from "./rateLimitedCreate";
 import { promoteSessionDraft, recoverFailedSessionDraft } from "@/lib/sessionDrafts";
 import {
   NEW_SESSION_HANDOFF_PARAM,
@@ -868,6 +888,10 @@ export function sessionsSharingDirectory(
  *   when the body isn't a recognizable error shape.
  */
 export async function describeCreateError(res: Response): Promise<string> {
+  // A refusal by the rate limiter, from its status and Retry-After alone.
+  if (res.status === 429) {
+    return rateLimitedCreateMessage(parseRetryAfterMs(res.headers?.get("Retry-After") ?? null));
+  }
   try {
     const body: unknown = await res.json();
     if (body && typeof body === "object") {
@@ -1129,6 +1153,7 @@ const COMPOSER_HARNESS_ICONS: Record<
   string,
   { src: string; invertInDark: boolean; className?: string }
 > = {
+  genie: { src: genieCodeLogo, invertInDark: false },
   claude: {
     src: claudeCodeLogo,
     invertInDark: false,
@@ -1170,7 +1195,9 @@ export function ComposerAgentIcon({
     );
   }
   const nativeAgent = nativeCodingAgentForAvailableAgent(agent);
-  const product = nativeAgent ? COMPOSER_HARNESS_ICONS[nativeAgent.iconKind] : undefined;
+  // Only the built-in Genie draws in color, as custom agents on Claude or Codex stay mono.
+  const iconKind = isBuiltInGenie(agent) ? "genie" : nativeAgent?.iconKind;
+  const product = iconKind ? COMPOSER_HARNESS_ICONS[iconKind] : undefined;
   const FallbackIcon = iconForAgent(agent);
   return product ? (
     <img
@@ -1201,9 +1228,16 @@ type ModelCatalogAvailability = "available" | "unavailable" | "unknown";
 // list from whatever is launchable rather than showing an empty group.
 const PRIMARY_HARNESS_ORDER: readonly string[] = ["claude", "cursor", "codex"];
 // Preferred order within the "Other..." submenu.
-const SECONDARY_HARNESS_ORDER: readonly string[] = ["opencode", "pi"];
+const SECONDARY_HARNESS_ORDER: readonly string[] = ["opencode", "pi", "genie"];
 // How many rows the backfill promotes — matches the inline list's usual size.
 const INLINE_HARNESS_FALLBACK = PRIMARY_HARNESS_ORDER.length;
+
+// The key a harness row is ordered by. The built-in Genie isn't a native coding agent.
+function harnessOrderKey(agent: AvailableAgent): string {
+  return isBuiltInGenie(agent)
+    ? "genie"
+    : (nativeCodingAgentForAvailableAgent(agent)?.iconKind ?? "");
+}
 
 function agentHasAdvancedSettings(
   agent: AvailableAgent | undefined,
@@ -1640,8 +1674,8 @@ export function AgentHarnessPicker({
         continue;
       }
       if (unavailable) unavailableIds.add(agent.id);
-      const key = nativeCodingAgentForAvailableAgent(agent)?.iconKind ?? "";
-      const primary = PRIMARY_HARNESS_ORDER.includes(key) || agent.id === promotedHarnessId;
+      const primary =
+        PRIMARY_HARNESS_ORDER.includes(harnessOrderKey(agent)) || agent.id === promotedHarnessId;
       // Unavailable primaries demote to "Other..." — the main list stays
       // launch-ready; the selected harness always keeps its slot.
       if (primary && (selected || !unavailable)) {
@@ -1649,7 +1683,7 @@ export function AgentHarnessPicker({
       } else more.push(agent);
     }
     const rank = (agent: AvailableAgent, order: readonly string[]) => {
-      const index = order.indexOf(nativeCodingAgentForAvailableAgent(agent)?.iconKind ?? "");
+      const index = order.indexOf(harnessOrderKey(agent));
       return index < 0 ? order.length : index;
     };
     ready.sort(
@@ -2139,8 +2173,8 @@ export function AgentHarnessPicker({
   );
 }
 
-// Drafts survive navigation within this page load, with one slot per source.
-// Successful creation clears only its slot; a page refresh starts clean.
+// Drafts survive navigation within this page load, with one slot per source; a
+// refresh keeps only the text and its tags. Successful creation clears only its slot.
 export interface LandingDraft {
   /** Parked at prompt-link consumption: the composer keeps it in step with edits. */
   fromLink?: boolean;
@@ -2191,6 +2225,10 @@ export interface LandingDraftState {
   draft: LandingDraft | null;
   revision: number;
   nestedProvisional?: ReturnType<typeof newTempConversation>;
+  /** The composer whose text the stored draft holds; a failed create stores only into its own. */
+  storedBy?: symbol;
+  /** Who a prompt kept before the viewer was known belongs to; nobody else stores its text. */
+  keptPromptOwner?: string;
 }
 
 function writeLandingDraft(state: LandingDraftState, draft: LandingDraft | null): void {
@@ -2204,6 +2242,7 @@ function writeLandingDraft(state: LandingDraftState, draft: LandingDraft | null)
 export function resetLandingDraft(): void {
   landingDrafts.clear();
   submittedKeptPromptIds.clear();
+  waitingDraftStores.clear();
 }
 
 // An embedding host can remount or reload the page right after the composer
@@ -2270,7 +2309,9 @@ function parseKeptLinkedPrompt(raw: string | null): (KeptLinkedPrompt & { user?:
     : null;
 }
 
-function readKeptLinkedPrompt(siblingSourceId: string | null): KeptLinkedPrompt | null {
+function readKeptLinkedPrompt(
+  siblingSourceId: string | null,
+): (KeptLinkedPrompt & { user?: unknown }) | null {
   const key = linkedPromptStorageKey(siblingSourceId);
   if (key === null) return null;
   try {
@@ -2284,8 +2325,7 @@ function readKeptLinkedPrompt(siblingSourceId: string | null): KeptLinkedPrompt 
       Date.now() - kept.at < LINKED_PROMPT_TTL_MS &&
       !(viewer !== null && typeof kept.user === "string" && kept.user !== viewer)
     ) {
-      if (submittedKeptPromptIds.has(kept.id)) return null;
-      return { id: kept.id, text: kept.text, at: kept.at };
+      return submittedKeptPromptIds.has(kept.id) ? null : kept;
     }
     sessionStorage.removeItem(key);
   } catch {
@@ -2310,6 +2350,89 @@ function forgetKeptLinkedPrompt(
   } catch {
     // Nothing was kept.
   }
+}
+
+type StoredLandingDraft = Pick<LandingDraft, "message" | "mentions">;
+
+// Scoped to the server, viewer and composer; nothing is stored or read until the viewer is known.
+function landingDraftStorageKey(
+  siblingSourceId: string | null,
+  viewer: string | null,
+): string | null {
+  const server = getOmnigentServerIdentity();
+  return server === null || viewer === null
+    ? null
+    : `omnigent:new-session-draft:${JSON.stringify([server, viewer, siblingSourceId])}`;
+}
+
+// A write made before the viewer is known applies once identity resolves; a later one replaces it.
+const waitingDraftStores = new Map<string | null, StoredLandingDraft | null>();
+
+/** Keep unsent text and its tags for a reload, which never parks the draft; `null` forgets them. */
+function storeLandingDraft(
+  siblingSourceId: string | null,
+  viewer: string | null,
+  draft: StoredLandingDraft | null,
+): void {
+  if (viewer === null) {
+    if (!waitingDraftStores.has(siblingSourceId)) {
+      void resolveIdentity().then((resolved) => {
+        if (!waitingDraftStores.has(siblingSourceId)) return;
+        const waiting = waitingDraftStores.get(siblingSourceId) ?? null;
+        waitingDraftStores.delete(siblingSourceId);
+        if (resolved !== null) storeLandingDraft(siblingSourceId, resolved, waiting);
+      });
+    }
+    waitingDraftStores.set(siblingSourceId, draft);
+    return;
+  }
+  waitingDraftStores.delete(siblingSourceId);
+  const owner = landingDrafts.get(siblingSourceId)?.keptPromptOwner;
+  const key = landingDraftStorageKey(siblingSourceId, viewer);
+  if (key === null || (draft !== null && owner !== undefined && owner !== viewer)) return;
+  try {
+    if (draft === null || draft.message.trim() === "") {
+      sessionStorage.removeItem(key);
+      return;
+    }
+    const mentions = readTaggedMentions(draft.mentions);
+    sessionStorage.setItem(key, JSON.stringify({ message: draft.message, mentions }));
+  } catch {
+    // An older draft must not outlive the text that failed to store.
+    try {
+      sessionStorage.removeItem(key);
+    } catch {
+      // Storage is unusable; only the reload case is lost.
+    }
+  }
+}
+
+function readStoredLandingDraft(
+  siblingSourceId: string | null,
+  viewer: string | null,
+): StoredLandingDraft | null {
+  const key = landingDraftStorageKey(siblingSourceId, viewer);
+  if (key === null) return null;
+  try {
+    const raw = sessionStorage.getItem(key);
+    if (raw === null) return null;
+    const stored: unknown = JSON.parse(raw);
+    if (
+      typeof stored === "object" &&
+      stored !== null &&
+      "message" in stored &&
+      typeof stored.message === "string"
+    ) {
+      return {
+        message: stored.message,
+        mentions: readTaggedMentions("mentions" in stored ? stored.mentions : undefined),
+      };
+    }
+    sessionStorage.removeItem(key);
+  } catch {
+    // Unreadable storage means there is nothing to restore.
+  }
+  return null;
 }
 
 function NewChatWorkspaceControls({ children }: { children: ReactNode }) {
@@ -2387,6 +2510,9 @@ export function NewChatLandingScreen({
     content
   );
 }
+
+/** Stands in for the custom agent a draft is still creating. */
+const PENDING_AGENT_ID = "__pending_custom_agent__";
 
 function NewChatLandingContent({
   siblingSourceId,
@@ -2538,18 +2664,47 @@ function NewChatLandingContent({
     projectLaunch,
   ]);
 
+  // The remembered agent a visit seeds from, read per visit (mount and project reset)
+  // rather than per render, so the lookup pins and the selection share one source and
+  // another tab's later pick doesn't change which agent this visit waits on.
+  const [rememberedAgentId, setRememberedAgentId] = useState(readLastAgentId);
   // Preserve a configured agent through name deduplication when it is in the
   // catalog or first 30 Mine sessions. Templates render while Mine is loading.
+  // The draft's selection this visit restored; a project reset discards it with the pick.
+  const [restoredPickedAgentId, setRestoredPickedAgentId] = useState(() =>
+    landingDraft?.project === projectParam ? landingDraft.pickedAgentId : null,
+  );
   const {
     data: agents,
     isLoading: agentsLoading,
     isError: agentsError,
-    isPlaceholderData: agentsArePlaceholder,
+    isPlaceholderData: agentsAreCatalogOnly,
+    pinnedAgentsResolved,
+    pinnedAgentStatus,
   } = useAvailableAgents({
-    pinnedAgentIds: [prefillConfig?.agentId, prefillConfig?.launchAgentId].filter(
-      (id): id is string => id != null,
-    ),
+    pinnedAgentIds: [
+      prefillConfig?.agentId,
+      prefillConfig?.launchAgentId,
+      rememberedAgentId,
+      // Only a draft this visit restores; another project's selection is discarded.
+      restoredPickedAgentId,
+    ].filter((id): id is string => id != null && id !== "" && id !== PENDING_AGENT_ID),
   });
+  // Wait only for the highest-priority unresolved choice, skipping absent hints. An absent
+  // explicit project agent remains unavailable instead of being replaced.
+  const startingAgentIds = [
+    restoredPickedAgentId,
+    prefillConfig?.launchAgentId,
+    prefillConfig?.agentId,
+    rememberedAgentId,
+  ].filter((id): id is string => id != null && id.trim() !== "" && id !== PENDING_AGENT_ID);
+  const startingAgentStatus = startingAgentIds
+    .map((id) => ({ id, status: pinnedAgentStatus?.[id] }))
+    .find(({ id, status }) => status !== "absent" || id === prefillConfig?.agentId)?.status;
+  const hasStartingAgent = startingAgentIds.length > 0;
+  const agentsArePlaceholder = hasStartingAgent
+    ? startingAgentStatus === "pending"
+    : agentsAreCatalogOnly && !pinnedAgentsResolved;
   const info = useServerInfo();
   // refetchOnFocus: returning from a terminal `omni setup` must clear the
   // readiness badge even if the live push was missed while the tab was hidden.
@@ -2622,7 +2777,6 @@ function NewChatLandingContent({
   const [createAgentOpen, setCreateAgentOpen] = useState(false);
   const [pendingAgent, setPendingAgent] = useState<AgentBundleInput | null>(null);
   // Sentinel id for the pending custom agent in the picker dropdown.
-  const PENDING_AGENT_ID = "__pending_custom_agent__";
 
   // Surface element backing the iOS native server switcher overlay, which
   // the in-session view shows too — the picker stays reachable while starting
@@ -2679,9 +2833,27 @@ function NewChatLandingContent({
       forgetKeptLinkedPrompt(siblingSourceId, keptLinkedPrompt);
     }
   }, [keptLinkedPrompt, ownsKeptLinkedPrompt, siblingSourceId]);
+  // Restored before the viewer is known, the prompt is checked against its owner once it is.
+  const [keptPromptOwner] = useState(() =>
+    restoresKeptLinkedPrompt && cacheUser === null && typeof keptLinkedPrompt.user === "string"
+      ? keptLinkedPrompt.user
+      : undefined,
+  );
+  useEffect(() => {
+    if (keptPromptOwner !== undefined) draftState.keptPromptOwner = keptPromptOwner;
+  }, [draftState, keptPromptOwner]);
   // A handoff or prompt link replaces the parked draft's text, and with it the
   // tags that text's tokens pointed at.
   const restoresDraftText = handoff === null && !linkedPrompt?.trim() && !restoresKeptLinkedPrompt;
+  const restoresStoredDraft = landingDraft === null && restoresDraftText;
+  const [storedDraft] = useState(() =>
+    restoresStoredDraft ? readStoredLandingDraft(siblingSourceId, cacheUser) : null,
+  );
+  // Unknown viewer: restore once identity resolves, unless the composer is used first.
+  const storedDraftPendingRef = useRef(restoresStoredDraft && cacheUser === null);
+  const draftViewerRef = useRef(cacheUser);
+  draftViewerRef.current = cacheUser;
+  const [composerId] = useState(() => Symbol("new session composer"));
   // A link that adds text after the parked message keeps that message, and so its tags.
   const appendsToRestoredDraft =
     handoff === null &&
@@ -2695,7 +2867,7 @@ function NewChatLandingContent({
       return `${(restoredDraft?.message ?? "").trimEnd()}\n\n${linkedAppend}`;
     if (linkedPrompt?.trim()) return linkedPrompt;
     if (restoresKeptLinkedPrompt) return keptLinkedPrompt?.text ?? "";
-    return restoredDraft?.message ?? "";
+    return (restoredDraft ?? storedDraft)?.message ?? "";
   });
   // The message a link mounting this composer found here, before its prompt took the box: what
   // the link's added text goes after. Null once used, or when the composer mounted without one.
@@ -2703,7 +2875,7 @@ function NewChatLandingContent({
     handoff === null && linkedPrompt?.trim() ? (restoredDraft?.message ?? "") : null,
   );
   // Filled in once the mention browser below owns the tags.
-  const clearTaggedMentionsRef = useRef<() => void>(() => {});
+  const resetTaggedMentionsRef = useRef<(mentions?: TaggedMentions) => void>(() => {});
   // The link last taken: React's development replay of this effect, before the link's query is
   // removed, must not add its text a second time. Another navigation, even with the same text,
   // is a new link.
@@ -2722,9 +2894,10 @@ function NewChatLandingContent({
       // Added text keeps the draft's space; a replacing link's text is from its own.
       if (!appending) linkSpaceRef.current = searchParams.get(SPACE_START_PARAM) ?? undefined;
       setMessage(next);
+      if (!appending) draftState.keptPromptOwner = undefined;
       // Added text keeps the message's tags; a replacing link's text is literal, so the parked
       // copy carries none of the old tags.
-      if (!appending) clearTaggedMentionsRef.current();
+      if (!appending) resetTaggedMentionsRef.current();
       writeLandingDraft(draftState, {
         ...draftRef.current,
         message: next,
@@ -2737,6 +2910,7 @@ function NewChatLandingContent({
     } else if (handoff !== null) {
       // The handoff replaced the draft, so a prompt kept for this composer is stale.
       linkSpaceRef.current = undefined;
+      draftState.keptPromptOwner = undefined;
       keptLinkedRef.current = null;
       forgetKeptLinkedPrompt(siblingSourceId, null);
     }
@@ -2947,7 +3121,7 @@ function NewChatLandingContent({
   // project-driven visit defers to the project-prefill effect instead
   // (which falls back to the same last pick).
   const [pickedAgentId, setPickedAgentId] = useState<string | null>(
-    () => restoredDraft?.pickedAgentId ?? (projectParam !== "" ? null : readLastAgentId()),
+    () => restoredDraft?.pickedAgentId ?? (projectParam !== "" ? null : rememberedAgentId),
   );
   const agentExplicitlySelectedRef = useRef(false);
   const [selectedHostId, setSelectedHostId] = useState<string | null>(
@@ -3117,6 +3291,11 @@ function NewChatLandingContent({
   useEffect(() => {
     setSelectedProject(projectParam);
   }, [projectParam]);
+  // Smart Routing's approval pick, shown only to servers that start it in automatic review.
+  const smartRoutingApprovalSupported =
+    info !== "loading" && info.smart_routing_automatic_approval === true;
+  const [smartRoutingApproval, setSmartRoutingApproval] =
+    useState<SmartRoutingApproval>(readSmartRoutingApproval);
   // Claude Code permission mode, selected from the composer permissions menu.
   const [permissionMode, setPermissionMode] = useState<string>(
     () => restoredDraft?.permissionMode ?? CLAUDE_NATIVE_DEFAULT_PERMISSION_MODE,
@@ -3248,6 +3427,7 @@ function NewChatLandingContent({
       if (draftState.nestedProvisional?.id !== id) return;
       draftState.nestedProvisional = undefined;
       writeLandingDraft(draftState, null);
+      storeLandingDraft(siblingSourceId, draftViewerRef.current, null);
       forgetKeptLinkedPrompt(siblingSourceId, null);
     },
     [draftState, siblingSourceId],
@@ -3435,7 +3615,10 @@ function NewChatLandingContent({
     setSandboxSelected(false);
     setSandboxProfile(null);
     setSelectedHostId(null);
-    setPickedAgentId(projectParam !== "" ? null : readLastAgentId());
+    const remembered = readLastAgentId();
+    setRememberedAgentId(remembered);
+    setRestoredPickedAgentId(null);
+    setPickedAgentId(projectParam !== "" ? null : remembered);
     agentExplicitlySelectedRef.current = false;
     setWorkspace("");
     setBranchName("");
@@ -4067,8 +4250,18 @@ function NewChatLandingContent({
       ];
     }
     if (smartRoutingHarnessSelected) {
-      // Routing inherits the picked harness's defaults, not a previous selection's mode.
-      return [{ label: "Permission mode", value: AUTO_PERMISSION_MODE.label }];
+      // Routing doesn't carry a previous harness's mode. A server that predates the
+      // Smart Routing approval choice leaves each routed CLI on its own default.
+      const approval = SMART_ROUTING_APPROVAL_OPTIONS.find(
+        (option) => option.value === smartRoutingApproval,
+      );
+      return [
+        {
+          label: "Permission mode",
+          value:
+            smartRoutingApprovalSupported && approval ? approval.label : AUTO_PERMISSION_MODE.label,
+        },
+      ];
     }
     if (supportsModelPicker && !supportsPermissionMode) {
       const modelValue =
@@ -4175,6 +4368,8 @@ function NewChatLandingContent({
     sandboxCatalog,
     sandboxModels.data?.provider_label,
     smartRoutingHarnessSelected,
+    smartRoutingApprovalSupported,
+    smartRoutingApproval,
     supportsPermissionMode,
     supportsApprovalMode,
     supportsCursorMode,
@@ -4728,8 +4923,10 @@ function NewChatLandingContent({
       return [agent.id, [compactModelTriggerLabel(label), effort].filter(Boolean).join(" ")];
     }),
   );
-  const directModeOptions = smartRoutingHarnessSelected
-    ? []
+  const directModeOptions: readonly { value: string; label: string }[] = smartRoutingHarnessSelected
+    ? smartRoutingApprovalSupported
+      ? SMART_ROUTING_APPROVAL_OPTIONS
+      : []
     : nativePermissionOptions(selectedNativeHarness);
   // Unsaved custom agents launch through the host runners route, which cannot
   // refuse a host too old to start Codex in Plan mode.
@@ -4744,6 +4941,14 @@ function NewChatLandingContent({
     : undefined;
   const codexPlanToggleLabel = codexPlanMode ? "Exit Plan mode" : "Enter Plan mode";
   const selectDirectMode = (mode: string) => {
+    if (smartRoutingHarnessSelected) {
+      const approval = SMART_ROUTING_APPROVAL_OPTIONS.find((option) => option.value === mode);
+      if (approval) {
+        setSmartRoutingApproval(approval.value);
+        writeSmartRoutingApproval(approval.value);
+      }
+      return;
+    }
     if (!selectedNativeHarness) return;
     if (supportsPermissionMode) setPermissionMode(mode);
     else if (supportsApprovalMode) {
@@ -5398,7 +5603,7 @@ function NewChatLandingContent({
       sandboxSelected,
       managedSandboxesEnabled,
       selectedHostId,
-      lastAgentId: readLastAgentId(),
+      lastAgentId: rememberedAgentId,
       config: prefillConfig,
     });
     if (step === null) return;
@@ -5448,6 +5653,7 @@ function NewChatLandingContent({
     hosts,
     agents,
     agentsArePlaceholder,
+    rememberedAgentId,
     agentList,
     sandboxSelected,
     managedSandboxesEnabled,
@@ -5653,8 +5859,21 @@ function NewChatLandingContent({
   // workspace API; each tagged path is delivered as an "[Attached: …]" marker
   // prepended to the first message, which the runner reads from that workspace.
   const [mention, setMention] = useState<MentionState | null>(null);
+  // The harness this chat launches with; only a custom ACP agent (acp:<slug>) can opt in.
+  const mentionHarness =
+    selectedAgentHasAdvancedSettings && pickedHarness !== null
+      ? pickedHarness
+      : (selectedAgent?.harness ?? null);
+  const advertisedMentions = useHostFileMentions(
+    mentionHarness?.startsWith("acp:") && !sandboxSelected && workspaceValid
+      ? selectedHostId
+      : null,
+  );
   const mentionEnabled =
-    isNativeTerminalAgent && !sandboxSelected && !!selectedHostId && workspaceValid;
+    (isNativeTerminalAgent || hostAllowsAcpFileMentions(mentionHarness, advertisedMentions)) &&
+    !sandboxSelected &&
+    !!selectedHostId &&
+    workspaceValid;
   const { dir: mentionDir, filter: mentionFilter } = parseMentionToken(mention?.query ?? "");
   const workspaceRoot = workspaceTrimmed.replace(/\/+$/, "");
   // Absolute dir to list = workspace root + the drilled sub-path.
@@ -5745,11 +5964,60 @@ function NewChatLandingContent({
     setText: setMessage,
     textareaRef,
     initialMentions:
-      restoresDraftText || appendsToRestoredDraft ? restoredDraft?.mentions : undefined,
+      restoresDraftText || appendsToRestoredDraft
+        ? (restoredDraft ?? storedDraft)?.mentions
+        : undefined,
   });
-  clearTaggedMentionsRef.current = resetMentions;
+  resetTaggedMentionsRef.current = resetMentions;
   // The draft snapshot is built above the hook; add the tags it owns.
   draftRef.current.mentions = { files: mentionedItems, sessions: mentionedSessions };
+  useEffect(() => {
+    const keptOwner = draftState.keptPromptOwner;
+    if (keptOwner !== undefined) {
+      if (cacheUser === null) return;
+      draftState.keptPromptOwner = undefined;
+      // Another viewer's prompt is dropped, as if they had been known when it was read.
+      if (keptOwner !== cacheUser && !submittedRef.current) {
+        keptLinkedRef.current = null;
+        forgetKeptLinkedPrompt(siblingSourceId, null);
+        linkSpaceRef.current = undefined;
+        const stored = readStoredLandingDraft(siblingSourceId, cacheUser);
+        setMessage(stored?.message ?? "");
+        resetTaggedMentionsRef.current(stored?.mentions);
+        return;
+      }
+    }
+    if (storedDraftPendingRef.current && (message !== "" || submittedRef.current)) {
+      storedDraftPendingRef.current = false;
+    } else if (storedDraftPendingRef.current) {
+      if (cacheUser === null) return;
+      storedDraftPendingRef.current = false;
+      const stored = readStoredLandingDraft(siblingSourceId, cacheUser);
+      if (stored !== null) {
+        setMessage(stored.message);
+        resetTaggedMentionsRef.current(stored.mentions);
+        return;
+      }
+    }
+    if (
+      submittedRef.current ||
+      (siblingSourceId && draftState.nestedProvisional !== nestedProvisionalRef.current)
+    )
+      return;
+    draftState.storedBy = composerId;
+    storeLandingDraft(siblingSourceId, cacheUser, {
+      message,
+      mentions: { files: mentionedItems, sessions: mentionedSessions },
+    });
+  }, [
+    message,
+    mentionedItems,
+    mentionedSessions,
+    draftState,
+    siblingSourceId,
+    cacheUser,
+    composerId,
+  ]);
   attachPastedFilesRef.current = attachPastedFiles;
   chipTokensRef.current = ownedChipTokens;
   dechipFileRef.current = dechipFile;
@@ -6320,6 +6588,10 @@ function NewChatLandingContent({
         ? { ...draftRef.current, message: "", files: [] }
         : draftRef.current;
     const returnedDraft = recoverFailedSessionDraft(originalDraft, temporaryConversationId);
+    // A composer opened since the submit keeps its own stored text.
+    if (draftState.storedBy === composerId) {
+      storeLandingDraft(siblingSourceId, draftViewerRef.current, returnedDraft);
+    }
     if (onScreenRef.current) {
       setMessage(returnedDraft.message);
       // The draft's files were validated when the user attached them, so
@@ -6407,6 +6679,8 @@ function NewChatLandingContent({
       // Spend the draft only once provisioning starts.
       // A composer remounted in this commit would otherwise restore the submitted text.
       if (draftState.draft !== null) writeLandingDraft(draftState, null);
+      storeLandingDraft(siblingSourceId, draftViewerRef.current, null);
+      draftState.storedBy = composerId;
       submittedDraftRevisionRef.current = draftState.revision;
       submittedRef.current = true;
       draftState.nestedProvisional = undefined;
@@ -6804,6 +7078,13 @@ function NewChatLandingContent({
                       ? (DEVIN_NATIVE_PERMISSION_MODES.find((m) => m.value === devinPermissionMode)
                           ?.args ?? [])
                       : undefined,
+          // Smart Routing starts the routed CLI in automatic review; Manual asks the
+          // server for the routed CLI's explicit manual mode.
+          ...(smartRoutingHarnessSelected &&
+          smartRoutingApprovalSupported &&
+          smartRoutingApproval === SMART_ROUTING_MANUAL
+            ? { automatic_approval: false }
+            : {}),
           // Model + reasoning effort, persisted on the session row before
           // the runner launches. An unselected ("") knob is omitted so the
           // harness keeps its own configured/default value.
@@ -6826,15 +7107,22 @@ function NewChatLandingContent({
           createForm.append("metadata", createPayload);
           for (const file of files) createForm.append("initial_files", file, file.name);
         }
-        const createRequest = authenticatedFetch("/v1/sessions", {
-          method: "POST",
-          headers: {
-            ...(createForm === null ? { "Content-Type": "application/json" } : {}),
-            ...backgroundSessionTitlesRequestHeaders(),
-            ...timezoneRequestHeaders(),
-          },
-          body: createForm ?? createPayload,
-        });
+        // A rate-limited create goes again on its own; the server never saw it.
+        const createRequest = createWithRateLimitRetries(
+          () =>
+            authenticatedFetch("/v1/sessions", {
+              method: "POST",
+              // createWithRateLimitRetries resends a 429 itself, with its countdown.
+              retryRateLimited: false,
+              headers: {
+                ...(createForm === null ? { "Content-Type": "application/json" } : {}),
+                ...backgroundSessionTitlesRequestHeaders(),
+                ...timezoneRequestHeaders(),
+              },
+              body: createForm ?? createPayload,
+            }),
+          `create-rate-limited-${createToken}`,
+        );
         // Managed launch validation continues after the row is announced, so
         // only its HTTP response can resolve the temp chat.
         const abortPush = new AbortController();
@@ -8265,21 +8553,23 @@ function NewChatLandingContent({
                         <ComposerPermissionPicker
                           label={visiblePermissionRow.label}
                           value={visiblePermissionRow.value}
-                          harness={selectedNativeHarness}
+                          harness={smartRoutingHarnessSelected ? null : selectedNativeHarness}
                           selectedValue={
-                            selectedNativeHarness === "claude-native"
-                              ? permissionMode
-                              : selectedNativeHarness === "codex-native"
-                                ? bypassSandbox
-                                  ? CODEX_NATIVE_BYPASS_APPROVAL_VALUE
-                                  : approvalMode
-                                : selectedNativeHarness === "cursor-native"
-                                  ? cursorExecMode
-                                  : selectedNativeHarness === "antigravity-native"
-                                    ? agySkipMode
-                                    : selectedNativeHarness === "devin-native"
-                                      ? devinPermissionMode
-                                      : undefined
+                            smartRoutingHarnessSelected
+                              ? smartRoutingApproval
+                              : selectedNativeHarness === "claude-native"
+                                ? permissionMode
+                                : selectedNativeHarness === "codex-native"
+                                  ? bypassSandbox
+                                    ? CODEX_NATIVE_BYPASS_APPROVAL_VALUE
+                                    : approvalMode
+                                  : selectedNativeHarness === "cursor-native"
+                                    ? cursorExecMode
+                                    : selectedNativeHarness === "antigravity-native"
+                                      ? agySkipMode
+                                      : selectedNativeHarness === "devin-native"
+                                        ? devinPermissionMode
+                                        : undefined
                           }
                           loading={pickerLoading}
                           interactiveWhileLoading={interactiveWhileLoading}

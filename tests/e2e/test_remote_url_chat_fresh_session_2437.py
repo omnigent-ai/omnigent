@@ -698,9 +698,15 @@ def test_run_launches_a_runner_on_this_machines_host(
                         config.read_text()
                         + "\nauto_open_conversation: false\ntui:\n  theme: dark\n"
                     )
+                    # pexpect never answers cursor-position requests, and prompt_toolkit's
+                    # timed CPR warning line would shift the waiting line's erase by a row.
                     env = isolated_process_env(
                         host.home,
-                        {"TERM": "xterm-256color", "OMNIGENT_NO_UPDATE_CHECK": "1"},
+                        {
+                            "TERM": "xterm-256color",
+                            "OMNIGENT_NO_UPDATE_CHECK": "1",
+                            "PROMPT_TOOLKIT_NO_CPR": "1",
+                        },
                         None,
                     )
                     with (tmp_path / "repl.log").open("w") as transcript:

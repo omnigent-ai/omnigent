@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+import math
+from collections.abc import Mapping
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
+
 import httpx
 
 _BODY_PREVIEW_CHARS = 200
@@ -63,7 +68,23 @@ class BundleInvalidError(OmnigentError):
 
 
 class RateLimitedError(OmnigentError):
-    """Request was rate-limited (HTTP 429) — transient, safe to retry."""
+    """Request was rate-limited (HTTP 429) — transient, safe to retry.
+
+    :param retry_after_s: Seconds the server asked to wait, from its ``Retry-After``
+        header or else the error body's ``limit.retry_after_s``; ``None`` when it named
+        no wait.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        status_code: int | None = None,
+        code: str | None = None,
+        *,
+        retry_after_s: float | None = None,
+    ):
+        super().__init__(message, status_code, code)
+        self.retry_after_s = retry_after_s
 
 
 class ServerError(OmnigentError):
@@ -78,12 +99,17 @@ class ToolCallDenied(Exception):
     """
 
 
-def raise_for_status(status_code: int, body: dict[str, object] | str) -> None:
+def raise_for_status(
+    status_code: int,
+    body: dict[str, object] | str,
+    headers: Mapping[str, str] | None = None,
+) -> None:
     """Raise a typed exception based on HTTP status code and error body.
 
     Uses the server's error ``code`` field for classification when
     available, falling back to status code only. Never relies on
-    substring matching in error messages.
+    substring matching in error messages. *headers*, the response's,
+    supply a 429's ``Retry-After``.
     """
     if status_code < 400:
         return
@@ -127,12 +153,49 @@ def raise_for_status(status_code: int, body: dict[str, object] | str) -> None:
         raise InvalidInputError(message, status_code, code)
 
     if status_code == 429:
-        raise RateLimitedError(message, status_code, code)
+        retry_after_s = _retry_after_s(headers, body)
+        when = f"in {math.ceil(retry_after_s)} s" if retry_after_s else "shortly"
+        raise RateLimitedError(
+            f"Rate limited by the server; retry {when}.",
+            status_code,
+            code,
+            retry_after_s=retry_after_s,
+        )
 
     if status_code >= 500:
         raise ServerError(message, status_code, code)
 
     raise OmnigentError(message, status_code, code)
+
+
+def _retry_after_s(
+    headers: Mapping[str, str] | None, body: dict[str, object] | str
+) -> float | None:
+    """The wait a 429 asks for: ``Retry-After`` (seconds or an HTTP date), else the body's."""
+    value = headers.get("retry-after") if headers is not None else None
+    if value is not None:
+        try:
+            seconds = float(value)
+        except ValueError:
+            try:
+                retry_at = parsedate_to_datetime(value)
+            except (TypeError, ValueError, OverflowError):
+                retry_at = None
+            if retry_at is not None:
+                if retry_at.tzinfo is None:
+                    retry_at = retry_at.replace(tzinfo=UTC)
+                seconds = (retry_at - datetime.now(UTC)).total_seconds()
+            else:
+                seconds = math.nan
+        if math.isfinite(seconds) and seconds > 0:
+            return seconds
+    error = body.get("error") if isinstance(body, dict) else None
+    limit = error.get("limit") if isinstance(error, dict) else None
+    hint = limit.get("retry_after_s") if isinstance(limit, dict) else None
+    if isinstance(hint, (int, float)) and not isinstance(hint, bool):
+        if math.isfinite(hint) and hint > 0:
+            return float(hint)
+    return None
 
 
 def response_body(resp: httpx.Response) -> dict[str, object] | str:

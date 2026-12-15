@@ -28,8 +28,10 @@ from dataclasses import dataclass
 from dev.lint import (
     lint_floating_runner_image,
     lint_plane_imports,
+    lint_server_call_retry,
     lint_session_list_visibility,
     lint_sleep_then_assert,
+    lint_web_transient_retry,
     lint_workspace_scoped_cache,
     lint_young_dependency_floor,
 )
@@ -75,6 +77,16 @@ RULES: list[Rule] = [
         name=lint_sleep_then_assert.RULE_NAME,
         check=lint_sleep_then_assert.check,
         hint=lint_sleep_then_assert.HINT,
+    ),
+    Rule(
+        name=lint_web_transient_retry.RULE_NAME,
+        check=lint_web_transient_retry.check,
+        hint=lint_web_transient_retry.HINT,
+    ),
+    Rule(
+        name=lint_server_call_retry.RULE_NAME,
+        check=lint_server_call_retry.check,
+        hint=lint_server_call_retry.HINT,
     ),
 ]
 

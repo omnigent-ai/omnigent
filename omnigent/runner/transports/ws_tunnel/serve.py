@@ -16,6 +16,7 @@ import asyncio
 import base64
 import binascii
 import contextlib
+import json
 import logging
 import math
 import os
@@ -24,7 +25,7 @@ import sys
 import time
 import uuid
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import TypeAlias, TypedDict, cast
 from urllib.parse import quote, urlsplit, urlunsplit
 
@@ -49,8 +50,11 @@ from omnigent.runner.identity import (
 from omnigent.runner.transports.ws_tunnel.diagnostics import TunnelDiagnostics
 from omnigent.runner.transports.ws_tunnel.event_delivery import RunnerEventDispatcher
 from omnigent.runner.transports.ws_tunnel.frames import (
+    CAP_REQUEST_BODY_CHUNKS,
+    CHUNKED_BODY_ENCODING,
     EVENT_INGEST_CAPABILITY,
     RUNNER_IDLE_SHUTDOWN_CLOSE_REASON,
+    BodyChunk,
     EventAckFrame,
     EventReadyFrame,
     HelloFrame,
@@ -65,6 +69,7 @@ from omnigent.runner.transports.ws_tunnel.frames import (
     WSFrame,
     WSOpenFrame,
     decode_body,
+    decode_body_chunk,
     decode_frame,
     encode_body,
     encode_frame,
@@ -75,6 +80,7 @@ from omnigent.runtime.websocket_metrics import (
     record_websocket_disconnected,
     websocket_close_code,
     websocket_close_reason,
+    websocket_rate_limit_hint,
 )
 from omnigent.util.suspend_watch import watch_for_resume
 from omnigent.util.tls import client_ssl_context
@@ -83,6 +89,7 @@ from omnigent.util.tunnel_limits import (
     RUNNER_TUNNEL_SILENCE_TIMEOUT_S,
     TUNNEL_KEEPALIVE_PING_INTERVAL_S,
     TUNNEL_KEEPALIVE_PING_TIMEOUT_S,
+    tunnel_auth_retry_delay_s,
 )
 
 _logger = logging.getLogger(__name__)
@@ -111,7 +118,8 @@ _FATAL_SERVER_CLOSE_CODES = {4001, 4002, 4004, 4500}
 # Both 401 and 403 are treated as refreshable: the server may return 403
 # (not 401) when a previously-valid token expires while the machine is
 # offline or sleeping. A fresh token from the factory is obtained and the
-# connection is retried with normal backoff. After
+# connection is retried with normal backoff (a connected runner's later retries
+# wait the slower auth backoff, tunnel_auth_retry_delay_s). After
 # _HTTP_AUTH_REJECTION_FATAL_ATTEMPTS consecutive rejections a runner that
 # never upgraded gives up — a genuinely-forbidden runner must not
 # busy-reconnect forever.
@@ -137,6 +145,16 @@ _TUNNEL_RECYCLE_HTTP_STATUSES = {502}
 # while staying far inside the server's 10-20s disconnect grace window.
 _RECYCLE_RECONNECT_MIN_S = 0.5
 _RECYCLE_RECONNECT_MAX_S = 3.0
+# A rate-limited upgrade (HTTP 429) or close (1013) backs off from 1 s to a minute with
+# jitter, waiting at least the server's hint plus up to 20%.
+_RATE_LIMIT_BACKOFF_BASE_S = 1.0
+_RATE_LIMIT_BACKOFF_CAP_S = 60.0
+_RATE_LIMIT_HINT_JITTER = 0.2
+# Longest server hint honored, so a bad header can't park a runner for hours.
+_RATE_LIMIT_MAX_HINT_S = 120.0
+# While a turn is in flight and the server gives a hint, the backoff stops doubling here:
+# the server holds a turn for its lost runner only through a 90 s grace.
+_IN_TURN_RATE_LIMIT_CAP_S = 10.0
 _RUNNER_TUNNEL_CLOSE_TIMEOUT_S = 0.25
 _RUNNER_TUNNEL_OPEN_TIMEOUT_S = 10.0
 # Close timeout for a *graceful* (idle-reaper) shutdown. Larger than the
@@ -158,6 +176,9 @@ _DEFAULT_TUNNEL_RENEWAL_S = 23 * 3600.0 + 50 * 60.0
 _TUNNEL_RENEWAL_RETRY_S = 60.0
 _TUNNEL_RENEWAL_REASON = "scheduled tunnel renewal"
 RUNNER_TUNNEL_REJECTION_PREFIX = "runner tunnel rejected by server "
+# Cap on the rejected-upgrade body quoted in logs: an edge or proxy
+# can answer with a multi-KB HTML page. Matches the host tunnel's cap.
+_REJECTION_BODY_MAX_CHARS = 300
 # Raised instead of the rejection above when the runner had no credential
 # to send, so the message names the local cause rather than the server.
 RUNNER_TUNNEL_NO_CREDENTIAL_PREFIX = "runner tunnel has no credential available "
@@ -246,6 +267,7 @@ async def dispatch_via_asgi(
     app: _ASGIApp,
     frame: RequestFrame,
     send_text: Callable[[str], Awaitable[None]],
+    body: bytes | None = None,
 ) -> None:
     """Run a tunneled ``request`` frame through the runner's ASGI app
     and stream the response back as frames via ``send_text``.
@@ -254,8 +276,16 @@ async def dispatch_via_asgi(
     :param frame: The incoming ``request`` frame the server sent.
     :param send_text: Async callback that writes a frame onto the
         WebSocket back to the server (typically ``ws.send_text``).
+    :param body: The request body reassembled from its chunks, for a frame
+        whose body didn't ride inside it.
     """
-    body_bytes = decode_body(frame.body, frame.encoding) if frame.body is not None else b""
+    if body is not None:
+        body_bytes = body
+    else:
+        body_bytes = decode_body(frame.body, frame.encoding) if frame.body is not None else b""
+    from omnigent.runner.session_instructions_refresh import refresh_only
+
+    app = refresh_only(app)
 
     scope: Scope = {
         "type": "http",
@@ -404,6 +434,7 @@ async def serve_tunnel(
     direct_attach_port: int | None = None,
     direct_attach_token: str | None = None,
     event_dispatcher: RunnerEventDispatcher | None = None,
+    turn_in_flight: Callable[[], bool] | None = None,
 ) -> None:
     """Keep a runner WebSocket tunnel connected to a server.
 
@@ -456,10 +487,17 @@ async def serve_tunnel(
         active connection, just before the graceful drain begins. Used to
         enqueue the ``[DONE]`` sentinel onto every session stream so the
         awaited dispatch tasks actually complete.
+    :param turn_in_flight: Optional sync callback that reports whether a turn
+        is running on this runner. While one is, or *event_dispatcher* still
+        holds events for the server, a rate-limited redial that carries a
+        server hint backs off to at most ``_IN_TURN_RATE_LIMIT_CAP_S`` so the
+        runner is back before the server gives up on the turn.
     :returns: Returns when *shutdown_event* triggers a graceful shutdown;
         otherwise never returns during normal operation.
     """
     delay_s = _INITIAL_RECONNECT_DELAY_S
+    # Separate from delay_s: only a healthy connection resets it, not an unrelated failure.
+    rate_limit_delay_s = 0.0
     renewal_interval_s = _tunnel_renewal_interval_s()
     auth_prepared = False
     tunnel_url = _tunnel_url(server_url, runner_id)
@@ -471,7 +509,7 @@ async def serve_tunnel(
     ever_connected = False
     # Consecutive login-page redirects; reset by a successful upgrade.
     login_redirect_streak = 0
-    # Consecutive HTTP 401/403 rejections; reset by a successful upgrade.
+    # HTTP 401/403 rejections; only a successful upgrade resets it. Paces the auth backoff.
     http_auth_rejection_streak = 0
     connected_this_attempt = False
     connect_monotonic: float | None = None
@@ -589,6 +627,9 @@ async def serve_tunnel(
         reconnecting = ever_connected
         retry_reason = "connection closed cleanly"
         recycle = False
+        # Set when this attempt's upgrade was refused with 401/403 after the runner had
+        # connected; a runner that never connected keeps its quick fatal exit.
+        auth_refused = False
         # True only for a server-initiated recycle (close code or 502 status);
         # unlike ``recycle``, the suspend-resume case never sets this, so it
         # keeps the tight ±50% jitter instead of the wide recycle spread.
@@ -671,10 +712,19 @@ async def serve_tunnel(
             # then returns here; stop looping instead of reconnecting.
             if shutdown_event is not None and shutdown_event.is_set():
                 return
-            delay_s = _INITIAL_RECONNECT_DELAY_S
+            # Any other clean close keeps the ladder; a healthy connection resets it below.
             if close_details is not None and close_details.scheduled_renewal:
+                delay_s = _INITIAL_RECONNECT_DELAY_S
                 recycle = True
                 retry_reason = f"{_TUNNEL_RENEWAL_REASON}; reconnecting promptly"
+            elif close_details is not None and close_details.code in _TUNNEL_RECYCLE_CLOSE_CODES:
+                delay_s = _INITIAL_RECONNECT_DELAY_S
+                recycle = True
+                server_recycle = True
+                retry_reason = (
+                    f"server recycled the tunnel (close {close_details.code}); "
+                    "reconnecting promptly"
+                )
         except asyncio.CancelledError as exc:
             disconnect_error = exc
             raise
@@ -712,6 +762,7 @@ async def serve_tunnel(
             else:
                 http_status = _websocket_http_status(exc)
                 if http_status is not None and http_status in _REFRESHABLE_HTTP_STATUSES:
+                    rejection_body = _websocket_rejection_body(exc)
                     http_auth_rejection_streak += 1
                     if (
                         not ever_connected
@@ -744,6 +795,7 @@ async def serve_tunnel(
                             f"{http_auth_rejection_streak} attempts); "
                             f"{_reauth_hint(server_url)}"
                         ) from exc
+                    auth_refused = ever_connected
                     # The rejection proves the server requires auth: drop the cached token
                     # and any recoverable mint decline so the guarded loop-top refresh re-mints.
                     await asyncio.to_thread(_prepare_auth_retry, auth_token_factory)
@@ -754,9 +806,13 @@ async def serve_tunnel(
                         # the upgrade, and the base delay would retry every ~0.5s for
                         # the whole outage.
                         _logger.warning(
-                            "HTTP %d after a successful upgrade; retrying — "
-                            "check VPN/network connectivity",
+                            "HTTP %d after a successful upgrade (%d in a row); sign-in "
+                            "required if it persists: %s, or check VPN/network "
+                            "connectivity. Retrying, backing off to about every 5 minutes: %s",
                             http_status,
+                            http_auth_rejection_streak,
+                            _reauth_hint(server_url),
+                            rejection_body or "no response body",
                             extra={"session_id": runner_primary_session_id()},
                         )
                     else:
@@ -875,11 +931,42 @@ async def serve_tunnel(
             # Reset the backoff so accumulated failures from previous sessions do
             # not delay a reconnect after an abrupt drop (e.g. close 1006).
             delay_s = _INITIAL_RECONNECT_DELAY_S
-        if server_recycle:
+            rate_limit_delay_s = 0.0
+        auth_wait_s = (
+            tunnel_auth_retry_delay_s(http_auth_rejection_streak) if auth_refused else None
+        )
+        rate_limited, hint_s = websocket_rate_limit_hint(disconnect_error)
+        backoff_s = rate_limit_delay_s
+        if rate_limited:
+            rate_limit_delay_s = min(
+                max(rate_limit_delay_s * 2, _RATE_LIMIT_BACKOFF_BASE_S),
+                _RATE_LIMIT_BACKOFF_CAP_S,
+            )
+            retry_reason = f"rate limited by the server ({retry_reason})"
+            in_turn = (turn_in_flight is not None and turn_in_flight()) or (
+                event_dispatcher is not None and event_dispatcher.has_pending
+            )
+            backoff_s = (
+                min(rate_limit_delay_s, _IN_TURN_RATE_LIMIT_CAP_S)
+                if in_turn and hint_s is not None
+                else rate_limit_delay_s
+            )
+            jittered = backoff_s * (1.0 + random.random()) / 2
+            if hint_s is not None:
+                # The hint is a floor: a repeated short hint still backs off.
+                jittered = max(
+                    jittered,
+                    min(hint_s, _RATE_LIMIT_MAX_HINT_S)
+                    * (1.0 + random.random() * _RATE_LIMIT_HINT_JITTER),
+                )
+        elif server_recycle:
             # A rollout retires many tunnels within the same short window;
             # spread reconnects uniformly across it instead of the ±50%
             # jitter, which clusters them into a much narrower band.
             jittered = random.uniform(_RECYCLE_RECONNECT_MIN_S, _RECYCLE_RECONNECT_MAX_S)
+        elif auth_wait_s is not None:
+            # Refused credentials: after the prompt refreshed retry, the slower auth backoff.
+            jittered = auth_wait_s
         else:
             jittered = delay_s * (
                 1.0 + random.uniform(-_RECONNECT_JITTER_FRACTION, _RECONNECT_JITTER_FRACTION)
@@ -898,7 +985,7 @@ async def serve_tunnel(
             "runner tunnel disconnected: %s; retrying in %.2fs (jittered from %.2fs)",
             retry_reason,
             jittered,
-            delay_s,
+            max(hint_s or 0.0, backoff_s) if rate_limited else delay_s,
             extra=debug_event(
                 "runner_tunnel_disconnected",
                 session_id=runner_primary_session_id(),
@@ -924,6 +1011,8 @@ async def serve_tunnel(
                 backoff_reset=backoff_reset,
                 delay_s=delay_s,
                 retry_in_s=round(jittered, 3),
+                rate_limited=rate_limited,
+                retry_after_hint_s=hint_s,
                 **diagnostics.snapshot(),
             ),
         )
@@ -933,7 +1022,7 @@ async def serve_tunnel(
         # Match the host tunnel (connect.py): escalate the backoff only on
         # non-recycle failures. A routine ingress recycle keeps reconnecting
         # promptly at the base delay instead of doubling toward the cap.
-        if not recycle:
+        if not recycle and not rate_limited:
             delay_s = min(delay_s * 2, _MAX_RECONNECT_DELAY_S)
 
 
@@ -1091,6 +1180,22 @@ def _websocket_http_status(exc: BaseException) -> int | None:
     return status_code if isinstance(status_code, int) else None
 
 
+def _websocket_rejection_body(exc: BaseException) -> str:
+    """Return a rejected upgrade's response body as one bounded line.
+
+    :param exc: Exception raised while opening the WebSocket.
+    :returns: The decoded body with whitespace collapsed, cut to
+        :data:`_REJECTION_BODY_MAX_CHARS`, or ``""`` when there is none.
+    """
+    raw_body = getattr(getattr(exc, "response", None), "body", None)
+    if not isinstance(raw_body, bytes | bytearray):
+        return ""
+    body = " ".join(raw_body.decode("utf-8", "replace").split())
+    if len(body) > _REJECTION_BODY_MAX_CHARS:
+        body = body[:_REJECTION_BODY_MAX_CHARS] + "…"
+    return body
+
+
 def _websocket_auth_redirect_url(exc: BaseException) -> str | None:
     """Return the redirect target when the WebSocket upgrade bounced
     to an HTTP(S) URL the library cannot follow.
@@ -1208,6 +1313,8 @@ async def _serve_tunnel_once(
 
     dispatch_tasks: dict[str, asyncio.Task[None]] = {}
     ws_channels: dict[str, _RunnerWSChannel] = {}
+    # Requests whose body is still arriving as chunks; they die with the connection.
+    pending_bodies: dict[str, PendingRequestBody] = {}
     # Identify as a first-party client so the server's WebSocket origin
     # guard (CSWSH protection) allows the handshake — this runner is not a
     # browser and would otherwise rely on the permissive missing-origin
@@ -1309,6 +1416,7 @@ async def _serve_tunnel_once(
                 report_keep_warm=report_keep_warm,
                 event_dispatcher=event_dispatcher,
                 diagnostics=diagnostics,
+                pending_bodies=pending_bodies,
             )
 
         async def receive_frame() -> None:
@@ -1355,6 +1463,10 @@ async def _serve_tunnel_once(
         downtime_s = (
             None if disconnected_monotonic is None else time.monotonic() - disconnected_monotonic
         )
+        from omnigent.inner._proc import process_age_ms
+
+        # Spawn-to-connected time of a fresh runner (fork or exec included).
+        first_connect_age_ms = None if reconnect else process_age_ms()
         await _send_hello(
             send_text,
             runner_version,
@@ -1362,6 +1474,7 @@ async def _serve_tunnel_once(
             direct_attach_token=direct_attach_token,
             connection_id=connection_id,
             event_dispatcher=event_dispatcher,
+            process_age_ms=first_connect_age_ms,
         )
         last_progress = loop.time()
         if event_dispatcher is not None:
@@ -1382,8 +1495,7 @@ async def _serve_tunnel_once(
                 reconnect=reconnect,
                 attempt=attempt,
                 downtime_s=_round_seconds(downtime_s),
-                # Spawn-to-connected time of a fresh runner (fork or exec included).
-                process_age_ms=None if reconnect else _process_age_ms(),
+                process_age_ms=first_connect_age_ms,
                 pid=os.getpid(),
                 **diagnostics.snapshot(),
             ),
@@ -1553,6 +1665,7 @@ async def _serve_tunnel_once(
                 await suspend_task
             await _cancel_dispatch_tasks(dispatch_tasks)
             await _cancel_ws_channels(ws_channels)
+            pending_bodies.clear()
     # Read after the context closed the socket: a clean 1000/1001 close ends
     # the iteration without an exception, and only the connection knows its frames.
     details = _CloseDetails.from_connection(ws)
@@ -1622,6 +1735,7 @@ async def _send_hello(
     direct_attach_token: str | None = None,
     connection_id: str | None = None,
     event_dispatcher: RunnerEventDispatcher | None = None,
+    process_age_ms: int | None = None,
 ) -> None:
     """Send the runner's opening hello frame.
 
@@ -1636,6 +1750,8 @@ async def _send_hello(
         travels only alongside *direct_attach_port*.
     :param connection_id: Runner-minted id for this connection attempt,
         echoed on both ends' debug-log rows.
+    :param process_age_ms: This process's age on its first connection, e.g.
+        ``850``; ``None`` on a reconnect.
     :returns: None.
     """
     # Signal host-side telemetry opt-out to the server so it can honour
@@ -1655,6 +1771,7 @@ async def _send_hello(
         CAP_FILESYSTEM_ATTACHMENTS,
     )
     from omnigent.runner.background_titles.service import CAP_LONG_BACKGROUND_TITLE_INSTRUCTIONS
+    from omnigent.runtime.project_instructions_notice import CAP_PROJECT_INSTRUCTION_REFRESH
 
     await send_text(
         encode_frame(
@@ -1662,6 +1779,7 @@ async def _send_hello(
                 runner_version=runner_version,
                 frame_protocol_version=1,
                 capabilities=[
+                    CAP_REQUEST_BODY_CHUNKS,
                     CAP_FILESYSTEM_ATTACHMENTS,
                     CAP_FILESYSTEM_ATTACHMENT_DELIVERY,
                     CAP_MCP_REGISTRY,
@@ -1669,12 +1787,14 @@ async def _send_hello(
                     CAP_SIDE_CHAT_SETTINGS,
                     CAP_CODEX_SIDE_CHAT_RESUME,
                     CAP_LONG_BACKGROUND_TITLE_INSTRUCTIONS,
+                    CAP_PROJECT_INSTRUCTION_REFRESH,
                     *([EVENT_INGEST_CAPABILITY] if event_dispatcher is not None else []),
                 ],
                 telemetry_opt_out=_tel_opt_out,
                 direct_attach_port=direct_attach_port,
                 direct_attach_token=direct_attach_token,
                 connection_id=connection_id,
+                process_age_ms=process_age_ms,
                 harnesses=[
                     "claude-native",
                     "claude-sdk",
@@ -1700,6 +1820,7 @@ async def _handle_tunnel_frame(
     report_keep_warm: Callable[[], bool] | None = None,
     event_dispatcher: RunnerEventDispatcher | None = None,
     diagnostics: TunnelDiagnostics | None = None,
+    pending_bodies: dict[str, PendingRequestBody] | None = None,
 ) -> None:
     """Handle one server-to-runner tunnel frame.
 
@@ -1717,10 +1838,17 @@ async def _handle_tunnel_frame(
     :param report_keep_warm: Optional keep-warm report attached to each pong;
         see :func:`serve_tunnel`.
     :param diagnostics: Connection-local application frame and heartbeat observations.
+    :param pending_bodies: Connection-owned requests waiting for their body chunks;
+        ``None`` when this connection doesn't accept chunked bodies.
     :returns: None.
     """
     if diagnostics is not None:
         diagnostics.frame_received()
+    if isinstance(raw, bytes) and pending_bodies is not None:
+        chunk = decode_body_chunk(raw)
+        if chunk is not None:
+            await _receive_body_chunk(app, chunk, send_text, dispatch_tasks, pending_bodies)
+            return
     try:
         text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
         frame = decode_frame(text)
@@ -1747,15 +1875,16 @@ async def _handle_tunnel_frame(
     elif isinstance(frame, RequestFrame):
         if on_activity is not None:
             on_activity()
-        task = asyncio.create_task(
-            dispatch_via_asgi(app, frame, send_text),
-            name=f"ws-tunnel-dispatch:{frame.id}",
-        )
-        dispatch_tasks[frame.id] = task
-        task.add_done_callback(_forget_dispatch_task(dispatch_tasks, frame.id))
+        if frame.encoding == CHUNKED_BODY_ENCODING:
+            await _expect_body_chunks(app, frame, send_text, dispatch_tasks, pending_bodies)
+            return
+        _start_dispatch(app, frame, send_text, dispatch_tasks)
     elif isinstance(frame, RequestCancelFrame):
         if on_activity is not None:
             on_activity()
+        if pending_bodies is not None:
+            # Cancelled before its body was complete: drop what arrived.
+            pending_bodies.pop(frame.id, None)
         dispatch_task = dispatch_tasks.get(frame.id)
         if dispatch_task is not None:
             dispatch_task.cancel()
@@ -2018,6 +2147,132 @@ def _forget_ws_channel(
     return _callback
 
 
+@dataclass
+class PendingRequestBody:
+    """A request whose body is still arriving as chunks.
+
+    :param frame: The request frame, which announced ``body_length`` bytes.
+    :param data: The body bytes received so far.
+    """
+
+    frame: RequestFrame
+    data: bytearray = field(default_factory=bytearray)
+
+
+def _start_dispatch(
+    app: _ASGIApp,
+    frame: RequestFrame,
+    send_text: Callable[[str], Awaitable[None]],
+    dispatch_tasks: dict[str, asyncio.Task[None]],
+    body: bytes | None = None,
+) -> asyncio.Task[None]:
+    """Dispatch a request frame on its own task, tracked until it completes.
+
+    :param app: Runner ASGI application.
+    :param frame: The request frame.
+    :param send_text: Async WebSocket text sender.
+    :param dispatch_tasks: Mutable request-id-to-task map.
+    :param body: A body reassembled from chunks, if the frame didn't carry it.
+    :returns: The dispatch task.
+    """
+    # Pass ``body`` only for a chunked request, so an ordinary frame keeps the
+    # three-argument call that existing wrappers of ``dispatch_via_asgi`` expect.
+    coro = (
+        dispatch_via_asgi(app, frame, send_text)
+        if body is None
+        else dispatch_via_asgi(app, frame, send_text, body=body)
+    )
+    task = asyncio.create_task(coro, name=f"ws-tunnel-dispatch:{frame.id}")
+    dispatch_tasks[frame.id] = task
+    task.add_done_callback(_forget_dispatch_task(dispatch_tasks, frame.id))
+    return task
+
+
+async def _expect_body_chunks(
+    app: _ASGIApp,
+    frame: RequestFrame,
+    send_text: Callable[[str], Awaitable[None]],
+    dispatch_tasks: dict[str, asyncio.Task[None]],
+    pending_bodies: dict[str, PendingRequestBody] | None,
+) -> None:
+    """Hold a request frame until the body chunks it announced arrive.
+
+    :param app: Runner ASGI application.
+    :param frame: A request frame with ``encoding="chunks"``.
+    :param send_text: Async WebSocket text sender.
+    :param dispatch_tasks: Mutable request-id-to-task map.
+    :param pending_bodies: Connection-owned requests waiting for chunks.
+    """
+    if pending_bodies is None or frame.body_length is None:
+        await _send_invalid_body_response(send_text, frame.id, "chunked request body not accepted")
+        return
+    if frame.body_length == 0:
+        _start_dispatch(app, frame, send_text, dispatch_tasks, body=b"")
+        return
+    pending_bodies[frame.id] = PendingRequestBody(frame)
+
+
+async def _receive_body_chunk(
+    app: _ASGIApp,
+    chunk: BodyChunk,
+    send_text: Callable[[str], Awaitable[None]],
+    dispatch_tasks: dict[str, asyncio.Task[None]],
+    pending_bodies: dict[str, PendingRequestBody],
+) -> None:
+    """Add a body chunk to its request, and dispatch the request once it is whole.
+
+    :param app: Runner ASGI application.
+    :param chunk: The decoded chunk.
+    :param send_text: Async WebSocket text sender.
+    :param dispatch_tasks: Mutable request-id-to-task map.
+    :param pending_bodies: Connection-owned requests waiting for chunks.
+    """
+    pending = pending_bodies.get(chunk.request_id)
+    if pending is None:
+        # Its request was cancelled, or the frame announcing it never came.
+        _logger.debug(
+            "runner: dropping a body chunk for unknown request %r",
+            chunk.request_id,
+            extra={"session_id": runner_primary_session_id()},
+        )
+        return
+    pending.data += chunk.data
+    expected = pending.frame.body_length or 0
+    received = len(pending.data)
+    if received > expected or (chunk.last and received != expected):
+        del pending_bodies[chunk.request_id]
+        await _send_invalid_body_response(
+            send_text,
+            chunk.request_id,
+            f"request body length mismatch: announced {expected} bytes, received {received}",
+        )
+        return
+    if chunk.last:
+        del pending_bodies[chunk.request_id]
+        _start_dispatch(app, pending.frame, send_text, dispatch_tasks, body=bytes(pending.data))
+
+
+async def _send_invalid_body_response(
+    send_text: Callable[[str], Awaitable[None]], request_id: str, message: str
+) -> None:
+    """Answer a request whose body didn't arrive as announced with a 400.
+
+    :param send_text: Async WebSocket text sender.
+    :param request_id: Tunnel request id.
+    :param message: The reason.
+    """
+    body = json.dumps({"error": {"code": "invalid_input", "message": message}})
+    await send_text(
+        encode_frame(
+            ResponseHeadFrame(
+                id=request_id, status=400, headers=[["content-type", "application/json"]]
+            )
+        )
+    )
+    await send_text(encode_frame(ResponseBodyFrame(id=request_id, body=body, encoding="utf-8")))
+    await send_text(encode_frame(ResponseEndFrame(id=request_id)))
+
+
 def _forget_dispatch_task(
     dispatch_tasks: dict[str, asyncio.Task[None]],
     req_id: str,
@@ -2151,39 +2406,3 @@ class _CloseDetails:
 def _round_seconds(value: float | None) -> float | None:
     """Round a duration for a debug-log attribute; ``None`` passes through."""
     return None if value is None else round(value, 3)
-
-
-def _process_age_ms() -> int | None:
-    """Milliseconds since this process was created, or ``None`` if unknown.
-
-    On Linux both readings come from the kernel's boot-relative clock, so the
-    age is exact to a clock tick. psutil's creation time there is built on a
-    whole-second boot timestamp, which can be off by up to a second.
-    """
-    linux_age = _linux_process_age_ms()
-    if linux_age is not None:
-        return linux_age
-    import psutil
-
-    try:
-        created_at = psutil.Process().create_time()
-    except psutil.Error:
-        return None
-    return round((time.time() - created_at) * 1000)
-
-
-def _linux_process_age_ms(proc_root: str = "/proc") -> int | None:
-    """Process age from ``/proc/uptime`` and ``/proc/self/stat``; ``None`` off Linux.
-
-    :param proc_root: The procfs mount, e.g. ``"/proc"``; tests point it elsewhere.
-    """
-    try:
-        with open(f"{proc_root}/uptime", encoding="ascii") as uptime_file:
-            uptime_s = float(uptime_file.read().split()[0])
-        with open(f"{proc_root}/self/stat", encoding="ascii") as stat_file:
-            # Field 22 (starttime), counted after the parenthesized command name.
-            start_ticks = int(stat_file.read().rsplit(")", 1)[1].split()[19])
-        ticks_per_s = os.sysconf("SC_CLK_TCK")
-    except (OSError, ValueError, IndexError):
-        return None
-    return round((uptime_s - start_ticks / ticks_per_s) * 1000)

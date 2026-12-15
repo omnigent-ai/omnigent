@@ -835,6 +835,16 @@ _PROJECT_CONFIG_REFUSAL = (
             "provider unavailable",
             "codex_provider_changed",
         ),
+        (
+            -32600,
+            {
+                "type": "modelProviderPolicyConflict",
+                "modelProvider": "previous",
+                "requiredModelProvider": "gateway",
+            },
+            "provider not allowed",
+            "codex_provider_changed",
+        ),
         (-32600, {"type": "modelProviderMismatch"}, "provider unavailable", None),
         (
             -32600,
@@ -867,6 +877,7 @@ _PROJECT_CONFIG_REFUSAL = (
     ids=[
         "mismatch",
         "missing-provider",
+        "policy-conflict",
         "missing-detail",
         "unrelated-type",
         "internal-error",

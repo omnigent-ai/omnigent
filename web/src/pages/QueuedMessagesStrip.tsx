@@ -27,7 +27,7 @@ import { ARROW_UP_KEY, KeyboardShortcutTooltip } from "@/components/KeyboardShor
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import type { QueuedMessage } from "@/store/chatStore";
+import { isRateLimitHeld, isRateLimitRefused, type QueuedMessage } from "@/store/chatStore";
 import { attachmentFilename } from "@/lib/attachments";
 import { cn } from "@/lib/utils";
 
@@ -91,6 +91,24 @@ interface QueuedMessagesStripProps {
   widthClassName?: string;
 }
 
+/** When a message the server rate limited sends again on its own, or `null` when it isn't held. */
+function rateLimitResendAt(message: QueuedMessage): number | null {
+  return message.rateLimit?.resendAt ?? null;
+}
+
+/**
+ * Whether another of the messages was refused by a rate limit before `message`
+ * (the store's own rule: one never refused yields to any refused message), so
+ * `message` can't be sent ahead of it.
+ */
+function refusedEarlier(messages: QueuedMessage[], message: QueuedMessage): boolean {
+  const order = message.rateLimit?.order;
+  return messages.some(
+    (m) =>
+      m !== message && isRateLimitRefused(m) && (order === undefined || m.rateLimit!.order < order),
+  );
+}
+
 /** A single queued-message row, draggable by its grip when reordering is on. */
 function QueuedRow({
   message,
@@ -105,7 +123,7 @@ function QueuedRow({
   onDelete: (queueId: string) => void;
   onEdit: (queueId: string) => void;
   onSteer?: (queueId: string) => void;
-  /** The conversation waits for its host, so nothing can be sent now. */
+  /** The conversation waits for its host or out a rate limit, so nothing can be sent now. */
   steerBlocked: boolean;
   reorderable: boolean;
   /** Whether an empty composer's ↑ edits this row. */
@@ -297,30 +315,33 @@ export function QueuedMessagesStrip({
     useSensor(KeyboardSensor),
   );
 
-  if (messages.length === 0) return null;
+  // A send a rate limit refused stays in the transcript, as a pending message, until it goes.
+  const shown = messages.filter((m) => !isRateLimitHeld(m, messages));
+  if (shown.length === 0) return null;
 
   const handleDragEnd = (event: DragEndEvent) => {
     const { active, over } = event;
     if (onReorder === undefined || over === null || active.id === over.id) return;
-    const from = messages.findIndex((m) => m.queueId === active.id);
-    const to = messages.findIndex((m) => m.queueId === over.id);
+    const from = shown.findIndex((m) => m.queueId === active.id);
+    const to = shown.findIndex((m) => m.queueId === over.id);
     if (from === -1 || to === -1) return;
     // Dragging down past the target lands after it (before the next row, or the
     // end); dragging up lands before it. Mirrors dnd-kit sortable's semantics
     // and lets a drag reach the very end of the list.
-    const beforeQueueId = from < to ? (messages[to + 1]?.queueId ?? null) : messages[to]!.queueId;
+    const beforeQueueId = from < to ? (shown[to + 1]?.queueId ?? null) : shown[to]!.queueId;
     onReorder(String(active.id), beforeQueueId);
   };
 
-  const steerBlocked = messages.some((m) => m.waitingForHost);
-  const rows = messages.map((message) => (
+  const steerBlocked = messages.some((m) => m.waitingForHost || rateLimitResendAt(m) !== null);
+  const rows = shown.map((message) => (
     <QueuedRow
       key={message.queueId}
       message={message}
       onDelete={onDelete}
       onEdit={onEdit}
       onSteer={onSteer}
-      steerBlocked={steerBlocked}
+      // Nothing is sent past a message a rate limit refused earlier; its own Retry still works.
+      steerBlocked={steerBlocked || refusedEarlier(messages, message)}
       reorderable={onReorder !== undefined}
       recallsOnArrowUp={message.queueId === arrowUpRecallQueueId}
     />

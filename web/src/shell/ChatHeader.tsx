@@ -53,6 +53,9 @@ import { HeaderConversationMenu } from "./HeaderConversationMenu";
 import { SessionActionMenuItem } from "@/components/SessionActionMenuItem";
 import { HeaderProjectTag } from "./HeaderProjectTag";
 import { HeaderTitle } from "./HeaderTitle";
+import { SessionFamilySwitcher } from "./SessionFamilySwitcher";
+import { useSessionFamilyRows } from "@/hooks/useSessionFamilyRows";
+import { useNestedAgentsPlacement } from "@/lib/nestedAgentsPlacementPreferences";
 import { UNTITLED_CONVERSATION_LABEL } from "./sidebarNav";
 import { PresenceAvatars } from "@/components/PresenceAvatars";
 import type { Agent } from "@/hooks/useAgents";
@@ -199,6 +202,10 @@ interface ChatHeaderProps {
    * for the default folder glyph. Shown as the breadcrumb's leading segment.
    */
   projectIcon?: string | null;
+  /** Show the authorized Factory name before its Lead's session title. */
+  showProjectName?: boolean;
+  /** Hide project controls for the currently gated role row. */
+  projectReadOnly?: boolean;
   /**
    * Route the title links to (the parent session, when inside a sub-agent),
    * making the title a way back out. ``undefined`` renders it as plain text.
@@ -383,6 +390,8 @@ export function ChatHeader({
   conversationTitle,
   projectName,
   projectIcon,
+  showProjectName = false,
+  projectReadOnly = false,
   titleLinkTo,
   pageTitle,
   pageActions,
@@ -408,6 +417,8 @@ export function ChatHeader({
   mobileMenu,
 }: ChatHeaderProps) {
   const isMobile = useIsMobileViewport();
+  // Phones hide the title, so their sidebar keeps listing nested agents instead.
+  const nestedAgentsInTitle = useNestedAgentsPlacement() === "title" && !isMobile;
   // Floating panes give the switch to the chat pane's own strip.
   const viewToggleHost = useChatPaneViewToggleHost(workspaceConversationId ?? undefined);
   const info = useServerInfo();
@@ -574,6 +585,7 @@ export function ChatHeader({
         conversation={actionConversation}
         workingDirectory={workingDirectory}
         currentProject={projectName}
+        projectReadOnly={projectReadOnly}
         canShare={canShare}
         canFork={canFork}
         forkDisabledReason={forkDisabledReason}
@@ -611,6 +623,7 @@ export function ChatHeader({
       </div>
     ) : !pending &&
       !isMobile &&
+      !projectReadOnly &&
       actionConversation &&
       !isChildSession &&
       !isIndentedSibling(actionConversation) ? (
@@ -624,13 +637,29 @@ export function ChatHeader({
   // desktop, owner-managed top-level row. A sub-agent's title stays a
   // back-to-parent link (titleLinkTo wins over titleSlot in the breadcrumb),
   // and mobile keeps the Rename item in the kebab.
+  // With nested agents in the title, a family member's title opens the family menu.
+  const familyRows = useSessionFamilyRows(
+    nestedAgentsInTitle && !pending && !isChildSession ? (conversationId ?? null) : null,
+  );
+  const familyMenu =
+    conversationId && familyRows.length > 1 ? (
+      <SessionFamilySwitcher
+        conversationId={conversationId}
+        title={conversationTitle ?? UNTITLED_CONVERSATION_LABEL}
+        members={familyRows}
+        canAddNestedAgent={actionConversation != null && !actionConversation.archived}
+      />
+    ) : null;
   const titleSlot =
     !pending && !isMobile && actionConversation && !isChildSession ? (
       <HeaderTitle
         conversationId={actionConversation.id}
         title={conversationTitle ?? UNTITLED_CONVERSATION_LABEL}
+        idle={familyMenu ?? undefined}
       />
-    ) : null;
+    ) : (
+      familyMenu
+    );
   return (
     <header
       className={cn(
@@ -663,7 +692,7 @@ export function ChatHeader({
           Other page titles sit below that row. */}
       <div
         className={cn(
-          "flex min-w-0 items-center gap-1 md:gap-6",
+          "flex min-w-0 items-center gap-1 md:gap-6 md:has-[[data-factory-project-title]]:flex-1",
           !sidebarOpen && !canvas && !hasPageTitle && "traffic-light-clearance",
           !sidebarOpen &&
             hasPageTitle &&
@@ -709,6 +738,7 @@ export function ChatHeader({
             conversationTitle={conversationTitle ?? UNTITLED_CONVERSATION_LABEL}
             projectName={projectName}
             projectIcon={projectIcon}
+            showProjectName={showProjectName}
             projectTag={projectTag ?? undefined}
             titleSlot={titleSlot ?? undefined}
             titleLinkTo={titleLinkTo}
