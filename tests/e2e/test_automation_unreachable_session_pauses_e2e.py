@@ -19,6 +19,7 @@ Run::
 
 from __future__ import annotations
 
+import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -151,6 +152,9 @@ def test_automation_pauses_after_its_session_is_unreachable_ten_runs_in_a_row(
             ),
             timeout_s=60,
         )
+        # Runs are ordered by the second they were requested in, so the failures
+        # start a second after the delivered run, which would otherwise share one.
+        poll_until(lambda: time.time() >= first["scheduled_at"] + 1, timeout_s=5)
 
         failed: list[dict[str, Any]] = []
         while len(failed) < _MAX_FAILED_RUNS and _task(client, task_id)["state"] == "active":

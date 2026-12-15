@@ -168,9 +168,12 @@ is saved.
   couldn't start the runner) and pauses the task. Any other outcome breaks the
   streak: a delivered prompt, a deferred `rate_limited` start, or the run that
   paused the task before, so a resumed task pauses again only after 10 new
-  failures. The pause is guarded: a task edited, paused or completed while the
-  run dispatched is left as it is, and that run records `launch_failed`. Off,
-  or on an older scheduler, the task keeps firing as before.
+  failures. Runs requested in the same second (several Run now clicks) list by
+  id, not in the order they ran, so the streak takes in every run of its oldest
+  second. The pause is guarded: a task switched to another session or execution
+  target, paused or completed while the run dispatched is left as it is, and
+  that run records `launch_failed`. Off, or on an older scheduler, the task
+  keeps firing as before.
 - **Proof that a prompt was not sent.** A claim sets the run's `prompt_dispatch`
   to `not_started`. `StartupLease.begin_dispatch` sets it to `started` under the
   live lease, and the built-in executor calls it just before it sends the prompt

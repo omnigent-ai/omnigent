@@ -4646,6 +4646,65 @@ async def test_continue_pauses_after_ten_runs_in_a_row_cannot_reach_the_session(
         assert pauses == []
 
 
+# Earlier runs as (id rank, seconds after the first, error code; ``None`` succeeded)
+# and whether they pause the automation. Runs in one second list by id, highest
+# first, not in the order they ran.
+_SAME_SECOND_CASES = {
+    # Nine failures, then a delivered prompt in their second listed below them.
+    "delivery_listed_below_its_second": (
+        [(100 + i, 5, "launch_failed") for i in range(9)] + [(1, 5, None)],
+        False,
+    ),
+    # The run that paused it before, listed below nine failures of its second.
+    "pause_listed_below_its_second": (
+        [(1, 0, "session_unreachable_paused")] + [(100 + i, 0, "launch_failed") for i in range(9)],
+        False,
+    ),
+    # More runs in the oldest counted second than the read could list.
+    "second_longer_than_the_read": ([(100 + i, 0, "launch_failed") for i in range(25)], False),
+    # Nine failures sharing seconds after an earlier delivered prompt still pause.
+    "failures_sharing_seconds": (
+        [(1, 0, None)] + [(100 + i, 1 + i // 3, "launch_failed") for i in range(9)],
+        True,
+    ),
+}
+
+
+@pytest.mark.parametrize("case", list(_SAME_SECOND_CASES))
+def test_auto_pause_reads_every_run_of_the_oldest_counted_second(db_uri: str, case: str) -> None:
+    from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
+
+    earlier, pauses = _SAME_SECOND_CASES[case]
+    session_id = uuid.uuid4().hex
+    tasks = SqlAlchemyScheduledTaskStore(db_uri)
+    task = tasks.create(
+        uuid.uuid4().hex,
+        "Keep going",
+        "continue",
+        "FREQ=HOURLY",
+        "alice@example.com",
+        uuid.uuid4().hex,
+        "UTC",
+        session_mode="continue",
+        session_id=session_id,
+    )
+    base = 1_800_000_000
+    for rank, second, error_code in earlier:
+        tasks.create_run(
+            f"{rank:032x}",
+            task.id,
+            "succeeded" if error_code is None else "failed",
+            base + second,
+            conversation_id=session_id,
+            error_code=error_code,
+        )
+    current = f"{999:032x}"
+    tasks.create_run(current, task.id, "starting", base + 60, conversation_id=session_id)
+    deps = SimpleNamespace(scheduled_task_store=tasks)
+
+    assert fire_mod._earlier_runs_unreachable(deps, task, current) is pauses  # type: ignore[arg-type]
+
+
 @pytest.mark.asyncio
 async def test_auto_pause_counts_only_runs_into_the_session_it_continues_now() -> None:
     """Failures into a session the automation continued before don't count toward a pause."""

@@ -1756,13 +1756,26 @@ def _earlier_runs_unreachable(deps: FireDeps, task: ScheduledTask, run_id: str) 
     session the task continued before the owner pointed it at this one.
     """
     needed = UNREACHABLE_PAUSE_AFTER - 1
-    runs, _ = deps.scheduled_task_store.list_runs(task.id, limit=needed + 1)
-    earlier = [run for run in runs if run.id != run_id][:needed]
-    return len(earlier) == needed and all(
+    # Runs are listed newest scheduled first, and runs scheduled in the same second
+    # (such as several Run now requests) by id, not in the order they ran. So the
+    # streak takes in every run of its oldest run's second: one listed past the
+    # window may have run later, such as a delivered prompt or the run that paused
+    # the task. The extra rows show where that second ends.
+    limit = 2 * UNREACHABLE_PAUSE_AFTER
+    runs, _ = deps.scheduled_task_store.list_runs(task.id, limit=limit)
+    others = [run for run in runs if run.id != run_id]
+    if len(others) < needed:
+        return False
+    oldest_second = others[needed - 1].scheduled_at
+    streak = [run for run in others if run.scheduled_at >= oldest_second]
+    if len(runs) == limit and others[-1].scheduled_at == oldest_second:
+        # That second may hold more runs than were listed; its history can't pause.
+        return False
+    return all(
         run.status == "failed"
         and run.error_code == "launch_failed"
         and run.conversation_id == task.session_id
-        for run in earlier
+        for run in streak
     )
 
 
