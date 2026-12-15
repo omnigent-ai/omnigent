@@ -13,6 +13,7 @@ no failure message. The server here is real and configured only with
 
 from __future__ import annotations
 
+import os
 import re
 import time
 from collections.abc import Callable, Iterator
@@ -24,10 +25,19 @@ import pytest
 import yaml
 from playwright.sync_api import Page, Response, expect
 
-from tests._helpers.compat import compat_server_cwd, server_executable, server_pythonpath
+from tests._helpers.compat import (
+    COMPAT_SERVER_VERSION_ENV,
+    compat_server_cwd,
+    compat_server_python,
+    meets_min_server_version,
+    server_executable,
+    server_pythonpath,
+)
 from tests._helpers.live_server import isolated_local_server
 from tests.e2e_ui.conftest import _BUILD_OUTPUT, _REPO_ROOT
 
+# First release with traffic shedding and its per-class default hint.
+_MIN_SERVER_VERSION = "0.26.0"
 _TIMEOUT_MS = 30_000
 # How long people's writes stay shed, counted from the rename's first refusal.
 _SHED_S = 45.0
@@ -44,6 +54,12 @@ def shed_server(
     built_spa: None, tmp_path_factory: pytest.TempPathFactory
 ) -> Iterator[tuple[str, Path]]:
     """A server whose only shed setting is an override file; yields its URL and the file."""
+    # Checked here, not only by the marker: an older pinned server would fail to start.
+    pinned = os.environ.get(COMPAT_SERVER_VERSION_ENV) or "0"
+    if compat_server_python() is not None and not meets_min_server_version(
+        pinned, _MIN_SERVER_VERSION
+    ):
+        pytest.skip(f"server {pinned} predates traffic shedding ({_MIN_SERVER_VERSION})")
     root = tmp_path_factory.mktemp("shed_server")
     override = root / "shed"
     override.write_text("")
@@ -74,6 +90,7 @@ def _run_until(page: Page, check: Callable[[], bool], timeout_s: float) -> bool:
     return check()
 
 
+@pytest.mark.min_server_version(_MIN_SERVER_VERSION)
 def test_shed_rename_lands_after_the_shed_lifts_with_the_default_hint(
     page: Page, shed_server: tuple[str, Path]
 ) -> None:
@@ -141,11 +158,11 @@ def test_shed_rename_lands_after_the_shed_lifts_with_the_default_hint(
 
         failures: list[str] = []
         if attempts[0][1] != 429:
-            failures.append(f"the shed refused the rename's first try: got {attempts[0][1]}")
+            failures.append(f"the shed let the rename's first try through: {attempts[0][1]}")
         if not landed:
             failures.append(
-                f"the new name landed after the shed lifted at {lifted_at:.1f} s, with no second "
-                f"click: title is {server_title()!r}; rename attempts (s, status, Retry-After): "
+                f"the new name never landed after the shed lifted at {lifted_at:.1f} s: "
+                f"title is {server_title()!r}; rename attempts (s, status, Retry-After): "
                 f"{timeline}"
             )
         if page.get_by_text(re.compile(r"Couldn.t rename", re.IGNORECASE)).count():
