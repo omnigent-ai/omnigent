@@ -257,6 +257,7 @@ class DrainedInput:
     lifecycle_response_id: str | None = None
     uncertain: bool = False
     created_at: float | None = None
+    recorded_at: float | None = None
     retired: bool = False
 
 
@@ -303,8 +304,11 @@ class _Entry:
         carries the correct author on all clients.
     :param origin: What sent the message when no human typed it, e.g. ``"loop"``
         for a ``/loop`` run. Restored onto the committed item like ``created_by``.
-    :param created_at: ``time.monotonic()`` timestamp at record time,
-        used only for TTL eviction. A runner's hold report renews it.
+    :param created_at: ``time.monotonic()`` start of the retention lease, used
+        for TTL eviction and snapshot visibility. Runner hold reports and
+        heartbeats renew it.
+    :param recorded_at: ``time.monotonic()`` timestamp of the original record,
+        never renewed. The request-phase policy dedup counts from it.
     :param delivery_held_at: ``time.monotonic()`` timestamp of the runner's
         latest report that it still holds this input before handing it to the
         agent, e.g. while Codex is starting. ``None`` when it never reported one.
@@ -331,6 +335,7 @@ class _Entry:
     # Lambda (not ``_now`` directly) so a monkeypatched ``_now`` is
     # resolved at construction time rather than bound at class def.
     created_at: float = field(default_factory=lambda: _now())
+    recorded_at: float = field(default_factory=lambda: _now())
     held: bool = False
     uncertain: bool = False
     interrupted: bool = False
@@ -924,6 +929,7 @@ def restore(conversation_id: str, drained: DrainedInput) -> None:
             if _shell_command_text(drained.content) and drained.created_at is not None
             else _now()
         ),
+        recorded_at=drained.recorded_at if drained.recorded_at is not None else _now(),
         retired=drained.retired,
     )
     with _lock:
@@ -1119,6 +1125,28 @@ def has_pending(conversation_id: str) -> bool:
         )
 
 
+def has_recent_web_input(conversation_id: str) -> bool:
+    """
+    Report whether a web prompt recorded within the TTL is still awaiting its mirror.
+
+    The request-phase policy hook reads this to skip re-gating a prompt the web
+    composer already gated. It counts from each entry's record time, not its
+    renewed lease, so heartbeats keep an entry in the snapshot without extending
+    the window that exempts a later prompt.
+
+    :param conversation_id: Conversation/session id, e.g. ``"conv_abc123"``.
+    :returns: ``True`` iff an entry recorded within :data:`_TTL_S` is live and
+        not cancelled by interrupting (see :func:`mark_interrupted`).
+    """
+    with _lock:
+        now = _now()
+        _evict_stale_locked(conversation_id, now)
+        return any(
+            not entry.interrupted and now - entry.recorded_at <= _TTL_S
+            for _pending_id, entry in _active_entries(_pending.get(conversation_id, {}), now)
+        )
+
+
 def snapshot_for(conversation_id: str) -> list[dict[str, Any]]:
     """
     Return un-consumed messages for one session, for snapshot replay.
@@ -1132,9 +1160,8 @@ def snapshot_for(conversation_id: str) -> list[dict[str, Any]]:
     Returns deep copies of the stored content so a caller mutating the
     replayed entry cannot poison the index. Entries the person cancelled by
     interrupting (see :func:`mark_interrupted`) are left out, so a reload does
-    not redraw a bubble the web client already cleared. The native request-phase
-    policy hook (``routes_hooks``) also reads this as "a web prompt is in
-    flight", so a cancelled entry does not exempt a later prompt from its gate.
+    not redraw a bubble the web client already cleared. The request-phase policy
+    dedup reads :func:`has_recent_web_input` instead, not this snapshot.
 
     :param conversation_id: Conversation/session id to query, e.g.
         ``"conv_abc123"``.
@@ -1185,6 +1212,7 @@ def _drained_input(entry: _Entry) -> DrainedInput:
         native_turn_id=entry.native_turn_id,
         lifecycle_response_id=entry.lifecycle_response_id,
         created_at=entry.created_at,
+        recorded_at=entry.recorded_at,
         retired=entry.retired,
     )
 

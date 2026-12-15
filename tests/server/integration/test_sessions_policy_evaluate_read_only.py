@@ -433,6 +433,72 @@ async def test_request_phase_skips_gate_when_web_prompt_pending(
     assert gate_ran["called"] is False, "dedup must skip the gate when a web prompt is pending"
 
 
+async def test_request_phase_gate_runs_once_heartbeats_renewed_a_web_prompt_past_its_ttl(
+    auth_client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    db_uri: str,
+) -> None:
+    """
+    Heartbeat renewal keeps a queued web prompt visible but not exempting.
+
+    A running turn's heartbeats renew a queued entry's lease, so it stays in the
+    snapshot. The request-phase dedup counts from the record time, so a prompt
+    typed in the TUI after :data:`pending_inputs._TTL_S` still reaches the gate.
+    """
+    from omnigent.runtime import pending_inputs
+
+    clock = [1000.0]
+    monkeypatch.setattr(pending_inputs, "_now", lambda: clock[0])
+    held: dict[str, Any] = {}
+
+    async def _hold_and_decline(_request: Any, **kwargs: Any) -> bool:
+        held["phase"] = kwargs["phase"]
+        return False  # declined
+
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions._hold_native_ask_gate",
+        _hold_and_decline,
+    )
+    ask_policy = FunctionPolicySpec(
+        name="admin__ask",
+        on=None,
+        function=FunctionRef(path=f"{__name__}._ask_on_request"),
+    )
+    original_caps = get_caps()
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions.get_caps",
+        lambda: RuntimeCaps(
+            execution_timeout=original_caps.execution_timeout,
+            default_policies=[ask_policy],
+        ),
+    )
+
+    agent = await create_test_agent(auth_client, user=OWNER)
+    session_id = await _create_session_as(auth_client, OWNER, agent["id"])
+
+    queued = pending_inputs.record(session_id, [{"type": "input_text", "text": "delete prod"}])
+    try:
+        # Two heartbeats, each inside the lease, leave the entry 800 s past its record.
+        for _heartbeat in range(2):
+            clock[0] += pending_inputs._TTL_S * 2 / 3
+            pending_inputs.renew_queued(session_id)
+        assert [entry["pending_id"] for entry in pending_inputs.snapshot_for(session_id)] == [
+            queued
+        ]
+        resp = await auth_client.post(
+            f"/v1/sessions/{session_id}/policies/evaluate",
+            json=_request_request("typed in the terminal"),
+            headers={"X-Forwarded-Email": OWNER},
+        )
+    finally:
+        pending_inputs.reset_for_tests()
+
+    assert resp.status_code == 200, resp.text
+    # The renewed web entry no longer skips the gate: the TUI prompt was gated and declined.
+    assert held.get("phase") == Phase.REQUEST
+    assert resp.json()["result"] == "POLICY_ACTION_DENY"
+
+
 async def test_request_phase_gate_runs_when_the_only_queued_web_prompt_was_interrupted(
     auth_client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
