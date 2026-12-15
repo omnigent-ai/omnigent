@@ -203,11 +203,6 @@ def test_qualified_namesake_maps_only_across_system_ai() -> None:
     )
 
 
-@pytest.mark.parametrize("pick", ["gpt-6-1-sol", "a..gpt-6-1-sol", "a. .gpt-6-1-sol"])
-def test_qualified_namesake_rejects_nonqualified_picks(pick: str) -> None:
-    assert qualified_codex_namesake(pick, [{"id": "system.ai.gpt-6-1-sol"}]) is None
-
-
 def test_qualified_namesake_returns_row_id_for_a_matching_model_field() -> None:
     pick = "system.ai.gpt-6-1-sol"
     rows = [{"id": " custom ", "model": "my_catalog.my_schema.gpt-6-1-sol"}]

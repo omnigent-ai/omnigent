@@ -37,6 +37,7 @@ _PROVIDER_DEFAULT = "gpt-5.6-terra"
 _RETIRED_PICK = "gpt-5.4-retired"
 # Captured before the fixture swaps in its scripted resolver.
 _REAL_RESOLVE_NATIVE_CODEX_LAUNCH = codex_app.resolve_native_codex_launch
+_REAL_BUILD_CODEX_NATIVE_SERVER = codex_app.build_codex_native_server
 
 
 def _unavailable_notice(pick: str, launched: str) -> dict[str, str]:
@@ -67,6 +68,23 @@ class _LaunchHarness:
     response_status: dict[str, int]
     workspace_models: Mock
     routing: dict[str, bool]
+    servers: list[Any]
+
+    def use_real_launch_building(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Run the real resolver and server builder; only the app-server process is faked."""
+        monkeypatch.setattr(
+            codex_app, "resolve_native_codex_launch", _REAL_RESOLVE_NATIVE_CODEX_LAUNCH
+        )
+
+        def build_real_server(**kwargs: Any) -> Any:
+            self.builds.append(kwargs)
+            server = _REAL_BUILD_CODEX_NATIVE_SERVER(**kwargs)
+            self.servers.append(server)
+            return server
+
+        monkeypatch.setattr(codex_app, "build_codex_native_server", build_real_server)
+        monkeypatch.setattr(codex_app.CodexNativeAppServer, "start", AsyncMock())
+        monkeypatch.setattr(codex_app.CodexNativeAppServer, "close", AsyncMock())
 
     async def launch(self) -> SessionResourceView:
         """Run the production launch path, including snapshot and catalog reads."""
@@ -264,6 +282,7 @@ async def codex_launch_harness(
             response_status=response_status,
             workspace_models=workspace_models,
             routing=routing,
+            servers=[],
         )
     await runner_native._cancel_auto_forwarder_task(_SESSION_ID)
     runner_native._AUTO_CODEX_APP_SERVERS.pop(_SESSION_ID, None)
@@ -1009,24 +1028,23 @@ async def test_newer_pick_survives_reset_after_slow_fallback_launch(
 async def test_pick_launches_on_its_qualified_namesake(
     codex_launch_harness: _LaunchHarness, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A unique namesake launches through the real resolver, and the saved pick stays."""
+    """A unique namesake launches with the listed model in the server's real config."""
     harness = codex_launch_harness
     pick = "system.ai.gpt-6-1-sol"
     namesake = "my_catalog.my_schema.gpt-6-1-sol"
-    # Seeding and launch must both use the real resolver so their catalog fingerprints match.
-    monkeypatch.setattr(
-        codex_app, "resolve_native_codex_launch", _REAL_RESOLVE_NATIVE_CODEX_LAUNCH
-    )
+    harness.use_real_launch_building(monkeypatch)
     harness.snapshot["model_override"] = pick
     harness.seed_catalog([{"id": namesake, "isDefault": True}])
 
     await harness.launch()
 
     expected = _REAL_RESOLVE_NATIVE_CODEX_LAUNCH(model=namesake, spec=harness.agent_spec)
-    overrides = harness.builds[0]["extra_config_overrides"]
-    assert harness.builds[0]["model"] == namesake
+    overrides = harness.servers[0].config_overrides
+    assert expected.config_overrides, "the provider must contribute overrides"
     assert set(expected.config_overrides) <= set(overrides)
+    assert f"model={json.dumps(namesake)}" in overrides
     assert all(pick not in override for override in overrides)
+    assert harness.builds[0]["model"] == namesake
     assert harness.resets == []
     assert harness.notices == []
     harness.probe.assert_not_awaited()
@@ -1035,10 +1053,11 @@ async def test_pick_launches_on_its_qualified_namesake(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("refresh", ["namesake-listed", "namesake-gone", "error"])
 async def test_stale_qualified_namesake_waits_for_fresh_catalog(
-    refresh: str, codex_launch_harness: _LaunchHarness
+    refresh: str, codex_launch_harness: _LaunchHarness, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Only a fresh listing decides a stale namesake: a different namesake, none, or no answer."""
     harness = codex_launch_harness
+    harness.use_real_launch_building(monkeypatch)
     pick = "system.ai.gpt-6-1-sol"
     stale_namesake = "my_catalog.my_schema.gpt-6-1-sol"
     fresh_namesake = "other_catalog.other_schema.gpt-6-1-sol"
@@ -1064,12 +1083,12 @@ async def test_stale_qualified_namesake_waits_for_fresh_catalog(
         "error": pick,
     }[refresh]
     assert harness.builds[0]["model"] == expected_model
+    assert f"model={json.dumps(expected_model)}" in harness.servers[0].config_overrides
     if refresh == "namesake-gone":
         assert harness.resets == [{"expected_model_override": pick}]
         assert harness.notices == [_unavailable_notice(pick, _PROVIDER_DEFAULT)]
     else:
         assert harness.resets == []
         assert harness.notices == []
-    assert model_catalog_store.read_catalog("codex-native", fingerprint) == (
-        stale_rows if refresh == "error" else fresh_rows
-    )
+    stored = model_catalog_store.read_catalog("codex-native", fingerprint)
+    assert stored == (stale_rows if refresh == "error" else fresh_rows)
