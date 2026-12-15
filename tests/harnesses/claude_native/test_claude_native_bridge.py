@@ -11186,14 +11186,17 @@ def test_ensure_trusted_creates_config_when_missing(
     does not block on its TUI prompts.
     """
     config_path = _redirect_home(monkeypatch, tmp_path / "home")
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "bridge"
+    )
     workspace = tmp_path / "worktrees" / "feature-x"
     workspace.mkdir(parents=True)
-    added_dir = tmp_path / "bridge" / "agent-skills"
+    added_dir = tmp_path / "bridge" / "session-a" / "agent-skills"
     added_dir.mkdir(parents=True)
     (tmp_path / "bridge-link").symlink_to(tmp_path / "bridge", target_is_directory=True)
 
     ensure_claude_workspace_trusted(
-        workspace, added_dirs=(tmp_path / "bridge-link" / "agent-skills",)
+        workspace, added_dirs=(tmp_path / "bridge-link" / "session-a" / "agent-skills",)
     )
 
     data = json.loads(config_path.read_text())
@@ -11207,8 +11210,49 @@ def test_ensure_trusted_creates_config_when_missing(
     # without this Claude shows "Do you trust the files in this folder?".
     assert data["projects"][str(workspace.resolve())]["hasTrustDialogAccepted"] is True
     # Without this Claude 2.1.326+ asks "Adding a new directory", and Escape exits.
-    assert data["projects"][str(added_dir.resolve())]["hasTrustDialogAccepted"] is True
-    assert str(tmp_path / "bridge-link" / "agent-skills") not in data["projects"]
+    # The overlay is trusted through the resolved bridge root.
+    bridge_root = (tmp_path / "bridge").resolve()
+    assert data["projects"][str(bridge_root)]["hasTrustDialogAccepted"] is True
+    assert str(added_dir.resolve()) not in data["projects"]
+    assert str(tmp_path / "bridge-link") not in data["projects"]
+
+
+def test_ensure_trusted_bridge_root_entry_serves_every_session(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A second session's overlay under the trusted bridge root writes nothing.
+
+    Without a per-session write there is no new entry for a concurrent rewrite
+    of the config to drop, and the config stops growing by one entry per session.
+    An added directory outside the bridge root keeps its own entry.
+    """
+    config_path = _redirect_home(monkeypatch, tmp_path / "home")
+    bridge_root = tmp_path / "bridge"
+    monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", bridge_root)
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    first, second = (bridge_root / name / "agent-skills" for name in ("session-a", "session-b"))
+    first.mkdir(parents=True)
+    second.mkdir(parents=True)
+
+    ensure_claude_workspace_trusted(workspace, added_dirs=(first,))
+    before = config_path.read_bytes()
+    ensure_claude_workspace_trusted(workspace, added_dirs=(second,))
+
+    assert config_path.read_bytes() == before
+    assert set(json.loads(before)["projects"]) == {
+        str(workspace.resolve()),
+        str(bridge_root.resolve()),
+    }
+
+    outside = tmp_path / "shared-skills"
+    outside.mkdir()
+    ensure_claude_workspace_trusted(workspace, added_dirs=(outside,))
+
+    projects = json.loads(config_path.read_text())["projects"]
+    assert projects[str(outside.resolve())]["hasTrustDialogAccepted"] is True
 
 
 def test_ensure_trusted_declines_auto_default_question_for_onboarded_user(
@@ -11296,16 +11340,18 @@ def test_ensure_trusted_idempotent_does_not_rewrite(
     no-op path (not merely that the values end up correct).
     """
     config_path = _redirect_home(monkeypatch, tmp_path / "home")
+    bridge_root = tmp_path / "bridge"
+    monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", bridge_root)
     workspace = tmp_path / "worktrees" / "feature-z"
     workspace.mkdir(parents=True)
-    added_dir = tmp_path / "bridge" / "agent-skills"
+    added_dir = bridge_root / "session-a" / "agent-skills"
     added_dir.mkdir(parents=True)
     already = {
         "hasCompletedOnboarding": True,
         "hasSeenAutoDefaultNudge": True,
         "projects": {
             str(workspace.resolve()): {"hasTrustDialogAccepted": True},
-            str(added_dir.resolve()): {"hasTrustDialogAccepted": True},
+            str(bridge_root.resolve()): {"hasTrustDialogAccepted": True},
         },
     }
     # Compact, no indentation — distinct from the helper's indent=2 output.
