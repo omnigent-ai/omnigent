@@ -2313,6 +2313,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         label_values: Mapping[str, Collection[str]],
         *,
         after: str | None = None,
+        include_archived: bool = False,
     ) -> PagedList[Conversation]:
         """Examine the next window of the parent's children and hydrate its matches.
 
@@ -2328,19 +2329,22 @@ class SqlAlchemyConversationStore(ConversationStore):
             or self._conv_engine.dialect.name == "sqlite"
         ):
             return super().find_sub_agent_children_by_label_page(
-                parent_conversation_id, label_values, after=after
+                parent_conversation_id,
+                label_values,
+                after=after,
+                include_archived=include_archived,
             )
         matched_ids, last_id, has_more = self._sub_agent_child_label_window(
-            parent_conversation_id, label_values, after
+            parent_conversation_id, label_values, after, include_archived=include_archived
         )
         children: dict[str, Conversation] = {}
         for batch_ids in batched(matched_ids, _CHILD_LABEL_HYDRATE_BATCH_SIZE):
             children.update(self.get_conversations(list(batch_ids)))
-        # A match archived or deleted since the window was read is not listed either.
+        # Recheck archival after hydration; deletion can also race the window read.
         data = [
             children[child_id]
             for child_id in matched_ids
-            if child_id in children and not children[child_id].archived
+            if child_id in children and (include_archived or not children[child_id].archived)
         ]
         return PagedList(
             data=data,
@@ -2354,6 +2358,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         parent_conversation_id: str,
         label_values: Mapping[str, Collection[str]],
         after: str | None,
+        *,
+        include_archived: bool = False,
     ) -> tuple[list[str], str | None, bool]:
         """
         Match labels over the next ``_CHILD_LABEL_WINDOW`` children of a parent.
@@ -2368,7 +2374,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         :param label_values: Accepted values per label key; keys with no values
             are ignored.
         :param after: Id of the last child the previous window examined, or ``None``.
-        :returns: The window's unarchived matching child ids in ``list_conversations``
+        :param include_archived: Also match archived children.
+        :returns: The window's matching child ids in ``list_conversations``
             order, the last child id examined (``None`` for an empty window), and
             whether children remain after it.
         :raises StaleCursorError: If *after* no longer exists.
@@ -2433,7 +2440,15 @@ class SqlAlchemyConversationStore(ConversationStore):
             rows = session.execute(
                 select(
                     window.c.id,
-                    case((and_(window.c.archived.is_(False), label_match), 1), else_=0),
+                    case(
+                        (
+                            label_match
+                            if include_archived
+                            else and_(window.c.archived.is_(False), label_match),
+                            1,
+                        ),
+                        else_=0,
+                    ),
                 ).order_by(desc(window.c.created_at), desc(window.c.tiebreaker))
             ).all()
         has_more = len(rows) > _CHILD_LABEL_WINDOW
