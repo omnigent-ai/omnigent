@@ -5455,6 +5455,7 @@ def server(
         project_store=project_store,
         preference_store=preference_store,
         memory_store=memory_store,
+        managed_memory_opt_out=True,
         space_store=space_store,
         auth_provider=auth_provider,
         host_store=host_store,

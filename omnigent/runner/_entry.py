@@ -1778,7 +1778,10 @@ def _load_agent_spec_bundle(
     from omnigent.mcp_selection import MCP_SELECTION_HEADER, selected_mcp_spec
     from omnigent.memory_availability import (
         MEMORY_HEADER,
+        MEMORY_OPT_OUT_HEADER,
+        MEMORY_PREFERENCE_HEADER,
         MEMORY_SEARCH_HEADER,
+        with_memory_preference,
         without_memory_search,
         without_memory_tools,
     )
@@ -1821,9 +1824,13 @@ def _load_agent_spec_bundle(
         if resp.headers.get(SPACES_HEADER) != "1":
             spec = without_space_tools(spec)
         if resp.headers.get(MEMORY_HEADER) != "1":
-            spec = without_memory_tools(spec)
+            spec = without_memory_tools(
+                spec, opted_out=resp.headers.get(MEMORY_OPT_OUT_HEADER) == "1"
+            )
         elif resp.headers.get(MEMORY_SEARCH_HEADER) != "1":
             spec = without_memory_search(spec)
+        if resp.headers.get(MEMORY_PREFERENCE_HEADER) == "1":
+            spec = with_memory_preference(spec)
         _apply_host_interactive_shells(spec)
         # After the shells hook so replaced native-wrapper terminals get the grants too.
         _apply_host_sandbox_grants(spec)

@@ -5456,6 +5456,21 @@
         "title": "MCPServerSummary",
         "type": "object"
       },
+      "ManagedMemorySettings": {
+        "additionalProperties": false,
+        "description": "The caller's workspace-wide choice, independent of service availability.",
+        "properties": {
+          "enabled": {
+            "title": "Enabled",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "enabled"
+        ],
+        "title": "ManagedMemorySettings",
+        "type": "object"
+      },
       "MarkAllReadRequest": {
         "additionalProperties": false,
         "description": "Body for `POST /v1/inbox/items/mark-read`.\n\n`agent_id` limits the mark to one posting agent's items, as the web\nInbox does on that agent's tab. Each call marks one bounded batch; pass the\nreply's `next_cursor` as `after` until it is `null`.",
@@ -31055,6 +31070,66 @@
         "summary": "Fork Session",
         "tags": [
           "sessions"
+        ]
+      }
+    },
+    "/v1/settings/managed-memory": {
+      "get": {
+        "operationId": "get_managed_memory_v1_settings_managed_memory_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagedMemorySettings"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Managed Memory",
+        "tags": [
+          "settings"
+        ]
+      },
+      "put": {
+        "operationId": "save_managed_memory_v1_settings_managed_memory_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ManagedMemorySettings"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagedMemorySettings"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Save Managed Memory",
+        "tags": [
+          "settings"
         ]
       }
     },

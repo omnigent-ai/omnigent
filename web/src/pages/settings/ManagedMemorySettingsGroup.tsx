@@ -1,0 +1,414 @@
+import { useEffect, useRef, useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { SettingsGroup } from "@/components/SettingsGroup";
+import { SettingsLabel } from "@/components/SettingsLabel";
+import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
+import { Switch } from "@/components/ui/switch";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { useViewerId } from "@/hooks/useViewerId";
+import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { getOmnigentHostGeneration, getOmnigentServerIdentity } from "@/lib/host";
+import { authenticatedFetch } from "@/lib/identity";
+import { MANAGED_MEMORY_ENTRY } from "@/pages/settings/search/catalog/general";
+import { SettingsItem } from "@/pages/settings/search/SettingsItem";
+import {
+  settingsControlProps,
+  settingsDescriptionId,
+  settingsLabelId,
+} from "@/pages/settings/search/settingsControl";
+import {
+  SettingsDataRegion,
+  settingsOverlayProps,
+} from "@/pages/settings/search/settingsOwnership";
+
+interface MemoryEntry {
+  path: string;
+  description: string | null;
+  content: string;
+}
+
+interface MemoryPage {
+  entries: MemoryEntry[];
+  next_page_token: string | null;
+}
+
+async function readResponse<T>(response: Response): Promise<T> {
+  if (!response.ok) throw new Error(`Request failed (${response.status})`);
+  return (await response.json()) as T;
+}
+
+async function deleteMemory(path: string): Promise<void> {
+  const response = await authenticatedFetch(`/v1/memory/entry?${new URLSearchParams({ path })}`, {
+    method: "DELETE",
+    retryRateLimited: false,
+  });
+  await readResponse<{ deleted: boolean }>(response);
+}
+
+export function ManagedMemorySettingsGroup() {
+  const info = useServerInfo();
+  const viewer = useViewerId();
+  const server = getOmnigentServerIdentity() ?? `mount:${getOmnigentHostGeneration()}`;
+  if (info === "loading" || info.memory !== true || !viewer) return null;
+  return <MemorySettings key={`${server}:${viewer}`} server={server} viewer={viewer} />;
+}
+
+export interface MemorySettingsProps {
+  server: string;
+  viewer: string;
+}
+
+function MemorySettings({ server, viewer }: MemorySettingsProps) {
+  const client = useQueryClient();
+  const [tokens, setTokens] = useState<(string | null)[]>([null]);
+  const [pageIndex, setPageIndex] = useState(0);
+  const [selected, setSelected] = useState<Set<string>>(() => new Set());
+  const [viewed, setViewed] = useState<string | null>(null);
+  const [confirm, setConfirm] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState<string | null>(null);
+  const active = useRef(true);
+  useEffect(() => {
+    active.current = true;
+    return () => {
+      active.current = false;
+    };
+  }, []);
+
+  const baseKey = ["managed-memory", server, viewer];
+  const preferenceKey = [...baseKey, "preference"];
+  const preference = useQuery({
+    queryKey: preferenceKey,
+    queryFn: async ({ signal }) => {
+      const response = await authenticatedFetch("/v1/settings/managed-memory", { signal });
+      if (response.status === 404) return null;
+      return readResponse<{ enabled: boolean }>(response);
+    },
+  });
+  const savePreference = useMutation({
+    mutationFn: async (enabled: boolean) =>
+      readResponse<{ enabled: boolean }>(
+        await authenticatedFetch("/v1/settings/managed-memory", {
+          method: "PUT",
+          retryRateLimited: false,
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ enabled }),
+        }),
+      ),
+    onSuccess: (saved) => client.setQueryData(preferenceKey, saved),
+  });
+  const page = useQuery({
+    queryKey: [...baseKey, "page", tokens[pageIndex]],
+    queryFn: async ({ signal }) => {
+      const params = new URLSearchParams();
+      const token = tokens[pageIndex];
+      if (token) params.set("page_token", token);
+      return readResponse<MemoryPage>(
+        await authenticatedFetch(`/v1/memory/entries${token ? `?${params}` : ""}`, { signal }),
+      );
+    },
+  });
+  const detail = useQuery({
+    queryKey: [...baseKey, "entry", viewed],
+    enabled: viewed !== null,
+    queryFn: async ({ signal }) =>
+      readResponse<MemoryEntry>(
+        await authenticatedFetch(`/v1/memory/entry?${new URLSearchParams({ path: viewed! })}`, {
+          signal,
+        }),
+      ),
+  });
+  const entries = page.data?.entries ?? [];
+  const allOnPage = entries.length > 0 && entries.every((entry) => selected.has(entry.path));
+
+  function selectPage() {
+    setSelected((previous) => {
+      const next = new Set(previous);
+      for (const entry of entries) {
+        if (allOnPage) next.delete(entry.path);
+        else next.add(entry.path);
+      }
+      return next;
+    });
+  }
+
+  async function removeSelected() {
+    if (busy) return;
+    setBusy(true);
+    setMessage(null);
+    const paths = [...selected];
+    const failed: string[] = [];
+    let cursor = 0;
+    let succeeded = 0;
+    const worker = async () => {
+      while (active.current && cursor < paths.length) {
+        const path = paths[cursor++];
+        try {
+          // oxlint-disable-next-line no-await-in-loop -- workers bound concurrent deletes.
+          await deleteMemory(path);
+          succeeded++;
+        } catch {
+          failed.push(path);
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(4, paths.length) }, worker));
+    if (!active.current) return;
+    setSelected(new Set(failed));
+    setViewed(null);
+    setTokens([null]);
+    setPageIndex(0);
+    await client.invalidateQueries({ queryKey: baseKey });
+    if (!active.current) return;
+    setMessage(
+      failed.length
+        ? `${succeeded} removed or already absent. ${failed.length} could not be deleted; they remain selected for retry.`
+        : `${succeeded} removed or already absent.`,
+    );
+    setConfirm(false);
+    setBusy(false);
+  }
+
+  return (
+    <SettingsGroup title="Managed memory" testId="settings-group-managed-memory">
+      <SettingsItem entry={MANAGED_MEMORY_ENTRY}>
+        {preference.isSuccess && !preference.isFetching && preference.data != null && (
+          <div className="mb-4 flex items-start justify-between gap-6 border-b border-border pb-4">
+            <div className="min-w-0 text-sm">
+              <p className="font-medium">Use managed memory</p>
+              <p className="mt-1 text-muted-foreground">
+                Turning this off stops managed-memory reads and writes in new and ongoing sessions.
+                Saved memories remain available below to view and delete. Existing chat context is
+                unchanged.
+              </p>
+            </div>
+            <Switch
+              {...settingsControlProps(MANAGED_MEMORY_ENTRY, "toggle")}
+              checked={preference.data?.enabled === true}
+              disabled={!preference.data || savePreference.isPending}
+              onCheckedChange={(enabled) => savePreference.mutate(enabled)}
+              className="mt-0.5 shrink-0"
+            />
+          </div>
+        )}
+        {preference.isError && (
+          <p role="alert" className="mb-3 text-sm">
+            Could not load memory setting.{" "}
+            <Button
+              variant="ghost"
+              size="sm"
+              {...settingsControlProps(MANAGED_MEMORY_ENTRY, "retryPreference")}
+              onClick={() => void preference.refetch()}
+            >
+              Retry
+            </Button>
+          </p>
+        )}
+        {savePreference.isError && (
+          <p role="alert" className="mb-3 text-sm">
+            Could not save memory setting. Your saved choice is unchanged. Try again.
+          </p>
+        )}
+        <SettingsLabel
+          label={MANAGED_MEMORY_ENTRY.label}
+          labelId={settingsLabelId(MANAGED_MEMORY_ENTRY)}
+          descriptionId={settingsDescriptionId(MANAGED_MEMORY_ENTRY)}
+          description={MANAGED_MEMORY_ENTRY.description}
+        />
+        <p className="mt-2 text-sm text-muted-foreground">
+          To import existing memories, use the /import-memory skill or ask Omnigent to import them
+          in a session on a connected, running host with your files.
+        </p>
+        {page.isPending && <p className="mt-4 text-sm">Loading memories...</p>}
+        {page.isError && (
+          <div className="mt-4 text-sm" role="alert">
+            Could not load memories.{" "}
+            <Button
+              variant="ghost"
+              size="sm"
+              {...settingsControlProps(MANAGED_MEMORY_ENTRY, "retryList")}
+              onClick={() => void page.refetch()}
+            >
+              Retry
+            </Button>
+          </div>
+        )}
+        {page.data && (
+          <div className="mt-4">
+            <div className="flex flex-wrap items-center gap-3">
+              <label className="flex items-center gap-2 text-sm">
+                <input
+                  type="checkbox"
+                  {...settingsControlProps(MANAGED_MEMORY_ENTRY, "selectPage")}
+                  checked={allOnPage}
+                  disabled={!entries.length || busy}
+                  onChange={selectPage}
+                />
+                Select all on this page
+              </label>
+              <span className="text-sm text-muted-foreground">
+                {selected.size} selected across pages
+              </span>
+              <Button
+                variant="destructive"
+                size="sm"
+                {...settingsControlProps(MANAGED_MEMORY_ENTRY, "delete")}
+                disabled={!selected.size || busy}
+                onClick={() => setConfirm(true)}
+              >
+                Delete selected
+              </Button>
+            </div>
+            {entries.length === 0 && (
+              <p className="mt-3 text-sm text-muted-foreground">No memories on this page.</p>
+            )}
+            <SettingsDataRegion
+              entry={MANAGED_MEMORY_ENTRY}
+              region="entries"
+              className="mt-3 divide-y divide-border"
+            >
+              {entries.map((entry) => (
+                <div
+                  key={entry.path}
+                  data-settings-region-row
+                  className="flex items-start gap-3 py-3"
+                >
+                  <Checkbox
+                    data-settings-row-action="select"
+                    aria-label={`Select ${entry.path}`}
+                    checked={selected.has(entry.path)}
+                    disabled={busy}
+                    onCheckedChange={(checked) =>
+                      setSelected((previous) => {
+                        const next = new Set(previous);
+                        if (checked === true) next.add(entry.path);
+                        else next.delete(entry.path);
+                        return next;
+                      })
+                    }
+                  />
+                  <div className="min-w-0 flex-1">
+                    <p className="break-all text-sm font-medium">{entry.path}</p>
+                    {entry.description && (
+                      <p className="mt-1 break-words text-sm text-muted-foreground">
+                        {entry.description}
+                      </p>
+                    )}
+                    {viewed === entry.path && (
+                      <div className="mt-2 text-sm">
+                        {detail.isPending && <p>Loading memory...</p>}
+                        {detail.isError && (
+                          <p role="alert">
+                            Could not load memory.{" "}
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              {...settingsControlProps(MANAGED_MEMORY_ENTRY, "retryDetail")}
+                              onClick={() => void detail.refetch()}
+                            >
+                              Retry
+                            </Button>
+                          </p>
+                        )}
+                        {detail.data && (
+                          <pre className="whitespace-pre-wrap break-words font-sans">
+                            {detail.data.content}
+                          </pre>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    data-settings-row-action="view"
+                    aria-label="View memory"
+                    onClick={() => setViewed(viewed === entry.path ? null : entry.path)}
+                  >
+                    {viewed === entry.path ? "Hide" : "View"}
+                  </Button>
+                </div>
+              ))}
+            </SettingsDataRegion>
+            <div className="mt-3 flex flex-wrap gap-2">
+              <Button
+                variant="outline"
+                size="sm"
+                {...settingsControlProps(MANAGED_MEMORY_ENTRY, "previous")}
+                disabled={pageIndex === 0 || busy}
+                onClick={() => {
+                  setViewed(null);
+                  setPageIndex(pageIndex - 1);
+                }}
+              >
+                Previous
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                {...settingsControlProps(MANAGED_MEMORY_ENTRY, "next")}
+                disabled={!page.data.next_page_token || busy}
+                onClick={() => {
+                  setViewed(null);
+                  setTokens([...tokens.slice(0, pageIndex + 1), page.data.next_page_token]);
+                  setPageIndex(pageIndex + 1);
+                }}
+              >
+                Next
+              </Button>
+            </div>
+          </div>
+        )}
+        {message && (
+          <p role="status" className="mt-3 text-sm">
+            {message}
+          </p>
+        )}
+        <Dialog
+          open={confirm}
+          onOpenChange={(open) => {
+            if (!busy) setConfirm(open);
+          }}
+        >
+          <DialogContent
+            {...settingsOverlayProps(MANAGED_MEMORY_ENTRY, "delete")}
+            showCloseButton={!busy}
+          >
+            <DialogHeader>
+              <DialogTitle>Delete selected memories?</DialogTitle>
+              <DialogDescription>
+                Delete {selected.size} selected memories across pages? This cannot be undone.
+              </DialogDescription>
+            </DialogHeader>
+            <DialogFooter>
+              <Button
+                variant="ghost"
+                data-settings-dialog-action="Cancel"
+                disabled={busy}
+                onClick={() => setConfirm(false)}
+              >
+                Cancel
+              </Button>
+              <Button
+                variant="destructive"
+                {...settingsControlProps(MANAGED_MEMORY_ENTRY, "confirmDelete")}
+                loading={busy}
+                onClick={() => void removeSelected()}
+              >
+                Delete memories
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+      </SettingsItem>
+    </SettingsGroup>
+  );
+}

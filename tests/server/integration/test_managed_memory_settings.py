@@ -1,0 +1,423 @@
+"""Workspace memory preferences through the settings, memory, bundle and launch paths."""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import tarfile
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import httpx
+import pytest
+from click.testing import CliRunner
+from fastapi import APIRouter, FastAPI
+from sqlalchemy import event
+from sqlalchemy.orm import Session
+from starlette.testclient import TestClient
+
+from omnigent import cli as omnigent_cli
+from omnigent.db.account_authority import account_checks_scope
+from omnigent.db.db_models import workspace_scope
+from omnigent.db.preference_rows import upsert_preference_row
+from omnigent.db.utils import get_or_create_engine
+from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.memory_availability import (
+    MEMORY_HEADER,
+    MEMORY_OPT_OUT_HEADER,
+    MEMORY_PREFERENCE_HEADER,
+    without_memory_tools,
+)
+from omnigent.runner._entry import _load_agent_spec_bundle
+from omnigent.runner.identity import (
+    ORCHESTRATION_SOURCE_HEADER,
+    RUNNER_TUNNEL_TOKEN_HEADER,
+    token_bound_runner_id,
+)
+from omnigent.runner.memory_guidance import memory_startup_guidance
+from omnigent.runner.native.orchestration import _claude_auto_memory_env, _codex_own_memory_launch
+from omnigent.server import app as upstream_app
+from omnigent.server.auth import LEVEL_OWNER, UnifiedAuthProvider
+from omnigent.server.feature_flags import Feature
+from omnigent.server.graceful_shutdown import ShutdownSignalingServer
+from omnigent.server.routes.memory import create_memory_router
+from omnigent.server.routes.sessions.routes_agent import register_agent_routes
+from omnigent.server.routes.user_settings import create_user_settings_router
+from omnigent.spec.types import AgentSpec
+from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+from omnigent.stores.artifact_store.local import LocalArtifactStore
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.memory_store.sqlalchemy_store import SqlAlchemyMemoryStore
+from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from omnigent.stores.user_settings_store import UserSettingsStore
+
+_EMAIL = "alice@example.test"
+_OTHER_EMAIL = "bob@example.test"
+
+
+@pytest.fixture
+def memory_settings_server(tmp_path):
+    """Real SQL stores and product routes; header auth replaces the external identity proxy."""
+    metadata = f"sqlite:///{tmp_path / 'metadata.db'}"
+    history = f"sqlite:///{tmp_path / 'history.db'}"
+    with account_checks_scope(False):
+        conversations = SqlAlchemyConversationStore(metadata, history)
+        permissions = SqlAlchemyPermissionStore(metadata)
+        agents = SqlAlchemyAgentStore(metadata, history)
+        artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
+        settings = UserSettingsStore(metadata)
+        memory = SqlAlchemyMemoryStore(metadata)
+        session_id = "a" * 32
+        token = "synthetic-runner-binding"
+        agents.create("b" * 32, "test-agent", "test-bundle")
+        bundle = io.BytesIO()
+        config = b"name: memory-test\nprompt: hello\nexecutor:\n  harness: claude-sdk\n"
+        with tarfile.open(fileobj=bundle, mode="w:gz") as archive:
+            member = tarfile.TarInfo("omnigent.yaml")
+            member.size = len(config)
+            archive.addfile(member, io.BytesIO(config))
+        artifacts.put("test-bundle", bundle.getvalue())
+        conversations.create_conversation(
+            conversation_id=session_id,
+            agent_id="b" * 32,
+            runner_id=token_bound_runner_id(token),
+        )
+        permissions.ensure_user(_EMAIL)
+        permissions.grant(_EMAIL, session_id, LEVEL_OWNER)
+
+    app = FastAPI()
+    gate = SimpleNamespace(on=True)
+    app.state.feature_flags = SimpleNamespace(
+        enabled=lambda feature: gate.on if feature == Feature.MEMORY else False
+    )
+    app.state.memory_available = lambda: gate.on
+    app.state.memory_search_available = lambda: False
+    app.state.managed_memory_opt_out = True
+    app.state.user_settings_store = settings
+
+    @app.middleware("http")
+    async def bind_workspace(request, call_next):
+        with (
+            workspace_scope(int(request.headers.get("x-test-workspace", "0"))),
+            account_checks_scope(False),
+        ):
+            return await call_next(request)
+
+    auth = UnifiedAuthProvider("header", header_name="x-test-user", local_single_user=False)
+    app.include_router(create_user_settings_router(settings, auth), prefix="/v1")
+    app.include_router(
+        create_memory_router(
+            memory,
+            auth_provider=auth,
+            conversation_store=conversations,
+            permission_store=permissions,
+            user_settings_store=settings,
+        ),
+        prefix="/v1",
+    )
+    router = APIRouter()
+    register_agent_routes(
+        router,
+        conversation_store=conversations,
+        agent_store=agents,
+        artifact_store=artifacts,
+        auth_provider=auth,
+        permission_store=permissions,
+    )
+    app.include_router(router, prefix="/v1")
+    client = TestClient(app, headers={"x-test-user": _EMAIL})
+    return SimpleNamespace(
+        app=app,
+        client=client,
+        gate=gate,
+        settings=settings,
+        metadata=metadata,
+        session_id=session_id,
+        runner_headers={
+            ORCHESTRATION_SOURCE_HEADER: session_id,
+            RUNNER_TUNNEL_TOKEN_HEADER: token,
+        },
+    )
+
+
+def test_memory_choice_defaults_on_persists_and_is_user_workspace_isolated(memory_settings_server):
+    server = memory_settings_server
+    http = server.client
+    path = "/v1/settings/managed-memory"
+    assert http.get(path).json() == {"enabled": True}
+    assert http.put(path, json={"enabled": False}).json() == {"enabled": False}
+    # A separate store instance sees the choice; neither host nor session owns it.
+    assert UserSettingsStore(server.metadata).get_managed_memory_enabled(user_id=_EMAIL) is False
+    assert http.get(path).json() == {"enabled": False}
+    assert http.get(path, headers={"x-test-user": _OTHER_EMAIL}).json() == {"enabled": True}
+    assert http.get(path, headers={"x-test-workspace": "123"}).json() == {"enabled": True}
+    assert (
+        http.put(path, json={"enabled": False}, headers={"x-test-workspace": "123"}).status_code
+        == 200
+    )
+    assert http.put(path, json={"enabled": True}).json() == {"enabled": True}
+    assert http.get(path, headers={"x-test-workspace": "123"}).json() == {"enabled": False}
+    assert http.get(path).json() == {"enabled": True}
+
+
+@pytest.mark.parametrize("memory_enabled", [True, False])
+def test_standalone_cli_wires_memory_preference_only_when_memory_is_available(
+    tmp_path, monkeypatch, memory_enabled
+):
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("OMNIGENT_FEATURES", "memory" if memory_enabled else "")
+    monkeypatch.setenv("OMNIGENT_AUTH_PROVIDER", "header")
+    monkeypatch.setenv("OMNIGENT_LOCAL_SINGLE_USER", "1")
+    apps = []
+    factory_kwargs = {}
+    create_app = upstream_app.create_app
+
+    def capture_factory(*args, **kwargs):
+        factory_kwargs.update(kwargs)
+        return create_app(*args, **kwargs)
+
+    def capture_server(server, **_kwargs):
+        apps.append(server.config.app)
+
+    monkeypatch.setattr(upstream_app, "create_app", capture_factory)
+    monkeypatch.setattr(ShutdownSignalingServer, "run", capture_server)
+    db_uri = f"sqlite:///{tmp_path / 'standalone.db'}"
+    result = CliRunner().invoke(
+        omnigent_cli.cli,
+        [
+            "server",
+            "--database-uri",
+            db_uri,
+            "--artifact-location",
+            str(tmp_path / "artifacts"),
+            "--no-open",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert len(apps) == 1
+    app = apps[0]
+    settings = app.state.user_settings_store
+    assert settings is not None
+    client = TestClient(app, raise_server_exceptions=False)
+    path = "/v1/settings/managed-memory"
+
+    if memory_enabled:
+        assert client.get(path).json() == {"enabled": True}
+        assert client.put(path, json={"enabled": False}).json() == {"enabled": False}
+        assert UserSettingsStore(db_uri).get_managed_memory_enabled(user_id="local") is False
+        assert client.get(path).json() == {"enabled": False}
+    else:
+        with patch.object(
+            settings, "get_managed_memory_enabled", side_effect=AssertionError("preference read")
+        ):
+            assert client.get(path).status_code == 404
+            assert client.put(path, json={"enabled": False}).status_code == 404
+            assert client.get("/v1/memory/entries").status_code == 404
+
+    # Other create_app callers remain opt-out-disabled unless they explicitly wire the gate.
+    factory_kwargs.pop("managed_memory_opt_out")
+    unwired = create_app(**factory_kwargs)
+    with patch.object(
+        unwired.state.user_settings_store,
+        "get_managed_memory_enabled",
+        side_effect=AssertionError("preference read"),
+    ):
+        unwired_client = TestClient(unwired, raise_server_exceptions=False)
+        assert unwired_client.get(path).status_code == 404
+        assert unwired_client.put(path, json={"enabled": False}).status_code == 404
+
+
+def test_unexpected_saved_memory_choice_does_not_enable_memory(memory_settings_server):
+    server = memory_settings_server
+    with workspace_scope(0), Session(get_or_create_engine(server.metadata)) as session:
+        upsert_preference_row(
+            session, user_id=_EMAIL, key="managed_memory_enabled", value="invalid"
+        )
+        session.commit()
+    assert server.client.get("/v1/settings/managed-memory").json() == {"enabled": False}
+
+
+def test_memory_choice_requires_auth_and_rejects_caller_supplied_identity(memory_settings_server):
+    server = memory_settings_server
+    path = "/v1/settings/managed-memory"
+    with pytest.raises(OmnigentError) as error:
+        TestClient(server.app).get(path)
+    assert error.value.code == ErrorCode.UNAUTHORIZED
+    for body in [
+        {"enabled": False, "user_id": _OTHER_EMAIL},
+        {"enabled": False, "workspace_id": 123},
+        {"enabled": "false"},
+        {},
+    ]:
+        assert server.client.put(path, json=body).status_code == 422
+    assert server.client.get(path).json() == {"enabled": True}
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "kwargs"),
+    [
+        ("get", "/v1/memory/entries", {}),
+        ("get", "/v1/memory/entry", {"params": {"path": "/note"}}),
+        ("put", "/v1/memory/entry", {"json": {"path": "/note", "content": "changed"}}),
+        ("delete", "/v1/memory/entry", {"params": {"path": "/note"}}),
+        ("post", "/v1/memory/search", {"json": {"query": "note"}}),
+    ],
+)
+def test_saved_opt_out_blocks_each_agent_operation_but_not_direct_management(
+    memory_settings_server, method, path, kwargs
+):
+    server = memory_settings_server
+    http = server.client
+    http.put("/v1/memory/entry", json={"path": "/note", "content": "remembered"})
+    assert http.get("/v1/memory/entries", headers=server.runner_headers).status_code == 200
+    http.put("/v1/settings/managed-memory", json={"enabled": False})
+    with pytest.raises(OmnigentError) as error:
+        getattr(http, method)(path, headers=server.runner_headers, **kwargs)
+    assert error.value.code == ErrorCode.FORBIDDEN
+    assert "disabled in your settings" in str(error.value)
+    assert http.get("/v1/memory/entries").json()["entries"][0]["path"] == "/note"
+    assert http.get("/v1/memory/entry", params={"path": "/note"}).json()["content"] == "remembered"
+    assert server.app.state.memory_available() is True
+    http.put("/v1/settings/managed-memory", json={"enabled": True})
+    # The same running session and runner binding can use memory again without a restart.
+    assert http.get("/v1/memory/entries", headers=server.runner_headers).status_code == 200
+    http.put("/v1/settings/managed-memory", json={"enabled": False})
+    assert http.delete("/v1/memory/entry", params={"path": "/note"}).json() == {"deleted": True}
+
+
+def test_feature_off_does_not_query_preferences_and_launch_headers_distinguish_opt_out(
+    memory_settings_server, tmp_path
+):
+    server = memory_settings_server
+    http = server.client
+    bundle = f"/v1/sessions/{server.session_id}/agent/contents"
+    response = http.get(bundle)
+    assert response.status_code == 200
+    assert response.headers[MEMORY_HEADER] == "1"
+    assert response.headers[MEMORY_OPT_OUT_HEADER] == "0"
+    spec = _load_agent_spec_bundle(tmp_path / "specs", response, "b" * 32).spec
+    assert spec.tool_groups.memory is True
+    assert spec.memory_opted_out is False
+    http.put("/v1/settings/managed-memory", json={"enabled": False})
+    response = http.get(bundle)
+    assert response.headers[MEMORY_HEADER] == "0"
+    assert response.headers[MEMORY_OPT_OUT_HEADER] == "1"
+    spec = _load_agent_spec_bundle(tmp_path / "specs", response, "b" * 32).spec
+    assert spec.tool_groups.memory is False
+    assert spec.memory_opted_out is True
+    server.gate.on = False
+
+    async def unexpected_rollout_check():
+        raise AssertionError("rollout gate read while memory is off")
+
+    server.app.state.managed_memory_opt_out_async = unexpected_rollout_check
+    statements = []
+
+    def record(_connection, _cursor, statement, _parameters, _context, _many):
+        if "preferences" in statement.lower():
+            statements.append(statement)
+
+    engine = get_or_create_engine(server.metadata)
+    event.listen(engine, "before_cursor_execute", record)
+    try:
+        for method, path, kwargs in [
+            ("get", "/v1/settings/managed-memory", {}),
+            ("put", "/v1/settings/managed-memory", {"content": "{invalid"}),
+            ("get", "/v1/memory/entries", {"headers": server.runner_headers}),
+        ]:
+            with pytest.raises(OmnigentError) as error:
+                getattr(http, method)(path, **kwargs)
+            assert error.value.code == ErrorCode.NOT_FOUND
+        response = http.get(bundle)
+        assert response.headers[MEMORY_HEADER] == "0"
+        assert response.headers[MEMORY_OPT_OUT_HEADER] == "0"
+        spec = _load_agent_spec_bundle(tmp_path / "specs", response, "b" * 32).spec
+        assert spec.tool_groups.memory is False
+        assert spec.memory_opted_out is False
+        assert statements == []
+    finally:
+        event.remove(engine, "before_cursor_execute", record)
+
+
+def test_native_launch_refreshes_preference_and_overrides_inherited_native_memory(
+    memory_settings_server, monkeypatch
+):
+    server = memory_settings_server
+    monkeypatch.setenv("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "0")
+    spec = AgentSpec(spec_version=1, memory_preference_available=True)
+
+    async def run():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=server.app),
+            base_url="http://test",
+            headers={"x-test-user": _EMAIL, **server.runner_headers},
+        ) as client:
+            server.client.put("/v1/settings/managed-memory", json={"enabled": False})
+            assert await _claude_auto_memory_env(spec, client) == {
+                "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"
+            }
+            assert await _codex_own_memory_launch(spec, client) == (
+                ["features.memories=false"],
+                None,
+            )
+            assert await memory_startup_guidance(client, server.session_id, spec) is None
+            server.client.put("/v1/settings/managed-memory", json={"enabled": True})
+            assert await _claude_auto_memory_env(spec, client) == {}
+
+    asyncio.run(run())
+
+
+def test_opt_out_rollout_off_skips_preference_queries(memory_settings_server):
+    server = memory_settings_server
+    http = server.client
+    assert http.put("/v1/settings/managed-memory", json={"enabled": False}).status_code == 200
+    server.app.state.managed_memory_opt_out = False
+    with patch.object(
+        server.settings, "get_managed_memory_enabled", side_effect=AssertionError("query")
+    ):
+        with pytest.raises(OmnigentError) as error:
+            http.get("/v1/settings/managed-memory")
+        assert error.value.code == ErrorCode.NOT_FOUND
+        assert http.get("/v1/memory/entries", headers=server.runner_headers).status_code == 200
+        response = http.get(f"/v1/sessions/{server.session_id}/agent/contents")
+        assert response.headers[MEMORY_PREFERENCE_HEADER] == "0"
+        assert response.headers[MEMORY_HEADER] == "1"
+
+
+def test_native_unavailable_is_not_opt_out_and_explicit_snapshot_survives_outage(monkeypatch):
+    monkeypatch.delenv("CLAUDE_CODE_DISABLE_AUTO_MEMORY", raising=False)
+    spec = AgentSpec(spec_version=1, sub_agents=[AgentSpec(spec_version=1)])
+    disabled = without_memory_tools(spec, opted_out=True)
+    assert disabled.sub_agents[0].memory_opted_out is True
+    assert disabled.tool_groups.memory is False
+
+    async def unavailable(request):
+        return httpx.Response(404, json={})
+
+    async def run():
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(unavailable), base_url="http://test"
+        ) as client:
+            assert await _claude_auto_memory_env(spec, client) == {}
+            assert await _codex_own_memory_launch(spec, client) == ([], None)
+            assert await _claude_auto_memory_env(disabled, client) == {
+                "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"
+            }
+            assert await _codex_own_memory_launch(disabled, client) == (
+                ["features.memories=false"],
+                None,
+            )
+            advertised = AgentSpec(spec_version=1, memory_preference_available=True)
+            assert await _claude_auto_memory_env(advertised, client) == {
+                "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"
+            }
+            assert await _codex_own_memory_launch(advertised, client) == (
+                ["features.memories=false"],
+                None,
+            )
+            assert await _claude_auto_memory_env(advertised, None) == {
+                "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"
+            }
+
+    asyncio.run(run())

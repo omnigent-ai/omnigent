@@ -224,6 +224,43 @@ export const BROWSER_AGENT_TOOLS_ENTRY = settingsEntry({
   keywords: ["browser", "agent", "tools", "tabs", "hover", "scroll", "desktop"],
 });
 
+export const MANAGED_MEMORY_ENTRY = settingsEntry({
+  id: "managed-memory",
+  section: "managed-memory",
+  available: (availability) => availability.memory === true,
+  label: "Managed memory",
+  description: "Browse and delete your saved memories.",
+  keywords: ["memory", "import", "delete", "opt out", "remember"],
+  parts: {
+    toggle: "Use managed memory",
+    retryPreference: "Retry loading memory setting",
+    selectPage: "Select all on this page",
+    previous: "Previous page",
+    next: "Next page",
+    delete: "Delete selected memories",
+    confirmDelete: "Delete memories",
+    retryList: "Retry loading memories",
+    retryDetail: "Retry loading memory",
+  },
+  presence: {
+    toggle: { states: ["preference-loaded"] },
+    retryPreference: { states: ["preference-error"] },
+    previous: { states: ["loaded"] },
+    next: { states: ["loaded"] },
+    selectPage: { states: ["loaded"] },
+    delete: { states: ["loaded"] },
+    retryList: { states: ["error"] },
+    retryDetail: { states: ["detail-error"] },
+    confirmDelete: { overlay: "delete" },
+  },
+  overlays: { delete: { captured: true, dialogActions: ["Cancel"] } },
+  regions: {
+    entries: {
+      rowActions: { view: "View memory", select: { dataName: true } },
+    },
+  },
+});
+
 export const TRUSTED_REMOTE_HOSTS_ENTRY = settingsEntry({
   id: "trusted-remote-hosts",
   section: "general",

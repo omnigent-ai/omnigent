@@ -23,7 +23,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
-from omnigent.server.feature_flags import Feature
+from omnigent.server.feature_flags import Feature, deployment_gate_enabled
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.session_orchestration import require_private_bound_source
 from omnigent.stores.conversation_store import ConversationStore
@@ -42,6 +42,7 @@ from omnigent.stores.memory_store import (
     MemoryStore,
 )
 from omnigent.stores.permission_store import PermissionStore
+from omnigent.stores.user_settings_store import UserSettingsStore
 
 
 class MemoryWriteRequest(BaseModel):
@@ -139,12 +140,36 @@ class _MemoryRoute(APIRoute):
         return memory_handler
 
 
+async def memory_preference_enabled(request: Request) -> bool:
+    async_gate = getattr(request.app.state, "managed_memory_opt_out_async", None)
+    if async_gate is not None:
+        return await async_gate()
+    return deployment_gate_enabled(
+        getattr(request.app.state, "managed_memory_opt_out", False), "managed_memory_opt_out"
+    )
+
+
+class _MemoryPreferenceRoute(APIRoute):
+    def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
+        handler = super().get_route_handler()
+
+        async def preference_handler(request: Request) -> Response:
+            if not request.app.state.feature_flags.enabled(Feature.MEMORY):
+                raise OmnigentError("Memory is disabled", code=ErrorCode.NOT_FOUND)
+            if not await memory_preference_enabled(request):
+                raise OmnigentError("Memory setting is unavailable", code=ErrorCode.NOT_FOUND)
+            return await handler(request)
+
+        return preference_handler
+
+
 def create_memory_router(
     memory_store: MemoryStore,
     *,
     auth_provider: AuthProvider | None,
     conversation_store: ConversationStore,
     permission_store: PermissionStore | None,
+    user_settings_store: UserSettingsStore | None = None,
 ) -> APIRouter:
     """
     Build the ``/memory`` router; mount it with ``prefix="/v1"``.
@@ -154,6 +179,7 @@ def create_memory_router(
     :param conversation_store: Resolves the calling session of a tool call.
     :param permission_store: Session sharing state. ``None`` refuses tool calls
         from authenticated users, whose calling session cannot be checked.
+    :param user_settings_store: Current user choices, checked on every agent operation.
     :returns: The router.
     """
     router = APIRouter(route_class=_MemoryRoute)
@@ -173,6 +199,19 @@ def create_memory_router(
             require_private_bound_source(
                 request, user_id, conversation_store, permission_store, owner_private=True
             )
+        if (
+            source_id
+            and user_settings_store is not None
+            and deployment_gate_enabled(
+                getattr(request.app.state, "managed_memory_opt_out", False),
+                "managed_memory_opt_out",
+            )
+        ):
+            if not user_settings_store.get_managed_memory_enabled(user_id=user_id):
+                raise OmnigentError(
+                    "Managed memory use is disabled in your settings",
+                    code=ErrorCode.FORBIDDEN,
+                )
         return actor_for_user(user_id)
 
     @router.put("/memory/entry", response_model=MemoryEntryResponse)

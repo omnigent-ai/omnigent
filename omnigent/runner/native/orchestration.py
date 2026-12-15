@@ -8407,8 +8407,8 @@ async def _session_has_omnigent_memory(
     """
     Whether the agent has the memory tools and the server confirms memory is on.
 
-    A harness's own memory is switched off only when both hold, so a session
-    never loses both. An unreachable server counts as no memory.
+    Apart from an explicit user opt-out, native memory stays available when
+    managed memory cannot be reached.
 
     :param agent_spec: The session's agent spec, or ``None``.
     :param server_client: The runner's client for the Omnigent server.
@@ -8428,24 +8428,58 @@ async def _session_has_omnigent_memory(
 
 
 async def _claude_auto_memory_env(
-    agent_spec: AgentSpec | ResolvedSpec | None, server_client: httpx.AsyncClient | None
+    agent_spec: AgentSpec | ResolvedSpec | None,
+    server_client: httpx.AsyncClient | None,
+    *,
+    opted_out: bool | None = None,
 ) -> dict[str, str]:
     """
-    Turn Claude Code's own auto memory off when the session has Omnigent memory.
+    Disable native memory for managed-memory sessions or an explicit opt-out.
 
     Two memory systems would keep separate, possibly conflicting notes, and
     Claude Code's stays on the host, so a sandboxed session would lose it. A
-    value already set in the runner's environment is kept.
+    value already set in the runner's environment is kept unless the user opted out.
 
     :param agent_spec: The session's agent spec, or ``None``.
     :param server_client: The runner's client for the Omnigent server.
+    :param opted_out: Already refreshed choice, or ``None`` to refresh it here.
     :returns: ``{"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}`` when Omnigent memory
-        is on, otherwise ``{}``.
+        is on or the user opted out, otherwise ``{}``.
     """
+    if opted_out is None:
+        opted_out = await _session_memory_opted_out(agent_spec, server_client)
+    if opted_out:
+        return {_CLAUDE_AUTO_MEMORY_OFF_ENV: "1"}
     if _CLAUDE_AUTO_MEMORY_OFF_ENV in os.environ:
         return {}
     has_memory = await _session_has_omnigent_memory(agent_spec, server_client)
     return {_CLAUDE_AUTO_MEMORY_OFF_ENV: "1"} if has_memory else {}
+
+
+async def _session_memory_opted_out(
+    agent_spec: AgentSpec | ResolvedSpec | None,
+    client: httpx.AsyncClient | None,
+) -> bool:
+    """Refresh the choice on launch; fail closed when an advertised setting is unavailable."""
+    spec = agent_spec.spec if isinstance(agent_spec, ResolvedSpec) else agent_spec
+    snapshot = spec is not None and spec.memory_opted_out
+    if spec is not None and spec.memory_preference_available:
+        if client is not None:
+            try:
+                # Launch fails closed on the first unavailable preference, including a 429.
+                resp = await client.get(  # custom-lint: disable=server-call-retry -- fail closed
+                    "/v1/settings/managed-memory", timeout=_OMNIGENT_MEMORY_CHECK_SECONDS
+                )
+                if resp.status_code == 200:
+                    enabled = resp.json().get("enabled")
+                    if isinstance(enabled, bool):
+                        return not enabled
+            except Exception:
+                _logger.debug(
+                    "Memory preference unavailable; disabling native memory", exc_info=True
+                )
+        return True
+    return snapshot
 
 
 async def _codex_own_memory_launch(
@@ -8455,10 +8489,11 @@ async def _codex_own_memory_launch(
     offer: bool = True,
 ) -> tuple[list[str], str | None]:
     """
-    Turn Codex's own memory off when the session has Omnigent memory, and offer its notes.
+    Disable native memory for managed-memory sessions or an explicit opt-out.
 
     The same rule as :func:`_claude_auto_memory_env`. Codex's memory is off unless
     the user enabled it, so the override changes nothing for most launches.
+    Only managed-memory users who have not opted out receive an import offer.
 
     :param agent_spec: The session's agent spec, or ``None``.
     :param server_client: The runner's client for the Omnigent server.
@@ -8468,6 +8503,8 @@ async def _codex_own_memory_launch(
         e.g. ``(["features.memories=false"], None)``; ``([], None)`` without
         Omnigent memory.
     """
+    if await _session_memory_opted_out(agent_spec, server_client):
+        return [_CODEX_OWN_MEMORY_OFF_OVERRIDE], None
     if not await _session_has_omnigent_memory(agent_spec, server_client):
         return [], None
     from omnigent.inner.codex_executor import _codex_home_config_source_from_env
@@ -10788,7 +10825,10 @@ async def _auto_create_claude_terminal(
         ),
         session_skills=latest_session_skills(session_id),
     )
-    claude_auto_memory_env = await _claude_auto_memory_env(agent_spec, server_client)
+    memory_opted_out = await _session_memory_opted_out(agent_spec, server_client)
+    claude_auto_memory_env = await _claude_auto_memory_env(
+        agent_spec, server_client, opted_out=memory_opted_out
+    )
 
     # Apply the per-harness startup command/args override from config
     # (``harness.claude-native.{command,args}`` in ~/.omnigent/config.yaml) so a
@@ -10841,7 +10881,11 @@ async def _auto_create_claude_terminal(
     # Only a top-level session is offered: a child's reply goes to its parent.
     claude_memory_import = None
     offer_claim: tuple[Path, dict[str, str]] | None = None
-    if _CLAUDE_AUTO_MEMORY_OFF_ENV in claude_auto_memory_env and not launch_metadata.has_parent:
+    if (
+        not memory_opted_out
+        and _CLAUDE_AUTO_MEMORY_OFF_ENV in claude_auto_memory_env
+        and not launch_metadata.has_parent
+    ):
         offer_spec = claude_terminal_spec(
             resolve_harness_args("claude-native", tuple(base_claude_args), cfg=_harness_cfg),
             dict(claude_auto_memory_env),

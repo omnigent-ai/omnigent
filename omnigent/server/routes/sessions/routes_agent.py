@@ -36,7 +36,12 @@ from omnigent.mcp_selection import (
     MCP_SELECTION_PREFIX,
     selected_mcp_spec,
 )
-from omnigent.memory_availability import MEMORY_HEADER, MEMORY_SEARCH_HEADER
+from omnigent.memory_availability import (
+    MEMORY_HEADER,
+    MEMORY_OPT_OUT_HEADER,
+    MEMORY_PREFERENCE_HEADER,
+    MEMORY_SEARCH_HEADER,
+)
 from omnigent.native.native_coding_agents import native_coding_agent_for_agent_name
 from omnigent.policies.registry import LOCAL_SINGLE_USER_HEADER, POLICY_MODULES_HEADER
 from omnigent.runner.identity import (
@@ -107,6 +112,7 @@ from omnigent.server.routes._sessions.helpers import (
 from omnigent.server.routes._sessions.orchestration import (
     _handle_mcp_tools_call,
 )
+from omnigent.server.routes.memory import memory_preference_enabled
 from omnigent.server.routes.sessions.routes_permissions import (
     _policy_description,
     _policy_type,
@@ -499,12 +505,27 @@ def register_agent_routes(
             "1" if spaces_available is not None and spaces_available() else "0"
         )
         memory_available = getattr(request.app.state, "memory_available", None)
-        selection_headers[MEMORY_HEADER] = (
-            "1" if memory_available is not None and memory_available() else "0"
-        )
+        memory_on = memory_available is not None and memory_available()
+        memory_opted_out = False
+        preference_on = memory_on and await memory_preference_enabled(request)
+        settings_store = getattr(request.app.state, "user_settings_store", None)
+        if preference_on and settings_store is not None:
+            owner = await session_owner() if permission_store is not None else None
+            if permission_store is None or owner is not None:
+                memory_opted_out = not await asyncio.to_thread(
+                    settings_store.get_managed_memory_enabled, user_id=owner
+                )
+                memory_on = not memory_opted_out
+            else:
+                memory_on = False
+        selection_headers[MEMORY_OPT_OUT_HEADER] = "1" if memory_opted_out else "0"
+        selection_headers[MEMORY_PREFERENCE_HEADER] = "1" if preference_on else "0"
+        selection_headers[MEMORY_HEADER] = "1" if memory_on else "0"
         memory_search_available = getattr(request.app.state, "memory_search_available", None)
         selection_headers[MEMORY_SEARCH_HEADER] = (
-            "1" if memory_search_available is not None and memory_search_available() else "0"
+            "1"
+            if memory_on and memory_search_available is not None and memory_search_available()
+            else "0"
         )
         return Response(
             content=bundle_bytes,

@@ -116,6 +116,8 @@ export function parseSiblingSessionDestinations(value: unknown): SiblingSessionD
 
 /** Shape of the response from ``GET /v1/info``. */
 export interface ServerInfo {
+  /** Memory is available to the current user. */
+  memory?: boolean;
   /** Ticket routes may serve an enabled project owner, independent of the viewer’s flag. */
   factory_available?: boolean;
   ticket_activity_push?: boolean;
@@ -888,6 +890,7 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
       const smartRoutingEnabled = data.smart_routing_enabled === true;
       const harnessInstallEnabled = data.harness_install_enabled === true;
       cachedServerInfo = {
+        memory: data.memory === true,
         factory_available: data.factory_available === true,
         sibling_sessions: data.sibling_sessions === true,
         session_nest_moves: data.session_nest_moves === true,

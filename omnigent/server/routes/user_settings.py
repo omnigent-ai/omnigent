@@ -9,7 +9,9 @@ from fastapi import APIRouter, Request
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import AuthProvider
 from omnigent.server.routes._auth_helpers import require_user
+from omnigent.server.routes.memory import _MemoryPreferenceRoute
 from omnigent.server.schemas import (
+    ManagedMemorySettings,
     SessionTitleInstructionsRequest,
     SessionTitleInstructionsResponse,
 )
@@ -28,6 +30,25 @@ def create_user_settings_router(
     :returns: A configured :class:`APIRouter`.
     """
     router = APIRouter()
+    memory_router = APIRouter(route_class=_MemoryPreferenceRoute)
+
+    @memory_router.get("/settings/managed-memory", response_model=ManagedMemorySettings)
+    async def get_managed_memory(request: Request) -> ManagedMemorySettings:
+        user_id = require_user(request, auth_provider)
+        enabled = await asyncio.to_thread(store.get_managed_memory_enabled, user_id=user_id)
+        return ManagedMemorySettings(enabled=enabled)
+
+    @memory_router.put("/settings/managed-memory", response_model=ManagedMemorySettings)
+    async def save_managed_memory(
+        request: Request, body: ManagedMemorySettings
+    ) -> ManagedMemorySettings:
+        user_id = require_user(request, auth_provider)
+        enabled = await asyncio.to_thread(
+            store.save_managed_memory_enabled, body.enabled, user_id=user_id
+        )
+        return ManagedMemorySettings(enabled=enabled)
+
+    router.include_router(memory_router)
 
     @router.get(
         "/settings/session-title-instructions",

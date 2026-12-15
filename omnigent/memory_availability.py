@@ -15,14 +15,27 @@ MEMORY_READ_TOOL_NAMES = frozenset({"memory_search", "memory_get", "memory_list"
 MEMORY_HEADER = "X-Omnigent-Memory"
 # "1" when the server's memory backend can search; otherwise memory_search is hidden.
 MEMORY_SEARCH_HEADER = "X-Omnigent-Memory-Search"
+# An explicit user choice, not a missing backend or rollout grant.
+MEMORY_OPT_OUT_HEADER = "X-Omnigent-Memory-Opted-Out"
+MEMORY_PREFERENCE_HEADER = "X-Omnigent-Memory-Preference"
 
 
-def without_memory_tools(spec: AgentSpec) -> AgentSpec:
+def with_memory_preference(spec: AgentSpec) -> AgentSpec:
+    """Record that the server supports a live preference lookup."""
+    return replace(
+        spec,
+        memory_preference_available=True,
+        sub_agents=[with_memory_preference(child) for child in spec.sub_agents],
+    )
+
+
+def without_memory_tools(spec: AgentSpec, *, opted_out: bool = False) -> AgentSpec:
     """Return *spec* and its sub-agents with the memory tool group off."""
     return replace(
         spec,
+        memory_opted_out=opted_out,
         tool_groups=replace(spec.tool_groups, memory=False),
-        sub_agents=[without_memory_tools(child) for child in spec.sub_agents],
+        sub_agents=[without_memory_tools(child, opted_out=opted_out) for child in spec.sub_agents],
     )
 
 

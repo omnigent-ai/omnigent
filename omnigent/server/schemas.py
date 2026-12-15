@@ -6644,6 +6644,14 @@ HarnessStreamEvent = (
 # ── User settings ─────────────────────────────────────────────────
 
 
+class ManagedMemorySettings(BaseModel):
+    """The caller's workspace-wide choice, independent of service availability."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = Field(strict=True)
+
+
 class SessionTitleInstructionsRequest(BaseModel):
     """Replace the caller's title instructions; null or blank clears them.
 

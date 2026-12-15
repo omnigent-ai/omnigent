@@ -69,6 +69,15 @@ async function probe(body: unknown) {
   return resolveServerInfo();
 }
 
+it.each([
+  [{ memory: true }, true],
+  [{ memory: false }, false],
+  [{ memory: "true" }, false],
+  [{}, false],
+])("parses the memory capability fail closed for %j", async (body, expected) => {
+  expect((await probe(body)).memory).toBe(expected);
+});
+
 describe("sandboxProviderOptions", () => {
   it("yields one entry per configured provider, in order", () => {
     // The order the operator configured is the order the user sees.
@@ -289,6 +298,7 @@ describe("resolveServerInfo release features", () => {
     const parsed = await resolveServerInfo();
     expect(isFeatureEnabled(parsed, "usage_page")).toBe(false);
     expect(isFeatureEnabled(parsed, "harness_install")).toBe(false);
+    expect(parsed.memory).not.toBe(true);
   });
 });
 
@@ -310,6 +320,20 @@ describe("resolveServerInfo after a failed read", () => {
 
   afterEach(() => {
     vi.useRealTimers();
+  });
+
+  it("retains the last memory capability on refresh failure until a later successful refresh", async () => {
+    fetchMock
+      .mockResolvedValueOnce(mockJsonResponse({ memory: true }))
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValueOnce(mockJsonResponse({ memory: false }));
+    const { resolveServerInfo } = await import("./capabilities");
+    expect((await resolveServerInfo()).memory).toBe(true);
+    await vi.advanceTimersByTimeAsync(300_001);
+    expect((await resolveServerInfo(true)).memory).toBe(true);
+    await vi.advanceTimersByTimeAsync(300_001);
+    expect((await resolveServerInfo(true)).memory).toBe(false);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 
   it("serves the fallback, then the answer of a retry that honors Retry-After", async () => {

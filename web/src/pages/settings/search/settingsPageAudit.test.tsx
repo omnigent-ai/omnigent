@@ -729,6 +729,53 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     states: { "session-title-instructions": ["loaded"] },
   },
   {
+    section: "managed-memory",
+    scenario: "web memory",
+    info: { memory: true },
+    routes: [
+      { url: "/v1/settings/managed-memory", body: { enabled: true } },
+      {
+        url: "/v1/memory/entries",
+        body: { entries: [{ path: "memory-a", description: "A memory" }], next_page_token: null },
+      },
+      { url: "/v1/memory/entry?path=memory-a", status: 500, body: {} },
+    ],
+    ready: ["A memory", "Use managed memory"],
+    states: { "managed-memory": ["loaded", "preference-loaded"] },
+    actions: [
+      {
+        name: "delete memories",
+        origin: "managed-memory:delete",
+        prepare: () => userEvent.click(screen.getByRole("checkbox", { name: "Select memory-a" })),
+        open: () =>
+          userEvent.click(screen.getByRole("button", { name: "Delete selected memories" })),
+        witness: "Delete selected memories?",
+      },
+    ],
+    inlineActions: [
+      {
+        name: "memory detail error",
+        open: () => userEvent.click(screen.getByRole("button", { name: "View memory" })),
+        witness: "Could not load memory.",
+        states: { "managed-memory": ["loaded", "detail-error", "preference-loaded"] },
+        close: () => userEvent.click(screen.getByRole("button", { name: "View memory" })),
+      },
+    ],
+  },
+  {
+    section: "managed-memory",
+    scenario: "web memory list error",
+    info: { memory: true },
+    routes: [
+      { url: "/v1/memory/entries", status: 500, body: {} },
+      { url: "/v1/settings/managed-memory", status: 500, body: {} },
+    ],
+    ready: ["Could not load memories."],
+    states: {
+      "managed-memory": ["error", "preference-error"],
+    },
+  },
+  {
     section: "general",
     scenario: "web › pull requests v2",
     info: {
@@ -1233,14 +1280,14 @@ function withoutBaselineControls(
 /** Renders the real page at `path` under its providers, kept mounted until the audit ends. */
 function renderSettingsPage(
   path: string,
-  info: Partial<ServerInfo> = {},
+  info: Partial<ServerInfo> | "loading" = {},
   embedded = false,
 ): QueryClient {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const settings = <SettingsPage />;
   render(
     <QueryClientProvider client={client}>
-      <CapabilitiesProvider info={{ ...SERVER_INFO, ...info }}>
+      <CapabilitiesProvider info={info === "loading" ? info : { ...SERVER_INFO, ...info }}>
         <TooltipProvider>
           <MemoryRouter initialEntries={[path]}>
             {embedded ? <EmbeddedProvider>{settings}</EmbeddedProvider> : settings}
@@ -1286,6 +1333,25 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+});
+
+it.each([
+  ["/settings/managed-memory", "loading", "General"],
+  ["/settings/managed-memory", { memory: undefined }, "General"],
+  ["/settings/managed-memory", { memory: false }, "General"],
+  ["/settings/general", { memory: false }, "General"],
+  ["/settings/import", { memory: false }, "Import sessions"],
+  ["/settings/general", { memory: true }, "General"],
+  ["/settings/import", { memory: true }, "Import sessions"],
+] as const)("does not fetch memory on %s with capability %j", async (path, info, heading) => {
+  resetScenario();
+  const routes = settingsRouteTable(ROUTES);
+  vi.stubGlobal("fetch", routes.fetch);
+  const client = renderSettingsPage(path, info);
+  expect(await screen.findByRole("heading", { name: heading })).toBeVisible();
+  await waitUntilSettled({ client, routes });
+  const requests = [...routes.answered(), ...routes.unmatched, ...routes.inFlight()];
+  expect(requests.filter((request) => request.includes("/v1/memory/"))).toEqual([]);
 });
 
 /** What auditing a set of scenarios found, and what rendered, for the whole page's checks. */
