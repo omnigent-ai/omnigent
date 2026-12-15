@@ -141,8 +141,7 @@ def test_prompt_references_readable_guidance_from_checkout(
         f"The event-loop review reference is `{event_loop_guidance}`, from the trusted checkout.",
         "**Event-loop safety** — each server process serves every request",
         "work that holds the server's event loop (see Event-loop safety)",
-        "the Load safety gate rule, the Server background jobs rule, "
-        "the Event-loop safety rules",
+        "the Load safety gate rule, the Server background jobs rule, the Event-loop safety rules",
         "**Server background jobs (blocking)**",
         "section of the event-loop reference, even when the work runs off the loop",
         "new work on an existing scheduler poll",
