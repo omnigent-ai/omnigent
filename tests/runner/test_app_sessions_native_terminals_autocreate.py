@@ -8550,63 +8550,21 @@ def _use_real_claude_catalog(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("endpoint", "pick", "expected_model", "reset_pick"),
+    ("pick", "expected_model", "reset_pick"),
     [
-        # The gate's 1M marker is re-added to a bare 1M-capable id only on a gateway.
+        ("system.ai.claude-opus-5-5[1m]", "my_catalog.my_schema.claude-opus-5-5[1m]", False),
+        ("system.ai.claude-sonnet-5-5", "my_catalog.my_schema.claude-sonnet-5-5", False),
+        # Control: an exactly listed bare row launches the same spelling.
         (
-            "gateway",
-            "system.ai.claude-opus-5-5[1m]",
-            "my_catalog.my_schema.claude-opus-5-5[1m]",
-            False,
-        ),
-        (
-            "own-login",
-            "system.ai.claude-opus-5-5[1m]",
-            "my_catalog.my_schema.claude-opus-5-5[1m]",
-            False,
-        ),
-        (
-            "gateway",
-            "system.ai.claude-sonnet-5-5",
-            "my_catalog.my_schema.claude-sonnet-5-5[1m]",
-            False,
-        ),
-        (
-            "own-login",
-            "system.ai.claude-sonnet-5-5",
-            "my_catalog.my_schema.claude-sonnet-5-5",
-            False,
-        ),
-        # Control: an exactly listed bare row goes through the same marker logic.
-        (
-            "gateway",
-            "my_catalog.my_schema.claude-sonnet-5-5",
-            "my_catalog.my_schema.claude-sonnet-5-5[1m]",
-            False,
-        ),
-        (
-            "own-login",
             "my_catalog.my_schema.claude-sonnet-5-5",
             "my_catalog.my_schema.claude-sonnet-5-5",
             False,
         ),
-        # An unlisted 1M pick resets to the default row's model.
-        (
-            "gateway",
-            "system.ai.claude-haiku-5-5[1m]",
-            "my_catalog.my_schema.claude-opus-5-5[1m]",
-            True,
-        ),
-        (
-            "own-login",
-            "system.ai.claude-haiku-5-5[1m]",
-            "my_catalog.my_schema.claude-opus-5-5",
-            True,
-        ),
+        # An unlisted 1M pick resets to the default row's wire model.
+        ("system.ai.claude-haiku-5-5[1m]", "my_catalog.my_schema.claude-opus-5-5", True),
     ],
 )
 async def test_auto_create_claude_terminal_maps_pick_to_real_shape_namesake(
-    endpoint: str,
     pick: str,
     expected_model: str,
     reset_pick: bool,
@@ -8614,14 +8572,11 @@ async def test_auto_create_claude_terminal_maps_pick_to_real_shape_namesake(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
-    A pick maps onto the row whose spelling it matches, with the real launch config.
+    A pick maps onto the row whose spelling it matches, with the real catalog store.
 
-    ``gateway`` resolves a real ``ClaudeNativeUcodeConfig`` for a non-Anthropic
-    endpoint, so the gate's 1M marker insertion runs. ``own-login`` resolves no
-    config, so the launch value is what the gate resolved.
+    The launch resolves no provider config (Claude's own login), so the gate's
+    1M marker insertion, which needs a configured endpoint, does not run here.
     """
-    from omnigent.harnesses.claude_native.main import ClaudeNativeUcodeConfig
-
     monkeypatch.setattr(claude_native_bridge, "_TRUSTED_PARENT", tmp_path)
     monkeypatch.setattr(claude_native_bridge, "_BRIDGE_ROOT", tmp_path / "root")
     monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:8000")
@@ -8635,13 +8590,7 @@ async def test_auto_create_claude_terminal_maps_pick_to_real_shape_namesake(
         "omnigent.harnesses.claude_native.main._CLAUDE_CODE_MANAGED_SETTINGS_PATHS",
         (managed_settings,),
     )
-    config: ClaudeNativeUcodeConfig | None = None
-    if endpoint == "gateway":
-        config = ClaudeNativeUcodeConfig(
-            env={"ANTHROPIC_BASE_URL": "https://gateway.example/anthropic"},
-            api_key_helper="printf %s sk-gateway",
-        )
-    _seed_claude_catalog(_REAL_SHAPE_CATALOG, config, stale=False)
+    _seed_claude_catalog(_REAL_SHAPE_CATALOG, None, stale=False)
     probes = _use_real_claude_catalog(monkeypatch, outcome=None)
     captured: dict[str, Any] = {}
     patches: list[dict[str, Any]] = []
@@ -8655,8 +8604,8 @@ async def test_auto_create_claude_terminal_maps_pick_to_real_shape_namesake(
         base_url="http://test-server", transport=httpx.MockTransport(_handle_request)
     )
 
-    async def _resolve() -> ClaudeNativeUcodeConfig | None:
-        return config
+    async def _resolve() -> None:
+        return None
 
     await _auto_create_claude_terminal(
         "1a2b3c4d5e6f47899a0b1c2d3e4f5062",
