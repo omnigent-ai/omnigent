@@ -81,8 +81,10 @@ export class SseFrameReader {
   private readonly reader: ReadableStreamDefaultReader<Uint8Array>;
   private readonly decoder = new TextDecoder("utf-8");
   private buffer = "";
-  // Where the frame being assembled starts and how far it has been scanned.
+  // Where the frame being assembled has been split into lines: its unfinished line starts here.
   private scanned = 0;
+  // Where the next newline search starts: past the unfinished line's text already searched.
+  private searched = 0;
 
   constructor(body: ReadableStream<Uint8Array>) {
     this.reader = body.getReader();
@@ -114,13 +116,18 @@ export class SseFrameReader {
 
   private takeFrame(): SseFrame | null {
     for (;;) {
-      const newline = this.buffer.indexOf("\n", this.scanned);
-      if (newline === -1) return null;
+      const newline = this.buffer.indexOf("\n", Math.max(this.scanned, this.searched));
+      if (newline === -1) {
+        // A line split across many chunks is searched once, not once per chunk.
+        this.searched = this.buffer.length;
+        return null;
+      }
       const line = this.buffer.slice(this.scanned, newline);
       if (line === "" || line === "\r") {
         const text = this.buffer.slice(0, this.scanned);
         this.buffer = this.buffer.slice(newline + 1);
         this.scanned = 0;
+        this.searched = 0;
         return { text, id: frameId(text) };
       }
       this.scanned = newline + 1;

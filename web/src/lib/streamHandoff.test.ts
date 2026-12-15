@@ -1,5 +1,5 @@
 // Stream positions, SSE frame reading and the splice a planned stream handoff relies on.
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   SpliceableSseBody,
   SseFrameReader,
@@ -122,6 +122,34 @@ describe("SseFrameReader", () => {
       id: null,
     });
     expect(await reader.next()).toBeNull();
+  });
+
+  it("searches a large frame split across many chunks for newlines once, not once per chunk", async () => {
+    const source = pushable();
+    const reader = new SseFrameReader(source.body);
+    const payload = "x".repeat(1024 * 1024);
+    const text = frame("response.output_text.delta", { delta: payload }, "t-1");
+    const chunk = 4096;
+    for (let at = 0; at < text.length; at += chunk) source.push(text.slice(at, at + chunk));
+    let searched = 0;
+    const indexOf = String.prototype.indexOf;
+    const spy = vi.spyOn(String.prototype, "indexOf").mockImplementation(function (
+      this: string,
+      search: string,
+      from?: number,
+    ) {
+      if (search === "\n") searched += this.length - (from ?? 0);
+      return indexOf.call(this, search, from);
+    });
+    try {
+      const got = await reader.next();
+      expect(got?.id).toBe("t-1");
+      expect(got?.text).toBe(text.slice(0, -1));
+    } finally {
+      spy.mockRestore();
+    }
+    // Searching the unfinished line again for each of its ~256 chunks would cover ~128 MiB.
+    expect(searched).toBeLessThan(2 * text.length);
   });
 
   it("accepts CRLF line endings and drops a trailing partial frame", async () => {
