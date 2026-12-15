@@ -316,6 +316,7 @@ async def test_concurrent_status_polls_share_one_github_read_set(
     }
     assert statuses == [[expected] * duplicate_count] * batch_count
     assert calls == [PR_PATH, RUNS_PATH, STATUS_PATH]
+    assert len(github_pr_status._status_locks) == 0
 
 
 @pytest.mark.parametrize(
@@ -373,6 +374,25 @@ async def test_a_status_poll_deadline_does_not_strand_other_readers(leader_expir
     finally:
         release.set()
         await asyncio.gather(leader, follower, return_exceptions=True)
+
+
+async def test_a_cancelled_status_fill_leaves_the_next_read_free_to_retry() -> None:
+    entered = asyncio.Event()
+
+    async def blocked(path: str) -> Any:
+        entered.set()
+        await asyncio.Event().wait()
+
+    filling = asyncio.create_task(_one(fetch=blocked))
+    await entered.wait()
+    filling.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await filling
+
+    calls, fetch = _reader({PR_PATH: _pr(state="closed")})
+    result = await _one(fetch=fetch)
+    assert result is not None and result["state"] == "CLOSED"
+    assert calls == [PR_PATH]
 
 
 async def test_unknown_conclusions_fail_and_draft_conflicts_show() -> None:
