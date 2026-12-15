@@ -160,14 +160,15 @@ async def test_no_handler_harnesses_return_none(harness: str | None) -> None:
 async def test_antigravity_interrupt_presses_cancel_then_hands_back_the_turn(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
     outcome: bool | Exception | None,
     status: int | None,
 ) -> None:
     """
-    The runner stops agy in the session's labeled bridge before the in-process cancel.
+    The runner stops a turn typed into agy, in the session's labeled bridge.
 
-    ``None`` lets the caller also end the in-process turn as interrupted; a turn agy
-    did not stop is reported as a 503 instead.
+    ``None`` lets the caller also end any in-process turn as interrupted. A turn agy
+    did not stop is a 503, logged, since the server drops a failed interrupt's body.
     """
     isolate_native_bridge_roots(tmp_path, monkeypatch)
     bridge_dir = antigravity_bridge.bridge_dir_for_bridge_id("shared-bridge")
@@ -190,15 +191,56 @@ async def test_antigravity_interrupt_presses_cancel_then_hands_back_the_turn(
     client = SimpleNamespace(
         get=AsyncMock(return_value=httpx.Response(200, json={"labels": labels}))
     )
-    runner, _ = _make_runner(server_client=client)
+    runner, _ = _make_runner(server_client=client, has_live_turn=lambda _conv_id: False)
 
-    response = await runner.interrupt("antigravity-native", "conv_agy")
+    with caplog.at_level(logging.WARNING, logger="test.interrupt"):
+        response = await runner.interrupt("antigravity-native", "conv_agy")
 
     assert pressed == [bridge_dir]
     assert (response.status_code if response is not None else None) == status
-    if response is not None:
-        assert json.loads(bytes(response.body))["error"] == "antigravity_native_interrupt_failed"
+    failure_logs = [r for r in caplog.records if "session=conv_agy" in r.getMessage()]
+    if response is None:
+        assert failure_logs == []
+    else:
+        body = json.loads(bytes(response.body))
+        assert body["error"] == "antigravity_native_interrupt_failed"
+        assert len(failure_logs) == 1
+        if outcome is False:
+            assert body["detail"] == (
+                "agy's turn was still running after its cancel key, "
+                "or a menu covered its input box."
+            )
     assert await runner.stop("antigravity-native", "conv_agy") is None
+
+
+@pytest.mark.asyncio
+async def test_antigravity_interrupt_leaves_an_in_process_turn_to_its_harness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    With an in-process turn live, the runner presses no key and hands the stop on.
+
+    The harness presses agy's cancel key itself, under the lock that types messages
+    into agy, so the key never lands over a steer being pasted.
+    """
+    isolate_native_bridge_roots(tmp_path, monkeypatch)
+    antigravity_bridge.write_bridge_state(
+        antigravity_bridge.bridge_dir_for_bridge_id("conv_agy"),
+        antigravity_bridge.AntigravityNativeBridgeState(
+            session_id="conv_agy", conversation_id="cascade-1"
+        ),
+    )
+    monkeypatch.setattr(
+        antigravity_bridge,
+        "interrupt_turn_via_tui",
+        lambda _dir: pytest.fail("the runner typed into agy during an in-process turn"),
+    )
+    client = SimpleNamespace(get=AsyncMock(side_effect=AssertionError("looked up labels")))
+    runner, _ = _make_runner(
+        server_client=client, has_live_turn=lambda conv_id: conv_id == "conv_agy"
+    )
+
+    assert await runner.interrupt("antigravity-native", "conv_agy") is None
 
 
 @pytest.mark.asyncio

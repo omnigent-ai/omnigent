@@ -14,6 +14,7 @@ wiring — what text it delivers and how it maps success/failure to events.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import threading
 import time
 from collections.abc import Callable
@@ -940,9 +941,10 @@ def test_interrupt_reports_a_turn_agy_did_not_stop(
     outcome: bool | Exception,
 ) -> None:
     """
-    An interrupt agy did not take, or that could not reach its terminal, returns False.
+    An interrupt agy does not take returns False and leaves the turn open until agy ends it.
 
-    The key is pressed once, never again, and the turn still ends as cancelled.
+    The key is pressed once, never again, and the turn ends like any other turn
+    agy finishes, not as cancelled.
     """
     _seed_state(tmp_path)
     agy_status.entries = [_summary("RUNNING")]
@@ -961,12 +963,57 @@ def test_interrupt_reports_a_turn_agy_did_not_stop(
         turn = asyncio.create_task(_run(executor, "count to a thousand"))
         await poll_until_async(lambda: agy_status.reads >= 1 or turn.done(), timeout_s=10)
         stopped = await executor.interrupt_session("main")
+        reads_after_stop = agy_status.reads
+        await poll_until_async(lambda: agy_status.reads >= reads_after_stop + 3, timeout_s=10)
+        assert not turn.done(), "the turn ended while agy kept running"
+        agy_status.entries = [_summary("IDLE")]  # agy finishes the turn on its own
         return await asyncio.wait_for(turn, timeout=10), stopped
 
     events, stopped = asyncio.run(_drive())
     assert stopped is False
     assert presses == [tmp_path]
-    assert isinstance(events[0], TurnCancelled)
+    assert len(events) == 1
+    assert isinstance(events[0], TurnComplete)
+
+
+def test_interrupt_reaches_a_later_turn_after_an_earlier_one_ends(
+    tmp_path: Path,
+    injected: dict[str, object],
+    agy_status: _AgyStatusScript,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    An earlier turn ending after a later one starts leaves the later turn's interrupt intact.
+
+    The adapter starts the next turn while an interrupted one is still unwinding.
+    """
+    _seed_state(tmp_path)
+    agy_status.entries = [_summary("RUNNING")]
+    presses: list[Path] = []
+
+    def _interrupt(bridge_dir: Path) -> bool | None:
+        presses.append(bridge_dir)
+        return False  # agy does not take the key, so the later turn's own answer shows
+
+    monkeypatch.setattr(executor_mod, "interrupt_turn_via_tui", _interrupt)
+    executor = _executor(tmp_path)
+
+    async def _drive() -> bool:
+        earlier = asyncio.create_task(_run(executor, "first task"))
+        await poll_until_async(lambda: agy_status.reads >= 1, timeout_s=10)
+        later = asyncio.create_task(_run(executor, "second task"))
+        await poll_until_async(lambda: len(_injected(injected)) == 2, timeout_s=10)
+        earlier.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await earlier
+        stopped = await executor.interrupt_session("main")
+        later.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await later
+        return stopped
+
+    assert asyncio.run(_drive()) is False
+    assert presses == [tmp_path]
 
 
 def test_interrupt_without_a_running_turn_presses_nothing(

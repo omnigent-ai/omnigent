@@ -19,10 +19,11 @@ two parametrized methods driven by :data:`_UNIFORM_INTERRUPT` /
 ``POST /api/session/{id}/interrupt``) keep dedicated methods; claude stop is likewise
 special-cased and codex/pi alias stop to their interrupt handler.
 
-Antigravity interrupts by pressing agy's cancel key, then returns ``None`` so the
-caller also cancels the in-process turn; its :meth:`stop` still falls through to
-that cancel alone. opencode-native interrupts through its server's
-``POST /api/session/{id}/interrupt`` and aliases stop to interrupt.
+Antigravity presses agy's cancel key for a turn typed straight into agy's terminal,
+then returns ``None`` so the caller also cancels any in-process turn, whose harness
+stops agy itself; its :meth:`stop` still falls through to that cancel alone.
+opencode-native interrupts through its server's ``POST /api/session/{id}/interrupt``
+and aliases stop to interrupt.
 """
 
 from __future__ import annotations
@@ -352,6 +353,7 @@ class NativeInterruptRunner:
         client_safe_error_detail: ClientSafeErrorDetail,
         logger: logging.Logger,
         subagent_work_id_for_session: SubagentWorkIdForSession | None = None,
+        has_live_turn: Callable[[str], bool] | None = None,
     ) -> None:
         self._server_client = server_client
         self._resource_registry = resource_registry
@@ -362,6 +364,8 @@ class NativeInterruptRunner:
         self._client_safe_error_detail = client_safe_error_detail
         self._logger = logger
         self._subagent_work_id_for_session = subagent_work_id_for_session
+        # Whether the runner has an in-process turn for a session, e.g. a web message.
+        self._has_live_turn = has_live_turn
         # Sessions whose native interrupt was injected but whose turn outcome is
         # still unknown; resolved by the next terminal edge or the grace timer,
         # whichever lands first. The value is the ``work_id`` of the dispatch the
@@ -886,13 +890,19 @@ class NativeInterruptRunner:
 
     async def _antigravity_interrupt(self, conv_id: str) -> Response | None:
         """
-        Stop agy's running turn with its cancel key, then hand the turn to the caller.
+        Stop a turn typed straight into agy's terminal, then hand off to the caller.
+
+        An in-process turn's harness presses the key itself, under the lock that
+        types messages into agy, so the key never lands over a steer being pasted.
 
         :param conv_id: Session whose turn to interrupt.
-        :returns: ``None`` once agy shows no running turn, or when this session's agy
-            is not attached, so the caller also cancels the in-process turn; a 503
-            when agy's turn did not stop or its terminal could not be read.
+        :returns: ``None`` once agy shows no running turn, while an in-process turn
+            runs, or when this session's agy is not attached, so the caller cancels
+            the in-process turn; a 503 when agy's turn did not stop or its terminal
+            could not be read.
         """
+        if self._has_live_turn is not None and self._has_live_turn(conv_id):
+            return None
         from omnigent.harnesses.antigravity_native.bridge import (
             ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY,
             bridge_dir_for_bridge_id,
@@ -913,6 +923,12 @@ class NativeInterruptRunner:
         try:
             stopped = await asyncio.to_thread(interrupt_turn_via_tui, bridge_dir)
         except RuntimeError as exc:
+            # The server drops a failed interrupt's body, so this log is its only record.
+            self._logger.warning(
+                "antigravity-native interrupt could not reach agy for session=%s",
+                conv_id,
+                exc_info=True,
+            )
             return JSONResponse(
                 status_code=503,
                 content={
@@ -923,12 +939,15 @@ class NativeInterruptRunner:
                 },
             )
         if stopped is False:
+            self._logger.warning(
+                "antigravity-native interrupt did not stop agy's turn for session=%s", conv_id
+            )
             return JSONResponse(
                 status_code=503,
                 content={
                     "error": "antigravity_native_interrupt_failed",
-                    "detail": "agy did not stop its turn; answer any pending prompt in agy, "
-                    "or stop it from the Terminal.",
+                    "detail": "agy's turn was still running after its cancel key, or a menu "
+                    "covered its input box.",
                 },
             )
         return None

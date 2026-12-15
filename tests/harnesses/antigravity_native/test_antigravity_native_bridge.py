@@ -4478,8 +4478,9 @@ _AGY_ESCAPE = ["tmux", "-S", _AGY_SOCKET, "send-keys", "-t", "main", "Escape"]
         (_AGY_IDLE_COMPOSER_PANE, {}, True, []),
         (_AGY_RUNNING_PANE, {}, False, [_AGY_ESCAPE]),
         (_AGY_TOOL_APPROVAL_PANE, {}, False, []),
+        (f"{_AGY_TOOL_APPROVAL_PANE}esc to cancel", {}, False, []),
     ],
-    ids=["running-stops", "idle", "running-ignores-key", "approval-menu"],
+    ids=["running-stops", "idle", "running-ignores-key", "approval-menu", "approval-over-footer"],
 )
 def test_interrupt_turn_via_tui_presses_cancel_only_into_a_running_turn(
     tmp_path: Path,

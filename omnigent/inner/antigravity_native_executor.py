@@ -63,7 +63,7 @@ import logging
 import os
 import time
 from collections.abc import AsyncIterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -128,6 +128,21 @@ _IDLE_WATCHDOG_MARGIN_S = 60.0
 _INTERRUPT_CONFIRM_TIMEOUT_S = 2.5
 
 
+@dataclass
+class _TurnInterrupt:
+    """
+    One turn's interrupt, so an overlapping later turn never takes it over.
+
+    :param requested: Set by :meth:`AntigravityNativeExecutor.interrupt_session`.
+    :param stopped: Resolved once the turn's stop ran, with whether agy stopped.
+    """
+
+    requested: asyncio.Event = field(default_factory=asyncio.Event)
+    stopped: asyncio.Future[bool] = field(
+        default_factory=lambda: asyncio.get_running_loop().create_future()
+    )
+
+
 @dataclass(frozen=True)
 class _AgyRunStatus:
     """
@@ -176,10 +191,8 @@ class AntigravityNativeExecutor(Executor):
         self._send_lock = asyncio.Lock()
         # Cascade id and connect-RPC port the turn wait last read agy's status from.
         self._status_target: tuple[str, int] | None = None
-        # Set by interrupt_session so the running turn's wait stops agy and ends cancelled.
-        self._interrupt_requested = asyncio.Event()
-        # Whether the running turn's interrupt stopped agy; None while no turn runs.
-        self._turn_stopped: asyncio.Future[bool] | None = None
+        # The latest running turn's interrupt; None while no turn runs.
+        self._turn_interrupt: _TurnInterrupt | None = None
 
     def supports_streaming(self) -> bool:
         """:returns: ``False`` — assistant output is emitted by the RPC read driver."""
@@ -218,27 +231,28 @@ class AntigravityNativeExecutor(Executor):
 
     async def interrupt_session(self, session_key: str) -> bool:
         """
-        Stop the running native Antigravity turn, and end its ``run_turn`` as cancelled.
+        Stop the running native Antigravity turn, which then ends as cancelled.
 
         The turn's own wait presses agy's cancel key (:meth:`_stop_agy_turn`) once
         its message is typed, so agy gets the key once and never over a message
-        being typed. With no turn running here this presses nothing: the runner
-        stops a turn typed into agy's TUI itself.
+        being typed. A turn agy does not stop stays open until agy ends it. With no
+        turn running here this presses nothing: the runner stops a turn typed into
+        agy's TUI itself.
 
         :param session_key: Adapter session key. Unused; the native bridge is
             per conversation.
-        :returns: ``True`` when no turn of this executor's is left running;
+        :returns: ``True`` when no turn of this executor's runs, or agy stopped it;
             ``False`` when agy's turn did not stop, or the turn could not stop it
             within :data:`_INTERRUPT_CONFIRM_TIMEOUT_S`.
         """
         del session_key
-        self._interrupt_requested.set()
-        turn_stopped = self._turn_stopped
-        if turn_stopped is None:
+        turn_interrupt = self._turn_interrupt
+        if turn_interrupt is None:
             return True
+        turn_interrupt.requested.set()
         try:
             return await asyncio.wait_for(
-                asyncio.shield(turn_stopped), _INTERRUPT_CONFIRM_TIMEOUT_S
+                asyncio.shield(turn_interrupt.stopped), _INTERRUPT_CONFIRM_TIMEOUT_S
             )
         except TimeoutError:
             _logger.warning("antigravity native interrupt: agy's turn had not stopped yet")
@@ -312,10 +326,8 @@ class AntigravityNativeExecutor(Executor):
         if not text:
             yield ExecutorError(message="Antigravity native turn had no user text to send")
             return
-        # An interrupt is for the turn it lands in, never the next one.
-        self._interrupt_requested.clear()
-        turn_stopped: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
-        self._turn_stopped = turn_stopped
+        turn_interrupt = _TurnInterrupt()
+        self._turn_interrupt = turn_interrupt
         outcome: ExecutorError | None = None
         failure: str | None = None
         try:
@@ -324,17 +336,19 @@ class AntigravityNativeExecutor(Executor):
             if outcome is None:
                 failure = await self._await_turn_end(
                     typed_at,
-                    turn_stopped,
+                    turn_interrupt,
                     turn_began=turn_began,
                     agy_command=agy_no_turn_command(text),
                 )
         finally:
-            self._turn_stopped = None
-            if not turn_stopped.done():
-                turn_stopped.set_result(True)
+            # An overlapping later turn may already have registered its own interrupt.
+            if self._turn_interrupt is turn_interrupt:
+                self._turn_interrupt = None
+            if not turn_interrupt.stopped.done():
+                turn_interrupt.stopped.set_result(False)
         if outcome is not None:
             yield outcome
-        elif self._interrupt_requested.is_set():
+        elif turn_interrupt.stopped.result():
             yield TurnCancelled()
         elif failure is not None:
             # agy may still be working, so keep the executor and its session.
@@ -348,7 +362,7 @@ class AntigravityNativeExecutor(Executor):
     async def _await_turn_end(
         self,
         typed_at: datetime,
-        turn_stopped: asyncio.Future[bool],
+        turn_interrupt: _TurnInterrupt,
         *,
         turn_began: float,
         agy_command: bool,
@@ -360,9 +374,10 @@ class AntigravityNativeExecutor(Executor):
         after *typed_at* (a turn that ran between two reads). It has finished once
         agy then reports the cascade idle on consecutive reads, like the reader's
         idle backstop. A permission prompt keeps the cascade running, and a steer
-        being typed holds the turn open. An interrupt stops agy and ends the wait.
-        A turn agy still runs at the wait budget ends without failing, since agy's
-        reader still mirrors its reply and reports its end.
+        being typed holds the turn open. An interrupt that stops agy ends the wait;
+        one agy does not take leaves the turn open until agy ends it. A turn agy
+        still runs at the wait budget ends without failing, since agy's reader
+        still mirrors its reply and reports its end.
 
         One of agy's own commands, such as ``/clear``, never starts a turn. It is done
         after :data:`_NO_TURN_QUIET_READS` reads that show no turn, both in agy's
@@ -370,7 +385,7 @@ class AntigravityNativeExecutor(Executor):
         replace the input box. Any other message keeps the start timeout.
 
         :param typed_at: When delivery began typing the turn into agy's TUI.
-        :param turn_stopped: Resolved with whether agy stopped, on an interrupt.
+        :param turn_interrupt: This turn's interrupt, whose stop runs at most once.
         :param turn_began: When ``run_turn`` began, on :func:`time.monotonic`.
         :param agy_command: Whether the message is one of agy's own commands.
         :returns: ``None`` once agy finished the turn or it was interrupted, or why
@@ -383,9 +398,11 @@ class AntigravityNativeExecutor(Executor):
         idle_reads = 0
         quiet_reads = 0
         while True:
-            if self._interrupt_requested.is_set():
-                turn_stopped.set_result(await self._stop_agy_turn())
-                return None
+            if turn_interrupt.requested.is_set() and not turn_interrupt.stopped.done():
+                stopped = await self._stop_agy_turn()
+                turn_interrupt.stopped.set_result(stopped)
+                if stopped:
+                    return None
             status = await asyncio.to_thread(self._read_agy_run_status)
             now = time.monotonic()
             if status is None:
@@ -426,8 +443,11 @@ class AntigravityNativeExecutor(Executor):
                     budget_s,
                 )
                 return None
+            if turn_interrupt.stopped.done():
+                await asyncio.sleep(_TURN_POLL_INTERVAL_S)
+                continue
             with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(self._interrupt_requested.wait(), _TURN_POLL_INTERVAL_S)
+                await asyncio.wait_for(turn_interrupt.requested.wait(), _TURN_POLL_INTERVAL_S)
 
     def _read_agy_run_status(self) -> _AgyRunStatus | None:
         """
