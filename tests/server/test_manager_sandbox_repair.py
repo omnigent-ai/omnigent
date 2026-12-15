@@ -521,7 +521,7 @@ async def test_after_a_crash_a_later_repair_restores_one_watcher_from_the_saved_
         # The bound watcher's first prompt is unaccepted; the startup guard wins.
         ("young_check", 409, "already starting"),
         ("unnamed_poll", 409, "still running"),
-        ("not_stopped", 409, "already starting"),
+        ("not_stopped", 409, "hasn't stopped"),
         ("other_replica", 400, "wrong_replica"),
     ],
 )
