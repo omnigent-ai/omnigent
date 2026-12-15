@@ -1,6 +1,7 @@
 import { useMutation, useMutationState, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   factoryKeys,
+  type IdentitySessionStart,
   LEAD_IDENTITY_ID,
   listIdentities,
   startIdentitySession,
@@ -38,7 +39,31 @@ export function useStartFactoryLead() {
   });
 }
 
-/** Whether a `useStartFactoryLead` start for *projectId* is running, and the last one's error. */
+/**
+ * The Lead's session from a fresh roster read, starting one when it has none. It counts as a
+ * Lead start, so the Lead request waits out the read as well as any start, and opens the chat
+ * on the same session this resolves to.
+ */
+export function useFactoryLeadSession() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationKey: LEAD_START_KEY,
+    mutationFn: async (projectId: string): Promise<IdentitySessionStart> => {
+      const roster = await queryClient.fetchQuery({
+        queryKey: factoryKeys.identities(projectId),
+        queryFn: () => listIdentities(projectId),
+        staleTime: 0,
+      });
+      const live = roster.data.find((identity) => identity.is_lead)?.active_session_id;
+      if (live) return { identity_id: LEAD_IDENTITY_ID, session_id: live, created: false };
+      const started = await startIdentitySession(projectId, LEAD_IDENTITY_ID);
+      await queryClient.invalidateQueries({ queryKey: factoryKeys.identities(projectId) });
+      return started;
+    },
+  });
+}
+
+/** Whether a Lead start for *projectId* is running, and the last one's error. */
 export function useFactoryLeadStart(projectId: string): {
   starting: boolean;
   error: Error | null;
