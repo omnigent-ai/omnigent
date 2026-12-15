@@ -14,6 +14,7 @@ import re
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Any
+from weakref import WeakValueDictionary
 
 import httpx
 from cachetools import LRUCache
@@ -50,6 +51,9 @@ _PAUSE_MAX_S = 3600.0
 
 _cache: WorkspaceScopedCache[tuple[str, str], tuple[float, dict[str, Any] | None]] = (
     WorkspaceScopedCache(lambda: LRUCache(maxsize=4096))
+)
+_status_read_locks: WorkspaceScopedCache[tuple[str, str], asyncio.Lock] = WorkspaceScopedCache(
+    WeakValueDictionary
 )
 #: How long an account's merge-check reads stop after GitHub refuses its token.
 ACCOUNT_PAUSE_S = 900.0
@@ -323,23 +327,28 @@ async def _read_status(url: str, fetch: Fetch, *, checks: bool = True) -> dict[s
 async def _status(
     url: str, scope: str, fetch: Fetch, now: Callable[[], float], slots: asyncio.Semaphore
 ) -> dict[str, Any] | None:
-    cached = _cache.get((scope, url))
+    cache_key = (scope, url)
+    cached = _cache.get(cache_key)
     if cached is not None and cached[0] > now():
         return cached[1]
-    # A few PRs at a time, each through its CI, so the first ones finish before the deadline.
-    async with slots:
-        status = await _read_status(url, fetch)
-    current = now()
-    # Drop expired entries so the cache holds only PRs viewed in the last few minutes.
-    for key, (expires, _) in _cache.items():
-        if expires <= current:
-            _cache.pop(key, None)
-    if status is not None and (
-        status.get("availability") != "unavailable" or status.get("reason") == "inaccessible"
-    ):
-        ttl = PUBLIC_CACHE_TTL_S if scope == PUBLIC_SCOPE else CACHE_TTL_S
-        _cache[(scope, url)] = (current + ttl, status)
-    return status
+    async with _status_read_locks.setdefault(cache_key, asyncio.Lock()):
+        cached = _cache.get(cache_key)
+        if cached is not None and cached[0] > now():
+            return cached[1]
+        # A few PRs at a time, each through its CI, so the first ones finish before the deadline.
+        async with slots:
+            status = await _read_status(url, fetch)
+        current = now()
+        # Drop expired entries so the cache holds only PRs viewed in the last few minutes.
+        for key, (expires, _) in _cache.items():
+            if expires <= current:
+                _cache.pop(key, None)
+        if status is not None and (
+            status.get("availability") != "unavailable" or status.get("reason") == "inaccessible"
+        ):
+            ttl = PUBLIC_CACHE_TTL_S if scope == PUBLIC_SCOPE else CACHE_TTL_S
+            _cache[cache_key] = (current + ttl, status)
+        return status
 
 
 async def pull_request_statuses(

@@ -10,6 +10,7 @@ from typing import Any
 import httpx
 import pytest
 
+from omnigent.db.db_models import workspace_scope
 from omnigent.server import github_pr_status
 
 pytestmark = pytest.mark.asyncio
@@ -147,6 +148,111 @@ async def test_inaccessible_github_is_cached_until_each_scopes_ttl() -> None:
     clock[0] += github_pr_status.PUBLIC_CACHE_TTL_S
     await _one(transport=transport, now=lambda: clock[0])
     assert calls == [f"/{PR_PATH}"] * 4
+
+
+@pytest.mark.parametrize("expired", [False, True])
+@pytest.mark.parametrize("batches,per_batch", [(1, 8), (8, 1)])
+async def test_concurrent_cache_misses_share_one_status_read(
+    expired: bool, batches: int, per_batch: int
+) -> None:
+    calls, fetch = _reader(
+        {
+            PR_PATH: _pr(),
+            RUNS_PATH: {"total_count": 0, "check_runs": []},
+            STATUS_PATH: {"statuses": []},
+        }
+    )
+    clock = [100.0]
+    if expired:
+        await _one(fetch=fetch, now=lambda: clock[0])
+        clock[0] += github_pr_status.PUBLIC_CACHE_TTL_S + 1
+        calls.clear()
+
+    answers = await asyncio.gather(
+        *(
+            github_pr_status.pull_request_statuses(
+                [URL] * per_batch, scope=PUBLIC, fetch=fetch, now=lambda: clock[0]
+            )
+            for _ in range(batches)
+        )
+    )
+
+    assert all(len(answer) == per_batch for answer in answers)
+    assert all(status["state"] == "OPEN" for answer in answers for status in answer)
+    assert calls.count(PR_PATH) == calls.count(RUNS_PATH) == calls.count(STATUS_PATH) == 1
+    assert len(github_pr_status._status_read_locks) == 0
+
+
+@pytest.mark.parametrize("other_workspace,other_scope", [(0, "user:bob"), (23, "user:alice")])
+async def test_concurrent_status_reads_keep_accounts_and_workspaces_separate(
+    other_workspace: int, other_scope: str
+) -> None:
+    entered = [asyncio.Event(), asyncio.Event()]
+
+    async def read(workspace: int, scope: str, index: int) -> dict[str, Any] | None:
+        async def fetch(path: str) -> Any:
+            assert path == PR_PATH
+            entered[index].set()
+            await entered[1 - index].wait()
+            return _pr(state="closed", merged_at="2026-01-01T00:00:00Z" if index else None)
+
+        with workspace_scope(workspace):
+            return await _one(scope=scope, fetch=fetch)
+
+    async with asyncio.timeout(1):
+        first, second = await asyncio.gather(
+            read(0, "user:alice", 0), read(other_workspace, other_scope, 1)
+        )
+
+    assert first is not None and first["state"] == "CLOSED"
+    assert second is not None and second["state"] == "MERGED"
+
+
+async def test_a_waiting_status_read_can_time_out_without_stopping_the_cache_fill() -> None:
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    calls: list[str] = []
+
+    async def fetch(path: str) -> Any:
+        calls.append(path)
+        entered.set()
+        await release.wait()
+        return _pr(state="closed")
+
+    filling = asyncio.create_task(_one(fetch=fetch))
+    try:
+        await entered.wait()
+        assert await _one(fetch=fetch, deadline_s=0.01) == {
+            "url": URL,
+            "availability": "unavailable",
+            "reason": "timeout",
+        }
+    finally:
+        release.set()
+        result = await filling
+
+    assert result is not None and result["state"] == "CLOSED"
+    assert await _one(fetch=fetch) == result
+    assert calls == [PR_PATH]
+
+
+async def test_a_cancelled_status_fill_leaves_the_next_read_free_to_retry() -> None:
+    entered = asyncio.Event()
+
+    async def blocked(path: str) -> Any:
+        entered.set()
+        await asyncio.Event().wait()
+
+    filling = asyncio.create_task(_one(fetch=blocked))
+    await entered.wait()
+    filling.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await filling
+
+    calls, fetch = _reader({PR_PATH: _pr(state="closed")})
+    result = await _one(fetch=fetch)
+    assert result is not None and result["state"] == "CLOSED"
+    assert calls == [PR_PATH]
 
 
 async def test_only_github_pr_urls_are_read() -> None:
