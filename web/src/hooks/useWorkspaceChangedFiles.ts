@@ -25,13 +25,18 @@ import {
 } from "@tanstack/react-query";
 import { useSessionHostOnline, useSessionRunnerOnline } from "@/hooks/RunnerHealthProvider";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
-import { isFeatureEnabled } from "@/lib/capabilities";
+import { isFeatureEnabled, transientReadRetriesEnabled } from "@/lib/capabilities";
 import { useConversationEntryValue } from "@/hooks/useConversationEntryState";
 import { useSession } from "@/hooks/useSession";
 import { livenessRowFromSession, useSessionLiveness } from "@/hooks/useSessionLiveness";
 import { apiErrorFromResponse } from "@/lib/apiError";
 import { authenticatedFetch } from "@/lib/identity";
-import { isRetryableRequestError } from "@/lib/queryRetry";
+import {
+  deferToSharedRetry,
+  followsSharedRetry,
+  isRetryableRequestError,
+  narrowSharedRetry,
+} from "@/lib/queryRetry";
 import { listDirectoryViaWorkspaceApi, searchFilesViaWorkspaceApi } from "@/lib/workspaceApi";
 import { isTempConvId } from "@/lib/tempConversationId";
 import { useChatStore } from "@/store/chatStore";
@@ -228,15 +233,28 @@ function useRunnerRecovering(conversationId: string | undefined): boolean {
  * `retry` a fetch started with for its whole chain, so a gate captured in that
  * closure kept its page-load value ("snapshot still loading → retry") and
  * retried an asleep sandbox for two minutes.
+ *
+ * @param allowed - Whether a runner-offline error may be retried now.
+ * @param othersShared - With `transient_read_retries` on, any other failure, such as
+ *   a gateway's 502, follows the shared rule and is re-read once the server is back.
+ *   Otherwise it isn't retried.
  */
-export function useRunnerOfflineRetry(allowed: boolean) {
+export function useRunnerOfflineRetry(
+  allowed: boolean,
+  othersShared = false,
+): (failureCount: number, error: Error) => boolean {
   const allowedRef = useRef(allowed);
   allowedRef.current = allowed;
-  return useCallback(
-    (failureCount: number, error: Error) =>
-      allowedRef.current && shouldRetryRunnerOffline(failureCount, error),
-    [],
-  );
+  return useMemo(() => {
+    const runnerOffline = (failureCount: number, error: Error): boolean =>
+      allowedRef.current && shouldRetryRunnerOffline(failureCount, error);
+    if (!othersShared) return runnerOffline;
+    return deferToSharedRetry((failureCount, error) => {
+      if (error instanceof RunnerOfflineError) return runnerOffline(failureCount, error);
+      // Off, the flag keeps today's answer: no retry.
+      return transientReadRetriesEnabled() ? undefined : false;
+    });
+  }, [othersShared]);
 }
 
 /**
@@ -625,7 +643,7 @@ async function readAllFilesPage(res: Response): Promise<FilesystemListResponse |
   if (await isRunnerNotConnected(res)) {
     throw new RunnerOfflineError();
   }
-  if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+  if (!res.ok) throw await apiErrorFromResponse(res);
   return (await res.json()) as FilesystemListResponse;
 }
 
@@ -663,7 +681,8 @@ export function useWorkspaceAllFiles(
   const queryEnabled = options.enabled ?? true;
   const hideIgnored = options.hideIgnored ?? false;
   const serveable = useWorkspaceServeable(conversationId);
-  const retry = useRunnerOfflineRetry(useRunnerRecovering(conversationId));
+  // The tree's root: a listing a gateway failed loads again once it's back.
+  const retry = useRunnerOfflineRetry(useRunnerRecovering(conversationId), true);
   const environmentQuery = useWorkspaceEnvironment(conversationId, {
     enabled: queryEnabled,
   });
@@ -1404,13 +1423,17 @@ type ClientRetry = NonNullable<DefaultOptions<Error>["queries"]>["retry"];
 /**
  * A folder listing's `retry` option: a refusal, such as a folder outside the session's reach,
  * answers the same way every time, so it shows at once. Anything another attempt might change
- * (a server or network failure, throttling) follows the client's own retry policy.
+ * (a server or network failure, throttling) follows the client's own retry policy. Over the
+ * shared rule, a listing that gave up on a gateway error is re-read once the server is back.
  *
  * @param clientRetry - The query client's default `retry`; `undefined` is TanStack's 3 tries.
  */
 export function folderListingRetry(
   clientRetry: ClientRetry,
 ): (failureCount: number, error: Error) => boolean {
+  if (followsSharedRetry(clientRetry)) {
+    return narrowSharedRetry((error) => !isRetryableRequestError(error));
+  }
   return (failureCount, error) => {
     if (!isRetryableRequestError(error)) return false;
     if (typeof clientRetry === "function") return clientRetry(failureCount, error);
