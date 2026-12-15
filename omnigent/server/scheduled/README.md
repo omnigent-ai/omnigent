@@ -165,7 +165,12 @@ is saved.
   woken, such as when its host is gone, checks the task's earlier runs. When the
   9 before it all failed `launch_failed` into the same session too, it fails
   `session_unreachable_paused` with the cause (host offline, or the host
-  couldn't start the runner) and pauses the task. Any other outcome breaks the
+  couldn't start the runner) and pauses the task, but only once the session's
+  host has been gone `unreachable_pause_after_seconds` (24 hours by default):
+  deleted, or not connected or reported in for that long. A laptop asleep or a
+  host restarting never pauses a healthy automation. It also needs
+  `automation_deferred_starts`, so a runner a rate limit kept from connecting
+  is deferred as `rate_limited` and never counts. Any other outcome breaks the
   streak: a delivered prompt, a deferred `rate_limited` start, or the run that
   paused the task before, so a resumed task pauses again only after 10 new
   failures. Runs requested in the same second (several Run now clicks) list by

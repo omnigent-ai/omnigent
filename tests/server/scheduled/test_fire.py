@@ -571,6 +571,8 @@ class _FakeHost:
     sandbox_provider: str | None = None
     # A dormant managed host still has its provider, even without a sandbox id.
     sandbox_id: str | None = None
+    # When the host last connected or reported in; the epoch is long ago.
+    updated_at: int = 0
 
 
 class _FakeSandboxConfig:
@@ -4577,7 +4579,14 @@ _NINE_FAILED = ("launch_failed",) * 9
     ("features", "earlier", "failure", "paused"),
     [
         ("serving_capacity", _NINE_FAILED, "unreachable", True),
-        ("automation_auto_pause", _NINE_FAILED, "runner-unavailable", True),
+        (
+            "automation_auto_pause,automation_deferred_starts",
+            _NINE_FAILED,
+            "runner-unavailable",
+            True,
+        ),
+        # Without deferred starts a rate-limited runner fails launch_failed too.
+        ("automation_auto_pause", _NINE_FAILED, "unreachable", False),
         ("", _NINE_FAILED, "unreachable", False),
         ("serving_capacity,-automation_auto_pause", _NINE_FAILED, "unreachable", False),
         ("serving_capacity", _NINE_FAILED[1:], "unreachable", False),
@@ -4595,6 +4604,7 @@ _NINE_FAILED = ("launch_failed",) * 9
     ids=[
         "tenth_unreachable",
         "tenth_runner_unavailable",
+        "without_deferred_starts",
         "flag_off",
         "flag_named_off",
         "ninth",
@@ -4934,6 +4944,56 @@ async def test_auto_pause_reads_run_history_only_after_an_unreachable_failure(
     await _drain()
 
     assert store.history_reads == history_reads
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("offline_for_s", "pause_after_s", "paused"),
+    [
+        (5 * 60, None, False),
+        (23 * 60 * 60, None, False),
+        (25 * 60 * 60, None, True),
+        (5 * 60, 60.0, True),
+    ],
+    ids=["short_outage", "under_a_day", "over_a_day", "configured_floor"],
+)
+async def test_auto_pause_waits_until_the_host_has_been_gone_long_enough(
+    offline_for_s: int, pause_after_s: float | None, paused: bool
+) -> None:
+    """A laptop asleep or a host restarting never pauses a healthy automation."""
+    conv_store = _ExistingConversationStore(_continued_session())
+    store = FakeScheduledTaskStore(rows={"task_1": _continuing_task()})
+    _seed_runs(store, *_NINE_FAILED)
+    host_store = FakeHostStore(
+        {
+            "host_1": _FakeHost(
+                host_id="host_1",
+                user_id="alice@example.com",
+                updated_at=int(time.time()) - offline_for_s,
+            )
+        }
+    )
+
+    async def _launch(conv: Any, task: Any) -> None:
+        raise fire_mod._SessionUnreachableError("no runner can be reached or woken")
+
+    deps = _deps(
+        store,
+        conversation_store=conv_store,
+        host_store=host_store,
+        host_registry=FakeHostRegistry(online=set()),
+        app_state=_scheduler_state("serving_capacity", False),
+    )
+    if pause_after_s is not None:
+        deps = replace(deps, unreachable_pause_after_s=pause_after_s)
+    await build_on_fire(deps, launch_dispatch=_launch)(0, "task_1")
+    await _drain()
+
+    pauses = [update for update in store.updates if update.get("state") == "paused"]
+    assert bool(pauses) is paused
+    assert store.runs[-1]["error_code"] == (
+        "session_unreachable_paused" if paused else "launch_failed"
+    )
 
 
 @pytest.mark.asyncio

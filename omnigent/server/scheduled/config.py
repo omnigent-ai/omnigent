@@ -11,6 +11,10 @@ class ScheduledTaskSchedulerConfig(BaseModel):
     model_config = ConfigDict(strict=True, frozen=True, extra="forbid", allow_inf_nan=False)
 
     host_reconnect_grace_seconds: float = Field(default=180, gt=0)
+    # With ``automation_auto_pause``, how long a continued session's host must have been
+    # gone before its failed runs pause the automation, so a laptop that sleeps or a
+    # host that restarts never pauses a healthy one.
+    unreachable_pause_after_seconds: float = Field(default=24 * 60 * 60, gt=0)
     startup_retry_seconds: float = Field(default=30, gt=0)
     # Short enough for a timer of a few minutes to fire close to its time.
     poll_seconds: float = Field(default=15, gt=0)

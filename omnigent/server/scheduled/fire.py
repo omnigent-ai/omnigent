@@ -369,6 +369,8 @@ class FireDeps:
     single_user_owner: str | None = RESERVED_USER_LOCAL
     # Embedders may retain immediate failure; the app supplies the configured grace.
     host_reconnect_grace_s: float = 0.0
+    # How long a continued session's host must have been gone before auto-pause.
+    unreachable_pause_after_s: float = 24 * 60 * 60
 
 
 @dataclass
@@ -1671,7 +1673,7 @@ async def _continue_session(
         # A retry wakes the same session, which the server refuses while it backs off.
         progress.retry_would_repeat = _relaunch_backing_off(deps, session_id)
         if _is_unreachable_session(exc) and await _ends_unreachable_streak(
-            deps, task, recorder.run_id
+            deps, task, recorder.run_id, conv.host_id
         ):
 
             async def pause_and_record() -> bool:
@@ -1750,9 +1752,31 @@ UNREACHABLE_PAUSED_ERROR_CODE = "session_unreachable_paused"
 
 
 def _auto_pause_enabled(deps: FireDeps) -> bool:
-    """Whether a continued session that stays unreachable pauses its automation."""
+    """Whether a continued session that stays unreachable pauses its automation.
+
+    Needs ``automation_deferred_starts`` too: without it a runner a rate limit kept from
+    connecting fails ``launch_failed``, as an unreachable one does, and would count.
+    """
     flags = getattr(deps.app_state, "feature_flags", None)
-    return flags is not None and flags.enabled(Feature.AUTOMATION_AUTO_PAUSE)
+    return (
+        flags is not None
+        and flags.enabled(Feature.AUTOMATION_AUTO_PAUSE)
+        and flags.enabled(Feature.AUTOMATION_DEFERRED_STARTS)
+    )
+
+
+def _host_gone_long_enough(deps: FireDeps, host_id: str | None) -> bool:
+    """Whether the session's host has been gone at least ``unreachable_pause_after_s``.
+
+    A host that was deleted, or that last connected or reported in that long ago. A
+    short outage, such as a laptop asleep or a host restarting, never pauses.
+    """
+    if host_id is None:
+        return True
+    if deps.host_store is None:
+        return False
+    host = deps.host_store.get_host(host_id)
+    return host is None or time.time() - host.updated_at >= deps.unreachable_pause_after_s
 
 
 def _earlier_runs_unreachable(deps: FireDeps, task: ScheduledTask, run_id: str) -> bool:
@@ -1787,13 +1811,21 @@ def _earlier_runs_unreachable(deps: FireDeps, task: ScheduledTask, run_id: str) 
     )
 
 
-async def _ends_unreachable_streak(deps: FireDeps, task: ScheduledTask, run_id: str) -> bool:
-    """Whether this unreachable run is the one that should pause *task*."""
+async def _ends_unreachable_streak(
+    deps: FireDeps, task: ScheduledTask, run_id: str, host_id: str | None
+) -> bool:
+    """Whether this unreachable run is the one that should pause *task*.
+
+    The runs before it must have failed the same way, and the session's host must have
+    been gone long enough; see :func:`_host_gone_long_enough`.
+    """
     # A deployment's gate may read a remote flag service, so it's read off the event loop.
     if not await asyncio.to_thread(_auto_pause_enabled, deps):
         return False
     try:
-        return await asyncio.to_thread(_earlier_runs_unreachable, deps, task, run_id)
+        return await asyncio.to_thread(
+            _earlier_runs_unreachable, deps, task, run_id
+        ) and await asyncio.to_thread(_host_gone_long_enough, deps, host_id)
     except Exception:
         _logger.warning(
             "scheduled fire: could not read task %s's runs to check its failures",
@@ -1855,7 +1887,8 @@ def _unreachable_pause_reason(deps: FireDeps, task: ScheduledTask, conv: Convers
     elif conv.host_id is None:
         cause = "it has no host to run on"
     elif deps.host_registry is None or deps.host_registry.get(conv.host_id) is None:
-        cause = f"its host {conv.host_id} is offline"
+        hours = deps.unreachable_pause_after_s / 3600
+        cause = f"its host {conv.host_id} has been offline for at least {hours:g} hours"
     else:
         cause = f"its host {conv.host_id} couldn't start its runner"
     return (

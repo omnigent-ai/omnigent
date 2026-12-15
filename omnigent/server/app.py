@@ -2827,7 +2827,12 @@ def create_app(
             {
                 key: value
                 for key, value in scheduler_settings.items()
-                if key in {"startup_retry_seconds", "host_reconnect_grace_seconds"}
+                if key
+                in {
+                    "startup_retry_seconds",
+                    "host_reconnect_grace_seconds",
+                    "unreachable_pause_after_seconds",
+                }
             }
             if isinstance(scheduler_settings, dict)
             else {}
@@ -3194,6 +3199,7 @@ def create_app(
                 project_store=project_store,
                 single_user_owner=RESERVED_USER_LOCAL if auth_provider is not None else None,
                 host_reconnect_grace_s=dispatch_config.host_reconnect_grace_seconds,
+                unreachable_pause_after_s=dispatch_config.unreachable_pause_after_seconds,
             )
             if not automations_v2_enabled:
                 # Legacy Run now uses this fire path, including for paused tasks.

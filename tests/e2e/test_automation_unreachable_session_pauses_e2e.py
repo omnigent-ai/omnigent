@@ -7,10 +7,14 @@ that host. A first "Run now" delivers its prompt. Then the host stops for good,
 as a laptop that went away does, and every later run fails to start
 (``launch_failed``): no runner can be reached or woken for the session.
 
-Without auto-pause the automation stays active and every occurrence keeps
-failing the same way, forever. With it, the 10th failure in a row pauses the
-automation and records why, as ``session_unreachable_paused``. Resuming clears
-the streak: the next failure leaves it active.
+Ten failures in a row right after the host stops leave the automation active:
+a short outage, such as a laptop asleep, never pauses it. The test then moves the
+host's last-seen time back two days in the server's database, as if it had been
+gone that long, since waiting out the default 24 hours isn't practical. Without
+auto-pause the automation stays active and every occurrence keeps failing the
+same way, forever. With it, the next failure pauses the automation and records
+why, as ``session_unreachable_paused``. Resuming clears the streak: the next
+failure leaves it active.
 
 Run::
 
@@ -19,6 +23,7 @@ Run::
 
 from __future__ import annotations
 
+import sqlite3
 import time
 import uuid
 from pathlib import Path
@@ -37,10 +42,11 @@ from tests._helpers.session import bundle_files, post_session_bundle
 # Older servers keep firing; the pause is new server behavior.
 pytestmark = pytest.mark.min_server_version("0.27.0")
 
-# The failures in a row that pause the automation.
+# The failures in a row that pause the automation, once its host has been gone a day.
 _PAUSE_AFTER = 10
-# Runs fired after the host stops; more than enough to pause it.
-_MAX_FAILED_RUNS = _PAUSE_AFTER + 2
+# Runs fired after the host is moved two days back; more than enough to pause it.
+_MAX_LATER_RUNS = 3
+_TWO_DAYS_S = 2 * 24 * 60 * 60
 _RUN_TIMEOUT_S = 120.0
 # Start the server as an installed deployment does, through ``python -m omnigent``.
 _SERVER_BOOTSTRAP = "import runpy\n\nrunpy.run_module('omnigent', run_name='__main__')\n"
@@ -156,22 +162,34 @@ def test_automation_pauses_after_its_session_is_unreachable_ten_runs_in_a_row(
         # start a second after the delivered run, which would otherwise share one.
         poll_until(lambda: time.time() >= first["scheduled_at"] + 1, timeout_s=5)
 
-        failed: list[dict[str, Any]] = []
-        while len(failed) < _MAX_FAILED_RUNS and _task(client, task_id)["state"] == "active":
+        # A short outage: ten failures in a row leave the automation active.
+        failed = [_run_now(client, task_id) for _ in range(_PAUSE_AFTER)]
+        summary = [(run["error_code"], run.get("error_detail")) for run in failed]
+        assert all(run["status"] == "failed" for run in failed), summary
+        assert all(run["error_code"] == "launch_failed" for run in failed), summary
+        assert _task(client, task_id)["state"] == "active", (
+            f"a host gone for minutes paused the automation: {summary}"
+        )
+
+        # As if the host had been gone two days: move its last-seen time back.
+        with sqlite3.connect(tmp_path / "server" / "chat.db") as db:
+            moved = db.execute("UPDATE hosts SET updated_at = updated_at - ?", (_TWO_DAYS_S,))
+            assert moved.rowcount == 1
+        later: list[dict[str, Any]] = []
+        while len(later) < _MAX_LATER_RUNS and _task(client, task_id)["state"] == "active":
             run = _run_now(client, task_id)
             assert run["status"] == "failed", run
-            failed.append(run)
-        summary = [(run["error_code"], run.get("error_detail")) for run in failed]
-        print(f"failed runs after the host stopped, oldest first: {summary}")
+            later.append(run)
+        summary = [(run["error_code"], run.get("error_detail")) for run in later]
+        print(f"runs once the host has been gone two days, oldest first: {summary}")
 
         state = _task(client, task_id)["state"]
         assert state == "paused", (
-            f"the automation is still {state!r} after {len(failed)} runs in a row failed to "
-            f"reach its session; it keeps firing into it: {summary}"
+            f"the automation is still {state!r} after {_PAUSE_AFTER + len(later)} runs in a "
+            f"row failed to reach a session whose host has been gone two days: {summary}"
         )
-        assert len(failed) == _PAUSE_AFTER, summary
-        assert all(run["error_code"] == "launch_failed" for run in failed[:-1]), summary
-        last = failed[-1]
+        assert len(later) == 1, summary
+        last = later[-1]
         assert last["error_code"] == "session_unreachable_paused", summary
         assert "paused" in (last.get("error_detail") or ""), summary
         assert "offline" in (last.get("error_detail") or ""), summary
