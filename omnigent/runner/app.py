@@ -8002,11 +8002,7 @@ def create_runner_app(
                                                     conv_id, _TakenInputIds()
                                                 )[_pending_id] = _taken_input(_m)
                                             _session_histories.setdefault(conv_id, []).append(
-                                                {
-                                                    "type": "message",
-                                                    "role": _m.get("role", "user"),
-                                                    "content": _m.get("content", []),
-                                                }
+                                                _history_message_from_body(_m)
                                             )
                                     continue
                                 if _evt_type == "response.output_text.delta":

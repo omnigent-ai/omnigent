@@ -90,21 +90,35 @@ def unseen_catch_up_items(
 
     The runner appends its own turns' items to history as they happen, but the
     catch-up cursor moves only on history loads and scans, so a reconnect scan
-    re-fetches them. Messages match by server item ID, tool items by type and
-    call ID, and messages the runner recorded without an ID by role and text.
-    Each held item matches once. The runner records a turn's assistant text as
-    one message, while the server stores the text before each tool call
-    separately, so a fetched assistant message matches the unmatched part of a
-    held one that contains its text.
+    re-fetches them. A fetched message matches a held one by server item ID.
+    Content stands in for identity only where the runner has none: tool items
+    match by type and call ID, and a message the runner recorded without an ID
+    matches by role and text. Those matches look only at the items appended
+    after the cursor and use each held item once, so a message stored while
+    the runner was away is kept even when it repeats earlier text. The cursor
+    sits just after the last held message whose server ID is not among the
+    fetched items. The runner records a turn's assistant text as one message,
+    while the server stores the text before each tool call separately, so a
+    fetched assistant message matches the unmatched part of a held one that
+    contains its text.
+
+    Live items have no server ID to match by: the server stores the runner's
+    tool calls, outputs and replies as it relays them and never returns their
+    IDs to the runner.
 
     :param history: The session's in-memory harness input.
     :param fetched: Converted server items newer than the catch-up cursor.
     :returns: The fetched items the runner has not seen, in server order.
     """
     held_ids = {item["id"] for item in history if item.get("type") == "message" and item.get("id")}
+    fetched_ids = {item.get("id") for item in fetched if item.get("type") == "message"}
+    since_cursor = 0
+    for index, item in enumerate(history):
+        if item.get("id") in held_ids and item["id"] not in fetched_ids:
+            since_cursor = index + 1
     held: dict[tuple[str, str, str], int] = {}
     held_assistant_text: list[str] = []
-    for item in history:
+    for item in history[since_cursor:]:
         key = None if item.get("id") in held_ids else _held_key(item)
         if key is None:
             continue

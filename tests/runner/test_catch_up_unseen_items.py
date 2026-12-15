@@ -74,3 +74,27 @@ def test_items_from_a_history_load_match_by_id_only() -> None:
     fetched = [_message("user", "again", "item_2"), {"type": "error", "message": "boom"}]
 
     assert unseen_catch_up_items(history, fetched) == fetched
+
+
+def test_a_missed_message_repeating_text_from_before_the_cursor_is_kept() -> None:
+    # "continue" before the outage, recorded without an ID; the loaded reply marks the
+    # cursor. The "continue" stored during the outage is new and must start a turn.
+    history = [
+        _message("user", "continue"),
+        _message("assistant", "working", "item_2"),
+    ]
+    fetched = [_message("user", "continue", "item_9")]
+
+    assert unseen_catch_up_items(history, fetched) == fetched
+
+
+def test_identical_missed_messages_are_not_collapsed() -> None:
+    # One live "yes" since the cursor (recorded without an ID), then two more stored offline.
+    history = [_message("assistant", "Proceed?", "item_1"), _message("user", "yes")]
+    fetched = [
+        _message("user", "yes", "item_2"),
+        _message("user", "yes", "item_3"),
+        _message("user", "yes", "item_4"),
+    ]
+
+    assert unseen_catch_up_items(history, fetched) == fetched[1:]
