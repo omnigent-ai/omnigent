@@ -3928,3 +3928,210 @@ async def test_routing_waits_for_the_startup_claim_and_releases_it_on_refusal(
         assert stopped_after is not None and stopped_after.status == "incomplete"
     finally:
         await runner_client.aclose()
+
+
+def _launch_frames(frames: list[Any]) -> list[HostLaunchRunnerFrame]:
+    """Return the runner launch frames among the frames the server sent to the host."""
+    return [frame for frame in frames if isinstance(frame, HostLaunchRunnerFrame)]
+
+
+async def _answer_every_host_frame(comm: Any, sent: list[Any]) -> None:
+    """Answer each host request as the real host would, recording every frame it receives.
+
+    Runs for the whole test: a relaunch that reaches the host gets a launch result instead
+    of hanging, and the frames a refused request did or did not send can be asserted. It
+    reads the output queue directly because ``receive_output`` with a timeout cancels the
+    tunnel when the timeout expires, and a refused request is expected to send nothing.
+    """
+    while True:
+        output = await comm.output_queue.get()
+        if output["type"] != "websocket.send":
+            continue
+        frame = decode_host_frame(output["text"])
+        sent.append(frame)
+        if isinstance(frame, HostStatFrame):
+            reply: Any = HostStatResultFrame(
+                request_id=frame.request_id,
+                status="ok",
+                exists=True,
+                type="directory",
+                canonical_path=frame.path,
+            )
+        elif isinstance(frame, HostLaunchRunnerFrame):
+            reply = HostLaunchRunnerResultFrame(
+                request_id=frame.request_id,
+                status="launched",
+                runner_id="runner_token_codex_goal",
+            )
+        else:
+            continue
+        await comm.send_input({"type": "websocket.receive", "text": encode_host_frame(reply)})
+
+
+def _recording_runner(posts: list[str]) -> httpx.AsyncClient:
+    """Return the runner transport fake: records each POST path in arrival order, accepts all.
+
+    The ``/events`` reply is a valid goal response, so a relaunched goal event completes.
+    """
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            posts.append(request.url.path)
+        if request.url.path.endswith("/events"):
+            return httpx.Response(200, json={"goal": None})
+        return httpx.Response(200, json={})
+
+    return httpx.AsyncClient(transport=httpx.MockTransport(_handler), base_url="http://runner")
+
+
+def _stage_codex_goal_relaunch(monkeypatch: pytest.MonkeyPatch, runner: httpx.AsyncClient) -> None:
+    """Skip the runner-connect grace and hand the relaunched runner to the route.
+
+    No runner connects over a tunnel in these tests, so the goal route's connect wait is
+    replaced with the recording runner. The host round-trip itself stays real.
+    """
+    from omnigent.server.routes.codex import sessions as codex_sessions
+
+    async def _no_existing_runner(**_kwargs: Any) -> None:
+        return None
+
+    async def _relaunched_runner(*_args: Any, **_kwargs: Any) -> httpx.AsyncClient:
+        return runner
+
+    monkeypatch.setattr(
+        codex_sessions, "_wait_for_existing_codex_goal_runner", _no_existing_runner
+    )
+    monkeypatch.setattr(codex_sessions, "_wait_for_runner_client", _relaunched_runner)
+
+
+async def _create_host_bound_codex_session(client: httpx.AsyncClient) -> str:
+    """Create a codex-native session bound to the connected host, while codex is allowed."""
+    from tests.server.integration.test_host_session_binding import _HOST_ID
+
+    agents = {a["name"]: a["id"] for a in (await client.get("/v1/agents")).json()["data"]}
+    created = await client.post(
+        "/v1/sessions",
+        json={"agent_id": agents["codex-native-ui"], "host_id": _HOST_ID, "workspace": "/tmp"},
+    )
+    assert created.status_code == 201, created.text
+    return str(created.json()["id"])
+
+
+async def test_tightened_policy_refuses_codex_goal_relaunch_before_host_or_runner_work(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A goal change on a host-bound Codex session whose harness is now disallowed is refused.
+
+    The session is created while codex is allowed, then the allowlist is tightened to
+    claude-native. A goal set, status change, or clear would relaunch the session's runner
+    on the host and initialize codex-native, so each is refused before any host frame is sent
+    or any runner is contacted, and the runner binding is left as it was. A goal read is
+    still answered without a relaunch.
+    """
+    from omnigent._wrapper_labels import CODEX_NATIVE_WRAPPER_VALUE, WRAPPER_LABEL_KEY
+    from omnigent.runtime import get_conversation_store
+    from tests.server.integration.test_host_session_binding import _connect_host
+
+    state: dict[str, Any] = {"allowed": None}
+    app = _build_host_app(tmp_path, allowed_harnesses=lambda: state["allowed"])
+    comm = await _connect_host(app, app.state.host_registry)
+    host_frames: list[Any] = []
+    answering = asyncio.create_task(_answer_every_host_frame(comm, host_frames))
+    runner_posts: list[str] = []
+    runner = _recording_runner(runner_posts)
+    _stage_codex_goal_relaunch(monkeypatch, runner)
+    store = get_conversation_store()
+    transport = httpx.ASGITransport(app=app)
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            session_id = await _create_host_bound_codex_session(client)
+            before = store.get_conversation(session_id)
+            assert before is not None and before.host_id is not None
+            assert before.runner_id is not None
+            assert before.labels.get(WRAPPER_LABEL_KEY) == CODEX_NATIVE_WRAPPER_VALUE
+            host_frames.clear()
+
+            state["allowed"] = ["claude-native"]
+
+            def _assert_no_side_effects(label: str) -> None:
+                assert _launch_frames(host_frames) == [], label
+                assert runner_posts == [], label
+                after = store.get_conversation(session_id)
+                assert after is not None, label
+                assert after.runner_id == before.runner_id, label
+                assert after.host_id == before.host_id, label
+
+            refused_set = await client.put(
+                f"/v1/sessions/{session_id}/codex_goal",
+                json={"objective": "keep tests green"},
+            )
+            assert refused_set.status_code == 400, refused_set.text
+            assert "is not allowed" in refused_set.text and "codex-native" in refused_set.text
+            _assert_no_side_effects("PUT codex_goal")
+
+            refused_status = await client.patch(
+                f"/v1/sessions/{session_id}/codex_goal/status", json={"status": "paused"}
+            )
+            assert refused_status.status_code == 400, refused_status.text
+            assert "codex-native" in refused_status.text
+            _assert_no_side_effects("PATCH codex_goal/status")
+
+            refused_clear = await client.delete(f"/v1/sessions/{session_id}/codex_goal")
+            assert refused_clear.status_code == 400, refused_clear.text
+            assert "codex-native" in refused_clear.text
+            _assert_no_side_effects("DELETE codex_goal")
+
+            read = await client.get(f"/v1/sessions/{session_id}/codex_goal")
+            assert read.status_code == 200, read.text
+            assert read.json()["available"] is False
+            _assert_no_side_effects("GET codex_goal")
+    finally:
+        answering.cancel()
+        await asyncio.gather(answering, return_exceptions=True)
+        await runner.aclose()
+
+
+@pytest.mark.parametrize(
+    "allowed",
+    [None, ["claude-native", "codex-native"]],
+    ids=["unrestricted", "codex-allowed"],
+)
+async def test_codex_goal_relaunch_initializes_runner_while_codex_is_allowed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, allowed: list[str] | None
+) -> None:
+    """With no allowlist, or one that admits codex-native, a goal set still relaunches.
+
+    The relaunched runner gets the session-init handshake before the goal event, as
+    ``test_codex_goal_relaunch_posts_session_init_before_goal_event`` asserts for the same path.
+    """
+    from tests.server.integration.test_host_session_binding import _connect_host
+
+    state: dict[str, Any] = {"allowed": allowed}
+    app = _build_host_app(tmp_path, allowed_harnesses=lambda: state["allowed"])
+    comm = await _connect_host(app, app.state.host_registry)
+    host_frames: list[Any] = []
+    answering = asyncio.create_task(_answer_every_host_frame(comm, host_frames))
+    runner_posts: list[str] = []
+    runner = _recording_runner(runner_posts)
+    _stage_codex_goal_relaunch(monkeypatch, runner)
+    transport = httpx.ASGITransport(app=app)
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            session_id = await _create_host_bound_codex_session(client)
+            host_frames.clear()
+
+            resp = await client.put(
+                f"/v1/sessions/{session_id}/codex_goal",
+                json={"objective": "keep tests green"},
+            )
+            assert resp.status_code < 300, resp.text
+            assert len(_launch_frames(host_frames)) == 1, host_frames
+            assert runner_posts[:1] == ["/v1/sessions"], runner_posts
+            assert f"/v1/sessions/{session_id}/events" in runner_posts, runner_posts
+            assert runner_posts.index("/v1/sessions") < runner_posts.index(
+                f"/v1/sessions/{session_id}/events"
+            )
+    finally:
+        answering.cancel()
+        await asyncio.gather(answering, return_exceptions=True)
+        await runner.aclose()
