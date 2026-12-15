@@ -162,16 +162,21 @@ _TABLE = "main.default.debug_logs"
 # Test-owned row recorder, run in the server before the CLI; identical on every
 # branch. As emit captures each row it appends the row's id and creation time to a
 # file, in queue order (emit captures and enqueues a row under the handler lock);
-# the line is written before the row is queued, so it survives an exit that skips
-# the interpreter's exit hooks. As the sender redacts a row it takes, it appends the
-# digest of the row exactly as it will be sent. For each upload it also writes when
-# the sender took the batch's first row, when that row was logged, and when the
-# POST started, so the test can see what the sender itself adds.
+# outside the CPU-budget window the line is written before the row is queued, so it
+# survives an exit that skips the interpreter's exit hooks (inside that window the
+# lines are held and written when it ends, before any stop). As the sender redacts a
+# row it takes, it appends the digest of the row exactly as it will be sent. For
+# each upload it also writes when the sender took the batch's first row, when that
+# row was logged, and when the POST started, so the test can see what the sender
+# itself adds.
 _ROW_RECORDER_BOOTSTRAP = r"""
 import hashlib as _hashlib
 import json as _json
 import os as _os
 import time as _time
+
+import signal as _signal
+import threading as _threading
 
 import omnigent as _omnigent
 import omnigent.debug_logging as _dl
@@ -184,20 +189,44 @@ _capture_row = _dl._capture_row
 _redact_row = _dl._redact_row
 
 
+# While the CPU budget is measured, the recorder only keeps each row (an append
+# under a lock) and writes nothing: the first SIGUSR2 starts that, the next one
+# writes the kept lines in order, digests included, before the state probe
+# answers. Outside that window it writes each line at once. The sender never
+# changes a row after redacting it (it serializes the batch as is), so a digest
+# taken later is the digest of the row as sent.
+_lock = _threading.Lock()
+_deferred = []
+_deferring = [False]
+
+
+def _line(kind, log_id, value):
+    if kind == "D":
+        canonical = _json.dumps(value, sort_keys=True, separators=(",", ":"))
+        value = _hashlib.sha256(canonical.encode()).hexdigest()
+    return f"{kind} {log_id} {value}\n".encode()
+
+
+def _record(kind, log_id, value):
+    with _lock:
+        if _deferring[0]:
+            _deferred.append((kind, log_id, value))
+        else:
+            _os.write(_out, _line(kind, log_id, value))
+
+
 # A row is queued once it is captured on the thread that logged ("Q"); it is
 # redacted, exactly as it will be sent, on the sender thread as it is taken ("D").
 # A row lost before it is taken has a "Q" line and no "D" line.
 def _recording_capture_row(record, source):
     row = _capture_row(record, source)
-    _os.write(_out, f"Q {row['log_id']} {row['client_time']}\n".encode())
+    _record("Q", row["log_id"], row["client_time"])
     return row
 
 
 def _recording_redact_row(row):
     row = _redact_row(row)
-    canonical = _json.dumps(row, sort_keys=True, separators=(",", ":"))
-    digest = _hashlib.sha256(canonical.encode()).hexdigest()
-    _os.write(_out, f"D {row['log_id']} {digest}\n".encode())
+    _record("D", row["log_id"], row)
     return row
 
 
@@ -224,16 +253,52 @@ def _timed_collect(self, wait, *args, **kwargs):
 _post = _dl.ZerobusLogHandler._post
 
 
+_deferred_posts = []
+
+
 def _timed_post(self, batch):
     if batch and batch[0].get("log_id") in _taken:
         taken, created = _taken.pop(batch[0]["log_id"])
-        line = f"{taken:.6f} {created:.6f} {_time.time():.6f} {len(batch)}\n"
-        _os.write(_posts, line.encode())
+        timing = (taken, created, _time.time(), len(batch))
+        with _lock:
+            if _deferring[0]:
+                _deferred_posts.append(timing)
+            else:
+                _os.write(_posts, ("%.6f %.6f %.6f %d\n" % timing).encode())
     return _post(self, batch)
 
 
 _dl.DebugLogHandler._collect_batch = _timed_collect
 _dl.ZerobusLogHandler._post = _timed_post
+
+_state_probe = _signal.getsignal(_signal.SIGUSR2)
+
+
+def _toggle_deferring(signum):
+    with _lock:
+        if _deferring[0]:
+            for entry in _deferred:
+                _os.write(_out, _line(*entry))
+            for timing in _deferred_posts:
+                _os.write(_posts, ("%.6f %.6f %.6f %d\n" % timing).encode())
+            _os.write(_out, f"F {len(_deferred)} {len(_deferred_posts)}\n".encode())
+            _deferred.clear()
+            _deferred_posts.clear()
+        _deferring[0] = not _deferring[0]
+    # The state probe answers last, so once it has answered the toggle is done.
+    if callable(_state_probe):
+        _state_probe(signum, None)
+
+
+# Python runs signal handlers on the main thread, which also logs rows and may hold
+# the lock at that moment, so the toggle runs on a thread of its own.
+def _on_sigusr2(signum, frame):
+    _threading.Thread(
+        target=_toggle_deferring, args=(signum,), name="e2e-recorder-toggle", daemon=True
+    ).start()
+
+
+_signal.signal(_signal.SIGUSR2, _on_sigusr2)
 
 from omnigent.cli import main
 
@@ -570,6 +635,8 @@ def _read_queued(rows_file: Path) -> tuple[str, list[list[Any]]]:
     queued: dict[str, int] = {}
     digests: dict[str, str] = {}
     for kind, log_id, value in (line.split() for line in lines[1:]):
+        if kind == "F":  # the end of a CPU-budget window's held lines
+            continue
         if kind == "Q":
             queued[log_id] = int(value)
         else:
@@ -642,6 +709,9 @@ def measured(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Measured]:
             control_mix = _request_mix(control_sessions, control_agent_id)
             control_requests = _paced(control, control_mix, WARMUP_REQUESTS)
 
+            # The recorder holds its per-row writes from here until the state probe
+            # below, so the measured CPU is the server's and the stand-in's own.
+            _server_state(pid, sink_state_file)
             control_idle_before = _idle_rate([control_pid], IDLE_WINDOW_S)
             idle_before = _idle_rate(measured_pids, IDLE_WINDOW_S)
             spent = dict.fromkeys(measured_pids, 0.0)
@@ -690,6 +760,8 @@ def measured(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Measured]:
         dump = stand_in.dump()
 
     imported_from, queued = _read_queued(rows_file)
+    held = [line.split() for line in rows_file.read_text().splitlines() if line.startswith("F ")]
+    assert len(held) == 1 and int(held[0][1]) > 0, f"the recorder held no window rows: {held}"
     sink_posts = [
         (float(taken), float(created), float(started), int(size))
         for taken, created, started, size in (
@@ -762,6 +834,7 @@ def measured(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Measured]:
         ),
         "max_rows_per_post": max(len(p["rows"]) for p in posts),
         "max_post_bytes": max(p["bytes"] for p in posts),
+        "recorder_lines_held_in_window": int(held[0][1]),
         "rows_total": len(queued),
         "posts_total": len(posts),
     }
