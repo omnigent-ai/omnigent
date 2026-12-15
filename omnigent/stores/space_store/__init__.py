@@ -517,6 +517,12 @@ class SpaceStore(ABC):
     worker threads. Access control is not the store's: callers authorize first.
     """
 
+    #: Whether every write this store makes checks the write fence
+    #: (:func:`~omnigent.stores.space_store.deadline.check_write_fence`) before each mutation
+    #: and right before each commit. The owner cache serves cached reads only over a store
+    #: that does, whatever the ownership provider attests; ``False`` by default.
+    runs_write_fence: bool = False
+
     def __init__(self, storage_location: str) -> None:
         """
         :param storage_location: Backend-specific location, e.g. the directory

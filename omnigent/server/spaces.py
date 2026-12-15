@@ -686,6 +686,8 @@ def create_spaces_router(
     inbox = _OwnershipInbox()
     loop_box: list[asyncio.AbstractEventLoop | None] = [None]
     clock = time.monotonic
+    # Fixed for the router's store: one whose writes skip the fence is never served cached.
+    store_fences_writes = bool(getattr(space_store, "runs_write_fence", False))
     # Spaces with an uncached request in flight. Only the event loop reads or changes this count.
     uncached_requests: dict[str, int] = {}
 
@@ -721,11 +723,11 @@ def create_spaces_router(
 
     def _effective_epoch(enabled: bool) -> int | None:
         """The cache epoch this request should serve under: 0 while the feature is off. With the
-        feature on, ``None`` (nothing cached) unless the provider attests to the write fence, and
-        also when a multi-process provider gives no epoch."""
+        feature on, ``None`` (nothing cached) unless the store runs the write fence and the
+        provider attests to it, and also when a multi-process provider gives no epoch."""
         if not enabled:
             return 0
-        attested = ownership.writers_fenced()
+        attested = store_fences_writes and ownership.writers_fenced()
         if attested != attested_seen[0]:
             withdrawn_before = attested_seen[0] is False
             attested_seen[0] = attested

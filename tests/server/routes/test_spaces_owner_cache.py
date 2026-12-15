@@ -1510,20 +1510,36 @@ async def _cached_then_written_elsewhere(
 
 @pytest.mark.parametrize(
     ("provider", "seen"),
-    [("default-unattested", "v2"), ("default-attested", "v1"), ("custom-without-an-epoch", "v2")],
+    [
+        ("default-unattested", "v2"),
+        ("default-attested", "v1"),
+        ("custom-without-an-epoch", "v2"),
+        ("attested-over-a-store-without-the-fence", "v2"),
+    ],
 )
 async def test_the_owner_cache_serves_only_when_the_provider_attests_the_write_fence(
     stores: SimpleNamespace, tmp_path: Path, provider: str, seen: str
 ) -> None:
     # The flag alone is not enough: the default provider caches only when the operator attests,
     # and a provider that gives no cache epoch, so cannot tell a write made while this replica
-    # was off, is read through the store.
-    choice = (
-        {"ownership": _Ownership(True, epoch=None)}
-        if provider == "custom-without-an-epoch"
-        else {"single_process": provider == "default-attested"}
+    # was off, is read through the store. A store whose writes skip the fence is never served
+    # cached, whatever the provider attests.
+    from omnigent.stores.space_store.databricks_volume import DatabricksVolumeSpaceStore
+    from omnigent.stores.space_store.local import LocalSpaceStore
+
+    class _Unfenced(LocalSpaceStore):
+        runs_write_fence = False
+
+    owner_stores = stores
+    choice: dict[str, Any] = {"single_process": provider != "default-unattested"}
+    if provider == "custom-without-an-epoch":
+        choice = {"ownership": _Ownership(True, epoch=None)}
+    elif provider == "attested-over-a-store-without-the-fence":
+        assert LocalSpaceStore.runs_write_fence and not DatabricksVolumeSpaceStore.runs_write_fence
+        owner_stores = SimpleNamespace(**{**vars(stores), "spaces": _Unfenced(str(stores.root))})
+    owner_app = _app(
+        owner_stores, tmp_path / "owner", features="spaces,space_owner_cache", **choice
     )
-    owner_app = _app(stores, tmp_path / "owner", features="spaces,space_owner_cache", **choice)
     other_app = _app(stores, tmp_path / "other", features="spaces")
     async with (
         httpx.AsyncClient(

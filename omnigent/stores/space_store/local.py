@@ -340,6 +340,8 @@ class LocalSpaceFiles(SpaceFiles):
 class LocalSpaceStore(SpaceStore):
     """Spaces as JSON files under a local directory (see module docstring)."""
 
+    runs_write_fence = True
+
     def __init__(
         self, storage_location: str, *, maintain: bool = True, read_only: bool = False
     ) -> None:
