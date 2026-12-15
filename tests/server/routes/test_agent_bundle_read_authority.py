@@ -12,7 +12,7 @@ from fastapi import APIRouter, FastAPI, Request
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 
-from omnigent.db.utils import clear_engine_cache
+from omnigent.db.utils import clear_engine_cache, get_or_create_engine
 from omnigent.errors import OmnigentError
 from omnigent.runner.tool_dispatch import _execute_agent_tool
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ, UnifiedAuthProvider
@@ -24,6 +24,7 @@ from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from tests.server.test_session_read_checkout_budget import _assert_one_checkout, meter_engine
 
 
 def _source_bundle(
@@ -57,7 +58,7 @@ def _source_bundle(
 def test_read_only_agent_bundle_is_redacted(
     tmp_path: Path, level: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """READ gets a redacted bundle; EDIT and above get the original."""
+    """READ gets a redacted bundle; EDIT and above get the original, over one checkout."""
     monkeypatch.setattr(routes_agent, "local_single_user_enabled", lambda: False)
     uri = f"sqlite:///{tmp_path / 'agent-bundle.db'}"
     conversations = SqlAlchemyConversationStore(uri)
@@ -89,9 +90,14 @@ def test_read_only_agent_bundle_is_redacted(
 
     app.include_router(router, prefix="/v1")
     try:
-        with TestClient(app, headers={"X-Forwarded-Email": "collaborator@example.com"}) as client:
+        with (
+            TestClient(app, headers={"X-Forwarded-Email": "collaborator@example.com"}) as client,
+            meter_engine(get_or_create_engine(uri), monkeypatch) as meter,
+        ):
             response = client.get(f"/v1/sessions/{conversation.id}/agent/contents")
         assert response.status_code == 200, response.text
+        # The access check, the edit check, the session row and its agent share a connection.
+        _assert_one_checkout(meter, "GET agent/contents")
         assert response.headers["cache-control"] == "no-store"
         # The runner takes handler authority from these headers.
         assert json.loads(response.headers["x-omnigent-policy-modules"]) == [

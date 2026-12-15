@@ -17,7 +17,7 @@ import threading
 import time
 import urllib.parse
 import weakref
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import (
     AsyncIterator,
     Awaitable,
@@ -358,7 +358,10 @@ from omnigent.server.schemas import (
     SupersessionReason,
     ToolOutputDeltaEvent,
 )
-from omnigent.server.session_instructions import with_session_instructions
+from omnigent.server.session_instructions import (
+    current_session_skills,
+    with_session_instructions,
+)
 from omnigent.server.session_metadata_logging import harness_attributes
 from omnigent.server.session_provenance import with_execution_source
 from omnigent.server.startup_inputs import ManagedStartupInputs, StartupInputContext
@@ -1406,6 +1409,52 @@ def _format_sse(event_type: str, data: dict[str, Any]) -> str:
     :returns: A formatted SSE message string ending in two newlines.
     """
     return f"event: {event_type}\ndata: {json.dumps(data)}\n\n"
+
+
+class _SharedSseEncodings:
+    """The SSE wire form of recently streamed events, shared by their viewers.
+
+    ``session_stream.publish`` hands every subscriber of a session the same
+    event dict, so without this each viewer's stream validated and JSON-encoded
+    the same event again on the event loop: a large item cost milliseconds per
+    megabyte per viewer. Entries are keyed by the event object's identity and
+    keep the event alive, so an id can't be reused while its entry is cached.
+    Viewers already share the published dict, so it isn't changed after
+    publish. Bounded by entry count and by the size of
+    the cached strings, oldest first; a miss just encodes again. Only the event
+    loop uses it.
+    """
+
+    def __init__(self, *, max_entries: int, max_chars: int) -> None:
+        self._max_entries = max_entries
+        self._max_chars = max_chars
+        self._chars = 0
+        self._entries: OrderedDict[int, tuple[dict[str, Any], str]] = OrderedDict()
+
+    def encode(self, event: dict[str, Any], event_type: str) -> str:
+        """Validate and format *event* once; return the cached string after that.
+
+        :param event: A published session-stream event dict.
+        :param event_type: Its ``type``.
+        :returns: The SSE message for the wire, as :func:`_format_sse` writes it.
+        """
+        key = id(event)
+        entry = self._entries.get(key)
+        if entry is not None and entry[0] is event:
+            return entry[1]
+        validated = _SERVER_STREAM_EVENT_ADAPTER.validate_python(event)
+        wire = _format_sse(event_type, validated.model_dump())
+        if len(wire) <= self._max_chars:
+            if entry is not None:
+                self._chars -= len(self._entries.pop(key)[1])
+            self._entries[key] = (event, wire)
+            self._chars += len(wire)
+            while len(self._entries) > self._max_entries or self._chars > self._max_chars:
+                self._chars -= len(self._entries.popitem(last=False)[1][1])
+        return wire
+
+
+_shared_sse_encodings = _SharedSseEncodings(max_entries=256, max_chars=64 * 1024 * 1024)
 
 
 def tunnel_is_local(conv: Conversation, host_registry: HostRegistry | None) -> bool:
@@ -5688,6 +5737,7 @@ def _publish_status(
     persist_live_status: bool = True,
     scheduled_run_outcome: Literal["auto", "failed"] = "auto",
     failure_origin: str | None = None,
+    failure_detail: ErrorDetail | None = None,
     failure_context: object = None,
     failure_intake: Mapping[str, str] | None = None,
     disconnect_evidence: Mapping[str, str] | None = None,
@@ -5733,6 +5783,8 @@ def _publish_status(
         server-side failure logs one ERROR from here, so without it the
         dozen unrelated causes that reach this function are one
         undifferentiated signature. Ignored for non-failed edges.
+    :param failure_detail: Log-only reason when a failed edge has no wire error.
+        This detail is never forwarded to the status event or scheduled-run record.
     :param failure_context: Untrusted optional native evidence, normalized at
         the failure-log boundary. Malformed values cannot reject the status edge.
     :param failure_intake: Content-free observations from the failed-status intake path.
@@ -5927,14 +5979,15 @@ def _publish_status(
         # the session was leaving. The message keeps its "session turn failed
         # for <id>: <detail>" shape so existing detail-matching stays valid.
         origin = failure_origin or "unattributed"
-        failure_code = error.code if error is not None else "none"
+        logged_error = error if error is not None else failure_detail
+        failure_code = logged_error.code if logged_error is not None else "none"
         _logger.error(
             "session turn failed for %s (origin=%s code=%s prev=%s): %s",
             session_id,
             origin,
             failure_code,
             previous_status or "unknown",
-            _failure_log_detail(error),
+            _failure_log_detail(logged_error),
             extra=debug_event(
                 "session_turn_failed",
                 session_id=session_id,
@@ -6320,6 +6373,17 @@ def _publish_sandbox_status(*args: Any, **kwargs: Any) -> None:
     return _facade._publish_sandbox_status(*args, **kwargs)
 
 
+_SANDBOX_LAUNCH_LOG_REASON_MAX_CHARS = 200
+
+
+def _one_line_bounded(text: str, max_chars: int) -> str:
+    """Collapse launcher text to one printable line with a bounded prefix."""
+    line = " ".join("".join(ch if ch.isprintable() else " " for ch in text).split())
+    if len(line) > max_chars:
+        line = line[: max_chars - 1] + "…"
+    return line
+
+
 def _publish_sandbox_status_impl(
     session_id: str,
     stage: str,
@@ -6383,6 +6447,12 @@ def _publish_sandbox_status_impl(
             stage=(previous.stage if previous else "unknown") if stage == "failed" else stage,
             # Every stage row names the sandbox, even when the launch's host never connects.
             provider=status.provider,
+            # Launcher text can name the owner, so the log keeps only a bounded prefix.
+            error=(
+                _one_line_bounded(error, _SANDBOX_LAUNCH_LOG_REASON_MAX_CHARS)
+                if stage == "failed" and error
+                else None
+            ),
         ),
     )
     # "ready" evicts launch state; failures stay cached (like ManagedLaunchTracker)
@@ -9406,6 +9476,7 @@ async def _resolve_skill_meta_text_via_runner(
     runner_client: httpx.AsyncClient,
     *,
     legacy_name: str | None = None,
+    session_skills: list[str] | None = None,
 ) -> str:
     """
     Resolve a skill's hidden ``<skill>`` meta text on the bound runner.
@@ -9427,6 +9498,9 @@ async def _resolve_skill_meta_text_via_runner(
         for directory ``review``. Retried once when the runner rejects
         ``skill_name`` but lists this name, as runners from before
         directory-name invocation do.
+    :param session_skills: The skills a feature offers this session alone right
+        now, e.g. ``["setup-project"]``, which the runner saves before resolving.
+        ``None`` leaves the runner's saved offer as it is.
     :returns: The hidden ``<skill>`` meta text for a single
         ``input_text`` block.
     :raises OmnigentError: If the skill is not exposed for the session
@@ -9436,7 +9510,8 @@ async def _resolve_skill_meta_text_via_runner(
     try:
         resp = await runner_client.post(
             f"/v1/sessions/{session_id}/skills/resolve",
-            json={"name": skill_name, "arguments": arguments},
+            json={"name": skill_name, "arguments": arguments}
+            | ({} if session_skills is None else {"session_skills": session_skills}),
             timeout=10.0,
         )
     except (httpx.HTTPError, ConnectionError) as exc:
@@ -9542,12 +9617,20 @@ async def _dispatch_skill_slash_command_to_runner(
     import uuid
 
     skill_name, arguments = _parse_skill_slash_command(body)
+    from omnigent.spec.skill_sources import SESSION_FRAMEWORK_SKILLS
+
     meta_text = await _resolve_skill_meta_text_via_runner(
         session_id,
         skill_name,
         arguments,
         runner_client,
         legacy_name=(legacy_skill_names or {}).get(skill_name),
+        # The menu offers these live, so their invocation carries the same live offer.
+        session_skills=(
+            sorted(await asyncio.to_thread(current_session_skills, conv))
+            if skill_name in SESSION_FRAMEWORK_SKILLS
+            else None
+        ),
     )
     if startup_input is not None and not await startup_input.claim(
         conversation_store, session_id, conversation=conv
@@ -11466,7 +11549,9 @@ async def _stream_live_events(
                     raise ValueError(
                         f"session stream event missing string ``type`` field: {event!r}",
                     )
-                validated = _SERVER_STREAM_EVENT_ADAPTER.validate_python(event)
+                # Validated and encoded once per published event, then shared
+                # by every viewer of the session.
+                wire = _shared_sse_encodings.encode(event, event_type)
                 if event_type == "session.child_session.updated":
                     try:
                         await require_session_scope(
@@ -11476,7 +11561,7 @@ async def _stream_live_events(
                         if error.code == ErrorCode.NOT_FOUND:
                             continue
                         raise
-                yield _format_sse(event_type, validated.model_dump())
+                yield wire
     except session_stream.SubscriberOverflowError:
         _logger.warning(
             "session stream subscriber overflowed for %s; closing for snapshot reconnect",
