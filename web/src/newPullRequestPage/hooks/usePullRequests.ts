@@ -44,11 +44,11 @@ import { usePullRequestViewServeable } from "@/hooks/usePullRequestViewServeable
 import { pullRequestReadSessionOf, usePullRequestReadSession } from "./pullRequestReadSession";
 import type { AuthorProfile } from "@/lib/authorProfile";
 import type { CommentReaction, ReactionContent } from "@/lib/pullRequestCommentReactions";
+import { PULL_REQUEST_LIST_POLL_MS, pacedPollInterval } from "@/lib/pullRequestPolling";
 import {
-  PULL_REQUEST_LIST_POLL_MS,
-  SELECTED_PULL_REQUEST_BUDGET_POLL_MS,
-  pacedPollInterval,
-} from "@/lib/pullRequestPolling";
+  pullRequestRefreshPreference,
+  selectedPullRequestPollMs,
+} from "@/lib/pullRequestRefreshPreference";
 import {
   keepsShownPullRequest,
   PullRequestRefreshFailedError,
@@ -1107,11 +1107,9 @@ function detailsPollInterval(
     return { interval, idlePaced: false };
   }
   // A session that tracks its PRs reads every 10 s to find new links; turn ends bring them
-  // too, so with the read budget on it reads every 30 s.
+  // too, so with the read budget on it reads every 30 s unless the user chose Faster.
   if (info?.tracking_available) {
-    return githubReadBudgetEnabled()
-      ? { interval: SELECTED_PULL_REQUEST_BUDGET_POLL_MS, idlePaced: true }
-      : { interval: 10_000, idlePaced: false };
+    return { interval: selectedPullRequestPollMs(), idlePaced: githubReadBudgetEnabled() };
   }
   return { interval: computePullRequestPollInterval(info), idlePaced: false };
 }
@@ -1175,6 +1173,8 @@ export function usePullRequestInfo(
     options?.prUrl,
     options?.poll === true,
   );
+  // A change of the refresh choice re-renders, so the next poll takes its interval at once.
+  pullRequestRefreshPreference.use();
   const infoOptions = pullRequestInfoQueryOptions(context, { ...options, checksPacing });
   const query = useQuery(infoOptions);
   // The session's own info as another view cached it; a PR's read doesn't read it again.

@@ -1912,6 +1912,7 @@ def _build_session_response(
         conv.background_work_running is True,
         _blocked_on_for(conv.id, conv.blocked_on),
     )
+    waiting_pending_inputs, dropped_pending_inputs = pending_inputs.snapshot_and_dropped(conv.id)
     return SessionResponse(
         id=conv.id,
         agent_id=conv.agent_id,
@@ -1975,7 +1976,8 @@ def _build_session_response(
         # so a client that posted then navigated away / rebound re-
         # hydrates the optimistic bubble. Empty for non-native sessions
         # (their message is already persisted into ``items``).
-        pending_inputs=pending_inputs.snapshot_for(conv.id),
+        pending_inputs=waiting_pending_inputs,
+        dropped_pending_inputs=dropped_pending_inputs,
         workspace=conv.workspace,
         git_branch=conv.git_branch,
         archived=conv.archived,
@@ -11504,6 +11506,26 @@ async def _fail_turn_lost_with_runner(
         await _record_turn_lost_with_runner(session_id, conversation_store, runner_id, failure)
 
 
+def _runner_sse_frames(chunk: str, fragments: list[str]) -> Iterator[str]:
+    """Assemble runner SSE frames without rescanning or copying unfinished prefixes."""
+    start = 0
+    # A delimiter can straddle chunks; the previous newline belongs to neither frame.
+    if fragments and fragments[-1].endswith("\n") and chunk.startswith("\n"):
+        fragments[-1] = fragments[-1][:-1]
+        frame = "".join(fragments)
+        fragments.clear()
+        start = 1
+        yield frame
+    while (end := chunk.find("\n\n", start)) >= 0:
+        fragments.append(chunk[start:end])
+        frame = "".join(fragments)
+        fragments.clear()
+        start = end + 2
+        yield frame
+    if start < len(chunk):
+        fragments.append(chunk[start:])
+
+
 async def _relay_runner_stream_once(
     session_id: str,
     runner_client: httpx.AsyncClient,
@@ -11599,12 +11621,10 @@ async def _relay_runner_stream_once(
                     telemetry_schema=_RELAY_TELEMETRY_SCHEMA,
                 ),
             )
-            buffer = ""
+            frame_fragments: list[str] = []
             text_chunks = cast(AsyncGenerator[str, None], resp.aiter_text())
             async for chunk in text_chunks:
-                buffer += chunk
-                while "\n\n" in buffer:
-                    frame, _, buffer = buffer.partition("\n\n")
+                for frame in _runner_sse_frames(chunk, frame_fragments):
                     data_line = next(
                         (ln for ln in frame.splitlines() if ln.startswith("data:")),
                         None,

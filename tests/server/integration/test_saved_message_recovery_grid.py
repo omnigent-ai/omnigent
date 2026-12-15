@@ -233,7 +233,12 @@ async def _recovery_stack(
                 "Origin": OMNIGENT_INTERNAL_WS_ORIGIN,
             },
         ) as server_client,
-        httpx.AsyncClient(base_url=mock_llm_server_url, timeout=5) as mock,
+        # Control polling must not race the mock server closing an idle socket.
+        httpx.AsyncClient(
+            base_url=mock_llm_server_url,
+            timeout=5,
+            limits=httpx.Limits(max_keepalive_connections=0),
+        ) as mock,
     ):
         manager = HarnessProcessManager()
         await manager.start()
