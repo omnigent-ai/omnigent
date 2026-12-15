@@ -6128,6 +6128,62 @@ async def test_events_rotated_codex_side_chat_uses_the_launch_directory(
         assert side_chat.peek_side_chat_requests(unused_dir) == []
 
 
+@pytest.mark.parametrize("failure", ["disk-full", "unwritable"])
+async def test_events_codex_side_command_save_failure_is_structured(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, failure: str
+) -> None:
+    """A /side question the host cannot save is refused with a readable reason."""
+    import errno
+
+    conv_id = "acbeddbbce38421b921a7abbe82f7176"
+    monkeypatch.setattr(codex_native_bridge, "_BRIDGE_ROOT", tmp_path / "codex-bridge")
+    monkeypatch.setattr(
+        "omnigent.runner.native.orchestration._auto_create_codex_terminal",
+        AsyncMock(return_value=None),
+    )
+    bridge_dir = codex_native_bridge.bridge_dir_for_bridge_id(conv_id)
+    request_dir = bridge_dir / "side_chat_requests"
+    write_text = Path.write_text
+
+    def fill_disk(self: Path, *args: Any, **kwargs: Any) -> int:
+        if self.parent != request_dir:
+            return write_text(self, *args, **kwargs)
+        self.touch()
+        raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC), str(self))
+
+    app, pm = await _build_app_for_spec(_harness_spec("codex-native"))
+    async with _runner_client(app) as client:
+        created = await client.post(
+            "/v1/sessions", json={"session_id": conv_id, "agent_id": "agent_side"}
+        )
+        assert created.status_code == 201, created.text
+        spawns_before = list(pm.get_client_calls)
+        with monkeypatch.context() as patch:
+            if failure == "disk-full":
+                patch.setattr(Path, "write_text", fill_disk)
+            else:
+                request_dir.parent.mkdir(parents=True, exist_ok=True)
+                request_dir.write_text("not a directory", encoding="utf-8")
+            response = await client.post(
+                f"/v1/sessions/{conv_id}/events",
+                json={"type": "message", "content": [{"type": "input_text", "text": "/side q"}]},
+            )
+
+    assert response.status_code == 503, response.text
+    assert response.json() == {
+        "error": "codex_side_chat_unavailable",
+        "detail": (
+            "The host's disk is full, so the side chat could not start. "
+            "Free up space on the host and try again."
+            if failure == "disk-full"
+            else "The host could not save the side chat request (File exists); try again."
+        ),
+    }
+    if failure == "disk-full":
+        assert list(request_dir.iterdir()) == []
+    assert pm.get_client_calls == spawns_before
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("failure", "status", "error", "detail"),

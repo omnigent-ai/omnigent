@@ -43,7 +43,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
-from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.errors import ErrorCode, OmnigentError, is_disk_full_error
 from omnigent.runtime.prompt import SIDE_REFERENCE_ONLY_INSTRUCTIONS
 
 if TYPE_CHECKING:  # runtime imports are lazy to avoid a forwarder<->side_chat cycle
@@ -721,13 +721,35 @@ def request_side_chat(bridge_dir: Path, question: str) -> None:
     :param bridge_dir: Native Codex bridge directory.
     :param question: The side-chat question.
     :returns: None.
+    :raises OSError: When the host cannot save the request, e.g. its disk is full.
     """
     request_dir = bridge_dir / _SIDE_REQUEST_DIRNAME
     request_dir.mkdir(parents=True, exist_ok=True)
     path = request_dir / f"{uuid.uuid4().hex}.json"
     tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps({"question": question}), encoding="utf-8")
-    tmp.replace(path)  # atomic publish, so the drainer never reads a partial file
+    try:
+        tmp.write_text(json.dumps({"question": question}), encoding="utf-8")
+        tmp.replace(path)  # atomic publish, so the drainer never reads a partial file
+    except OSError:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
+        raise
+
+
+def side_chat_request_failure_detail(exc: OSError) -> str:
+    """
+    Explain why a ``/side`` question could not be saved on the host.
+
+    :param exc: The error raised by :func:`request_side_chat`.
+    :returns: A user-facing reason, e.g. that the host's disk is full.
+    """
+    if is_disk_full_error(exc):
+        return (
+            "The host's disk is full, so the side chat could not start. "
+            "Free up space on the host and try again."
+        )
+    reason = f" ({exc.strerror})" if exc.strerror else ""
+    return f"The host could not save the side chat request{reason}; try again."
 
 
 class SideChatRequest(NamedTuple):
