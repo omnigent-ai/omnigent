@@ -459,7 +459,7 @@ jobs:
           # sections. Build the numbered list so the numbering stays contiguous
           # regardless of whether the visual item is present.
           standard_items = [
-              "**Blocking issues** — clearly evidenced unrelated changes, correctness bugs, broken contracts, missing error handling on failure paths, data loss risks, mandatory database best-practice violations, new load that isn't behind a default-off flag (see Load safety), work that holds the server's event loop (see Event-loop safety).",
+              "**Blocking issues** — clearly evidenced unrelated changes, correctness bugs, broken contracts, missing error handling on failure paths, data loss risks, mandatory database best-practice violations, new load that isn't behind a default-off flag (see Load safety), work that holds the server's event loop (see Event-loop safety), client retries that can make an outage worse (see Transient-error retries).",
               "**Security vulnerabilities** — injection (SQL, command, template), authentication/authorization bypasses, secret exposure, unsafe deserialization, path traversal, SSRF, and any change that weakens an existing security boundary. Flag even subtle issues.",
               "**Non-blocking notes** — scope clarification questions, design concerns or edge cases worth flagging (brief).",
               "**Approach** — is there a materially simpler or more consistent way to reach the PR's stated goal, given existing patterns in the repo (config surfaces, variables, helpers, conventions)? Name the concrete alternative briefly, or say the approach is sound. Never blocking.",
@@ -638,7 +638,7 @@ jobs:
           - Do not assume the reader has prior knowledge. Explain and provide context when needed.
           - Format multiple sub-points as a list.
 
-          Before labeling anything **blocking**, double-check: does this issue actually exist in the diff? Verify the problem is real and present in the changed code — not inferred, speculative, or already handled elsewhere. If the issue exists, it is blocking only if it introduces a correctness bug, breaks an explicit contract (including mandatory database best practices, the Load safety gate rule, the Server background jobs rule and the Event-loop safety rules), creates a real security risk, or includes changes clearly unrelated to the stated goal; otherwise downgrade to non-blocking.
+          Before labeling anything **blocking**, double-check: does this issue actually exist in the diff? Verify the problem is real and present in the changed code — not inferred, speculative, or already handled elsewhere. If the issue exists, it is blocking only if it introduces a correctness bug, breaks an explicit contract (including mandatory database best practices, the Load safety gate rule, the Server background jobs rule, the Event-loop safety rules and the Transient-error retries rules), creates a real security risk, or includes changes clearly unrelated to the stated goal; otherwise downgrade to non-blocking.
 
           **Reference policy** — treat new violations as blocking contract violations.
           Read `{reference_policy_path}` from the trusted checkout for the
@@ -761,6 +761,32 @@ jobs:
           remedies: cut the work, or move it off the loop with a bound
           (`to_thread_joined` for writes). Never suggest a rate limit, a
           throttle, a longer interval or a smaller workload.
+
+          **Transient-error retries** — client code (CLI, host, runner, SDK, native
+          harness forwarders and hooks, web) must ride out a 429, a 502, 503 or 504
+          and a dropped connection without making an outage worse. The canonical
+          helpers are `omnigent/util/http_retry.py` and `omnigent/server_rejection.py`
+          for Python, and the ones named in `dev/lint/lint_web_transient_retry.py`
+          for the web. The `server-call-retry` and `web-transient-retry` lints
+          already block a server call that bypasses them; don't re-flag a call a
+          lint reports or one that carries a lint opt-out with a reason. These
+          judgment cases are blocking:
+          1. a hand-rolled retry, poll or reconnect loop around a server call,
+             socket or stream that has no overall time or attempt budget, ignores
+             the server's Retry-After (or a close reason's retry hint), or resets
+             its backoff to the fastest rate while failures continue;
+          2. a write that isn't idempotent (a POST, or a PATCH that appends) re-sent
+             after a 502, 503, 504, a reset or a read timeout, with no idempotency
+             key the server dedupes on and no proof the request was never sent (a
+             connect failure, `clearly_unaccepted`). Re-sending after a 429 is fine;
+          3. retrying, refreshing credentials or signing in again after an
+             administrator ban (the 403 that `server_rejection` recognizes), which
+             is terminal.
+          Cite the loop or call, the missing budget, Retry-After, backoff or key,
+          and suggest the helper that already does it (`wait_out_rate_limits`,
+          `retry_wait_seconds`, `send_waiting_out_rate_limits`, or the web helper).
+          Server-side code, tests, and probes or startup checks meant to fail fast
+          are out of scope; a fixed delay without jitter is non-blocking.
 
           For routing changes, consider `host_id` sharding, including parent-host
           inheritance and retry affinity. Report verified bugs only under **Blocking issues**

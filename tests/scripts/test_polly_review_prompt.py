@@ -141,8 +141,8 @@ def test_prompt_references_readable_guidance_from_checkout(
         f"The event-loop review reference is `{event_loop_guidance}`, from the trusted checkout.",
         "**Event-loop safety** — each server process serves every request",
         "work that holds the server's event loop (see Event-loop safety)",
-        "the Load safety gate rule, the Server background jobs rule "
-        "and the Event-loop safety rules",
+        "the Load safety gate rule, the Server background jobs rule, "
+        "the Event-loop safety rules",
         "**Server background jobs (blocking)**",
         "section of the event-loop reference, even when the work runs off the loop",
         "new work on an existing scheduler poll",
@@ -152,6 +152,13 @@ def test_prompt_references_readable_guidance_from_checkout(
         "one-shot per-request tasks tied to and joined with the request or its teardown",
         "client-side and CI jobs under this rule",
         "Never suggest a rate limit, a throttle, a longer interval or a smaller workload.",
+        "**Transient-error retries** — client code",
+        "client retries that can make an outage worse (see Transient-error retries)",
+        "the Event-loop safety rules and the Transient-error retries rules",
+        "don't re-flag a call a lint reports",
+        "has no overall time or attempt budget, ignores the server's Retry-After",
+        "with no idempotency key the server dedupes on",
+        "after an administrator ban",
     ):
         assert phrase in normalized
     references = _prompt_references(prompt_workspace)
