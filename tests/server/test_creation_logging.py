@@ -76,6 +76,7 @@ async def test_creation_request_correlation_and_classification(
     elif outcome == "invalid":
         body = {"agent_id": 42}
 
+    caplog.clear()
     with (
         capture_debug_rows("server") as rows,
         caplog.at_level(logging.INFO, logger="omnigent.server.app"),
