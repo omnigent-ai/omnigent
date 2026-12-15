@@ -4666,19 +4666,20 @@ def test_a_shared_overflow_re_read_keeps_the_revision_its_batch_was_taken_under(
 
     monkeypatch.setattr(WebSocket, "send", ordered_send)
     replacement_applied = threading.Event()
-    original_receive_text = WebSocket.receive_text
+    original_receive = WebSocket.receive
     earlier: dict = {}
 
-    async def acknowledged_receive_text(self: WebSocket) -> str:
+    async def acknowledged_receive(self: WebSocket) -> Any:
         # The reader applies a frame before its next await, so a callback scheduled now runs
         # once the leader's replacement subscription is in place.
-        text = await original_receive_text(self)
+        message = await original_receive(self)
+        text = message.get("text") or ""
         label = dict(self.scope["headers"]).get(b"x-test-socket", b"").decode()
         if leader and label == leader[0] and earlier["published_revision"] in text:
             asyncio.get_running_loop().call_soon(replacement_applied.set)
-        return text
+        return message
 
-    monkeypatch.setattr(WebSocket, "receive_text", acknowledged_receive_text)
+    monkeypatch.setattr(WebSocket, "receive", acknowledged_receive)
     try:
         with _one_loop_client(
             stores, tmp_path, features="spaces,space_owner_cache", ownership=_Ownership(True)
