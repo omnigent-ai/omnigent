@@ -4201,11 +4201,7 @@ def create_app(
             error_impact=exc.impact.value,
             error_phase=exc.phase.value,
         )
-        if exc.code in {
-            ErrorCode.RUNNER_UNAVAILABLE,
-            ErrorCode.HOST_OFFLINE,
-            ErrorCode.SANDBOX_STARTING,
-        }:
+        if exc.code in {ErrorCode.RUNNER_UNAVAILABLE, ErrorCode.SANDBOX_STARTING}:
             # A session state, not a fault: the user's machine is asleep, the
             # host disconnected or the sandbox is still starting, and clients
             # render it as a reconnect or hold affordance. Through the 5xx arm
