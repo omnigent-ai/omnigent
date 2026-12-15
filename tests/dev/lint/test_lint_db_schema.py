@@ -318,6 +318,16 @@ def test_migration_rules_judge_each_migration_on_its_own() -> None:
         op.create_primary_key("pk_scratch", "scratch", ["id"])
         """
     ) == {("db-primary-key-change", "scratch", "")}
+    # A create that may keep an existing table, or makes a temporary one, is not new.
+    assert rules(
+        'op.create_table("notes", sa.Column("id", sa.Integer, primary_key=True),'
+        " if_not_exists=True)\n"
+        'op.drop_constraint("notes_pkey", "notes")'
+    ) == {("db-primary-key-change", "notes", "")}
+    for create in ("CREATE TABLE IF NOT EXISTS notes", "CREATE TEMPORARY TABLE notes"):
+        assert rules(
+            f'op.execute("{create} (id INT)")\nop.execute("ALTER TABLE notes DROP PRIMARY KEY")'
+        ) == {("db-primary-key-change", "notes", "")}, create
     # Raw SQL changes primary keys and declares foreign keys too.
     assert rules('op.execute("ALTER TABLE notes DROP PRIMARY KEY, ADD PRIMARY KEY (id)")') == {
         ("db-primary-key-change", "notes", "")
@@ -346,13 +356,34 @@ def test_sql_the_check_cannot_read_is_reported() -> None:
     assert rules('bind = op.get_bind()\nbind.exec_driver_sql(_SQL.format(table="notes"))') == (
         unchecked
     )
-    # A constant, a module constant, and an f-string all read; so do SQLAlchemy
-    # constructs, which drop and rename nothing.
+    # A constant, a module constant, and an f-string whose parts all resolve read; so do
+    # SQLAlchemy constructs, which drop and rename nothing.
     assert rules('op.execute("UPDATE notes SET body = NULL")') == set()
     assert rules("op.execute(sa.text(_TABLE))") == set()
     assert rules('op.execute(f"UPDATE {_TABLE} SET body = NULL")') == set()
-    assert rules('op.execute(f"UPDATE {table} SET body = NULL")') == set()
     assert rules('op.execute(sa.update(sa.table("notes")).values(body=None))') == set()
+    # An f-string with any part the lint can't resolve is not readable SQL, and may
+    # rename, so a deprecated drop next to it is unstaged.
+    assert rules('op.execute(f"UPDATE {table} SET body = NULL")') == unchecked
+    assert rules('statement = make_sql()\nop.execute(f"{statement}")') == unchecked
+    assert rules(
+        'clause = make_sql()\nop.execute(f"ALTER TABLE notes {clause}")\n'
+        'op.drop_column("notes", "body_deprecated")'
+    ) == {*unchecked, ("db-rename-before-drop", "notes", "body_deprecated")}
+    # MySQL runs `/*! ... */` comments, so their SQL is judged; an ordinary comment isn't.
+    for executable in ("/*!50000 DROP TABLE notes */", "/*! DROP TABLE notes */"):
+        assert rules(f'op.execute("{executable}")') == {("db-rename-before-drop", "notes", "")}, (
+            executable
+        )
+    assert rules('op.execute("/* DROP TABLE notes */ SELECT 1")') == set()
+    # Where a string ends differs by engine after `\\'`, and a block, prepared
+    # statement or procedure call runs SQL the text doesn't show: not readable.
+    assert rules("op.execute(\"SELECT 'a\\\\'', 1; DROP TABLE notes\")") == unchecked
+    assert (
+        rules("op.execute(\"DO $$ BEGIN EXECUTE 'DROP TABLE ' || 'notes'; END $$\")") == unchecked
+    )
+    assert rules("op.execute(\"PREPARE s FROM 'DROP TABLE notes'; EXECUTE s\")") == unchecked
+    assert rules('op.execute("CALL purge_notes()")') == unchecked
     # SQL the lint can't read may rename, so no drop in that migration is staged.
     assert rules('op.execute(statement)\nop.drop_column("notes", "body_deprecated")') == {
         *unchecked,
@@ -549,12 +580,17 @@ def test_drop_needs_a_deprecated_name_from_an_earlier_migration() -> None:
     ):
         assert rules(f"{rename}\n{drop}") == {finding}, rename
         assert rules(f"{drop}\n{rename}") == {finding}, rename
+    # Renaming into a name in other case is the same name, so the drop is unstaged.
+    assert rules(
+        'op.execute("ALTER TABLE notes RENAME TO NOTES_DEPRECATED")\n'
+        'op.drop_table("notes_deprecated")'
+    ) == {("db-rename-before-drop", "notes_deprecated", "")}
     # A rename this migration makes that the lint can't read leaves no drop staged; an
     # index or constraint rename renames no table or column.
     assert rules(
         'op.execute(f"ALTER TABLE notes RENAME COLUMN title TO {_COLUMN}")\n'
         'op.drop_column("notes", "body_deprecated")'
-    ) == {("db-rename-before-drop", "notes", "body_deprecated")}
+    ) == {("db-rename-before-drop", "notes", "body_deprecated"), ("db-unchecked-sql", "?", "")}
     assert rules(
         'op.alter_column("notes", "body", new_column_name=_COLUMN)\n'
         'op.drop_column("notes", "body_deprecated")'
@@ -739,6 +775,23 @@ def test_index_recreated_under_its_name_is_an_in_place_change() -> None:
         'op.execute("DROP INDEX ix_notes_owner ON notes")\n'
         'op.execute("CREATE INDEX ix_notes_owner ON notes (owner, id, created)")'
     ) == {("db-index-changed-in-place", "?", "ix_notes_owner")}
+    # Identifiers match without case, as the engines match unquoted ones.
+    assert rules(
+        'op.drop_index("IX_NOTES_OWNER", table_name="Notes")\n'
+        'op.create_index("ix_notes_owner", "notes", ["owner", "id"])'
+    ) == {("db-index-changed-in-place", "notes", "ix_notes_owner")}
+    # The same name on another table is a different index; a drop whose table the
+    # lint can't read matches the name on any table.
+    assert (
+        rules(
+            'op.drop_index("ix_owner", table_name="notes")\n'
+            'op.create_index("ix_owner", "drafts", ["owner", "id"])'
+        )
+        == set()
+    )
+    assert rules(
+        'op.execute("DROP INDEX ix_owner")\nop.create_index("ix_owner", "drafts", ["owner", "id"])'
+    ) == {("db-index-changed-in-place", "drafts", "ix_owner")}
     # The extension under a new name, retiring the old index, passes.
     assert (
         rules(
@@ -766,6 +819,17 @@ def test_only_code_that_upgrade_runs_is_checked() -> None:
         """,
     )
     assert _rules(history, ["b2_change.py"]) == {("db-rename-before-drop", "notes", "body")}
+    # A helper bound once to another name, locally or at module level, runs the same code.
+    cleanup = 'def _cleanup():\n    op.drop_table("notes")\n'
+    direct = _rules(_single("_cleanup()", helpers=cleanup), ["b2_change.py"])
+    assert direct == {("db-rename-before-drop", "notes", "")}
+    assert _rules(_single("cleanup = _cleanup\ncleanup()", helpers=cleanup), ["b2_change.py"]) == (
+        direct
+    )
+    assert (
+        _rules(_single("cleanup()", helpers=cleanup + "\ncleanup = _cleanup\n"), ["b2_change.py"])
+        == direct
+    )
 
 
 def test_stored_routines_are_found_only_in_sql_that_runs() -> None:

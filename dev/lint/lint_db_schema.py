@@ -21,6 +21,13 @@ string, ``text()`` or ``DDL()`` of one, through ``.bindparams()``-style wrappers
 ``DROP`` it can't classify, and an operation it can't name are ``db-unchecked-sql``. Whether the
 observation period has passed and no code still uses the object is left to review.
 
+The migration check reads direct ``op`` and ``batch_op`` calls, the helpers and aliases
+of helpers it can resolve, and raw SQL given as a literal, an f-string whose parts all
+resolve, or ``text()``/``DDL()`` of one (MySQL ``/*! ... */`` comments included, since
+MySQL runs them). It reports SQL and names it cannot read rather than assuming them
+safe. A migration written to evade it is out of scope: the required code-owner review of
+``omnigent/db/migrations/`` covers that.
+
 Existing cases are grandfathered in ``db_schema_baseline.json``:
 
 * ``existing_tables``: tables that predate this check. Rules that the guide limits
@@ -885,6 +892,14 @@ _SQL_NOISE = re.compile(r"'(?:[^']|'')*'|\"[^\"]*\"|--[^\n]*|/\*.*?\*/", re.DOTA
 # String literals and comments only: identifiers may be quoted in DROP statements.
 _SQL_LITERALS = re.compile(r"'(?:[^']|'')*'|--[^\n]*|/\*.*?\*/", re.DOTALL)
 _SQL_IDENTIFIER = r'[`"]?[\w?]+[`"]?(?:\.[`"]?[\w?]+[`"]?)?'
+# MySQL (and MariaDB `/*M!`) run the text of `/*! ... */` and `/*!50000 ... */`.
+_SQL_EXECUTABLE_COMMENT = re.compile(r"/\*M?!(?:\d{5,6})?(.*?)\*/", re.DOTALL)
+# MySQL reads `\'` inside a string as an escaped quote and PostgreSQL does not, so the
+# check can't tell where such a string ends, or what runs after it.
+_SQL_AMBIGUOUS_ESCAPE = re.compile(r"\\'")
+# Statements that run SQL the text doesn't show: an anonymous block, a prepared or
+# dynamic statement, a procedure call.
+_SQL_HIDDEN_STATEMENT = re.compile(r"(?:^|;)\s*(?:DO|PREPARE|EXECUTE|CALL)\b", re.IGNORECASE)
 _SQL_DROP_TABLE = re.compile(
     rf"\bDROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?({_SQL_IDENTIFIER}(?:\s*,\s*{_SQL_IDENTIFIER})*)",
     re.IGNORECASE,
@@ -984,6 +999,11 @@ def _operations(migration: _Migration) -> list[_Op]:
     for node in migration.tree.body:
         if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
             module_functions[node.name] = (node, strings, module_functions)
+    # `cleanup = _cleanup` at module level, bound once, calls the same function.
+    module_counts, _ = _bindings(migration.tree.body)
+    for name, value in _single_assignments(migration.tree.body, module_counts).items():
+        if isinstance(value, ast.Name) and value.id in module_functions:
+            module_functions[name] = module_functions[value.id]
     found: list[_Op] = []
     depth = [0]  # How many branches, loops and `try` blocks enclose the current node.
 
@@ -1083,6 +1103,15 @@ def _operations(migration: _Migration) -> list[_Op]:
             # gives it a value; every other binding leaves it unresolved.
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
             plain = isinstance(node, ast.Assign | ast.AnnAssign) and len(targets) == 1
+            target = targets[0]
+            if (  # `cleanup = _cleanup`, bound once: calling it runs that function.
+                plain
+                and isinstance(target, ast.Name)
+                and target.id in single
+                and isinstance(node.value, ast.Name)
+                and node.value.id in scope
+            ):
+                scope[target.id] = scope[node.value.id]
             for target in targets:
                 for item in ast.walk(target):
                     if isinstance(item, ast.Name):
@@ -1248,8 +1277,12 @@ def _sql_argument(call: ast.Call) -> ast.AST | None:
 def _sql_text(node: ast.AST | None, strings: Mapping[str, str | None]) -> str | None:
     """The SQL text a call runs, or None when the check can't read it.
 
-    Read: a resolvable string or f-string, ``text(...)`` or ``DDL(...)`` of one, and
-    those followed by ``.bindparams()``, ``.execution_options()`` or ``.columns()``.
+    Read: a resolvable string or an f-string whose parts all resolve, ``text(...)`` or
+    ``DDL(...)`` of one, and those followed by ``.bindparams()``,
+    ``.execution_options()`` or ``.columns()``. MySQL executable comments are unwrapped.
+    Not read: a string with a backslash-escaped quote, whose end differs by engine, and
+    one that runs a block, a prepared statement or a procedure (``DO``, ``PREPARE``,
+    ``EXECUTE``, ``CALL``).
     """
     while (
         isinstance(node, ast.Call)
@@ -1265,19 +1298,16 @@ def _sql_text(node: ast.AST | None, strings: Mapping[str, str | None]) -> str | 
             node = _argument(node, 0, "statement")
         else:
             return None
-    if isinstance(node, ast.JoinedStr):
-        parts: list[str] = []
-        for value in node.values:
-            if isinstance(value, ast.Constant):
-                parts.append(str(value.value))
-            elif isinstance(value, ast.FormattedValue) and value.format_spec is None:
-                # A resolvable name splices its value; anything else is unknown text.
-                resolved = _string(value.value, strings) if value.conversion == -1 else None
-                parts.append(resolved if resolved is not None else " ? ")
-            else:
-                parts.append(" ? ")
-        return "".join(parts)
-    return _string(node, strings)
+    # An f-string reads only when every part resolves (`_string` returns None otherwise).
+    text = _string(node, strings)
+    if text is None:
+        return None
+    text = _SQL_EXECUTABLE_COMMENT.sub(lambda match: f" {match.group(1)} ", text)
+    if _SQL_AMBIGUOUS_ESCAPE.search(text):
+        return None
+    if _SQL_HIDDEN_STATEMENT.search(_SQL_LITERALS.sub(" ", text)):
+        return None
+    return text
 
 
 def _is_core_construct(node: ast.AST | None) -> bool:
@@ -1379,7 +1409,8 @@ _SQL_PRIMARY_KEY_CHANGE = re.compile(
 )
 _SQL_FOREIGN_KEY = re.compile(r"\b(?:FOREIGN\s+KEY|REFERENCES)\b", re.IGNORECASE)
 _SQL_CREATE_TABLE = re.compile(
-    rf"\bCREATE\s+(?:TEMPORARY\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?({_SQL_IDENTIFIER})",
+    r"\bCREATE\s+(?P<temporary>TEMPORARY\s+)?TABLE\s+(?P<reuse>IF\s+NOT\s+EXISTS\s+)?"
+    rf"(?P<name>{_SQL_IDENTIFIER})",
     re.IGNORECASE,
 )
 
@@ -1523,6 +1554,27 @@ def _drop_message(kind: str, how: str = "") -> str:
     )
 
 
+def _fold(item: Any) -> Any:
+    """A name, or a tuple of names, compared without case: MySQL and PostgreSQL match
+    unquoted identifiers case-insensitively, so `NOTES_DEPRECATED` is `notes_deprecated`."""
+    return item.lower() if isinstance(item, str) else tuple(part.lower() for part in item)
+
+
+class _FoldedSet(set[Any]):
+    """A set of names (or tuples of names) that adds and tests them without case."""
+
+    def add(self, item: Any) -> None:
+        super().add(_fold(item))
+
+    def update(self, *items: Iterable[Any]) -> None:
+        for group in items:
+            for item in group:
+                self.add(item)
+
+    def __contains__(self, item: object) -> bool:
+        return super().__contains__(_fold(item))
+
+
 def _migration_findings(
     migration: _Migration, primary_key_names: Mapping[str, str]
 ) -> Iterator[Violation]:
@@ -1530,14 +1582,14 @@ def _migration_findings(
     operations = _operations(migration)
     # Renames first, whatever their position: renaming into a name and dropping it in
     # one migration skips the observation period in either order.
-    renamed_tables: set[str] = set()
-    renamed_columns: set[tuple[str, str]] = set()
+    renamed_tables: set[str] = _FoldedSet()
+    renamed_columns: set[tuple[str, str]] = _FoldedSet()
     # Both ends of each table rename here: a drop on either can't be matched to an
     # earlier column rename, so it is never staged.
-    table_rename_ends: set[str] = set()
+    table_rename_ends: set[str] = _FoldedSet()
     rename_unreadable = False
     # Tables this migration creates on every path, whose primary key it may still shape.
-    created_tables: set[str] = set()
+    created_tables: set[str] = _FoldedSet()
     for op in operations:
         if op.name == "rename_table":
             old = _string(_argument(op.call, 0, "old_table_name"), op.names) or _UNRESOLVED
@@ -1548,7 +1600,12 @@ def _migration_findings(
             renamed = _renamed_column(op)
             if renamed is not None:
                 renamed_columns.add((op.table, renamed[1]))
-        elif op.name == "create_table" and not op.conditional and _resolved(op.table):
+        elif (
+            op.name == "create_table"
+            and not op.conditional
+            and _resolved(op.table)
+            and not _may_reuse_table(op.call)
+        ):
             created_tables.add(op.table)
         elif op.name == _DYNAMIC_OPERATION:
             rename_unreadable = True  # An operation the check can't name may rename.
@@ -1569,15 +1626,19 @@ def _migration_findings(
                     table_rename_ends.add(table)
             if not op.conditional:
                 for match in _SQL_CREATE_TABLE.finditer(_SQL_LITERALS.sub(" ", sql)):
-                    created_tables.add(_sql_name(match.group(1)))
+                    # `IF NOT EXISTS` may keep an existing table; a temporary one shadows it.
+                    if not match.group("reuse") and not match.group("temporary"):
+                        created_tables.add(_sql_name(match.group("name")))
     rename_unreadable = rename_unreadable or _UNRESOLVED in table_rename_ends
     rename_unreadable = rename_unreadable or any(
         column == _UNRESOLVED for _, column in renamed_columns
     )
 
-    dropped_indexes: set[str] = set()
+    # (table, name); a raw SQL drop or create whose table isn't read uses "?", which
+    # matches any table.
+    dropped_indexes: set[tuple[str, str]] = _FoldedSet()
     created_indexes: list[tuple[str, str, _Op]] = []
-    primary_key_tables: set[str] = set()
+    primary_key_tables: set[str] = _FoldedSet()
 
     def violation(rule: str, op: _Op, table: str, item: str, message: str) -> Violation:
         return Violation(rule, table, item, message, migration.name, op.line)
@@ -1624,7 +1685,7 @@ def _migration_findings(
         elif op.name == "drop_index":
             name = _string(_argument(op.call, 0, "index_name"), op.names)
             if name:
-                dropped_indexes.add(name)
+                dropped_indexes.add((table, name))
         elif op.name == "create_index":
             name = _string(_argument(op.call, 0, "index_name"), op.names)
             if name:
@@ -1715,7 +1776,9 @@ def _migration_findings(
                     "declares a foreign key in raw SQL. Keep the relationship in bounded "
                     f"application operations ({GUIDE} > Types and constraints).",
                 )
-            dropped_indexes.update(_sql_indexes(sql, _SQL_DROP_INDEX))
+            dropped_indexes.update(
+                (_UNRESOLVED, name) for name in _sql_indexes(sql, _SQL_DROP_INDEX)
+            )
             created_indexes.extend(
                 (name, _UNRESOLVED, op) for name in _sql_indexes(sql, _SQL_CREATE_INDEX)
             )
@@ -1730,7 +1793,11 @@ def _migration_findings(
                     f"application data-access layer ({GUIDE} > Stored procedures).",
                 )
     for name, table, op in created_indexes:
-        if name in dropped_indexes:
+        if any(
+            dropped == _fold(name)
+            and (dropped_table == _fold(table) or _UNRESOLVED in (dropped_table, table))
+            for dropped_table, dropped in dropped_indexes
+        ):
             yield violation(
                 "db-index-changed-in-place",
                 op,
@@ -1740,6 +1807,15 @@ def _migration_findings(
                 "index under a new name, move the queries and hints to it, then retire the "
                 f"old one through the staged process ({GUIDE} > Secondary indexes).",
             )
+
+
+def _may_reuse_table(call: ast.Call) -> bool:
+    """Whether ``create_table`` may leave an existing table in place
+    (``if_not_exists`` set to anything but a literal False)."""
+    for item in call.keywords:
+        if item.arg == "if_not_exists":
+            return not (isinstance(item.value, ast.Constant) and item.value.value is False)
+    return False
 
 
 def _changes_primary_key(op: _Op, primary_key_names: Mapping[str, str]) -> bool:
