@@ -7806,10 +7806,8 @@ function NewChatLandingContent({
       data-testid="new-chat-landing"
       data-presentation={presentation.kind}
     >
-      {/* Padding lives inside the 800px cap, so the composer surface reaches
-          its shared 48rem column (800 − 32 = 768px) on desktop. px-4 (16px
-          gutters) keeps the composer from feeling cramped against the
-          viewport edges on phones. */}
+      {/* The composer uses the shared 768px column width, with 16px gutters
+          keeping it clear of the viewport edges on phones. */}
       <div
         className={cn(
           "flex min-h-0 w-full flex-col",
