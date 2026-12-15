@@ -51,6 +51,8 @@ _logger = logging.getLogger(__name__)
 # for repos that need more (or less) headroom. It still bounds a genuinely hung
 # git so the panel surfaces a failure rather than blocking forever.
 _DEFAULT_GIT_TIMEOUT_SECONDS = 30.0
+# New directories expanded by name in one ``git status``; beyond this, one walk.
+_MAXIMUM_EXPANDED_DIRECTORIES = 1000
 
 GitCommandRunner = Callable[[list[str], Path, float], subprocess.CompletedProcess[bytes]]
 
@@ -1396,63 +1398,20 @@ class GitFilesystemRegistry(FilesystemRegistry):
             ``git status`` reported as ``??``.
         :raises GitStatusUnavailable: When ``git status`` cannot answer.
         """
-        # ``--untracked-files=all`` forces git to expand entirely-untracked
-        # directories into their individual files.  Without it, a new file
-        # inside a brand-new directory tree collapses to a single ``?? dir/``
-        # line, so the UI would show the directory (stat'd as ~96 B) instead
-        # of the added file.
-        #
-        # The ``:(exclude)`` pathspecs stop git from walking large untracked
-        # build/cache trees (node_modules/, .venv/ …) that we would discard
-        # below anyway.  With ``-uall`` git otherwise stat's every file in them,
-        # which dominates the runtime on big repos.  These mirror the
-        # ``_SKIP_DIRS`` root-level prune (kept below as a safety net).
-        # Exclude-only pathspecs still scan the whole repo, so also scope to the workspace.
-        argv = ["git", "status", "--porcelain", "--untracked-files=all"]
+        # git serves untracked files from its untracked cache only for a whole-tree
+        # status in the mode the cache was built with, which is ~3x faster than a
+        # walk on a big repo. New directories, which that mode collapses to one
+        # ``?? dir/`` line, are then expanded with a walk of just those trees.
+        # The explicit mode also overrides ``status.showUntrackedFiles=no``.
+        argv = ["git", "status", "--porcelain", "--untracked-files=normal"]
+        # A workspace below the root keeps its scoped walk, cheaper than the whole repo.
         argv.extend(self._workspace_pathspecs())
-        argv.extend(self._skip_dir_pathspecs())
-        started = time.monotonic()
-        try:
-            result = self._run_git(argv)
-        except subprocess.TimeoutExpired as exc:
-            elapsed = time.monotonic() - started
-            _logger.warning(
-                "GitFilesystemRegistry.list_changed_files: %r in %s timed out after %.2fs",
-                argv,
-                self._git_root,
-                elapsed,
-            )
-            raise GitStatusUnavailable(f"git status timed out after {elapsed:.1f}s") from exc
-        except OSError as exc:
-            elapsed = time.monotonic() - started
-            _logger.warning(
-                "GitFilesystemRegistry.list_changed_files: %r in %s could not run after %.2fs: %s",
-                argv,
-                self._git_root,
-                elapsed,
-                exc,
-            )
-            raise GitStatusUnavailable(f"git status could not run: {exc}") from exc
-
-        elapsed = time.monotonic() - started
-        if result.returncode != 0:
-            stderr = result.stderr.decode("utf-8", errors="replace").strip()
-            _logger.warning(
-                "GitFilesystemRegistry.list_changed_files: %r in %s exited %d after %.2fs: %s",
-                argv,
-                self._git_root,
-                result.returncode,
-                elapsed,
-                stderr,
-            )
-            raise GitStatusUnavailable(
-                f"git status exited {result.returncode}" + (f": {stderr}" if stderr else "")
-            )
+        lines = self._expand_untracked_directories(self._status_lines(argv, "list_changed_files"))
 
         numstat = self._run_git_numstat()
         records: list[dict[str, Any]] = []
         untracked: set[str] = set()
-        for line in result.stdout.decode("utf-8", errors="replace").splitlines():
+        for line in lines:
             parsed = _parse_git_porcelain_line(line)
             if parsed is None:
                 continue
@@ -1507,46 +1466,7 @@ class GitFilesystemRegistry(FilesystemRegistry):
         # instead of being swallowed to ``None`` — which the endpoint turns
         # into a 404 indistinguishable from "this path has no changes".
         argv = ["git", "status", "--porcelain", "--", f":(literal){git_path}"]
-        started = time.monotonic()
-        try:
-            result = self._run_git(argv)
-        except subprocess.TimeoutExpired as exc:
-            elapsed = time.monotonic() - started
-            _logger.warning(
-                "GitFilesystemRegistry.get_changed_file: %r in %s timed out after %.2fs",
-                argv,
-                self._git_root,
-                elapsed,
-            )
-            raise GitStatusUnavailable(f"git status timed out after {elapsed:.1f}s") from exc
-        except OSError as exc:
-            elapsed = time.monotonic() - started
-            _logger.warning(
-                "GitFilesystemRegistry.get_changed_file: %r in %s could not run after %.2fs: %s",
-                argv,
-                self._git_root,
-                elapsed,
-                exc,
-            )
-            raise GitStatusUnavailable(f"git status could not run: {exc}") from exc
-
-        elapsed = time.monotonic() - started
-        if result.returncode != 0:
-            stderr = result.stderr.decode("utf-8", errors="replace").strip()
-            _logger.warning(
-                "GitFilesystemRegistry.get_changed_file: %r in %s exited %d after %.2fs: %s",
-                argv,
-                self._git_root,
-                result.returncode,
-                elapsed,
-                stderr,
-            )
-            raise GitStatusUnavailable(
-                f"git status exited {result.returncode}" + (f": {stderr}" if stderr else "")
-            )
-
-        output = result.stdout.decode("utf-8", errors="replace")
-        for line in output.splitlines():
+        for line in self._status_lines(argv, "get_changed_file"):
             parsed = _parse_git_porcelain_line(line)
             if parsed is None:
                 continue
@@ -1606,24 +1526,86 @@ class GitFilesystemRegistry(FilesystemRegistry):
             argv, cwd=str(self._git_root), capture_output=True, timeout=_git_timeout_seconds()
         )
 
-    def _skip_dir_pathspecs(self) -> list[str]:
-        """Return ``:(exclude)`` pathspecs pruning :data:`_SKIP_DIRS` from status.
+    def _status_lines(self, argv: list[str], caller: str) -> list[str]:
+        """Run one ``git status`` read and return its output lines.
 
-        The post-filter in :meth:`list_changed_files` only prunes skip dirs at
-        the *workspace root* (first path component), so the pathspecs are
-        anchored to the workspace's location within the git root to match —
-        e.g. a workspace at ``repo/sub`` yields ``:(exclude)sub/node_modules``,
-        which leaves a ``node_modules/`` elsewhere in the repo untouched.
-        Returns an empty list when the workspace escapes the git root (in which
-        case the post-filter alone still applies).
+        :param argv: The command, e.g. ``["git", "status", "--porcelain"]``.
+        :param caller: The public method name, for the warning logs.
+        :raises GitStatusUnavailable: On timeout, spawn error or non-zero exit.
         """
+        started = time.monotonic()
         try:
-            prefix = self._cwd.relative_to(self._git_root)
-        except ValueError:
-            return []
-        prefix_posix = prefix.as_posix()
-        base = "" if prefix_posix == "." else f"{prefix_posix}/"
-        return [f":(exclude){base}{name}" for name in sorted(_SKIP_DIRS)]
+            result = self._run_git(argv)
+        except subprocess.TimeoutExpired as exc:
+            elapsed = time.monotonic() - started
+            _logger.warning(
+                "GitFilesystemRegistry.%s: %r in %s timed out after %.2fs",
+                caller,
+                argv,
+                self._git_root,
+                elapsed,
+            )
+            raise GitStatusUnavailable(f"git status timed out after {elapsed:.1f}s") from exc
+        except OSError as exc:
+            elapsed = time.monotonic() - started
+            _logger.warning(
+                "GitFilesystemRegistry.%s: %r in %s could not run after %.2fs: %s",
+                caller,
+                argv,
+                self._git_root,
+                elapsed,
+                exc,
+            )
+            raise GitStatusUnavailable(f"git status could not run: {exc}") from exc
+
+        elapsed = time.monotonic() - started
+        if result.returncode != 0:
+            stderr = result.stderr.decode("utf-8", errors="replace").strip()
+            _logger.warning(
+                "GitFilesystemRegistry.%s: %r in %s exited %d after %.2fs: %s",
+                caller,
+                argv,
+                self._git_root,
+                result.returncode,
+                elapsed,
+                stderr,
+            )
+            raise GitStatusUnavailable(
+                f"git status exited {result.returncode}" + (f": {stderr}" if stderr else "")
+            )
+        return result.stdout.decode("utf-8", errors="replace").splitlines()
+
+    def _expand_untracked_directories(self, lines: list[str]) -> list[str]:
+        """Replace each collapsed ``?? dir/`` line with the files beneath it.
+
+        Directories under :data:`_SKIP_DIRS` at the workspace root are dropped
+        unread, since the listing filters them anyway. A nested repository
+        stays a single ``?? dir/`` line, as under ``--untracked-files=all``.
+
+        :param lines: ``git status --porcelain`` lines in the normal untracked mode.
+        :returns: The lines with every new directory expanded to its files.
+        :raises GitStatusUnavailable: When the expanding ``git status`` fails.
+        """
+        kept: list[str] = []
+        directories: list[str] = []
+        for line in lines:
+            parsed = _parse_git_porcelain_line(line) if line.startswith("?? ") else None
+            if parsed is None or not parsed[0].endswith("/"):
+                kept.append(line)
+                continue
+            rel_path = self._git_to_rel(parsed[0])
+            parts = Path(rel_path).parts if rel_path is not None else ()
+            if parts and parts[0] not in _SKIP_DIRS:
+                directories.append(parsed[0])
+        if not directories:
+            return kept
+        argv = ["git", "status", "--porcelain", "--untracked-files=all"]
+        if len(directories) > _MAXIMUM_EXPANDED_DIRECTORIES:
+            # Too many to name on one command line: walk the workspace instead.
+            return self._status_lines(argv + self._workspace_pathspecs(), "list_changed_files")
+        argv.append("--")
+        argv.extend(f":(literal){directory}" for directory in directories)
+        return kept + self._status_lines(argv, "list_changed_files")
 
     def _workspace_pathspecs(self) -> list[str]:
         """Return a pathspec limiting a git read to the workspace's subtree.

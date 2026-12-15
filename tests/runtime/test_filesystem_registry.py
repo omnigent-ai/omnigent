@@ -856,9 +856,9 @@ def test_git_list_changed_files_expands_untracked_nested_dir(tmp_path: Path) -> 
 
     Default ``git status --porcelain`` collapses an entirely-untracked directory
     to a single ``?? dir/`` line, so the Files panel would show the directory
-    (stat'd as ~96 B) with an "A" badge instead of the actual added file. The
-    ``--untracked-files=all`` flag forces git to expand the directory. Failure
-    means the nested file is missing and only the top-level dir appears.
+    (stat'd as ~96 B) with an "A" badge instead of the actual added file, so the
+    registry expands it. Failure means the nested file is missing and only the
+    top-level dir appears.
     """
     env = _git_env()
     subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True, env=env)
@@ -892,6 +892,150 @@ def test_git_list_changed_files_expands_untracked_nested_dir(tmp_path: Path) -> 
     assert record["status"] == "created", (
         f"Expected status 'created' for the new file, got {record['status']!r}."
     )
+
+
+def _record_git_status_calls(monkeypatch) -> list[list[str]]:
+    """Record every ``git status`` argv the registry runs, still running it for real."""
+    calls: list[list[str]] = []
+    real_run = subprocess.run
+
+    def _record(argv, *args, **kwargs):
+        if isinstance(argv, list) and "status" in argv:
+            calls.append(list(argv))
+        return real_run(argv, *args, **kwargs)
+
+    monkeypatch.setattr("omnigent.runtime.filesystem_registry.subprocess.run", _record)
+    return calls
+
+
+def _make_untracked_layout(repo: Path) -> None:
+    """Untracked trees covering the shapes ``git status`` collapses to ``?? dir/``."""
+    env = _git_env()
+    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True, env=env)
+    (repo / "tracked.txt").write_text("a\n")
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True, capture_output=True, env=env)
+    subprocess.run(
+        ["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True, env=env
+    )
+    (repo / "tracked.txt").write_text("a\nb\n")
+    (repo / "top.txt").write_text("top\n")
+    deep = repo / "new dir" / "ünï" / "x"
+    deep.mkdir(parents=True)
+    (deep / "f g.txt").write_text("deep\n")
+    (repo / "new dir" / "second.txt").write_text("second\n")
+    (repo / "node_modules" / "pkg").mkdir(parents=True)
+    (repo / "node_modules" / "pkg" / "index.js").write_text("x")
+    (repo / "src" / "node_modules").mkdir(parents=True)
+    (repo / "src" / "node_modules" / "keep.js").write_text("y")
+    nested = repo / "nested"
+    nested.mkdir()
+    subprocess.run(["git", "init"], cwd=nested, check=True, capture_output=True, env=env)
+    (nested / "inner.txt").write_text("inner\n")
+
+
+_EXPECTED_UNTRACKED_LAYOUT_RECORDS = {
+    "tracked.txt": "modified",
+    "top.txt": "created",
+    "new dir/ünï/x/f g.txt": "created",
+    "new dir/second.txt": "created",
+    "src/node_modules/keep.js": "created",
+    # A nested repository stays one entry, as git reports it under ``-uall``.
+    "nested": "created",
+}
+
+
+def test_git_list_changed_files_reads_whole_tree_in_the_cached_untracked_mode(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """At the repo root, status runs without pathspecs in git's default untracked mode.
+
+    git uses its untracked cache only for a whole-tree status in the mode the cache
+    was built with; a pathspec or ``--untracked-files=all`` costs a full walk of
+    every directory. Only the new directories are then expanded, and never a
+    skip dir such as ``node_modules/``.
+    """
+    _make_untracked_layout(tmp_path)
+    calls = _record_git_status_calls(monkeypatch)
+
+    reg = GitFilesystemRegistry(watch_path=tmp_path, git_root=tmp_path)
+    records = {r["path"]: r["status"] for r in reg.list_changed_files("any-conv", limit=100)}
+
+    assert records == _EXPECTED_UNTRACKED_LAYOUT_RECORDS
+    whole_tree, *expansions = calls
+    assert "--untracked-files=normal" in whole_tree, whole_tree
+    assert not [arg for arg in whole_tree if arg.startswith(":(")], whole_tree
+    assert len(expansions) == 1, calls
+    assert "--untracked-files=all" in expansions[0]
+    assert set(expansions[0][expansions[0].index("--") + 1 :]) == {
+        ":(literal)nested/",
+        ":(literal)new dir/",
+        ":(literal)src/",
+    }, expansions[0]
+
+
+def test_git_list_changed_files_ignores_untracked_files_config(tmp_path: Path) -> None:
+    """``status.showUntrackedFiles`` never changes the records.
+
+    ``no`` would hide untracked files and ``all`` would skip the expansion step,
+    so the listing asks for its own mode explicitly.
+    """
+    _make_untracked_layout(tmp_path)
+    reg = GitFilesystemRegistry(watch_path=tmp_path, git_root=tmp_path)
+    for value in ("all", "no", "normal"):
+        subprocess.run(
+            ["git", "config", "status.showUntrackedFiles", value],
+            cwd=tmp_path,
+            check=True,
+            env=_git_env(),
+        )
+        records = {r["path"]: r["status"] for r in reg.list_changed_files("any-conv", limit=100)}
+        assert records == _EXPECTED_UNTRACKED_LAYOUT_RECORDS, value
+
+
+@pytest.mark.parametrize("expansion_cap", [1000, 1])
+def test_git_list_changed_files_expands_new_dirs_in_subdir_workspace(
+    tmp_path: Path, monkeypatch, expansion_cap: int
+) -> None:
+    """A subdir workspace expands its new directories, by name or with one walk.
+
+    Past the cap the directories are not named on the command line; the
+    workspace is walked once instead, with the same records.
+    """
+    workspace = tmp_path / "sub" / "ws"
+    workspace.mkdir(parents=True)
+    _make_untracked_layout(workspace)
+    shutil.rmtree(workspace / ".git")
+    subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True, env=_git_env())
+    subprocess.run(
+        ["git", "add", "sub/ws/tracked.txt"],
+        cwd=tmp_path,
+        check=True,
+        capture_output=True,
+        env=_git_env(),
+    )
+    subprocess.run(
+        ["git", "commit", "-m", "init"],
+        cwd=tmp_path,
+        check=True,
+        capture_output=True,
+        env=_git_env(),
+    )
+    (workspace / "tracked.txt").write_text("a\nb\nc\n")
+    (tmp_path / "elsewhere" / "new").mkdir(parents=True)
+    (tmp_path / "elsewhere" / "new" / "file.txt").write_text("outside\n")
+    monkeypatch.setattr(
+        "omnigent.runtime.filesystem_registry._MAXIMUM_EXPANDED_DIRECTORIES", expansion_cap
+    )
+    calls = _record_git_status_calls(monkeypatch)
+
+    reg = GitFilesystemRegistry(watch_path=workspace, git_root=tmp_path)
+    records = {r["path"]: r["status"] for r in reg.list_changed_files("any-conv", limit=100)}
+
+    assert records == _EXPECTED_UNTRACKED_LAYOUT_RECORDS
+    assert len(calls) == 2, calls
+    assert all(any(arg.startswith(":(literal)sub/ws") for arg in argv) for argv in calls), calls
+    if expansion_cap == 1:
+        assert calls[1][-2:] == ["--untracked-files=all", ":(literal)sub/ws"], calls[1]
 
 
 # ── git-status performance tuning (timeout / pathspec / untracked cache) ──────
@@ -943,12 +1087,11 @@ def test_git_list_changed_files_honors_env_timeout(tmp_path: Path, monkeypatch) 
     )
 
 
-def test_git_list_changed_files_excludes_skip_dirs_via_pathspec(tmp_path: Path) -> None:
-    """Untracked files inside ``_SKIP_DIRS`` are excluded and never returned.
+def test_git_list_changed_files_excludes_skip_dirs(tmp_path: Path) -> None:
+    """Untracked files inside ``_SKIP_DIRS`` at the workspace root are never returned.
 
-    The ``:(exclude)`` pathspecs stop git from walking large build/cache trees
-    (node_modules/ …). A real repo confirms both that git honors the pathspec
-    (the skip-dir file is absent) and that a genuine change still surfaces.
+    A real repo confirms both that the skip-dir file is absent and that a
+    genuine change still surfaces.
     """
     env = _git_env()
     subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True, env=env)
@@ -979,26 +1122,6 @@ def test_git_list_changed_files_excludes_skip_dirs_via_pathspec(tmp_path: Path) 
     assert "src/node_modules/keep.js" in paths, (
         f"Nested (non-root) node_modules should stay visible but got {paths}."
     )
-
-
-def test_skip_dir_pathspecs_anchored_to_workspace_subdir(tmp_path: Path) -> None:
-    """Pathspecs are anchored to the workspace's prefix within the git root.
-
-    When the workspace is a subdirectory of the git root, the excludes must be
-    prefixed with that subdir so a skip dir elsewhere in the repo is untouched.
-    """
-    git_root = tmp_path
-    workspace = tmp_path / "sub" / "ws"
-    workspace.mkdir(parents=True)
-
-    reg = GitFilesystemRegistry(watch_path=workspace, git_root=git_root)
-    specs = reg._skip_dir_pathspecs()
-
-    assert ":(exclude)sub/ws/node_modules" in specs, (
-        f"Expected workspace-prefixed exclude pathspec, got {specs}."
-    )
-    # No bare (unprefixed) skip-dir exclude should be present.
-    assert ":(exclude)node_modules" not in specs
 
 
 def test_git_list_changed_files_scopes_git_reads_to_workspace_subdir(
