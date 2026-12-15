@@ -1,5 +1,5 @@
 // Ticket board journeys guard permissions, live updates, editing and responsive panel navigation.
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { toast } from "sonner";
 import {
   act,
@@ -60,6 +60,7 @@ import { SidebarDataProvider } from "@/hooks/useSidebarData";
 import { readPanelSizePreference } from "@/lib/panelSizePreferences";
 import { projectTicketChatSearch } from "./projectHomeNavigation";
 import { useStartFactoryLead } from "./useFactoryLead";
+import { resetSetupRunsForTesting } from "./FactorySetupProject";
 import { useChatStore } from "@/store/chatStore";
 import { SIGNED_OUT_DRAFT_OWNER } from "@/lib/workspaceDraftOwner";
 import { dropFactoryDrafts } from "./factoryTicketDrafts";
@@ -96,14 +97,17 @@ vi.mock("@/projectHome/ProjectSessionPanel", () => ({
   ProjectSessionPanel: ({
     sessionId,
     panelTitle,
+    notice,
     onClose,
   }: {
     sessionId: string;
     panelTitle?: string;
+    notice?: ReactNode;
     onClose: () => void;
   }) => (
     <section data-testid="project-session-panel">
       {panelTitle ?? `Chat with ${sessionId}`}
+      {notice}
       <textarea aria-label="Message" />
       <Link to={`/c/${sessionId}`} aria-label="Open full session">
         Expand
@@ -5794,6 +5798,7 @@ describe("Set up my project", () => {
     send.mockClear();
     sendSlashCommand.mockClear();
     useChatStore.setState({ send, sendSlashCommand });
+    resetSetupRunsForTesting();
   });
   afterEach(() => {
     useChatStore.setState({ send: chat.send, sendSlashCommand: chat.sendSlashCommand });
@@ -6046,6 +6051,48 @@ describe("Set up my project", () => {
     );
     expect(starts).toBe(1);
     expect(screen.getByTestId("location")).toHaveTextContent("session=lead-1");
+  });
+
+  it("moves into the Lead's chat while it's open, and sends from there", async () => {
+    const roster = serveRoster();
+    const leadChat = serveLeadChat(["setup-project"]);
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      betaAvailable: true,
+      override: (method, path) => roster(method, path) ?? leadChat(method, path),
+    });
+    renderHome(true, "/projects/Payments?session=lead-1");
+
+    const leadChatPanel = await screen.findByTestId("project-session-panel");
+    const prompt = await within(leadChatPanel).findByRole("region", {
+      name: "Set up this project",
+    });
+    // One prompt at a time: the board's moved into the chat.
+    expect(screen.getAllByRole("region", { name: "Set up this project" })).toHaveLength(1);
+    fireEvent.click(within(prompt).getByRole("button", { name: "Set up my project" }));
+
+    await waitFor(() =>
+      expect(sendSlashCommand).toHaveBeenCalledExactlyOnceWith("setup-project", "", "agent-lead", {
+        pinnedConversationId: "lead-1",
+      }),
+    );
+    expect(screen.queryByRole("region", { name: "Set up this project" })).toBeNull();
+    // Sent once, it doesn't come back above the board when the chat closes.
+    fireEvent.click(screen.getByRole("button", { name: "Lead chat" }));
+    await waitFor(() => expect(screen.queryByTestId("project-session-panel")).toBeNull());
+    expect(screen.queryByRole("region", { name: "Set up this project" })).toBeNull();
+  });
+
+  it("shows above the board again once the viewer closes the Lead's chat unsent", async () => {
+    serve({ owned: true, level: LEVEL_EDIT, betaAvailable: true, override: serveRoster() });
+    renderHome(true, "/projects/Payments?session=lead-1");
+
+    const leadChatPanel = await screen.findByTestId("project-session-panel");
+    await within(leadChatPanel).findByRole("region", { name: "Set up this project" });
+    fireEvent.click(screen.getByRole("button", { name: "Lead chat" }));
+    await waitFor(() => expect(screen.queryByTestId("project-session-panel")).toBeNull());
+    expect(screen.getByRole("region", { name: "Set up this project" })).toBeVisible();
   });
 
   it("starts a Lead with no session first, then sends to it", async () => {

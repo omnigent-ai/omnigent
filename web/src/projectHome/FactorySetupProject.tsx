@@ -1,14 +1,16 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef } from "react";
 import { toast } from "sonner";
+import { create } from "zustand";
 import { Button } from "@/components/ui/button";
 import { useSession } from "@/hooks/useSession";
 import { useSkills } from "@/hooks/useSkills";
 import type { ProjectIdentity } from "@/lib/factoryApi";
 import { isNativeTerminalSession } from "@/lib/nativeCodingAgents";
+import { cn } from "@/lib/utils";
 import { useNavigate, useSearchParams } from "@/lib/routing";
 import { useChatStore } from "@/store/chatStore";
 import { projectOpenLeadSearch } from "./projectHomeNavigation";
-import { useFactoryLead, useFactoryLeadSession } from "./useFactoryLead";
+import { useFactoryLead, useFactoryLeadSession, useFactoryLeadStart } from "./useFactoryLead";
 import { usePendingMandateProposals } from "./usePendingMandateProposals";
 
 /** The Lead skill that drafts a new project's mandate with its owner. */
@@ -27,49 +29,84 @@ export function projectNeedsSetup(
 /** How long a click waits for the Lead's session and its skills before giving up. */
 const SEND_WAIT_MS = 30_000;
 
+interface SetupRun {
+  /** The Lead session the command is going to, while it hasn't gone yet. */
+  target: string | null;
+  /** The command went out, so the prompt has done its job for this page session. */
+  sent: boolean;
+}
+
+const IDLE_RUN: SetupRun = { target: null, sent: false };
+
 /**
- * "Set up my project" above the board: it opens the Lead's chat, starting the Lead first when
- * it has no session, and sends `/setup-project` there as if the owner typed it.
+ * One run per project, shared by the prompt above the board and the one in the Lead's chat, so
+ * a click in either hides both, and a send survives the prompt that started it unmounting.
+ */
+const useSetupRuns = create<{
+  runs: Record<string, SetupRun>;
+  update: (projectId: string, run: Partial<SetupRun>) => void;
+}>((set) => ({
+  runs: {},
+  update: (projectId, run) =>
+    set((state) => ({
+      runs: { ...state.runs, [projectId]: { ...(state.runs[projectId] ?? IDLE_RUN), ...run } },
+    })),
+}));
+
+/** Forgets every project's setup run, for tests that share this module's store. */
+export function resetSetupRunsForTesting(): void {
+  useSetupRuns.setState({ runs: {} });
+}
+
+function useSetupRun(projectId: string): SetupRun {
+  return useSetupRuns((state) => state.runs[projectId] ?? IDLE_RUN);
+}
+
+/**
+ * "Set up my project", above the board or atop the Lead's chat: it opens the Lead's chat,
+ * starting the Lead first when it has no session, and sends `/setup-project` there as if the
+ * owner typed it. `FactorySetupProjectSender` does the sending.
  */
 export function FactorySetupProject({
   projectId,
   mandate,
+  placement,
 }: {
   projectId: string;
   mandate: string;
+  placement: "board" | "chat";
 }) {
   const { data } = useFactoryLead(projectId);
   const leadSession = useFactoryLeadSession();
+  const starting = useFactoryLeadStart(projectId).starting;
+  const run = useSetupRun(projectId);
+  const update = useSetupRuns((state) => state.update);
   const navigate = useNavigate();
   const [search] = useSearchParams();
-  // The Lead session the command goes to, once known; then the prompt has done its job.
-  const [target, setTarget] = useState<string | null>(null);
-  const [sent, setSent] = useState(false);
   // A proposal waiting to be accepted means setup already ran; the board's ⋯ badge reads it too.
   const proposalsWaiting = usePendingMandateProposals(projectId, true, true) > 0;
-  const failed = useCallback(() => {
-    setTarget(null);
-    toast.error(`Couldn’t send /${SETUP_PROJECT_SKILL} to the Lead. Try again.`);
-  }, []);
   const identities = data?.data;
-  if (sent || proposalsWaiting || !projectNeedsSetup(mandate, identities)) return null;
+  if (run.sent || proposalsWaiting || !projectNeedsSetup(mandate, identities)) return null;
 
   async function setUp() {
     // The Lead request waits out the read and start below, and yields to a panel the viewer
     // opens meanwhile; both then name the session that fresh read or start returns.
     void navigate(`?${projectOpenLeadSearch(search)}`);
     try {
-      setTarget((await leadSession.mutateAsync(projectId)).session_id);
+      update(projectId, { target: (await leadSession.mutateAsync(projectId)).session_id });
     } catch {
       // The Lead request says why the Lead didn't start and opens Team, where it starts.
     }
   }
 
-  const busy = leadSession.isPending || target !== null;
+  const busy = starting || run.target !== null;
   return (
     <section
       aria-label="Set up this project"
-      className="mx-4 mb-3 flex flex-wrap items-center gap-3 rounded-lg border bg-card px-4 py-3"
+      className={cn(
+        "flex flex-wrap items-center gap-3 rounded-lg border bg-card",
+        placement === "board" ? "mx-4 mb-3 px-4 py-3" : "px-3 py-2",
+      )}
     >
       <p className="min-w-0 flex-1 text-sm text-muted-foreground">
         The Lead can draft this project’s goals, scope and review rules with you.
@@ -77,10 +114,24 @@ export function FactorySetupProject({
       <Button size="sm" loading={busy} onClick={() => void setUp()}>
         Set up my project
       </Button>
-      {target !== null && (
-        <SetupCommand sessionId={target} onSent={() => setSent(true)} onFailed={failed} />
-      )}
     </section>
+  );
+}
+
+/** Sends a setup run's command once a click names its Lead session; mounted once per board. */
+export function FactorySetupProjectSender({ projectId }: { projectId: string }) {
+  const target = useSetupRun(projectId).target;
+  const update = useSetupRuns((state) => state.update);
+  const sent = useCallback(
+    () => update(projectId, { target: null, sent: true }),
+    [projectId, update],
+  );
+  const failed = useCallback(() => {
+    update(projectId, { target: null });
+    toast.error(`Couldn’t send /${SETUP_PROJECT_SKILL} to the Lead. Try again.`);
+  }, [projectId, update]);
+  return target === null ? null : (
+    <SetupCommand key={target} sessionId={target} onSent={sent} onFailed={failed} />
   );
 }
 

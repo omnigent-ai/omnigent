@@ -108,7 +108,7 @@ import { FactoryProjectSummary } from "./FactoryProjectSummary";
 import { useSpacesEnabled } from "@/spaces/ui/spaceQueries";
 import { FactoryNewTicketTrigger, focusNewTicketTrigger } from "./FactoryProjectActions";
 import { StageBadge, StageIcon } from "./FactoryStageAppearance";
-import { FactorySetupProject } from "./FactorySetupProject";
+import { FactorySetupProject, FactorySetupProjectSender } from "./FactorySetupProject";
 import { FactoryTeamDialog, reviewerEmptyStateText, teamAccess } from "./FactoryTeamDialog";
 import { FactoryTeamPanel } from "./FactoryTeamPanel";
 import { FactoryProjectAutomations, useUnavailableProjectTools } from "./FactoryProjectAutomations";
@@ -729,6 +729,8 @@ function FactoryProjectHome({
   const { stages } = settings.data.stages;
   const initialStageId = stages[0]?.id ?? "";
   const level = settings.data.permission_level;
+  // The setup prompt's proposals need the beta, and only the owner and Managers accept them.
+  const setupEligible = settings.data.beta_available === true && teamAccess(owner, level).canManage;
   const reviewWorkflow = hasReviewWorkflow(settings.data.review_stage);
   return (
     <FactoryProjectToolsRail
@@ -810,10 +812,14 @@ function FactoryProjectHome({
             <FactoryTicketBoard
               projectId={projectId}
               projectName={projectName}
-              // Its proposals need the beta, and only the owner and Managers can accept them.
+              // With the Lead's chat open, the prompt moves into it, so one shows at a time.
               setupPrompt={
-                settings.data.beta_available === true && teamAccess(owner, level).canManage ? (
-                  <FactorySetupProject projectId={projectId} mandate={settings.data.mandate} />
+                setupEligible && !sessionPanelIdentity?.is_lead ? (
+                  <FactorySetupProject
+                    projectId={projectId}
+                    mandate={settings.data.mandate}
+                    placement="board"
+                  />
                 ) : null
               }
               viewerId={viewerId}
@@ -921,6 +927,7 @@ function FactoryProjectHome({
         </CardStatusProvider>
         {composer}
       </div>
+      {setupEligible && <FactorySetupProjectSender projectId={projectId} />}
       {sessionPanelId !== null && sessionPanelIdentity !== null && (
         <aside
           id="project-session-panel"
@@ -943,6 +950,15 @@ function FactoryProjectHome({
           <ProjectSessionPanel
             sessionId={sessionPanelId}
             panelTitle={sessionPanelIdentity.name}
+            notice={
+              setupEligible && sessionPanelIdentity.is_lead ? (
+                <FactorySetupProject
+                  projectId={projectId}
+                  mandate={settings.data.mandate}
+                  placement="chat"
+                />
+              ) : undefined
+            }
             onClose={closeSessionPanel}
           />
         </aside>
