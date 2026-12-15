@@ -4818,6 +4818,61 @@ async def test_a_cancelled_fire_waits_for_its_auto_pause_write() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("features", "outcome", "history_reads"),
+    [
+        ("", "unreachable", 0),
+        ("serving_capacity,-automation_auto_pause", "unreachable", 0),
+        ("serving_capacity", "delivered", 0),
+        ("serving_capacity", "rate_limited", 0),
+        ("serving_capacity", "unexpected", 0),
+        ("serving_capacity", "unreachable", 1),
+    ],
+    ids=["flag_off", "flag_named_off", "delivered", "rate_limited", "unexpected", "unreachable"],
+)
+async def test_auto_pause_reads_run_history_only_after_an_unreachable_failure(
+    features: str, outcome: str, history_reads: int
+) -> None:
+    """The streak's history read is the feature's only new read, so nothing else pays for it."""
+
+    class _CountingStore(FakeScheduledTaskStore):
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+            self.history_reads = 0
+
+        def list_runs(self, scheduled_task_id: str, **kwargs: Any) -> Any:
+            self.history_reads += 1
+            return super().list_runs(scheduled_task_id, **kwargs)
+
+    conv_store = _ExistingConversationStore(_continued_session())
+    store = _CountingStore(rows={"task_1": _continuing_task()})
+    _seed_runs(store, *_NINE_FAILED)
+    error = {
+        "unreachable": fire_mod._SessionUnreachableError("no runner can be reached or woken"),
+        "rate_limited": fire_mod.RunnerConnectRateLimited(
+            "runner is running but couldn't connect"
+        ),
+        "unexpected": RuntimeError("runner never came up"),
+        "delivered": None,
+    }[outcome]
+
+    async def _launch(conv: Any, task: Any) -> None:
+        if error is not None:
+            raise error
+
+    deps = _deps(
+        store,
+        conversation_store=conv_store,
+        host_registry=FakeHostRegistry(online=set()),
+        app_state=_scheduler_state(features, False),
+    )
+    await build_on_fire(deps, launch_dispatch=_launch)(0, "task_1")
+    await _drain()
+
+    assert store.history_reads == history_reads
+
+
+@pytest.mark.asyncio
 async def test_auto_pause_keeps_firing_when_the_run_history_cannot_be_read() -> None:
     class _BrokenRunsStore(FakeScheduledTaskStore):
         def list_runs(self, scheduled_task_id: str, **_: Any) -> Any:
