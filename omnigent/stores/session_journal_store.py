@@ -1053,18 +1053,20 @@ class SessionJournalStore:
     def run_start_plans(self, runs: Sequence[tuple[str, str]]) -> list[JournalEntry | None]:
         """Each automation run's first plan: the one it started with.
 
-        One run-index lookup per run, e.g. for a page of an automation's runs.
+        Batches single-row run-index probes, e.g. for a page of an automation's runs.
 
         :param runs: ``(scheduled_task_run_id, conversation_id)`` pairs; each
             run serves one session.
         :returns: Each run's first plan entry in order, or ``None`` for a run
             that wrote no plan.
         """
+        if not runs:
+            return []
         entries = SqlSessionJournalEntry
-        rows: list[SqlSessionJournalEntry | None] = []
+        rows: list[SqlSessionJournalEntry | Row[Any] | None] = [None] * len(runs)
         with self._session("read_run_start_plans") as session:
-            for run_id, conversation_id in runs:
-                row = session.execute(
+            for batch in batched(enumerate(runs), self._run_boundary_batch_size):
+                probes = [
                     _using(
                         select(entries)
                         .where(
@@ -1077,8 +1079,18 @@ class SessionJournalStore:
                         .limit(1),
                         "ix_session_journal_entries_scheduled_task_run_id",
                     )
-                ).scalar_one_or_none()
-                rows.append(row)
+                    for _, (run_id, conversation_id) in batch
+                ]
+                if len(batch) == 1:
+                    rows[batch[0][0]] = session.execute(probes[0]).scalar_one_or_none()
+                    continue
+                # SQLite requires each compound member's LIMIT inside a subquery.
+                members = [
+                    select(probe.add_columns(literal(index).label("input_index")).subquery())
+                    for (index, _), probe in zip(batch, probes, strict=True)
+                ]
+                for row in session.execute(union_all(*members)):
+                    rows[row.input_index] = row
             found = iter(self._entries([row for row in rows if row is not None]))
         return [None if row is None else next(found) for row in rows]
 
