@@ -96,6 +96,9 @@ class RunnerSessionInitEnvelope(BaseModel):  # type: ignore[explicit-any]  # Pyd
     # the text, or "" to clear it. It leaves the field out when a provider read fails, and
     # older servers never send it; either way, the runner keeps the text it already has.
     session_instructions: str | None = None
+    # The framework skills a registered feature offers this session, e.g. ["setup-project"]
+    # for a Factory project's Lead; kept and cleared like ``session_instructions``.
+    session_skills: list[str] | None = None
     # The session's provenance from the server's ancestry walk. Left out by older
     # servers and by the builder; the runner reads its absence as "unknown".
     execution_source: str | None = None
@@ -190,7 +193,7 @@ def build_runner_session_init_payload(
         # the field when a provider is registered.
         SESSION_INIT_PAYLOAD_KEY: envelope.model_dump(
             mode="json",
-            exclude={"session_instructions", "execution_source"}
+            exclude={"session_instructions", "session_skills", "execution_source"}
             | ({"agent_revision"} if agent_revision is None else set()),
         ),
     }

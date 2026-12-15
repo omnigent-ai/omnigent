@@ -1951,6 +1951,8 @@ async def test_native_subagent_message_uses_native_terminal_forward(
     async def _fake_get_runner_client(
         session_id: str,
         runner_router: object,
+        *,
+        conversation: Conversation | None = None,
     ) -> httpx.AsyncClient:
         """
         Route the native child message to the fake runner.
@@ -1959,7 +1961,7 @@ async def test_native_subagent_message_uses_native_terminal_forward(
         :param runner_router: Real runner router, unused.
         :returns: The fake runner client.
         """
-        del session_id, runner_router
+        del session_id, runner_router, conversation
         return fake_runner
 
     monkeypatch.setattr(sessions_module, "_get_runner_client", _fake_get_runner_client)
@@ -2596,6 +2598,8 @@ async def test_subagent_message_heals_stale_runner_binding_via_parent(
     async def _runner_client_stub(
         _session_id: str,
         _runner_router: object,
+        *,
+        conversation: Conversation | None = None,
     ) -> httpx.AsyncClient | None:
         nonlocal call_count
         call_count += 1

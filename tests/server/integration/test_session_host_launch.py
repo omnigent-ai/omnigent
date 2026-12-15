@@ -602,6 +602,35 @@ async def test_inline_launch_stamps_terminal_view_label_at_creation(
     assert conv.labels.get("omnigent.ui") == "terminal"
 
 
+async def test_inline_launch_gives_genie_no_terminal_view_label(
+    client: httpx.AsyncClient,
+    app: FastAPI,
+    db_uri: str,
+) -> None:
+    """A host-launched genie session gets no ``omnigent.ui`` label.
+
+    Its runner hosts no REPL terminal (genie has no TUI yet), so the label would
+    show a Terminal view stuck on "Starting up…".
+    """
+    comm = await _connect_host(app)
+    agent = await create_test_agent(
+        client, executor={"type": "omnigent", "config": {"harness": "genie"}}
+    )
+
+    responder = asyncio.create_task(_serve_one_launch(comm, launch_status="launched"))
+    resp = await client.post(
+        "/v1/sessions",
+        json={"agent_id": agent["id"], "host_id": _HOST_ID, "workspace": _WORKSPACE},
+    )
+    await responder
+
+    assert resp.status_code == 201, resp.text
+    assert "omnigent.ui" not in resp.json()["labels"]
+    conv = SqlAlchemyConversationStore(db_uri).get_conversation(resp.json()["id"])
+    assert conv is not None
+    assert "omnigent.ui" not in conv.labels
+
+
 @pytest.mark.parametrize("harness", ["pi-native", "native-pi", "claude-native", "codex-native"])
 async def test_inline_launch_stamps_terminal_view_label_for_custom_native_harness(
     client: httpx.AsyncClient,
@@ -3381,7 +3410,9 @@ async def test_host_session_message_waits_for_bound_runner_before_relaunch(
     )
     resolve_calls = {"n": 0}
 
-    async def _staged_get_runner_client(sid: str, router: object) -> httpx.AsyncClient | None:
+    async def _staged_get_runner_client(
+        sid: str, router: object, **_kwargs: object
+    ) -> httpx.AsyncClient | None:
         """Simulate the pinned runner becoming routable during grace.
 
         :param sid: Session id being routed, e.g. ``"d1f9214d74c38b9f9a9db17ed8352dc4"``.
@@ -3592,7 +3623,9 @@ async def test_relaunch_posts_session_init_before_forwarding_message(
         base_url="http://runner",
     )
 
-    async def _staged_get_runner_client(sid: str, router: object) -> httpx.AsyncClient | None:
+    async def _staged_get_runner_client(
+        sid: str, router: object, **_kwargs: object
+    ) -> httpx.AsyncClient | None:
         """Resolve an already-connected native runner, or drive relaunch.
 
         :param sid: Session id being routed (unused; one session here).

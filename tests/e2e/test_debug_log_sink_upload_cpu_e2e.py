@@ -160,10 +160,11 @@ _TOKEN = "stand-in-token"
 _TABLE = "main.default.debug_logs"
 
 # Test-owned row recorder, run in the server before the CLI; identical on every
-# branch. As the sink builds each row it appends the row's id, digest and creation
-# time to a file, in queue order (emit builds and enqueues a row under the handler
-# lock). Each line is written before the row is queued, so the record survives an
-# exit that skips the interpreter's exit hooks. For each upload it also writes when
+# branch. As emit captures each row it appends the row's id and creation time to a
+# file, in queue order (emit captures and enqueues a row under the handler lock);
+# the line is written before the row is queued, so it survives an exit that skips
+# the interpreter's exit hooks. As the sender redacts a row it takes, it appends the
+# digest of the row exactly as it will be sent. For each upload it also writes when
 # the sender took the batch's first row, when that row was logged, and when the
 # POST started, so the test can see what the sender itself adds.
 _ROW_RECORDER_BOOTSTRAP = r"""
@@ -179,18 +180,29 @@ _out = _os.open(
     _os.environ["E2E_SINK_ROWS_FILE"], _os.O_WRONLY | _os.O_CREAT | _os.O_APPEND, 0o600
 )
 _os.write(_out, ("imported_from " + _omnigent.__file__ + "\n").encode())
-_build_row = _dl.record_to_row
+_capture_row = _dl._capture_row
+_redact_row = _dl._redact_row
 
 
-def _recording_record_to_row(record, source):
-    row = _build_row(record, source)
-    canonical = _json.dumps(row, sort_keys=True, separators=(",", ":"))
-    digest = _hashlib.sha256(canonical.encode()).hexdigest()
-    _os.write(_out, f"{row['log_id']} {digest} {row['client_time']}\n".encode())
+# A row is queued once it is captured on the thread that logged ("Q"); it is
+# redacted, exactly as it will be sent, on the sender thread as it is taken ("D").
+# A row lost before it is taken has a "Q" line and no "D" line.
+def _recording_capture_row(record, source):
+    row = _capture_row(record, source)
+    _os.write(_out, f"Q {row['log_id']} {row['client_time']}\n".encode())
     return row
 
 
-_dl.record_to_row = _recording_record_to_row
+def _recording_redact_row(row):
+    row = _redact_row(row)
+    canonical = _json.dumps(row, sort_keys=True, separators=(",", ":"))
+    digest = _hashlib.sha256(canonical.encode()).hexdigest()
+    _os.write(_out, f"D {row['log_id']} {digest}\n".encode())
+    return row
+
+
+_dl._capture_row = _recording_capture_row
+_dl._redact_row = _recording_redact_row
 
 _posts = _os.open(
     _os.environ["E2E_SINK_POSTS_FILE"], _os.O_WRONLY | _os.O_CREAT | _os.O_APPEND, 0o600
@@ -549,11 +561,20 @@ def _stop(pid: int, sig: signal.Signals, timeout_s: float = 30.0) -> None:
 
 
 def _read_queued(rows_file: Path) -> tuple[str, list[list[Any]]]:
-    """The server's import path and its queued rows as ``[log_id, digest, client_time]``."""
+    """The server's import path and its queued rows as ``[log_id, digest, client_time]``.
+
+    Rows are in queue order. A row the sender never took has no digest (``None``).
+    """
     lines = rows_file.read_text().splitlines()
     assert lines and lines[0].startswith("imported_from "), "the row recorder never ran"
-    fields = (line.split() for line in lines[1:])
-    rows = [[log_id, digest, int(created)] for log_id, digest, created in fields]
+    queued: dict[str, int] = {}
+    digests: dict[str, str] = {}
+    for kind, log_id, value in (line.split() for line in lines[1:]):
+        if kind == "Q":
+            queued[log_id] = int(value)
+        else:
+            digests[log_id] = value
+    rows = [[log_id, digests.get(log_id), created] for log_id, created in queued.items()]
     return lines[0].removeprefix("imported_from "), rows
 
 

@@ -414,6 +414,8 @@ export interface TicketCardStatus {
     | null;
   agents_total: number | null;
   agents_total_capped: boolean | null;
+  /** The stall clock the board scanner reads, or null when the card can't stall; older servers omit it. */
+  stall?: { idle_since: number; after_s: number } | null;
 }
 
 export interface Ticket {
@@ -608,6 +610,9 @@ export interface TicketEdit {
 
 /** Query keys: a project's board, and each ticket with its activity, refresh as a whole. */
 export const factoryKeys = {
+  memoryEntries: (projectId: string) => ["factory", projectId, "memory-entries"] as const,
+  memoryEntry: (projectId: string, path: string | null) =>
+    ["factory", projectId, "memory-entry", path] as const,
   identities: (projectId: string) => ["factory", projectId, "identities"] as const,
   optIn: (projectId: string) => ["factory", projectId, "opt-in"] as const,
   settings: (projectId: string) => ["factory", projectId, "settings"] as const,
@@ -852,6 +857,38 @@ export function getFactorySettings(projectId: string): Promise<FactorySettings> 
 
 export function getFactorySpend(projectId: string, days: number): Promise<FactorySpend> {
   return request(projectPath(projectId, `/factory/beta/spend${query({ days })}`));
+}
+
+export interface FactoryMemoryPage {
+  entries: { path: string; snippet: string }[];
+  next_page_token: string | null;
+}
+
+export interface FactoryMemoryEntry {
+  path: string;
+  text: string;
+}
+
+export function listFactoryMemoryEntries(
+  projectId: string,
+  pageToken: string | null,
+  signal?: AbortSignal,
+): Promise<FactoryMemoryPage> {
+  return request(
+    projectPath(
+      projectId,
+      `/memory/entries${query({ path_prefix: "/", page_size: 50, page_token: pageToken })}`,
+    ),
+    { signal },
+  );
+}
+
+export function getFactoryMemoryEntry(
+  projectId: string,
+  path: string,
+  signal?: AbortSignal,
+): Promise<FactoryMemoryEntry> {
+  return request(projectPath(projectId, `/memory/entry${query({ path })}`), { signal });
 }
 
 export function getFactoryTelemetry(projectId: string, days: number): Promise<FactoryTelemetry> {
@@ -1346,7 +1383,7 @@ export function markTicketSeen(
 /** One page of projects shared with the caller while Factory is enabled. */
 export function listSharedFactoryProjects(
   after: string | null,
-): Promise<Page<{ id: string; name: string }>> {
+): Promise<Page<{ id: string; name: string; owner_id?: string | null }>> {
   return request(`/v1/factory/shared-projects${query({ after, limit: 200 })}`);
 }
 

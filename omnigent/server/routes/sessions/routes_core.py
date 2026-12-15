@@ -121,7 +121,12 @@ from omnigent.server.background_session_titles import (
     BackgroundSessionTitleCoordinator,
     BackgroundTitleRequest,
 )
-from omnigent.server.bundles import agent_needs_own_copy, copy_agent_bundle, validate_agent_bundle
+from omnigent.server.bundles import (
+    agent_needs_own_copy,
+    copy_agent_bundle,
+    validate_agent_bundle,
+    validate_cross_user_agent,
+)
 from omnigent.server.creation_logging import creation_metadata, creation_stage, session_created
 from omnigent.server.failed_status_diagnostics import bound_runner_connection
 from omnigent.server.feature_flags import Feature
@@ -276,6 +281,7 @@ from omnigent.server.routes._sessions.orchestration import (
     _settle_orphaned_running_rows,
     _spawn_archive_stop,
     _validate_session_model_selection,
+    agent_home_factory_active,
     ensure_runner_connected,
 )
 from omnigent.server.routes.scheduled_task_permissions import request_from_agent
@@ -424,7 +430,7 @@ def _project_levels(
     return project_session_levels(user_id, below)
 
 
-def _update_skips_approval(body: UpdateSessionRequest) -> bool:
+def _update_skips_approval(body: UpdateSessionRequest, *, harness: str | None = None) -> bool:
     """Whether a session edit asks for a mode or launch args that skip approval, or turns
     on Codex's sandbox bypass."""
     from omnigent.server.scheduled.fire import launch_args_skip_approval
@@ -432,20 +438,19 @@ def _update_skips_approval(body: UpdateSessionRequest) -> bool:
     return (
         body.permission_mode in APPROVAL_SKIPPING_PERMISSION_MODES
         or body.approval_mode in APPROVAL_SKIPPING_PERMISSION_MODES
-        or launch_args_skip_approval(body.terminal_launch_args or [])
+        or launch_args_skip_approval(body.terminal_launch_args or [], harness=harness)
         or (body.labels or {}).get(_CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY) == "1"
         or (body.labels or {}).get(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY)
         in APPROVAL_SKIPPING_PERMISSION_MODES
     )
 
 
-async def _validate_factory_role_edit(
-    session_id: str,
-    conversation_store: ConversationStore,
+def _validate_factory_role_edit(
+    session: Conversation | None,
     body: UpdateSessionRequest,
     *,
-    agent_store: AgentStore,
-    agent_cache: AgentCache | None,
+    harness: str | None,
+    skips_approval: bool,
 ) -> None:
     """Validate a Factory role's permission or launch-argument edit.
 
@@ -456,19 +461,16 @@ async def _validate_factory_role_edit(
 
     :raises OmnigentError: ``INVALID_INPUT`` for a role's session.
     """
-    session = await asyncio.to_thread(conversation_store.get_conversation, session_id)
     from omnigent.factory.role_launch import role_requires_approval
 
     if session is not None and role_requires_approval(session.labels or {}):
-        from omnigent.factory.role_launch import require_role_launch_flags, role_permission_args
+        from omnigent.factory.role_launch import role_permission_args
 
-        require_role_launch_flags(body.terminal_launch_args)
-        if _update_skips_approval(body):
+        if skips_approval:
             raise OmnigentError(
                 "A Factory role's session can't use a mode that skips approval",
                 code=ErrorCode.INVALID_INPUT,
             )
-        harness = _resolve_harness(session, agent_store=agent_store, agent_cache=agent_cache)
         if body.permission_mode is not None or body.approval_mode is not None:
             role_permission_args(harness, body.permission_mode or body.approval_mode)
         labels = body.labels or {}
@@ -476,6 +478,42 @@ async def _validate_factory_role_edit(
             role_permission_args("claude-native", labels[_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY])
         if body.terminal_launch_args is not None:
             body.terminal_launch_args = role_permission_args(harness, None)
+
+
+def _validate_session_approval_edit(
+    session: Conversation | None,
+    body: UpdateSessionRequest,
+    *,
+    agent_scoped: bool,
+    agent_store: AgentStore,
+    agent_cache: AgentCache | None,
+) -> bool:
+    """Validate role edits and interpret launch settings once, in a worker thread."""
+    from omnigent.factory.role_launch import require_role_launch_flags, role_requires_approval
+    from omnigent.harness_aliases import canonicalize_harness
+
+    role_edit = session is not None and role_requires_approval(session.labels or {})
+    if not agent_scoped and not role_edit:
+        return False
+    if role_edit:
+        require_role_launch_flags(body.terminal_launch_args)
+    # Explicit skip flags apply to every harness; only Codex interprets config policy.
+    skips_approval = _update_skips_approval(body, harness="claude-native")
+    codex_might_skip = (
+        not skips_approval and bool(body.terminal_launch_args) and _update_skips_approval(body)
+    )
+    role_needs_harness = role_edit and (
+        body.permission_mode is not None
+        or body.approval_mode is not None
+        or body.terminal_launch_args is not None
+    )
+    harness = None
+    if (agent_scoped and (skips_approval or codex_might_skip)) or role_needs_harness:
+        harness = _resolve_harness(session, agent_store=agent_store, agent_cache=agent_cache)
+    if codex_might_skip:
+        skips_approval = canonicalize_harness(harness) in (None, "codex-native")
+    _validate_factory_role_edit(session, body, harness=harness, skips_approval=skips_approval)
+    return skips_approval
 
 
 async def _require_role_sessions_stay(
@@ -861,6 +899,9 @@ class _SessionBatchReads:
     comments_fingerprints: dict[str, CommentsFingerprint]
     pull_request_summaries: dict[str, SessionSummary]
     project_levels: dict[str, int] = dataclasses.field(default_factory=dict)
+    # Resolved after the read scope closes: a harness lookup may fetch a bundle.
+    agent_names_by_id: dict[str, str] = dataclasses.field(default_factory=dict)
+    harnesses_by_id: dict[str, str | None] = dataclasses.field(default_factory=dict)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -3694,13 +3735,20 @@ def register_core_routes(
                             pull_request_summaries=_pull_request_summaries_sync(conv_ids),
                         )
                     )
-                return _SessionPageReads(
-                    page=page,
-                    page_boundary=page_boundary,
-                    family_info=family_info,
-                    user_is_admin=user_is_admin,
-                    batches=batches,
+            # Harness resolution may load agent bundles, so it runs after the
+            # scope closes, still in this worker hop.
+            for index, batch in enumerate(batches):
+                names, harnesses = _session_agent_metadata(batch.conversations, batch.agents_by_id)
+                batches[index] = dataclasses.replace(
+                    batch, agent_names_by_id=names, harnesses_by_id=harnesses
                 )
+            return _SessionPageReads(
+                page=page,
+                page_boundary=page_boundary,
+                family_info=family_info,
+                user_is_admin=user_is_admin,
+                batches=batches,
+            )
 
         reads = await asyncio.to_thread(_read_page)
         page = reads.page
@@ -3713,10 +3761,6 @@ def register_core_routes(
             perms_by_conv = batch.perms_by_conv
             child_ids_by_parent = batch.child_ids_by_parent
             comments_fingerprints = batch.comments_fingerprints
-            # Harness resolution may load agent bundles, so it runs after the scope closes.
-            agent_names_by_id, harnesses_by_id = await asyncio.to_thread(
-                _session_agent_metadata, list_batch, batch.agents_by_id
-            )
             # In-memory lookup — no I/O, so batching avoids re-acquiring
             # the index's lock per row but otherwise has no DB cost.
             pending_counts, pending_revisions = pending_elicitations.counts_and_revisions_for(
@@ -3749,8 +3793,8 @@ def register_core_routes(
                 [
                     _build_session_list_item(
                         conv,
-                        agent_names_by_id=agent_names_by_id,
-                        harness=harnesses_by_id.get(conv.id),
+                        agent_names_by_id=batch.agent_names_by_id,
+                        harness=batch.harnesses_by_id.get(conv.id),
                         grants=perms_by_conv.get(conv.id, []),
                         user_id=user_id,
                         user_is_admin=user_is_admin,
@@ -4781,14 +4825,34 @@ def register_core_routes(
             pre_write_conv = await asyncio.to_thread(
                 conversation_store.get_conversation, session_id
             )
+        # Bound the launch args before any check scans them.
+        try:
+            _validate_terminal_launch_args(body.terminal_launch_args)
+        except ValueError as exc:
+            raise OmnigentError(
+                f"invalid terminal_launch_args: {exc}", code=ErrorCode.INVALID_INPUT
+            ) from exc
+        # An agent in a Factory project never switches any session to a mode that skips
+        # approval. Its project is read only for an edit that asks for one.
         if set_launch_args:
-            await _validate_factory_role_edit(
-                session_id,
-                conversation_store,
+            agent_scoped = agent_scope_enabled(request)
+            skips_approval = await asyncio.to_thread(
+                _validate_session_approval_edit,
+                pre_write_conv,
                 body,
+                agent_scoped=agent_scoped,
                 agent_store=agent_store,
                 agent_cache=agent_cache,
             )
+            if (
+                agent_scoped
+                and skips_approval
+                and await asyncio.to_thread(agent_home_factory_active, request)
+            ):
+                raise OmnigentError(
+                    "An agent can't switch a session to a mode that skips approval",
+                    code=ErrorCode.INVALID_INPUT,
+                )
         # A session shared with edit access must not let collaborators refile,
         # rename, pin or archive the owner's other sessions through agent tools.
         # Only those tools name a calling session, so other PATCHes are unaffected.
@@ -6289,7 +6353,10 @@ def register_core_routes(
                 conversation=source,
             )
         )
-        needs_own_copy = redacted_fork or agent_needs_own_copy(base_agent, user_id)
+        cross_user = agent_needs_own_copy(base_agent, user_id)
+        if not redacted_fork:
+            await asyncio.to_thread(validate_cross_user_agent, base_agent, user_id, artifact_store)
+        needs_own_copy = redacted_fork or cross_user
         if needs_own_copy and artifact_store is None:
             raise OmnigentError("artifact store is not configured", code=ErrorCode.INTERNAL_ERROR)
 
@@ -6739,6 +6806,7 @@ def register_core_routes(
                 fork_agent_id,
                 redacted_name=base_agent.name if redacted_fork else None,
                 operator_authored=base_agent.operator_authored,
+                cross_user=cross_user,
             )
 
         async def drop_unused_copy() -> None:

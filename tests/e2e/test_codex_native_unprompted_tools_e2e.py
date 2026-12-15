@@ -1,12 +1,13 @@
-"""Native Codex runs Omnigent's journal, timer and reminder tools without a default approval.
+"""Native Codex runs Omnigent's unprompted tools without a default approval.
 
 A real server and runner, the Codex CLI with its app-server, and the Omnigent MCP relay
 run unchanged; only the Responses model is scripted. Each session calls every journal,
-timer and reminder tool once in one Omnigent Codex mode, and must get each call's own
-result with no approval card and without asking Codex's automatic reviewer. Controls: a
-tool outside those families still raises a card, and an explicit per-tool
-``approval_mode = "prompt"`` still raises one, whether it comes from the session's launch
-arguments, the user's Codex config or the machine's managed config.
+timer and reminder tool, or every newly unprompted tool, once in one Omnigent Codex
+mode, and must get each call's own result with no approval card and without asking
+Codex's automatic reviewer. Controls: a tool left prompting still raises a card;
+deleting another session's reminder or archiving another session still asks; and an
+explicit per-tool ``approval_mode = "prompt"`` still raises one, whether it comes from
+the session's launch arguments, the user's Codex config or the machine's managed config.
 
 The runner sees test-owned ``/etc`` Claude and Codex config (see
 ``tests/_helpers/system_config.py``), so a machine's own Codex layers neither redirect
@@ -47,10 +48,21 @@ from tests.e2e._native_tool_prompts import (
     FAMILY_CALLS,
     NOTE_BODY,
     SERVER_FEATURES,
+    TOOL_GROUPS,
+    CallPlan,
+    Calls,
+    SessionFixtures,
     ToolRun,
     assert_family_ran,
+    assert_unprompted_ran,
+    first_unreturned,
+    fixture_state,
     observe_calls,
+    prepare_fixtures,
     process_env,
+    reaching_calls,
+    server_args,
+    unprompted_calls,
     wait_for_tools,
 )
 from tests.e2e.conftest import configure_mock_llm, get_mock_requests, set_fallback_mock_llm
@@ -76,11 +88,22 @@ pytestmark = [
 _MODEL = "gpt-4o"
 _NAMESPACE = "mcp__omnigent"
 _REVIEWER = "codex-auto-review"
-# Outside the families and not pre-approved, so Codex keeps its card for it.
+# Not pre-approved, so Codex keeps its card for it.
 _NEIGHBOUR_CALL = ("sys_session_create", {"agent": "unprompted-control"})
-_ASKED = "sys_journal_write_note"
-_ASK_TABLE = f'[mcp_servers.omnigent.tools.{_ASKED}]\napproval_mode = "prompt"\n'
-_ASK_OVERRIDE = ["-c", f'mcp_servers.omnigent.tools.{_ASKED}.approval_mode="prompt"']
+# A journal tool, a newly unprompted sys_ tool and another Omnigent tool.
+_ASKED_CALLS = (
+    ("sys_journal_write_note", {"step": "check", "body": NOTE_BODY}),
+    ("sys_session_list", {}),
+    ("load_skill", {"name": "workflow"}),
+)
+_ASK_TABLE = "".join(
+    f'[mcp_servers.omnigent.tools.{name}]\napproval_mode = "prompt"\n' for name, _ in _ASKED_CALLS
+)
+_ASK_OVERRIDE = [
+    arg
+    for name, _ in _ASKED_CALLS
+    for arg in ("-c", f'mcp_servers.omnigent.tools.{name}.approval_mode="prompt"')
+]
 # Each Omnigent Codex mode as a session selects it; bypass is a label with no launch flags.
 _MODES: dict[str, dict[str, Any]] = {
     mode: (
@@ -126,7 +149,10 @@ class _CodexStack:
         }
         self.stack: ServerRunner = resources.enter_context(
             server_runner(
-                root / "stack", base_env=process_env(), server_env={**env, **SERVER_FEATURES}
+                root / "stack",
+                base_env=process_env(),
+                server_env={**env, **SERVER_FEATURES},
+                server_args=server_args(root, mock_url),
             )
         )
         self.stack.start_runner(bootstrap=bootstrap, env=env)
@@ -142,23 +168,22 @@ class _CodexStack:
     def run(
         self,
         mode: str,
-        calls: tuple[tuple[str, dict[str, Any]], ...],
+        calls: CallPlan,
         *,
         extra_launch_args: tuple[str, ...] = (),
+        approve: bool = False,
     ) -> ToolRun:
-        """Run *calls* in one new session in *mode*; stop at a card or once all return."""
+        """Run *calls* in one new session in *mode*; stop at a card or once all return.
+
+        *calls* may be built from :class:`SessionFixtures` made for the session. With
+        *approve*, accept each card the way a person would, recording the tools asked
+        about in ``extra["prompted"]`` and what each prompt showed in ``extra["prompts"]``. With
+        fixtures, :func:`fixture_state` is recorded before each answer in
+        ``extra["while_prompted"]`` and before cleanup in ``extra["state"]``.
+        """
         marker = f"UNPROMPTED_{uuid.uuid4().hex[:10]}"
-        metadata: dict[str, Any] = {"workspace": str(self.stack.workspace), **_MODES[mode]}
-        if extra_launch_args:
-            metadata["terminal_launch_args"] = [
-                *metadata.get("terminal_launch_args", []),
-                *extra_launch_args,
-            ]
-        session_id = str(
-            create_native_session(
-                self.client, self.stack.base_url, harness="codex", model=_MODEL, metadata=metadata
-            )["session_id"]
-        )
+        session_id = self._create(mode, extra_launch_args)
+        other_session_id: str | None = None
         try:
             bind_session_runner(
                 self.client.patch,
@@ -174,6 +199,13 @@ class _CodexStack:
                 f"PROBE_{marker}",
                 lambda requests: _NAMESPACE in advertised_tool_names(requests),
             )
+            fixtures: SessionFixtures | None = None
+            if callable(calls):
+                other_session_id = self._create(mode, ())
+                fixtures = prepare_fixtures(
+                    self.client, session_id, other_session_id, self.stack.workspace, "codex"
+                )
+                calls = calls(fixtures, marker)
             call_ids = [f"call_{marker}_{index}" for index in range(len(calls))]
             run_token = f"{marker}_RUN_THE_TOOLS"
             # Longer than the probe's token, so this turn's resent history routes here.
@@ -198,6 +230,32 @@ class _CodexStack:
             )
             send_user_text(self.client, session_id=session_id, text=f"Use the tools. {run_token}")
             run = observe_calls(self.client, self.mock_url, session_id, call_ids)
+            run.extra.update(calls=calls, fixtures=fixtures, marker=marker)
+            latest = run
+            prompted: list[str] = []
+            prompts: list[str] = []
+            seen: list[object] = []
+            while approve and len(prompted) < len(calls):
+                latest.extra["calls"] = calls
+                waiting = first_unreturned(latest)
+                # Calls run one at a time, so a card open now is the waiting call's.
+                if waiting is None or not latest.cards:
+                    break
+                prompted.append(waiting)
+                prompts.append(latest.cards[0])
+                if fixtures is not None:
+                    seen.append(fixture_state(self.client, fixtures))
+                elicitation_id = json.loads(latest.cards[0])["elicitation_id"]
+                self.client.post(
+                    f"/v1/sessions/{session_id}/elicitations/{elicitation_id}/resolve",
+                    json={"action": "accept"},
+                ).raise_for_status()
+                latest = observe_calls(self.client, self.mock_url, session_id, call_ids)
+            run.extra.update(
+                prompted=prompted, prompts=prompts, while_prompted=seen, approved=latest
+            )
+            if fixtures is not None:
+                run.extra["state"] = fixture_state(self.client, fixtures)
             reviewed = [
                 request
                 for request in get_mock_requests(self.mock_url, key=_REVIEWER)
@@ -207,6 +265,26 @@ class _CodexStack:
             return run
         finally:
             self.client.delete(f"/v1/sessions/{session_id}")
+            if other_session_id is not None:
+                self.client.delete(f"/v1/sessions/{other_session_id}")
+
+    def _create(self, mode: str, extra_launch_args: tuple[str, ...]) -> str:
+        metadata: dict[str, Any] = {"workspace": str(self.stack.workspace), **_MODES[mode]}
+        if extra_launch_args:
+            metadata["terminal_launch_args"] = [
+                *metadata.get("terminal_launch_args", []),
+                *extra_launch_args,
+            ]
+        return str(
+            create_native_session(
+                self.client,
+                self.stack.base_url,
+                harness="codex",
+                model=_MODEL,
+                metadata=metadata,
+                tool_groups=TOOL_GROUPS,
+            )["session_id"]
+        )
 
 
 @pytest.fixture(scope="module")
@@ -259,6 +337,11 @@ def _carded_for(run: ToolRun, tool: str) -> bool:
     return any(tool in card for card in run.cards)
 
 
+def _codex_unprompted_calls(fixtures: SessionFixtures, marker: str) -> Calls:
+    """Codex approves MCP tools by name only, so memory_write keeps its card there."""
+    return tuple(call for call in unprompted_calls(fixtures, marker) if call[0] != "memory_write")
+
+
 # The approvals ship in the runner, and the reminder's exemption in the server.
 @pytest.mark.min_server_version("0.26.0")
 @pytest.mark.min_runner_version("0.26.0")
@@ -272,7 +355,20 @@ def test_family_tools_run_without_an_approval(
     assert run.extra["auto_reviews"] == 0, f"{mode}: Codex's reviewer was asked\n{run.report()}"
 
 
-def test_a_tool_outside_the_families_still_raises_a_card(
+# The approvals ship in the runner, and the guards in the server.
+@pytest.mark.min_server_version("0.26.0")
+@pytest.mark.min_runner_version("0.26.0")
+@pytest.mark.parametrize("mode", list(_MODES))
+def test_newly_unprompted_tools_run_without_an_approval(
+    stacks: Callable[[str], _CodexStack], mode: str
+) -> None:
+    run = stacks("plain").run(mode, _codex_unprompted_calls)
+    print(run.report())
+    assert_unprompted_ran(run, mode)
+    assert run.extra["auto_reviews"] == 0, f"{mode}: Codex's reviewer was asked\n{run.report()}"
+
+
+def test_a_tool_left_prompting_still_raises_a_card(
     stacks: Callable[[str], _CodexStack],
 ) -> None:
     run = stacks("plain").run("ask-for-approval", (_NEIGHBOUR_CALL,))
@@ -281,16 +377,56 @@ def test_a_tool_outside_the_families_still_raises_a_card(
     assert all(result is None for result in run.results.values()), run.report()
 
 
+def test_calls_that_reach_past_the_session_still_prompt(
+    stacks: Callable[[str], _CodexStack],
+) -> None:
+    """Deleting another session's reminder and archiving another session wait for a person."""
+    run = stacks("plain").run("ask-for-approval", reaching_calls, approve=True)
+    report = run.report()
+    print(report)
+    assert run.extra["prompted"] == [
+        name for name, _ in reaching_calls(run.extra["fixtures"], "")
+    ], report
+    untouched = {
+        "comment_addressed": False,
+        "trigger_mutes_other": False,
+        "other_reminder_kept": True,
+        "other_archived": False,
+    }
+    assert run.extra["while_prompted"] == [
+        untouched,
+        {**untouched, "other_reminder_kept": False},
+    ], report
+    approved: ToolRun = run.extra["approved"]
+    assert all(result is not None for result in approved.results.values()), approved.report()
+    assert run.extra["state"] == {
+        **untouched,
+        "other_reminder_kept": False,
+        "other_archived": True,
+    }, approved.report()
+
+
 @pytest.mark.parametrize("source", ["launch-args", "user-config", "managed-config"])
 def test_an_explicit_prompt_still_raises_a_card(
     stacks: Callable[[str], _CodexStack], source: str
 ) -> None:
-    asked = next(call for call in FAMILY_CALLS if call[0] == _ASKED)
+    """Each tool set to ``prompt`` raises its card, and accepting it runs the tool."""
     profile = "plain" if source == "launch-args" else source
     extra = tuple(_ASK_OVERRIDE) if source == "launch-args" else ()
-    run = stacks(profile).run("ask-for-approval", (asked,), extra_launch_args=extra)
+    run = stacks(profile).run(
+        "ask-for-approval", _ASKED_CALLS, extra_launch_args=extra, approve=True
+    )
     report = run.report()
     print(report)
-    assert _carded_for(run, _ASKED), f"the explicit prompt raised no card\n{report}"
+    assert run.extra["prompted"] == [name for name, _ in _ASKED_CALLS], report
     assert all(result is None for result in run.results.values()), report
     assert NOTE_BODY not in run.journal, f"the asked note was written\n{report}"
+    approved: ToolRun = run.extra["approved"]
+    expected = ('"id": "', '"sessions": [', "Run a workflow")
+    for (name, _), result, field_text in zip(
+        _ASKED_CALLS, approved.results.values(), expected, strict=True
+    ):
+        assert result is not None, (name, approved.report())
+        # Codex nests the tool's JSON in its own, so compare with the quotes unescaped.
+        assert field_text in result.replace('\\"', '"'), (name, field_text, result)
+    assert NOTE_BODY in approved.journal, approved.report()

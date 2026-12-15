@@ -86,6 +86,7 @@ from omnigent.runner.journal_tools import (
     server_session_triggers_enabled,
     server_workflows_enabled,
 )
+from omnigent.runner.session_instructions import latest_session_skills
 from omnigent.runner.session_requests import remember_session_host
 from omnigent.runner.space_tools import SPACE_TOOL_NAMES, execute_space_tool
 from omnigent.runtime.mcp_tool_result import encode_mcp_image_result, native_image_payload
@@ -163,6 +164,7 @@ from omnigent.tools.builtins.ui import OpenFileRequest, UiOpenFileTool
 from omnigent.tools.builtins.update_comment import UpdateCommentTool
 from omnigent.tools.builtins.upload_file import (
     _OPEN_BENEATH_SUPPORTED,
+    FACTORY_IMAGE_UPLOAD_TOOL,
     UploadFileTool,
     safe_open,
     safe_resolve,
@@ -334,7 +336,14 @@ _OS_ENV_TOOLS = frozenset(tool_cls.name() for tool_cls in OS_ENV_TOOL_TYPES)
 _REST_TOOLS: frozenset[str] = frozenset()
 
 # Priority 5c: File tools — runner calls the server's session file APIs.
-_FILE_TOOLS = frozenset({UploadFileTool.name(), ListFilesTool.name(), DownloadFileTool.name()})
+_FILE_TOOLS = frozenset(
+    {
+        UploadFileTool.name(),
+        ListFilesTool.name(),
+        DownloadFileTool.name(),
+        FACTORY_IMAGE_UPLOAD_TOOL,
+    }
+)
 
 # Priority 5d: Terminal tools — runner-local TerminalRegistry.
 _TERMINAL_TOOLS = frozenset(
@@ -6064,6 +6073,10 @@ async def _execute_reminder_set(
     )
 
 
+# A listed prompt is cut to this; listing one task by id returns its whole prompt.
+_SCHEDULED_TASK_PROMPT_PREVIEW_CHARS = 300
+
+
 async def _execute_scheduled_task_tool(
     tool_name: str,
     arguments: str,
@@ -6154,7 +6167,17 @@ async def _execute_scheduled_task_tool(
                         "projects; retry without project_name or project_id"
                     }
                 )
-        if tool_name == "sys_scheduled_task_list":
+        if tool_name == "sys_scheduled_task_list" and args.get("scheduled_task_id") is not None:
+            task_url = _scheduled_task_url(args["scheduled_task_id"])
+            if task_url is None:
+                return json.dumps(
+                    {
+                        "error": f"{tool_name}: scheduled_task_id must be an id "
+                        "from sys_scheduled_task_list"
+                    }
+                )
+            resp = await server_client.get(task_url, timeout=30.0)
+        elif tool_name == "sys_scheduled_task_list":
             # Includes reminders, which the list leaves out by default, so an agent
             # can find one to cancel.
             resp = await server_client.get(
@@ -6295,7 +6318,25 @@ async def _execute_scheduled_task_tool(
         return json.dumps(
             {"error": f"server returned {resp.status_code}", "details": resp.text[:1000]}
         )
+    if tool_name == "sys_scheduled_task_list" and args.get("scheduled_task_id") is None:
+        return json.dumps(_with_prompt_previews(resp.json()))
     return json.dumps(resp.json())
+
+
+def _with_prompt_previews(listing: object) -> object:
+    """Replace each listed task's prompt with a bounded preview and whether it was cut."""
+    if not isinstance(listing, dict) or not isinstance(listing.get("scheduled_tasks"), list):
+        return listing
+    tasks: list[object] = []
+    for task in listing["scheduled_tasks"]:
+        if isinstance(task, dict) and isinstance(task.get("prompt"), str):
+            prompt = task["prompt"]
+            summary = {key: value for key, value in task.items() if key != "prompt"}
+            summary["prompt_preview"] = prompt[:_SCHEDULED_TASK_PROMPT_PREVIEW_CHARS]
+            summary["prompt_truncated"] = len(prompt) > _SCHEDULED_TASK_PROMPT_PREVIEW_CHARS
+            task = summary
+        tasks.append(task)
+    return {**listing, "scheduled_tasks": tasks}
 
 
 # Item fields sys_user_inbox_list returns; the full body stays in the Inbox.
@@ -8914,6 +8955,10 @@ async def execute_tool(
     if error is not None:
         return json.dumps({"error": error})
     assert args is not None
+    if tool_name == FACTORY_IMAGE_UPLOAD_TOOL:
+        if not all(args.get(key) for key in ("factory_project_id", "factory_ticket_id")):
+            return "Error: factory_project_id and factory_ticket_id must be provided together"
+        tool_name = UploadFileTool.name()
     # MCP dispatch resolves the target against the spec inside the MCP
     # manager; every other branch is gated on the spec's granted surface.
     if mcp_manager is None:
@@ -9164,6 +9209,9 @@ async def execute_tool(
                 runner_workspace=runner_workspace,
                 workflows_enabled=await server_workflows_enabled(server_client),
                 session_triggers_enabled=await server_session_triggers_enabled(server_client),
+                session_skills=(
+                    latest_session_skills(conversation_id) if conversation_id else frozenset()
+                ),
             )
         elif tool_name in _COMMENT_TOOLS:
             output = await _execute_comment_tool(
@@ -10122,6 +10170,26 @@ async def _execute_file_tool(
     files_path = f"{_session_url(conversation_id)}/resources/files"
 
     if tool_name == UploadFileTool.name():
+        from omnigent.mcp_selection import FACTORY_MCP_SERVICE
+        from omnigent.runtime.content_resolver import MAX_IMAGE_UPLOAD_BYTES
+
+        factory_upload = any(key in args for key in ("factory_project_id", "factory_ticket_id"))
+        if not factory_upload and agent_spec is not None and not agent_spec.tool_groups.files:
+            return "Error: A Factory destination is required; session uploads are disabled"
+        if factory_upload:
+            if not all(args.get(key) for key in ("factory_project_id", "factory_ticket_id")):
+                return "Error: factory_project_id and factory_ticket_id must be provided together"
+            if agent_spec is None or not any(
+                server.name == FACTORY_MCP_SERVICE and server.transport == "registry"
+                for server in agent_spec.mcp_servers
+            ):
+                return "Error: Factory ticket images require this session's Factory tool selection"
+            try:
+                project = _route_identifier(args["factory_project_id"], "Project")
+                ticket = _route_identifier(args["factory_ticket_id"], "Ticket")
+            except ValueError as exc:
+                return f"Error: {exc}"
+            files_path = f"/v1/projects/{project}/tickets/{ticket}/attachments/images/v1"
         path = args.get("path")
         if not isinstance(path, str) or not path:
             return "Error: sys_files_upload failed: empty path"
@@ -10143,15 +10211,38 @@ async def _execute_file_tool(
         filename = resolved.name
         try:
             with safe_open(resolved, workspace) as f:
-                content = f.read()
+                content = f.read(MAX_IMAGE_UPLOAD_BYTES + 1) if factory_upload else f.read()
+            if factory_upload and len(content) > MAX_IMAGE_UPLOAD_BYTES:
+                return (
+                    f"Error: Image exceeds the {MAX_IMAGE_UPLOAD_BYTES // (1024 * 1024)} MB limit"
+                )
             resp = await server_client.post(
                 files_path,
                 files={"file": (filename, content)},
+                data={"image_only": "true"} if factory_upload else None,
+                headers={ORCHESTRATION_SOURCE_HEADER: conversation_id} if factory_upload else None,
                 timeout=60.0,
             )
             if resp.status_code in (200, 201):
                 data = resp.json()
+                if factory_upload:
+                    label = re.sub(r"[\\\[\]\r\n]", " ", data["filename"])
+                    label = re.sub(r"([`*_<>~|#&])", r"\\\1", label).strip() or "Attachment"
+                    return json.dumps(
+                        {
+                            "file_id": data["id"],
+                            "url": data["url"],
+                            "markdown": f"![{label}]({data['url']})",
+                        }
+                    )
                 return json.dumps({"file_id": data.get("id"), "filename": filename})
+            if factory_upload:
+                if resp.status_code == 404:
+                    return (
+                        "Error: Server does not support agent image uploads, "
+                        "or the Factory ticket is unavailable (404)"
+                    )
+                return f"Error: Factory image upload returned {resp.status_code}: {resp.text}"
             return f"Error: upload returned {resp.status_code}"
         except Exception as exc:  # noqa: BLE001
             return f"Error: sys_files_upload failed: {exc}"
@@ -11642,6 +11733,7 @@ def _execute_skill_tool(
     runner_workspace: Path | None,
     workflows_enabled: bool = False,
     session_triggers_enabled: bool = False,
+    session_skills: frozenset[str] = frozenset(),
 ) -> str:
     """
     Runner-local handler for ``load_skill`` and ``read_skill_file``.
@@ -11657,6 +11749,8 @@ def _execute_skill_tool(
         host-scope skill discovery.
     :param workflows_enabled: Whether the server enables workflow skills; the
         others, such as ``space``, follow the spec's tool groups.
+    :param session_skills: The skills the server offers this session, such as
+        ``setup-project`` for a Factory project's Lead.
     :returns: Tool output string.
     """
     from omnigent.spec.skill_sources import framework_skills
@@ -11683,6 +11777,7 @@ def _execute_skill_tool(
                 agent_spec,
                 workflows_enabled=workflows_enabled,
                 session_triggers_enabled=session_triggers_enabled,
+                session_skills=session_skills,
             )
             if isinstance(agent_spec, AgentSpec)
             else []
