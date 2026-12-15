@@ -64,7 +64,10 @@ export function useOutputFilePathMenu() {
         event.clientY <= rect.bottom,
     );
     if (!onText) return;
-    const container = event.target.closest("pre, p, li, td, dd") ?? event.target;
+    // Code panels render lines as block spans without newline text between them.
+    const container =
+      event.target.closest("[data-code-highlighted] pre > code > span, pre, p, li, td, dd") ??
+      event.target;
     const range = document.createRange();
     range.selectNodeContents(container);
     range.setEnd(node, offset);

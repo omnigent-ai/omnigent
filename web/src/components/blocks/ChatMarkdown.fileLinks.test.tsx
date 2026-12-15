@@ -31,6 +31,7 @@ import { FilePathAwareMessageResponse } from "./ChatMarkdown";
 import { ToolCard } from "./ToolCard";
 import { CODE_EDITORS } from "@/lib/editorLinks";
 import type * as EditorLinksModule from "@/lib/editorLinks";
+import { TooltipProvider } from "@/components/ui/tooltip";
 
 const { launchEditorLinkMock, editorHost } = vi.hoisted(() => ({
   launchEditorLinkMock: vi.fn(),
@@ -1266,6 +1267,47 @@ describe("file path menus across chat output", () => {
     ] as unknown as DOMRectList);
   });
 
+  it.each(["src/first.ts", "src/second.ts"])(
+    "targets only %s in multiline rendered tool output",
+    async (path) => {
+      renderMarkdown("", [], FILE_VIEWER_WITH_SESSION, "loading", {
+        content: (
+          <TooltipProvider>
+            <ToolCard
+              name="lookup"
+              arguments={{}}
+              output={"src/first.ts\nsrc/second.ts"}
+              state="output-available"
+            />
+          </TooltipProvider>
+        ),
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Lookup" }));
+      await screen.findByText(path);
+      Object.defineProperty(document, "caretPositionFromPoint", {
+        configurable: true,
+        value: () => ({ offsetNode: screen.getByText(path).firstChild!, offset: 5 }),
+      });
+      try {
+        fireEvent.contextMenu(screen.getByText(path), { clientX: 30, clientY: 40 });
+        fireEvent.click(await screen.findByRole("menuitem", { name: "Copy path" }));
+        await waitFor(() => expect(copyTextMock).toHaveBeenCalledWith(`${WORKSPACE}/${path}`));
+        fireEvent.contextMenu(screen.getByText(path), { clientX: 30, clientY: 40 });
+        fireEvent.click(await screen.findByRole("menuitem", { name: "Open file" }));
+        expect(openFile).toHaveBeenCalledWith(path);
+        fireEvent.contextMenu(screen.getByText(path), { clientX: 30, clientY: 40 });
+        fireEvent.click(await screen.findByRole("menuitem", { name: "Copy link to file" }));
+        await waitFor(() =>
+          expect(copyTextMock).toHaveBeenCalledWith(
+            `${window.location.origin}/c/conv_1?file=${encodeURIComponent(path)}`,
+          ),
+        );
+      } finally {
+        Reflect.deleteProperty(document, "caretPositionFromPoint");
+      }
+    },
+  );
+
   it.each(["markdown", "inline"])(
     "offers the markdown file actions on a %s reference without the sidebar",
     async (surface) => {
@@ -1411,10 +1453,13 @@ describe("file path menus across chat output", () => {
     expect(openFile).not.toHaveBeenCalled();
   });
 
-  it.each(["chat", "tool result", "raw tool result"])(
+  it.each(["chat", "tool result", "raw tool result", "diagnostic output"])(
     "copies the path under the pointer in %s",
     async (surface) => {
-      const text = "Created docs/notes.md:12 successfully";
+      const text =
+        surface === "diagnostic output"
+          ? "docs/notes.md:12:4:error"
+          : "Created docs/notes.md:12 successfully";
       renderMarkdown(
         surface === "chat" ? text : "",
         ["docs/notes.md"],
@@ -1454,7 +1499,10 @@ describe("file path menus across chat output", () => {
         );
         fireEvent.contextMenu(output, { clientX: 30, clientY: 40 });
         fireEvent.click(await screen.findByRole("menuitem", { name: "Open file" }));
-        expect(openFile).toHaveBeenCalledWith("docs/notes.md", { line: 12 });
+        expect(openFile).toHaveBeenCalledWith("docs/notes.md", {
+          line: 12,
+          ...(surface === "diagnostic output" ? { column: 4 } : {}),
+        });
         fireEvent.contextMenu(output, { clientX: 30, clientY: 40 });
         fireEvent.click(await screen.findByRole("menuitem", { name: "Copy link to file" }));
         await waitFor(() =>

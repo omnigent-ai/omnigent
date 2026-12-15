@@ -36,4 +36,31 @@ describe("outputFilePathAtOffset", () => {
     const text = 'Created "/tmp/Design Notes.md"';
     expect(outputFilePathAtOffset(text, text.indexOf("Notes"))).toBe("/tmp/Design Notes.md");
   });
+
+  it.each([
+    ["src/main.ts:12:matched", "src/main.ts:12"],
+    ["src/main.ts:12:4:error", "src/main.ts:12:4"],
+    ["src/main.ts:12:matched:4", "src/main.ts:12"],
+    ["src/main.ts:12:123matches", "src/main.ts:12"],
+    ["src/main.ts:12:4:123", "src/main.ts:12:4"],
+    ["src/main.ts:12-18:matched", "src/main.ts:12-18"],
+  ])("keeps diagnostic text out of %s", (text, citation) => {
+    expect(outputFilePathAtOffset(text, text.indexOf("main"))).toBe(citation);
+    expect(outputFilePathAtOffset(text, citation.length)).toBe(citation);
+  });
+
+  it("leaves diagnostic match text under the pointer alone", () => {
+    const text = "src/main.ts:12:matched";
+    expect(outputFilePathAtOffset(text, text.indexOf("matched") + 1)).toBeNull();
+  });
+
+  it.each(["src/main.ts:12:4", "src/main.ts:12", "src/main.ts:12-18", "src/name:part.ts"])(
+    "preserves the existing path or citation %s",
+    (text) => expect(outputFilePathAtOffset(text, 4)).toBe(text),
+  );
+
+  it("preserves a quoted filename containing numeric colon fields", () => {
+    const text = 'Read "src/report:2024:final.ts"';
+    expect(outputFilePathAtOffset(text, text.indexOf("final"))).toBe("src/report:2024:final.ts");
+  });
 });

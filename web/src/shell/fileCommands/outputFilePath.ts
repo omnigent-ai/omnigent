@@ -19,7 +19,16 @@ export function outputFilePathAtOffset(text: string, offset: number): string | n
   let end = offset;
   while (start > 0 && !boundary.test(text[start - 1])) start--;
   while (end < text.length && !boundary.test(text[end])) end++;
-  const candidate = text.slice(start, end).replace(/[.:]+$/, "");
+  let candidate = text.slice(start, end).replace(/[.:]+$/, "");
+  const diagnostic = candidate.match(/^(.+?:\d+(?::\d+|-\d+)?):(.+)$/);
+  if (diagnostic) {
+    const prefix = diagnostic[1];
+    const positionSuffix = prefix.slice(splitWorkspaceFileCitation(prefix).path.length);
+    // The final numeric field of a line/column citation stays part of the target.
+    const hasTerminalColumn = /^:\d+$/.test(positionSuffix) && /^\d+$/.test(diagnostic[2]);
+    if (!hasTerminalColumn) candidate = prefix;
+  }
+  if (offset > start + candidate.length) return null;
   return isOutputFilePath(candidate) ? candidate : null;
 }
 
