@@ -866,6 +866,15 @@ _SELECT_METADATA_ROWS = select(*_row_columns(SqlConversationMetadata)).where(
     _CONVERSATION_METADATA.c.workspace_id == bindparam("workspace_id"),
     _CONVERSATION_METADATA.c.id.in_(bindparam("conversation_ids", expanding=True)),
 )
+# Policy and Plan writers share one state blob; unrelated metadata stays deferred.
+_SELECT_SESSION_STATE_ROW = (
+    select(SqlConversationMetadata)
+    .options(load_only(SqlConversationMetadata.session_state))
+    .where(
+        SqlConversationMetadata.workspace_id == bindparam("workspace_id"),
+        SqlConversationMetadata.id == bindparam("conversation_id"),
+    )
+)
 _SELECT_LABELS = select(_CONVERSATION_LABELS.c.key, _CONVERSATION_LABELS.c.value).where(
     _CONVERSATION_LABELS.c.workspace_id == bindparam("workspace_id"),
     _CONVERSATION_LABELS.c.conversation_id == bindparam("conversation_id"),
@@ -2603,13 +2612,12 @@ class SqlAlchemyConversationStore(ConversationStore):
         """
 
         def write(session: Session) -> None:
-            q = select(SqlConversationMetadata).where(
-                SqlConversationMetadata.workspace_id == current_workspace_id(),
-                SqlConversationMetadata.id == conversation_id,
-            )
+            q = _SELECT_SESSION_STATE_ROW
             if self._meta_supports_for_update:
                 q = q.with_for_update()
-            meta = session.scalars(q).first()
+            meta = session.scalars(
+                q, {"workspace_id": current_workspace_id(), "conversation_id": conversation_id}
+            ).first()
             if meta is not None:
                 _, todos = _decode_session_state(meta.session_state)
                 meta.session_state = _encode_session_state(state, todos)
@@ -2676,13 +2684,12 @@ class SqlAlchemyConversationStore(ConversationStore):
         validated = validate_session_todos(todos)
 
         def write(session: Session) -> SessionTodosUpdate | None:
-            q = select(SqlConversationMetadata).where(
-                SqlConversationMetadata.workspace_id == current_workspace_id(),
-                SqlConversationMetadata.id == conversation_id,
-            )
+            q = _SELECT_SESSION_STATE_ROW
             if self._meta_supports_for_update:
                 q = q.with_for_update()
-            meta = session.scalars(q).first()
+            meta = session.scalars(
+                q, {"workspace_id": current_workspace_id(), "conversation_id": conversation_id}
+            ).first()
             if meta is None:
                 return None
             state, previous = _decode_session_state(meta.session_state)
