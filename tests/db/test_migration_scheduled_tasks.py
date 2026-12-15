@@ -67,6 +67,8 @@ _RUN_SETTINGS_REVISION = "130b0e8d0e13"
 _TIMER_KIND_MIGRATION = "omnigent.db.migrations.versions.bf30d7cbda61_allow_scheduled_task_timers"
 _WORKFLOW_ID_REVISION = "47d3e8fc3e25"
 _NOTIFICATIONS_REVISION = "8e1a06fad781"
+_OWNER_TEAM_PREVIOUS = "oe1a2b3c4d5f"
+_OWNER_TEAM_REVISION = "0bd57760efae"
 _SCHEMA_PATHS = [
     "migration",
     "metadata",
@@ -124,6 +126,7 @@ def test_scheduled_tasks_columns(db_engine: Engine) -> None:
     assert columns["mcp_services"]["nullable"] is True
     assert columns["kind"]["nullable"] is False
     assert columns["smart_routing"]["nullable"] is True
+    assert columns["owner_team"]["nullable"] is True
     assert columns["notifications"]["nullable"] is False
     for name in ("max_retries", "overlap_mode"):
         assert columns[name]["nullable"] is False
@@ -164,6 +167,7 @@ def test_scheduled_tasks_columns(db_engine: Engine) -> None:
         "notifications",
         "max_retries",
         "overlap_mode",
+        "owner_team",
     }
 
 
@@ -1793,3 +1797,54 @@ def test_notifications_migration_keeps_existing_tasks_notifying_and_round_trips(
     _migrate_on_one_connection(engine, _NOTIFICATIONS_REVISION)
     with engine.begin() as conn:
         assert conn.execute(sa.select(tasks.c.notifications)).scalars().all() == [True] * 3
+
+
+@pytest.mark.parametrize("dispatch_migration_engine", [_OWNER_TEAM_PREVIOUS], indirect=True)
+def test_owner_team_migration_leaves_existing_tasks_unowned_and_round_trips(
+    dispatch_migration_engine: Engine,
+) -> None:
+    engine = dispatch_migration_engine
+    values = {
+        "name": "nightly",
+        "prompt": b"p",
+        "rrule": "FREQ=DAILY;BYHOUR=9",
+        "agent_id": b"g" * 16,
+        "timezone": "UTC",
+        "created_at": 1,
+    }
+    before = sa.Table("scheduled_tasks", sa.MetaData(), autoload_with=engine)
+    with engine.begin() as conn:
+        conn.execute(before.insert().values(id=b"a" * 16, **values))
+    _migrate_on_one_connection(engine, _OWNER_TEAM_REVISION)
+    tasks = sa.Table("scheduled_tasks", sa.MetaData(), autoload_with=engine)
+    with engine.begin() as conn:
+        # A task saved before the migration, and one written without the column, have no team.
+        conn.execute(tasks.insert().values(id=b"b" * 16, **values))
+        conn.execute(tasks.insert().values(id=b"c" * 16, owner_team="platform", **values))
+        teams = dict(conn.execute(sa.select(tasks.c.id, tasks.c.owner_team)).tuples().all())
+    assert teams == {b"a" * 16: None, b"b" * 16: None, b"c" * 16: "platform"}
+    _migrate_on_one_connection(engine, _OWNER_TEAM_PREVIOUS, downgrade=True)
+    columns = {c["name"] for c in sa.inspect(engine).get_columns("scheduled_tasks")}
+    assert "owner_team" not in columns
+    with engine.begin() as conn:
+        assert conn.execute(sa.select(sa.func.count()).select_from(before)).scalar_one() == 3
+    _migrate_on_one_connection(engine, _OWNER_TEAM_REVISION)
+    with engine.begin() as conn:
+        assert conn.execute(sa.select(tasks.c.owner_team)).scalars().all() == [None] * 3
+
+
+@pytest.mark.parametrize("dispatch_migration_engine", [_OWNER_TEAM_PREVIOUS], indirect=True)
+def test_owner_team_migration_skips_a_column_that_already_exists(
+    dispatch_migration_engine: Engine,
+) -> None:
+    engine = dispatch_migration_engine
+    _migrate_on_one_connection(engine, _OWNER_TEAM_REVISION)
+    # DDL can commit before the revision stamp: the column exists, the stamp didn't move.
+    config = _build_alembic_config(engine.url.render_as_string(hide_password=False))
+    with engine.connect() as connection:
+        config.attributes["connection"] = connection
+        command.stamp(config, _OWNER_TEAM_PREVIOUS)
+        connection.commit()
+    _migrate_on_one_connection(engine, _OWNER_TEAM_REVISION)
+    columns = [c["name"] for c in sa.inspect(engine).get_columns("scheduled_tasks")]
+    assert columns.count("owner_team") == 1
