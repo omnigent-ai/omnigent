@@ -20,6 +20,8 @@ import {
   useChildSessions,
 } from "@/hooks/useChildSessions";
 import { useSession } from "@/hooks/useSession";
+import type * as UseSessionDescendantsModule from "@/hooks/useSessionDescendants";
+import { useSubAgentParents } from "@/hooks/useSessionDescendants";
 import { setOmnigentHostConfig } from "@/lib/host";
 import { writeOpenSubagentsInPanel } from "@/lib/subagentPanelPreferences";
 import type * as UseAgentCostsModule from "@/hooks/useAgentCosts";
@@ -32,6 +34,18 @@ vi.mock("@/hooks/useChildSessions", async (importOriginal) => ({
   // hook itself is replaced.
   ...(await importOriginal<typeof UseChildSessionsModule>()),
   useChildSessions: vi.fn(),
+}));
+
+// The tree listing's "rows with sub-agents"; tests set what it returns.
+vi.mock("@/hooks/useSessionDescendants", async (importOriginal) => ({
+  ...(await importOriginal<typeof UseSessionDescendantsModule>()),
+  useSubAgentParents: vi.fn(),
+}));
+
+// Whether a row has come near the viewport; tests set what it returns.
+const nearViewport = vi.hoisted(() => ({ current: false }));
+vi.mock("@/lib/pullRequestReferences/nearViewport", () => ({
+  useHasBeenNearViewport: () => nearViewport.current,
 }));
 
 // The panel reads costs through this hook; tests set what it returns.
@@ -67,6 +81,7 @@ vi.mock("@/components/icons/PiIcon", () => ({
 }));
 // Brand icon modules are stubbed below; generic sub-agents use Lucide's bot.
 const useChildSessionsMock = vi.mocked(useChildSessions);
+const useSubAgentParentsMock = vi.mocked(useSubAgentParents);
 const useSessionMock = vi.mocked(useSession);
 
 interface RenderOptions {
@@ -153,6 +168,9 @@ const ICON_CASES: [string | null, ReturnType<typeof iconForAgentType>][] = [
 beforeEach(() => {
   agentCosts.current = undefined;
   useChildSessionsMock.mockReset();
+  useSubAgentParentsMock.mockReset();
+  useSubAgentParentsMock.mockReturnValue({ ids: new Set(), incomplete: false });
+  nearViewport.current = false;
   useSessionMock.mockReset();
   // Default: parent's status is idle. Tests override per-case.
   useSessionMock.mockReturnValue({
@@ -804,6 +822,36 @@ describe("SubagentsPanel", () => {
     expect(useChildSessionsMock).not.toHaveBeenCalledWith("conv_root", expect.any(Number));
   });
 
+  it("requests a row's sub-agents only when the tree listing shows it has some", () => {
+    // WHY: a request per row made opening a parent of thousands of sub-agents
+    // send thousands of requests, nearly all for rows with none.
+    useSubAgentParentsMock.mockReturnValue({ ids: new Set(["c2"]), incomplete: false });
+    mockChildTree({ conv_root: [childInfo({ id: "c1" }), childInfo({ id: "c2" })] });
+    // On screen, but the listing is complete: c1 is known to have none.
+    nearViewport.current = true;
+
+    renderPanel({ rootSessionId: "conv_root" });
+
+    expect(useSubAgentParentsMock).toHaveBeenCalledWith("conv_root");
+    expect(useChildSessionsMock).toHaveBeenCalledWith("c1", undefined, { fetchWhenEmpty: false });
+    expect(useChildSessionsMock).toHaveBeenCalledWith("c2", undefined, { fetchWhenEmpty: true });
+  });
+
+  it.each([false, true])(
+    "asks a row the tree listing left out only once it nears the viewport (near: %s)",
+    (near) => {
+      // WHY: a tree too large for one listing must not fall back to a request
+      // per row, nor hide the sub-agents of the rows a person scrolls to.
+      useSubAgentParentsMock.mockReturnValue({ ids: new Set(), incomplete: true });
+      mockChildTree({ conv_root: [childInfo({ id: "c1" })] });
+      nearViewport.current = near;
+
+      renderPanel({ rootSessionId: "conv_root" });
+
+      expect(useChildSessionsMock).toHaveBeenCalledWith("c1", undefined, { fetchWhenEmpty: near });
+    },
+  );
+
   it("polls every child list at a host-supplied interval", async () => {
     // A host value is the only way the tree polls, so its next poll shows a
     // grandchild whose push was missed.
@@ -811,6 +859,10 @@ describe("SubagentsPanel", () => {
     setOmnigentHostConfig({ pollIntervals: { childSessions: 30 } });
     const actual = await vi.importActual<typeof UseChildSessionsModule>("@/hooks/useChildSessions");
     useChildSessionsMock.mockImplementation(actual.useChildSessions);
+    const tree = await vi.importActual<typeof UseSessionDescendantsModule>(
+      "@/hooks/useSessionDescendants",
+    );
+    useSubAgentParentsMock.mockImplementation(tree.useSubAgentParents);
     const client = new QueryClient();
     client.setQueryData(childSessionsQueryKey("conv_root"), [childInfo({ id: "c1" })]);
     client.setQueryData(childSessionsQueryKey("c1"), []);
@@ -1592,8 +1644,8 @@ describe("SubagentsPanel", () => {
     ).toEqual(["c1", "c2", "c3"]);
     // The depth-3 row's child query is disabled (null id) instead of
     // fetching c3's children.
-    expect(useChildSessionsMock).toHaveBeenCalledWith(null);
-    expect(useChildSessionsMock).not.toHaveBeenCalledWith("c3");
+    expect(useChildSessionsMock).toHaveBeenCalledWith(null, undefined, expect.anything());
+    expect(useChildSessionsMock).not.toHaveBeenCalledWith("c3", undefined, expect.anything());
   });
 
   it("shows the router's model on a routed sub-agent row, and nothing when unrouted", () => {

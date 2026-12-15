@@ -96,7 +96,11 @@ function renderGraph(opener: (id: string) => boolean, initialEntry = "/c/conv_ro
   render(
     <MemoryRouter initialEntries={[initialEntry]}>
       <SubagentPanelOpenerContext.Provider value={opener}>
-        <SubagentsGraphView conversationId="conv_root" rootSessionId="conv_root" />
+        <SubagentsGraphView
+          conversationId="conv_root"
+          rootSessionId="conv_root"
+          subAgentParents={{ ids: new Set(), incomplete: false }}
+        />
       </SubagentPanelOpenerContext.Provider>
       <CurrentPath />
     </MemoryRouter>,
@@ -147,7 +151,12 @@ describe("SubagentsGraphView node clicks", () => {
   it("shows each node's cost, marking estimates, and drops one that becomes unknown", () => {
     const graph = (costs: AgentCosts) => (
       <MemoryRouter initialEntries={["/c/conv_root"]}>
-        <SubagentsGraphView conversationId="conv_root" rootSessionId="conv_root" costs={costs} />
+        <SubagentsGraphView
+          conversationId="conv_root"
+          rootSessionId="conv_root"
+          subAgentParents={{ ids: new Set(), incomplete: false }}
+          costs={costs}
+        />
       </MemoryRouter>
     );
     const costOf = (id: string) =>
@@ -169,8 +178,8 @@ describe("SubagentsGraphView node clicks", () => {
   });
 
   it("polls each descendant list at a host-supplied interval", async () => {
-    // The graph replaces the list rows, so its own lists must poll, or a
-    // grandchild whose push was missed never appears.
+    // The graph replaces the list rows, so the lists of nodes with sub-agents
+    // must poll, or a grandchild whose push was missed never appears.
     vi.useFakeTimers({ shouldAdvanceTime: true });
     setOmnigentHostConfig({ pollIntervals: { childSessions: 30 } });
     childSessions.real = true;
@@ -189,7 +198,11 @@ describe("SubagentsGraphView node clicks", () => {
       render(
         <QueryClientProvider client={client}>
           <MemoryRouter>
-            <SubagentsGraphView conversationId="conv_root" rootSessionId="conv_root" />
+            <SubagentsGraphView
+              conversationId="conv_root"
+              rootSessionId="conv_root"
+              subAgentParents={{ ids: new Set(["c1"]), incomplete: false }}
+            />
           </MemoryRouter>
         </QueryClientProvider>,
       );

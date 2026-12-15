@@ -1,11 +1,12 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { renderHook, waitFor } from "@testing-library/react";
+import { act, renderHook, waitFor } from "@testing-library/react";
 import type { PropsWithChildren } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { authenticatedFetch } from "@/lib/identity";
 import {
   childSessionInfoFromWire,
+  refreshChildSessions,
   useChildSessions,
   useDescendantSession,
   type ChildSessionWire,
@@ -119,6 +120,38 @@ describe("useChildSessions", () => {
     await waitFor(() => expect(result.current.children).toHaveLength(2));
     expect(result.current.children.map((c) => c.id)).toEqual(["conv_new", "conv_old"]);
     expect(authenticatedFetch).toHaveBeenCalledTimes(4);
+  });
+});
+
+describe("a child list held for a tree row without sub-agents", () => {
+  it("is not requested until its first sub-agent is pushed, then stays live", async () => {
+    // WHY: a tree view asking every row for its children sent one request per
+    // row; a row without sub-agents now waits for the push that names one.
+    vi.mocked(authenticatedFetch).mockImplementation(
+      async () => new Response(JSON.stringify({ data: [{ id: "conv_child", busy: false }] })),
+    );
+    const client = new QueryClient();
+    const { result } = renderHook(
+      () => useChildSessions("conv_parent", undefined, { fetchWhenEmpty: false }),
+      {
+        wrapper: ({ children }: PropsWithChildren) => (
+          <QueryClientProvider client={client}>{children}</QueryClientProvider>
+        ),
+      },
+    );
+    // A push for a list no row holds marks it stale without requesting it.
+    act(() => refreshChildSessions(client, "conv_elsewhere"));
+    await act(async () => {});
+    expect(result.current.children).toEqual([]);
+    expect(authenticatedFetch).not.toHaveBeenCalled();
+
+    act(() => refreshChildSessions(client, "conv_parent"));
+    await waitFor(() => expect(result.current.children.map((c) => c.id)).toEqual(["conv_child"]));
+    expect(authenticatedFetch).toHaveBeenCalledTimes(1);
+
+    // With a row in it, the list refetches on a later push like any other.
+    act(() => refreshChildSessions(client, "conv_parent"));
+    await waitFor(() => expect(authenticatedFetch).toHaveBeenCalledTimes(2));
   });
 });
 

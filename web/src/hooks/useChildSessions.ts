@@ -20,8 +20,14 @@ export const MAX_TREE_DEPTH = 3;
  * no interval is passed and pushes alone apply.
  */
 export function treePollArgs(): [] | [number] {
+  const pollMs = treePollMs();
+  return pollMs === undefined ? [] : [pollMs];
+}
+
+/** {@link treePollArgs} as one value, for a call that passes further arguments. */
+export function treePollMs(): number | undefined {
   const seconds = getOmnigentPollIntervals()?.childSessions;
-  return seconds && seconds > 0 ? [seconds * 1000] : [];
+  return seconds && seconds > 0 ? seconds * 1000 : undefined;
 }
 
 export interface ChildSessionError {
@@ -302,10 +308,15 @@ export async function fetchChildSessions(sessionId: string): Promise<ChildSessio
  *     tab is backgrounded). The execution-logs panel passes a value
  *     here so the dropdown updates when new sub-agents spawn;
  *     callers that just need a snapshot (the rail card) can omit it.
+ * :param options.fetchWhenEmpty: ``false`` holds the list without requesting
+ *     it while it has no rows, for a tree row whose tree listing shows no
+ *     sub-agents. The list turns live once it has rows; its first ones
+ *     arrive through ``refreshChildSessions``.
  */
 export function useChildSessions(
   conversationId: string | null,
   pollMs?: number | null,
+  { fetchWhenEmpty = true }: { fetchWhenEmpty?: boolean } = {},
 ): UseChildSessionsResult {
   const sessionId = isTempConvId(conversationId) ? null : conversationId;
   const { data, isLoading, error } = useQuery({
@@ -314,7 +325,8 @@ export function useChildSessions(
         ? ["conversation", null, "child_sessions"]
         : childSessionsQueryKey(sessionId),
     queryFn: () => fetchChildSessions(sessionId as string),
-    enabled: sessionId !== null,
+    enabled: (query) =>
+      sessionId !== null && (fetchWhenEmpty || (query.state.data?.length ?? 0) > 0),
     staleTime: 60_000,
     retry: false,
     refetchOnMount: false,
@@ -325,6 +337,28 @@ export function useChildSessions(
     isLoading,
     error: (error as Error | null) ?? null,
   };
+}
+
+/**
+ * Refetch a parent's child list after a spawn or a pushed change to one of its rows.
+ *
+ * A tree row with no sub-agents holds its list without requesting it (see
+ * ``useChildSessions``), so invalidation alone skips that row's first sub-agent:
+ * a list a mounted row holds is requested here.
+ *
+ * @param queryClient - The app QueryClient holding child-session caches.
+ * @param parentId - Session whose child list changed, e.g. ``"conv_parent"``.
+ */
+export function refreshChildSessions(queryClient: QueryClient, parentId: string): void {
+  const queryKey = childSessionsQueryKey(parentId);
+  void queryClient.invalidateQueries({ queryKey });
+  const list = queryClient.getQueryCache().find({ queryKey, exact: true });
+  if (list && !list.isActive() && list.getObserversCount() > 0) {
+    // A failed read leaves the row without sub-agents until the next push.
+    queryClient
+      .fetchQuery({ queryKey, queryFn: () => fetchChildSessions(parentId) })
+      .catch(() => {});
+  }
 }
 
 /**
