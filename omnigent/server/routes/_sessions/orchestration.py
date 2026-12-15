@@ -5424,10 +5424,14 @@ async def _mark_runner_sessions_offline_once(
             # session. Each page's loop work stays bounded, and its read yields.
             # It is newer than the sweep's snapshot, and the cache is still checked first.
             page = convs[index : index + _SESSION_ACTIVITY_READ_CHUNK]
+            # Only sessions this loop may decide: not cached, not stopped (whose
+            # branches skip or check the binding first), not on a replacement relay.
             cold = [
                 page_conv.id
                 for page_conv in page
                 if _session_status_cache.get(page_conv.id) is None
+                and _intentional_stop_sessions.get(page_conv.id) is None
+                and _relay_runner_matches(page_conv)
             ]
             prefetched = await _shared_session_statuses(conversation_store, cold) if cold else None
         handle = _runner_relay_tasks.get(conv.id)
@@ -10875,6 +10879,12 @@ def _note_runner_idle_shutdown(runner_id: str, convs: Sequence[Conversation] = (
     return marked
 
 
+def _relay_runner_matches(conv: Conversation) -> bool:
+    """Whether *conv* has no local relay, or one bound to the runner it names."""
+    handle = _runner_relay_tasks.get(conv.id)
+    return handle is None or handle.runner_id == conv.runner_id
+
+
 class _SharedStatuses:
     """The outcome of a shared status read, for each session it was asked about."""
 
@@ -11054,11 +11064,20 @@ async def _runner_disconnect_requires_failure(
 
     The fresh row comes from a shared metadata read
     (:func:`_shared_session_statuses`, or the sweep's *prefetched* read of its
-    sessions). A known status that is not mid-turn settles the decision, since
-    it needs no other field. A shared read that finds no row settles the
-    lookup as missing, as the full read would. A mid-turn or unknown status, a
-    failed shared read, and the ``fail_idle_top_level`` decision, which also
-    reads labels, read the full conversation as before.
+    page). It settles the decision when:
+
+    * the status is known and not mid-turn, since that branch needs no other field;
+    * the status is mid-turn, read by this decision itself, and the sweep's or
+      relay's snapshot says whether a native parent owns the session (fixed when
+      the session is created);
+    * no row exists: the lookup is missing, as the full read would find.
+
+    Otherwise the full conversation is read as before: for an unset status (the
+    shared read also reports one this version cannot decode, which the full read
+    fails on), a mid-turn status with no snapshot, a sweep's prefetched mid-turn
+    status (the prefetch predates the sweep's per-session ownership checks, and a
+    failure needs a status read after them), a failed shared read, and the
+    ``fail_idle_top_level`` decision, which also reads labels.
 
     If the read is unavailable, use the sweep or relay's adoption snapshot.
     Without any known state, preserve the session: a failed read does not
@@ -11078,20 +11097,25 @@ async def _runner_disconnect_requires_failure(
     status_read: str | None = None
     statuses: _SharedStatuses | None = None
     row: SessionActivity | None = None
-    if prefetched is not None and session_id in prefetched.requested:
-        # The sweep read this session's status, uncached then, for its whole pass.
+    from_prefetch = prefetched is not None and session_id in prefetched.requested
+    if from_prefetch:
+        # The sweep read this session's status, uncached then, for its page.
         statuses = prefetched
     elif cached is None and not fail_idle_top_level:
         statuses = await _shared_session_statuses(conversation_store, [session_id])
     if statuses is not None:
         lookup, row = statuses.lookup(session_id)
         status_read = "shared"
-        if (
-            row is not None
-            and row.live_status is not None
-            and row.live_status not in _MID_TURN_STATUSES
-        ):
-            shared = row
+        if row is not None and row.live_status is not None:
+            current = _runner_relay_tasks.get(session_id)
+            relay_snapshot_held = current is not None and current.status_snapshot is not None
+            # A mid-turn status fails the session, so it must be read after the
+            # sweep's per-session ownership checks; the page's prefetch predates
+            # them, so the sweep re-reads it. The relay's own read is fresh.
+            if row.live_status not in _MID_TURN_STATUSES or (
+                not from_prefetch and (snapshot is not None or relay_snapshot_held)
+            ):
+                shared = row
         cached = _session_status_cache.get(session_id)
     # A shared read that found no row already settled the lookup as missing.
     if cached is None and shared is None and lookup != "missing":

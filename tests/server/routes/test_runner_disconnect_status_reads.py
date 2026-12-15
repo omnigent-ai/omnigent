@@ -21,7 +21,14 @@ import pytest
 
 from omnigent.db.db_models import workspace_scope
 from omnigent.server.routes._sessions import orchestration
-from omnigent.server.routes._sessions.common import _session_status_cache
+from omnigent.server.routes._sessions.common import (
+    _ACP_SUBAGENT_ID_LABEL_KEY,
+    _intentional_stop_sessions,
+    _RelayHandle,
+    _RelayStatusSnapshot,
+    _runner_relay_tasks,
+    _session_status_cache,
+)
 from omnigent.server.schemas import ErrorDetail
 from omnigent.stores.conversation_store import ConversationStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -116,6 +123,53 @@ async def test_concurrent_uncached_decisions_share_one_status_read(
     # row is settled by the shared read.
     assert sorted(full.calls) == sorted([*running, *unset])
     assert orchestration._session_activity_reads == {}
+
+
+@pytest.mark.asyncio
+async def test_a_relays_mid_turn_status_settles_from_the_shared_read(
+    store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A relay's snapshot says who owns the turn, so a mid-turn status needs no full read."""
+    parent = store.create_conversation(runner_id="runner_a").id
+    owned = store.create_conversation(
+        kind="sub_agent",
+        parent_conversation_id=parent,
+        runner_id="runner_a",
+        labels={_ACP_SUBAGENT_ID_LABEL_KEY: "acp-child"},
+    ).id
+    store.set_session_live_status(owned, "running")
+    _session_status_cache.pop(owned, None)
+    running = _sessions(store, "running", 3)
+    gate = asyncio.Event()
+    relay = asyncio.ensure_future(gate.wait())
+    try:
+        for sid in [*running, owned]:
+            conv = store.get_conversation(sid)
+            assert conv is not None
+            _runner_relay_tasks[sid] = _RelayHandle(
+                "runner_a",
+                relay,
+                asyncio.Event(),
+                status_snapshot=_RelayStatusSnapshot(
+                    live_status="idle",
+                    kind=conv.kind,
+                    parent_conversation_id=conv.parent_conversation_id,
+                    runner_id="runner_a",
+                    host_id=conv.host_id,
+                    updated_at=conv.updated_at,
+                    parent_owned=sid == owned,
+                ),
+            )
+        activity, full = _count(store, monkeypatch)
+        # Interrupted turns fail; the native parent's own sub-agent is left to the parent.
+        assert await _decide(store, [*running, owned]) == [True, True, True, False]
+        assert [sorted(call) for call in activity.calls] == [sorted([*running, owned])]
+        assert full.calls == []
+    finally:
+        for sid in [*running, owned]:
+            _runner_relay_tasks.pop(sid, None)
+        gate.set()
+        await relay
 
 
 @pytest.mark.asyncio
@@ -332,6 +386,46 @@ async def test_a_large_sweep_reads_its_uncached_sessions_a_page_at_a_time(
     assert sorted(sid for call in activity.calls for sid in call) == sorted(idle)
     assert jobs == ["_read_session_activity_chunks"] * 3
     assert full.calls == []
+
+
+@pytest.mark.asyncio
+async def test_the_sweep_prefetches_only_sessions_it_decides_and_rereads_mid_turn(
+    store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Skipped sessions get no status read; a prefetched mid-turn status is read fresh."""
+    idle = _sessions(store, "idle", 3)
+    running = _sessions(store, "running", 2)
+    stopped, relayed = _sessions(store, "idle", 2)
+    _intentional_stop_sessions[stopped] = "runner_a"
+    gate = asyncio.Event()
+    relay = asyncio.ensure_future(gate.wait())
+    _runner_relay_tasks[relayed] = _RelayHandle("runner_replacement", relay, asyncio.Event())
+    convs = store.list_conversations_by_runner_id("runner_a")
+    activity, full = _count(store, monkeypatch)
+    try:
+        retry = await orchestration._mark_runner_sessions_offline_once(
+            convs,
+            ErrorDetail(code="runner_disconnected", message="The runner went away."),
+            store,
+            fail_idle_top_level=False,
+            swept_at=int(time.time()),
+        )
+    finally:
+        _intentional_stop_sessions.pop(stopped, None)
+        _runner_relay_tasks.pop(relayed, None)
+        gate.set()
+        await relay
+
+    assert retry == []
+    assert [sorted(call) for call in activity.calls] == [sorted([*idle, *running])]
+    # The interrupted turns are failed from a status read after their ownership checks.
+    assert set(running) <= set(full.calls)
+    assert not set(full.calls) & {*idle, stopped, relayed}
+    for sid in running:
+        assert _session_status_cache.get(sid) == "failed"
+    for sid in [*idle, relayed]:
+        conv = store.get_conversation(sid)
+        assert conv is not None and conv.live_status == "idle"
 
 
 @pytest.mark.asyncio

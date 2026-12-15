@@ -521,15 +521,19 @@ async def test_stop_arriving_during_status_lookup_matches_the_departed_runner(
     store, ids = family
     child_id = ids["cold"]
     snapshot = store.get_conversation(child_id)
-    read = store.get_conversation
     entered, release = threading.Event(), threading.Event()
 
-    def blocked_read(session_id: str):
-        entered.set()
-        assert release.wait(timeout=10), "test did not release the status lookup"
-        return read(session_id)
+    def blocked(read):
+        def blocked_read(arg):
+            entered.set()
+            assert release.wait(timeout=10), "test did not release the status lookup"
+            return read(arg)
 
-    monkeypatch.setattr(store, "get_conversation", blocked_read)
+        return blocked_read
+
+    # The status lookup is the shared metadata read, or the full read when that can't decide.
+    monkeypatch.setattr(store, "get_conversation", blocked(store.get_conversation))
+    monkeypatch.setattr(store, "get_session_activity", blocked(store.get_session_activity))
     task = asyncio.create_task(
         orchestration._runner_disconnect_requires_failure(
             child_id, store, origin="runner_offline_sweep", snapshot=snapshot
