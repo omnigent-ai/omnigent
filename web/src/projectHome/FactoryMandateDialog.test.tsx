@@ -519,9 +519,7 @@ describe("mandate proposals", () => {
     const [earlier, newer] = await within(dialog).findAllByRole("group", {
       name: "Proposed mandate",
     });
-    expect(earlier).toHaveTextContent(
-      "Replaced by a newer proposal, so only the newer one can be accepted.",
-    );
+    expect(earlier).toHaveTextContent("Replaced by a newer proposal, so it can only be dismissed.");
     expect(within(earlier!).queryByRole("button", { name: "Accept" })).toBeNull();
     expect(within(earlier!).getByRole("button", { name: "Dismiss" })).toBeEnabled();
     expect(within(newer!).getByRole("button", { name: "Accept" })).toBeEnabled();
