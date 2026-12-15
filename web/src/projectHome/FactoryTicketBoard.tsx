@@ -46,6 +46,7 @@ import { useElementWidth } from "@/hooks/useElementWidth";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useInertRef } from "@/hooks/useInertRef";
 import { useStableCallback } from "@/hooks/useStableCallback";
+import type { ProjectSummary } from "@/hooks/useConversations";
 import { useResizablePanel } from "@/hooks/useResizablePanel";
 import { isKeyOwningOverlayOpen, isTextEntry } from "@/lib/hotkeys";
 import {
@@ -167,7 +168,11 @@ import {
 } from "./useFactoryProject";
 import { useFinishedFold } from "./useFinishedFold";
 import { useFactoryLead } from "./useFactoryLead";
-import { isProjectSessionPanelOpen, useProjectLeadRequest } from "./ProjectLeadButton";
+import {
+  isProjectSessionPanelOpen,
+  toastLeadStartError,
+  useProjectLeadRequest,
+} from "./ProjectLeadButton";
 
 const SEARCH_DEBOUNCE_MS = 250;
 
@@ -291,25 +296,43 @@ function FactoryProjectHome({
   const [rulesDialog, setRulesDialog] = useState<
     "stages" | "settings" | "mandate" | "share" | "connect-host" | null
   >(null);
+  // A new project may be missing from the cached projects list, so a click that finds the viewer
+  // there counts them as its owner before the board's own read catches up.
+  const [ownerConfirmed, setOwnerConfirmed] = useState(false);
+  const ownsProject = owner || ownerConfirmed;
   // The owner sets the Lead's host in Project settings, which lists online hosts only, so with
   // none online the action shows how to connect one instead. A dialog opened meanwhile stays.
   // Ownership is read on click, since a new project's owner may not be known when a start fails.
-  const connectHost = useStableCallback(() => {
-    if (!owner) {
-      toast.info("Only the project’s owner can choose its host.");
-      return;
+  const connectHostNow = async () => {
+    if (!ownsProject) {
+      const listed = await queryClient
+        .refetchQueries({ queryKey: ["projects"], exact: true }, { cancelRefetch: false })
+        .then(
+          () => queryClient.getQueryData<ProjectSummary[]>(["projects"]) ?? [],
+          () => [],
+        );
+      if (!listed.some((project) => project.id === projectId)) {
+        toast.info("Only the project’s owner can choose its host.");
+        return;
+      }
+      setOwnerConfirmed(true);
     }
-    void fetchHostsNow(queryClient)
+    const online = await fetchHostsNow(queryClient)
       .then((hosts) => withoutSandboxHosts(hosts).some((host) => host.status === "online"))
-      .catch(() => true)
-      .then((online) => setRulesDialog((open) => open ?? (online ? "settings" : "connect-host")));
-  });
+      .catch(() => true);
+    setRulesDialog((open) => open ?? (online ? "settings" : "connect-host"));
+  };
+  const connectHost = useStableCallback(() => void connectHostNow());
   const onConnectHost =
     settings.data?.beta_available === true &&
     teamAccess(owner, settings.data.permission_level).canManage
       ? connectHost
       : undefined;
   useProjectLeadRequest(projectId, onConnectHost);
+  // A Set up click reports a failed start as the board stands when it fails, even if it's gone.
+  const reportSetupFailure = useStableCallback((error: unknown) =>
+    toastLeadStartError(projectId, error, { onConnectHost }),
+  );
   const sessionPanelIdentity =
     identities.data?.data.find(
       (identity) =>
@@ -465,7 +488,7 @@ function FactoryProjectHome({
   if (
     rulesDialog !== null &&
     (settings.data?.beta_available === false ||
-      ((rulesDialog === "settings" || rulesDialog === "connect-host") && !owner) ||
+      ((rulesDialog === "settings" || rulesDialog === "connect-host") && !ownsProject) ||
       (rulesDialog === "mandate" &&
         settings.data !== undefined &&
         !teamAccess(owner, settings.data.permission_level).canManage) ||
@@ -851,7 +874,7 @@ function FactoryProjectHome({
                   <FactorySetupProject
                     projectId={projectId}
                     placement="board"
-                    onConnectHost={onConnectHost}
+                    onStartFailed={reportSetupFailure}
                   />
                 ) : null
               }
@@ -988,7 +1011,7 @@ function FactoryProjectHome({
                 <FactorySetupProject
                   projectId={projectId}
                   placement="chat"
-                  onConnectHost={onConnectHost}
+                  onStartFailed={reportSetupFailure}
                 />
               ) : undefined
             }
@@ -1119,7 +1142,7 @@ function FactoryProjectHome({
           }}
         />
       )}
-      {rulesDialog === "settings" && settings.data.beta_available === true && owner && (
+      {rulesDialog === "settings" && settings.data.beta_available === true && ownsProject && (
         <ProjectSettingsDialog
           open
           projectId={projectId}
@@ -1129,7 +1152,7 @@ function FactoryProjectHome({
           }}
         />
       )}
-      {rulesDialog === "connect-host" && owner && (
+      {rulesDialog === "connect-host" && ownsProject && (
         <ConnectHostDialog
           open
           label="Run this on the machine the Lead should use, then try again:"

@@ -11,7 +11,6 @@ import { cn } from "@/lib/utils";
 import { useNavigate, useSearchParams } from "@/lib/routing";
 import { useChatStore } from "@/store/chatStore";
 import { conversationRegistry } from "@/store/conversationRegistry";
-import { toastLeadStartError } from "./ProjectLeadButton";
 import { projectOpenLeadSearch } from "./projectHomeNavigation";
 import { useFactoryLead, useFactoryLeadSession, useFactoryLeadStart } from "./useFactoryLead";
 import { usePendingMandateProposalsState } from "./usePendingMandateProposals";
@@ -109,12 +108,12 @@ export function useLeadTranscriptEmpty(sessionId: string | null): boolean {
 export function FactorySetupProject({
   projectId,
   placement,
-  onConnectHost,
+  onStartFailed,
 }: {
   projectId: string;
   placement: "board" | "chat";
-  /** The start failure toast's action when no host is online for the Lead. */
-  onConnectHost?: () => void;
+  /** Says why the Lead couldn't start, as the board stands when it fails. */
+  onStartFailed: (error: unknown) => void;
 }) {
   const leadSession = useFactoryLeadSession();
   const starting = useFactoryLeadStart(projectId).starting;
@@ -131,7 +130,7 @@ export function FactorySetupProject({
       update(projectId, { target: (await leadSession.mutateAsync(projectId)).session_id });
     } catch (error) {
       // The Lead request also opens Team, unless the viewer moved on; its toast shares this id.
-      toastLeadStartError(projectId, error, { onConnectHost });
+      onStartFailed(error);
     }
   }
 

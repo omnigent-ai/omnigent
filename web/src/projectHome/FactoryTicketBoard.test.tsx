@@ -6233,6 +6233,62 @@ describe("Set up my project", () => {
     expect(sendSlashCommand).not.toHaveBeenCalled();
   });
 
+  it("says why the Lead didn't start as the board stands once the start fails", async () => {
+    const error = vi.spyOn(toast, "error");
+    let failStart: (() => void) | undefined;
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      betaAvailable: true,
+      override: (method, path) => {
+        if (
+          method === "POST" &&
+          path === `/v1/projects/${PROJECT_ID}/identities/orchestrator/session`
+        )
+          return new Promise<Reply>((resolve) => {
+            failStart = () =>
+              resolve([
+                400,
+                {
+                  error: {
+                    code: "factory_role_agent_required",
+                    message: "Connect a host to start the Lead",
+                  },
+                },
+              ]);
+          });
+        return serveLeadSession(null)(method, path);
+      },
+    });
+    const client = renderHome(true);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Set up my project" }));
+    await waitFor(() => expect(failStart).toBeTypeOf("function"));
+    // The beta closes while the start is out, so there's no longer a host to connect from here.
+    act(() =>
+      client.setQueryData<FactorySettings>(
+        factoryKeys.settings(PROJECT_ID),
+        (settings) => settings && { ...settings, beta_available: false },
+      ),
+    );
+    // The board has caught up once the prompt it hid is gone; the click's start is still out.
+    await waitFor(() =>
+      expect(screen.queryByRole("region", { name: "Set up this project" })).toBeNull(),
+    );
+    await act(async () => failStart!());
+
+    await waitFor(() =>
+      expect(error).toHaveBeenCalledWith("Connect a host to start the Lead", {
+        id: `project-lead-request-${PROJECT_ID}`,
+        action: undefined,
+      }),
+    );
+    expect(error).not.toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ action: expect.anything() }),
+    );
+  });
+
   it("starts a Lead with no session first, then sends to it", async () => {
     let leadSession: string | null = null;
     let finishStart: (() => void) | undefined;
@@ -6480,7 +6536,11 @@ describe("Factory team session panel", () => {
     const action = error.mock.lastCall?.[1]?.action as unknown as { onClick: () => void };
     act(() => action.onClick());
     if (dialog === null) {
-      expect(info).toHaveBeenCalledExactlyOnceWith("Only the project’s owner can choose its host.");
+      await waitFor(() =>
+        expect(info).toHaveBeenCalledExactlyOnceWith(
+          "Only the project’s owner can choose its host.",
+        ),
+      );
       expect(screen.queryByRole("dialog")).toBeNull();
       return;
     }
@@ -6492,7 +6552,7 @@ describe("Factory team session panel", () => {
     ).toBeVisible();
   });
 
-  it("decides Connect a host on click, once a new project's owner is known", async () => {
+  it("decides Connect a host on click, from a fresh read of a new project's owner", async () => {
     const error = vi.spyOn(toast, "error");
     const info = vi.spyOn(toast, "info");
     let refreshProjects: (() => void) | undefined;
@@ -6543,10 +6603,10 @@ describe("Factory team session panel", () => {
       action: { label: "Connect a host", onClick: expect.any(Function) },
     });
     const action = error.mock.lastCall?.[1]?.action as unknown as { onClick: () => void };
-    await act(async () => refreshProjects!());
-    await waitFor(() => expect(client.isFetching({ queryKey: ["projects"] })).toBe(0));
-
+    // The owner clicks before the refresh lands, so the click waits for it.
     act(() => action.onClick());
+    await act(async () => refreshProjects!());
+
     expect(await screen.findByRole("dialog", { name: "Connect a host" })).toBeVisible();
     expect(info).not.toHaveBeenCalled();
   });
