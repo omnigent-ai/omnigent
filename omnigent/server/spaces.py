@@ -746,8 +746,7 @@ def create_spaces_router(
         positive epoch it also starts the warm-up; to 0 it starts a drain, and the cache is dropped
         when the drain ends. A space cached while
         ownership is unknown is dropped; a space acquired recently is served uncached for its grace
-        period, then caught up once. With the cache off, this reads one number and one dictionary
-        entry, so the off path adds no load.
+        period, then caught up once. Off, it reads only in-memory state.
         """
         if space_id is None or not is_space_id(space_id):
             return _OwnerDecision()

@@ -117,6 +117,12 @@ class SpaceOwnership(ABC):
         thread. It is True only while no writer without the fence can commit, including during a
         rollback. When it turns False, this process stops serving from its cache at the next
         request; cached serving resumes only after the warm-up that follows it turns True.
+
+        A request that makes a space (a create, a copy, a template use) is fenced only by its
+        deadline, or by the source space's ownership, and drops only its own process's cache of
+        the new space when it ends. A provider that spreads spaces over several processes must
+        send those requests to the new space's owner, or accept that the owner may serve what it
+        read while the space was being made for up to the cache's max age.
         """
         return False
 

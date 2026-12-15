@@ -719,11 +719,11 @@ async def test_an_agents_lost_access_is_refused_at_once_with_a_warm_owner_cache(
 async def test_a_viewer_whose_space_access_ends_is_refused_at_once_with_a_warm_owner_cache(
     stores: SimpleNamespace, tmp_path: Path
 ) -> None:
-    # A contract scenario for the access provider, not for persisted space grants: OSS keeps no
-    # space grants yet, so the test grant store supplies them. A viewer reads the space until the
-    # owner has its metadata and data cached; once the provider no longer grants him the space,
-    # his next reads are refused, while the owner still reads. The cache answers for space data,
-    # never for who may read it.
+    # Injected-provider contract coverage, not coverage of persisted space grants: OSS has no
+    # provider that keeps space grants yet, so the test grant store injects them. A viewer reads
+    # the space until the owner has its metadata and data cached; once the provider no longer
+    # grants him the space, his next reads are refused, while the owner still reads. The cache
+    # answers for space data, never for who may read it.
     owner = _Ownership(True)
     owned_app = _app(
         stores, tmp_path / "owner", features="spaces,space_owner_cache", ownership=owner
