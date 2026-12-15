@@ -203,6 +203,7 @@ from omnigent.server.routes._sessions.common import (
     _SNAPSHOT_RUNNER_TIMEOUT_S,
     _STOP_SESSION_TYPE,
     _SUBAGENT_STATUS_TYPE,
+    CLIENT_SESSION_EVENT_TYPES,
     _intentional_stop_sessions,
     _interrupt_fenced_sessions,
     _logger,
@@ -1212,10 +1213,34 @@ _RUNNER_EVENT_TYPES = frozenset(
 _TURN_STARTING_EVENT_TYPES = frozenset({"message", "session_message", _SLASH_COMMAND_TYPE})
 # Also given ``in_flight``: a claude-sdk ``/compact`` runs a harness turn.
 _IN_FLIGHT_EVENT_TYPES = _TURN_STARTING_EVENT_TYPES | {_COMPACT_TYPE}
+# Controls that never start a harness: they stay available to a session a deployment
+# ``allowed_harnesses`` policy now excludes, so people can still stop or answer it.
+_ALLOWLIST_EXEMPT_EVENT_TYPES = frozenset(
+    {
+        _INTERRUPT_TYPE,
+        _APPROVAL_TYPE,
+        _MCP_ELICITATION_TYPE,
+        _STOP_SESSION_TYPE,
+        _RUN_IN_BACKGROUND_TYPE,
+        _EXTERNAL_BTW_DISMISS_TYPE,
+    }
+)
 # Events that can launch, resume, initialize or drive a harness runtime, so a
 # deployment ``allowed_harnesses`` policy admits them before any of that work.
-# Stop, interrupt, approvals and runner status reports stay available.
 _ALLOWLIST_ADMISSION_EVENT_TYPES = _IN_FLIGHT_EVENT_TYPES | {_RETRY_SESSION_TYPE, _CLEAR_TYPE}
+# Any other client item (reasoning, error, tool output, ...) can also wake and
+# initialize a runner when a client posts it, so it is admitted too. A live runner
+# reporting the same item types is not admitted again: its harness already runs.
+_CLIENT_ALLOWLIST_ADMISSION_EVENT_TYPES = (
+    CLIENT_SESSION_EVENT_TYPES - _ALLOWLIST_EXEMPT_EVENT_TYPES
+) | _ALLOWLIST_ADMISSION_EVENT_TYPES
+
+
+def _event_needs_allowlist_admission(request: object, event_type: str) -> bool:
+    """Whether an event must pass the deployment's harness allowlist before runner work."""
+    if isinstance(request, _RunnerEventContext):
+        return event_type in _ALLOWLIST_ADMISSION_EVENT_TYPES
+    return event_type in _CLIENT_ALLOWLIST_ADMISSION_EVENT_TYPES
 
 
 def _legacy_side_chat_attachment(
@@ -1969,7 +1994,7 @@ def register_events_routes(
         # Read once per request, off the loop, and shared by the checks below.
         # Under an allowlist, admission resolves the harness through this same row.
         admission_reads_agent = (
-            body.type in _ALLOWLIST_ADMISSION_EVENT_TYPES
+            _event_needs_allowlist_admission(request, body.type)
             and resolve_allowed_harnesses(request) is not None
         )
         message_agent = (
@@ -1979,7 +2004,7 @@ def register_events_routes(
         )
         admitted_harness, admitted_parent = (
             await _admit_event_under_allowlist(request, conv, agent=message_agent)
-            if body.type in _ALLOWLIST_ADMISSION_EVENT_TYPES
+            if _event_needs_allowlist_admission(request, body.type)
             else (None, None)
         )
         # Resolved at most once per request, off the loop, for every check below.

@@ -2205,6 +2205,16 @@ async def test_scheduled_harness_check_reads_agent_only_when_allowlist_active(
         ),
         pytest.param({"type": "compact", "data": {}}, id="compact"),
         pytest.param({"type": "retry_session", "data": {}}, id="retry"),
+        pytest.param(
+            {"type": "reasoning", "data": {"agent": "demo", "summary": []}}, id="reasoning"
+        ),
+        pytest.param(
+            {
+                "type": "error",
+                "data": {"source": "harness", "code": "client_error", "message": "boom"},
+            },
+            id="error",
+        ),
     ],
 )
 async def test_tightened_policy_refuses_events_before_any_runner_work(
