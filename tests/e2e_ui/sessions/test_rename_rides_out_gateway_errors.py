@@ -174,9 +174,9 @@ def test_rename_lands_once_after_a_short_gateway_outage(
     failures: list[str] = []
     if landed_at is None:
         failures.append(
-            f"the rename never landed after the {_FAULT_S:.0f} s {fault} outage lifted: the server's "
-            f"title is {server_title()!r}; the page sent {len(seen['faulted'])} try(s) during "
-            f"the outage at {seen['faulted']} s and {len(seen['passed'])} after it"
+            f"the rename never landed after the {_FAULT_S:.0f} s {fault} outage lifted: the "
+            f"server's title is {server_title()!r}; the page sent {len(seen['faulted'])} "
+            f"try(s) during the outage at {seen['faulted']} s and {len(seen['passed'])} after it"
         )
     if len(seen["passed"]) > 1:
         failures.append(
@@ -185,7 +185,7 @@ def test_rename_lands_once_after_a_short_gateway_outage(
         )
     if rolled_back_at is not None:
         failures.append(
-            f"the rename rolled back: \"Couldn't rename\" showed {rolled_back_at} s after it"
+            f'the rename rolled back: "Couldn\'t rename" showed {rolled_back_at} s after it'
         )
     final = _row_text(page, session_id)
     if new not in final:
