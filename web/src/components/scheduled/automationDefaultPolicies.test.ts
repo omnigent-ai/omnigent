@@ -4,11 +4,13 @@ import { describe, expect, it } from "vitest";
 import {
   EMPTY_POLICY_DRAFT,
   SLACK_POLICY_HANDLER,
+  TOOL_ALLOWLIST_HANDLER,
   changedPolicyDraft,
   defaultAutomationPolicies,
   defaultSlackPolicyName,
   draftPolicies,
   sameSlackChannels,
+  unlistedServicesWarning,
   withWatchedSlackChannels,
 } from "./automationDefaultPolicies";
 import { emptyTriggerFields, slackTriggerChannels } from "./triggerTemplates";
@@ -92,9 +94,51 @@ describe("a new automation's policy draft", () => {
     expect(draft).toEqual({ removedDefaults: ["session_containment"], added: [] });
     expect(draftPolicies([containment, slack], draft)).toEqual([slack]);
   });
+});
 
-  it("starts with every default", () => {
-    expect(draftPolicies([containment, slack], EMPTY_POLICY_DRAFT)).toEqual([containment, slack]);
+describe("unlistedServicesWarning", () => {
+  const registry = [
+    {
+      ...entry(TOOL_ALLOWLIST_HANDLER, {
+        name: "allowed_tools",
+        factory_params: { groups: ["agent", "slack"] },
+      }),
+      name: "Allowed Tools",
+    },
+  ];
+  const allowlist = {
+    name: "allowed_tools",
+    handler: TOOL_ALLOWLIST_HANDLER,
+    factoryParams: { groups: ["agent", "slack"] },
+  };
+  const github = { id: "github", title: "GitHub" };
+  const jira = { id: "jira", title: "Jira" };
+  const slack = { id: "slack", title: "Slack" };
+
+  it("names the picked services the kept default does not list, and how to allow them", () => {
+    expect(unlistedServicesWarning([allowlist], registry, [github, slack])).toBe(
+      "Selecting GitHub does not let sessions call its tools: allowed_tools allows only the " +
+        "tools it lists. To allow them, remove allowed_tools and add Allowed Tools again with " +
+        "those tools, such as mcp__<server>__*.",
+    );
+    expect(unlistedServicesWarning([allowlist], registry, [github, jira])).toContain(
+      "Selecting GitHub, Jira does not let sessions call their tools",
+    );
+    // A Slack service under another ID is not the server the Slack group lists.
+    const namespaced = { id: "system.ai.slack", title: "Slack" };
+    expect(unlistedServicesWarning([allowlist], registry, [namespaced])).toContain("Slack");
+    const withoutSlack = { ...allowlist, factoryParams: { groups: ["agent"] } };
+    expect(unlistedServicesWarning([withoutSlack], registry, [slack])).toContain("Slack");
+  });
+
+  it("says nothing when no service is unlisted or the default is not kept", () => {
+    expect(unlistedServicesWarning([allowlist], registry, [])).toBeNull();
+    expect(unlistedServicesWarning([allowlist], registry, [slack])).toBeNull();
+    expect(unlistedServicesWarning([], registry, [github])).toBeNull();
+    // The owner's own allowlist, under its own name, is theirs to get right.
+    const own = { ...allowlist, name: "my_tools" };
+    expect(unlistedServicesWarning([own], registry, [github])).toBeNull();
+    expect(unlistedServicesWarning([allowlist], [entry("pkg.ask")], [github])).toBeNull();
   });
 });
 

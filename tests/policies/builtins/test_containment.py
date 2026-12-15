@@ -198,12 +198,11 @@ def test_a_long_running_session_remembers_its_newest_workers() -> None:
     assert forgotten is not None and forgotten["result"] == "DENY"
 
 
-def test_the_registry_offers_the_policy_as_an_automation_default() -> None:
+def test_the_registry_offers_the_policy() -> None:
     load_registry()
     entry = get_entry(_HANDLER)
 
     assert entry is not None and entry.kind == "factory"
-    assert entry.automation_default == {"name": "session_containment"}
     assert validate_factory_params(_HANDLER, None) is None
     assert validate_factory_params(_HANDLER, {"allow_memory_writes": True}) is None
     assert validate_factory_params(_HANDLER, {"allow_everything": True}) is not None

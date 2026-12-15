@@ -19,8 +19,11 @@ history methods take an ID, so a channel listed by name is readable once a looku
 result (one of :data:`CHANNEL_LOOKUP_METHODS`) has shown which ID has that name.
 Without ``allow_private``, a channel listed by ID also waits for a lookup result,
 which must show it is public: private channels and direct messages stay unread.
-The session's ``session_state`` keeps each looked-up channel's name with its ID,
-and an ID is readable only while the channel is still listed.
+The session's ``session_state`` keeps each looked-up channel's name and ID with
+what the lookup said about it, public or not, and an ID is readable only while the
+channel is still listed. Every Slack policy on a session shares those entries, so a
+policy that reads only public channels trusts an entry only when it says public,
+whichever policy recorded it.
 
 Like the Google policies, this enforces only at the Slack MCP tool-call boundary.
 It does not cover a shell calling the Slack API with a token, or another tool
@@ -51,9 +54,13 @@ from omnigent.policies.builtins._tool_calls import (
 )
 from omnigent.policies.schema import PolicyEvent, PolicyResponse
 
-# Session-state key for ``"<name>=<ID>"`` entries: a listed channel a lookup showed.
-# The name stays with the ID so unlisting the channel revokes the ID.
+# Session-state key for ``"<name>=<ID>=<visibility>"`` entries: a listed channel a
+# lookup showed, and whether the lookup said it is public. The name stays with the
+# ID so unlisting the channel revokes the ID.
 CHANNEL_NAME_IDS_STATE_KEY = "slack_channel_name_ids"
+# An entry's visibility: the lookup said the channel is public, or it did not.
+_PUBLIC = "public"
+_NOT_PUBLIC = "other"
 # Entries kept per session, newest last. Only currently listed channels are kept, so
 # the limit is reached only by a policy that lists more channels than this.
 MAX_CHANNEL_NAME_IDS = 200
@@ -183,20 +190,36 @@ def _readable_channel_ids(event: PolicyEvent, config: _SlackConfig) -> set[str]:
     readable = set(config.channel_ids) if config.allow_private else set()
     learned = (event.get("session_state") or {}).get(CHANNEL_NAME_IDS_STATE_KEY)
     for entry in learned if isinstance(learned, list) else []:
-        if isinstance(entry, str) and _is_listed(entry, config):
-            readable.add(entry.partition("=")[2])
+        if not isinstance(entry, str) or not _is_listed(entry, config):
+            continue
+        _, channel_id, visibility = _entry_fields(entry)
+        # Another Slack policy may have recorded the entry, so its visibility decides.
+        if config.allow_private or visibility == _PUBLIC:
+            readable.add(channel_id)
     return readable
+
+
+def _entry_fields(entry: str) -> tuple[str, str, str]:
+    """
+    Split a state entry into its name, channel ID and visibility.
+
+    :param entry: A state entry, e.g. ``"eng-support=C0123ABCD=public"``.
+    :returns: ``(name, channel_id, visibility)``; a missing field is ``""``.
+    """
+    name, _, rest = entry.partition("=")
+    channel_id, _, visibility = rest.partition("=")
+    return name, channel_id, visibility
 
 
 def _is_listed(entry: str, config: _SlackConfig) -> bool:
     """
-    Whether a ``"<name>=<ID>"`` state entry names a channel the policy still lists.
+    Whether a state entry names a channel the policy still lists.
 
-    :param entry: A state entry, e.g. ``"eng-support=C0123ABCD"``.
+    :param entry: A state entry, e.g. ``"eng-support=C0123ABCD=public"``.
     :param config: Resolved configuration.
     :returns: ``True`` when its name or its ID is listed and the ID is well formed.
     """
-    name, _, channel_id = entry.partition("=")
+    name, channel_id, _ = _entry_fields(entry)
     listed = name in config.channel_names or channel_id in config.channel_ids
     return listed and bool(_CHANNEL_ID.match(channel_id))
 
@@ -319,8 +342,8 @@ def _record_looked_up_channels(
     event: PolicyEvent, prefixes: tuple[str, ...], config: _SlackConfig
 ) -> PolicyResponse | None:
     """
-    Record the listed channels a lookup result shows, and forget the ones it shows
-    are private when private channels are not readable.
+    Record the listed channels a lookup result shows, each with whether the result
+    said it is public. A newer result replaces what an older one said.
 
     :param event: A ``tool_result`` event.
     :param prefixes: Server prefixes for canonicalization.
@@ -342,29 +365,26 @@ def _record_looked_up_channels(
     method = arguments.get("endpoint") if isinstance(arguments, dict) else None
     if method not in CHANNEL_LOOKUP_METHODS:
         return None
-    found: set[str] = set()
-    not_readable: set[str] = set()
+    found: dict[str, str] = {}
     for channel in _channels_in(parse_result_payload(event.get("data"))):
         channel_id = channel.get("id")
         if not isinstance(channel_id, str) or not _CHANNEL_ID.match(channel_id):
             continue
         name = channel.get("name")
-        entry = f"{name.lower() if isinstance(name, str) else ''}={channel_id}"
-        if not config.allow_private and not _is_public(channel):
-            not_readable.add(channel_id)
-        elif _is_listed(entry, config):
-            found.add(entry)
+        visibility = _PUBLIC if _is_public(channel) else _NOT_PUBLIC
+        entry = f"{name.lower() if isinstance(name, str) else ''}={channel_id}={visibility}"
+        if _is_listed(entry, config):
+            found[channel_id] = entry
     learned = (event.get("session_state") or {}).get(CHANNEL_NAME_IDS_STATE_KEY)
     known = (
         [entry for entry in learned if isinstance(entry, str)] if isinstance(learned, list) else []
     )
-    # Entries for channels no longer listed are dropped here, so the state stays bounded.
+    # Entries for channels no longer listed are dropped here, so the state stays
+    # bounded. A channel the result shows again keeps its place with what it says now.
     listed = [
-        entry
-        for entry in known
-        if _is_listed(entry, config) and entry.partition("=")[2] not in not_readable
+        found.pop(_entry_fields(entry)[1], entry) for entry in known if _is_listed(entry, config)
     ]
-    kept = (listed + sorted(found.difference(listed)))[-MAX_CHANNEL_NAME_IDS:]
+    kept = (listed + sorted(found.values()))[-MAX_CHANNEL_NAME_IDS:]
     if kept == known:
         return None
     return {

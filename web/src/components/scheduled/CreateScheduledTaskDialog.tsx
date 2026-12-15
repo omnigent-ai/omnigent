@@ -64,6 +64,7 @@ import {
   defaultSlackPolicyName,
   draftPolicies,
   sameSlackChannels,
+  unlistedServicesWarning,
   withWatchedSlackChannels,
 } from "@/components/scheduled/automationDefaultPolicies";
 import {
@@ -1677,6 +1678,15 @@ function ScheduledTaskDialogContent({
           : mcpNeedsSignIn > 0
             ? "Sign in to each selected MCP service, or turn it off."
             : null;
+  // Picking a service attaches it; the default tool allowlist still decides its tools.
+  const unlistedServicesNote =
+    mcpPickerShown && !reusesExistingSession
+      ? unlistedServicesWarning(
+          shownPolicies,
+          policyRegistry ?? [],
+          mcpCatalog.services.filter((service) => offeredMcpServices.includes(service.id)),
+        )
+      : null;
   const mcpServicesChanged =
     editingTask === null
       ? offeredMcpServices.length > 0
@@ -2881,9 +2891,14 @@ function ScheduledTaskDialogContent({
                                 }
                               }}
                               hint={
-                                !editingTask && defaultPolicies.length > 0
-                                  ? "A new automation starts with these. Remove one to lift its limits, or replace it to change them."
-                                  : undefined
+                                [
+                                  !editingTask && defaultPolicies.length > 0
+                                    ? "A new automation starts with these. Remove one to lift its limits, or replace it to change them."
+                                    : null,
+                                  unlistedServicesNote,
+                                ]
+                                  .filter(Boolean)
+                                  .join(" ") || undefined
                               }
                             />
                           ) : (

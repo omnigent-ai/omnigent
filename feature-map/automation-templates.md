@@ -253,7 +253,9 @@ to customize.
   removing chips replaces the list, and removing the last one clears it. A new
   automation starts with the registry's default policies as chips (an
   allowlist of tools, Slack reads limited to a Slack channel trigger's public
-  channels, and session containment), under a line saying they can be removed. Create
+  channels, and session containment), under a line saying they can be removed. While the tool allowlist is
+  kept, picking an MCP service the allowlist does not list adds a sentence to
+  that line naming the service and saying how to replace the allowlist. Create
   stays off until those defaults have loaded; if loading fails, the row shows
   **Couldn't load the policies** with **Retry**. On a
   server without the capability, an automation that still has policies shows

@@ -4,6 +4,9 @@ import type { ScheduledTaskPolicy } from "@/lib/scheduledTasksApi";
 /** The registry handler whose default limits Slack reads to an automation's channels. */
 export const SLACK_POLICY_HANDLER = "omnigent.policies.builtins.slack.slack_policy";
 
+/** The registry handler whose default limits an automation's sessions to listed tools. */
+export const TOOL_ALLOWLIST_HANDLER = "omnigent.policies.builtins.tool_allowlist.allow_only_tools";
+
 /** The policies a new automation starts with: the registry entries that declare a default. */
 export function defaultAutomationPolicies(registry: PolicyRegistryEntry[]): ScheduledTaskPolicy[] {
   return registry.flatMap((entry) => {
@@ -41,6 +44,36 @@ export function withWatchedSlackChannels(
     watches(policy)
       ? { ...policy, factoryParams: { ...policy.factoryParams, read_channels: channels } }
       : policy,
+  );
+}
+
+/**
+ * A warning that the default tool allowlist does not let sessions call the tools of
+ * the MCP services picked for them, or null when it is not kept or covers them all.
+ * The allowlist is never widened for the owner: they replace it to allow a service.
+ */
+export function unlistedServicesWarning(
+  policies: ScheduledTaskPolicy[],
+  registry: PolicyRegistryEntry[],
+  services: { id: string; title: string }[],
+): string | null {
+  const entry = registry.find((candidate) => candidate.handler === TOOL_ALLOWLIST_HANDLER);
+  const allowlist = entry?.automation_default;
+  if (!entry || !allowlist) return null;
+  const kept = policies.find(
+    (policy) => policy.handler === TOOL_ALLOWLIST_HANDLER && policy.name === allowlist.name,
+  );
+  if (!kept) return null;
+  // The Slack group lists the tools of a server named "slack" and of no other service.
+  const groups = kept.factoryParams?.groups;
+  const listsSlack = Array.isArray(groups) && groups.includes("slack");
+  const unlisted = services.filter((service) => !(listsSlack && service.id === "slack"));
+  if (unlisted.length === 0) return null;
+  const titles = unlisted.map((service) => service.title).join(", ");
+  return (
+    `Selecting ${titles} does not let sessions call ${unlisted.length === 1 ? "its" : "their"} ` +
+    `tools: ${allowlist.name} allows only the tools it lists. To allow them, remove ` +
+    `${allowlist.name} and add ${entry.name} again with those tools, such as mcp__<server>__*.`
   );
 }
 

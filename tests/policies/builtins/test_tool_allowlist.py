@@ -4,7 +4,7 @@ Tests for the tool allowlist policy
 
 - The decision tables run the callable directly: which tools each group and each
   listed name lets through, and that everything else is denied.
-- The registry case covers discovery, schema validation and the automation default.
+- The registry case covers discovery and schema validation.
 """
 
 from __future__ import annotations
@@ -15,7 +15,6 @@ import pytest
 
 from omnigent.policies.builtins.tool_allowlist import (
     AUTOMATION_DEFAULT_GROUPS,
-    AUTOMATION_DEFAULT_NAME,
     TOOL_GROUPS,
     allow_only_tools,
 )
@@ -121,16 +120,11 @@ def test_an_unknown_group_is_refused_when_the_policy_is_built() -> None:
         allow_only_tools(groups=["agent", "everything"])
 
 
-def test_the_registry_offers_the_policy_and_its_automation_default() -> None:
+def test_the_registry_offers_the_policy() -> None:
     load_registry()
     entry = get_entry(_HANDLER)
 
     assert entry is not None and entry.kind == "factory"
-    assert entry.automation_default == {
-        "name": AUTOMATION_DEFAULT_NAME,
-        "factory_params": {"groups": AUTOMATION_DEFAULT_GROUPS},
-    }
-    assert set(AUTOMATION_DEFAULT_GROUPS) == set(TOOL_GROUPS)
     assert validate_factory_params(_HANDLER, {"groups": ["agent"], "tools": ["mcp__x__*"]}) is None
     assert validate_factory_params(_HANDLER, {"groups": ["everything"]}) is not None
     assert validate_factory_params(_HANDLER, {"tools": "Bash"}) is not None

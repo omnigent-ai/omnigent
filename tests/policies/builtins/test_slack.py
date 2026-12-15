@@ -6,7 +6,9 @@ Tests for the built-in Slack policy (:mod:`omnigent.policies.builtins.slack`).
   channel listed by ID is readable at once; the public-only default has its own case.
 - The name-lookup journey runs a real :class:`PolicyEngine` over a SQLite store,
   because the looked-up channel ID has to survive an engine rebuild.
-- The registry case covers discovery, schema validation and the automation default.
+- The two-policy journey also runs a real engine: both policies write the same
+  state key, and the one that reads only public channels must not trust the other.
+- The registry case covers discovery and schema validation.
 """
 
 from __future__ import annotations
@@ -17,7 +19,6 @@ from typing import Any
 import pytest
 
 from omnigent.policies.builtins.slack import (
-    AUTOMATION_DEFAULT_NAME,
     CHANNEL_NAME_IDS_STATE_KEY,
     MAX_CHANNEL_NAME_IDS,
     slack_policy,
@@ -163,14 +164,27 @@ def _engine(
     state: dict[str, Any],
     read_channels: list[str],
 ) -> PolicyEngine:
-    """A fresh engine over the Slack policy, as the server builds for each evaluation."""
-    spec = FunctionPolicySpec(
-        name="slack_guard",
-        on=None,
-        function=FunctionRef(path=_HANDLER, arguments={"read_channels": read_channels}),
-    )
+    """A fresh engine over one Slack policy, as the server builds for each evaluation."""
+    return _engine_of(store, conversation_id, state, [{"read_channels": read_channels}])
+
+
+def _engine_of(
+    store: SqlAlchemyConversationStore,
+    conversation_id: str,
+    state: dict[str, Any],
+    policies: list[dict[str, Any]],
+) -> PolicyEngine:
+    """A fresh engine over Slack policies with the given arguments, in that order."""
+    specs = [
+        FunctionPolicySpec(
+            name=f"slack_guard_{index}",
+            on=None,
+            function=FunctionRef(path=_HANDLER, arguments=arguments),
+        )
+        for index, arguments in enumerate(policies)
+    ]
     return PolicyEngine(
-        policies=[resolve_function_policy(spec)],
+        policies=[resolve_function_policy(spec) for spec in specs],
         label_defs={},
         ask_timeout=30,
         conversation_id=conversation_id,
@@ -221,7 +235,7 @@ async def test_a_channel_listed_by_name_is_readable_once_a_lookup_shows_its_id(
     reloaded = store.get_conversation(conversation.id)
     assert reloaded is not None
     state = dict(reloaded.session_state)
-    assert state.get(CHANNEL_NAME_IDS_STATE_KEY) == [f"eng-support={_WATCHED}"]
+    assert state.get(CHANNEL_NAME_IDS_STATE_KEY) == [f"eng-support={_WATCHED}=public"]
     rebuilt = _engine(store, conversation.id, state, ["eng-support"])
     assert await _history(rebuilt, _WATCHED) == PolicyAction.ALLOW
     assert await _history(rebuilt, _OTHER) == PolicyAction.DENY
@@ -247,8 +261,17 @@ def test_only_a_lookup_result_teaches_a_channel_id() -> None:
         updates = (policy(event) or {}).get("state_updates", [])
         return updates[0]["value"] if updates else None
 
-    assert learned(_READ, "conversations.info") == [f"eng-support={_WATCHED}"]
-    assert learned(_READ, "users.conversations") == [f"eng-support={_WATCHED}"]
+    assert learned(_READ, "conversations.info") == [f"eng-support={_WATCHED}=public"]
+    assert learned(_READ, "users.conversations") == [f"eng-support={_WATCHED}=public"]
+    # A batch nests each call's result, as an object or as the text the tool returned.
+    batch = json.dumps({"results": [{"result": channel}, {"result": json.loads(channel)}]})
+    assert learned(_BATCH_READ, "conversations.info", batch) == [f"eng-support={_WATCHED}=public"]
+    assert learned(_BATCH_READ, "conversations.info", json.dumps({"result": channel})) == [
+        f"eng-support={_WATCHED}=public"
+    ]
+    assert learned(_BATCH_READ, "conversations.info", json.dumps([json.loads(channel)])) == [
+        f"eng-support={_WATCHED}=public"
+    ]
     # A message that quotes a channel object is not a lookup.
     assert learned(_READ, "conversations.history") is None
     assert learned("mcp__other__search", "conversations.info") is None
@@ -260,20 +283,28 @@ def test_only_a_lookup_result_teaches_a_channel_id() -> None:
     stale = {
         CHANNEL_NAME_IDS_STATE_KEY: [f"old-{n}=C0OLD{n:05d}" for n in range(MAX_CHANNEL_NAME_IDS)]
     }
-    assert learned(_READ, "conversations.info", state=stale) == [f"eng-support={_WATCHED}"]
+    assert learned(_READ, "conversations.info", state=stale) == [f"eng-support={_WATCHED}=public"]
     # A policy listing more names than the limit keeps the newest entries.
     names = [f"team-{n}" for n in range(MAX_CHANNEL_NAME_IDS)]
     crowded = slack_policy(read_channels=[*names, "eng-support"])
     listed = {
-        CHANNEL_NAME_IDS_STATE_KEY: [f"{name}=C0TEAM{n:04d}" for n, name in enumerate(names)]
+        CHANNEL_NAME_IDS_STATE_KEY: [
+            f"{name}=C0TEAM{n:04d}=public" for n, name in enumerate(names)
+        ]
     }
     event = tool_result_event(_READ, channel, listed, {"endpoint": "conversations.info"})
     kept = (crowded(event) or {})["state_updates"][0]["value"]
     assert len(kept) == MAX_CHANNEL_NAME_IDS
-    assert kept[0] == "team-1=C0TEAM0001" and kept[-1] == f"eng-support={_WATCHED}"
-    # Learning the same ID again writes nothing.
-    known = {CHANNEL_NAME_IDS_STATE_KEY: [f"eng-support={_WATCHED}"]}
-    assert learned(_READ, "conversations.info", state=known) is None
+    assert kept[0] == "team-1=C0TEAM0001=public"
+    assert kept[-1] == f"eng-support={_WATCHED}=public"
+    # Learning the same channel again writes nothing, wherever its entry sits.
+    known = {
+        CHANNEL_NAME_IDS_STATE_KEY: [f"eng-support={_WATCHED}=public", "team-1=C0TEAM0001=public"]
+    }
+    assert (
+        crowded(tool_result_event(_READ, channel, known, {"endpoint": "conversations.info"}))
+        is None
+    )
 
 
 def test_only_channels_a_lookup_shows_are_public_are_readable_by_default() -> None:
@@ -306,7 +337,15 @@ def test_only_channels_a_lookup_shows_are_public_are_readable_by_default() -> No
         ],
         {},
     )
-    assert state == {CHANNEL_NAME_IDS_STATE_KEY: [f"eng-support={_WATCHED}"]}
+    # Each listed channel is kept with what the result said; only one says public.
+    assert state == {
+        CHANNEL_NAME_IDS_STATE_KEY: [
+            f"={_DIRECT_MESSAGE}=other",
+            f"eng-support={_WATCHED}=public",
+            f"secret-plans={_OTHER}=other",
+            f"secret-plans={_PRIVATE}=other",
+        ]
+    }
     assert verdict(_WATCHED, state, allow_private=False) == "abstain"
     for unread in (_PRIVATE, _DIRECT_MESSAGE, _OTHER):
         assert verdict(unread, state, allow_private=False) == "DENY"
@@ -316,19 +355,59 @@ def test_only_channels_a_lookup_shows_are_public_are_readable_by_default() -> No
 
     # A channel that turned private since it was looked up stops being readable.
     converted = after_lookup([{"id": _WATCHED, "name": "eng-support", "is_private": True}], state)
-    assert converted == {CHANNEL_NAME_IDS_STATE_KEY: []}
+    assert converted[CHANNEL_NAME_IDS_STATE_KEY][1] == f"eng-support={_WATCHED}=other"
     assert verdict(_WATCHED, converted, allow_private=False) == "DENY"
+    # An entry that does not say what the lookup found is not taken for public.
+    unmarked = {CHANNEL_NAME_IDS_STATE_KEY: [f"eng-support={_WATCHED}"]}
+    assert verdict(_WATCHED, unmarked, allow_private=False) == "DENY"
 
 
-def test_the_registry_offers_the_policy_and_its_automation_default() -> None:
+@pytest.mark.parametrize("public_only_first", [True, False])
+@pytest.mark.parametrize("listed_as", ["secret-plans", _PRIVATE])
+async def test_a_public_only_policy_does_not_trust_what_a_permissive_one_learned(
+    db_uri: str, public_only_first: bool, listed_as: str
+) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    conversation = store.create_conversation()
+    public_only = {"read_channels": [listed_as, "eng-support"]}
+    permissive = {"read_channels": ["secret-plans", "eng-support"], "allow_private": True}
+    policies = [public_only, permissive] if public_only_first else [permissive, public_only]
+
+    def engine(state: dict[str, Any]) -> PolicyEngine:
+        return _engine_of(store, conversation.id, state, policies)
+
+    listing = {
+        "ok": True,
+        "channels": [
+            {"id": _WATCHED, "name": "eng-support", "is_private": False},
+            {"id": _PRIVATE, "name": "secret-plans", "is_private": True},
+        ],
+    }
+    lookup = {"endpoint": "users.conversations", "params": {"types": "private_channel"}}
+    recorded = await engine({}).evaluate(
+        EvaluationContext(
+            phase=Phase.TOOL_RESULT,
+            tool_name=_READ,
+            content={"result": json.dumps(listing)},
+            request_data={"name": _READ, "arguments": lookup},
+        )
+    )
+    assert recorded.action == PolicyAction.ALLOW
+
+    reloaded = store.get_conversation(conversation.id)
+    assert reloaded is not None
+    rebuilt = engine(dict(reloaded.session_state))
+    # Both policies list the private channel and one of them may read it; the session may not.
+    assert await _history(rebuilt, _PRIVATE) == PolicyAction.DENY
+    # The channel both list and the lookup showed public stays readable.
+    assert await _history(rebuilt, _WATCHED) == PolicyAction.ALLOW
+
+
+def test_the_registry_offers_the_policy() -> None:
     load_registry()
     entry = get_entry(_HANDLER)
 
     assert entry is not None and entry.kind == "factory"
-    assert entry.automation_default == {
-        "name": AUTOMATION_DEFAULT_NAME,
-        "factory_params": {"read_channels": []},
-    }
     assert (
         validate_factory_params(
             _HANDLER, {"read_channels": ["eng"], "allow_post": False, "allow_private": True}

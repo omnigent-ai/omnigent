@@ -8623,6 +8623,24 @@ describe("CreateScheduledTaskDialog MCP services", () => {
     expect(mutateAsync.mock.calls[0][0].mcpServices).toEqual(["github"]);
   });
 
+  it("warns that a picked service is not on the default tool allowlist", async () => {
+    policyRegistry.current = DEFAULT_POLICY_REGISTRY;
+    render(
+      <CapabilitiesProvider info={{ ...registryInfo, scheduled_task_policies: true }}>
+        <CreateScheduledTaskDialog open onOpenChange={vi.fn()} />
+      </CapabilitiesProvider>,
+    );
+    fireEvent.click(await mcpSwitch("GitHub"));
+    const hint = () => screen.getByTestId("task-policies-hint").textContent;
+    await waitFor(() =>
+      expect(hint()).toContain("Selecting GitHub does not let sessions call its tools"),
+    );
+    // The owner replaces the allowlist to allow the service; nothing widens it for them.
+    expect(screen.getByTestId("task-policies-list").textContent).toContain("allowed_tools");
+    fireEvent.click(screen.getByRole("button", { name: "Remove policy allowed_tools" }));
+    expect(hint()).not.toContain("Selecting GitHub");
+  });
+
   it("starts a new automation with no services, whatever a new chat last picked", async () => {
     localStorage.setItem("omnigent:last-mcp-services", JSON.stringify(["github"]));
     renderWithRegistry(<CreateScheduledTaskDialog open onOpenChange={vi.fn()} />);
