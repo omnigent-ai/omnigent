@@ -1706,7 +1706,7 @@ describe("warm switch main column with the tabs sidebar", () => {
     },
   };
 
-  it("switches the column with the incoming session's panes before the route commits", async () => {
+  it("switches the column to the incoming session before the route commits", async () => {
     stubDesktopWindow();
     renderHeaderPage(false, [], true, undefined, undefined, undefined, false, tabsSidebar);
     await screen.findByText("alpha transcript");
@@ -1718,6 +1718,41 @@ describe("warm switch main column with the tabs sidebar", () => {
 
     fireEvent.click(screen.getByRole("link", { name: "finish beta navigation" }));
     expect(column()).toMatchObject({ session: "conv_b", view: "chat" });
+  });
+
+  it("hides the header's Chat/Terminal switch while the switch is pending", async () => {
+    stubDesktopWindow();
+    renderHeaderPage(
+      false,
+      [],
+      true,
+      undefined,
+      (client) => {
+        for (const id of ["conv_a", "conv_b"]) {
+          const session = client.getQueryData<Session>(["session", id])!;
+          client.setQueryData(["session", id], {
+            ...session,
+            labels: { "omnigent.ui": "terminal" },
+          });
+        }
+      },
+      undefined,
+      false,
+      tabsSidebar,
+    );
+    await screen.findByText("alpha transcript");
+    const switchPlaces = () =>
+      [...document.querySelectorAll('[data-testid="view-mode-toggle"]')].map((toggle) =>
+        toggle.closest("header") ? "header" : "elsewhere",
+      );
+    expect(switchPlaces()).toEqual(["header"]);
+
+    fireEvent.click(screen.getByRole("link", { name: "open beta" }));
+    // The switch shows the routed session's view, so it waits for the route.
+    expect(switchPlaces()).toEqual([]);
+
+    fireEvent.click(screen.getByRole("link", { name: "finish beta navigation" }));
+    expect(switchPlaces()).toEqual(["header"]);
   });
 
   it("keeps the column on the routed session without the tabs sidebar", async () => {

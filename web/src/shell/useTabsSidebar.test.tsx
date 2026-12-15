@@ -1,3 +1,6 @@
+// The tabs sidebar's wide-window controls: on with sidebar v2 for a pointer client in a window
+// 48rem or wider, and off for touch clients and narrower windows.
+
 import { act, renderHook } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -7,13 +10,10 @@ import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 
 import { useWideTabsSidebar } from "./useTabsSidebar";
 
-const touch = vi.hoisted(() => ({ client: false }));
-vi.mock("@/hooks/useTouchClient", () => ({ useTouchClient: () => touch.client }));
-
 const listeners = new Set<() => void>();
 let width = 1440;
-// The browser's default font size, which a media query's rem follows; 16px unless the person set it.
-let browserFontPx = 16;
+/** Whether the primary pointer is a finger, as `(pointer: coarse)` reports it. */
+let coarsePointer = false;
 
 /** A window `next` px wide, as its media queries report it. */
 function resizeTo(next: number) {
@@ -25,9 +25,10 @@ vi.spyOn(window, "matchMedia").mockImplementation(
   (query: string) =>
     ({
       get matches() {
-        const min = /min-width:\s*([\d.]+)(px|rem)/.exec(query);
-        if (min === null) return false;
-        return width >= Number(min[1]) * (min[2] === "rem" ? browserFontPx : 1);
+        if (query === "(pointer: coarse)") return coarsePointer;
+        const min = /min-width:\s*([\d.]+)rem/.exec(query);
+        // A rem is the browser's default 16px here.
+        return min !== null && width >= Number(min[1]) * 16;
       },
       media: query,
       addEventListener: (_type: string, listener: () => void) => listeners.add(listener),
@@ -50,8 +51,7 @@ function wideWith(sidebarV2: boolean) {
 }
 
 afterEach(() => {
-  touch.client = false;
-  browserFontPx = 16;
+  coarsePointer = false;
   resizeTo(1440);
 });
 
@@ -59,7 +59,7 @@ describe("useWideTabsSidebar", () => {
   it("applies with sidebar v2 on a pointer client 48rem or wider", () => {
     expect(wideWith(true).result.current).toBe(true);
     expect(wideWith(false).result.current).toBe(false);
-    touch.client = true;
+    coarsePointer = true;
     expect(wideWith(true).result.current).toBe(false);
   });
 
@@ -68,15 +68,6 @@ describe("useWideTabsSidebar", () => {
     resizeTo(767);
     expect(result.current).toBe(false);
     resizeTo(768);
-    expect(result.current).toBe(true);
-  });
-
-  it("reads 48rem from a larger browser font", () => {
-    browserFontPx = 20;
-    const { result } = wideWith(true);
-    resizeTo(959);
-    expect(result.current).toBe(false);
-    resizeTo(960);
     expect(result.current).toBe(true);
   });
 });

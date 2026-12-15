@@ -34,8 +34,9 @@ function wideEnough(): boolean {
 }
 
 /**
- * Whether the tabs sidebar's desktop controls apply in this window now: the tabs sidebar on, in
- * a window 48rem or wider. A pane moves by its title and the sidebar collapses from its own button.
+ * Whether the tabs sidebar's wide-window controls apply now: the tabs sidebar on, in a window
+ * 48rem or wider. There the sidebar collapses from its own button, its strip ends with the tab
+ * list, and a pane whose shell ends leaves the split.
  */
 export function useWideTabsSidebar(): boolean {
   const tabsSidebar = useTabsSidebar();

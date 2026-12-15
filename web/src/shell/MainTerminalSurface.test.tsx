@@ -113,7 +113,7 @@ describe("MainTerminalSurface", () => {
     });
   });
 
-  it("removes a pane whose shell ends with the tabs sidebar in a wide window", async () => {
+  it("tells the panes view to remove ended panes with the tabs sidebar in a wide window", async () => {
     gate.panesView = true;
     wide.tabsSidebar = true;
     render(<Surface />);

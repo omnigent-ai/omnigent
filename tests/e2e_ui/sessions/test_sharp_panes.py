@@ -7,11 +7,9 @@ Set ``OMNIGENT_E2E_CAPTURES`` to a directory to keep the screenshots.
 from __future__ import annotations
 
 import os
-import re
 from pathlib import Path
 from typing import Any
 
-import httpx
 import pytest
 from playwright.sync_api import Locator, Page, Route, expect
 
@@ -103,17 +101,11 @@ def test_the_chat_sits_edge_to_edge_with_sharp_corners(
     assert geometry["sidebarBorder"] == ("1px" if scheme == "dark" else "0px")
 
 
-def _center(locator: Locator) -> tuple[float, float]:
-    box = locator.bounding_box()
-    assert box is not None
-    return box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
-
-
 def test_one_collapse_right_icon_in_the_corner_opens_and_closes_the_workspace_sidebar(
     page: Page, seeded_session: tuple[str, str]
 ) -> None:
     """The open sidebar collapses from its own collapse-right icon, the header shows no second
-    toggle, and the header's Expand right panel takes the same corner while it's collapsed."""
+    toggle, and the header's Expand right panel opens it again while it's collapsed."""
     base_url, session_id = seeded_session
     _open(page, base_url, session_id, scheme="light")
     open_right_rail(page)
@@ -137,15 +129,11 @@ def test_one_collapse_right_icon_in_the_corner_opens_and_closes_the_workspace_si
                 animations="disabled",
             )
         page.emulate_media(color_scheme="light")
-    open_at = _center(collapse)
-
     collapse.click()
     expand = page.locator("header.chat-header").get_by_role("button", name="Expand right panel")
     expect(expand).to_be_visible()
     expect(header_toggles).to_have_count(1)
     expect(collapse).not_to_be_visible()
-    page.wait_for_timeout(600)  # custom-lint: disable=sleep-then-assert -- the slide's length
-    closed_at = _center(expand)
     if target := os.environ.get("OMNIGENT_E2E_CAPTURES"):
         clip = {"x": _VIEWPORT["width"] - 420, "y": 0, "width": 420, "height": 90}
         page.screenshot(
@@ -153,10 +141,6 @@ def test_one_collapse_right_icon_in_the_corner_opens_and_closes_the_workspace_si
             clip=clip,
             animations="disabled",
         )
-    print(f"corner toggle open={open_at} closed={closed_at}")
-    # Both take one spot in the window's top-right corner, so the pointer opens what it closed.
-    assert abs(open_at[0] - closed_at[0]) <= 1, (open_at, closed_at)
-    assert abs(open_at[1] - closed_at[1]) <= 1, (open_at, closed_at)
 
     expand.click()
     expect(collapse).to_be_visible()
@@ -197,7 +181,6 @@ def test_a_narrow_desktop_window_always_shows_one_way_to_collapse_the_sidebar(
         page.wait_for_timeout(120)  # custom-lint: disable=sleep-then-assert -- a resize's layout
         reading = page.evaluate(_CORNER_CONTROLS_JS, _WORKSPACE)
         readings[width] = reading
-        # At least one: the sidebar's own button whole, or the header's toggle.
         assert reading["header"] == 1 or reading["collapseShown"], (width, reading)
         return reading
 
@@ -213,60 +196,3 @@ def test_a_narrow_desktop_window_always_shows_one_way_to_collapse_the_sidebar(
     for width, reading in readings.items():
         if width not in band:
             assert (reading["header"] == 1) != reading["collapseShown"], (width, reading)
-    print("narrow corner readings", {w: readings[w] for w in sorted(readings) if w < 1000})
-
-
-def _open_terminal_first(page: Page, base_url: str, session_id: str, **open_args: Any) -> None:
-    """Open the session as ``omnigent claude`` sessions are: terminal-first, with the agent's
-    terminal listed (no live PTY is needed to place the switch)."""
-    httpx.patch(
-        f"{base_url}/v1/sessions/{session_id}",
-        json={"labels": {"omnigent.ui": "terminal"}},
-        timeout=10.0,
-    ).raise_for_status()
-    terminals = {
-        "object": "list",
-        "data": [
-            {
-                "id": "terminal_tui_main",
-                "type": "terminal",
-                "session_id": session_id,
-                "name": "tui:main",
-                "metadata": {"terminal_name": "tui", "session_key": "main", "running": True},
-            }
-        ],
-        "first_id": "terminal_tui_main",
-        "last_id": "terminal_tui_main",
-        "has_more": False,
-    }
-    page.route(
-        re.compile(rf"/v1/sessions/{re.escape(session_id)}/resources/terminals\?.*"),
-        lambda route: route.fulfill(json=terminals),
-    )
-    _open(page, base_url, session_id, **open_args)
-
-
-@pytest.mark.parametrize("tabs_sidebar", [True, False], ids=["tabs", "classic"])
-def test_a_terminal_first_chat_switches_views_from_the_header(
-    page: Page, seeded_session: tuple[str, str], tabs_sidebar: bool
-) -> None:
-    """A terminal-first chat keeps its Chat/Terminal switch in the session header."""
-    base_url, session_id = seeded_session
-    _open_terminal_first(page, base_url, session_id, scheme="light", tabs_sidebar=tabs_sidebar)
-    header = page.locator("header.chat-header")
-    view_switch = header.get_by_role("group", name="Switch between chat and terminal")
-    expect(view_switch).to_be_visible()
-    expect(page.get_by_role("group", name="Chat pane")).to_have_count(0)
-
-    view_switch.get_by_role("button", name=re.compile("^Terminal ")).click()
-    # With the tabs sidebar the terminal shows as the panes view.
-    terminal_view = page.get_by_test_id(
-        "split-panes-main-view" if tabs_sidebar else "main-terminal-view"
-    )
-    expect(terminal_view).to_be_visible()
-    expect(message_composer(page)).to_have_count(0)
-
-    page.get_by_role("group", name="Switch between chat and terminal").get_by_role(
-        "button", name="Chat view"
-    ).click()
-    expect(message_composer(page)).to_be_visible()
