@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import copy
 import math
+import re
 import threading
 import time
 from collections import OrderedDict
@@ -68,12 +69,15 @@ _kept: OrderedDict[tuple[str, str], _Kept] = OrderedDict()
 _generation = 0
 
 _ON: ContextVar[bool] = ContextVar("github_etag_reads", default=False)
+# A full commit SHA (SHA-1 or SHA-256), the only head that goes into a probe's path.
+_COMMIT_SHA = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 
 
-def _stamped_on(stamp: object) -> bool:
+def _stamp(stamp: object) -> bool | None:
+    """``True`` or ``False`` for a stamp that says so, ``None`` for a missing or unknown one."""
     if isinstance(stamp, str):
-        return stamp.strip().lower() in ("true", "1")
-    return stamp is True
+        stamp = {"true": True, "1": True, "false": False, "0": False}.get(stamp.strip().lower())
+    return stamp if isinstance(stamp, bool) else None
 
 
 @contextmanager
@@ -81,13 +85,15 @@ def scope(stamp: object) -> Iterator[None]:
     """Read GitHub in the block as the server's ``github_etag_reads`` stamp says.
 
     :param stamp: The request's ``github_etag_reads`` value. Only ``True`` (``"true"`` or
-        ``"1"`` in a query string) turns it on; an older server's missing value is off.
-        Off forgets every kept read, so turning the flag off leaves nothing behind.
+        ``"1"`` in a query string) turns it on. An explicit off (``False``, ``"false"`` or
+        ``"0"``), which the server stamps on every GitHub request while the flag is off,
+        forgets every kept read. A missing stamp, as on a host's file reads or from an
+        older server, is off for the block and forgets nothing.
     """
-    on = _stamped_on(stamp)
-    if not on:
+    stamped = _stamp(stamp)
+    if stamped is False:
         forget_all()
-    token = _ON.set(on)
+    token = _ON.set(stamped is True)
     try:
         yield
     finally:
@@ -207,15 +213,22 @@ def _pages(total_count: int | None) -> int | None:
     return max(1, math.ceil(total_count / _CHECK_RUNS_PER_PAGE))
 
 
-def keep(read: Pass, data: dict[str, Any], head_sha: object) -> None:
+def keep(read: Pass, data: dict[str, Any], head_sha: object, *, reusable: bool = True) -> None:
     """Keep a read the caller just made, with the ETags its probes got before it.
 
-    Nothing is kept when the host changed the PR since the probes began, when the head moved
-    (the check ETags were for another commit), or when it has too many check runs to probe.
+    Nothing is kept when the host changed the PR since the probes began, or when it has too
+    many check runs to probe. A head that moved drops the old head's check ETags.
+
+    :param head_sha: The read's head commit; anything but a full SHA keeps nothing.
+    :param reusable: ``False`` for a read that mustn't stand in for later ones; it also drops
+        the read kept before it, which is older.
     """
-    sha = head_sha if isinstance(head_sha, str) and head_sha else None
+    sha = head_sha if isinstance(head_sha, str) and _COMMIT_SHA.fullmatch(head_sha) else None
     with _lock:
         if read.generation != _generation:
+            return
+        if sha is None or not reusable:
+            _kept.pop(read.key, None)
             return
         previous = _kept.get(read.key)
         etags = dict(read.etags)

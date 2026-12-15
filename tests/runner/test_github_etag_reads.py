@@ -4,6 +4,7 @@ conditional REST answers say; gh is faked at the process boundary so the real ``
 from __future__ import annotations
 
 import json
+import time
 from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any
@@ -40,6 +41,9 @@ class FakeGitHub:
     calls: list[tuple[list[str], dict[str, str] | None]] = field(default_factory=list)
     pr_reads: int = 0
     echo_etags: bool = True
+    merge_state: str = "CLEAN"
+    # The timeout each REST probe ran with.
+    probe_timeouts: list[float] = field(default_factory=list)
 
     def change(self, endpoint: str) -> None:
         self.etags[endpoint] = f'W/"{endpoint}-{len(self.calls)}"'
@@ -50,15 +54,17 @@ class FakeGitHub:
     def run(
         self, argv: list[str], *, cwd: str, timeout: float, env: dict[str, str] | None = None
     ) -> tuple[int | None, str, str]:
-        del cwd, timeout
+        del cwd
         self.calls.append((argv, env))
         if argv[1:3] == ["pr", "view"]:
             self.pr_reads += 1
             pr = {"number": 7, "url": _URL, "title": self.title, "headRefOid": self.head}
+            pr["mergeStateStatus"] = self.merge_state
             return 0, json.dumps({**pr, "read": self.pr_reads}), ""
         if argv[1:3] == ["auth", "token"]:
             return 0, "active-token\n", ""
         assert argv[1] == "api" and "--include" in argv, argv
+        self.probe_timeouts.append(timeout)
         endpoint = next(word for word in argv[2:] if word.startswith("repos/"))
         if endpoint in self.failures:
             return self.failures[endpoint]
@@ -105,6 +111,9 @@ def _warm(github: FakeGitHub) -> None:
     """Two reads: the first learns the head, the second the check ETags for it."""
     assert _read()["read"] == 1
     assert _read()["read"] == 2
+    # With no account chosen, the read runs as the account its probes asked as.
+    reads = [env for argv, env in github.calls if argv[1:3] == ["pr", "view"]]
+    assert [env["GH_TOKEN"] if env else None for env in reads] == ["active-token"] * 2
 
 
 def test_an_unchanged_pr_reuses_its_read_until_the_backstop(github: FakeGitHub) -> None:
@@ -127,6 +136,55 @@ def test_an_unchanged_pr_reuses_its_read_until_the_backstop(github: FakeGitHub) 
     _NOW[0] += github_etag_reads.REUSE_SECONDS
     assert _read()["read"] == 3
     assert _read()["read"] == 3
+
+
+def test_a_reused_read_is_a_copy(github: FakeGitHub) -> None:
+    _warm(github)
+    _read()["title"] = "Changed by a caller"
+    assert _read()["title"] == "First"
+
+
+def test_a_probe_gives_up_soon_and_none_run_near_the_reads_deadline(github: FakeGitHub) -> None:
+    _warm(github)
+    assert github.probe_timeouts
+    assert max(github.probe_timeouts) <= github_resource._PROBE_TIMEOUT_SECONDS
+    github.probe_timeouts.clear()
+
+    # Too little of the deadline is left to spend any on a probe: the read gets all of it.
+    with github_resource._gh_deadline_scope(time.monotonic() + 4):
+        assert _read()["read"] == 3
+    assert github.probe_timeouts == []
+
+
+def test_a_read_whose_merge_state_is_still_unknown_isnt_reused(github: FakeGitHub) -> None:
+    _warm(github)
+    github.merge_state = "UNKNOWN"
+    _NOW[0] += github_etag_reads.REUSE_SECONDS
+
+    # GitHub is still working mergeability out: each poll reads until it has.
+    assert [_read()["read"] for _ in range(3)] == [3, 4, 5]
+    assert not github_etag_reads._kept
+    github.merge_state = "BEHIND"
+    assert [_read()["read"] for _ in range(3)] == [6, 7, 7]
+
+
+def test_a_head_that_isnt_a_commit_sha_is_never_probed(github: FakeGitHub) -> None:
+    github.head = "x/../../user"
+
+    assert [_read()["read"] for _ in range(3)] == [1, 2, 3]
+    assert github.probes() == [_ISSUE] * 3
+    assert not github_etag_reads._kept
+
+
+def test_kept_reads_are_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(github_etag_reads, "_KEPT_LIMIT", 2)
+    github_etag_reads.forget_all()
+    for number in (1, 2, 3):
+        read = github_etag_reads.Pass(
+            (f"{_URL}{number}", ""), github_etag_reads.generation(), None, {}, None
+        )
+        github_etag_reads.keep(read, {"number": number}, "a" * 40)
+    assert [key[0] for key in github_etag_reads._kept] == [f"{_URL}2", f"{_URL}3"]
 
 
 @pytest.mark.parametrize("changed", ["issue", "checks", "status"])
@@ -190,9 +248,21 @@ def test_a_rate_limited_probe_is_not_the_reads_answer(github: FakeGitHub) -> Non
     assert watch.limit is None
 
 
+def test_an_unstamped_request_is_off_but_forgets_nothing(github: FakeGitHub) -> None:
+    _warm(github)
+    # A host's file reads and an older server's requests carry no stamp.
+    with pr_resource.github_read_budget_scope(None, None):
+        assert not github_etag_reads.enabled()
+    with github_resource._gh_call_count_scope() as count:
+        assert _read(None)["read"] == 3
+    assert Counter(command for command, _ in count.by_command.elements()) == {"pr view": 1}
+    # The read kept from before still stands in for the next stamped request.
+    assert _read()["read"] == 2
+
+
 def test_off_sends_no_probe_and_forgets_every_kept_read(github: FakeGitHub) -> None:
     _warm(github)
-    for stamp in (False, None, "false", "0"):
+    for stamp in (False, "false", "0"):
         github.calls.clear()
         with github_resource._gh_call_count_scope() as count:
             assert _read(stamp)["read"] > 2
@@ -259,6 +329,7 @@ def test_the_hosts_own_change_reads_again(
 
     monkeypatch.setattr(github_resource, "_run", changed_while_reading)
     assert _read()["read"] == 6
+    assert not github_etag_reads._kept
     monkeypatch.setattr(github_resource, "_run", run)
     assert _read()["read"] == 7
 
@@ -284,6 +355,11 @@ def test_more_check_runs_than_it_probes_always_reads(github: FakeGitHub) -> None
         # Only a well-formed entity tag is ever sent back in a header.
         ((0, 'HTTP/2.0 200 OK\r\nEtag: "a"b"\r\n\r\n', ""), ("failed", None)),
         ((0, "HTTP/2.0 200 OK\r\nEtag: abc\r\n\r\n", ""), ("failed", None)),
+        ((0, f'HTTP/2.0 200 OK\r\nEtag: "{"a" * 511}"\r\n\r\n', ""), ("failed", None)),
+        (
+            (0, f'HTTP/2.0 200 OK\r\nEtag: "{"a" * 510}"\r\n\r\n', ""),
+            ("changed", f'"{"a" * 510}"'),
+        ),
         ((1, "", "unexpected end of JSON input"), ("failed", None)),
         ((0, 'HTTP/2.0 404 Not Found\r\nEtag: "abc"\r\n\r\n', ""), ("failed", None)),
     ],

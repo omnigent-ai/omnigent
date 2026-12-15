@@ -2076,6 +2076,11 @@ def _pr_json_outcome(
 # RFC 9110's entity-tag: an optional weak prefix, then visible ASCII but '"' between quotes.
 _ENTITY_TAG = re.compile(r'(?:W/)?"[\x21\x23-\x7e]*"')
 _HTTP_STATUS = re.compile(r"HTTP/[0-9.]+ (\d{3})")
+_MAX_ETAG_LENGTH = 512
+# A probe gives up sooner than a read, and none run when less of the read's deadline is left,
+# so a slow REST answer costs the read at most this, never its own time.
+_PROBE_TIMEOUT_SECONDS = 3.0
+_PROBE_MIN_DEADLINE_SECONDS = 2 * _PROBE_TIMEOUT_SECONDS
 
 
 def _probe_answer(result: tuple[int | None, str, str]) -> github_etag_reads.ProbeAnswer:
@@ -2097,7 +2102,7 @@ def _probe_answer(result: tuple[int | None, str, str]) -> github_etag_reads.Prob
         ),
         None,
     )
-    if etag is not None and not _ENTITY_TAG.fullmatch(etag):
+    if etag is not None and (len(etag) > _MAX_ETAG_LENGTH or not _ENTITY_TAG.fullmatch(etag)):
         etag = None
     code = status.group(1)
     if code == "304":
@@ -2131,6 +2136,9 @@ def _pr_json_unless_unchanged(
     """
     if not github_etag_reads.enabled() or not _known_github_host(reference.host):
         return _pr_json_outcome(root, reference, fields)
+    deadline = _gh_deadline.get()
+    if deadline is not None and deadline - time.monotonic() < _PROBE_MIN_DEADLINE_SECONDS:
+        return _pr_json_outcome(root, reference, fields)
     # ETags and comment rights are one account's; pin gh's active one when none is chosen.
     token = _pr_token(root, reference)
     if token is None and not _in_sandbox():
@@ -2143,7 +2151,7 @@ def _pr_json_unless_unchanged(
     def ask(endpoint: str, etag: str | None) -> github_etag_reads.ProbeAnswer:
         condition = ["-H", f"If-None-Match: {etag}"] if etag else []
         argv = ["api", *host, "--include", *condition, endpoint, "--jq", ".total_count // empty"]
-        return _probe_answer(_gh(argv, cwd=root, token=token))
+        return _probe_answer(_gh(argv, cwd=root, token=token, timeout=_PROBE_TIMEOUT_SECONDS))
 
     binding = _bound_pr_token.set((reference.url, token))
     try:
@@ -2156,7 +2164,10 @@ def _pr_json_unless_unchanged(
     finally:
         _bound_pr_token.reset(binding)
     if data is not None:
-        github_etag_reads.keep(read, data, data.get("headRefOid"))
+        # GitHub works out mergeability after a push or a base move; read again until it has.
+        merge_state = data.get("mergeStateStatus")
+        unknown = isinstance(merge_state, str) and merge_state.upper() == "UNKNOWN"
+        github_etag_reads.keep(read, data, data.get("headRefOid"), reusable=not unknown)
     return data, outcome
 
 
