@@ -1150,8 +1150,15 @@ class SqlAlchemyPermissionStore(PermissionStore):
     def user_exists(self, user_id: str) -> bool:
         """Check for a user row. See base class for contract."""
         with self._session("select_user_exists") as session:
-            row = session.get(SqlUser, (current_workspace_id(), user_id))
-            return row is not None and row.deleted_at is None
+            return session.execute(
+                select(
+                    exists().where(
+                        SqlUser.workspace_id == current_workspace_id(),
+                        SqlUser.id == user_id,
+                        SqlUser.deleted_at.is_(None),
+                    )
+                )
+            ).scalar_one()
 
     def list_users(self, *, limit: int = 1000) -> list[Account]:
         """List every real user row. See base class for contract."""
@@ -1174,8 +1181,15 @@ class SqlAlchemyPermissionStore(PermissionStore):
     def is_admin(self, user_id: str) -> bool:
         """Check the admin flag. See base class for contract."""
         with self._session("select_user_admin_status") as session:
-            row = session.get(SqlUser, (current_workspace_id(), user_id))
-            return row is not None and row.deleted_at is None and row.is_admin
+            return bool(
+                session.execute(
+                    select(SqlUser.is_admin).where(
+                        SqlUser.workspace_id == current_workspace_id(),
+                        SqlUser.id == user_id,
+                        SqlUser.deleted_at.is_(None),
+                    )
+                ).scalar_one_or_none()
+            )
 
     def set_admin(self, user_id: str, is_admin: bool) -> None:
         """Set the admin flag on an existing user. See base class for contract."""
@@ -1227,13 +1241,31 @@ class SqlAlchemyPermissionStore(PermissionStore):
             return None
         if effective_admin(self.is_admin(user_id)):
             return LEVEL_OWNER
-        grant = self.get(user_id, conversation_id)
-        public_grant = self.get(RESERVED_USER_PUBLIC, conversation_id)
+        if type(self).get is not SqlAlchemyPermissionStore.get:
+            # Deployment stores may translate ids or add policy in their lookup.
+            grant = self.get(user_id, conversation_id)
+            public_grant = self.get(RESERVED_USER_PUBLIC, conversation_id)
+            user_level = grant.level if grant is not None else None
+            public_level = public_grant.level if public_grant is not None else None
+        else:
+            # Scalar probes preserve database collation semantics for principal ids.
+            probes = [
+                select(SqlSessionPermission.level)
+                .where(
+                    SqlSessionPermission.workspace_id == current_workspace_id(),
+                    SqlSessionPermission.user_id == principal,
+                    SqlSessionPermission.conversation_id == conversation_id,
+                )
+                .scalar_subquery()
+                for principal in (user_id, RESERVED_USER_PUBLIC)
+            ]
+            with self._session("get_permission_level") as session:
+                user_level, public_level = session.execute(select(*probes)).one()
         levels = [
             level
             for level in (
-                grant.level if grant is not None else None,
-                effective_public_level(public_grant.level if public_grant else None),
+                user_level,
+                effective_public_level(public_level),
             )
             if level is not None
         ]

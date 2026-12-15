@@ -254,6 +254,8 @@ async def test_the_server_registers_the_provider_for_its_lifetime(
         assert provider._runtime is app.state.factory
     envelope = json.loads(body)[SESSION_INIT_PAYLOAD_KEY]
     text = envelope.pop("session_instructions", None)
+    # Only the Lead's session of an active project is offered its setup skill.
+    assert envelope.pop("session_skills", None) == (["setup-project"] if empty_lead else [])
     assert envelope == json.loads(unregistered)[SESSION_INIT_PAYLOAD_KEY]
     expected = "\n\n".join(
         (

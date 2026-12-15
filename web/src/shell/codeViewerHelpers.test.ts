@@ -1003,6 +1003,7 @@ describe("getSelectionOffsets", () => {
 
 describe("large Markdown routing", () => {
   it.each([
+    ["markdown", "a".repeat(256 * 1024 + 1), false],
     ["markdown", "a".repeat(MAX_RICH_MARKDOWN_BYTES), false],
     ["markdown", "a".repeat(MAX_RICH_MARKDOWN_BYTES + 1), true],
     ["markdown", "é".repeat(MAX_RICH_MARKDOWN_BYTES / 2), false],

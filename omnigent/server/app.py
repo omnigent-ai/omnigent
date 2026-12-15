@@ -13,7 +13,6 @@ import posixpath
 import re
 import tarfile
 import time
-import uuid
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import AbstractContextManager, asynccontextmanager, suppress
 from dataclasses import dataclass
@@ -266,6 +265,7 @@ from omnigent.stores.user_settings_store import (
 )
 from omnigent.tools.builtins.session_message import SESSION_MESSAGE_MAX_CHARS
 from omnigent.util.event_loop_watchdog import monitor_event_loop
+from omnigent.util.uuid import nonsecret_uuid4_hex
 
 if TYPE_CHECKING:
     from omnigent.db.utils import SchemaOptions
@@ -1166,7 +1166,7 @@ class _HttpMetricsMiddleware:
         :param send: ASGI send callable.
         """
         request = Request(scope, receive)
-        request_id = uuid.uuid4().hex
+        request_id = nonsecret_uuid4_hex()
         request.state.audit_request_id = request_id
         set_request_id_for_access_log(request_id)
         set_current_request_id(request_id)
@@ -2453,6 +2453,21 @@ def _ensure_default_genie_agent(
     return owned
 
 
+def _runner_owner_from_bound_sessions(conversation_store: Any, runner_id: str) -> str | None:
+    """Return the owner of the session that launched the runner, if known."""
+    for conv in conversation_store.list_conversations_by_runner_id(runner_id):
+        is_child = conv.parent_conversation_id is not None
+        if is_child:
+            # A co-located child is not the runner's launch session.
+            parent = conversation_store.get_conversation(conv.parent_conversation_id)
+            if parent is not None and parent.runner_id == runner_id:
+                continue
+        owner = conversation_store.get_session_owner(conv.id, owner_only=is_child)
+        if owner is not None:
+            return owner
+    return None
+
+
 def create_app(
     agent_store: AgentStore,
     file_store: FileStore,
@@ -3442,6 +3457,12 @@ def create_app(
             # endpoint. Best-effort — individual close failures are logged
             # inside shutdown_all().
             await _mcp_pool.shutdown_all()
+            if space_store is not None:
+                # Off the loop: closing can join threads and close database connections.
+                try:
+                    await asyncio.to_thread(space_store.close)
+                except Exception:
+                    _logger.exception("Space store failed to close at shutdown")
 
     from omnigent.server.auth import AccountAuthorityMiddleware, UnifiedAuthProvider
 
@@ -6825,11 +6846,7 @@ def create_app(
                 return runner_account_store.with_runner_authority(runner_id, lambda owner: owner)
             except OmnigentError:
                 return None
-        for conv in conversation_store.list_conversations_by_runner_id(runner_id):
-            owner = conversation_store.get_session_owner(conv.id)
-            if owner is not None:
-                return owner
-        return None
+        return _runner_owner_from_bound_sessions(conversation_store, runner_id)
 
     # WS tunnel endpoint for runners (RUNNER.md §2-3).
     app.include_router(
