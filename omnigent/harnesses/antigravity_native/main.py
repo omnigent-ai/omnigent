@@ -813,7 +813,7 @@ async def _bound_runner_argv_token_refusal(
     :returns: The runner's refusal message, or ``None``.
     """
     try:
-        resp = await client.get(
+        resp = await client.get(  # custom-lint: disable=server-call-retry -- best-effort poll
             f"/v1/sessions/{url_component(session_id)}",
             params={
                 "include_items": False,
