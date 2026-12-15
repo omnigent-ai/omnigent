@@ -112,6 +112,7 @@ MANAGER_OVERRIDES: dict[str, Any] = {
     "effort": "low",
     "cost_control": {"max_usd": 5},
     "subagent_routing": {"default": "m1"},
+    "auto_compact_window": 180_000,
 }
 
 
@@ -246,7 +247,7 @@ async def test_a_rename_keeps_the_id_and_names_stay_unique(
     assert "project-specific instructions" in oversized.json()["error"]["message"]
 
 
-async def test_agents_edit_only_what_an_agent_made_and_never_act_for_the_owner_in_person(
+async def test_agents_edit_unprotected_roles_and_never_act_for_the_owner_in_person(
     board: Any, db_uri: str
 ) -> None:
     client, _, project_id = board
@@ -260,13 +261,17 @@ async def test_agents_edit_only_what_an_agent_made_and_never_act_for_the_owner_i
         _url(project_id, f"/{helper['id']}"), json={"instructions": "Help."}, headers=agent
     )
     assert edited.status_code == 200, edited.text
+    # A role a person created is the agent's to edit too, unless it's protected.
+    edited = await client.patch(
+        _url(project_id, f"/{owners}"), json={"instructions": "Review."}, headers=agent
+    )
+    assert edited.status_code == 200 and edited.json()["instructions"] == "Review.", edited.text
     # The charter and owner-only overrides refuse a verified agent and an unnamed one.
     token_only = _token_only(ALICE)
     picked = {"name": "Picked", "session_overrides": {"harness": "codex"}}
     spoofed = {**AS_ALICE, ORCHESTRATION_SOURCE_HEADER: uuid.uuid4().hex}
     for headers in (agent, token_only):
         for suffix, payload in (
-            (f"/{owners}", {"instructions": "x"}),
             (f"/{LEAD}", {"instructions": "x"}),
             (f"/{helper['id']}", {"session_overrides": {"permission_mode": "plan"}}),
         ):
@@ -359,8 +364,8 @@ async def test_managers_in_person_edit_the_lead_router_and_reviewer(
             )
             assert owned.status_code == 200, (identity_id, edit, owned.text)
 
-    # Any other identity keeps the usual levels: a Manager edits every field, an agent
-    # the identities agents made, and owner-only overrides stay the owner's.
+    # Any other identity keeps the usual levels: a Manager and an agent edit its name and
+    # instructions, and owner-only overrides stay the owner's.
     for headers, name in ((AS_BOB, "Plain by Bob"), (agent, "Plain by an agent")):
         for edit in _edits(name):
             edited = await client.patch(_url(project_id, f"/{plain}"), json=edit, headers=headers)
@@ -1013,7 +1018,7 @@ async def test_a_manager_is_refused_each_launch_override_the_owner_sets(
 
 
 async def test_only_the_owner_and_the_owners_agents_see_owner_only_settings(
-    board: Any, db_uri: str, tmp_path: Path
+    board: Any, db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Anyone but the owner and the owner's agents gets no owner-only overrides and no
     agent reference, whatever their level, from the routes and the tools alike, and no
@@ -1045,13 +1050,10 @@ async def test_only_the_owner_and_the_owners_agents_see_owner_only_settings(
         _as(db_uri, session, turn_user)
         failed, page = await _call(client, session, "identity_list")
         assert not failed, page
+        assert next(item for item in page["data"] if item["id"] == owner_view["id"]) == owner_view
         return [
             single.json(),
-            *(
-                item
-                for item in (*listing.json()["data"], *page["data"])
-                if item["id"] == owner_view["id"]
-            ),
+            *(item for item in listing.json()["data"] if item["id"] == owner_view["id"]),
         ]
 
     for shown in await views(AS_ALICE, ALICE) + await views(_from_agent(db_uri, ALICE), ALICE):
@@ -1078,6 +1080,37 @@ async def test_only_the_owner_and_the_owners_agents_see_owner_only_settings(
     owned = (await client.get(url, headers=AS_ALICE)).json()
     assert owned["agent_id"] == agent_id
     assert owned["session_overrides"] == {**overrides, "model": "m2"}
+
+    local_headers = _from_agent(db_uri, ALICE)
+    local_headers.pop("X-Forwarded-Email")
+    monkeypatch.setenv("OMNIGENT_LOCAL_SINGLE_USER", "1")
+    local_app, _provider = _app(db_uri, tmp_path, "factory")
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=local_app), base_url="http://test"
+        ) as local_client:
+            local_project = await local_client.post("/v1/projects", json={"name": "Local"})
+            assert local_project.status_code == 200, local_project.text
+            local_project_id = local_project.json()["id"]
+            local_app.state.factory.settings.update(
+                local_project_id, actor_user_id="local", changes={"enabled": True}
+            )
+            project = SqlAlchemyProjectStore(db_uri).get(local_project_id, user_id="local")
+            assert project is not None
+            SqlProjectShareProvider(db_uri).grant(project, ALICE, LEVEL_READ, actor="local")
+            local_role = await local_client.post(
+                _url(local_project_id),
+                json={"name": "Helper", "session_overrides": {"workspace": "/work/local"}},
+            )
+            assert local_role.status_code == 200, local_role.text
+            assert local_role.json()["session_overrides"] == {"workspace": "/work/local"}
+            local_view = await local_client.get(
+                _url(local_project_id, f"/{local_role.json()['id']}"), headers=local_headers
+            )
+            assert local_view.status_code == 200, local_view.text
+            assert local_view.json()["session_overrides"] == {}
+    finally:
+        local_app.state.factory.close()
 
 
 async def test_a_manager_still_sets_model_effort_cost_control_and_subagent_routing(

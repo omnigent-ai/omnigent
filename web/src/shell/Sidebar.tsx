@@ -6,11 +6,13 @@ import {
   nestedSessionSidebarKey,
 } from "@/lib/nestedSessionDrafts";
 import {
+  EVERY_SESSION_FAMILY_COLLAPSED,
   heldFolderRows,
   orderSessionFamilies,
   isIndentedSibling,
   isSessionPinned,
   sessionFamilyGroups,
+  type CollapsedSessionFamilies,
 } from "@/lib/sessionFamilies";
 import { isSupersededWrite } from "@/lib/supersededWrite";
 import { filterSessionScope, sessionVisibility } from "@/lib/sessionVisibility";
@@ -35,7 +37,10 @@ import {
   useProjectFolderPageSize,
 } from "@/lib/projectFolderPaginationPreferences";
 import { useSessionRowQuickActions } from "@/lib/sessionRowQuickActionsPreferences";
+import { useNestedAgentsPlacement } from "@/lib/nestedAgentsPlacementPreferences";
 import { FactoryAvatar } from "@/projectHome/FactoryAvatar";
+import { apiRoleId, personName } from "@/projectHome/factoryTicketLabels";
+import { LEAD_IDENTITY_ID } from "@/lib/factoryApi";
 import {
   useFactorySessionRole,
   useFactorySessionProjectFixed,
@@ -60,7 +65,6 @@ import {
   type RefObject,
   createContext,
   type ContextType,
-  Fragment,
   memo,
   useCallback,
   useContext,
@@ -157,7 +161,7 @@ import {
   useSortable,
 } from "@dnd-kit/sortable";
 import { useProjectOrder, useSaveProjectOrder } from "@/hooks/useProjectOrder";
-import { useIsMutating, useQueries, useQueryClient } from "@tanstack/react-query";
+import { useIsMutating, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { PIN_WRITE_MUTATION_KEY } from "@/lib/sessionListCache";
 import {
   canFlagUnread,
@@ -234,10 +238,11 @@ import {
   setConversationPinned,
   useRenameConversation,
   useAutomationsEnabled,
+  type ProjectSummary,
 } from "@/hooks/useConversations";
 import { fetchConversationById, useOpenSessionRow } from "@/hooks/useOpenSessionRow";
 import { isOwnerLevel } from "@/lib/permissionsApi";
-import { ProjectMembersNotMovedError } from "@/lib/projectsApi";
+import { getProject, projectByIdKey, ProjectMembersNotMovedError } from "@/lib/projectsApi";
 import { useHosts, type Host } from "@/hooks/useHosts";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
@@ -294,7 +299,7 @@ import { ProjectRowIcon } from "./ProjectPicker";
 import { EmojiPicker } from "@/components/ProjectIconPicker";
 import { SessionStateBadge } from "@/components/SessionStateBadge";
 import { useSessionRunnerOnline } from "@/hooks/RunnerHealthProvider";
-import { useActiveRootSessionId } from "@/hooks/useSession";
+import { sessionQueryOptions, useActiveRootSessionId } from "@/hooks/useSession";
 import { stateAsOf } from "@/hooks/useSessionPullRequests";
 import { isSessionStoppable } from "@/lib/sessionStop";
 import { SidebarEditRow } from "./SidebarEditRow";
@@ -302,19 +307,18 @@ import { USER_SESSION_TITLE_MAX_CHARS } from "@/lib/sessionTitles";
 import { isInClosedSidebar, registerSidebarRename } from "./sidebarRename";
 import { hasSessionDraft, useHasSessionDraft, useSessionDraftIds } from "@/lib/sessionDrafts";
 import { useOptimisticTitle } from "@/lib/optimisticTitles";
-import { withUnreadState, type SessionState } from "@/hooks/useSessionState";
+import type { SessionState } from "@/hooks/useSessionState";
 import { useSessionBadgeStates } from "@/hooks/useSessionBadgeStates";
 import { useSessionIndicatorState } from "@/hooks/useSessionIndicatorState";
+import { hiddenRowsMarkerState } from "@/shell/hiddenRowsMarker";
 import { useChatStore } from "@/store/chatStore";
 import {
   isConversationUnseen,
   isExplicitlyUnread,
   markConversationRead,
   markConversationUnread,
-  useReadStateSnapshot,
   useUnseenTick,
 } from "@/hooks/useUnseenConversations";
-import { collectUnreadInboxItems } from "@/lib/inbox";
 import { cn } from "@/lib/utils";
 import { parseSessionPullRequestUrl } from "@/lib/sessionPullRequestUrl";
 import { usePullRequestsV2 } from "@/lib/workspaceSurfaces";
@@ -438,6 +442,7 @@ import {
   SessionHarnessIcon,
   sessionLocationLabel,
   sessionRepoName,
+  SessionMetaLine,
   SessionUpdatedLabel,
   useSessionBranch,
 } from "./sessionRowMeta";
@@ -457,14 +462,21 @@ import {
   SIDEBAR_GRID_MEMBER_HIGHLIGHT,
   SIDEBAR_GRID_SELECTED_RING,
   SIDEBAR_OPEN_MENU_HIGHLIGHT,
+  SIDEBAR_FAMILY_BRANCH,
   SIDEBAR_FAMILY_LINE,
+  SIDEBAR_FAMILY_STEM,
 } from "./sidebarStyles";
 import { isCanvasPathname } from "@/canvas/canvasNavigation";
 import {
   PROJECT_ID_PARAM,
   projectHomePath,
+  projectLeadHomePath,
   projectNameFromHomePath,
 } from "@/projectHome/projectHomeNavigation";
+import {
+  resolvedSharedProjectId,
+  sharedProjectLookupOptions,
+} from "@/projectHome/useFactoryProject";
 import { getEmbedRoot } from "../lib/host";
 import { canCreateProject, projectsMatching } from "./projectChoices";
 import {
@@ -824,6 +836,9 @@ export function computeShiftSelectRange(
 /** Stable empty array for the pinned-conversations fallback (referential
     equality keeps dependent memos from re-firing while the query loads). */
 const EMPTY_CONVERSATIONS: Conversation[] = [];
+// Stable while hosts and projects load: a fresh [] would re-render every row.
+const EMPTY_HOSTS: Host[] = [];
+const EMPTY_PROJECTS: ProjectSummary[] = [];
 
 /**
  * One-time migration of localStorage pins to server-side labels.
@@ -1086,20 +1101,7 @@ function SidebarImpl({
         : availableTab === "shared"
           ? sidebarData.shared
           : sidebarData.sessionList.all;
-  const { conversationId: activeConversationId } = useParams<{ conversationId: string }>();
-  // Unread sessions as the Inbox lists them; like its row dot, the open session
-  // counts only when marked unread.
-  useMutedProjects();
-  const unreadInboxCount = useReadStateSnapshot(
-    () =>
-      collectUnreadInboxItems(
-        sidebarData.inboxRows,
-        (id, updatedAt, status) =>
-          isConversationUnseen(id, updatedAt, status) &&
-          (id !== activeConversationId || isExplicitlyUnread(id)),
-      ).length,
-  );
-  const inboxCount = sidebarData.inboxCount + unreadInboxCount;
+  const inboxCount = sidebarData.inboxCount;
   const inboxCountIncomplete = sidebarData.inboxCountIncomplete;
   const inboxCountCapped = sidebarData.inboxCountCapped;
 
@@ -1256,12 +1258,15 @@ function SidebarImpl({
   const navigate = useNavigate();
   const projectKanban = useProjectKanbanEnabled();
   const location = useLocation();
-  const openProjectHome = useStableCallback((projectName: string, projectId?: string) => {
-    const target = projectHomePath(projectName, projectId);
-    const currentId = new URLSearchParams(location.search).get(PROJECT_ID_PARAM);
-    if (projectName !== projectHomeName || currentId !== (projectId ?? null)) navigate(target);
-    if (isMobileViewport() && !isSideBySideSidebarViewport()) onClose();
-  });
+  const openProjectHome = useStableCallback(
+    (projectName: string, projectId?: string, { openLead = false } = {}) => {
+      const currentId = new URLSearchParams(location.search).get(PROJECT_ID_PARAM);
+      if (openLead) navigate(projectLeadHomePath(projectName, projectId));
+      else if (projectName !== projectHomeName || currentId !== (projectId ?? null))
+        navigate(projectHomePath(projectName, projectId));
+      if (isMobileViewport() && !isSideBySideSidebarViewport()) onClose();
+    },
+  );
   const automationsEnabled = useAutomationsEnabled();
 
   // On /settings the card keeps its chrome but swaps the conversation list
@@ -1879,7 +1884,14 @@ function SidebarImpl({
                   componentId="sidebar.new_chat"
                   aria-keyshortcuts={newSessionAriaShortcut()}
                   onClick={(e) => {
-                    switchTab("mine");
+                    exitSelectionMode();
+                    // Snap back only from a view that hides the new session; "all" shows it.
+                    if (
+                      activeTab === "shared" ||
+                      activeTab === "archived" ||
+                      ownerFilter === "none"
+                    )
+                      switchTab("mine");
                     onNavClick(e);
                   }}
                 >
@@ -2206,7 +2218,7 @@ function ProjectFolder({
   onToggleCollapsed: () => void;
   /** Header click outside its chevron; unset leaves the whole header a collapse toggle. */
   onActivate?: () => void;
-  collapsedFamilies: ReadonlySet<string>;
+  collapsedFamilies: CollapsedSessionFamilies;
   onToggleFamily: (familyId: string) => void;
   pinnedConversationIds: string[];
   /** Jump slot per numbered row (the first ten the sidebar lists). */
@@ -2352,7 +2364,7 @@ function ProjectFolder({
     : heldFolderRows(conversations, activeConversationId, collapsedFamilies);
   const heldIds = new Set(orderSessionFamilies(heldRows, collapsedFamilies).map((row) => row.id));
   const isHidden = (_row: unknown, index: number) => !heldIds.has(conversations[index].id);
-  const marker = projectMarkerState(
+  const marker = hiddenRowsMarkerState(
     conversations.filter(isHidden),
     states.filter(isHidden),
     startingConversationId,
@@ -2360,7 +2372,7 @@ function ProjectFolder({
   // "Show more" carries the badge of the rows it hides, as a collapsed header does.
   const hiddenMarker =
     expanded && visibleCount < conversations.length
-      ? projectMarkerState(
+      ? hiddenRowsMarkerState(
           conversations.slice(visibleCount),
           states.slice(visibleCount),
           startingConversationId,
@@ -2374,9 +2386,10 @@ function ProjectFolder({
     onConversationsLoaded?.(name, conversations, visibleCount);
   }, [name, conversations, visibleCount, onConversationsLoaded]);
 
-  // While the first page loads, show a "Loading…" footer instead of the "No
-  // chats" empty state (which would otherwise flash before rows arrive).
-  const loadingFirstPage = expanded && query.isLoading;
+  // While the first page loads with nothing to show yet, show a "Loading…" footer
+  // instead of the "No sessions" empty state. Gated on having no rows: the footer renders
+  // BELOW the rows, so an ungated spinner reads as a stuck fetch under a loaded list.
+  const loadingFirstPage = expanded && query.isLoading && conversations.length === 0;
 
   // The whole folder (collapsed header included) is a drop target: releasing a
   // dragged session anywhere on it files the session into this project. The
@@ -2483,6 +2496,7 @@ function ProjectFolder({
         loading={query.isFetchingNextPage}
         marker={hiddenMarker}
         onShowMore={showMore}
+        alignTitleWithFamilies={collapsedFamilies !== EVERY_SESSION_FAMILY_COLLAPSED}
       />
     );
   }
@@ -2549,6 +2563,7 @@ function ProjectFolder({
           marker={marker}
           muted={menuActions.mute?.muted}
           conversations={draftRow ? [draftRow, ...display.rows] : display.rows}
+          familyConversations={conversations}
           heldConversations={expanded ? undefined : [...(draftRow ? [draftRow] : []), ...heldRows]}
           listRef={listRef}
           activeConversationId={activeConversationId}
@@ -2657,10 +2672,13 @@ function ProjectShowMoreRow({
   loading,
   marker,
   onShowMore,
+  alignTitleWithFamilies = false,
 }: {
   loading: boolean;
   marker: SessionState | null;
   onShowMore: () => unknown;
+  /** Start the label at the session titles' edge past the family icon gutter. */
+  alignTitleWithFamilies?: boolean;
 }) {
   return (
     <div className="pl-6">
@@ -2676,6 +2694,7 @@ function ProjectShowMoreRow({
           SIDEBAR_ROW,
           "relative flex w-full cursor-pointer items-center text-left text-muted-foreground transition-colors aria-disabled:cursor-default",
           SIDEBAR_HOVER_HIGHLIGHT,
+          alignTitleWithFamilies && "pl-8",
         )}
       >
         {loading ? (
@@ -2712,7 +2731,11 @@ interface ConversationListProps {
   /** Project whose home page is open, if any. */
   projectHomeName: string | null;
   /** Opens a project's home; when set, clicking a project row opens it instead of toggling. */
-  onOpenProjectHome?: (projectName: string, projectId?: string) => void;
+  onOpenProjectHome?: (
+    projectName: string,
+    projectId?: string,
+    options?: { openLead?: boolean },
+  ) => void;
   activeTab: SidebarTab;
   onActiveTabChange: (tab: SidebarTab) => void;
   ownerFilter: SidebarOwnerFilter;
@@ -2786,15 +2809,15 @@ function ConversationList({
   const grids = useGridSessions();
   const nestedDrafts = useNestedSessionDrafts();
   const draftQueryClient = useQueryClient();
-  const [collapsedFamilies, setCollapsedFamilies] = useState<Set<string>>(
+  const [storedCollapsedFamilies, setCollapsedFamilies] = useState<Set<string>>(
     () => new Set(readStoredStringList(COLLAPSED_SESSION_FAMILIES_STORAGE_KEY)),
   );
   useEffect(() => {
     writeStoredStringList(
       COLLAPSED_SESSION_FAMILIES_STORAGE_KEY,
-      [...collapsedFamilies].slice(-MAX_STORED_COLLAPSED_SESSION_FAMILIES),
+      [...storedCollapsedFamilies].slice(-MAX_STORED_COLLAPSED_SESSION_FAMILIES),
     );
-  }, [collapsedFamilies]);
+  }, [storedCollapsedFamilies]);
   const toggleFamily = useCallback((familyId: string) => {
     setCollapsedFamilies((previous) => {
       const next = new Set(previous);
@@ -2806,10 +2829,15 @@ function ConversationList({
   // Row-invariant values resolved once here and shared with rows via context
   // (see IsMobileContext etc.), so each row doesn't run its own copy.
   const isMobile = useIsMobileViewport();
+  // Phones hide the session title, so they keep nested agents in the sidebar.
+  const nestedAgentsInTitle = useNestedAgentsPlacement() === "title" && !isMobile;
+  const collapsedFamilies: CollapsedSessionFamilies = nestedAgentsInTitle
+    ? EVERY_SESSION_FAMILY_COLLAPSED
+    : storedCollapsedFamilies;
   const serverInfo = useServerInfo();
   // Host metadata is shared by every row tooltip. Resolve it once at the list
   // owner so ordinary rows do not each create their own polling observer.
-  const { data: hosts = [], isLoading: hostsLoading } = useHosts({ includeSandbox: true });
+  const { data: hosts = EMPTY_HOSTS, isLoading: hostsLoading } = useHosts({ includeSandbox: true });
   const hostsById = useMemo(
     () => new Map(hosts.map((host) => [host.host_id, host] as const)),
     [hosts],
@@ -3008,7 +3036,7 @@ function ConversationList({
 
   // Project folders ({ id, name }) for grouping sessions — first-class id
   // and/or the legacy omni_project label, unioned server-side.
-  const { data: projects = [] } = useProjects();
+  const { data: projects = EMPTY_PROJECTS } = useProjects();
   const sharedProjects = useSidebarSharedProjects(
     multiUser && (ownerFilter === "shared" || ownerFilter === "all"),
   );
@@ -3479,6 +3507,16 @@ function ConversationList({
       return next;
     });
   }, []);
+  // A new Factory project also opens its page, with its Lead's chat beside the board. Its id
+  // pins the Lead request to it while the project list catches up, so a shared namesake can't
+  // take the request.
+  const openCreatedProject = useCallback(
+    (projectName: string, { id, factory }: { id: string; factory: boolean }) => {
+      expandProject(projectName);
+      if (factory) onOpenProjectHome?.(projectName, id, { openLead: true });
+    },
+    [expandProject, onOpenProjectHome],
+  );
   // Expansion is keyed by name, so carry it over a rename; otherwise the
   // renamed folder reopens collapsed, listing only the open session.
   const renameExpandedProject = useCallback((oldName: string, newName: string) => {
@@ -3494,6 +3532,66 @@ function ConversationList({
   const navigate = useNavigate();
   const location = useLocation();
   const projectHomeId = new URLSearchParams(location.search).get(PROJECT_ID_PARAM);
+  // The open board's row: its name matches, and so does the URL's project id when present.
+  const projectHomeRowActive = (project: { name: string; id?: string | null }) =>
+    projectHomeName === project.name && (projectHomeId === null || projectHomeId === project.id);
+  // By name alone the board opens the viewer's own namesake first, else the one shared
+  // project it finds. This observer never fetches; it shares the board's options so a
+  // refetch it happens to drive runs the real lookup, without retries.
+  const sharedProjectLookup = useQuery({
+    ...sharedProjectLookupOptions(projectHomeName ?? ""),
+    enabled: false,
+  });
+  // Observe page data without fetching another session or project list.
+  const openSession = useQuery({
+    ...sessionQueryOptions(activeId ?? null),
+    enabled: false,
+  });
+  const openSessionProjectRow = allConversations.find((row) => row.id === activeId);
+  const openSessionProjectId = openSessionProjectRow
+    ? openSessionProjectRow.project_id
+    : openSession.data?.projectId;
+  const openSessionIsLead =
+    openSession.data?.id === activeId &&
+    openSession.data?.parentSessionId == null &&
+    apiRoleId(openSession.data?.labels?.["omnigent.project_identity_id"] ?? "") ===
+      LEAD_IDENTITY_ID &&
+    openSessionProjectId === openSession.data?.projectId;
+  const openProjectId =
+    projectHomeName !== null
+      ? (projectHomeId ??
+        (projects.some((project) => project.name === projectHomeName)
+          ? null
+          : resolvedSharedProjectId(sharedProjectLookup)))
+      : openSessionIsLead
+        ? openSessionProjectId
+        : null;
+  const openProject = useQuery({
+    queryKey: projectByIdKey(openProjectId),
+    queryFn: () => getProject(openProjectId!),
+    enabled: false,
+    staleTime: 30_000,
+    retry: false,
+  });
+  const temporarySharedProject =
+    multiUser &&
+    ownerFilter === "mine" &&
+    !openProject.error &&
+    openProject.data?.id === openProjectId &&
+    openProject.data?.shared === true
+      ? openProject.data
+      : null;
+  const visibleSharedProjects = temporarySharedProject
+    ? [temporarySharedProject]
+    : sharedProjects.projects;
+  // An id in the URL names the shared project even under a stale name.
+  const sharedProjectHomeActive = (project: { name: string; id: string }) =>
+    projectHomeName !== null &&
+    (projectHomeId !== null
+      ? projectHomeId === project.id
+      : projectHomeName === project.name &&
+        !projects.some((owned) => owned.name === project.name) &&
+        resolvedSharedProjectId(sharedProjectLookup) === project.id);
   const handleProjectRenamed = useStableCallback(
     (oldName: string, newName: string, projectId?: string | null) => {
       renameExpandedProject(oldName, newName);
@@ -4291,7 +4389,7 @@ function ConversationList({
     sections.shared.length +
     sections.sessions.length +
     sections.projectGroups.length +
-    sharedProjects.projects.length +
+    visibleSharedProjects.length +
     sections.projectGroups.reduce((sum, g) => sum + g.conversations.length, 0);
 
   // Section structure comes from the muted micro-headers + whitespace
@@ -4477,6 +4575,7 @@ function ConversationList({
                           collapsedFamilies={collapsedFamilies}
                           onToggleFamily={toggleFamily}
                           conversations={sections.pinned}
+                          familyConversations={loadedSections.pinned}
                           activeConversationId={displayedActiveId}
                           pinnedConversationIds={pinnedConversationIds}
                           sessionShortcutSlots={sessionShortcutSlots}
@@ -4529,7 +4628,7 @@ function ConversationList({
                               expansion={projectControls.expansion}
                               onExpansion={runProjectExpansion}
                               selectProjectSessions={selectEntry.projectMenuItem}
-                              onProjectCreated={expandProject}
+                              onProjectCreated={openCreatedProject}
                               onEnterSelectionMode={() => onEnterSelectionMode("projects")}
                             />
                             {selectEntry.projectsHeaderButton && selectSessionsButton}
@@ -4578,10 +4677,7 @@ function ConversationList({
                               activeConversationId={displayedActiveId}
                               expanded={expandedProjects.includes(group.name)}
                               active={newSessionProjectName === group.name}
-                              homeActive={
-                                projectHomeName === group.name &&
-                                (projectHomeId === null || projectHomeId === group.id)
-                              }
+                              homeActive={projectHomeRowActive(group)}
                               onToggleCollapsed={() => toggleProjectExpanded(group.name)}
                               onActivate={
                                 onOpenProjectHome && !group.placeholder
@@ -4609,34 +4705,82 @@ function ConversationList({
                       </SortableContext>
                       {!effectiveCollapsedSections.includes("Projects") && (
                         <>
-                          {sharedProjects.projects.map((project) => (
-                            <Link
-                              key={project.id}
-                              to={projectHomePath(project.name, project.id)}
-                              componentId="sidebar.shared_project"
-                              title={`Shared project: ${project.name}`}
-                              aria-current={projectHomeId === project.id ? "page" : undefined}
-                              className={cn(
-                                SIDEBAR_ROW,
-                                SIDEBAR_HOVER_HIGHLIGHT,
-                                "flex items-center text-foreground",
-                              )}
-                              onClick={(event) => {
-                                if (!isPlainPrimaryClick(event)) return;
-                                if (onOpenProjectHome) {
-                                  event.preventDefault();
-                                  onOpenProjectHome(project.name, project.id);
-                                } else onRowClick(event);
-                              }}
-                            >
-                              <FolderIcon aria-hidden className="size-4 shrink-0" />
-                              <span className="truncate">{project.name}</span>
-                              <UsersIcon
-                                aria-label="Shared project"
-                                className="ml-auto size-3.5 shrink-0 text-muted-foreground"
-                              />
-                            </Link>
-                          ))}
+                          {visibleSharedProjects.map((project) => {
+                            const projectLink = (
+                              <Link
+                                key={project.id}
+                                to={projectHomePath(project.name, project.id)}
+                                componentId="sidebar.shared_project"
+                                title={`Shared project: ${project.name}`}
+                                aria-current={sharedProjectHomeActive(project) ? "page" : undefined}
+                                className={cn(
+                                  SIDEBAR_ROW,
+                                  SIDEBAR_HOVER_HIGHLIGHT,
+                                  "flex items-center text-foreground",
+                                  temporarySharedProject && "w-full pr-8 mobile-app:pr-2",
+                                  sharedProjectHomeActive(project) && SIDEBAR_ACTIVE_HIGHLIGHT,
+                                )}
+                                onClick={(event) => {
+                                  if (!isPlainPrimaryClick(event)) return;
+                                  if (onOpenProjectHome) {
+                                    event.preventDefault();
+                                    onOpenProjectHome(project.name, project.id);
+                                  } else onRowClick(event);
+                                }}
+                              >
+                                <FolderIcon aria-hidden className="size-4 shrink-0" />
+                                <span className="truncate">{project.name}</span>
+                                {project.owner_id && (
+                                  <span className="truncate text-ui-xs text-muted-foreground">
+                                    {personName(project.owner_id)}
+                                  </span>
+                                )}
+                                {!temporarySharedProject && (
+                                  <UsersIcon
+                                    aria-label="Shared project"
+                                    className="ml-auto size-3.5 shrink-0 text-muted-foreground"
+                                  />
+                                )}
+                              </Link>
+                            );
+                            return temporarySharedProject ? (
+                              <div
+                                key={project.id}
+                                className="group/header relative mobile-app:grid mobile-app:grid-cols-[minmax(0,1fr)_auto] mobile-app:items-center mobile-app:gap-1"
+                              >
+                                {projectLink}
+                                <div
+                                  data-header-controls
+                                  className="mobile-app:static mobile-app:translate-y-0 mobile-app:pr-1 mobile-app:pointer-events-auto -translate-y-1/2 absolute top-1/2 right-1 flex items-center gap-0.5"
+                                >
+                                  <Tooltip>
+                                    <TooltipTrigger asChild>
+                                      <Button
+                                        type="button"
+                                        variant="ghost"
+                                        size="icon-xs"
+                                        aria-label="Show projects shared with you"
+                                        className="text-muted-foreground"
+                                        onClick={(event) => {
+                                          event.preventDefault();
+                                          event.stopPropagation();
+                                          onOwnerFilterChange("all");
+                                        }}
+                                      >
+                                        <UsersIcon
+                                          aria-label="Shared project"
+                                          className="size-3.5"
+                                        />
+                                      </Button>
+                                    </TooltipTrigger>
+                                    <TooltipContent>Show projects shared with you</TooltipContent>
+                                  </Tooltip>
+                                </div>
+                              </div>
+                            ) : (
+                              projectLink
+                            );
+                          })}
                           {sharedProjects.hasNextPage && (
                             <Button
                               variant="ghost"
@@ -4659,7 +4803,7 @@ function ConversationList({
                         </>
                       )}
                       {sections.projectGroups.length === 0 &&
-                        sharedProjects.projects.length === 0 &&
+                        visibleSharedProjects.length === 0 &&
                         !sharedProjects.hasNextPage &&
                         !sharedProjects.isFetching &&
                         !effectiveCollapsedSections.includes("Projects") && (
@@ -4673,6 +4817,7 @@ function ConversationList({
                     <ConversationSection
                       title="Shared with me"
                       conversations={sections.shared}
+                      familyConversations={loadedSections.shared}
                       emptyMessage={
                         sharedListOnly && !sessionStatus ? SIDEBAR_FILTER_EMPTY.shared : undefined
                       }
@@ -4716,6 +4861,7 @@ function ConversationList({
                                     )
                               }
                               conversations={group.conversations}
+                              familyConversations={loadedSections.sessions}
                               emptyMessage={
                                 group.title === "Working" && !sessionStatus
                                   ? emptyMessage
@@ -4739,6 +4885,7 @@ function ConversationList({
                         <ConversationSection
                           title="Sessions"
                           conversations={sections.sessions}
+                          familyConversations={loadedSections.sessions}
                           emptyMessage={sessionStatus ? undefined : SIDEBAR_FILTER_EMPTY[activeTab]}
                           footer={sessionStatus}
                           collapsed={effectiveCollapsedSections.includes("Chats")}
@@ -4883,53 +5030,6 @@ function UngroupDropZone({ nest }: { nest: boolean }) {
       {nest ? "Remove from nest" : "Remove from project"}
     </div>
   );
-}
-
-/** Surface the most actionable state across a collapsed project's loaded rows. */
-function projectMarkerState(
-  conversations: Conversation[],
-  states: readonly (SessionState | null)[],
-  startingConversationId: string | null,
-): SessionState | null {
-  let awaiting = 0;
-  let terminalReason: string | undefined;
-  let running = false;
-  let starting = false;
-  let background = false;
-  let error = false;
-  let disconnected = false;
-  let unseen = false;
-  for (const [i, c] of conversations.entries()) {
-    const state = withUnreadState(
-      states[i],
-      showsUnreadFor(c, isConversationUnseen(c.id, c.updated_at, c.status)),
-    );
-    if (state?.kind === "awaiting") {
-      awaiting += state.count;
-      terminalReason ??= state.terminalReason;
-    } else if (state?.kind === "running" && !state.background) {
-      running = true;
-    } else if (c.id === startingConversationId) {
-      starting = true;
-    } else if (state?.kind === "running") {
-      background = true;
-    } else if (state?.kind === "error") {
-      error = true;
-    } else if (state?.kind === "disconnected") {
-      disconnected = true;
-    } else if (state?.kind === "unseen") {
-      unseen = true;
-    }
-  }
-  if (awaiting > 0) return { kind: "awaiting", count: awaiting };
-  if (terminalReason) return { kind: "awaiting", count: 0, terminalReason };
-  if (running) return { kind: "running" };
-  if (starting) return { kind: "starting" };
-  if (background) return { kind: "running", background: true };
-  if (error) return { kind: "error" };
-  if (disconnected) return { kind: "disconnected" };
-  if (unseen) return { kind: "unseen" };
-  return null;
 }
 
 // The shared collapsible header used by every sidebar section and section
@@ -5485,7 +5585,7 @@ function ProjectHeaderActions({
   onExpansion: (id: ProjectExpansionId) => void;
   /** Whether the menu's Select sessions item shows, as `selectSessionsEntry` decides. */
   selectProjectSessions: boolean;
-  onProjectCreated: (projectName: string) => void;
+  onProjectCreated: (projectName: string, created: { id: string; factory: boolean }) => void;
   onEnterSelectionMode: () => void;
 }) {
   const sortReason = sortChoices.find((choice) => !choice.availability.available)?.availability;
@@ -5643,6 +5743,7 @@ function ConversationSection({
   muted,
   active,
   conversations,
+  familyConversations,
   heldConversations,
   activeConversationId,
   pinnedConversationIds,
@@ -5682,6 +5783,8 @@ function ConversationSection({
   /** Whether this section header represents the current page context. */
   active?: boolean;
   conversations: Conversation[];
+  /** Complete loaded family data before display pagination. */
+  familyConversations: Conversation[];
   /** Rows still listed while collapsed (a project folder's open session). */
   heldConversations?: Conversation[];
   /** The active conversation's resolved top-level root id, or null — each row
@@ -5700,7 +5803,7 @@ function ConversationSection({
   onRenameHeader?: () => void;
   /** Shown in place of the header and its controls while the title is edited. */
   headerEditor?: ReactNode;
-  collapsedFamilies: ReadonlySet<string>;
+  collapsedFamilies: CollapsedSessionFamilies;
   onToggleFamily: (familyId: string) => void;
   onRowClick: (e: MouseEvent<HTMLAnchorElement>) => void;
   onTogglePinned: (conversationId: string) => void;
@@ -5765,7 +5868,27 @@ function ConversationSection({
     const representative = familyRepresentative(row);
     return representative && representative.id !== row.id ? representative.id : undefined;
   };
+  // Title-menu families list only their head, which stands in for the open nested agent.
+  const headsOnly = collapsedFamilies === EVERY_SESSION_FAMILY_COLLAPSED;
+  const activeFamilyId = headsOnly
+    ? familyConversations.find(
+        (row) =>
+          row.id === activeConversationId ||
+          (activeDraftSourceId !== null && row.nested_draft_source_id === activeDraftSourceId),
+      )?.family?.id
+    : undefined;
+  // Counts every loaded nested session, including those a collapsed folder doesn't list.
+  const fullFamilies = headsOnly ? sessionFamilyGroups(familyConversations) : families;
+  const activeFamilyHeadId =
+    activeFamilyId === undefined ? undefined : fullFamilies.get(activeFamilyId)?.[0]?.id;
+  const familyMenuCount = (row: Conversation) => {
+    if (!headsOnly || !row.family) return undefined;
+    const members = fullFamilies.get(row.family.id);
+    if (!members || members[0].id !== row.id) return undefined;
+    return members.filter((member) => member !== row && !member.nested_draft_source_id).length;
+  };
   const familyExpandedState = (row: Conversation) =>
+    !headsOnly &&
     row.family &&
     familyRepresentative(row)?.id === row.id &&
     families.get(row.family.id)!.length > 1
@@ -5898,11 +6021,16 @@ function ConversationSection({
                   familyParentTitle={familyParentTitle(conv)}
                   familyParentId={familyParentId(conv)}
                   familyExpanded={familyExpandedState(conv)}
+                  familyMenuCount={familyMenuCount(conv) || undefined}
+                  alignTitleWithFamilies={!headsOnly}
                   onToggleFamily={() => onToggleFamily(conv.family!.id)}
                   isActive={
                     conv.id === activeConversationId ||
                     conv.nested_draft_source_id === activeDraftSourceId ||
-                    conv.project_draft_name !== undefined
+                    conv.project_draft_name !== undefined ||
+                    (conv.id === activeFamilyHeadId &&
+                      !conv.provisional &&
+                      conv.nested_draft_source_id === undefined)
                   }
                   inActiveGrid={gridMembers.has(conv.id)}
                   gridSelected={conv.id === grids?.selectedSessionId}
@@ -6582,48 +6710,6 @@ function SessionSharedHint({ sharing }: { sharing: SessionSharing }) {
 }
 
 // A row's second line: the "Show" project, environment, repo and branch, each omitted when empty.
-function SessionMetaLine({
-  project,
-  environment,
-  repo,
-  branch,
-}: {
-  project: { name: string; icon: string | null } | null;
-  environment: ReactNode;
-  repo: string | null;
-  branch: string | null;
-}) {
-  const metaIcon = (Icon: LucideIcon) => <Icon aria-hidden className="size-3.5 shrink-0" />;
-  const parts: { key: string; icon: ReactNode; value: ReactNode }[] = [];
-  if (project !== null)
-    parts.push({
-      key: "project",
-      icon: <ProjectRowIcon icon={project.icon} />,
-      value: project.name,
-    });
-  if (environment != null)
-    parts.push({ key: "environment", icon: metaIcon(LaptopIcon), value: environment });
-  if (repo !== null) parts.push({ key: "repo", icon: metaIcon(FolderGit2Icon), value: repo });
-  if (branch !== null) parts.push({ key: "branch", icon: metaIcon(GitBranchIcon), value: branch });
-  if (parts.length === 0) return null;
-  return (
-    <span
-      data-testid="session-row-meta"
-      className="flex w-full min-w-0 items-center gap-1.5 text-sm text-muted-foreground"
-    >
-      {parts.map(({ key, icon, value }, i) => (
-        <Fragment key={key}>
-          {i > 0 && <span aria-hidden>·</span>}
-          <span className="flex min-w-0 items-center gap-1">
-            {icon}
-            <span className={key === "environment" ? "sr-only" : "truncate"}>{value}</span>
-          </span>
-        </Fragment>
-      ))}
-    </span>
-  );
-}
-
 // A label-left, value-right line in the session tooltip's details block. A
 // `suffix` stays visible when a long value truncates.
 function SessionTooltipDetail({
@@ -7041,7 +7127,9 @@ function ConversationRowImpl({
   conversation,
   familyIndented = false,
   familyExpanded,
+  alignTitleWithFamilies = false,
   familyNestedCount,
+  familyMenuCount,
   familyParentTitle,
   familyParentId,
   onToggleFamily,
@@ -7065,8 +7153,12 @@ function ConversationRowImpl({
   conversation: Conversation;
   familyIndented?: boolean;
   familyExpanded?: boolean;
+  /** Reserve the family icon's gutter so every title lines up with nested titles. */
+  alignTitleWithFamilies?: boolean;
   /** Loaded nested sessions under this family parent, for its tooltip. */
   familyNestedCount?: number;
+  /** Nested sessions reached from the session title menu, badged on their hidden family's head. */
+  familyMenuCount?: number;
   /** The family parent's title, for a nested session's tooltip. */
   familyParentTitle?: string;
   /** The family parent's id, so a card that names it as creator can skip "Nested in". */
@@ -7550,6 +7642,15 @@ function ConversationRowImpl({
           {label}
           {hasUnseenMessages && <span className="sr-only"> (unread)</span>}
         </span>
+        {familyMenuCount !== undefined && (
+          <span
+            data-testid="session-row-family-count"
+            className="ml-1.5 shrink-0 text-xs text-muted-foreground tabular-nums"
+          >
+            +{familyMenuCount}
+            <span className="sr-only"> nested {familyMenuCount === 1 ? "agent" : "agents"}</span>
+          </span>
+        )}
       </div>
       {/* Row 2: the "Show" metadata, each part omitted when it has no value. */}
       <SessionMetaLine
@@ -7573,6 +7674,7 @@ function ConversationRowImpl({
   // mode) or wrapped in the right-click ContextMenuTrigger below.
   const rowLink = (
     <div className="relative">
+      {familyExpanded && <span aria-hidden="true" className={SIDEBAR_FAMILY_STEM} />}
       {familyExpanded !== undefined && (
         <button
           type="button"
@@ -7618,8 +7720,9 @@ function ConversationRowImpl({
           "w-full",
           // Touch reaches the row menu by long press.
           "mobile-touch-target",
-          // Aligns the parent title with its nested rows' titles (ml-6 + px-2).
-          familyExpanded !== undefined && "pl-8",
+          // Aligns the parent title with its nested rows' titles (ml-6 + px-2); other
+          // top-level rows keep the same gutter so every title starts at one edge.
+          (familyExpanded !== undefined || (alignTitleWithFamilies && !familyIndented)) && "pl-8",
           // Mobile drops the pin + kebab (see the trailing controls below), so it
           // reserves only what the badge needs — the same width desktop uses at
           // rest, before hover reveals the controls.
@@ -7722,7 +7825,12 @@ function ConversationRowImpl({
         data-sibling-session={familyIndented ? "true" : undefined}
         className={cn("group relative", familyIndented && "ml-6")}
       >
-        {familyIndented && <span aria-hidden="true" className={SIDEBAR_FAMILY_LINE} />}
+        {familyIndented && (
+          <>
+            <span aria-hidden="true" className={SIDEBAR_FAMILY_LINE} />
+            <span aria-hidden="true" className={SIDEBAR_FAMILY_BRANCH} />
+          </>
+        )}
         {draftSourceId && !selectionMode ? (
           <ContextMenu>
             <ContextMenuTrigger asChild>{rowLink}</ContextMenuTrigger>
@@ -7796,7 +7904,12 @@ function ConversationRowImpl({
         }
       }}
     >
-      {familyIndented && <span aria-hidden="true" className={SIDEBAR_FAMILY_LINE} />}
+      {familyIndented && (
+        <>
+          <span aria-hidden="true" className={SIDEBAR_FAMILY_LINE} />
+          <span aria-hidden="true" className={SIDEBAR_FAMILY_BRANCH} />
+        </>
+      )}
       {insertion && (
         <span
           data-testid={pinInsertion ? "pin-order-insertion" : "session-order-insertion"}
@@ -8168,7 +8281,9 @@ const ConversationRow = memo(ConversationRowImpl, (prev, next) => {
   return (
     prev.familyIndented === next.familyIndented &&
     prev.familyExpanded === next.familyExpanded &&
+    prev.alignTitleWithFamilies === next.alignTitleWithFamilies &&
     prev.familyNestedCount === next.familyNestedCount &&
+    prev.familyMenuCount === next.familyMenuCount &&
     prev.familyParentTitle === next.familyParentTitle &&
     prev.familyParentId === next.familyParentId &&
     prev.isActive === next.isActive &&

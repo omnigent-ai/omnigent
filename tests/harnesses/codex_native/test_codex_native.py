@@ -857,6 +857,18 @@ _PROVIDER_MISMATCH = {
 }
 
 
+_PROVIDER_POLICY_CONFLICT = {
+    "code": -32600,
+    "message": "This chat uses model provider 'omnigent_databricks', but your organization "
+    "requires 'Databricks'.",
+    "data": {
+        "type": "modelProviderPolicyConflict",
+        "modelProvider": "omnigent_databricks",
+        "requiredModelProvider": "Databricks",
+    },
+}
+
+
 @pytest.mark.parametrize(
     ("error", "has_rollout"),
     [
@@ -864,8 +876,24 @@ _PROVIDER_MISMATCH = {
         ({**_PROVIDER_MISMATCH, "data": {"type": "modelProviderMismatch"}}, True),
         ({**_PROVIDER_MISMATCH, "code": -32603}, True),
         ({"code": -32600, "message": "no rollout found for thread id thread_test"}, True),
+        (
+            {
+                **_PROVIDER_POLICY_CONFLICT,
+                "data": {
+                    "type": "modelProviderPolicyConflict",
+                    "modelProvider": "omnigent_databricks",
+                },
+            },
+            True,
+        ),
     ],
-    ids=["no_rollout_path", "no_current_provider", "internal_error", "missing_rollout"],
+    ids=[
+        "no_rollout_path",
+        "no_current_provider",
+        "internal_error",
+        "missing_rollout",
+        "no_required_provider",
+    ],
 )
 def test_preload_codex_thread_surfaces_refusals_it_cannot_restamp(
     monkeypatch: pytest.MonkeyPatch,
@@ -961,23 +989,29 @@ class _ScriptedResumeClient(_FakeCodexAppServerClient):
 
 
 @pytest.mark.parametrize(
+    "refusal",
+    [_PROVIDER_MISMATCH, _PROVIDER_POLICY_CONFLICT],
+    ids=["mismatch", "policy_conflict"],
+)
+@pytest.mark.parametrize(
     ("retain_client", "retry_refused"),
     [(False, False), (True, False), (True, True)],
     ids=["closes_client", "retains_client", "second_refusal_surfaces"],
 )
-def test_preload_codex_thread_retries_provider_mismatch_once(
+def test_preload_codex_thread_retries_provider_refusal_once(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     retain_client: bool,
     retry_refused: bool,
+    refusal: dict[str, Any],
 ) -> None:
-    """A restamped resume retries once under Codex's provider and keeps client ownership."""
+    """A restamped resume retries once under Codex's required provider and keeps the client."""
     rollout = tmp_path / "rollout-thread_test.jsonl"
     rollout.write_bytes(
         b'{"type":"session_meta","payload":{"model_provider":"omnigent_databricks"}}\n'
     )
     refusals = [
-        codex_native_app_server.CodexAppServerResponseError(_PROVIDER_MISMATCH)
+        codex_native_app_server.CodexAppServerResponseError(refusal)
         for _ in range(2 if retry_refused else 1)
     ]
     fake_client = _ScriptedResumeClient(list(refusals))
@@ -12540,6 +12574,7 @@ async def test_ensure_local_codex_resume_rollout_synthesizes_omnigent_history(
         "response_item",
         "response_item",
         "response_item",
+        "event_msg",
         "event_msg",
     ]
     assert records[0]["payload"]["id"] == thread_id

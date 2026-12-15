@@ -387,6 +387,10 @@ export function SplitPanesLayout({
               // The card showing the active border; the shell's CSS hands it on while another
               // region, such as the workspace sidebar, has the keyboard.
               data-pane-focus-shown={carded && focusShown ? "" : undefined}
+              // A split's other panes, which the shell's CSS darkens beside the focused one.
+              data-pane-unfocused={
+                rowed && splitShown && !isZoomed && !zoomedAway && !focused ? "" : undefined
+              }
             >
               {paneStrip ? (
                 <PaneTitleStrip

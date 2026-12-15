@@ -1655,6 +1655,20 @@ class _SessionCreateRequestBase(_SandboxProfileSelection):
         the spec's declared harness. Create-time only — there is no
         PATCH path, since the harness process spawns on the first
         turn.
+    :param automatic_approval: Whether a top-level session starts in its
+        harness's automatic-review mode (Claude Code ``auto``, Codex
+        ``approve-for-me``, Cursor ``auto-review``, Devin ``smart``), applied
+        after the harness is resolved. ``None`` (the default) turns it on only
+        for a Smart Routing create, in the routed harness's mode, and ``true``
+        asks for it on any other create. ``false`` starts a Smart Routing create
+        in the routed harness's explicit manual mode (Claude Code ``default``,
+        Codex ``ask-for-approval``; harnesses without such a flag keep their
+        default) and changes nothing on any other create.
+        ``terminal_launch_args``, ``permission_mode`` and an agent spec's own
+        mode win. Ignored for child, worker, automation and Factory role
+        sessions, which keep their own permission rules, and for harnesses
+        without such a mode. A CLI that refuses the mode at launch, as Claude
+        Code does when its settings turn auto mode off, starts in its default.
     :param smart_routing_message: The user's first-message text, used to
         route the harness at create time. Only read on the top-level
         Smart Routing path (``harness_override: "auto"`` on a native
@@ -1696,6 +1710,7 @@ class _SessionCreateRequestBase(_SandboxProfileSelection):
     git: SessionGitOptions | None = None
     terminal_launch_args: list[str] | None = None
     permission_mode: str | None = Field(default=None, min_length=1, max_length=64)
+    automatic_approval: Annotated[bool, Strict()] | None = None
     model_override: str | None = None
     reasoning_effort: str | None = None
     cost_control_mode_override: str | None = None
@@ -2393,6 +2408,11 @@ class SessionResponse(BaseModel):
     :param todos: Current native Plan items reported by a harness. Each has
         ``content``, ``status``, and ``activeForm``. Persisted in conversation
         metadata; empty before the first report or after an explicit clear.
+    :param background_work_running: Whether work outlives the session's turn,
+        as the session list reports it.
+    :param blocked_on: Why a ``running`` session's agent is parked on a terminal
+        prompt, e.g. ``"permission prompt"``, as the session list reports it.
+        ``None`` when it isn't parked.
     :param model_options: Runner-owned model-picker options for native
         sessions. Claude supplies launch-time gateway aliases; Codex includes
         each model's supported reasoning efforts. Empty while unavailable.
@@ -2483,6 +2503,8 @@ class SessionResponse(BaseModel):
     git_branch: str | None = None
     archived: bool = False
     todos: list[dict[str, Any]] = Field(default_factory=list)
+    background_work_running: bool = False
+    blocked_on: str | None = None
     model_options: list[NativeModelOption] = Field(default_factory=list)
     inference_configured: bool = False
     inference_error: str | None = None
@@ -4464,6 +4486,7 @@ class SharedProjectObject(ProjectObject):
 
     shared: Literal[True] = True
     permission_level: int
+    owner_id: str | None = None
 
 
 class ProjectList(BaseModel):

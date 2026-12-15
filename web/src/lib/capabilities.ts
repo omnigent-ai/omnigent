@@ -98,7 +98,9 @@ export type FeatureKey =
   | "reduced_ui_polling"
   | "factory"
   | "terminal_theme_colors"
-  | "terminal_file_upload";
+  | "terminal_file_upload"
+  | "comparison_patch_diffs"
+  | "github_read_budget";
 
 /** Deployment-wide release-feature values advertised by the server. */
 export type FeatureValues = Record<string, boolean>;
@@ -455,6 +457,11 @@ export interface ServerInfo {
    */
   session_title_instructions?: boolean;
   /**
+   * True when Smart Routing creates start in automatic review and accept
+   * ``automatic_approval: false`` to opt out; absent on older servers (off).
+   */
+  smart_routing_automatic_approval?: boolean;
+  /**
    * Which uploads Claude Code and Codex sessions receive as files. Null on
    * older servers, whose policy is the default extension list.
    */
@@ -723,6 +730,16 @@ export function reducedUiPollingEnabled(): boolean {
   return isFeatureEnabled(getCachedServerInfo() ?? "loading", "reduced_ui_polling");
 }
 
+/** Whether a listed comparison's diffs come from the host's patch, read at each file load. */
+export function comparisonPatchDiffsEnabled(): boolean {
+  return isFeatureEnabled(getCachedServerInfo() ?? "loading", "comparison_patch_diffs");
+}
+
+/** Whether pull request reads spend the host's GitHub budget sparingly, as the server says. */
+export function githubReadBudgetEnabled(): boolean {
+  return isFeatureEnabled(getCachedServerInfo() ?? "loading", "github_read_budget");
+}
+
 export function sandboxProfilesEnabled(info: ServerInfo | "loading"): boolean {
   return (
     isFeatureEnabled(info, "sandbox_profiles") &&
@@ -975,6 +992,7 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
         space_drafts: data.space_drafts === true,
         space_shared_list: data.space_shared_list === true,
         session_title_instructions: data.session_title_instructions === true,
+        smart_routing_automatic_approval: data.smart_routing_automatic_approval === true,
         admin_view: data.admin_view === true,
         comment_anchor_metadata: data.comment_anchor_metadata === true,
         filesystem_attachments: parseFilesystemAttachments(data.filesystem_attachments),

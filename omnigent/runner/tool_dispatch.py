@@ -42,7 +42,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO, Protocol, cast
 
 from omnigent.stores.conversation_store import CREATED_BY_SESSION_LABEL_KEY, MAX_PENDING_INPUTS
-from omnigent.util.http_retry import jittered_retry_delay
+from omnigent.util.http_retry import jittered_retry_delay, wait_out_rate_limits
 from omnigent.util.json_serialization import json_dumps_transport_safe
 from omnigent.util.json_types import JsonObject as _JsonObject
 
@@ -78,12 +78,15 @@ from omnigent.models.model_override import (
 )
 from omnigent.native.native_coding_agents import public_agent_name
 from omnigent.policies.builtins.safety import scheduled_task_review_error
+from omnigent.runner.bounded_queue import INBOX_CAP, bounded_put
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runner.journal_tools import (
     JOURNAL_TOOL_NAMES,
     execute_journal_tool,
+    server_session_triggers_enabled,
     server_workflows_enabled,
 )
+from omnigent.runner.session_instructions import latest_session_skills
 from omnigent.runner.session_requests import remember_session_host
 from omnigent.runner.space_tools import SPACE_TOOL_NAMES, execute_space_tool
 from omnigent.runtime.mcp_tool_result import encode_mcp_image_result, native_image_payload
@@ -113,6 +116,7 @@ from omnigent.tools.builtins.scheduled_tasks import (
     reminder_name,
     reminder_prompt,
     reminder_rrule,
+    reminder_title,
     resolve_reminder_time,
 )
 from omnigent.tools.builtins.session_compact import SysSessionCompactTool
@@ -160,6 +164,7 @@ from omnigent.tools.builtins.ui import OpenFileRequest, UiOpenFileTool
 from omnigent.tools.builtins.update_comment import UpdateCommentTool
 from omnigent.tools.builtins.upload_file import (
     _OPEN_BENEATH_SUPPORTED,
+    FACTORY_IMAGE_UPLOAD_TOOL,
     UploadFileTool,
     safe_open,
     safe_resolve,
@@ -331,7 +336,14 @@ _OS_ENV_TOOLS = frozenset(tool_cls.name() for tool_cls in OS_ENV_TOOL_TYPES)
 _REST_TOOLS: frozenset[str] = frozenset()
 
 # Priority 5c: File tools — runner calls the server's session file APIs.
-_FILE_TOOLS = frozenset({UploadFileTool.name(), ListFilesTool.name(), DownloadFileTool.name()})
+_FILE_TOOLS = frozenset(
+    {
+        UploadFileTool.name(),
+        ListFilesTool.name(),
+        DownloadFileTool.name(),
+        FACTORY_IMAGE_UPLOAD_TOOL,
+    }
+)
 
 # Priority 5d: Terminal tools — runner-local TerminalRegistry.
 _TERMINAL_TOOLS = frozenset(
@@ -507,6 +519,7 @@ _SCHEDULED_TASK_TOOLS = frozenset(
         "sys_scheduled_task_update",
         "sys_scheduled_task_delete",
         "sys_reminder_set",
+        "sys_trigger_subscription_update",
     }
 )
 
@@ -630,6 +643,42 @@ def strip_browser_tool_schemas(schemas: list[_JsonObject]) -> list[_JsonObject]:
     :returns: The same list minus any ``browser_*`` entries.
     """
     return _strip_tool_schemas(schemas, _BROWSER_TOOLS)
+
+
+async def shape_turn_browser_tools(
+    schemas: list[_JsonObject],
+    msg_body: _JsonObject,
+    *,
+    server_client: httpx.AsyncClient | None,
+    agent_spec: object,
+) -> list[_JsonObject]:
+    """
+    Fit a request-driven turn's spec tools to the browser that will perform them.
+
+    Without a renderer subscribed to the session stream the browser tools are
+    dropped; native harnesses ignore this per-turn list and keep their relay
+    surface. An absent hint from an older server keeps them. When the session's
+    host Chrome performs them, no renderer is needed and the schemas show what
+    that Chrome performs. Request-supplied tools are the caller's and untouched.
+
+    :param schemas: The turn's spec tool schemas.
+    :param msg_body: The runner message for the turn.
+    :param server_client: The runner's server client.
+    :param agent_spec: The session's agent spec.
+    :returns: The schemas the model may see this turn.
+    """
+    from omnigent.runner.chrome_browser_agent import HOST_CHROME_BROWSER_TOOLS
+    from omnigent.runner.chrome_browser_agent_routing import host_chrome_browser_enabled
+    from omnigent.tools.browser_agent_tools import filter_turn_browser_tools
+
+    host_chrome = await host_chrome_browser_enabled(server_client, agent_spec)
+    if msg_body.get("browser_renderer_available") is False and not host_chrome:
+        schemas = strip_browser_tool_schemas(schemas)
+    return filter_turn_browser_tools(
+        schemas,
+        msg_body,
+        host_chrome_tools=HOST_CHROME_BROWSER_TOOLS if host_chrome else None,
+    )
 
 
 def filter_workflow_tool_schemas(
@@ -5171,6 +5220,11 @@ def _set_runner_timer(
     )
 
 
+# Nobody waits on a timer wake, so it can wait out a rate limit for longer than an
+# interactive request would.
+_TIMER_WAKE_RATE_LIMIT_BUDGET_S = 120.0
+
+
 async def _timer_loop(
     *,
     timer_id: str,
@@ -5198,22 +5252,39 @@ async def _timer_loop(
             text = f"[System: timer {timer_id} fired]"
             if note:
                 text += f"\nnote: {note!r}"
+            wake = {
+                "type": "message",
+                "data": {
+                    "role": "user",
+                    "is_meta": True,
+                    "content": [{"type": "input_text", "text": text}],
+                },
+            }
             try:
-                resp = await server_client.post(
-                    f"{_session_url(conversation_id)}/events",
-                    json={
-                        "type": "message",
-                        "data": {
-                            "role": "user",
-                            "is_meta": True,
-                            "content": [{"type": "input_text", "text": text}],
-                        },
-                    },
-                    timeout=30.0,
+                # A rate limiter refuses before the server takes the wake, so it is
+                # safe to wait the limit out and send it again.
+                resp = await wait_out_rate_limits(
+                    lambda wake=wake: server_client.post(
+                        f"{_session_url(conversation_id)}/events", json=wake, timeout=30.0
+                    ),
+                    budget_s=_TIMER_WAKE_RATE_LIMIT_BUDGET_S,
                 )
-                # httpx does not raise on 4xx/5xx by default; treat those
-                # as delivery failures so they share the warning path below.
-                resp.raise_for_status()
+                if resp.status_code == 429:
+                    _logger.error(
+                        "Timer %s fired, but %s stayed rate limited past the retry budget; "
+                        "the wake was not delivered",
+                        timer_id,
+                        conversation_id,
+                        extra={
+                            "session_id": conversation_id,
+                            "timer_id": timer_id,
+                            "fallback_reason": "rate_limited",
+                        },
+                    )
+                else:
+                    # httpx does not raise on 4xx/5xx by default; treat those
+                    # as delivery failures so they share the warning path below.
+                    resp.raise_for_status()
             except (TimeoutError, httpx.HTTPError, ValueError):
                 _logger.warning(
                     "Timer %s firing persist failed for %s",
@@ -5357,12 +5428,18 @@ async def _execute_browser_tool(
     *,
     server_client: httpx.AsyncClient | None,
     conversation_id: str | None,
+    agent_spec: object = None,
+    harness: str | None = None,
 ) -> str:
     """
     Runner-local handler for the ``browser_*`` embedded-browser tools.
 
-    Does the blocking round-trip that drives the Omnigent desktop app's
-    embedded browser: POST ``/v1/sessions/{conversation_id}/browser/
+    When ``host_chrome_browser_enabled`` says the session's host Chrome drives the
+    agent's browser tools, the action runs there
+    (``omnigent/runner/chrome_browser_agent.py``).
+
+    Otherwise it does the blocking round-trip that drives the Omnigent desktop
+    app's embedded browser: POST ``/v1/sessions/{conversation_id}/browser/
     action_request`` with ``{action, args}`` (where ``action`` is the
     tool name minus the ``browser_`` prefix) and return the server's JSON
     response as the tool output, preserving screenshots as native images.
@@ -5384,12 +5461,41 @@ async def _execute_browser_tool(
         ``{"url": "https://example.com"}``.
     :param server_client: HTTP client pointed at the Omnigent server.
     :param conversation_id: Current session id, e.g. ``"conv_abc123"``.
+    :param agent_spec: The session's agent spec, whose sandbox can rule host Chrome out.
+    :param harness: The harness the session runs; one that can't follow a routing change
+        stays on the desktop app's browser.
     :returns: The server action-result JSON string, or a timeout/error JSON.
     """
     if server_client is None:
         return json.dumps({"error": f"{tool_name} requires server access"})
     if conversation_id is None:
         return json.dumps({"error": f"{tool_name} requires a session id"})
+    from omnigent.runner.chrome_browser_agent import (
+        HOST_CHROME_BROWSER_TOOLS,
+        run_host_chrome_browser_action,
+    )
+    from omnigent.runner.chrome_browser_agent_routing import (
+        host_chrome_browser_enabled,
+        session_browser_mode,
+        watch_the_flag,
+    )
+    from omnigent.runner.chrome_browser_agent_watch import watch_generation
+
+    # Taken before the awaits below: an off answer arriving during them refuses the call.
+    admitted = watch_generation()
+
+    # A host-owned Chrome is preferred: the user watches it from any client, with the
+    # host's sign-ins. Tools it doesn't perform keep the desktop fallback.
+    if tool_name in HOST_CHROME_BROWSER_TOOLS and await host_chrome_browser_enabled(
+        server_client, agent_spec, harness=harness
+    ):
+        # The desktop app's switch, as the session recorded it, still limits the tools.
+        mode = await session_browser_mode(server_client, conversation_id)
+        output = await run_host_chrome_browser_action(
+            tool_name, args, session_id=conversation_id, mode=mode, admitted=admitted
+        )
+        watch_the_flag(server_client)
+        return _browser_screenshot_output(output) if tool_name == "browser_screenshot" else output
 
     # Strip the ``browser_`` prefix so the wire ``action`` matches the
     # frozen contract (navigate / snapshot / click / type / screenshot).
@@ -5572,6 +5678,7 @@ _SCHEDULED_TASK_CREATE_FIELDS = (
     "name",
     "prompt",
     "rrule",
+    "trigger_config",
     "agent_id",
     "timezone",
     "model_override",
@@ -5595,6 +5702,7 @@ _SCHEDULED_TASK_UPDATE_FIELDS = (
     "name",
     "prompt",
     "rrule",
+    "trigger_config",
     "agent_id",
     "timezone",
     "model_override",
@@ -5613,6 +5721,19 @@ _SCHEDULED_TASK_UPDATE_FIELDS = (
     "project_id",
     "workflow_id",
     "workflow_details",
+)
+# Fields sys_trigger_subscription_update forwards to trigger-subscription PATCH.
+_TRIGGER_SUBSCRIPTION_UPDATE_FIELDS = (
+    "events",
+    "agent_ids",
+    "project_ids",
+    "session_ids",
+    "created_by_session_id",
+    "labels",
+    "title_contains",
+    "muted_session_ids",
+    "mute_session_ids",
+    "unmute_session_ids",
 )
 _SCHEDULED_TASK_UUID_RE = re.compile(r"^[0-9a-fA-F]{32}$")
 # IDs a deployment allocates in another form, limited to characters safe in one path segment.
@@ -5647,6 +5768,11 @@ _SCHEDULED_TASK_GATED_FIELDS = (
         "scheduled_task_retries",
         "does not support max_retries; omit it: a new task then runs without automatic "
         "retries, and an update keeps the number the task has",
+    ),
+    (
+        ("trigger_config",),
+        "scheduled_task_session_triggers",
+        "does not support event triggers (trigger_config); use a schedule (rrule) instead",
     ),
 )
 
@@ -5837,8 +5963,8 @@ async def _execute_reminder_set(
     ``scheduled_task_one_time``; elsewhere the call is refused before anything is
     created.
 
-    :param args: Parsed ``sys_reminder_set`` arguments: ``message`` plus ``at`` or
-        ``delay_seconds``.
+    :param args: Parsed ``sys_reminder_set`` arguments: ``message``, an optional
+        ``title``, plus ``at`` or ``delay_seconds``.
     :param server_client: HTTP client pointed at the Omnigent server.
     :param conversation_id: The calling session, e.g. ``"conv_abc123"``.
     :returns: Tool output JSON with the new ``scheduled_task_id`` and fire time.
@@ -5849,6 +5975,7 @@ async def _execute_reminder_set(
     message = args.get("message")
     if not isinstance(message, str) or not message.strip():
         return json.dumps({"error": f"{tool_name}: message must be a non-empty string"})
+    title = reminder_title(args.get("title"))
     when = resolve_reminder_time(args, datetime.now(UTC))
     if isinstance(when, str):
         return json.dumps({"error": f"{tool_name}: {when}"})
@@ -5893,8 +6020,8 @@ async def _execute_reminder_set(
         resp = await server_client.post(
             "/v1/scheduled-tasks",
             json={
-                "name": reminder_name(message),
-                "prompt": reminder_prompt(message, when),
+                "name": reminder_name(message, title),
+                "prompt": reminder_prompt(message, when, title),
                 "rrule": reminder_rrule(when),
                 "timezone": "UTC",
                 "agent_id": agent_id,
@@ -5941,8 +6068,13 @@ async def _execute_reminder_set(
             "next_run_at": task.get("next_run_at"),
             "message": message,
             "cancel_with": "sys_scheduled_task_delete",
+            **({"title": title} if title is not None else {}),
         }
     )
+
+
+# A listed prompt is cut to this; listing one task by id returns its whole prompt.
+_SCHEDULED_TASK_PROMPT_PREVIEW_CHARS = 300
 
 
 async def _execute_scheduled_task_tool(
@@ -6035,7 +6167,17 @@ async def _execute_scheduled_task_tool(
                         "projects; retry without project_name or project_id"
                     }
                 )
-        if tool_name == "sys_scheduled_task_list":
+        if tool_name == "sys_scheduled_task_list" and args.get("scheduled_task_id") is not None:
+            task_url = _scheduled_task_url(args["scheduled_task_id"])
+            if task_url is None:
+                return json.dumps(
+                    {
+                        "error": f"{tool_name}: scheduled_task_id must be an id "
+                        "from sys_scheduled_task_list"
+                    }
+                )
+            resp = await server_client.get(task_url, timeout=30.0)
+        elif tool_name == "sys_scheduled_task_list":
             # Includes reminders, which the list leaves out by default, so an agent
             # can find one to cancel.
             resp = await server_client.get(
@@ -6090,6 +6232,48 @@ async def _execute_scheduled_task_tool(
                 timeout=30.0,
                 headers={**(mutation_headers or {}), "x-omnigent-automation-source": "agent"},
             )
+        elif tool_name == "sys_trigger_subscription_update":
+            if conversation_id is None:
+                return json.dumps(
+                    {
+                        "error": f"{tool_name} requires a live session context so the server "
+                        "can bind the update to the trigger continuing this session"
+                    }
+                )
+            payload = {k: args[k] for k in _TRIGGER_SUBSCRIPTION_UPDATE_FIELDS if k in args}
+            if not payload:
+                return json.dumps(
+                    {
+                        "error": f"{tool_name}: provide at least one filter or mute field "
+                        "(e.g. mute_session_ids, unmute_session_ids, events, project_ids)"
+                    }
+                )
+            trigger_info = await get_server_info()
+            if (
+                trigger_info.status_code >= 400
+                or trigger_info.json().get("scheduled_task_session_triggers") is not True
+            ):
+                return json.dumps(
+                    {
+                        "error": f"{tool_name}: this server does not enable omnigent event "
+                        "triggers (scheduled_task_session_triggers)"
+                    }
+                )
+            task_id = args.get("scheduled_task_id")
+            task_url = _scheduled_task_url(task_id)
+            if task_url is None:
+                return json.dumps(
+                    {
+                        "error": f"{tool_name} requires a scheduled_task_id "
+                        "from sys_scheduled_task_list"
+                    }
+                )
+            resp = await server_client.patch(
+                f"{task_url}/trigger-subscription",
+                json=payload,
+                headers=mutation_headers,
+                timeout=30.0,
+            )
         elif tool_name in ("sys_scheduled_task_update", "sys_scheduled_task_delete"):
             task_id = args.get("scheduled_task_id")
             if not task_id:
@@ -6134,7 +6318,25 @@ async def _execute_scheduled_task_tool(
         return json.dumps(
             {"error": f"server returned {resp.status_code}", "details": resp.text[:1000]}
         )
+    if tool_name == "sys_scheduled_task_list" and args.get("scheduled_task_id") is None:
+        return json.dumps(_with_prompt_previews(resp.json()))
     return json.dumps(resp.json())
+
+
+def _with_prompt_previews(listing: object) -> object:
+    """Replace each listed task's prompt with a bounded preview and whether it was cut."""
+    if not isinstance(listing, dict) or not isinstance(listing.get("scheduled_tasks"), list):
+        return listing
+    tasks: list[object] = []
+    for task in listing["scheduled_tasks"]:
+        if isinstance(task, dict) and isinstance(task.get("prompt"), str):
+            prompt = task["prompt"]
+            summary = {key: value for key, value in task.items() if key != "prompt"}
+            summary["prompt_preview"] = prompt[:_SCHEDULED_TASK_PROMPT_PREVIEW_CHARS]
+            summary["prompt_truncated"] = len(prompt) > _SCHEDULED_TASK_PROMPT_PREVIEW_CHARS
+            task = summary
+        tasks.append(task)
+    return {**listing, "scheduled_tasks": tasks}
 
 
 # Item fields sys_user_inbox_list returns; the full body stays in the Inbox.
@@ -8753,6 +8955,10 @@ async def execute_tool(
     if error is not None:
         return json.dumps({"error": error})
     assert args is not None
+    if tool_name == FACTORY_IMAGE_UPLOAD_TOOL:
+        if not all(args.get(key) for key in ("factory_project_id", "factory_ticket_id")):
+            return "Error: factory_project_id and factory_ticket_id must be provided together"
+        tool_name = UploadFileTool.name()
     # MCP dispatch resolves the target against the spec inside the MCP
     # manager; every other branch is gated on the spec's granted surface.
     if mcp_manager is None:
@@ -9002,6 +9208,10 @@ async def execute_tool(
                 agent_spec=agent_spec,
                 runner_workspace=runner_workspace,
                 workflows_enabled=await server_workflows_enabled(server_client),
+                session_triggers_enabled=await server_session_triggers_enabled(server_client),
+                session_skills=(
+                    latest_session_skills(conversation_id) if conversation_id else frozenset()
+                ),
             )
         elif tool_name in _COMMENT_TOOLS:
             output = await _execute_comment_tool(
@@ -9071,6 +9281,12 @@ async def execute_tool(
                 args,
                 server_client=server_client,
                 conversation_id=conversation_id,
+                agent_spec=agent_spec,
+                harness=(
+                    _effective_harness_name(agent_spec, effective_harness)
+                    if agent_spec is not None
+                    else effective_harness
+                ),
             )
         elif _is_spec_local_python_tool(tool_name, agent_spec):
             output = await _execute_local_python_tool(
@@ -9954,6 +10170,26 @@ async def _execute_file_tool(
     files_path = f"{_session_url(conversation_id)}/resources/files"
 
     if tool_name == UploadFileTool.name():
+        from omnigent.mcp_selection import FACTORY_MCP_SERVICE
+        from omnigent.runtime.content_resolver import MAX_IMAGE_UPLOAD_BYTES
+
+        factory_upload = any(key in args for key in ("factory_project_id", "factory_ticket_id"))
+        if not factory_upload and agent_spec is not None and not agent_spec.tool_groups.files:
+            return "Error: A Factory destination is required; session uploads are disabled"
+        if factory_upload:
+            if not all(args.get(key) for key in ("factory_project_id", "factory_ticket_id")):
+                return "Error: factory_project_id and factory_ticket_id must be provided together"
+            if agent_spec is None or not any(
+                server.name == FACTORY_MCP_SERVICE and server.transport == "registry"
+                for server in agent_spec.mcp_servers
+            ):
+                return "Error: Factory ticket images require this session's Factory tool selection"
+            try:
+                project = _route_identifier(args["factory_project_id"], "Project")
+                ticket = _route_identifier(args["factory_ticket_id"], "Ticket")
+            except ValueError as exc:
+                return f"Error: {exc}"
+            files_path = f"/v1/projects/{project}/tickets/{ticket}/attachments/images/v1"
         path = args.get("path")
         if not isinstance(path, str) or not path:
             return "Error: sys_files_upload failed: empty path"
@@ -9975,15 +10211,38 @@ async def _execute_file_tool(
         filename = resolved.name
         try:
             with safe_open(resolved, workspace) as f:
-                content = f.read()
+                content = f.read(MAX_IMAGE_UPLOAD_BYTES + 1) if factory_upload else f.read()
+            if factory_upload and len(content) > MAX_IMAGE_UPLOAD_BYTES:
+                return (
+                    f"Error: Image exceeds the {MAX_IMAGE_UPLOAD_BYTES // (1024 * 1024)} MB limit"
+                )
             resp = await server_client.post(
                 files_path,
                 files={"file": (filename, content)},
+                data={"image_only": "true"} if factory_upload else None,
+                headers={ORCHESTRATION_SOURCE_HEADER: conversation_id} if factory_upload else None,
                 timeout=60.0,
             )
             if resp.status_code in (200, 201):
                 data = resp.json()
+                if factory_upload:
+                    label = re.sub(r"[\\\[\]\r\n]", " ", data["filename"])
+                    label = re.sub(r"([`*_<>~|#&])", r"\\\1", label).strip() or "Attachment"
+                    return json.dumps(
+                        {
+                            "file_id": data["id"],
+                            "url": data["url"],
+                            "markdown": f"![{label}]({data['url']})",
+                        }
+                    )
                 return json.dumps({"file_id": data.get("id"), "filename": filename})
+            if factory_upload:
+                if resp.status_code == 404:
+                    return (
+                        "Error: Server does not support agent image uploads, "
+                        "or the Factory ticket is unavailable (404)"
+                    )
+                return f"Error: Factory image upload returned {resp.status_code}: {resp.text}"
             return f"Error: upload returned {resp.status_code}"
         except Exception as exc:  # noqa: BLE001
             return f"Error: sys_files_upload failed: {exc}"
@@ -10808,8 +11067,17 @@ async def _drain_inbox(
             retry_payloads.append(payload)
         else:
             await _cleanup_drained_subagent_work(evaluation.payload, server_client=server_client)
+    from omnigent.runner import subagent_work as _subagent_work
+
     for payload in retry_payloads:
-        inbox.put_nowait(payload)
+        bounded_put(
+            inbox,
+            payload,
+            cap=INBOX_CAP,
+            what="sub-agent inbox",
+            session_id=conversation_id,
+            on_evict=_subagent_work.release_evicted_subagent_completion,
+        )
     return "\n\n".join(items) if items else "Inbox is empty — no completed tasks."
 
 
@@ -10945,9 +11213,16 @@ def _spawn_async_tool(
     handle_id = f"handle_{uuid.uuid4().hex[:12]}"
     cancel_event = asyncio.Event()
 
+    from omnigent.runner import subagent_work as _subagent_work
+
     def _report(status: str, output: str) -> None:
-        session_inbox.put_nowait(
-            {"handle_id": handle_id, "tool_name": target_tool, "status": status, "output": output}
+        bounded_put(
+            session_inbox,
+            {"handle_id": handle_id, "tool_name": target_tool, "status": status, "output": output},
+            cap=INBOX_CAP,
+            what="sub-agent inbox",
+            session_id=conversation_id,
+            on_evict=_subagent_work.release_evicted_subagent_completion,
         )
         if status == "cancelled" or wake_on_async_result is None or conversation_id is None:
             return
@@ -11457,6 +11732,8 @@ def _execute_skill_tool(
     agent_spec: AgentSpec | None,
     runner_workspace: Path | None,
     workflows_enabled: bool = False,
+    session_triggers_enabled: bool = False,
+    session_skills: frozenset[str] = frozenset(),
 ) -> str:
     """
     Runner-local handler for ``load_skill`` and ``read_skill_file``.
@@ -11472,6 +11749,8 @@ def _execute_skill_tool(
         host-scope skill discovery.
     :param workflows_enabled: Whether the server enables workflow skills; the
         others, such as ``space``, follow the spec's tool groups.
+    :param session_skills: The skills the server offers this session, such as
+        ``setup-project`` for a Factory project's Lead.
     :returns: Tool output string.
     """
     from omnigent.spec.skill_sources import framework_skills
@@ -11494,7 +11773,12 @@ def _execute_skill_tool(
         agent_root=runner_workspace,
         skills_filter=skills_filter,
         fallback_skills=(
-            framework_skills(agent_spec, workflows_enabled=workflows_enabled)
+            framework_skills(
+                agent_spec,
+                workflows_enabled=workflows_enabled,
+                session_triggers_enabled=session_triggers_enabled,
+                session_skills=session_skills,
+            )
             if isinstance(agent_spec, AgentSpec)
             else []
         ),
