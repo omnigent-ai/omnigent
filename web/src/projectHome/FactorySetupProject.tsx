@@ -13,7 +13,7 @@ import { useChatStore } from "@/store/chatStore";
 import { conversationRegistry } from "@/store/conversationRegistry";
 import { projectOpenLeadSearch } from "./projectHomeNavigation";
 import { useFactoryLead, useFactoryLeadSession, useFactoryLeadStart } from "./useFactoryLead";
-import { usePendingMandateProposals } from "./usePendingMandateProposals";
+import { usePendingMandateProposalsState } from "./usePendingMandateProposals";
 
 /** The Lead skill that drafts a new project's mandate with its owner. */
 export const SETUP_PROJECT_SKILL = "setup-project";
@@ -65,9 +65,9 @@ function useSetupRun(projectId: string): SetupRun {
 }
 
 /**
- * Whether the setup prompt shows, for a viewer *eligible* to run setup: until it has sent, while
- * no mandate proposal waits (the board's ⋯ badge reads the same query), and while the project
- * still needs setup. Callers pass the prompt anywhere only when this is true.
+ * Whether the setup prompt shows, for a viewer *eligible* to run setup: until it has sent, once
+ * no mandate proposal is known to wait (the board's ⋯ badge reads the same query), and while
+ * the project still needs setup. Callers pass the prompt anywhere only when this is true.
  */
 export function useSetupPromptVisible(
   projectId: string,
@@ -76,8 +76,10 @@ export function useSetupPromptVisible(
 ): boolean {
   const { data } = useFactoryLead(projectId, eligible);
   const run = useSetupRun(projectId);
-  const proposalsWaiting = usePendingMandateProposals(projectId, eligible, eligible) > 0;
-  return eligible && !run.sent && !proposalsWaiting && projectNeedsSetup(mandate, data?.data);
+  // Until the proposals are read, one may already be waiting, so the prompt holds back.
+  const proposals = usePendingMandateProposalsState(projectId, eligible, eligible);
+  const noProposal = proposals.known && proposals.count === 0;
+  return eligible && !run.sent && noProposal && projectNeedsSetup(mandate, data?.data);
 }
 
 /**
@@ -123,8 +125,10 @@ export function FactorySetupProject({
     void navigate(`?${projectOpenLeadSearch(search)}`);
     try {
       update(projectId, { target: (await leadSession.mutateAsync(projectId)).session_id });
-    } catch {
-      // The Lead request says why the Lead didn't start and opens Team, where it starts.
+    } catch (error) {
+      // The Lead request also opens Team, unless the viewer moved on; its toast shares this id.
+      const reason = error instanceof Error ? error.message : "The Lead couldn’t start.";
+      toast.error(reason, { id: `project-lead-request-${projectId}` });
     }
   }
 

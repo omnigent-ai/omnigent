@@ -6160,6 +6160,74 @@ describe("Set up my project", () => {
     expect(screen.getByRole("region", { name: "Set up this project" })).toBeVisible();
   });
 
+  it("holds the prompt back until the proposals are read", async () => {
+    let answerProposals: ((items: unknown[]) => void) | undefined;
+    const roster = serveRoster();
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      betaAvailable: true,
+      override: (method, path) =>
+        method === "GET" && path === `/v1/projects/${PROJECT_ID}/factory/mandate-proposals`
+          ? new Promise<Reply>((resolve) => {
+              answerProposals = (items) => resolve([200, { items, next_cursor: null }]);
+            })
+          : roster(method, path),
+    });
+    renderHome(true);
+
+    await screen.findByRole("button", { name: "Lead chat" });
+    await waitFor(() => expect(answerProposals).toBeTypeOf("function"));
+    // A proposal may already be waiting, so there's nothing to click yet.
+    expect(screen.queryByRole("button", { name: "Set up my project" })).toBeNull();
+    await act(async () => answerProposals!([]));
+    expect(await screen.findByRole("button", { name: "Set up my project" })).toBeEnabled();
+  });
+
+  it("says why the Lead didn't start even after the viewer opened another view", async () => {
+    const error = vi.spyOn(toast, "error");
+    let failStart: (() => void) | undefined;
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      betaAvailable: true,
+      override: (method, path) => {
+        if (
+          method === "POST" &&
+          path === `/v1/projects/${PROJECT_ID}/identities/orchestrator/session`
+        )
+          return new Promise<Reply>((resolve) => {
+            failStart = () =>
+              resolve([
+                409,
+                {
+                  error: {
+                    code: "factory_role_agent_required",
+                    message: "Connect a host to start the Lead",
+                  },
+                },
+              ]);
+          });
+        return serveLeadSession(null)(method, path);
+      },
+    });
+    renderHome(true);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Set up my project" }));
+    await waitFor(() => expect(failStart).toBeTypeOf("function"));
+    fireEvent.click(screen.getByRole("link", { name: "Summary" }));
+    await act(async () => failStart!());
+
+    await waitFor(() =>
+      expect(error).toHaveBeenCalledWith("Connect a host to start the Lead", expect.anything()),
+    );
+    // The view the viewer chose stays; Team doesn't open over it.
+    expect(screen.getByTestId("location")).toHaveTextContent("tab=summary");
+    expect(screen.getByTestId("location")).not.toHaveTextContent("tool=team");
+    expect(send).not.toHaveBeenCalled();
+    expect(sendSlashCommand).not.toHaveBeenCalled();
+  });
+
   it("starts a Lead with no session first, then sends to it", async () => {
     let leadSession: string | null = null;
     let finishStart: (() => void) | undefined;
