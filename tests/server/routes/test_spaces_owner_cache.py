@@ -270,6 +270,9 @@ async def test_an_owned_space_through_unknown_and_lost_ownership(
         )
         assert after_loss.json()["result"]["value"] == {"title": "v2"}
 
+        # A principal whose ID ends like a route: its revoke is a write like any other.
+        stores.permissions.grant_for_space("group/rpc", space["id"], 1)
+
         # Unknown: reads come from the store, so they are fresh; writes are refused, retryably.
         owner.answer = None
         fresh = await owned.post(rpc, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE))
@@ -292,10 +295,13 @@ async def test_an_owned_space_through_unknown_and_lost_ownership(
             json=_rpc(space, "create", value={"title": "refused"}, operation_id="c2"),
             headers=_as(ALICE),
         )
-        for refused in (refused_rename, refused_create):
+        refused_revoke = await owned.delete(f"{base}/permissions/group/rpc", headers=_as(ALICE))
+        for refused in (refused_rename, refused_create, refused_revoke):
             assert refused.status_code == 503, refused.text
             details = refused.json()["error"]["details"]
             assert details["reason"] == "ownership_unknown" and details["retryable"] is True
+        granted, _cursor = stores.permissions.list_for_space(space["id"])
+        assert [grant.user_id for grant in granted] == ["group/rpc"]  # the revoke changed nothing
         # Neither refused write reached the store.
         stored_list = await other.post(rpc, json=_rpc(space, "list"), headers=_as(ALICE))
         assert [item["value"] for item in stored_list.json()["result"]["items"]] == [

@@ -682,11 +682,17 @@ _WRITE_RPC_METHODS: frozenset[str] = frozenset(
 )
 
 
+def _route_path(request: Request) -> str:
+    """The matched route's path template, so a path parameter, such as a principal named
+    ``group/rpc``, never reads as the route itself; empty when no route matched."""
+    return getattr(request.scope.get("route"), "path", "")
+
+
 def _may_commit(request: Request) -> bool:
     """Whether a routed request may write space storage before its handler classifies it."""
     if request.method in {"GET", "HEAD"}:
         return False
-    return not request.url.path.endswith(("/rpc", "/frame-errors"))
+    return not _route_path(request).endswith(("/rpc", "/frame-errors"))
 
 
 def _may_write(request: Request) -> bool:
@@ -694,7 +700,7 @@ def _may_write(request: Request) -> bool:
     from its admission: an RPC may, until its method shows it does not."""
     if request.method in {"GET", "HEAD"}:
         return False
-    return not request.url.path.endswith("/frame-errors")
+    return not _route_path(request).endswith("/frame-errors")
 
 
 def _reserve(request: Request, track: Callable[[str], Any] | None, space_id: str | None) -> None:
