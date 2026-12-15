@@ -175,3 +175,31 @@ async def test_subagent_inherits_parent_harness_only_when_allowlisted(
         explicit_harness=explicit_harness,
     )
     assert bodies[0].get("harness_override") == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("worker_allowed", [["acp"], ["acp:goose"]])
+async def test_subagent_inherits_a_parent_declared_named_acp_agent(
+    monkeypatch: pytest.MonkeyPatch, worker_allowed: list[str]
+) -> None:
+    from tests.runner.test_subagent_model_inheritance import (
+        _dispatch_without_model,
+        _spec_with_worker,
+        _stub_worker_launchable,
+    )
+
+    _stub_worker_launchable(monkeypatch)
+    agent_spec = _spec_with_worker(
+        "claude-sdk",
+        worker_config={"allowed_harnesses": worker_allowed, "inherit_parent_harness": True},
+    )
+    agent_spec.executor = SimpleNamespace(type="omnigent", config={"harness": "acp:goose"})
+    conv_id = f"conv_parent_declared_acp_{len(worker_allowed[0])}"
+    # Without an override, the parent snapshot reports the declared harness canonically.
+    bodies = await _dispatch_without_model(
+        monkeypatch,
+        agent_spec=agent_spec,
+        conv_id=conv_id,
+        parent_snapshot={"id": conv_id, "agent_id": "ag_parent", "harness": "acp"},
+    )
+    assert bodies[0].get("harness_override") == "acp:goose"

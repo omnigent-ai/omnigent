@@ -2669,11 +2669,12 @@ def _require_agent_allows_harness(
     allowed = spec_allowed_harnesses(spec)
     if not allowed:
         return
-    permitted = {*allowed, allowlist_harness_id(spec.executor.harness_kind)}
-    if not harness_allowlisted(selected, permitted):
+    # Only list entries are wildcards: a declared bare acp is the default ACP agent.
+    declared = allowlist_harness_id(spec.executor.harness_kind)
+    if allowlist_harness_id(selected) != declared and not harness_allowlisted(selected, allowed):
         raise OmnigentError(
             f"invalid harness_override: agent {agent.name!r} allows only "
-            f"{sorted(permitted)}, got {value!r}",
+            f"{sorted({*allowed, declared})}, got {value!r}",
             code=ErrorCode.INVALID_INPUT,
         )
 

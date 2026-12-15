@@ -2139,6 +2139,7 @@ def _inherited_parent_harness(
     from omnigent.models.model_catalog import (
         allowlist_harness_id,
         harness_allowlisted,
+        spec_harness,
         spec_inherits_parent_harness,
     )
     from omnigent.spec._omnigent_compat import OMNIGENT_HARNESSES
@@ -2149,6 +2150,10 @@ def _inherited_parent_harness(
     raw_parent = parent_snapshot.get("harness") if parent_snapshot is not None else None
     if not isinstance(raw_parent, str) or not raw_parent:
         return None
+    # Without an override the snapshot reports a declared acp:<name> as bare acp.
+    parent_declared = spec_harness(agent_spec)
+    if raw_parent == "acp" and parent_declared and parent_declared.startswith("acp:"):
+        raw_parent = parent_declared
     parent_harness = canonicalize_harness(raw_parent) or raw_parent
     # A namespaced ACP selection names which configured ACP agent to launch.
     selection = allowlist_harness_id(raw_parent)
@@ -3140,7 +3145,7 @@ async def _execute_subagent_tool(
         # the server validates a child override only against OMNIGENT_HARNESSES.
         harness_override_canonical: str | None = None
         if harness_override is not None:
-            from omnigent.models.model_catalog import harness_allowlisted
+            from omnigent.models.model_catalog import allowlist_harness_id, harness_allowlisted
             from omnigent.spec._omnigent_compat import OMNIGENT_HARNESSES
 
             canonical = canonicalize_harness(harness_override) or harness_override
@@ -3163,9 +3168,7 @@ async def _execute_subagent_tool(
                     f"not a known harness; must be one of {sorted(OMNIGENT_HARNESSES)}."
                 )
             # A namespaced ACP selection names which configured ACP agent to launch.
-            harness_override_canonical = (
-                harness_override if harness_override.startswith("acp:") else canonical
-            )
+            harness_override_canonical = allowlist_harness_id(harness_override)
             child_harness = canonical
         from omnigent.models.model_catalog import spec_inherits_parent_harness
 

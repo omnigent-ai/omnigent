@@ -294,6 +294,19 @@ async def test_create_enforces_agent_allowed_harnesses(
         assert f"allows only {sorted({'claude-sdk', *allowed})}" in response.text
 
 
+@pytest.mark.parametrize(("override", "status"), [("acp", 201), ("acp:other", 400)])
+async def test_create_matches_a_declared_bare_acp_harness_exactly(
+    client: httpx.AsyncClient, override: str, status: int
+) -> None:
+    """A declared bare ``acp`` is the default ACP agent, not every ACP agent."""
+    executor = {"type": "omnigent", "config": {"harness": "acp", "allowed_harnesses": ["codex"]}}
+    agent = await create_test_agent(client, executor=executor)
+    response = await client.post(
+        "/v1/sessions", json={"agent_id": agent["id"], "harness_override": override}
+    )
+    assert response.status_code == status, response.text
+
+
 @pytest.mark.parametrize("override", ["pi", "acp:goose"])
 async def test_create_rejects_harness_override_for_non_omnigent_agent(
     client: httpx.AsyncClient,
