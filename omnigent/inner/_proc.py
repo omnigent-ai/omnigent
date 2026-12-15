@@ -176,17 +176,23 @@ def remember_process_group(process: _ProcessLike) -> None:
             _owned_process_identities[process] = identities
 
 
-def refresh_process_tree(process: _ProcessLike | None) -> None:
-    """Add currently observable descendants without adopting a reused root PID."""
+def refresh_process_tree(process: _ProcessLike | None) -> bool:
+    """Add currently observable descendants without adopting a reused root PID.
+
+    Returns True when the remembered set gained a descendant, so a caller
+    polling this can tell an idle tree from one that is still starting tasks.
+    """
     if process is None or process.pid is None or process.returncode is not None:
-        return
+        return False
     pid = process.pid
     remembered = _remember_identities(process, {})
     current = _snapshot_identities(pid)
     expected_root = remembered.get(pid)
     if expected_root is not None and current.get(pid) != expected_root:
-        return
+        return False
+    grew = any(known not in remembered for known in current)
     _remember_identities(process, current)
+    return grew
 
 
 def _owned_process_group(process: _ProcessLike, *, remove: bool = False) -> int | None:

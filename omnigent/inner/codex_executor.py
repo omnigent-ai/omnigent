@@ -189,6 +189,8 @@ CodexElicitationHandler: TypeAlias = Callable[
 
 # Warn when model/tool progress stops, even if unrelated notifications arrive.
 # Keep waiting: a tool or model call can legitimately exceed any fixed deadline.
+_CENSUS_ACTIVE_INTERVAL = 0.1
+_CENSUS_IDLE_INTERVAL_MAX = 2.0
 _TURN_EVENT_WARN_SECONDS = 600.0
 # The idle wait polls on this shorter interval so a fatal gateway error the
 # stderr loop sets mid-wait is acted on promptly, rather than only when the
@@ -4094,9 +4096,15 @@ class _CodexAppServerSession:
         proc = self._proc
         if proc is None:
             return
+        interval = _CENSUS_ACTIVE_INTERVAL
         while self._proc is proc and proc.returncode is None:
-            _proc.refresh_process_tree(proc)
-            await asyncio.sleep(0.1)
+            grew = _proc.refresh_process_tree(proc)
+            # Pin fast while descendants appear, then back off: a scan walks every PID
+            # on the host, so an idle session was burning most of a core finding nothing.
+            interval = (
+                _CENSUS_ACTIVE_INTERVAL if grew else min(interval * 2, _CENSUS_IDLE_INTERVAL_MAX)
+            )
+            await asyncio.sleep(interval)
 
     async def _watch_signer(self) -> None:
         signer = self._signer

@@ -1073,3 +1073,28 @@ def test_process_age_ms_is_none_when_the_process_is_unreadable(
     monkeypatch.setattr("psutil.Process", _Process)
 
     assert _proc.process_age_ms() is None
+
+
+def test_refresh_process_tree_reports_only_new_descendants(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The census loop backs off on a quiet tree, so the signal must be exact."""
+
+    class _Process:
+        pid = 4242
+        returncode = None
+
+    snapshots = [
+        {4242: 1.0},
+        {4242: 1.0},
+        {4242: 1.0, 4243: 2.0},
+        {4242: 1.0, 4243: 2.0},
+    ]
+    monkeypatch.setattr(_proc, "_snapshot_identities", lambda pid: snapshots.pop(0))
+
+    process = _Process()
+    assert _proc.refresh_process_tree(process) is True
+    assert _proc.refresh_process_tree(process) is False
+    assert _proc.refresh_process_tree(process) is True
+    assert _proc.refresh_process_tree(process) is False
+    _proc._remember_identities(process, {}, remove=True)
