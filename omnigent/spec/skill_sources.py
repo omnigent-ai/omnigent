@@ -396,6 +396,12 @@ def resolve_session_skills(
                 continue
             if resolved_dir in seen_dirs:
                 continue
+            # A native bundle's link to a session skill the server no longer offers.
+            if (
+                skill.name in SESSION_FRAMEWORK_SKILLS - session_skills
+                and resolved_dir == (FRAMEWORK_SKILLS_DIR / skill.name).resolve()
+            ):
+                continue
         seen.add(skill.name)
         if resolved_dir is not None:
             seen_dirs.add(resolved_dir)
