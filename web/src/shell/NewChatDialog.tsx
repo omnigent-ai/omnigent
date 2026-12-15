@@ -357,6 +357,8 @@ import {
   AUTO_PERMISSION_MODE,
   nativePermissionOptions,
   CODEX_NATIVE_APPROVAL_MODES,
+  GENIE_DEFAULT_PERMISSION_MODE,
+  GENIE_PERMISSION_MODES,
   CODEX_NATIVE_BYPASS_APPROVAL_OPTION,
   CODEX_NATIVE_BYPASS_APPROVAL_VALUE,
   CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
@@ -4080,6 +4082,12 @@ function NewChatLandingContent({
     workspaceTrustPreAnswered(selectedNativeCodingAgent.harness, workspaceTrustPreAnsweredHarnesses)
       ? workspaceTrustDisclosureCopy(selectedNativeCodingAgent.displayName)
       : null;
+  // The harness this start runs: a brain-harness pick over the agent's own. Headless Genie
+  // offers create-time permission modes through the same picker and the same submit.
+  const effectiveHarness = pickedHarness ?? selectedAgent?.harness ?? null;
+  const isGenieAgent = effectiveHarness === "genie";
+  const permissionHarness = selectedNativeHarness ?? (isGenieAgent ? "genie" : null);
+  const approvalModeTable = isGenieAgent ? GENIE_PERMISSION_MODES : CODEX_NATIVE_APPROVAL_MODES;
   // Probe only the selected, available harness. Older hosts without readiness
   // metadata remain eligible, matching the picker's setup warnings. A CLI that
   // missed its version check still launches, so its catalog stays loadable.
@@ -4305,7 +4313,30 @@ function NewChatLandingContent({
   );
   const supportsPermissionMode = nativeAgentHasCapability(selectedAgent, "permissionMode");
   const supportsDevinMode = nativeAgentHasCapability(selectedAgent, "devinMode");
-  const supportsApprovalMode = nativeAgentHasCapability(selectedAgent, "approvalMode");
+  const supportsApprovalMode =
+    nativeAgentHasCapability(selectedAgent, "approvalMode") || isGenieAgent;
+  // A restored draft's Genie mode is already the initial state; only the first Genie run keeps it.
+  const restoredGenieModeRef = useRef(
+    GENIE_PERMISSION_MODES.some((mode) => mode.value === restoredDraft?.approvalMode)
+      ? restoredDraft?.approvalMode
+      : null,
+  );
+  const readRememberedRef = useRef(readRememberedHarnessOptions);
+  readRememberedRef.current = readRememberedHarnessOptions;
+  useEffect(() => {
+    if (!isGenieAgent) return;
+    if (restoredGenieModeRef.current != null) {
+      restoredGenieModeRef.current = null;
+      return;
+    }
+    const remembered = readRememberedRef.current("genie").mode;
+    setApprovalMode(
+      GENIE_PERMISSION_MODES.some((mode) => mode.value === remembered)
+        ? (remembered as string)
+        : GENIE_DEFAULT_PERMISSION_MODE,
+    );
+    setBypassSandbox(false);
+  }, [isGenieAgent]);
   const supportsCursorMode = nativeAgentHasCapability(selectedAgent, "cursorMode");
   const supportsDevinPermission = nativeAgentHasCapability(selectedAgent, "devinPermission");
   const supportsAgySkipPermissions = nativeAgentHasCapability(selectedAgent, "skipPermissions");
@@ -4447,8 +4478,7 @@ function NewChatLandingContent({
       const approvalValue =
         isCodex && bypassSandbox
           ? CODEX_NATIVE_BYPASS_APPROVAL_OPTION.label
-          : (CODEX_NATIVE_APPROVAL_MODES.find((m) => m.value === approvalMode)?.label ??
-            approvalMode);
+          : (approvalModeTable.find((m) => m.value === approvalMode)?.label ?? approvalMode);
       const pickedCodexRow = codexModelOptions.find((m) => m.id === pickedModel);
       const modelRows =
         routingOn || !isCodex
@@ -4474,7 +4504,12 @@ function NewChatLandingContent({
                   : normalizeEffortLabel(pickedEffort),
               },
             ];
+      // A Default agent running Genie keeps the SDK row its approval-mode branch would drop.
+      const genieSdkRows = isGenieAgent
+        ? [{ label: "SDK", value: brainHarnessLabelsAll[effectiveHarness ?? ""] ?? "Genie" }]
+        : [];
       return [
+        ...genieSdkRows,
         ...modelRows,
         ...effortRows,
         { label: "Permission mode", value: approvalValue },
@@ -4540,6 +4575,9 @@ function NewChatLandingContent({
     pickedEffort,
     permissionMode,
     approvalMode,
+    approvalModeTable,
+    effectiveHarness,
+    isGenieAgent,
     bypassSandbox,
     cursorExecMode,
     agySkipMode,
@@ -5092,7 +5130,7 @@ function NewChatLandingContent({
     ? smartRoutingApprovalSupported
       ? SMART_ROUTING_APPROVAL_OPTIONS
       : []
-    : nativePermissionOptions(selectedNativeHarness);
+    : nativePermissionOptions(permissionHarness);
   // Unsaved custom agents launch through the host runners route, which cannot
   // refuse a host too old to start Codex in Plan mode.
   const codexPlanLaunchEnabled = isFeatureEnabled(info, "codex_plan_at_launch");
@@ -5115,7 +5153,7 @@ function NewChatLandingContent({
       }
       return;
     }
-    if (!selectedNativeHarness) return;
+    if (!permissionHarness) return;
     if (supportsPermissionMode) setPermissionMode(mode);
     else if (supportsApprovalMode) {
       if (selectedNativeHarness === "codex-native") {
@@ -5135,23 +5173,25 @@ function NewChatLandingContent({
     } else if (supportsCursorMode) setCursorExecMode(mode);
     else if (supportsAgySkipPermissions) setAgySkipMode(mode);
     else if (supportsDevinPermission) setDevinPermissionMode(mode);
-    if (remember) rememberPickerOptions(selectedNativeHarness, { mode });
+    if (remember && permissionHarness) rememberPickerOptions(permissionHarness, { mode });
   };
   const selectedDirectMode = smartRoutingHarnessSelected
     ? smartRoutingApproval
-    : selectedNativeHarness === "claude-native"
-      ? permissionMode
-      : selectedNativeHarness === "codex-native"
-        ? bypassSandbox
-          ? CODEX_NATIVE_BYPASS_APPROVAL_VALUE
-          : approvalMode
-        : selectedNativeHarness === "cursor-native"
-          ? cursorExecMode
-          : selectedNativeHarness === "antigravity-native"
-            ? agySkipMode
-            : selectedNativeHarness === "devin-native"
-              ? devinPermissionMode
-              : undefined;
+    : isGenieAgent
+      ? approvalMode
+      : selectedNativeHarness === "claude-native"
+        ? permissionMode
+        : selectedNativeHarness === "codex-native"
+          ? bypassSandbox
+            ? CODEX_NATIVE_BYPASS_APPROVAL_VALUE
+            : approvalMode
+          : selectedNativeHarness === "cursor-native"
+            ? cursorExecMode
+            : selectedNativeHarness === "antigravity-native"
+              ? agySkipMode
+              : selectedNativeHarness === "devin-native"
+                ? devinPermissionMode
+                : undefined;
   const projectLeadHarness = smartRoutingHarnessSelected ? null : selectedNativeHarness;
   const projectModesSaved = info !== "loading" && info.factory_project_permission_modes === true;
   // Read while the starter cards show, so a card's project rarely waits on them.
@@ -7094,7 +7134,8 @@ function NewChatLandingContent({
       const nativeAgent = nativeCodingAgentForAvailableAgent(agent);
       const nativeLabels = nativeWrapperLabelsForAgent(agent);
       const agentSupportsPermissionMode = nativeAgentHasCapability(agent, "permissionMode");
-      const agentSupportsApprovalMode = nativeAgentHasCapability(agent, "approvalMode");
+      const agentSupportsApprovalMode =
+        nativeAgentHasCapability(agent, "approvalMode") || isGenieAgent;
       const agentSupportsCursorMode = nativeAgentHasCapability(agent, "cursorMode");
       const agentSupportsAgySkip = nativeAgentHasCapability(agent, "skipPermissions");
       const agentSupportsDevinPermission = nativeAgentHasCapability(agent, "devinPermission");
@@ -7138,7 +7179,7 @@ function NewChatLandingContent({
       // survives reload.
       const baseLabels = {
         ...(nativeLabels ?? {}),
-        ...(agentSupportsApprovalMode && bypassSandbox
+        ...(agentSupportsApprovalMode && !isGenieAgent && bypassSandbox
           ? { [CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY]: "1" }
           : {}),
         ...(codexPlanModeSelectable && codexPlanMode
@@ -7400,7 +7441,7 @@ function NewChatLandingContent({
                 permissionMode !== CLAUDE_NATIVE_DEFAULT_PERMISSION_MODE
               ? ["--permission-mode", permissionMode]
               : agentSupportsApprovalMode && approvalMode !== CODEX_NATIVE_DEFAULT_APPROVAL_MODE
-                ? (CODEX_NATIVE_APPROVAL_MODES.find((m) => m.value === approvalMode)?.args ?? [])
+                ? (approvalModeTable.find((m) => m.value === approvalMode)?.args ?? [])
                 : agentSupportsCursorMode && cursorExecMode !== CURSOR_NATIVE_DEFAULT_EXEC_MODE
                   ? (CURSOR_NATIVE_EXEC_MODES.find((m) => m.value === cursorExecMode)?.args ?? [])
                   : agentSupportsAgySkip && agySkipMode !== AGY_NATIVE_DEFAULT_SKIP_MODE
@@ -7541,7 +7582,7 @@ function NewChatLandingContent({
       let launchedOptions: HarnessOptions | null = null;
       if (!smartRoutingHarnessSelected) {
         launchedOptions = createdHarnessOptions({
-          harness: selectedNativeHarness,
+          harness: permissionHarness,
           supportsPermissionMode: agentSupportsPermissionMode,
           supportsDevinMode,
           supportsApprovalMode: agentSupportsApprovalMode,
@@ -7562,7 +7603,7 @@ function NewChatLandingContent({
           costControlMode,
         });
         if (launchedOptions !== null) {
-          writeHarnessOption(selectedNativeHarness, launchedOptions);
+          writeHarnessOption(permissionHarness, launchedOptions);
         }
       }
       const launchProjectId = createProjectId;
@@ -8950,7 +8991,7 @@ function NewChatLandingContent({
                         <ComposerPermissionPicker
                           label="Permission mode"
                           value="No host selected"
-                          harness={selectedNativeHarness}
+                          harness={permissionHarness}
                           disabled
                           iconOnly
                           options={directModeOptions}
@@ -8966,7 +9007,7 @@ function NewChatLandingContent({
                         <ComposerPermissionPicker
                           label={visiblePermissionRow.label}
                           value={visiblePermissionRow.value}
-                          harness={smartRoutingHarnessSelected ? null : selectedNativeHarness}
+                          harness={smartRoutingHarnessSelected ? null : permissionHarness}
                           selectedValue={selectedDirectMode}
                           loading={pickerLoading}
                           interactiveWhileLoading={interactiveWhileLoading}

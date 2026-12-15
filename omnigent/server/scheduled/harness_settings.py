@@ -236,7 +236,7 @@ def launch_args_contain(args: Sequence[str], needle: Sequence[str]) -> bool:
 
 # Harnesses whose launch settings are read with the CLI's own parsing, so a session
 # they start can take their creator's mode.
-_INHERITED_MODE_HARNESSES = frozenset({"claude-native", "codex-native"})
+_INHERITED_MODE_HARNESSES = frozenset({"claude-native", "codex-native", "genie"})
 
 
 # Codex's built-in permission profiles, as the sandbox each one selects.
@@ -282,6 +282,10 @@ def _launch_permission_mode(session: Conversation, harness: str) -> str | None:
     # Everything after ``--`` is prompt text, not an option.
     options = launch_args[: launch_args.index("--")] if "--" in launch_args else launch_args
     modes = PERMISSION_LAUNCH_ARGS.get(harness, {})
+    if harness == "genie":
+        from omnigent.native.permission_modes import genie_permission_mode_from_launch_args
+
+        return genie_permission_mode_from_launch_args(options)
     if harness == "claude-native":
         from omnigent.harnesses.claude_native.bridge import claude_launch_permission_mode
 
@@ -421,10 +425,9 @@ def scheduled_task_review(
             return "ask"
     if harness == "claude-native" and mode in CLAUDE_PREAPPROVED_MODES:
         return "check_updates"
-    if (
-        mode not in APPROVAL_SKIPPING_PERMISSION_MODES
-        and PERMISSION_MODE_CONCEPTS.get(harness, {}).get(mode) != "automatic"
-    ):
+    # Genie's reviewer never sees Omnigent's tools, so its automatic mode keeps the review.
+    automatic = PERMISSION_MODE_CONCEPTS.get(harness, {}).get(mode) == "automatic"
+    if mode not in APPROVAL_SKIPPING_PERMISSION_MODES and (not automatic or harness == "genie"):
         return "ask"
     # Other adapters recognize flags by presence, without parsing conflicts or option values.
     if mode == "dontAsk" or (

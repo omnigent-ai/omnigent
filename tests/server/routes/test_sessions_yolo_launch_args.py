@@ -445,6 +445,45 @@ _CLAUDE_MODE_LABEL = "omnigent.claude_native.permission_mode"
 
 
 @pytest.mark.parametrize(
+    ("parent_launch_args", "child_harness", "expected"),
+    [
+        pytest.param(
+            ["--genie-permission-mode", "ask-for-approval"],
+            "genie",
+            PERMISSION_LAUNCH_ARGS["genie"]["ask-for-approval"],
+            id="ask-child-stays-ask",
+        ),
+        pytest.param(
+            ["--genie-permission-mode", "approve-for-me"],
+            "codex-native",
+            PERMISSION_LAUNCH_ARGS["codex-native"]["approve-for-me"],
+            id="automatic-maps-to-codex",
+        ),
+        pytest.param(
+            ["--genie-permission-mode", "full-access"],
+            "genie",
+            None,
+            id="parent-skips-approval",
+        ),
+    ],
+)
+def test_sub_agent_inherits_a_genie_parents_permission_mode(
+    parent_launch_args: list[str],
+    child_harness: str,
+    expected: list[str] | None,
+) -> None:
+    """A Genie parent's sub-agent starts in the parent's mode, by concept."""
+    parent = Conversation(
+        id="parent",
+        created_at=0,
+        updated_at=0,
+        root_conversation_id="parent",
+        terminal_launch_args=parent_launch_args,
+    )
+    assert _inherited_parent_permission_launch_args(parent, child_harness, None) == expected
+
+
+@pytest.mark.parametrize(
     ("parent_harness", "parent_labels", "parent_launch_args", "child_harness", "expected"),
     [
         # A Codex parent's recorded mode can go stale, so it passes nothing on.

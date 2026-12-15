@@ -22,20 +22,54 @@ keeps Omnigent out of those choices:
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
+import logging
 import os
 from collections.abc import AsyncIterator
 from typing import Any
 
 from omnigent._platform import resolve_cli_binary
-from omnigent.inner.codex_executor import CodexElicitationHandler, CodexExecutor
+from omnigent.inner.codex_executor import (
+    CodexElicitationHandler,
+    CodexExecutor,
+    _CodexAppServerSession,
+    _sandbox_mode,
+)
 from omnigent.inner.executor import ExecutorConfig, ExecutorEvent, Message, ToolSpec
+from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
 from omnigent.server.schemas import ElicitationRequestParams, ElicitationResult
+
+logger = logging.getLogger(__name__)
 
 # Env override for an explicit genie binary, mirroring codex's
 # ``OMNIGENT_CODEX_PATH``. Set this when genie lives on a PATH the host daemon
 # doesn't inherit.
 _GENIE_PATH_ENV = "OMNIGENT_GENIE_PATH"
+
+# Genie's ``thread/start`` sandbox and approval params per mode, the same as codex-native's
+# args for the mode. Hard-coded so a missing preset can't start a mode on the wrong settings.
+_GENIE_THREAD_START_SETTINGS: dict[str, dict[str, str]] = {
+    "ask-for-approval": {
+        "sandbox": "workspace-write",
+        "approvalPolicy": "on-request",
+        "approvalsReviewer": "user",
+    },
+    "approve-for-me": {
+        "sandbox": "workspace-write",
+        "approvalPolicy": "on-request",
+        "approvalsReviewer": "auto_review",
+    },
+    "full-access": {"sandbox": "danger-full-access", "approvalPolicy": "never"},
+}
+
+# The agent's own sandbox policies that Omnigent runs uncontained. An approved escalation
+# would leave one of these, so a mode under one asks nothing.
+_UNCONTAINED_POLICY_SANDBOXES = frozenset({"read-only", "workspace-write"})
+
+# Provenance stamps: Codex's approval requests are relayed under Genie's own names.
+_CODEX_POLICY_PREFIX = "codex_native_"
+_GENIE_POLICY_PREFIX = "genie_native_"
 
 GENIE_HOME_ENV_VAR = "GENIE_HOME"
 GENIE_HOME_DIR_NAME = ".genie"
@@ -64,6 +98,64 @@ def _find_genie_cli() -> str | None:
     return resolve_cli_binary("genie", env_var=_GENIE_PATH_ENV)
 
 
+_AUTO_REVIEW_CHECK_TIMEOUT_S = 10.0
+
+
+_SANDBOX_RANK = {"read-only": 0, "workspace-write": 1, "danger-full-access": 2}
+
+
+def _narrower_sandbox(mode_sandbox: str, policy_sandbox: str) -> str:
+    """The stricter of a mode's sandbox and the agent's own sandbox policy."""
+    if _SANDBOX_RANK.get(policy_sandbox, 0) < _SANDBOX_RANK.get(mode_sandbox, 0):
+        return policy_sandbox
+    return mode_sandbox
+
+
+async def _check_auto_review(session: _CodexAppServerSession) -> bool:
+    """Whether the access workspace serves Genie's reviewer model.
+
+    Reads ``autoReviewAvailable`` from ``account/databricks/runStartupCheck``. A timeout or
+    an error means unavailable.
+    """
+    try:
+        response = await asyncio.wait_for(
+            session._request("account/databricks/runStartupCheck", {}),
+            timeout=_AUTO_REVIEW_CHECK_TIMEOUT_S,
+        )
+    except (TimeoutError, RuntimeError, OSError) as exc:
+        logger.warning(
+            "genie: runStartupCheck failed (%s); treating auto-review as unavailable", exc
+        )
+        return False
+    result = response.get("result")
+    return isinstance(result, dict) and result.get("autoReviewAvailable") is True
+
+
+def _auto_review_check(session: _CodexAppServerSession) -> asyncio.Task[bool]:
+    """The app server's reviewer check, started once; a failed or timed-out answer stays."""
+    if session.auto_review_check is None:
+        session.auto_review_check = asyncio.ensure_future(_check_auto_review(session))
+    return session.auto_review_check
+
+
+def _cancel_auto_review_check(session: _CodexAppServerSession) -> None:
+    """Cancel a reviewer check still pending when its app server closes."""
+    if session.auto_review_check is not None and not session.auto_review_check.done():
+        session.auto_review_check.cancel()
+
+
+def _genie_provenance(params: ElicitationRequestParams) -> ElicitationRequestParams:
+    """A relayed Codex request, named as Genie's: its prompt text and its provenance stamp."""
+    updates: dict[str, str] = {}
+    if params.message.startswith("Codex "):
+        updates["message"] = "Genie " + params.message.removeprefix("Codex ")
+    if params.policy_name is not None and params.policy_name.startswith(_CODEX_POLICY_PREFIX):
+        updates["policy_name"] = _GENIE_POLICY_PREFIX + params.policy_name.removeprefix(
+            _CODEX_POLICY_PREFIX
+        )
+    return params.model_copy(update=updates) if updates else params
+
+
 class GenieExecutor(CodexExecutor):
     """Drive the Genie Code CLI's ``app-server`` with genie's own configuration.
 
@@ -71,7 +163,10 @@ class GenieExecutor(CodexExecutor):
     ``~/.genie``, and never sets a model, provider, or credential.
     """
 
-    def __init__(self, **kwargs: Any) -> None:
+    def __init__(self, *, permission_mode: str, **kwargs: Any) -> None:
+        """
+        :param permission_mode: The session's mode, a key of ``PERMISSION_LAUNCH_ARGS["genie"]``.
+        """
         # Forced, not defaulted: a caller cannot pick genie's model or provider,
         # or hand the private home to it under codex's env var.
         kwargs.update(_GENIE_OWNED_SETTINGS)
@@ -84,6 +179,53 @@ class GenieExecutor(CodexExecutor):
                 self._env[name] = value
         # Installed by ExecutorAdapter; forwards an approval card to the web UI.
         self._form_elicitation_handler: CodexElicitationHandler | None = None
+        if permission_mode not in PERMISSION_LAUNCH_ARGS["genie"]:
+            raise ValueError(
+                f"unknown genie permission mode {permission_mode!r}; "
+                f"use one of {', '.join(map(repr, PERMISSION_LAUNCH_ARGS['genie']))}"
+            )
+        self._permission_settings = dict(_GENIE_THREAD_START_SETTINGS[permission_mode])
+
+    async def _ensure_app_session(self, *args: Any, **kwargs: Any) -> Any:
+        app_session = await super()._ensure_app_session(*args, **kwargs)
+        self._prepare_app_session(app_session)
+        return app_session
+
+    def _prepare_app_session(self, session: _CodexAppServerSession) -> None:
+        session.thread_start_settings = self._thread_start_permissions
+        session.on_close = _cancel_auto_review_check
+        # Under a read-only or workspace-write policy the reviewer is dropped, so no check.
+        reviewer_kept = _sandbox_mode(self._os_env_spec) == "danger-full-access"
+        if self._permission_settings.get("approvalsReviewer") == "auto_review" and reviewer_kept:
+            # Start the reviewer check as soon as the app server is up, not at thread start.
+            session.after_start = _auto_review_check
+
+    async def _thread_start_permissions(self, session: _CodexAppServerSession) -> dict[str, str]:
+        """Sandbox and approval params for this session's ``thread/start``.
+
+        Under the agent's own read-only or workspace-write policy, an approved escalation
+        would leave the sandbox, so the mode asks nothing. Under Omnigent's outer sandbox
+        the inner sandbox can't run, so the sandbox is ``danger-full-access`` and "on
+        request" becomes ``untrusted``, which still asks for every command. "Approve for
+        me" falls back to the user when Genie's reviewer model isn't served.
+        """
+        settings = dict(self._permission_settings)
+        policy_sandbox = session.policy_sandbox
+        if policy_sandbox is not None and policy_sandbox in _UNCONTAINED_POLICY_SANDBOXES:
+            settings["sandbox"] = _narrower_sandbox(settings["sandbox"], policy_sandbox)
+            settings["approvalPolicy"] = "never"
+            settings.pop("approvalsReviewer", None)
+        # Shielded: cancelling this waiter must not cancel the check the next thread shares.
+        if settings.get("approvalsReviewer") == "auto_review" and not await asyncio.shield(
+            _auto_review_check(session)
+        ):
+            logger.warning("genie: auto-review unavailable; approvals go to the user")
+            settings["approvalsReviewer"] = "user"
+        if session._containment_confirmed:
+            settings["sandbox"] = "danger-full-access"
+            if settings.get("approvalPolicy") == "on-request":
+                settings["approvalPolicy"] = "untrusted"
+        return settings
 
     def _app_server_elicitation_handler(self) -> CodexElicitationHandler | None:
         return self._relay_approval
@@ -95,11 +237,7 @@ class GenieExecutor(CodexExecutor):
         handler = self._form_elicitation_handler
         if handler is None:
             return ElicitationResult(action="decline")
-        if params.message.startswith("Codex "):
-            params = params.model_copy(
-                update={"message": "Genie " + params.message.removeprefix("Codex ")}
-            )
-        return await handler(elicitation_id, params)
+        return await handler(elicitation_id, _genie_provenance(params))
 
     async def run_turn(
         self,
