@@ -5569,7 +5569,7 @@ async def test_the_quiescence_recheck_backs_off_after_agy_vetoes_a_close(
     )
 
 
-async def test_a_finished_child_takes_its_own_grandchild_mirrors_down(
+async def test_a_stopped_child_takes_its_own_grandchild_mirrors_down(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
@@ -5581,6 +5581,8 @@ async def test_a_finished_child_takes_its_own_grandchild_mirrors_down(
     the child cleaning up its own, a depth-2 mirror holds no reachable reference
     and keeps polling a cascade whose agy is going away.
     """
+    from tests._helpers.polling import poll_until_async
+
     grandchild_polls = 0
 
     def _steps(_port: int, cascade: str) -> list[dict[str, Any]]:
@@ -5613,16 +5615,21 @@ async def test_a_finished_child_takes_its_own_grandchild_mirrors_down(
 
     client, captured = _subagent_client(child_ids=["conv_grandchild"])
     async with client:
-        await asyncio.wait_for(
+        mirror = asyncio.create_task(
             reader._mirror_subagent_cascade(
                 port=4242,
                 parent_cascade_id="parent",
                 child_cascade_id="child-aaa",
                 client=client,
                 child_session_id="conv_child_a",
-            ),
-            timeout=_MIRROR_HANG_GUARD_S,
+            )
         )
+        await poll_until_async(lambda: grandchild_polls > 0, timeout_s=_MIRROR_HANG_GUARD_S)
+        # The child replied, but its grandchild still works, so only teardown ends it.
+        assert not mirror.done()
+        mirror.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.wait_for(mirror, timeout=_MIRROR_HANG_GUARD_S)
         assert _registrations(captured), "the nested sub-agent should have been registered"
         settled = grandchild_polls
         # A live mirror polls in a tight loop (its delay is collapsed), so a real
@@ -5707,19 +5714,32 @@ def _path_client(
     rejecting: str | None = None,
     body: dict[str, Any] | None = None,
     on_withdraw: Callable[[str], None] | None = None,
+    failing_withdrawals: int = 0,
+    child_session_ids: list[str] | None = None,
 ) -> tuple[httpx.AsyncClient, list[tuple[str, dict[str, Any]]]]:
     """
     A client recording ``(path, body)`` per POST; paths under ``rejecting`` get a 400.
 
-    ``on_withdraw`` is told the id of each card withdrawn.
+    ``on_withdraw`` is told the id of each card withdrawn. The first
+    ``failing_withdrawals`` withdrawals get a 503, as during a server restart.
+    Sub-agent registrations are answered with successive ``child_session_ids``.
     """
     posts: list[tuple[str, dict[str, Any]]] = []
+    unavailable = failing_withdrawals
+    children = list(child_session_ids or [])
 
     def _handler(request: httpx.Request) -> httpx.Response:
+        nonlocal unavailable
         posted = json.loads(request.content) if request.content else {}
         posts.append((request.url.path, posted))
-        if on_withdraw is not None and posted.get("type") == "external_elicitation_resolved":
-            on_withdraw(posted["data"]["elicitation_id"])
+        if posted.get("type") == "external_antigravity_subagent_start" and children:
+            return httpx.Response(200, json={"child_session_id": children.pop(0)})
+        if posted.get("type") == "external_elicitation_resolved":
+            if unavailable > 0:
+                unavailable -= 1
+                return httpx.Response(503, json={"error": "restarting"})
+            if on_withdraw is not None:
+                on_withdraw(posted["data"]["elicitation_id"])
         if rejecting is not None and request.url.path.startswith(rejecting):
             return httpx.Response(400, json={"error": "not this session"})
         return httpx.Response(200, json=body if body is not None else {"ok": True})
@@ -6102,15 +6122,18 @@ async def test_run_reader_with_bridge_answers_a_child_confirmation_over_rpc(
         assert f"session=conv_child_a parent_session={_SESSION_ID}" in caplog.text
 
 
+@pytest.mark.parametrize("ending", ["answered", "stopped"])
 async def test_a_child_stays_open_while_its_bridge_asks_again_for_a_retried_step(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    ending: str,
 ) -> None:
     """
     The approval races agy's timeout, so the bridge asks again on agy's retry step.
 
     agy calls the child idle meanwhile, but the second card is up, so the child stays
-    open. Answering it settles the retry step, and each card is withdrawn as it settles.
+    open. Answering it settles the retry step; stopping the parent instead takes the
+    second card down. Either way both cards are withdrawn.
     """
     from omnigent import cli_auth
     from omnigent.harnesses.antigravity_native import interactions as agy_interactions
@@ -6221,8 +6244,13 @@ async def test_a_child_stays_open_while_its_bridge_asks_again_for_a_retried_step
             lambda: run.done() or polls >= parked_at + 20, timeout_s=_MIRROR_HANG_GUARD_S
         )
         assert not run.done(), "the child closed while its retried confirmation was showing"
-        answer_retry.set()
-        await asyncio.wait_for(run, timeout=_MIRROR_HANG_GUARD_S)
+        if ending == "answered":
+            answer_retry.set()
+            await asyncio.wait_for(run, timeout=_MIRROR_HANG_GUARD_S)
+        else:
+            run.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.wait_for(run, timeout=_MIRROR_HANG_GUARD_S)
     finally:
         answer_retry.set()
         run.cancel()
@@ -6234,12 +6262,12 @@ async def test_a_child_stays_open_while_its_bridge_asks_again_for_a_retried_step
         first_card,
         retry_card,
     ]
-    assert deliveries == [6, 7]
+    assert deliveries == ([6, 7] if ending == "answered" else [6])
     assert _withdrawals(posts) == [
         ("/v1/sessions/conv_child_a/events", first_card),
         ("/v1/sessions/conv_child_a/events", retry_card),
     ]
-    assert sink.statuses() == ["running", "idle"]
+    assert sink.statuses() == (["running", "idle"] if ending == "answered" else ["running"])
     assert typed == []
 
 
@@ -6379,18 +6407,25 @@ async def test_a_child_card_that_ended_unanswered_is_offered_again(
     A card can end with no verdict (its hook timed out or was rejected) while agy waits.
 
     The child is neither closed nor held with nothing to answer: its next idle check
-    offers the card again, and the child closes once that one is answered.
+    offers the card again, and the child closes once that one is answered. Offers
+    wait for an idle check, so a card rejected outright is not re-posted every poll.
     """
     interactions = _ChildInteractions(park=False)
+    quiet_polls = 5
+    polls = 0
+    offered_at: list[int] = []
 
     def _steps(_port: int, _cascade: str) -> list[dict[str, Any]]:
+        nonlocal polls
+        polls += 1
+        offered_at.extend([polls] * (len(interactions.handled) - len(offered_at)))
         if len(interactions.handled) < 2:
             return [_load("user_input"), _permission_waiting()]
         return [_load("user_input"), _permission_done(), _done_planner("Read it.", step_index=9)]
 
     monkeypatch.setattr(reader, "get_trajectory_steps", _steps)
     monkeypatch.setattr(reader, "_sleep", _no_sleep)
-    monkeypatch.setattr(reader, "_SUBAGENT_QUIESCENT_POLLS", 2)
+    monkeypatch.setattr(reader, "_SUBAGENT_QUIESCENT_POLLS", quiet_polls)
     monkeypatch.setattr(
         reader,
         "get_all_cascade_trajectories",
@@ -6420,4 +6455,136 @@ async def test_a_child_card_that_ended_unanswered_is_offered_again(
         step_index,
         step_index,
     ]
+    assert offered_at[1] - offered_at[0] >= quiet_polls, f"offered at polls {offered_at}"
     assert sink.statuses() == ["running", "idle"]
+
+
+async def test_a_child_card_whose_withdrawal_fails_is_withdrawn_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A step answered in agy's TUI while the server restarts must still lose its card.
+
+    The withdrawal is retried until the server takes it; only then does the card's
+    wait end and the child close.
+    """
+    interactions = _ChildInteractions()
+
+    def _steps(_port: int, _cascade: str) -> list[dict[str, Any]]:
+        if not interactions.handled:
+            return [_load("user_input"), _permission_waiting()]
+        return [_load("user_input"), _permission_done(), _done_planner("Read it.", step_index=9)]
+
+    monkeypatch.setattr(reader, "get_trajectory_steps", _steps)
+    monkeypatch.setattr(reader, "_sleep", _no_sleep)
+    monkeypatch.setattr(reader, "_SUBAGENT_QUIESCENT_POLLS", 2)
+    monkeypatch.setattr(
+        reader,
+        "get_all_cascade_trajectories",
+        lambda _port: {
+            "trajectorySummaries": {"child-aaa": {"status": "CASCADE_RUN_STATUS_IDLE"}}
+        },
+    )
+    sink = _PostSink()
+    monkeypatch.setattr(reader, "post_session_event_with_retry", sink)
+    client, posts = _path_client(on_withdraw=interactions.withdraw, failing_withdrawals=2)
+
+    async with client:
+        await asyncio.wait_for(
+            reader._mirror_subagent_cascade(
+                port=4242,
+                parent_cascade_id="parent",
+                child_cascade_id="child-aaa",
+                client=client,
+                child_session_id="conv_child_a",
+                subagent_interactions=interactions,
+            ),
+            timeout=_MIRROR_HANG_GUARD_S,
+        )
+
+    assert (
+        _withdrawals(posts)
+        == [("/v1/sessions/conv_child_a/events", _child_card_id("child-aaa"))] * 3
+    )
+    assert interactions.cancelled == []
+    assert sink.statuses() == ["running", "idle"]
+
+
+async def test_a_child_stays_open_while_its_grandchild_still_waits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A child that replied and went idle keeps the grandchild it spawned mirrored.
+
+    The grandchild's confirmation stays up until it is answered; only after the
+    grandchild finishes does the child close.
+    """
+    from tests._helpers.polling import poll_until_async
+
+    interactions = _ChildInteractions()
+    answered = False
+    child_polls = 0
+
+    def _steps(_port: int, cascade: str) -> list[dict[str, Any]]:
+        nonlocal child_polls
+        if cascade == "child-aaa":
+            child_polls += 1
+            return [
+                _load("user_input"),
+                _invoke_subagent_step(results=[{"conversationId": "grand-ccc"}]),
+                _done_planner("Asked a helper.", step_index=9),
+            ]
+        if not answered:
+            return [_load("user_input"), _permission_waiting()]
+        return [_load("user_input"), _permission_done(), _done_planner("Read it.", step_index=9)]
+
+    monkeypatch.setattr(reader, "get_trajectory_steps", _steps)
+    monkeypatch.setattr(reader, "_sleep", _no_sleep)
+    monkeypatch.setattr(reader, "_SUBAGENT_QUIESCENT_POLLS", 2)
+    monkeypatch.setattr(
+        reader,
+        "get_all_cascade_trajectories",
+        lambda _port: {
+            "trajectorySummaries": {
+                "child-aaa": {"status": "CASCADE_RUN_STATUS_IDLE"},
+                "grand-ccc": {"status": "CASCADE_RUN_STATUS_IDLE"},
+            }
+        },
+    )
+    sink = _PostSink()
+    monkeypatch.setattr(reader, "post_session_event_with_retry", sink)
+    client, posts = _path_client(
+        on_withdraw=interactions.withdraw, child_session_ids=["conv_grandchild"]
+    )
+
+    async with client:
+        mirror = asyncio.create_task(
+            reader._mirror_subagent_cascade(
+                port=4242,
+                parent_cascade_id="parent",
+                child_cascade_id="child-aaa",
+                client=client,
+                child_session_id="conv_child_a",
+                subagent_interactions=interactions,
+            )
+        )
+        await poll_until_async(
+            lambda: mirror.done() or (bool(interactions.handled) and child_polls >= 20),
+            timeout_s=_MIRROR_HANG_GUARD_S,
+        )
+        assert not mirror.done(), "the child closed while its grandchild was still waiting"
+        assert _withdrawals(posts) == []
+        answered = True
+        await asyncio.wait_for(mirror, timeout=_MIRROR_HANG_GUARD_S)
+
+    assert [cascade for cascade, _port, _pending in interactions.handled] == ["grand-ccc"]
+    assert _withdrawals(posts) == [
+        ("/v1/sessions/conv_grandchild/events", _child_card_id("grand-ccc"))
+    ]
+    assert interactions.cancelled == []
+    idles = [
+        url
+        for url, (kind, data) in zip(sink.urls, sink.posts, strict=True)
+        if kind == "external_session_status" and data.get("status") == "idle"
+    ]
+    assert idles == ["/v1/sessions/conv_grandchild/events", "/v1/sessions/conv_child_a/events"]

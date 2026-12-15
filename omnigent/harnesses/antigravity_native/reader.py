@@ -1987,10 +1987,11 @@ async def _mirror_subagent_cascade(
 
     A child can post a reply and yield while a scheduled task is still running.
     Mirror its replies immediately and close only after its own cascade is idle
-    and its scheduled work has finished, and never while its bridge is still asking
-    or a surfaced confirmation still waits. A card that ended unanswered is offered
-    again at the next idle check. A terminal planner error still fails the turn. The
-    caller cancels the mirror on teardown; any card still up when it stops is withdrawn.
+    and its scheduled work has finished, and never while its bridge is still asking,
+    a surfaced card is still up, or one of its own sub-agents is still mirrored. A
+    card that ended unanswered is offered again at the next idle check. A terminal
+    planner error still fails the turn. The caller cancels the mirror on teardown;
+    any card still up when it stops is withdrawn.
 
     :param port: agy connect-RPC port (shared with the parent).
     :param parent_cascade_id: The cascade assigning work to this child.
@@ -2075,7 +2076,11 @@ async def _mirror_subagent_cascade(
             # A live bridge is still asking, possibly about agy's retry of the step.
             bridge = child_state.interaction_task
             asking = bridge is not None and not bridge.done()
-            # Steps still waiting on the card last shown; agy can call such a child idle.
+            # ``invoke_subagent`` does not wait, so a child can go idle while its own
+            # sub-agents still work; closing it would take them and their cards down.
+            delegating = any(not task.done() for task in child_state.subagent_mirrors.values())
+            # Cards still up: the step still waits, or its withdrawal has not landed yet.
+            # agy can call such a child idle.
             unanswered = {
                 key
                 for step in steps
@@ -2083,10 +2088,11 @@ async def _mirror_subagent_cascade(
                 and (key := _step_key(step)) in child_state.surfaced_elicitations
             }
             if checked and unanswered and not asking:
-                # Their card ended with no verdict (hook timeout or rejection, a failed
-                # delivery), so offer it again rather than hold the child on nothing.
+                # No bridge waits on them (hook timeout or rejection, a failed delivery),
+                # so offer each still-waiting step again rather than hold the child on nothing.
                 child_state.interacted.difference_update(unanswered)
-            if idle and schedule_state != "running" and not asking and not unanswered:
+            finished = idle and schedule_state != "running"
+            if finished and not (asking or delegating or unanswered):
                 _logger.info(
                     "agy sub-agent finished: child=%s session=%s",
                     child_cascade_id,
@@ -2840,7 +2846,9 @@ async def _maybe_withdraw_interaction(
     cursor-native's ``_post_external_elicitation_resolved``.
 
     Idempotency / no double-resolve: the entry is popped from
-    ``surfaced_elicitations`` so the withdraw posts AT MOST ONCE per step. This is
+    ``surfaced_elicitations`` once the server has the withdraw, so it lands once per
+    step; one the server could not take (a transport error or 5xx, e.g. mid-restart)
+    keeps its entry and is retried on the next read. This is
     safe even when the step left WAITING because the WEB verdict resolved it (the
     bridge delivered): the server already consumed that parked future, so the
     withdraw finds none and merely tombstones the id (harmless) — it can never
@@ -2860,30 +2868,32 @@ async def _maybe_withdraw_interaction(
     # Still WAITING → the interaction is live; nothing to withdraw yet.
     if pending_interaction(step) is not None:
         return
-    # Left WAITING out-of-band (or the web verdict already advanced it): withdraw
-    # the card exactly once.
-    state.surfaced_elicitations.pop(key, None)
-    await _post_external_elicitation_resolved(client, session_id, elicitation_id)
+    # Left WAITING out-of-band (or the web verdict already advanced it): withdraw the
+    # card, keeping the entry when the server could not take it so the next read retries.
+    if await _post_external_elicitation_resolved(client, session_id, elicitation_id):
+        if state.surfaced_elicitations.get(key) == elicitation_id:
+            state.surfaced_elicitations.pop(key)
 
 
 async def _post_external_elicitation_resolved(
     client: httpx.AsyncClient,
     session_id: str,
     elicitation_id: str,
-) -> None:
+) -> bool:
     """
     Tell the server a surfaced agy elicitation was resolved/withdrawn out-of-band.
 
     POSTs ``external_elicitation_resolved`` so the parked web card clears and any
     in-flight ``request_elicitation`` long-poll returns ``None``. Best-effort: a
     transport error or a non-2xx is logged, never raised — a failed withdraw must
-    not crash the reader loop (the next signal, or agy's own timeout, recovers).
-    Mirrors cursor-native's ``_post_external_elicitation_resolved``.
+    not crash the reader loop. Mirrors cursor-native's
+    ``_post_external_elicitation_resolved``.
 
     :param client: HTTP client for Omnigent event posts (the reader's client).
     :param session_id: Omnigent conversation id, e.g. ``"conv_abc123"``.
     :param elicitation_id: The deterministic agy elicitation id to withdraw.
-    :returns: None.
+    :returns: ``False`` when it is worth retrying (a transport error, a 5xx, or a
+        429); ``True`` once the server took it, or rejected it for good with a 4xx.
     """
     try:
         response = await client.post(
@@ -2895,13 +2905,21 @@ async def _post_external_elicitation_resolved(
         )
     except httpx.HTTPError:
         _logger.warning(
-            "agy external_elicitation_resolved POST failed; the web card may linger "
-            "until agy's own timeout: session=%s elicitation_id=%s",
+            "agy external_elicitation_resolved POST failed: session=%s elicitation_id=%s",
             session_id,
             elicitation_id,
             exc_info=True,
         )
-        return
+        return False
+    if response.status_code >= 500 or response.status_code == 429:
+        _logger.warning(
+            "agy external_elicitation_resolved not taken (status=%s): session=%s "
+            "elicitation_id=%s",
+            response.status_code,
+            session_id,
+            elicitation_id,
+        )
+        return False
     if response.status_code >= 400:
         _logger.warning(
             "agy external_elicitation_resolved rejected: session=%s elicitation_id=%s "
@@ -2911,13 +2929,14 @@ async def _post_external_elicitation_resolved(
             response.status_code,
             response.text[:512],
         )
-        return
+        return True
     _logger.info(
         "agy withdrew a surfaced elicitation resolved out-of-band (TUI answer / "
         "timeout): session=%s elicitation_id=%s",
         session_id,
         elicitation_id,
     )
+    return True
 
 
 async def _maybe_emit_session_usage(
