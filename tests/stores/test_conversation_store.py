@@ -733,11 +733,14 @@ def test_get_conversations_empty_input_skips_query(
 
 
 @pytest.mark.parametrize("cost", [None, 0.0, 1.234])
+@pytest.mark.parametrize("store_fixture", ["conversation_store", "split_db_conversation_store"])
 def test_get_session_activity(
-    conversation_store: SqlAlchemyConversationStore,
+    request: pytest.FixtureRequest,
+    store_fixture: str,
     cost: float | None,
 ) -> None:
     """Each known id maps to its update time and live status; unknown ids are omitted."""
+    conversation_store: SqlAlchemyConversationStore = request.getfixturevalue(store_fixture)
     a = conversation_store.create_conversation(title="alpha")
     b = conversation_store.create_conversation(title="beta")
     conversation_store.set_session_live_status(a.id, "waiting")
@@ -753,22 +756,15 @@ def test_get_session_activity(
     conversation_store.set_session_usage(child.id, {"total_cost_usd": 5.0})
     conversation_store.update_conversation(b.id, archived=True)
 
-    statements: list[str] = []
-
-    def record_query(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
-        statements.append(statement.lower())
-
-    event.listen(conversation_store._engine, "before_cursor_execute", record_query)
-    try:
+    engines = [conversation_store._conv_engine, conversation_store._engine]
+    with recorded_statements(engines=engines) as statements:
         result = conversation_store.get_session_activity(
             [a.id, b.id, child.id, a.id, "5eca720dc2bc6cdc3a99028d7bd0f917"]
         )
-    finally:
-        event.remove(conversation_store._engine, "before_cursor_execute", record_query)
 
-    reads = [statement for statement in statements if statement.startswith("select")]
+    reads = [statement.lower() for statement in statements if statement.startswith("SELECT ")]
     # Only the current-run label is read, never the session's full label set.
-    assert len(reads) == 3
+    assert len(reads) == (1 if engines[0] is engines[1] else 2)
     label_reads = [statement for statement in reads if "conversation_labels" in statement]
     assert len(label_reads) == 1
     assert re.search(r"\bkey\W* = ", label_reads[0])
@@ -789,6 +785,84 @@ def test_get_session_activity(
     assert result[a.id].current_run_id == "run_current"
     assert result[b.id].current_run_id is None
     assert conversation_store.get_session_activity([]) == {}
+
+
+@pytest.mark.parametrize("store_fixture", ["conversation_store", "split_db_conversation_store"])
+def test_session_activity_keeps_orphans_and_bounds_key_batches(
+    request: pytest.FixtureRequest,
+    store_fixture: str,
+) -> None:
+    from omnigent.db.db_models import current_workspace_id, workspace_scope
+    from omnigent.stores.conversation_store import sqlalchemy_store as store_module
+
+    store: SqlAlchemyConversationStore = request.getfixturevalue(store_fixture)
+    parent, child, orphan = _seed_session_read_variants(store)
+    store.set_labels(orphan, {SCHEDULED_TASK_RUN_LABEL_KEY: "orphan-run"})
+    expected = store.get_session_activity([parent, child, orphan])
+    assert expected[parent].live_status == "waiting"
+    assert expected[parent].total_cost_usd == 1.25
+    assert expected[child].current_run_id is None
+    assert expected[orphan].current_run_id == "orphan-run"
+    assert expected[orphan].live_status is None
+    assert expected[orphan].total_cost_usd is None
+    assert expected[orphan].runner_id is None
+
+    batch_size = store_module._SESSION_ACTIVITY_READ_BATCH_SIZE
+    missing = [uuid.uuid4().hex for _ in range(batch_size)]
+    ids = [parent, *missing, child, orphan, parent]
+    engines = list(dict.fromkeys([store._conv_engine, store._engine]))
+    bound_parameters: list[int] = []
+
+    def record_parameters(
+        _conn: Any, _cursor: Any, statement: str, parameters: Any, *_args: Any
+    ) -> None:
+        if statement.startswith("SELECT "):
+            bound_parameters.append(len(parameters))
+
+    for engine in engines:
+        event.listen(engine, "before_cursor_execute", record_parameters)
+    try:
+        with recorded_statements(engines=engines) as statements:
+            assert store.get_session_activity(ids) == expected
+    finally:
+        for engine in engines:
+            event.remove(engine, "before_cursor_execute", record_parameters)
+    reads = [statement for statement in statements if statement.startswith("SELECT ")]
+    assert len(reads) == (2 if len(engines) == 1 else 3)
+    assert max(bound_parameters) <= batch_size + 2
+
+    with recorded_statements(engines=engines) as statements:
+        assert store.get_session_activity(missing) == {}
+        assert store.get_session_activity([]) == {}
+        with workspace_scope(current_workspace_id() + 1):
+            assert store.get_session_activity([parent, child, orphan]) == {}
+    reads = [statement for statement in statements if statement.startswith("SELECT ")]
+    assert len(reads) == 2
+    assert store.get_session_activity([orphan]) == {orphan: expected[orphan]}
+
+
+@pytest.mark.parametrize("dialect_name", ["sqlite", "mysql", "postgresql", "cloudflare_d1"])
+def test_session_activity_queries_fit_backend_parameter_limits(dialect_name: str) -> None:
+    from sqlalchemy.dialects import registry
+
+    from omnigent.stores.conversation_store import sqlalchemy_store as store_module
+
+    batch_size = store_module._session_activity_batch_size(dialect_name)
+    statements = [
+        store_module._SELECT_SESSION_ACTIVITY,
+        store_module._SELECT_SESSION_ACTIVITY_WITH_METADATA,
+        store_module._SELECT_SESSION_ACTIVITY_METADATA,
+    ]
+    dialect = registry.load(dialect_name)()
+    for statement in statements:
+        compiled = statement.params(
+            workspace_id=11,
+            conversation_ids=[f"{index:032x}" for index in range(batch_size)],
+        ).compile(dialect=dialect, compile_kwargs={"render_postcompile": True})
+        assert len(compiled.params) <= (100 if dialect_name == "cloudflare_d1" else 999)
+        assert batch_size <= 200
+        if dialect_name == "mysql":
+            assert "FORCE INDEX (PRIMARY)" in str(compiled)
 
 
 def test_list_latest_message_items_for_conversations(
