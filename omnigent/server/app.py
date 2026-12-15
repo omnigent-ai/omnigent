@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import gc
+import gzip
 import hashlib
 import json
 import logging
@@ -33,6 +34,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from sqlalchemy.exc import StatementError
 from starlette._utils import get_route_path
+from starlette.datastructures import MutableHeaders
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.gzip import GZipMiddleware
 from starlette.responses import Response
@@ -7367,12 +7369,20 @@ class _SPAStaticFiles(StaticFiles):
     def __init__(self, *args: Any, base_path: str = "", **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._index_html: bytes | None = None
+        self._index_html_gzip: bytes | None = None
         self._index_etag: str | None = None
+        # Gzipped file bodies keyed by served file path, tagged with the
+        # (mtime_ns, size) they were compressed from so an edited file is
+        # recompressed. Bounded by the files in the build directory.
+        self._gzip_cache: dict[str, tuple[int, int, bytes]] = {}
+        self._gzip_inflight: dict[str, asyncio.Future[bytes]] = {}
         index_file = Path(self.directory) / "index.html"  # type: ignore[arg-type]
         if index_file.is_file():
             html = _rewrite_web_ui_index(index_file.read_text(encoding="utf-8"), base_path)
             self._index_html = html.encode("utf-8")
             self._index_etag = f'"{hashlib.sha256(self._index_html).hexdigest()}"'
+            if len(self._index_html) >= _WEB_UI_GZIP_MINIMUM_SIZE:
+                self._index_html_gzip = _gzip_web_ui_bytes(self._index_html)
 
     def _shell_response(self, scope: Scope) -> Response:
         """Serve the rebased HTML shell from memory, honoring ``If-None-Match``."""
@@ -7384,7 +7394,81 @@ class _SPAStaticFiles(StaticFiles):
         if self._index_etag is not None and if_none_match == self._index_etag:
             return Response(status_code=304, headers={"etag": self._index_etag})
         headers = {"etag": self._index_etag} if self._index_etag else {}
+        if self._index_html_gzip is not None and _accepts_gzip(scope):
+            headers.update(_GZIP_HEADERS)
+            return Response(self._index_html_gzip, media_type="text/html", headers=headers)
         return Response(self._index_html, media_type="text/html", headers=headers)
+
+    async def _gzipped_file_response(self, response: Response, scope: Scope) -> Response:
+        """
+        Swap a full static-file response for its cached gzip encoding.
+
+        Starlette's ``GZipMiddleware`` compresses the body on the event loop
+        for every request, which for a cold page load of the bundled UI (a
+        few hundred files) costs more loop time than serving it. Files are
+        compressed once, in a worker thread, and the bytes are reused. The
+        wrapping middleware passes a response that already carries
+        ``Content-Encoding`` through untouched, and ranged requests are left
+        to ``FileResponse`` unencoded.
+
+        :param response: Response from ``StaticFiles.get_response``.
+        :param scope: ASGI request scope.
+        :returns: A gzip-encoded response, or ``response`` unchanged when it
+            isn't a full ``GET`` of a large enough file from a client that
+            accepts gzip.
+        """
+        stat_result = getattr(response, "stat_result", None)
+        if (
+            not isinstance(response, FileResponse)
+            or stat_result is None
+            or response.status_code != 200
+            or scope.get("method") != "GET"
+            or stat_result.st_size < _WEB_UI_GZIP_MINIMUM_SIZE
+            or not _accepts_gzip(scope)
+            or any(key.lower() == b"range" for key, _value in scope["headers"])
+        ):
+            return response
+        body = await self._gzip_file(
+            str(response.path), stat_result.st_mtime_ns, stat_result.st_size
+        )
+        gzipped = Response(body, status_code=200)
+        headers = MutableHeaders(
+            raw=[(k, v) for k, v in response.raw_headers if k != b"content-length"]
+        )
+        headers.update(_GZIP_HEADERS)
+        headers["content-length"] = str(len(body))
+        gzipped.raw_headers = headers.raw
+        return gzipped
+
+    async def _gzip_file(self, path: str, mtime_ns: int, size: int) -> bytes:
+        """
+        Return ``path``'s gzip bytes, compressing it in a worker thread once.
+
+        Concurrent cold loads wait on a single compression per file instead
+        of each compressing it.
+
+        :param path: Absolute path of the file being served.
+        :param mtime_ns: The file's modification time, from its ``stat``.
+        :param size: The file's size in bytes, from its ``stat``.
+        :returns: The gzip-encoded file contents.
+        """
+        cached = self._gzip_cache.get(path)
+        if cached is not None and cached[:2] == (mtime_ns, size):
+            return cached[2]
+        task = self._gzip_inflight.get(path)
+        if task is None:
+            # A task of its own, so a cancelled request doesn't cancel the
+            # compression other requests for the same file are waiting on.
+            task = asyncio.ensure_future(asyncio.to_thread(_gzip_web_ui_file, path))
+            self._gzip_inflight[path] = task
+
+            def _finish(done: asyncio.Future[bytes]) -> None:
+                self._gzip_inflight.pop(path, None)
+                if not done.cancelled() and done.exception() is None:
+                    self._gzip_cache[path] = (mtime_ns, size, done.result())
+
+            task.add_done_callback(_finish)
+        return await asyncio.shield(task)
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         # The mount is at "/" so it catches *every* unmatched path —
@@ -7436,6 +7520,7 @@ class _SPAStaticFiles(StaticFiles):
                 )
             else:
                 raise
+        response = await self._gzipped_file_response(response, scope)
         return _apply_web_ui_cache_headers(response, served_path)
 
 
@@ -7454,6 +7539,29 @@ def _is_web_ui_api_fallback_path(path: str) -> bool:
     """
     first_segment = path.lstrip("/").split("/", 1)[0]
     return first_segment in _WEB_UI_API_FALLBACK_PREFIXES
+
+
+_GZIP_HEADERS = {"content-encoding": "gzip", "vary": "Accept-Encoding"}
+
+
+def _accepts_gzip(scope: Scope) -> bool:
+    """Return whether the request accepts gzip, matching ``GZipMiddleware``'s check."""
+    accept_encoding = next(
+        (v for k, v in scope.get("headers", []) if k.lower() == b"accept-encoding"),
+        b"",
+    )
+    return b"gzip" in accept_encoding
+
+
+def _gzip_web_ui_bytes(body: bytes) -> bytes:
+    """Gzip a web UI body at the level ``GZipMiddleware`` uses."""
+    return gzip.compress(body, compresslevel=9, mtime=0)
+
+
+def _gzip_web_ui_file(path: str) -> bytes:
+    """Read and gzip one web UI file; runs in a worker thread."""
+    with open(path, "rb") as file:
+        return _gzip_web_ui_bytes(file.read())
 
 
 class _RangeAwareGZipMiddleware(GZipMiddleware):
