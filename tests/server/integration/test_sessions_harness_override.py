@@ -256,6 +256,10 @@ async def test_create_rejects_unknown_harness_override(
         ("acp:goose", [], None, 400),
         ("auto", [], None, 400),
         ("auto", ["auto"], None, 201),
+        # A named ACP entry admits only that agent; a bare acp admits any.
+        ("acp:goose", ["acp:goose"], None, 201),
+        ("acp:other", ["acp:goose"], None, 400),
+        ("acp:other", ["acp"], None, 201),
         # An empty name still runs the root agent, so it gets the root's check.
         ("pi", [], "", 400),
         # The runner checks a child's harness against the sub-agent's own list.
@@ -287,7 +291,7 @@ async def test_create_enforces_agent_allowed_harnesses(
     response = await client.post("/v1/sessions", json=body)
     assert response.status_code == status, response.text
     if status == 400:
-        assert "allows only ['claude-sdk', 'genie', 'openai-agents']" in response.text
+        assert f"allows only {sorted({'claude-sdk', *allowed})}" in response.text
 
 
 @pytest.mark.parametrize("override", ["pi", "acp:goose"])

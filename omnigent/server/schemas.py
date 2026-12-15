@@ -441,7 +441,8 @@ class AgentObject(BaseModel):
         agents.
     :param allowed_harnesses: Canonical harnesses the spec's
         ``executor.config.allowed_harnesses`` lists, e.g.
-        ``["claude-sdk", "genie"]``. The new-session picker offers only
+        ``["claude-sdk", "acp:goose"]``; ``acp:<name>`` names one ACP agent
+        and a bare ``acp`` admits any. The new-session picker offers only
         these (plus the declared harness) as the agent's harness choices,
         and session create rejects any other ``harness_override``.
         ``None`` when the spec declares no list or cannot be loaded.

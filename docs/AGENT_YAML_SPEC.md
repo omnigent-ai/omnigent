@@ -121,6 +121,8 @@ TUI/flag actions. See `kiro-native-elicitation.md`.
 each listed harness that the picker supports, and session create rejects any
 other `harness_override` for the agent. Without the list, the picker offers
 every Agent SDK harness it supports. Add `auto` to offer Smart Routing.
+For ACP agents, `acp:<name>` allows only that configured agent and a bare
+`acp` allows any of them.
 
 ```yaml
 executor:

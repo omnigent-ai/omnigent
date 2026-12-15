@@ -2660,18 +2660,20 @@ def _require_agent_allows_harness(
     :raises OmnigentError: ``invalid_input`` when the spec declares
         ``allowed_harnesses`` and the pick is neither declared nor listed.
     """
-    from omnigent.harness_aliases import canonicalize_harness
-    from omnigent.models.model_catalog import spec_allowed_harnesses
+    from omnigent.models.model_catalog import (
+        allowlist_harness_id,
+        harness_allowlisted,
+        spec_allowed_harnesses,
+    )
 
     allowed = spec_allowed_harnesses(spec)
     if not allowed:
         return
-    canonical = canonicalize_harness(value) or value
-    declared = _spec_harness(spec)
-    if canonical != declared and not {selected, canonical} & set(allowed):
+    permitted = {*allowed, allowlist_harness_id(spec.executor.harness_kind)}
+    if not harness_allowlisted(selected, permitted):
         raise OmnigentError(
             f"invalid harness_override: agent {agent.name!r} allows only "
-            f"{sorted({*allowed, declared})}, got {value!r}",
+            f"{sorted(permitted)}, got {value!r}",
             code=ErrorCode.INVALID_INPUT,
         )
 

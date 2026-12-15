@@ -57,12 +57,34 @@ def test_allowed_harnesses_no_spec() -> None:
 def test_spec_allowed_harnesses_accepts_object_config_and_rejects_scalars() -> None:
     from omnigent.models.model_catalog import spec_allowed_harnesses
 
-    config = SimpleNamespace(allowed_harnesses=(" genie ", "openai-agents-sdk", "genie", 7))
+    config = SimpleNamespace(
+        allowed_harnesses=(" genie ", "openai-agents-sdk", "genie", "acp:goose", 7)
+    )
     spec = SimpleNamespace(executor=SimpleNamespace(config=config))
-    assert spec_allowed_harnesses(spec) == ("genie", "openai-agents")
+    assert spec_allowed_harnesses(spec) == ("genie", "openai-agents", "acp:goose")
     scalar = SimpleNamespace(executor=SimpleNamespace(config={"allowed_harnesses": "genie"}))
     assert spec_allowed_harnesses(scalar) == ()
     assert spec_allowed_harnesses(SimpleNamespace(executor=None)) == ()
+
+
+@pytest.mark.parametrize(
+    ("selection", "allowed", "expected"),
+    [
+        ("claude", ["claude-sdk"], True),
+        ("pi", ["claude-sdk"], False),
+        ("acp:goose", ["acp"], True),
+        ("acp:goose", ["acp:goose"], True),
+        ("acp:other", ["acp:goose"], False),
+        # A bare acp launches the default ACP agent, which may not be the named one.
+        ("acp", ["acp:goose"], False),
+    ],
+)
+def test_harness_allowlisted_matches_named_acp_agents(
+    selection: str, allowed: list[str], expected: bool
+) -> None:
+    from omnigent.models.model_catalog import harness_allowlisted
+
+    assert harness_allowlisted(selection, allowed) is expected
 
 
 def test_spec_inherits_parent_harness_rejects_string_true() -> None:
@@ -108,10 +130,20 @@ _INHERITING_WORKER = {"allowed_harnesses": ["codex", "genie"], "inherit_parent_h
             None,
             "acp:second",
         ),
+        # A parent on an ACP agent the worker's list doesn't name.
+        (
+            "claude-sdk",
+            {"allowed_harnesses": ["acp:first"], "inherit_parent_harness": True},
+            "acp:second",
+            None,
+            None,
+        ),
         # No parent snapshot: inheritance is best-effort.
         ("claude-sdk", _INHERITING_WORKER, None, None, None),
         # An explicit allowlisted ``args.harness`` wins over inheritance.
         ("claude-sdk", _INHERITING_WORKER, "codex", "genie", "genie"),
+        # An explicit ACP pick keeps the agent name the allowlist names.
+        ("claude-sdk", {"allowed_harnesses": ["acp:goose"]}, None, "acp:goose", "acp:goose"),
     ],
 )
 async def test_subagent_inherits_parent_harness_only_when_allowlisted(

@@ -25,6 +25,15 @@ describe("harnessPreferences", () => {
     expect(allowedHarnessPick(agent, null)).toBeNull();
   });
 
+  it("keeps an ACP agent's full id when its allowlist names it or bare acp", () => {
+    const anyAcp = { harness: "claude-sdk", allowed_harnesses: ["acp"] };
+    expect(allowedHarnessPick(anyAcp, "acp:example")).toBe("acp:example");
+    const oneAcp = { harness: "claude-sdk", allowed_harnesses: ["acp:example"] };
+    expect(allowedHarnessPick(oneAcp, "acp:example")).toBe("acp:example");
+    expect(allowedHarnessPick(oneAcp, "acp:other")).toBeNull();
+    expect(allowedHarnessPick(oneAcp, "acp")).toBeNull();
+  });
+
   it("returns null when nothing is stored", () => {
     expect(readLastHarness("ag_polly")).toBeNull();
   });

@@ -48,13 +48,16 @@ export interface HarnessAllowlistAgent {
 /**
  * Whether `harness` is a pick `agent` allows: its declared harness, or one in
  * its `allowed_harnesses`. An agent without that list allows every harness.
+ * A bare `acp` entry admits every `acp:<name>` agent, matching the server.
  */
 export function agentAllowsHarness(
   agent: HarnessAllowlistAgent | undefined,
   harness: string,
 ): boolean {
-  if (!agent?.allowed_harnesses?.length) return true;
-  return harness === agent.harness || agent.allowed_harnesses.includes(harness);
+  const allowed = agent?.allowed_harnesses;
+  if (!allowed?.length) return true;
+  if (harness === agent?.harness || allowed.includes(harness)) return true;
+  return harness.startsWith("acp:") && allowed.includes("acp");
 }
 
 /**

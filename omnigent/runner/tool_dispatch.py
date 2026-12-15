@@ -2136,7 +2136,11 @@ def _inherited_parent_harness(
         or a namespaced ``"acp:goose"``, or ``None`` to keep the sub-agent's
         declared harness.
     """
-    from omnigent.models.model_catalog import spec_inherits_parent_harness
+    from omnigent.models.model_catalog import (
+        allowlist_harness_id,
+        harness_allowlisted,
+        spec_inherits_parent_harness,
+    )
     from omnigent.spec._omnigent_compat import OMNIGENT_HARNESSES
 
     sub_spec = _find_subagent_spec(sub_agent_name, agent_spec)
@@ -2147,13 +2151,13 @@ def _inherited_parent_harness(
         return None
     parent_harness = canonicalize_harness(raw_parent) or raw_parent
     # A namespaced ACP selection names which configured ACP agent to launch.
-    selection = raw_parent if raw_parent.startswith("acp:") else parent_harness
+    selection = allowlist_harness_id(raw_parent)
     declared = _subagent_harness(sub_agent_name, agent_spec)
-    if declared is not None and (canonicalize_harness(declared) or declared) == selection:
+    if declared is not None and allowlist_harness_id(declared) == selection:
         return None
     if parent_harness not in OMNIGENT_HARNESSES:
         return None
-    if parent_harness not in _subagent_allowed_harnesses(sub_agent_name, agent_spec):
+    if not harness_allowlisted(selection, _subagent_allowed_harnesses(sub_agent_name, agent_spec)):
         _logger.info(
             "sys_session_send: sub-agent %r keeps its declared harness; the parent's "
             "harness %r is not in its allowed_harnesses",
@@ -2173,6 +2177,7 @@ async def _inherited_parent_model(
     agent_spec: AgentSpec | None,
     child_harness: str | None,
     parent_snapshot: _JsonObject | None = None,
+    parent_snapshot_read: bool = False,
 ) -> str | None:
     """
     Resolve the parent session's model for a dispatch that names none.
@@ -2201,8 +2206,9 @@ async def _inherited_parent_model(
     :param sub_agent_name: Name of the sub-agent being dispatched.
     :param agent_spec: Parent agent's spec.
     :param child_harness: The child's resolved harness, e.g. ``"claude-sdk"``.
-    :param parent_snapshot: The parent's snapshot when the caller already read
-        it; ``None`` reads it here.
+    :param parent_snapshot: The parent's snapshot when the caller already read it.
+    :param parent_snapshot_read: The caller already tried to read the snapshot,
+        so a ``None`` *parent_snapshot* is a failed read and is not retried.
     :returns: The parent's effective model to inherit, or ``None`` when
         inheritance does not apply.
     """
@@ -2212,7 +2218,11 @@ async def _inherited_parent_model(
         return None
     if not harness_supports_model_override(child_harness):
         return None
-    snap = parent_snapshot or await _parent_session_snapshot(server_client, conversation_id)
+    snap = (
+        parent_snapshot
+        if parent_snapshot_read
+        else await _parent_session_snapshot(server_client, conversation_id)
+    )
     if snap is None:
         return None
     # Effective selection: an explicit per-session override wins over the
@@ -2624,15 +2634,16 @@ def _subagent_allowed_harnesses(
     sub_agent_name: str, agent_spec: AgentSpec | None
 ) -> frozenset[str]:
     """
-    Resolve the canonical harness allowlist a sub-agent opts into.
+    Resolve the harness allowlist a sub-agent opts into.
 
     Reads ``executor.config.allowed_harnesses`` from the named sub-agent's
-    spec — the explicit opt-in that gates ``args.harness``. Each entry is
-    canonicalized so a user-facing alias still matches.
+    spec — the explicit opt-in that gates ``args.harness``. Aliases are
+    canonicalized; ``acp:<name>`` entries keep their name. Match with
+    :func:`~omnigent.models.model_catalog.harness_allowlisted`.
 
     :param sub_agent_name: Name of the sub-agent, e.g. ``"opencode"``.
     :param agent_spec: Parent agent's spec.
-    :returns: Canonical allowlisted harness ids (empty when none declared).
+    :returns: Allowlisted harness ids (empty when none declared).
     """
     from omnigent.models.model_catalog import spec_allowed_harnesses
 
@@ -3125,14 +3136,11 @@ async def _execute_subagent_tool(
             session_name = f"{sub_agent_name}-{ordinal}"
             _auto_ordinal = True
         child_harness = _subagent_harness(str(sub_agent_name), agent_spec)
-        # Apply an allowlisted per-dispatch harness override. The sub-agent
-        # spec must explicitly opt in via executor.config.allowed_harnesses,
-        # and the requested harness must canonicalize into OMNIGENT_HARNESSES.
-        # The server checks a top-level session against its agent's allowlist
-        # but a child only against OMNIGENT_HARNESSES, so this is the only check
-        # of the sub-agent's own allowlist.
+        # Only check of the sub-agent's own executor.config.allowed_harnesses:
+        # the server validates a child override only against OMNIGENT_HARNESSES.
         harness_override_canonical: str | None = None
         if harness_override is not None:
+            from omnigent.models.model_catalog import harness_allowlisted
             from omnigent.spec._omnigent_compat import OMNIGENT_HARNESSES
 
             canonical = canonicalize_harness(harness_override) or harness_override
@@ -3143,7 +3151,7 @@ async def _execute_subagent_tool(
                     f"permitted for sub-agent {sub_agent_name!r}: its spec "
                     "declares no executor.config.allowed_harnesses allowlist."
                 )
-            if canonical not in allowed:
+            if not harness_allowlisted(harness_override, allowed):
                 return (
                     f"Error: sys_session_send 'harness' {harness_override!r} is "
                     f"not allowlisted for sub-agent {sub_agent_name!r}: allowed "
@@ -3154,15 +3162,20 @@ async def _execute_subagent_tool(
                     f"Error: sys_session_send 'harness' {harness_override!r} is "
                     f"not a known harness; must be one of {sorted(OMNIGENT_HARNESSES)}."
                 )
-            harness_override_canonical = canonical
+            # A namespaced ACP selection names which configured ACP agent to launch.
+            harness_override_canonical = (
+                harness_override if harness_override.startswith("acp:") else canonical
+            )
             child_harness = canonical
         from omnigent.models.model_catalog import spec_inherits_parent_harness
 
         parent_snapshot: _JsonObject | None = None
+        parent_snapshot_read = False
         if harness_override is None and spec_inherits_parent_harness(
             _find_subagent_spec(str(sub_agent_name), agent_spec)
         ):
             parent_snapshot = await _parent_session_snapshot(server_client, conversation_id)
+            parent_snapshot_read = True
             inherited_harness = _inherited_parent_harness(
                 sub_agent_name=str(sub_agent_name),
                 agent_spec=agent_spec,
@@ -3250,6 +3263,7 @@ async def _execute_subagent_tool(
                 agent_spec=agent_spec,
                 child_harness=child_harness,
                 parent_snapshot=parent_snapshot,
+                parent_snapshot_read=parent_snapshot_read,
             )
             if inherited is not None:
                 create_body["model_override"] = _normalize_subagent_model(
