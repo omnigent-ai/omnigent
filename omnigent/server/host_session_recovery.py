@@ -315,13 +315,16 @@ class HostSessionRecoverer:
         tasks += self._cancel_deliveries()
         await asyncio.gather(*tasks, return_exceptions=True)
 
+    async def stop_connection_deliveries(self, connection: HostConnection) -> None:
+        """Cancel and join one connection's queued deliveries; its successor's are untouched."""
+        await asyncio.gather(*self._cancel_deliveries(connection), return_exceptions=True)
+
     async def retire_disabled(self, connection: HostConnection) -> None:
         """Opting out closes existing episodes without storing a host preference."""
         if not deployment_gate_enabled(self.deployment_gate, "host_session_recovery"):
             # The gate is read live: a pass or connect that finds it off stops every delivery.
             await asyncio.gather(*self._cancel_deliveries(), return_exceptions=True)
-        # A retiring connection's queued deliveries stop; its successor's are untouched.
-        await asyncio.gather(*self._cancel_deliveries(connection), return_exceptions=True)
+        await self.stop_connection_deliveries(connection)
         host = await asyncio.to_thread(self.host_store.get_host, connection.host_id)
         if (
             not self.store.supports_session_recovery

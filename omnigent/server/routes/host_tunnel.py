@@ -184,6 +184,7 @@ def create_host_tunnel_router(
     on_runner_exited: RunnerExitedCallback | None = None,
     on_session_recovery: Callable[[HostConnection, list[str]], Coroutine[Any, Any, None]]
     | None = None,
+    on_connection_closed: Callable[[HostConnection], Awaitable[None]] | None = None,
     local_single_user: bool | None = None,
     runner_exit_reports: RunnerExitReports | None = None,
     harness_install: HarnessInstallGate = False,
@@ -657,6 +658,19 @@ def create_host_tunnel_router(
                     # Shield teardown from ASGI cancellation, but do not let a
                     # stalled dependency hold shutdown indefinitely.
                     try:
+                        if on_connection_closed is not None:
+                            # Stops this connection's queued deliveries; a successor's are kept.
+                            with anyio.move_on_after(
+                                _DISCONNECT_CLEANUP_TIMEOUT_S, shield=True
+                            ) as closed_scope:
+                                try:
+                                    await on_connection_closed(conn)
+                                except Exception:
+                                    _logger.exception(
+                                        "on_connection_closed failed for %s", host_id
+                                    )
+                            if closed_scope.cancel_called:
+                                _logger.warning("on_connection_closed timed out for %s", host_id)
                         cleanup_tasks = [sender_task, ping_task, receive_task, heartbeat_task]
                         if conn.recovery_task is not None:
                             cleanup_tasks.append(conn.recovery_task)

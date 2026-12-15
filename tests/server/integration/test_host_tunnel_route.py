@@ -2567,9 +2567,20 @@ async def test_host_requests_recovery_without_blocking_tunnel(
         finally:
             cancelled.set()
 
+    closed = []
+
+    async def connection_closed(connection):
+        closed.append(connection)
+
     app = FastAPI()
     app.include_router(
-        create_host_tunnel_router(registry, store, on_session_recovery=recover), prefix="/v1"
+        create_host_tunnel_router(
+            registry,
+            store,
+            on_session_recovery=recover,
+            on_connection_closed=connection_closed,
+        ),
+        prefix="/v1",
     )
     comm = await _connect_route(app, _TUNNEL_PATH)
     hello = decode_host_frame(_make_hello())
@@ -2577,6 +2588,7 @@ async def test_host_requests_recovery_without_blocking_tunnel(
     hello.recover_interrupted_sessions = enabled
     await comm.send_input({"type": "websocket.receive", "text": encode_host_frame(hello)})
     await wait_for_tunnel_registration(comm, registry, _HOST_ID)
+    connection = registry.get(_HOST_ID)
     request = {
         "type": "websocket.receive",
         "text": encode_host_frame(HostRecoverSessionsFrame(runners=["alive"])),
@@ -2588,6 +2600,7 @@ async def test_host_requests_recovery_without_blocking_tunnel(
     await _receive_ping_and_pong(comm)
     await comm.send_input({"type": "websocket.disconnect", "code": 1000})
     await asyncio.wait_for(_wait_deregistered(registry, _HOST_ID), timeout=budget(2))
+    assert closed == [connection]
     if enabled:
         await asyncio.wait_for(cancelled.wait(), timeout=budget(2))
         assert calls == [(_HOST_ID, ["alive"])]

@@ -6881,6 +6881,11 @@ def create_app(
                 on_session_recovery=(
                     host_session_recoverer.recover if host_session_recoverer is not None else None
                 ),
+                on_connection_closed=(
+                    host_session_recoverer.stop_connection_deliveries
+                    if host_session_recoverer is not None
+                    else None
+                ),
                 on_host_connect=_on_host_connected,
                 on_host_disconnect=_on_hosts_changed,
                 on_host_update=_on_hosts_changed,

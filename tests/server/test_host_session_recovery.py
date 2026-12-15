@@ -1291,12 +1291,12 @@ async def test_queued_sessions_resume_up_to_the_host_cap_and_are_each_sent_once(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stop", ["retire", "successor", "flag_off"])
+@pytest.mark.parametrize("stop", ["retire", "teardown", "successor", "flag_off"])
 async def test_input_waiting_for_a_slot_stays_queued_when_the_host_stops_taking_it(
     recovery: Any, stop: str
 ) -> None:
-    # Four launches are held and two wait. Retiring the connection, a successor taking over
-    # the host, or the gate turning off before a slot frees leaves the unsent input queued.
+    # Four launches are held and two wait. Retiring or tearing down the connection, a successor
+    # taking over the host, or the gate turning off before a slot frees leaves the input queued.
     steps = LaunchSteps()
     gate_on = [True]
     queue_input(recovery.store, recovery.conv.id)
@@ -1309,6 +1309,12 @@ async def test_input_waiting_for_a_slot_stays_queued_when_the_host_stops_taking_
         if stop == "retire":
             recovery.connection.hello.recover_interrupted_sessions = False
             await restarted.service.retire_disabled(recovery.connection)
+            assert restarted.submitted == []
+        elif stop == "teardown":
+            # The tunnel's disconnect cleanup calls this for the closing connection only.
+            await restarted.service.stop_connection_deliveries(recovery.connection)
+            steps.set()
+            await restarted.service.wait_for_deliveries()
             assert restarted.submitted == []
         elif stop == "successor":
             successor = copy.copy(recovery.connection)
