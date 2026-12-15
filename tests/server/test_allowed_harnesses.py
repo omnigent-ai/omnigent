@@ -4135,3 +4135,78 @@ async def test_codex_goal_relaunch_initializes_runner_while_codex_is_allowed(
         answering.cancel()
         await asyncio.gather(answering, return_exceptions=True)
         await runner.aclose()
+
+
+async def test_tightened_policy_refuses_codex_terminal_wake_before_host_or_runner_work(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A shell-terminal wake of a host-bound codex-native session is refused once codex is off.
+
+    The session is created while codex is allowed, then the allowlist is tightened to
+    claude-native. The host reports a shell, so the terminal passes the route's declared-terminal
+    check and reaches the runner wake. That wake relaunches the runner on the host, which starts
+    codex-native, so it is refused before any launch frame is sent or any runner is contacted,
+    and the runner binding is left as it was. With codex-native allowed again, the same request
+    relaunches the runner.
+    """
+    from omnigent.runtime import get_conversation_store
+    from omnigent.server.routes import sessions as routes_sessions
+    from omnigent.server.routes._sessions import orchestration
+    from omnigent.server.routes.sessions import routes_resources
+    from tests.server.integration.test_host_session_binding import _connect_host
+
+    state: dict[str, Any] = {"allowed": None}
+    app = _build_host_app(tmp_path, allowed_harnesses=lambda: state["allowed"])
+    comm = await _connect_host(app, app.state.host_registry)
+    # The host reports bash, so the route's declared-terminal check admits a shell terminal.
+    monkeypatch.setattr(app.state.host_registry, "interactive_shells", lambda _host_id: ["bash"])
+    host_frames: list[Any] = []
+    answering = asyncio.create_task(_answer_every_host_frame(comm, host_frames))
+    runner_posts: list[str] = []
+    runner = _recording_runner(runner_posts)
+
+    async def _runner_handoff(*_args: Any, **_kwargs: Any) -> httpx.AsyncClient:
+        return runner
+
+    # No connect grace; a relaunched or existing runner is handed over directly.
+    monkeypatch.setattr(routes_sessions, "_HOST_BOUND_RUNNER_CONNECT_GRACE_S", 0)
+    monkeypatch.setattr(orchestration, "_wait_for_host_bound_runner_client", _runner_handoff)
+    monkeypatch.setattr(
+        routes_resources, "_get_runner_client_for_resource_access", _runner_handoff
+    )
+    store = get_conversation_store()
+    transport = httpx.ASGITransport(app=app)
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            session_id = await _create_host_bound_codex_session(client)
+            before = store.get_conversation(session_id)
+            assert before is not None and before.host_id is not None
+            host_frames.clear()
+
+            state["allowed"] = ["claude-native"]
+            refused = await client.post(
+                f"/v1/sessions/{session_id}/resources/terminals",
+                json={"terminal": "bash", "session_key": "s1"},
+            )
+            assert refused.status_code == 400, refused.text
+            assert "codex-native" in refused.text, refused.text
+            assert _launch_frames(host_frames) == [], host_frames
+            assert runner_posts == [], runner_posts
+            after = store.get_conversation(session_id)
+            assert after is not None
+            assert after.runner_id == before.runner_id
+            assert after.host_id == before.host_id
+
+            # With codex-native allowed, the same request relaunches the runner on the host.
+            state["allowed"] = ["claude-native", "codex-native"]
+            host_frames.clear()
+            allowed = await client.post(
+                f"/v1/sessions/{session_id}/resources/terminals",
+                json={"terminal": "bash", "session_key": "s1"},
+            )
+            assert "is not allowed" not in allowed.text, allowed.text
+            assert len(_launch_frames(host_frames)) == 1, host_frames
+    finally:
+        answering.cancel()
+        await asyncio.gather(answering, return_exceptions=True)
+        await runner.aclose()

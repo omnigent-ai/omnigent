@@ -6853,6 +6853,14 @@ async def ensure_runner_connected(
     if runner_client is not None:
         return runner_client, conv
 
+    if request is not None:
+        from omnigent.server.routes._sessions.helpers import require_session_harness_admitted
+
+        # Waking or relaunching the runner can start the session's harness (a native
+        # session's runner opens its CLI on start), so a request admits it first. A
+        # live runner above stays reachable for resource access.
+        await require_session_harness_admitted(request, conv)
+
     tunnel_registry = cast(TunnelRegistry | None, getattr(app_state, "tunnel_registry", None))
     host_registry = cast(HostRegistry | None, getattr(app_state, "host_registry", None))
 
