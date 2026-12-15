@@ -339,6 +339,45 @@ async def test_confirm_native_stop_fits_in_the_servers_interrupt_wait(
 
 
 @pytest.mark.asyncio
+async def test_antigravity_interrupt_looks_up_the_bridge_when_the_cached_one_is_not_its(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A cached bridge holding no state for the session falls back to the label lookup.
+
+    The runner caches the session id's bridge when its own lookup failed, so a session
+    with its own bridge label (a CLI attach) would otherwise get no key and a 204.
+    """
+    isolate_native_bridge_roots(tmp_path, monkeypatch)
+    labeled = antigravity_bridge.bridge_dir_for_bridge_id("cli-bridge")
+    antigravity_bridge.write_bridge_state(
+        labeled,
+        antigravity_bridge.AntigravityNativeBridgeState(
+            session_id="conv_agy", conversation_id="cascade-1"
+        ),
+    )
+    pressed: list[Path] = []
+
+    def _interrupt(target: Path) -> bool | None:
+        pressed.append(target)
+        return True
+
+    monkeypatch.setattr(antigravity_bridge, "interrupt_turn_via_tui", _interrupt)
+    labels = {antigravity_bridge.ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY: "cli-bridge"}
+    client = SimpleNamespace(
+        get=AsyncMock(return_value=httpx.Response(200, json={"labels": labels}))
+    )
+    runner, _ = _make_runner(
+        server_client=client,
+        has_live_turn=lambda _conv_id: False,
+        cached_bridge_dir=lambda _conv_id: antigravity_bridge.bridge_dir_for_bridge_id("conv_agy"),
+    )
+
+    assert await runner.interrupt("antigravity-native", "conv_agy") is None
+    assert pressed == [labeled]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "lookup",
     [httpx.ConnectError("server unreachable"), httpx.Response(502, text="bad gateway")],
