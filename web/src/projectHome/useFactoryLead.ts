@@ -1,4 +1,4 @@
-import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useMutationState, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   factoryKeys,
   LEAD_IDENTITY_ID,
@@ -38,12 +38,21 @@ export function useStartFactoryLead() {
   });
 }
 
-/** Whether a Lead start from `useStartFactoryLead` is still running for *projectId*. */
-export function useFactoryLeadStarting(projectId: string): boolean {
-  return (
-    useIsMutating({
+/** Whether a `useStartFactoryLead` start for *projectId* is running, and the last one's error. */
+export function useFactoryLeadStart(projectId: string): {
+  starting: boolean;
+  error: Error | null;
+} {
+  const starts = useMutationState({
+    filters: {
       mutationKey: LEAD_START_KEY,
       predicate: (mutation) => mutation.state.variables === projectId,
-    }) > 0
-  );
+    },
+    select: (mutation) => mutation.state,
+  });
+  const last = starts.at(-1);
+  return {
+    starting: starts.some((start) => start.status === "pending"),
+    error: last?.status === "error" && last.error instanceof Error ? last.error : null,
+  };
 }

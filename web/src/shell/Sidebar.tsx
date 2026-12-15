@@ -3524,10 +3524,12 @@ function ConversationList({
     });
   }, []);
   // A new project also opens its page; a Factory one opens with its Lead's chat beside the board.
+  // Its id pins the Lead request to it while the project list catches up, so a shared namesake
+  // can't take the request.
   const openCreatedProject = useCallback(
-    (projectName: string, { factory }: { factory: boolean }) => {
+    (projectName: string, { id, factory }: { id: string; factory: boolean }) => {
       expandProject(projectName);
-      onOpenProjectHome?.(projectName, undefined, { openLead: factory });
+      onOpenProjectHome?.(projectName, factory ? id : undefined, { openLead: factory });
     },
     [expandProject, onOpenProjectHome],
   );
@@ -5599,7 +5601,7 @@ function ProjectHeaderActions({
   onExpansion: (id: ProjectExpansionId) => void;
   /** Whether the menu's Select sessions item shows, as `selectSessionsEntry` decides. */
   selectProjectSessions: boolean;
-  onProjectCreated: (projectName: string, created: { factory: boolean }) => void;
+  onProjectCreated: (projectName: string, created: { id: string; factory: boolean }) => void;
   onEnterSelectionMode: () => void;
 }) {
   const sortReason = sortChoices.find((choice) => !choice.availability.available)?.availability;

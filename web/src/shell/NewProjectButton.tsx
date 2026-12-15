@@ -213,8 +213,8 @@ export const NewProjectButton = memo(function NewProjectButton({
   hostsLoading,
   inPalette = false,
 }: {
-  /** Called with the project's name and whether Factory runs it. */
-  onCreated: (name: string, created: { factory: boolean }) => void;
+  /** Called with the project's name, and its id and whether Factory runs it. */
+  onCreated: (name: string, created: { id: string; factory: boolean }) => void;
   hostId: string | null;
   hosts: Host[];
   hostsLoading: boolean;
@@ -346,7 +346,7 @@ export const NewProjectButton = memo(function NewProjectButton({
     setRepositorySubmitting(false);
     setSubmitError(null);
     setRuntimeIssue(null);
-    onCreated(project.name, { factory });
+    onCreated(project.name, { id: project.id, factory });
     setFactoryProject(null);
     setFactoryEnabledChoice(null);
   };

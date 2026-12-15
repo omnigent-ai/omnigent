@@ -5796,6 +5796,56 @@ describe("Factory team session panel", () => {
     );
   });
 
+  it("reads the roster afresh, so a replaced Lead session doesn't open", async () => {
+    let releaseRoster: (() => void) | undefined;
+    const current = serveLeadSession("lead-1");
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (method, path) => {
+        const reply = current(method, path);
+        if (!reply) return undefined;
+        return new Promise<Reply>((resolve) => {
+          releaseRoster = () => resolve(reply);
+        });
+      },
+    });
+    // A roster read moments ago is still fresh, so only the request's own read replaces it.
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: 60_000 } },
+    });
+    const stale = serveLeadSession("lead-old")("GET", `/v1/projects/${PROJECT_ID}/identities`)!;
+    client.setQueryData(factoryKeys.identities(PROJECT_ID), stale[1]);
+    renderHome(true, "/projects/Payments?lead=open", { client });
+
+    await waitFor(() => expect(releaseRoster).toBeTypeOf("function"));
+    expect(screen.getByTestId("location")).toHaveTextContent("?lead=open");
+    await act(async () => releaseRoster!());
+    expect(await screen.findByRole("complementary", { name: "Lead chat" })).toBeVisible();
+    expect(screen.getByTestId("location")).toHaveTextContent(
+      /^\/projects\/Payments\?session=lead-1$/,
+    );
+  });
+
+  it("drops the request and says so when the roster can't be read", async () => {
+    const error = vi.spyOn(toast, "error");
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (_method, path) =>
+        path === `/v1/projects/${PROJECT_ID}/identities`
+          ? [500, { error: { code: "internal", message: "Unavailable" } }]
+          : undefined,
+    });
+    renderHome(true, "/projects/Payments?lead=open");
+
+    await waitFor(() =>
+      expect(error).toHaveBeenCalledWith("Couldn’t open Lead chat. Try again.", expect.anything()),
+    );
+    expect(screen.getByTestId("location")).toHaveTextContent(/^\/projects\/Payments$/);
+    expect(screen.queryByRole("complementary", { name: "Lead chat" })).toBeNull();
+  });
+
   it("waits for a Lead whose session is starting, then opens its chat", async () => {
     let finishStart: (() => void) | undefined;
     let leadSession: string | null = null;
@@ -5839,6 +5889,7 @@ describe("Factory team session panel", () => {
   });
 
   it("opens the Team tool for a Lead with no session, where it starts", async () => {
+    const info = vi.spyOn(toast, "info");
     serve({ owned: true, level: LEVEL_EDIT, override: serveLeadSession(null) });
     renderHome(true, "/projects/Payments?lead=open");
 
@@ -5846,6 +5897,78 @@ describe("Factory team session panel", () => {
     expect(within(team).getByText("No session")).toBeVisible();
     expect(screen.getByTestId("location")).toHaveTextContent(/^\/projects\/Payments\?tool=team$/);
     expect(screen.queryByRole("complementary", { name: "Lead chat" })).toBeNull();
+    expect(info).toHaveBeenCalledWith("Lead has no session", expect.anything());
+  });
+
+  it("says why the Lead couldn't start when it opens the Team tool instead", async () => {
+    const error = vi.spyOn(toast, "error");
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (method, path) =>
+        method === "POST" && path === `/v1/projects/${PROJECT_ID}/identities/orchestrator/session`
+          ? [
+              409,
+              {
+                error: {
+                  code: "factory_role_agent_required",
+                  message: "Connect a host to start the Lead",
+                },
+              },
+            ]
+          : serveLeadSession(null)(method, path),
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const start = renderHook(() => useStartFactoryLead(), {
+      wrapper: ({ children }) => (
+        <QueryClientProvider client={client}>{children}</QueryClientProvider>
+      ),
+    });
+    act(() => start.result.current.mutate(PROJECT_ID));
+    renderHome(true, "/projects/Payments?lead=open", { client });
+
+    expect(await screen.findByRole("tabpanel", { name: "Team" })).toBeVisible();
+    expect(error).toHaveBeenCalledWith("Connect a host to start the Lead", expect.anything());
+  });
+
+  it("keeps a panel the viewer opens while the Lead's session starts", async () => {
+    let finishStart: (() => void) | undefined;
+    let leadSession: string | null = null;
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (method, path) => {
+        if (
+          method === "POST" &&
+          path === `/v1/projects/${PROJECT_ID}/identities/orchestrator/session`
+        )
+          return new Promise<Reply>((resolve) => {
+            finishStart = () => {
+              leadSession = "lead-1";
+              resolve([200, { session_id: "lead-1", started: true }]);
+            };
+          });
+        return serveLeadSession(leadSession)(method, path);
+      },
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const start = renderHook(() => useStartFactoryLead(), {
+      wrapper: ({ children }) => (
+        <QueryClientProvider client={client}>{children}</QueryClientProvider>
+      ),
+    });
+    act(() => start.result.current.mutate(PROJECT_ID));
+    renderHome(true, "/projects/Payments?lead=open", { client });
+    await screen.findByTestId("factory-ticket-board");
+    await waitFor(() => expect(finishStart).toBeTypeOf("function"));
+
+    fireEvent.click(await screen.findByRole("button", { name: /New ticket/ }));
+    expect(screen.getByRole("region", { name: "New ticket" })).toBeVisible();
+    await act(async () => finishStart!());
+    await waitFor(() => expect(screen.getByTestId("location")).not.toHaveTextContent("lead=open"));
+    expect(screen.getByRole("region", { name: "New ticket" })).toBeVisible();
+    expect(screen.queryByRole("complementary", { name: "Lead chat" })).toBeNull();
+    expect(screen.getByTestId("location")).toHaveTextContent("ticket=new");
   });
 
   it("opens under the app's StrictMode effect replay", async () => {

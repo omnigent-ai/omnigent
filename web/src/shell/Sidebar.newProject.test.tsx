@@ -1,3 +1,4 @@
+// A created project opens its page from the sidebar, a Factory one asking for its Lead's chat.
 import { cleanup, fireEvent, screen } from "@testing-library/react";
 import { useLocation } from "react-router-dom";
 import { afterEach, expect, it, vi } from "vitest";
@@ -16,13 +17,13 @@ vi.mock("./NewProjectButton", () => ({
   NewProjectButton: ({
     onCreated,
   }: {
-    onCreated: (name: string, created: { factory: boolean }) => void;
+    onCreated: (name: string, created: { id: string; factory: boolean }) => void;
   }) => (
     <>
-      <button type="button" onClick={() => onCreated("Garden", { factory: true })}>
+      <button type="button" onClick={() => onCreated("Garden", { id: "p_garden", factory: true })}>
         Create a Factory project
       </button>
-      <button type="button" onClick={() => onCreated("Garden", { factory: false })}>
+      <button type="button" onClick={() => onCreated("Garden", { id: "p_garden", factory: false })}>
         Create a project
       </button>
     </>
@@ -45,7 +46,7 @@ it.each([
   [
     "a Factory project, asking for its Lead's chat",
     "Create a Factory project",
-    "/projects/Garden?lead=open",
+    "/projects/Garden?projectId=p_garden&lead=open",
   ],
   ["a project", "Create a project", "/projects/Garden"],
 ])("opens the page of %s once it's created", (_case, button, page) => {
