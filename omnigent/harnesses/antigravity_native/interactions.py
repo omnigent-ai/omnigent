@@ -132,6 +132,9 @@ class Deliver(Protocol):
         ...
 
 
+# Told each interaction and the id of the card about to be posted for it.
+OnCard = Callable[[PendingInteraction, str], None]
+
 # Types the verdict's tmux key sequence into the agy TUI pane to dismiss its
 # in-process prompt (see ``_inject_via_tui`` / the module's "attended TUI" note).
 InjectTui = Callable[[list[str]], Awaitable[None]]
@@ -380,6 +383,7 @@ async def bridge_interaction(
     deliver: Deliver = _deliver_via_rpc,
     inject_tui: InjectTui | None = _inject_via_tui,
     max_retries: int = _DEFAULT_MAX_RETRIES,
+    on_card: OnCard | None = None,
 ) -> None:
     """
     Surface an agy WAITING interaction, await the verdict, and deliver it.
@@ -424,6 +428,8 @@ async def bridge_interaction(
         own (a sub-agent): the card offers no saved rule and every verdict goes
         over RPC.
     :param max_retries: Upper bound on detect→deliver iterations.
+    :param on_card: Told about every card before it is posted, including one asked
+        again for agy's retry of a timed-out step, so the caller can withdraw it.
     :returns: None. Never raises on the expected timeout/cancel/RPC-error paths —
         all are logged and end the loop so the long-lived caller stays alive.
     """
@@ -434,6 +440,8 @@ async def bridge_interaction(
             dict(current) if inject_tui is not None else _without_saved_rule_offer(current)
         )
 
+        if on_card is not None:
+            on_card(current, eid)
         result = await request_elicitation(eid, params)
         if result is None:
             # No verdict. Usually a human timeout/cancel (agy's own WAITING
