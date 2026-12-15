@@ -67,7 +67,6 @@ describe("Sidebar row renders on a session update", () => {
       }),
     );
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    setSidebarWidth(320);
     renderSidebar({ route: "/", features: {}, queryClient });
     await screen.findByText("Session 100");
     await act(async () => {});
@@ -82,8 +81,26 @@ describe("Sidebar row renders on a session update", () => {
 
     expect(indicatorCalls.count).toBeGreaterThan(0);
     expect(indicatorCalls.count).toBeLessThanOrEqual(5);
+  });
 
-    // A resize within the same narrow band re-renders the sidebar but no rows.
+  it("re-renders no rows when the sidebar resizes within one width band", async () => {
+    const sessions = Array.from({ length: 3 }, (_, index) =>
+      conversation(`conv_${index}`, { title: `Session ${index}` }),
+    );
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (String(url).includes("/hosts") || String(url).includes("/projects")) {
+          return new Promise(() => {});
+        }
+        return { ok: true, json: async () => sessionRowsPage(sessions) };
+      }),
+    );
+    setSidebarWidth(320);
+    renderSidebar({ route: "/", features: {} });
+    await screen.findByText("Session 1");
+    await act(async () => {});
+
     indicatorCalls.count = 0;
     setSidebarWidth(350);
     expect(indicatorCalls.count).toBe(0);
@@ -91,10 +108,9 @@ describe("Sidebar row renders on a session update", () => {
     indicatorCalls.count = 0;
     setSidebarWidth(420);
     expect(indicatorCalls.count).toBe(0);
-    // The rows still work after the resizes: back in the narrow band, the
-    // panel still opens on hover.
+    // Back in the narrow band, the rows still open their panel on hover.
     setSidebarWidth(320);
-    fireEvent.pointerEnter(screen.getByRole("link", { name: "Session 100" }), {
+    fireEvent.pointerEnter(screen.getByRole("link", { name: "Session 1" }), {
       pointerType: "mouse",
     });
     expect(screen.getByTestId("session-actions-panel")).toBeInTheDocument();
