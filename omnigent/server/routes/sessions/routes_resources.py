@@ -157,7 +157,10 @@ from omnigent.server.schemas import (
 from omnigent.server.session_instructions import session_init_launch_window
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
-from omnigent.stores.conversation_store import AUTO_COMPACT_WINDOW_REQUEST_KEY
+from omnigent.stores.conversation_store import (
+    AUTO_COMPACT_WINDOW_REQUEST_KEY,
+    PROJECT_IDENTITY_LABEL_KEY,
+)
 from omnigent.stores.file_store import FileStore
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.session_pull_request_store import SessionPullRequestLimitError
@@ -2239,7 +2242,12 @@ def register_resources_routes(
         if router is not None:
             await asyncio.to_thread(router.require_runtime_support, conv)
         # The window comes from the server's own read, so a client's value never reaches the runner.
-        window = await session_init_launch_window(conv)
+        # Only an identity session has a window, so other sessions skip the read.
+        window = (
+            await session_init_launch_window(conv)
+            if PROJECT_IDENTITY_LABEL_KEY in (conv.labels or {})
+            else None
+        )
         forwarded = {
             key: value for key, value in body.items() if key != AUTO_COMPACT_WINDOW_REQUEST_KEY
         }
