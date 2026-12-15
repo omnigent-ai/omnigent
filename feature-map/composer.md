@@ -717,6 +717,10 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
 
 **New-session composer** (landing page, or New session):
 
+- Open the full-page New session with no project: the brand logo sits above a
+  time-of-day greeting. With Factory available, choose an idea card under
+  **Build your Agent Factory**: it replaces the draft and focuses the composer
+  without sending (`web/src/shell/NewChatDialog.linkedPrompt.test.tsx`).
 - **Add nested agent** opens this composer scoped to the source session, with
   that session's sandbox preselected. See [sibling entry points](sessions.md#how-to-get-to-it-user-pov).
   If creation is rejected, the same composer restores the prompt and attachments.
