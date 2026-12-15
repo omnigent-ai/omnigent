@@ -1237,6 +1237,7 @@ async def test_auto_create_codex_terminal_fork_clones_rollout_and_resumes(
                 "include_liveness": "false",
                 "include_usage": "false",
                 "include_live_status": "false",
+                "include_mcp_project_disabled": "true",
             }
             return httpx.Response(
                 200,
@@ -1528,6 +1529,7 @@ async def test_auto_create_codex_terminal_fork_builds_rollout_from_items_and_res
                     "include_liveness": "false",
                     "include_usage": "false",
                     "include_live_status": "false",
+                    "include_mcp_project_disabled": "true",
                 }
                 labels = {FORK_CARRY_HISTORY_LABEL_KEY: "1"}
                 if forked:

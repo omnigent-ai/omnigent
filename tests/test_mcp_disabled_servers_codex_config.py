@@ -634,3 +634,66 @@ def test_real_codex_config_names_match_in_process_plan(launch):
     assert {row["name"]: row["transport"] for row in rows} == {
         row["name"]: row["transport"] for row in baseline
     }
+
+
+@pytest.mark.parametrize("executor", ["codex", "codex-native"])
+@pytest.mark.parametrize("active", [None, ["claude"], ["codex"]])
+def test_project_entries_apply_whatever_the_runner_activation(launch, executor, active, caplog):
+    home, repo = launch
+    _write(
+        home / "config.toml",
+        '[mcp_servers.tickets]\ncommand="true"\n[mcp_servers.github]\ncommand="true"\n',
+    )
+    project = [
+        ServerKey("codex", "tickets"),
+        ServerKey("codex", "missing"),
+        ServerKey("claude", "github"),
+    ]
+    with caplog.at_level(logging.INFO):
+        plan = plan_codex_launch(
+            ["base=true"],
+            executor=executor,
+            active_harnesses=active,
+            codex_home=home,
+            cwd=repo,
+            extra_entries=project,
+        )
+    assert plan.config_overrides == ("base=true", "mcp_servers.tickets.enabled=false")
+    assert plan.project_applied == ("tickets",)
+    assert plan.dropped == ("missing",)
+    assert (
+        f"mcp_project_disabled_applied executor={executor} applied=('tickets',) "
+        "dropped=('missing',)"
+    ) in caplog.text
+
+
+def test_early_exit_retry_keeps_strict_disables_and_reports_project_ones(launch, caplog):
+    home, repo = launch
+    write_mcp_inheritance({"inherit": False, "allow": ["kept", "tickets"]})
+    _write(
+        home / "config.toml",
+        '[mcp_servers.kept]\ncommand="true"\n'
+        '[mcp_servers.tickets]\ncommand="true"\n'
+        '[mcp_servers.other]\ncommand="true"\n',
+    )
+    plan = plan_codex_launch(
+        ["base=true"],
+        executor="codex",
+        active_harnesses=None,
+        codex_home=home,
+        cwd=repo,
+        extra_entries=[ServerKey("codex", "tickets")],
+    )
+    assert plan.config_overrides == (
+        "base=true",
+        "mcp_servers.other.enabled=false",
+        "mcp_servers.tickets.enabled=false",
+    )
+    # The retry drops only the project disable; strict mode's survives.
+    assert plan.overrides_after_early_exit() == ("base=true", "mcp_servers.other.enabled=false")
+    with caplog.at_level(logging.WARNING):
+        plan.report_early_exit_retry("codex")
+    assert (
+        "mcp_project_disabled_dropped executor=codex reason=early_exit names=('tickets',)"
+        in caplog.text
+    )
