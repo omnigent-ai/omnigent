@@ -867,6 +867,10 @@ _SELECT_METADATA_ROWS = select(*_row_columns(SqlConversationMetadata)).where(
     _CONVERSATION_METADATA.c.workspace_id == bindparam("workspace_id"),
     _CONVERSATION_METADATA.c.id.in_(bindparam("conversation_ids", expanding=True)),
 )
+_SELECT_RUNNER_METADATA_ROWS = select(*_row_columns(SqlConversationMetadata)).where(
+    _CONVERSATION_METADATA.c.workspace_id == bindparam("workspace_id"),
+    _CONVERSATION_METADATA.c.runner_id == bindparam("runner_id"),
+)
 # Policy and Plan writers share one state blob; unrelated metadata stays deferred.
 _SELECT_SESSION_STATE_ROW = (
     select(SqlConversationMetadata)
@@ -1004,8 +1008,7 @@ def _fetch_labels_bulk(
     Load labels for many conversations in a single query.
 
     Used by ``list_conversations`` to avoid an N+1 fan-out.
-    Empty input returns an empty map without touching the
-    database.
+    Empty ids or an empty key selection return an empty map without querying.
 
     :param session: The active SQLAlchemy session.
     :param conversation_ids: Conversation IDs to fetch labels
@@ -1017,7 +1020,7 @@ def _fetch_labels_bulk(
         Conversations with no label rows are absent from the
         outer map (callers should default to ``{}``).
     """
-    if not conversation_ids:
+    if not conversation_ids or keys == ():
         return {}
     params: dict[str, Any] = {
         "workspace_id": current_workspace_id(),
@@ -7817,31 +7820,25 @@ class SqlAlchemyConversationStore(ConversationStore):
         :param label_keys: Exact label keys to hydrate; ``None`` loads all labels.
         :returns: List of :class:`Conversation` entities.
         """
-        query = select(SqlConversationMetadata).where(
-            SqlConversationMetadata.workspace_id == current_workspace_id(),
-            SqlConversationMetadata.runner_id == runner_id,
-        )
+        workspace_id = current_workspace_id()
+        query = _SELECT_RUNNER_METADATA_ROWS
         if after is not None:
-            query = query.where(SqlConversationMetadata.id > after)
+            query = query.where(_CONVERSATION_METADATA.c.id > after)
         if limit is not None:
-            query = query.order_by(SqlConversationMetadata.id).limit(limit)
+            query = query.order_by(_CONVERSATION_METADATA.c.id).limit(limit)
         with self._session("list_conversations_by_runner_id") as session:
-            meta_rows = session.execute(query).scalars().all()
+            meta_rows = session.execute(
+                query, {"workspace_id": workspace_id, "runner_id": runner_id}
+            ).all()
         if not meta_rows:
             return []
         conv_ids = [m.id for m in meta_rows]
         meta_by_id = {m.id: m for m in meta_rows}
         with self._conv_session("list_conversations_by_runner_id") as ap_sess:
-            ap_rows = (
-                ap_sess.execute(
-                    select(SqlConversation).where(
-                        SqlConversation.workspace_id == current_workspace_id(),
-                        SqlConversation.id.in_(conv_ids),
-                    )
-                )
-                .scalars()
-                .all()
-            )
+            ap_rows = ap_sess.execute(
+                _SELECT_CONVERSATION_ROWS,
+                {"workspace_id": workspace_id, "conversation_ids": conv_ids},
+            ).all()
             # Hydrate labels (one batched query, no N+1): the runner
             # session-init envelope is built from ``conversation.labels``, and
             # the reconnect path (``_on_runner_connect``) sources its
@@ -7853,8 +7850,12 @@ class SqlAlchemyConversationStore(ConversationStore):
             position = {conv_id: index for index, conv_id in enumerate(conv_ids)}
             ap_rows = sorted(ap_rows, key=lambda row: position[row.id])
         return [
-            _to_conversation(r, meta_by_id.get(r.id), labels_by_conv.get(r.id, {}))
-            for r in ap_rows
+            _to_conversation(
+                cast(SqlConversation, row),
+                cast(SqlConversationMetadata | None, meta_by_id.get(row.id)),
+                labels_by_conv.get(row.id, {}),
+            )
+            for row in ap_rows
         ]
 
     def set_host_id(

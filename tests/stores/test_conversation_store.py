@@ -10882,6 +10882,87 @@ def test_session_reads_return_what_orm_row_loads_return(
 
 @pytest.mark.parametrize("page_limit", [1, 2, 10])
 @pytest.mark.parametrize("store_fixture", ["conversation_store", "split_db_conversation_store"])
+@pytest.mark.parametrize("label_keys", [None, (), ("tag",)])
+def test_runner_session_pages_preserve_entities_without_orm_hydration(
+    request: pytest.FixtureRequest,
+    store_fixture: str,
+    page_limit: int,
+    label_keys: tuple[str, ...] | None,
+) -> None:
+    from sqlalchemy import insert
+
+    from omnigent.db.db_models import (
+        SqlConversation,
+        SqlConversationMetadata,
+        current_workspace_id,
+        workspace_scope,
+    )
+
+    store: SqlAlchemyConversationStore = request.getfixturevalue(store_fixture)
+    ids = _seed_session_read_variants(store)
+    runner_id = "runner_populated"
+    assert store.set_runner_id(ids[1], runner_id)
+    store.update_conversation(ids[1], archived=True)
+    expected = [_orm_loaded_conversation(store, cid, label_keys) for cid in sorted(ids[:2])]
+    metadata_only_id = "ff" * 16
+    with store._session("seed_runner_listing") as session:
+        session.execute(
+            insert(SqlConversationMetadata).values(
+                workspace_id=current_workspace_id(),
+                id=metadata_only_id,
+                runner_id=runner_id,
+            )
+        )
+    with workspace_scope(101):
+        other = store.create_conversation(
+            conversation_id=ids[0],
+            runner_id=runner_id,
+            title="other workspace",
+            labels={"tag": "other"},
+        )
+
+    loaded: list[str] = []
+
+    def record_load(_session: Session, instance: object) -> None:
+        if isinstance(instance, SqlConversation | SqlConversationMetadata):
+            loaded.append(type(instance).__name__)
+
+    engines = list(dict.fromkeys([store._conv_engine, store._engine]))
+    event.listen(Session, "loaded_as_persistent", record_load)
+    try:
+        after = None
+        for offset in range(0, len(expected), page_limit):
+            with recorded_statements(engines=engines) as statements:
+                page = store.list_conversations_by_runner_id(
+                    runner_id, limit=page_limit, after=after, label_keys=label_keys
+                )
+            assert page == expected[offset : offset + page_limit]
+            reads = [sql for sql in statements if sql.startswith("SELECT")]
+            assert len(reads) == (2 if label_keys == () else 3), reads
+            assert not any("pull_requests" in sql for sql in reads), reads
+            after = page[-1].id
+        unbounded = store.list_conversations_by_runner_id(runner_id, label_keys=label_keys)
+        assert sorted(unbounded, key=lambda conversation: conversation.id) == expected
+        assert (
+            store.list_conversations_by_runner_id(
+                runner_id, after=metadata_only_id, limit=page_limit
+            )
+            == []
+        )
+        with workspace_scope(101):
+            assert store.list_conversations_by_runner_id(runner_id) == [other]
+        with workspace_scope(102):
+            with recorded_statements(engines=engines) as statements:
+                assert store.list_conversations_by_runner_id(runner_id) == []
+            assert len([sql for sql in statements if sql.startswith("SELECT")]) == 1
+    finally:
+        event.remove(Session, "loaded_as_persistent", record_load)
+
+    assert loaded == []
+
+
+@pytest.mark.parametrize("page_limit", [1, 2, 10])
+@pytest.mark.parametrize("store_fixture", ["conversation_store", "split_db_conversation_store"])
 def test_session_list_pages_preserve_entities_without_orm_hydration(
     request: pytest.FixtureRequest, store_fixture: str, page_limit: int
 ) -> None:
@@ -10952,6 +11033,7 @@ def test_session_list_pages_preserve_entities_without_orm_hydration(
         ("get_conversation_without_labels", 2, 1),
         ("get_conversation_missing", 1, 1),
         ("get_conversations", 3, 2),
+        ("get_conversations_without_labels", 2, 2),
         ("get_conversations_missing", 1, 1),
         ("get_conversations_empty", 0, 0),
     ],
@@ -10975,6 +11057,9 @@ def test_session_reads_statement_and_checkout_counts(
         "get_conversation_without_labels": lambda: store.get_conversation(first, label_keys=()),
         "get_conversation_missing": lambda: store.get_conversation(missing),
         "get_conversations": lambda: store.get_conversations([first, second]),
+        "get_conversations_without_labels": lambda: store.get_conversations(
+            [first, second], label_keys=()
+        ),
         "get_conversations_missing": lambda: store.get_conversations([missing]),
         "get_conversations_empty": lambda: store.get_conversations([]),
     }
