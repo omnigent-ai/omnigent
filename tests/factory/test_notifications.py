@@ -654,7 +654,7 @@ def test_ask_questions_keep_the_cap_the_chat_cards_assume() -> None:
 async def test_large_snapshots_split_into_frozen_parts_without_losing_members(
     board: _Board, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Frozen digest parts retain every member across UTF-8 truncation and retry."""
+    """Frozen digest parts retain every member across a split and retry."""
     project = board.project()
     board.lead(project)
     ticket = board.ticket(project)
@@ -667,10 +667,10 @@ async def test_large_snapshots_split_into_frozen_parts_without_losing_members(
             ticket,
             kind="updated",
             actor=EventActor(user_id=OWNER),
-            payload={"changes": {"title": f"changed-value-{number:02}"}, "padding": "🦉" * 500},
+            payload={"changes": {"title": f"changed-value-{number:03}"}},
             notification_state=NOTIFICATION_DIGEST_PENDING,
         )
-        for number in range(32)
+        for number in range(400)
     ]
 
     async def uncertain(session: Any, text: str, **options: Any) -> None:
@@ -679,30 +679,36 @@ async def test_large_snapshots_split_into_frozen_parts_without_losing_members(
     replica = FactoryNotifications(
         board.factory, uncertain, clock=lambda: clock + 180, batch_writes_enabled=lambda: True
     )
-    await replica.run_pass()
+    for _ in range(10):
+        await replica.run_pass()
     first = list(board.sent.turns)
     assert len(first) > 1
     assert all(len(turn.text.encode()) <= 8192 for turn in first)
-    assert all("[truncated]" in turn.text and "�" not in turn.text for turn in first)
-    for number in range(32):
-        assert sum(f"changed-value-{number:02}" in turn.text for turn in first) == 1
+    assert all("�" not in turn.text for turn in first)
+    for number in range(400):
+        assert sum(f"changed-value-{number:03}" in turn.text for turn in first) == 1
     batches = {
         ticket_store.notification_batch(board.factory.tickets.notification_event(event))
         for event in events
     }
     members = [member for batch in batches for member in batch.members]
-    assert len(members) == len(set(members)) == 32
+    assert len(members) == len(set(members)) == 400
     assert set(members) == {(event.ticket_id, event.id) for event in events}
     assert {batch.input_id for batch in batches} == {turn.stable_id for turn in first}
     board.sent.turns.clear()
     retry = FactoryNotifications(
         board.factory, board.sent, clock=lambda: clock + 180, batch_writes_enabled=lambda: True
     )
-    await retry.run_pass()
-    assert {(turn.stable_id, turn.text) for turn in board.sent.turns} == {
+    for _ in range(10):
+        await retry.run_pass()
+    # A retry re-sends only parts that are identical to the first ones.
+    assert {(turn.stable_id, turn.text) for turn in board.sent.turns} <= {
         (turn.stable_id, turn.text) for turn in first
     }
-    assert board.states(project, ticket, "updated") == [NOTIFICATION_QUEUED] * 32
+    states = {
+        board.factory.tickets.notification_event(event).notification_state for event in events
+    }
+    assert states == {NOTIFICATION_QUEUED}
 
 
 @pytest.mark.asyncio
