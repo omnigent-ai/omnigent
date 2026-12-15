@@ -621,6 +621,19 @@ async def test_auto_harness_forwards_validated_harness_even_when_persist_fails(
     )
     assert len(forwarded) == 2
     assert "harness_override" not in forwarded[1]
+
+    # Unrestricted servers keep main's behavior: a pick that failed to persist is not
+    # forwarded, so the runner keeps the session's persisted (declared) harness.
+    monkeypatch.setattr("omnigent.server.smart_routing.route_session_harness", _route_to_codex)
+    await _forward_event_to_runner(
+        conv.id,
+        conv,
+        text_event,
+        conversation_store,
+        runner_client,
+    )
+    assert len(forwarded) == 3
+    assert "harness_override" not in forwarded[2]
     await runner_client.aclose()
 
 

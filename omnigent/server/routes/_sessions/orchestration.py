@@ -9844,7 +9844,13 @@ async def _forward_event_to_runner(
     # per-event value exists; the persisted column is the source.
     # _routed_harness is non-None when the child routing path resolved one
     # this turn (conv is not refreshed, so we use the in-flight value).
-    _effective_harness = _auto_harness or _routed_harness or conv.harness_override
+    # Under an allowlist, forward the validated auto pick even if persisting it failed;
+    # unrestricted servers keep relying on the persisted column.
+    _effective_harness = (
+        (_auto_harness if allowed_harnesses is not None else None)
+        or _routed_harness
+        or conv.harness_override
+    )
     if allowed_harnesses is not None:
         import dataclasses
 
