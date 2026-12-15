@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type * as UseAgentCostsModule from "@/hooks/useAgentCosts";
 import { useSession } from "@/hooks/useSession";
+import { setOmnigentHostConfig } from "@/lib/host";
 import { authenticatedFetch } from "@/lib/identity";
 import { SubagentsPanel } from "./SubagentsPanel";
 
@@ -109,6 +110,7 @@ const renderedRows = () =>
   screen.getAllByTestId("subagent-row").map((row) => row.getAttribute("data-child-session-id"));
 
 beforeEach(() => {
+  setOmnigentHostConfig({ pollIntervals: { childSessions: POLL_MS / 1000 } });
   vi.useFakeTimers({ shouldAdvanceTime: false });
   vi.mocked(authenticatedFetch).mockReset();
   vi.mocked(useSession).mockReturnValue({
@@ -120,10 +122,27 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  setOmnigentHostConfig({});
   vi.useRealTimers();
 });
 
 describe("SubagentsPanel tree read", () => {
+  it("does not poll when the host leaves the interval unset", async () => {
+    setOmnigentHostConfig({});
+    const requests = serveTree();
+    renderPanel();
+    await settle();
+
+    expect(renderedRows()).toHaveLength(CHILDREN * 2 + 1);
+    const before = listRequests(requests);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(POLL_MS * 3);
+    });
+    await settle();
+    expect(requests.tree).toBe(1);
+    expect(listRequests(requests)).toBe(before);
+  });
+
   it("renders the whole tree from one read and polls only that read", async () => {
     const requests = serveTree();
     renderPanel();

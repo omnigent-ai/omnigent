@@ -121,6 +121,7 @@ from omnigent.inner.databricks_executor import (
 )
 from omnigent.models.codex_model_vocabulary import codex_spawn_model
 from omnigent.native import native_bridge_common, policy_allow_cache
+from omnigent.native.unprompted_tools import UNPROMPTED_OMNIGENT_TOOLS
 from omnigent.process_logging import (
     DATA_DIR_ENV_VAR,
     harness_stderr_capture_enabled,
@@ -330,13 +331,13 @@ def _format_codex_version(version: tuple[int, int, int] | None) -> str:
     return ".".join(str(part) for part in version)
 
 
-#: Pre-approve session self-management so it can run without an interactive prompt.
-# Automation mutations still require Omnigent's server-side human approval.
+#: Pre-approve self-compaction and the unprompted Omnigent tools. Automation creates and
+# updates still require Omnigent's server-side human approval.
 _FRAMEWORK_APPROVED_TOOLS: tuple[str, ...] = (
     "sys_session_compact",
-    "sys_session_rename",
     "sys_scheduled_task_create",
     "sys_scheduled_task_update",
+    *UNPROMPTED_OMNIGENT_TOOLS,
 )
 
 #: Additionally pre-approved for an auto-harness Smart Routing session, whose
@@ -361,11 +362,34 @@ def framework_approved_tools(*, routed_spawns: bool) -> tuple[str, ...]:
 
     :param routed_spawns: ``True`` for an auto-harness Smart Routing session,
         which also needs the cross-harness redirect toolkit.
-    :returns: Tool names, in the order their approval tables are written.
+    :returns: Tool names, each once, in the order their approval tables are written.
     """
     if not routed_spawns:
         return _FRAMEWORK_APPROVED_TOOLS
-    return (*_FRAMEWORK_APPROVED_TOOLS, *_ROUTED_SPAWN_APPROVED_TOOLS)
+    # Codex rejects a config that defines one tool's table twice.
+    return tuple(dict.fromkeys((*_FRAMEWORK_APPROVED_TOOLS, *_ROUTED_SPAWN_APPROVED_TOOLS)))
+
+
+def _user_prompted_tools(mcp_servers: _JsonObject) -> frozenset[str]:
+    """
+    Return the unprompted Omnigent tools the user's Codex config sets to ``prompt``.
+
+    No Omnigent release wrote such a setting into the user's config, so it is the user's
+    own choice rather than a stale generated table, which the generated config replaces.
+
+    :param mcp_servers: Source MCP inventory, e.g. ``{"omnigent": {"tools":
+        {"sys_timer_set": {"approval_mode": "prompt"}}}}``.
+    :returns: Tool names, e.g. ``frozenset({"sys_timer_set"})``.
+    """
+    server = mcp_servers.get("omnigent")
+    tools = server.get("tools") if isinstance(server, dict) else None
+    if not isinstance(tools, dict):
+        return frozenset()
+    return frozenset(
+        name
+        for name in UNPROMPTED_OMNIGENT_TOOLS
+        if isinstance(tools.get(name), dict) and tools[name].get("approval_mode") == "prompt"
+    )
 
 
 def _codex_mcp_server_config_section(
@@ -373,6 +397,7 @@ def _codex_mcp_server_config_section(
     python_executable: str | None = None,
     *,
     routed_spawns: bool = False,
+    prompted: Collection[str] = (),
 ) -> str:
     """
     Build the generated Codex MCP server TOML section.
@@ -384,6 +409,7 @@ def _codex_mcp_server_config_section(
         :data:`sys.executable`.
     :param routed_spawns: ``True`` for an auto-harness Smart Routing session,
         which pre-approves the cross-harness redirect tools too.
+    :param prompted: Tools to keep at ``prompt``, from :func:`_user_prompted_tools`.
     :returns: TOML text for ``[mcp_servers.omnigent]`` and its
         framework-managed tool approvals.
     """
@@ -398,7 +424,8 @@ def _codex_mcp_server_config_section(
     ]
     args_toml = ", ".join(json.dumps(a) for a in args)
     approvals = "\n".join(
-        f'[mcp_servers.omnigent.tools.{tool}]\napproval_mode = "approve"\n'
+        f"[mcp_servers.omnigent.tools.{tool}]\n"
+        f'approval_mode = "{"prompt" if tool in prompted else "approve"}"\n'
         for tool in framework_approved_tools(routed_spawns=routed_spawns)
     )
     relay_data_dir = native_bridge_common.native_bridge_data_dir()
@@ -1042,7 +1069,10 @@ def _inject_mcp_server_config(
         document["mcp_servers"] = servers
     updated = tomlkit.dumps(document).rstrip()
     section = _codex_mcp_server_config_section(
-        bridge_dir, python_executable, routed_spawns=routed_spawns
+        bridge_dir,
+        python_executable,
+        routed_spawns=routed_spawns,
+        prompted=_user_prompted_tools(mcp_servers),
     )
     rendered = f"{updated}\n\n{section}" if updated else section
     _write_private_config(config_path, rendered)
@@ -1167,24 +1197,34 @@ def is_active_writer_error(exc: BaseException) -> bool:
     )
 
 
-def codex_resume_current_model_provider(exc: BaseException) -> str | None:
+#: Provider refusals naming the provider Codex requires, keyed by ``data.type``.
+_CODEX_REQUIRED_MODEL_PROVIDER_FIELDS = {
+    "modelProviderMismatch": "currentModelProvider",
+    "modelProviderPolicyConflict": "requiredModelProvider",
+}
+
+
+def codex_resume_required_model_provider(exc: BaseException) -> str | None:
     """
-    Return the provider Codex requires after a ``thread/resume`` provider mismatch.
+    Return the provider Codex requires after a ``thread/resume`` provider refusal.
 
     Codex 0.166+ resumes a thread only under its effective provider, and a
     managed config layer can outrank the launch's ``-c model_provider`` pin.
+    Codex 0.177+ also refuses a thread whose provider an organization policy
+    does not allow.
 
     :param exc: The exception raised by the resume request.
-    :returns: Codex's current provider, e.g. ``"Databricks"``, or ``None`` for
-        any other failure.
+    :returns: The provider Codex requires, e.g. ``"Databricks"``, or ``None``
+        for any other failure.
     """
     if not isinstance(exc, CodexAppServerResponseError) or exc.code != _CODEX_INVALID_REQUEST_CODE:
         return None
     data = exc.error.get("data") if isinstance(exc.error, dict) else None
-    if not isinstance(data, dict) or data.get("type") != "modelProviderMismatch":
+    if not isinstance(data, dict):
         return None
-    current = data.get("currentModelProvider")
-    return current if isinstance(current, str) and current else None
+    field = _CODEX_REQUIRED_MODEL_PROVIDER_FIELDS.get(str(data.get("type")))
+    required = data.get(field) if field is not None else None
+    return required if isinstance(required, str) and required else None
 
 
 def codex_resume_unconfigured_model_provider(exc: BaseException) -> str | None:
@@ -5393,10 +5433,13 @@ def codex_model_window_overrides(terminal_launch_args: Sequence[str] | None) -> 
     return [f"{key}={value}" for key, value in windows.items()]
 
 
+_OMNIGENT_TOOL_APPROVAL_KEY = re.compile(r"mcp_servers\.omnigent\.tools\.([a-z_]+)\.approval_mode")
+
+
 def codex_mcp_tool_approval_overrides(
     terminal_launch_args: Sequence[str] | None,
 ) -> list[str]:
-    """Return the launch args' explicit approval modes for Omnigent ``sys_*`` tools.
+    """Return the launch args' explicit approval modes for Omnigent ``sys_*`` and unprompted tools.
 
     These ``mcp_servers.omnigent.tools.<tool>.approval_mode`` assignments must
     also reach the app-server that runs web-chat turns. Other MCP servers,
@@ -5410,7 +5453,8 @@ def codex_mcp_tool_approval_overrides(
         # Codex applies overrides in order: a later key or parent-table assignment wins.
         for tracked_key in [tracked for tracked in modes if tracked.startswith(f"{key}.")]:
             del modes[tracked_key]
-        if re.fullmatch(r"mcp_servers\.omnigent\.tools\.sys_[a-z_]+\.approval_mode", key):
+        match = _OMNIGENT_TOOL_APPROVAL_KEY.fullmatch(key)
+        if match and (match[1].startswith("sys_") or match[1] in UNPROMPTED_OMNIGENT_TOOLS):
             modes[key] = _codex_config_string(raw_value)
     # Only explicit grants and prompts are carried; Codex rejects "deny" at startup.
     return [
@@ -5578,8 +5622,9 @@ async def preload_codex_thread_for_resume(
     :param model_provider: Launch-selected provider to apply over persisted thread settings.
         None preserves Codex's default resume behavior.
     :param rollout_path: Thread rollout to restamp when Codex refuses the resume
-        because its effective provider differs, e.g. under a managed config, or
-        because the thread's recorded provider is no longer configured.
+        because its effective provider differs, e.g. under a managed config,
+        because an organization policy requires another provider, or because
+        the thread's recorded provider is no longer configured.
         None surfaces that refusal.
     :returns: The subscribed client when retained, otherwise None.
     :raises RuntimeError: If the app-server rejects the resume.
@@ -5638,7 +5683,7 @@ async def preload_codex_thread_for_resume(
         except CodexAppServerResponseError as exc:
             if rollout_path is None:
                 raise
-            current_provider = codex_resume_current_model_provider(exc)
+            current_provider = codex_resume_required_model_provider(exc)
             unconfigured_provider = codex_resume_unconfigured_model_provider(exc)
             if unconfigured_provider is not None:
                 # The refusal names only the thread's missing provider; move the
@@ -5651,8 +5696,7 @@ async def preload_codex_thread_for_resume(
             if current_provider is None:
                 raise
             _logger.warning(
-                "Codex resumes thread %s only under its effective provider %r "
-                "(requested %r); restamping %s",
+                "Codex resumes thread %s only under provider %r (requested %r); restamping %s",
                 thread_id,
                 current_provider,
                 model_provider,

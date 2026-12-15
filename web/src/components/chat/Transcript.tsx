@@ -33,7 +33,8 @@ import {
   createBubbleCache,
   liveCandidateAssistantIndex,
 } from "@/lib/renderItems";
-import { sendableQueuedHead, useChatStore } from "@/store/chatStore";
+import { launchNoteBubble, sendableQueuedHead, useChatStore } from "@/store/chatStore";
+import { hasCommittedUserMessage, shownLaunchNote, useLaunchNoteFor } from "@/store/launchNotes";
 import { TranscriptScrollbar } from "@/pages/TranscriptScrollbar";
 import { TurnRail, type Turn } from "@/pages/TurnRail";
 import { FloatingBannerStack, StreamBudgetBanner } from "@/components/StreamBudgetBanner";
@@ -271,6 +272,13 @@ function TranscriptImpl({
   const mcpStartupActive = useChatStore((s) => s.mcpStartup !== null);
   const conversationId = useChatStore((s) => s.conversationId);
   const loadingConversation = useChatStore((s) => s.loadingConversation);
+  // A floating launch's note shows in the transcript until its message is in it or on the server.
+  const launchNote = useLaunchNoteFor(conversationId);
+  const noteShown = shownLaunchNote(launchNote, {
+    hasCommitted: launchNote !== undefined && hasCommittedUserMessage(blocks),
+    pendingCount: pendingUserMessages.length,
+  });
+  const noteBubble = useMemo(() => (noteShown ? launchNoteBubble(noteShown) : null), [noteShown]);
   const tasks = useSessionTasks(conversationId ?? undefined, true);
   const tasksToolbarHost = useChatPaneTasksHost(conversationId);
   // A strip showing the preview keeps room for it as its pane narrows.
@@ -316,7 +324,7 @@ function TranscriptImpl({
     return [
       ...withUncommittedUserBubbles(
         committed,
-        pendingUserMessages,
+        noteBubble ? [noteBubble] : pendingUserMessages,
         failedInputs,
         author,
         failedUploads,
@@ -335,6 +343,7 @@ function TranscriptImpl({
     activeResponse,
     interruptedResponseIds,
     pendingUserMessages,
+    noteBubble,
     failedUploads,
     failedInputs,
     queuedMessages,

@@ -139,6 +139,11 @@ class WSTunnelTransport(httpx.AsyncBaseTransport):
             await self._registry.wait_for_runner(self._runner_id, timeout_s=timeout_s) is not None
         )
 
+    def connection_generation(self) -> int | None:
+        """The generation of the runner's tunnel connection here; ``None`` when not connected."""
+        session = self._registry.get(self._runner_id)
+        return session.generation if session is not None else None
+
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         session = self._registry.get(self._runner_id)
         if session is None:

@@ -268,6 +268,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     COST_CONTROL_OVERRIDE_VALUES,
     SUBAGENT_ROUTING_OVERRIDE_VALUES,
     _catalog_prefetch_tasks,
+    _ErrorLabelWriteLock,
     _logger,
     _managed_launch_tasks,
     _model_options_cache,
@@ -285,8 +286,13 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _session_background_task_count_cache,
     _session_background_tasks_cache,
     _session_blocked_on_cache,
+    _session_error_label_intake,
+    _session_error_label_locks,
+    _session_forwarded_input_ids,
     _session_last_applied_intake,
+    _session_last_running_intake,
     _session_mcp_startup_cache,
+    _session_response_opener_cache,
     _session_sandbox_status_cache,
     _session_status_cache,
     _session_terminal_pending_cache,
@@ -1268,7 +1274,7 @@ def _consume_pre_resolved_harness_elicitation(
     request_fingerprint: str | None = None,
 ) -> _PreResolvedHarnessElicitation | None:
     """
-    Consume a resolution that arrived before the hook wait registered.
+    Retrieve a resolution that arrived before the hook wait registered.
 
     :param session_id: Omnigent session id, e.g. ``"conv_abc123"``.
     :param elicitation_id: Harness elicitation id, e.g.
@@ -1284,7 +1290,10 @@ def _consume_pre_resolved_harness_elicitation(
         question that reused this id. Terminal-side tombstones
         (``result is None``) skip the check: adopting one only
         fail-asks, and their producer has no params to fingerprint.
-    :returns: The consumed tombstone when one matched this session
+    Claude's unique per-prompt ids retain a matching tombstone until expiry
+    so multiple lost replies recover the same verdict; other ids consume it.
+
+    :returns: The tombstone when one matched this session
         (its ``result`` carries the web verdict to honor, or ``None``
         for a terminal-side resolution), or ``None`` when nothing was
         pre-resolved.
@@ -1307,6 +1316,10 @@ def _consume_pre_resolved_harness_elicitation(
         # published — the safe cost is one re-ask, never a stale
         # approval gating a new question.
         return None
+    # A Claude hook mints a unique ID for each prompt. Keep its original
+    # verdict through multiple lost replies without extending its lifetime.
+    if _PER_PROMPT_ELICITATION_ID_RE.fullmatch(elicitation_id):
+        _harness_pre_resolved_elicitations[elicitation_id] = tombstone
     return tombstone
 
 
@@ -1393,6 +1406,31 @@ def _format_sse(event_type: str, data: dict[str, Any]) -> str:
     :returns: A formatted SSE message string ending in two newlines.
     """
     return f"event: {event_type}\ndata: {json.dumps(data)}\n\n"
+
+
+def tunnel_is_local(conv: Conversation, host_registry: HostRegistry | None) -> bool:
+    """
+    Whether this replica holds the session's runner or host tunnel.
+
+    :param conv: The session, e.g. one listed by ``GET /v1/sessions``.
+    :param host_registry: This replica's host registry, or ``None``.
+    :returns: ``True`` when the session's runner is online here or its host is
+        registered here.
+    """
+    from omnigent.runtime import get_runner_router
+
+    routing = get_runner_router()
+    if (
+        conv.runner_id is not None
+        and routing is not None
+        and routing.runner_is_online(conv.runner_id)
+    ):
+        return True
+    return (
+        conv.host_id is not None
+        and host_registry is not None
+        and host_registry.get(conv.host_id) is not None
+    )
 
 
 def _permission_level_from_grants(
@@ -2134,9 +2172,9 @@ def _pending_descendant_session_ids(
     Matches what listing ``conv``'s sub-agent tree would reach: every
     session on the path below ``conv`` must be a readable, unarchived
     ``sub_agent``. All candidates move up one level per batch read, so
-    the cost follows the deepest candidate's depth, not the tree size.
-    A session's root never changes, so candidates from another tree stop
-    after the first read.
+    database cost follows the deepest candidate's depth, not the tree size.
+    Shared ancestor paths are resolved once per call. A session's root never
+    changes, so candidates from another tree stop after the first read.
 
     :param conv_store: Store used to batch-read conversations.
     :param conv: Session whose descendants are wanted.
@@ -2167,18 +2205,27 @@ def _pending_descendant_session_ids(
                 next_ids.append(parent_id)
         frontier = list(dict.fromkeys(next_ids))
 
+    descendant_by_id: dict[str, bool] = {}
+
     def below_conv(session_id: str) -> bool:
         visited: set[str] = set()
         current: str | None = session_id
+        is_descendant = False
         while current is not None and current not in visited:
+            if current in descendant_by_id:
+                is_descendant = descendant_by_id[current]
+                break
             visited.add(current)
             node = known.get(current)
             if node is None or not on_visible_path(node):
-                return False
+                break
             if node.parent_conversation_id == conv.id:
-                return True
+                is_descendant = True
+                break
             current = node.parent_conversation_id
-        return False
+        for visited_id in visited:
+            descendant_by_id[visited_id] = is_descendant
+        return is_descendant
 
     return [session_id for session_id in dict.fromkeys(candidate_ids) if below_conv(session_id)]
 
@@ -4147,11 +4194,8 @@ def _find_claude_native_subagent_child(
     # existing child id.
     after: str | None = None
     while True:
-        page = conversation_store.list_conversations(
-            kind="sub_agent",
-            parent_conversation_id=parent_id,
-            limit=100,
-            after=after,
+        page = conversation_store.find_sub_agent_children_by_label_page(
+            parent_id, {_CLAUDE_NATIVE_SUBAGENT_ID_LABEL_KEY: [subagent_id]}, after=after
         )
         for child in page.data:
             if child.labels.get(_CLAUDE_NATIVE_SUBAGENT_ID_LABEL_KEY) == subagent_id:
@@ -4181,11 +4225,8 @@ def _find_acp_subagent_child(
     """
     after: str | None = None
     while True:
-        page = conversation_store.list_conversations(
-            kind="sub_agent",
-            parent_conversation_id=parent_id,
-            limit=100,
-            after=after,
+        page = conversation_store.find_sub_agent_children_by_label_page(
+            parent_id, {_ACP_SUBAGENT_ID_LABEL_KEY: [subagent_id]}, after=after
         )
         for child in page.data:
             if child.labels.get(_ACP_SUBAGENT_ID_LABEL_KEY) == subagent_id:
@@ -4725,11 +4766,8 @@ def _find_codex_native_subagent_child(
     """
     after: str | None = None
     while True:
-        page = conversation_store.list_conversations(
-            kind="sub_agent",
-            parent_conversation_id=parent_id,
-            limit=100,
-            after=after,
+        page = conversation_store.find_sub_agent_children_by_label_page(
+            parent_id, {_CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY: [thread_id]}, after=after
         )
         for child in page.data:
             if child.labels.get(_CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY) == thread_id:
@@ -5028,11 +5066,8 @@ def _find_devin_native_subagent_child(
     """
     after: str | None = None
     while True:
-        page = conversation_store.list_conversations(
-            kind="sub_agent",
-            parent_conversation_id=parent_id,
-            limit=100,
-            after=after,
+        page = conversation_store.find_sub_agent_children_by_label_page(
+            parent_id, {_DEVIN_NATIVE_SUBAGENT_AGENT_ID_LABEL_KEY: [agent_id]}, after=after
         )
         for child in page.data:
             if child.labels.get(_DEVIN_NATIVE_SUBAGENT_AGENT_ID_LABEL_KEY) == agent_id:
@@ -5787,6 +5822,8 @@ def _publish_status(
         # tracked in-flight response id rather than leaving it for the
         # snapshot to reopen a streaming bubble.
         _session_active_response_cache.pop(session_id, None)
+        _session_response_opener_cache.pop(session_id, None)
+        _session_forwarded_input_ids.pop(session_id, None)
         return
     previous_status = _session_status_cache.get(session_id)
     _session_status_cache[session_id] = status
@@ -5794,6 +5831,9 @@ def _publish_status(
         from omnigent.server.startup_inputs import forget_factory_idle
 
         forget_factory_idle(session_id)
+        _session_last_running_intake[session_id] = max(
+            _session_last_running_intake.get(session_id, 0), status_intake
+        )
     if previous_status != status:
         _session_last_applied_intake[session_id] = max(
             _session_last_applied_intake.get(session_id, 0), status_intake
@@ -5923,6 +5963,8 @@ def _publish_status(
             _session_active_response_cache[session_id] = response_id
     else:
         _session_active_response_cache.pop(session_id, None)
+        _session_response_opener_cache.pop(session_id, None)
+        _session_forwarded_input_ids.pop(session_id, None)
     # Keep the background-shell tally sticky alongside the status (see the
     # cache's declaration). A ``Stop`` hook reports an authoritative count
     # (``None`` is never sent by it): a positive count sets the tally, and
@@ -6106,6 +6148,7 @@ async def _persist_session_status_error_labels(
     agent_name: str | None = None,
     item_id: str | None = None,
     keep_run_interruption: bool = False,
+    status_intake: int | None = None,
 ) -> None:
     """
     Persist or clear the reload-visible failure detail for a session status.
@@ -6128,6 +6171,8 @@ async def _persist_session_status_error_labels(
         a client whose POST answer was lost can match the refusal to its own send.
     :param keep_run_interruption: Leave the run-interruption marker when clearing,
         because the runner's return does not show that the turn continued.
+    :param status_intake: Intake of the status edge this write records, so it is
+        skipped once a write for a newer edge has run. ``None`` is a fresh intake.
     """
     # Structured fields are optional (present only when the runner classified
     # the failure). Always write all keys — empty when absent — because the
@@ -6165,14 +6210,29 @@ async def _persist_session_status_error_labels(
         )
     elif not keep_run_interruption:
         updates[RUN_INTERRUPTED_AT_LABEL_KEY] = ""
+    if status_intake is None:
+        status_intake = _next_status_intake()
+    write_lock = _session_error_label_locks.get(session_id)
+    if write_lock is None:
+        write_lock = _session_error_label_locks[session_id] = _ErrorLabelWriteLock()
+    write_lock.writers += 1
     try:
-        await asyncio.to_thread(conversation_store.set_labels, session_id, updates)
+        async with write_lock.lock:
+            if _session_error_label_intake.get(session_id, 0) > status_intake:
+                return
+            _session_error_label_intake[session_id] = status_intake
+            # Joined, so a cancelled caller still holds the lock until its write lands.
+            await to_thread_joined(conversation_store.set_labels, session_id, updates)
     except Exception:  # noqa: BLE001
         _logger.exception(
             "Failed to persist session status error labels for %s",
             session_id,
             extra={"session_id": session_id},
         )
+    finally:
+        write_lock.writers -= 1
+        if not write_lock.writers:
+            _session_error_label_locks.pop(session_id, None)
 
 
 def _last_task_error_from_labels(labels: Mapping[str, str]) -> dict[str, str] | None:
@@ -7376,6 +7436,40 @@ def _move_in_progress_attempt(claim: str) -> _HostLaunchAttempt:
     )
 
 
+# The user fixes these on their own host (set up the harness, restore the
+# workspace) and the launch path already tells them how, so they are not server
+# errors.
+_USER_FIXABLE_REFUSAL_CATEGORIES = frozenset({ErrorCategory.USER, ErrorCategory.CONFIG})
+
+
+def _log_host_launch_refusal(refusal_code: object) -> None:
+    """
+    Log a host's refusal to launch a runner.
+
+    :param refusal_code: The ``error_code`` from the host's failed launch result.
+    """
+    # Unmapped codes (spawn failures) are attributed on the host's own row.
+    refusal_category: ErrorCategory | None = None
+    if isinstance(refusal_code, str):
+        mapped = category_for_code(refusal_code)
+        if mapped is not ErrorCategory.UNKNOWN:
+            refusal_category = mapped
+    log = (
+        _logger.warning if refusal_category in _USER_FIXABLE_REFUSAL_CATEGORIES else _logger.error
+    )
+    log(
+        "Host refused runner launch",
+        extra=debug_event(
+            "runner_launch_failed",
+            stage="runner_launch",
+            error_code=refusal_code,
+            error_category=refusal_category.value if refusal_category else None,
+            error_impact=ErrorImpact.BLOCKING.value,
+            error_phase=ErrorPhase.RUNNER_LAUNCH.value,
+        ),
+    )
+
+
 async def _launch_runner_on_host_locked(
     conv: Conversation,
     conversation_store: ConversationStore,
@@ -7593,24 +7687,7 @@ async def _launch_runner_on_host_locked(
             if not launch_future.done():
                 launch_future.cancel()
         if result.get("status") == "failed":
-            refusal_code = result.get("error_code")
-            # Unmapped codes (spawn failures) are attributed on the host's own row.
-            refusal_category: str | None = None
-            if isinstance(refusal_code, str):
-                mapped = category_for_code(refusal_code)
-                if mapped is not ErrorCategory.UNKNOWN:
-                    refusal_category = mapped.value
-            _logger.error(
-                "Host refused runner launch",
-                extra=debug_event(
-                    "runner_launch_failed",
-                    stage="runner_launch",
-                    error_code=refusal_code,
-                    error_category=refusal_category,
-                    error_impact=ErrorImpact.BLOCKING.value,
-                    error_phase=ErrorPhase.RUNNER_LAUNCH.value,
-                ),
-            )
+            _log_host_launch_refusal(result.get("error_code"))
             return _HostLaunchAttempt(
                 runner_id=new_runner_id,
                 error_code=result.get("error_code"),
@@ -11392,7 +11469,9 @@ async def _stream_live_events(
                 validated = _SERVER_STREAM_EVENT_ADAPTER.validate_python(event)
                 if event_type == "session.child_session.updated":
                     try:
-                        await require_session_scope(request, event["child_session_id"], "read")
+                        await require_session_scope(
+                            request, event["child_session_id"], "read", fresh_source=True
+                        )
                     except OmnigentError as error:
                         if error.code == ErrorCode.NOT_FOUND:
                             continue
@@ -12282,7 +12361,7 @@ def _repl_terminal_ui_labels(
     construction and such sessions fall back to the passive "Connecting…"
     band instead. Stamping the same label at creation closes the gap.
 
-    Mirrors the runner's own auto-create predicate (non-native harness,
+    Mirrors the runner's own auto-create predicate (``hosts_repl_terminal``,
     top-level session — see ``_auto_create_repl_terminal``'s call site in
     ``omnigent/runner/app.py``); the caller adds the host-bound check.
 
@@ -12295,7 +12374,7 @@ def _repl_terminal_ui_labels(
     :returns: ``{ui_key: "terminal"}`` when the runner will host a REPL
         terminal, else ``{}``.
     """
-    from omnigent.harness_aliases import is_native_harness
+    from omnigent.harness_aliases import hosts_repl_terminal
 
     if agent_cache is None or harness_override == "auto":
         return {}
@@ -12311,7 +12390,7 @@ def _repl_terminal_ui_labels(
             # own later stamp rather than guessing at creation.
             return {}
         harness = _spec_harness(spec)
-    if is_native_harness(harness):
+    if not hosts_repl_terminal(harness):
         return {}
     return {_CLAUDE_NATIVE_UI_LABEL_KEY: _CLAUDE_NATIVE_UI_LABEL_VALUE}
 

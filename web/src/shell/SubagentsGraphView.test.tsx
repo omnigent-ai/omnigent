@@ -40,6 +40,8 @@ vi.mock("@/hooks/useChildSessions", async (importOriginal) => ({
   useChildSessions: vi.fn(),
 }));
 
+vi.mock("@/hooks/useSubagentTreeSeed", () => ({ useSubagentTreeSeed: () => "unseeded" }));
+
 // The panel reads costs through this hook; tests set what it returns.
 const agentCosts = vi.hoisted(() => ({ current: undefined as AgentCosts | undefined }));
 vi.mock("@/hooks/useAgentCosts", async (importOriginal) => ({

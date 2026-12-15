@@ -60,7 +60,7 @@ export function seedChildSessionLists(
  * @param pollMs - The staleness floor in milliseconds.
  * @returns Where the rail's child lists come from.
  */
-export function useSubagentTreeSeed(rootId: string, pollMs: number): SubagentTreeSeedState {
+export function useSubagentTreeSeed(rootId: string, pollMs: number | null): SubagentTreeSeedState {
   const queryClient = useQueryClient();
   const enabled = !isTempConvId(rootId);
   const tree = useQuery({
@@ -72,8 +72,7 @@ export function useSubagentTreeSeed(rootId: string, pollMs: number): SubagentTre
     },
     enabled,
     staleTime: 30_000,
-    retry: false,
-    refetchInterval: (query) => (query.state.data?.truncated ? false : pollMs),
+    refetchInterval: (query) => (query.state.data?.truncated ? false : (pollMs ?? false)),
   });
   if (!enabled || tree.isError || tree.data?.truncated) return "unseeded";
   return tree.data === undefined ? "pending" : "seeded";

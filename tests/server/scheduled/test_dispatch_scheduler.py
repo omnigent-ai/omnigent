@@ -87,6 +87,33 @@ async def _drain(scheduler: PersistentTaskScheduler) -> None:
     await asyncio.gather(*list(scheduler._startups.values()))
 
 
+async def test_a_rule_is_validated_until_it_passes_then_not_again(store, monkeypatch) -> None:
+    """Each validation is a thread hop that enumerates the rule; a passed rule needs neither."""
+    from omnigent.server.scheduled import dispatch_scheduler
+    from omnigent.server.scheduled.rrule import RRuleSearchError
+
+    task = _task(store)
+    original = dispatch_scheduler.validate_rrule
+    validated: list[str] = []
+
+    def validate(rule, **kwargs):
+        validated.append(rule)
+        if len(validated) == 1:
+            raise RRuleSearchError("RRULE validation exceeds the supported time limit")
+        return original(rule, **kwargs)
+
+    monkeypatch.setattr(dispatch_scheduler, "validate_rrule", validate)
+    scheduler = PersistentTaskScheduler(store, AsyncMock(), AsyncMock(return_value=None))
+    try:
+        with pytest.raises(RRuleSearchError):
+            await scheduler._validate_schedule(task)
+        assert await scheduler._validate_schedule(task)
+        assert await scheduler._validate_schedule(task)
+        assert validated == [task.rrule, task.rrule]
+    finally:
+        await scheduler.stop()
+
+
 async def test_enabling_dispatch_does_not_replay_legacy_timer_occurrences(store, monkeypatch):
     from omnigent.stores.scheduled_task_store import sqlalchemy_store
 

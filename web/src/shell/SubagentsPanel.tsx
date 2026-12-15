@@ -43,7 +43,12 @@ import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
 import { Button } from "@/components/ui/button";
 import { RunningDot } from "@/components/RunningDot";
 import { shortModelName } from "@/components/CostRoutingControl";
-import { MAX_TREE_DEPTH, useChildSessions, type ChildSessionInfo } from "@/hooks/useChildSessions";
+import {
+  MAX_TREE_DEPTH,
+  treePollArgs,
+  useChildSessions,
+  type ChildSessionInfo,
+} from "@/hooks/useChildSessions";
 import { useAgentCosts, type AgentCost, type AgentCosts } from "@/hooks/useAgentCosts";
 import { useSession } from "@/hooks/useSession";
 import { type SubagentTreeSeedState, useSubagentTreeSeed } from "@/hooks/useSubagentTreeSeed";
@@ -80,13 +85,13 @@ interface SubagentsPanelProps {
 }
 
 type ViewMode = "list" | "graph";
-const TREE_POLL_MS = 30_000;
 
 export function SubagentsPanel({ conversationId, rootSessionId }: SubagentsPanelProps) {
-  const treeSeed = useSubagentTreeSeed(rootSessionId, TREE_POLL_MS);
+  const pollMs = treePollArgs()[0] ?? null;
+  const treeSeed = useSubagentTreeSeed(rootSessionId, pollMs);
   const { children, isLoading, error } = useChildSessions(
     rootSessionId,
-    treeSeed === "seeded" ? null : TREE_POLL_MS,
+    treeSeed === "seeded" ? null : pollMs,
   );
   // Loaded only with the session overview feature on.
   const costs = useAgentCosts(rootSessionId).data ?? undefined;
@@ -511,7 +516,7 @@ function SubagentRow({
   // bounded; ``useChildSessions`` skips the query entirely for null.
   const { children: grandchildren } = useChildSessions(
     depth < MAX_TREE_DEPTH && treeSeed !== "pending" ? child.id : null,
-    treeSeed === "unseeded" ? TREE_POLL_MS : null,
+    treeSeed === "unseeded" ? (treePollArgs()[0] ?? null) : null,
   );
   const hasGrandchildren = grandchildren.length > 0;
   const ToggleIcon = collapsed ? ChevronRightIcon : ChevronDownIcon;

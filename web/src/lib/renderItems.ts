@@ -146,6 +146,9 @@ export type RenderItem =
       attempt: number;
       maxAttempts: number;
       delaySeconds: number;
+      toolName?: string;
+      errorCode?: string;
+      errorMessage?: string;
     }
   | {
       kind: "elicitation";
@@ -212,6 +215,8 @@ export type Bubble =
       stillSending?: boolean;
       /** Pending input the server accepted (its send request succeeded). */
       accepted?: boolean;
+      /** Accepted input the server saved, and will deliver once the agent is ready. */
+      waiting?: boolean;
       /** Saved startup message the server never delivered (the launch failed). */
       undelivered?: boolean;
       content: MessageContentBlock[];
@@ -1873,6 +1878,9 @@ function buildAssistantItems(
         attempt: b.attempt,
         maxAttempts: b.maxAttempts,
         delaySeconds: b.delaySeconds,
+        ...(b.toolName ? { toolName: b.toolName } : {}),
+        ...(b.errorCode ? { errorCode: b.errorCode } : {}),
+        ...(b.errorMessage ? { errorMessage: b.errorMessage } : {}),
       });
       i += 1;
       continue;
@@ -2095,6 +2103,7 @@ export function bubblesEqual(a: Bubble, b: Bubble): boolean {
       Boolean(a.awaitingAgent) !== Boolean(b.awaitingAgent) ||
       Boolean(a.stillSending) !== Boolean(b.stillSending) ||
       Boolean(a.accepted) !== Boolean(b.accepted) ||
+      Boolean(a.waiting) !== Boolean(b.waiting) ||
       Boolean(a.undelivered) !== Boolean(b.undelivered) ||
       a.createdBy !== b.createdBy ||
       a.createdAtS !== b.createdAtS ||

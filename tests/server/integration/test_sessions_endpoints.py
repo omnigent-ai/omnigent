@@ -2920,48 +2920,6 @@ _EXPLORE_SUBAGENT_START = {
 }
 
 
-async def test_new_subagent_start_lists_one_page_beside_archived_children(
-    client: httpx.AsyncClient,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """
-    A new sub-agent's start under a parent with more than a page of archived
-    children reads one page of live children; archived rows are read only when
-    the insert collides.
-    """
-    from omnigent.server import session_live_state
-
-    agent = await create_test_agent(client)
-    parent = await _create_session(
-        client,
-        agent["id"],
-        labels={"omnigent.wrapper": "claude-code-native-ui"},
-    )
-    events_url = f"/v1/sessions/{parent['id']}/events"
-    for index in range(101):
-        start = {"subagent_id": f"archived-{index}", "agent_type": "Explore", "description": ""}
-        child_id = (
-            await client.post(events_url, json={"type": "external_subagent_start", "data": start})
-        ).json()["child_session_id"]
-        archive = await client.patch(f"/v1/sessions/{child_id}", json={"archived": True})
-        assert archive.status_code == 200, archive.text
-    store = session_live_state.conversation_store()
-    listed_pages: list[bool] = []
-    real_list = store.list_conversations
-
-    def counting_list(*args: Any, **kwargs: Any) -> Any:
-        if kwargs.get("parent_conversation_id") == parent["id"]:
-            listed_pages.append(bool(kwargs.get("include_archived")))
-        return real_list(*args, **kwargs)
-
-    monkeypatch.setattr(store, "list_conversations", counting_list)
-
-    resp = await client.post(events_url, json=_EXPLORE_SUBAGENT_START)
-
-    assert resp.status_code in (200, 202), f"unexpected status {resp.status_code}: {resp.text}"
-    assert listed_pages == [False], f"listed pages (include_archived per page): {listed_pages}"
-
-
 async def test_external_subagent_start_conflicts_when_the_colliding_child_vanishes(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
@@ -3013,6 +2971,7 @@ async def test_external_subagent_start_conflicts_when_the_colliding_child_vanish
 
 async def test_external_subagent_start_idempotency_pages_beyond_first_100(
     client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
     Idempotency must page through all children, not just the newest 100.
@@ -3024,6 +2983,10 @@ async def test_external_subagent_start_idempotency_pages_beyond_first_100(
     ones on top, then re-post the older payload and assert the same
     child id comes back (one row total for that id).
     """
+    # A store that reads label windows gets more than one window of newer children too.
+    monkeypatch.setattr(
+        "omnigent.stores.conversation_store.sqlalchemy_store._CHILD_LABEL_WINDOW", 50
+    )
     agent = await create_test_agent(client)
     parent = await _create_session(
         client,
@@ -3044,6 +3007,9 @@ async def test_external_subagent_start_idempotency_pages_beyond_first_100(
         },
     )
     older_child_id = older.json()["child_session_id"]
+    # Renamed, so only the label can find it again: the retry's title no longer collides.
+    renamed = await client.patch(f"/v1/sessions/{older_child_id}", json={"title": "renamed"})
+    assert renamed.status_code == 200, renamed.text
 
     # 100 mirrors the page limit; push enough to require a second page.
     for index in range(101):
@@ -13051,6 +13017,108 @@ async def test_session_snapshot_reports_its_permission_mode(
 
     assert snapshot.status_code == 200, snapshot.text
     assert snapshot.json()["permission_mode"] == expected
+
+
+_CLAUDE_AUTO = PERMISSION_LAUNCH_ARGS["claude-native"]["auto"]
+
+
+@pytest.mark.parametrize(
+    ("config", "extra", "expected"),
+    [
+        # A create that names its harness starts as before unless it asks.
+        pytest.param({"harness": "claude-native"}, {}, None, id="claude-unchanged"),
+        pytest.param({"harness": "codex-native"}, {}, None, id="codex-unchanged"),
+        pytest.param(
+            {"harness": "claude-native"}, {"automatic_approval": True}, _CLAUDE_AUTO, id="claude"
+        ),
+        pytest.param(
+            {"harness": "codex-native"}, {"automatic_approval": True}, _APPROVE_FOR_ME, id="codex"
+        ),
+        pytest.param(
+            {"harness": "claude-native"}, {"automatic_approval": False}, None, id="opt-out"
+        ),
+        pytest.param(
+            {"harness": "claude-native"},
+            {"automatic_approval": True, "terminal_launch_args": ["--model", "opus"]},
+            ["--model", "opus"],
+            id="explicit-args",
+        ),
+        pytest.param(
+            {"harness": "claude-native"},
+            {"automatic_approval": True, "permission_mode": "default"},
+            ["--permission-mode", "default"],
+            id="explicit-mode",
+        ),
+        pytest.param(
+            {"harness": "codex-native", "permission_mode": "default"},
+            {"automatic_approval": True},
+            None,
+            id="spec-mode",
+        ),
+        pytest.param(
+            {"harness": "codex-native"},
+            {
+                "automatic_approval": True,
+                "labels": {"omnigent.codex_native.bypass_sandbox": "1"},
+            },
+            None,
+            id="codex-bypass",
+        ),
+        pytest.param(
+            {"harness": "codex-native"},
+            {
+                "automatic_approval": True,
+                "labels": {"omnigent.codex_native.bridge_id": "conv_cleared"},
+            },
+            None,
+            id="codex-clear-replacement",
+        ),
+        pytest.param(
+            {"harness": "claude-native"},
+            {
+                "automatic_approval": True,
+                "labels": {"omnigent.claude_native.bridge_id": "conv_cleared"},
+            },
+            None,
+            id="claude-clear-replacement",
+        ),
+    ],
+)
+async def test_create_applies_automatic_approval_on_request(
+    client: httpx.AsyncClient,
+    config: dict[str, str],
+    extra: dict[str, Any],
+    expected: list[str] | None,
+) -> None:
+    """A create that picks its own harness starts in automatic review only if it asks."""
+    agent = await create_test_agent(client, executor={"type": "omnigent", "config": config})
+
+    created = await client.post("/v1/sessions", json={"agent_id": agent["id"], **extra})
+
+    assert created.status_code == 201, created.text
+    assert created.json()["terminal_launch_args"] == expected
+
+
+async def test_automatic_approval_skips_child_sessions(
+    client: httpx.AsyncClient,
+) -> None:
+    """A nested session keeps inheriting its parent, even when it asks for automatic review."""
+    parent_agent = await create_test_agent(client)
+    child_agent = await create_test_agent(
+        client, executor={"type": "omnigent", "config": {"harness": "claude-native"}}
+    )
+
+    created = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": child_agent["id"],
+            "parent_session_id": parent_agent["_session_id"],
+            "automatic_approval": True,
+        },
+    )
+
+    assert created.status_code == 201, created.text
+    assert created.json()["terminal_launch_args"] is None
 
 
 @pytest.mark.parametrize("runner_status", [None, 503], ids=["no_runner", "runner_rejects"])
