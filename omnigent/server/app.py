@@ -2400,6 +2400,56 @@ def _freeze_startup_heap() -> bool:
     return True
 
 
+_SERVER_GC_YOUNG_THRESHOLD_ENV = "OMNIGENT_SERVER_GC_YOUNG_THRESHOLD"
+# A young collection walks up to about this many objects, so a larger value means longer pauses.
+_MAX_GC_YOUNG_THRESHOLD = 1_000_000
+
+
+def _apply_gc_young_threshold() -> tuple[int, int, int] | None:
+    """Set the young-generation GC threshold from ``OMNIGENT_SERVER_GC_YOUNG_THRESHOLD``.
+
+    A young collection runs once the young generation holds this many more objects
+    than it has freed (the interpreter default is 700). Each one moves the objects
+    still alive into the older generations, and CPython 3.12 runs a full collection
+    once the objects moved into the oldest generation exceed a quarter of the
+    long-lived heap. At 700, a busy server collects while many requests are in
+    flight, so it keeps moving short-lived request state (frames, rows, coroutines)
+    into the oldest generation and runs frequent full collections, each pausing the
+    whole process. A larger threshold collects after most of that state is freed.
+
+    Unset or empty leaves the interpreter's thresholds alone. An integer from 1 to
+    1,000,000 replaces the first threshold and keeps the other two. Any other value is
+    ignored with a warning: a GC setting isn't worth refusing to start over.
+
+    :returns: The thresholds it replaced, for shutdown to restore, or ``None``.
+    """
+    raw = os.environ.get(_SERVER_GC_YOUNG_THRESHOLD_ENV, "").strip()
+    if not raw:
+        return None
+    try:
+        young = int(raw)
+    except ValueError:
+        young = 0
+    if not 1 <= young <= _MAX_GC_YOUNG_THRESHOLD:
+        _logger.warning(
+            "Ignoring %s=%r: expected an integer from 1 to %d; GC thresholds stay %s",
+            _SERVER_GC_YOUNG_THRESHOLD_ENV,
+            raw,
+            _MAX_GC_YOUNG_THRESHOLD,
+            gc.get_threshold(),
+        )
+        return None
+    previous = gc.get_threshold()
+    gc.set_threshold(young, previous[1], previous[2])
+    _logger.info(
+        "Server GC thresholds set to %s (were %s) from %s",
+        gc.get_threshold(),
+        previous,
+        _SERVER_GC_YOUNG_THRESHOLD_ENV,
+    )
+    return previous
+
+
 def _ensure_default_genie_agent(
     agent_store: AgentStore,
     artifact_store: ArtifactStore,
@@ -3355,10 +3405,14 @@ def create_app(
             stuck_tool_calls.start()
         # Startup is done; uvicorn starts serving once this lifespan yields.
         froze_startup_heap = _freeze_startup_heap()
+        replaced_gc_thresholds = _apply_gc_young_threshold()
         try:
             with monitor_event_loop():
                 yield
         finally:
+            if replaced_gc_thresholds is not None:
+                # Thresholds are process-wide; give a process that outlives this server its own.
+                gc.set_threshold(*replaced_gc_thresholds)
             if froze_startup_heap:
                 # Lets a process that outlives this server (tests, embedders) collect it.
                 gc.unfreeze()

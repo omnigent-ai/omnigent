@@ -242,3 +242,75 @@ async def test_lifespan_releases_startup_heap_when_it_fails_after_freezing(
             if failure == "serving":
                 raise RuntimeError("serving failed")
     assert gc.get_freeze_count() <= before, "a failed lifespan left the startup heap frozen"
+
+
+@pytest.mark.parametrize(
+    ("setting", "young"),
+    [(None, None), ("", None), ("20000", 20000), (" 1 ", 1), ("1000000", 1_000_000)],
+)
+async def test_lifespan_applies_gc_young_threshold_until_shutdown(
+    app: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    setting: str | None,
+    young: int | None,
+) -> None:
+    """``OMNIGENT_SERVER_GC_YOUNG_THRESHOLD`` sets the young threshold while serving.
+
+    Unset or empty keeps the process's thresholds. Shutdown restores what it replaced,
+    since thresholds are process-wide and tests and embedders outlive the server.
+    """
+    if setting is None:
+        monkeypatch.delenv("OMNIGENT_SERVER_GC_YOUNG_THRESHOLD", raising=False)
+    else:
+        monkeypatch.setenv("OMNIGENT_SERVER_GC_YOUNG_THRESHOLD", setting)
+    before = gc.get_threshold()
+    with caplog.at_level("INFO", logger="omnigent.server.app"):
+        async with app.router.lifespan_context(app):
+            running = gc.get_threshold()
+    after = gc.get_threshold()
+    logged = [r.getMessage() for r in caplog.records if "GC thresholds set" in r.getMessage()]
+    assert after == before, "shutdown did not restore the process's GC thresholds"
+    if young is None:
+        assert running == before
+        assert not logged
+    else:
+        assert running == (young, before[1], before[2])
+        assert logged == [
+            f"Server GC thresholds set to {running} (were {before}) "
+            "from OMNIGENT_SERVER_GC_YOUNG_THRESHOLD"
+        ]
+
+
+@pytest.mark.parametrize("setting", ["0", "-5", "1000001", "lots", "2e4"])
+async def test_lifespan_ignores_invalid_gc_young_threshold(
+    app: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    setting: str,
+) -> None:
+    """A value outside 1..1,000,000 is ignored with a warning; 0 must never disable GC."""
+    monkeypatch.setenv("OMNIGENT_SERVER_GC_YOUNG_THRESHOLD", setting)
+    before = gc.get_threshold()
+    with caplog.at_level("WARNING", logger="omnigent.server.app"):
+        async with app.router.lifespan_context(app):
+            running = gc.get_threshold()
+    assert running == before
+    assert gc.get_threshold() == before
+    assert any(
+        "Ignoring OMNIGENT_SERVER_GC_YOUNG_THRESHOLD" in r.getMessage() for r in caplog.records
+    )
+
+
+async def test_lifespan_restores_gc_thresholds_when_serving_fails(
+    app: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A server that fails while serving still gives the process its thresholds back."""
+    monkeypatch.setenv("OMNIGENT_SERVER_GC_YOUNG_THRESHOLD", "20000")
+    before = gc.get_threshold()
+    with pytest.raises(RuntimeError, match="serving failed"):
+        async with app.router.lifespan_context(app):
+            assert gc.get_threshold()[0] == 20000
+            raise RuntimeError("serving failed")
+    assert gc.get_threshold() == before
