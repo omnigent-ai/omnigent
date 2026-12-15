@@ -236,8 +236,13 @@ class FakeScheduledTaskStore:
 
     def update(self, scheduled_task_id: str, **kwargs: Any) -> ScheduledTask | None:
         self.update_workspace_ids.append(current_workspace_id())
+        guard = kwargs.pop("guard", None)
+        row = self._rows.get(scheduled_task_id)
+        if guard is not None and row is not None:
+            # Like the real store, a rejecting guard raises before anything is written.
+            guard(row)
         self.updates.append({"id": scheduled_task_id, **kwargs})
-        return self._rows.get(scheduled_task_id)
+        return row
 
     def clear_project_id(self, scheduled_task_id: str, project_id: str) -> bool:
         row = self._rows.get(scheduled_task_id)
@@ -4632,6 +4637,49 @@ async def test_continue_pauses_after_ten_runs_in_a_row_cannot_reach_the_session(
     else:
         assert run["error_code"] == "launch_failed"
         assert pauses == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["new_session", "other_session", "paused", "pause_fails"])
+async def test_auto_pause_leaves_an_automation_changed_while_its_run_dispatched(
+    change: str,
+) -> None:
+    """A stale tenth run neither pauses a fixed automation nor claims a pause that failed."""
+    conv_store = _ExistingConversationStore(_continued_session())
+    task = _continuing_task()
+
+    class _FailingPauseStore(FakeScheduledTaskStore):
+        def update(self, scheduled_task_id: str, **kwargs: Any) -> ScheduledTask | None:
+            if kwargs.get("state") == "paused":
+                raise RuntimeError("database unavailable")
+            return super().update(scheduled_task_id, **kwargs)
+
+    store_cls = _FailingPauseStore if change == "pause_fails" else FakeScheduledTaskStore
+    store = store_cls(rows={"task_1": task})
+    _seed_runs(store, *_NINE_FAILED)
+    edited = {
+        "new_session": replace(task, session_mode="new", session_id=None),
+        "other_session": replace(task, session_id="conv_other"),
+        "paused": replace(task, state="paused"),
+        "pause_fails": task,
+    }[change]
+
+    async def _launch(conv: Any, launched: Any) -> None:
+        # The owner edits the automation while its prompt is being sent.
+        store._rows["task_1"] = edited
+        raise fire_mod._SessionUnreachableError("no runner can be reached or woken")
+
+    deps = _deps(
+        store,
+        conversation_store=conv_store,
+        host_registry=FakeHostRegistry(online=set()),
+        app_state=_scheduler_state("serving_capacity", False),
+    )
+    await build_on_fire(deps, launch_dispatch=_launch)(0, "task_1")
+    await _drain()
+
+    assert (store.runs[-1]["status"], store.runs[-1]["error_code"]) == ("failed", "launch_failed")
+    assert not [update for update in store.updates if update.get("state") == "paused"]
 
 
 @pytest.mark.asyncio

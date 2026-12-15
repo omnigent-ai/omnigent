@@ -1669,23 +1669,18 @@ async def _continue_session(
             )
         # A retry wakes the same session, which the server refuses while it backs off.
         progress.retry_would_repeat = _relaunch_backing_off(deps, session_id)
-        if _is_unreachable_session(exc) and await _ends_unreachable_streak(
-            deps, task, recorder.run_id
+        if (
+            _is_unreachable_session(exc)
+            and await _ends_unreachable_streak(deps, task, recorder.run_id)
+            # Paused before the run records it, so no run claims a pause that didn't happen.
+            and await _pause_for_unreachable_session(deps, task)
         ):
-            _logger.warning(
-                "scheduled fire: pausing task %s: %d runs in a row couldn't reach session %s",
-                task.id,
-                UNREACHABLE_PAUSE_AFTER,
-                session_id,
-            )
             await recorder.finish(
                 "failed",
                 conversation_id=session_id,
                 error=_unreachable_pause_reason(deps, task, conv),
                 error_code=UNREACHABLE_PAUSED_ERROR_CODE,
             )
-            # Every later run would fail the same way until the session can run again.
-            await asyncio.to_thread(deps.scheduled_task_store.update, task.id, state="paused")
             return
         await recorder.finish("failed", conversation_id=session_id, **_launch_failure(exc))
         return
@@ -1781,6 +1776,43 @@ async def _ends_unreachable_streak(deps: FireDeps, task: ScheduledTask, run_id: 
             exc_info=True,
         )
         return False
+
+
+async def _pause_for_unreachable_session(deps: FireDeps, task: ScheduledTask) -> bool:
+    """Pause *task*, whose continued session stays unreachable; return whether it paused.
+
+    Every later run would fail the same way until the session can run again. A task
+    paused, completed or pointed at another session or execution target while this
+    run dispatched is left as it is, so an owner's fix isn't undone by a stale run.
+    """
+    claimed_target = (task.session_mode, task.session_id, task.execution_target)
+
+    def unchanged(current: ScheduledTask) -> None:
+        current_target = (current.session_mode, current.session_id, current.execution_target)
+        if current.state != "active" or current_target != claimed_target:
+            raise OmnigentError(
+                "The automation changed after this run was claimed", code=ErrorCode.CONFLICT
+            )
+
+    try:
+        paused = await asyncio.to_thread(
+            deps.scheduled_task_store.update, task.id, state="paused", guard=unchanged
+        )
+    except Exception as exc:
+        if isinstance(exc, OmnigentError) and exc.code == ErrorCode.CONFLICT:
+            _logger.info("scheduled fire: did not pause task %s: %s", task.id, exc)
+        else:
+            # The next run fails the same way and tries to pause the task again.
+            _logger.warning("scheduled fire: could not pause task %s", task.id, exc_info=True)
+        return False
+    if paused is not None:
+        _logger.warning(
+            "scheduled fire: paused task %s: %d runs in a row couldn't reach session %s",
+            task.id,
+            UNREACHABLE_PAUSE_AFTER,
+            task.session_id,
+        )
+    return paused is not None
 
 
 def _unreachable_pause_reason(deps: FireDeps, task: ScheduledTask, conv: Conversation) -> str:
