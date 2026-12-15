@@ -212,7 +212,8 @@ async def wait_out_rate_limits(
     connect failure to another machine on any request. A write without a key, such as a
     ``POST``, is never sent again after its outcome became unknown. *send* is expected to
     read the whole response, as ``client.get(path)`` does, so a read failed partway is
-    sent again in full.
+    sent again in full, and not follow redirects: a redirected request's failure isn't
+    waited out.
 
     :param send: Builds and sends one attempt, e.g. ``lambda: client.get(path)``.
     :param budget_s: Seconds to keep trying, counted from the first send, e.g. ``60.0``.
@@ -261,14 +262,20 @@ def _transient_send_failure(
     failure isn't re-sent. The feature is read at each failure, so it applies from the
     moment it is turned on.
     """
-    carrier = response if response is not None else error
-    try:
-        request = carrier.request if carrier is not None else None
-    except RuntimeError:  # a response or error built without a request
-        request = None
-    if request is None:
-        return False
     status = response.status_code if response is not None else None
+    if response is not None and status not in TRANSIENT_STATUSES:
+        return False
+    carrier = response if response is not None else error
+    if carrier is None:
+        return False
+    try:
+        request = carrier.request
+        # After a redirect the failure is the redirected request's, not the original
+        # write's, so it doesn't say whether that write was taken.
+        if response is not None and response.history:
+            return False
+    except (AttributeError, RuntimeError):  # a stand-in or one built without a request
+        return False
     return (
         transient_failure(request.method, status=status, error=error, url=request.url)
         and transient_retries_enabled()

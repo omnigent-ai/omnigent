@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from types import SimpleNamespace
+from typing import cast
 
 import httpx
 import pytest
@@ -365,6 +366,48 @@ async def test_wait_out_rate_limits_does_not_resend_a_failure_without_its_reques
     response = await http_retry.wait_out_rate_limits(_send)
 
     assert (response.status_code, len(sends)) == (502, 1)
+
+
+@pytest.mark.asyncio
+async def test_wait_out_rate_limits_does_not_resend_after_a_redirect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A 502 on the redirected GET doesn't say whether the original POST was taken."""
+    monkeypatch.setenv("OMNIGENT_FEATURES", "transient_error_retries")
+    methods: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        methods.append(request.method)
+        if request.url.path == "/v1/x":
+            return httpx.Response(303, headers={"location": "/v1/y"})
+        return httpx.Response(502)
+
+    async with httpx.AsyncClient(
+        base_url="http://omnigent.test",
+        transport=httpx.MockTransport(handler),
+        follow_redirects=True,
+    ) as client:
+        response = await http_retry.wait_out_rate_limits(lambda: client.post("/v1/x"))
+
+    assert (response.status_code, methods) == (502, ["POST", "GET"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [200, 502])
+async def test_wait_out_rate_limits_accepts_a_stand_in_response(
+    monkeypatch: pytest.MonkeyPatch, status: int
+) -> None:
+    """A test double with only a status (no request) comes back as is, sent once."""
+    monkeypatch.setenv("OMNIGENT_FEATURES", "transient_error_retries")
+    sends: list[int] = []
+    stand_in = SimpleNamespace(status_code=status)
+
+    async def _send() -> httpx.Response:
+        sends.append(1)
+        return cast(httpx.Response, stand_in)
+
+    assert await http_retry.wait_out_rate_limits(_send) is stand_in
+    assert len(sends) == 1
 
 
 def test_rate_limit_gate_backs_off_across_requests_until_a_success(
