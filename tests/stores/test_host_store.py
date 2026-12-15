@@ -1378,6 +1378,85 @@ def test_list_hosts_empty_for_unknown_owner(
     assert result == []
 
 
+def test_list_online_hosts_page_walks_live_rows_newest_first(
+    host_store: HostStore, db_uri: str
+) -> None:
+    """Pages hold only online rows inside the cutoff, newest first, ties broken by host id.
+
+    A stale ``online`` row is what a crashed host leaves behind (it never ran
+    ``set_offline``), so the cutoff applies to ``updated_at`` as well as the status.
+    """
+    owner = "alice@example.com"
+    now = now_epoch()
+    cutoff = now - HOST_LIVENESS_TTL_S
+    # Three live hosts share the newest second so the host-id tie-break spans a page edge.
+    live = {f"tie-{i}": uuid.UUID(int=i + 1).hex for i in range(3)}
+    live["edge"] = uuid.UUID(int=10).hex
+    for name, host_id in live.items():
+        host_store.upsert_on_connect(host_id, name, owner)
+        _set_updated_at(db_uri, host_id, cutoff if name == "edge" else now)
+    stale, offline, other = (uuid.uuid4().hex for _ in range(3))
+    host_store.upsert_on_connect(stale, "stale", owner)
+    _set_updated_at(db_uri, stale, cutoff - 1)
+    host_store.upsert_on_connect(offline, "offline", owner)
+    host_store.set_offline(offline)
+    _set_updated_at(db_uri, offline, now)
+    host_store.upsert_on_connect(other, "bob-laptop", "bob@example.com")
+
+    first, after = host_store.list_online_hosts_page(
+        owner, online_since=cutoff, after=None, limit=2
+    )
+    assert after is not None
+    second, end = host_store.list_online_hosts_page(
+        owner, online_since=cutoff, after=after, limit=2
+    )
+
+    assert [h.name for h in first] == ["tie-2", "tie-1"]
+    assert after == (now, live["tie-1"])
+    assert [h.name for h in second] == ["tie-0", "edge"]
+    assert end is None
+    assert all(host_is_live(h, now=now) for h in first + second)
+    assert first[0] == host_store.get_host(live["tie-2"])
+    assert host_store.list_online_hosts_page(
+        "nobody@example.com", online_since=cutoff, after=None, limit=2
+    ) == ([], None)
+    with pytest.raises(ValueError, match="limit must be positive"):
+        host_store.list_online_hosts_page(owner, online_since=cutoff, after=None, limit=0)
+
+
+def test_list_online_hosts_page_sqlite_plan_uses_online_index(
+    host_store: HostStore, db_uri: str
+) -> None:
+    """On SQLite the page searches ``ix_hosts_user_status_updated`` without a sort step."""
+    if host_store._engine.dialect.name != "sqlite":
+        pytest.skip("SQLite execution-plan regression")
+    owner = "alice@example.com"
+    for i in range(3):
+        host_store.upsert_on_connect(uuid.uuid4().hex, f"live-{i}", owner)
+    _page, after = host_store.list_online_hosts_page(
+        owner, online_since=now_epoch() - HOST_LIVENESS_TTL_S, after=None, limit=2
+    )
+    assert after is not None
+    plans: list[str] = []
+
+    def explain(conn: Any, _cursor: object, statement: str, params: object, *_: object) -> None:
+        if statement.startswith("SELECT hosts.") and "LIMIT" in statement:
+            rows = conn.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, params).all()
+            plans.append(" | ".join(str(row[-1]) for row in rows))
+
+    event.listen(host_store._engine, "before_cursor_execute", explain)
+    try:
+        host_store.list_online_hosts_page(
+            owner, online_since=now_epoch() - HOST_LIVENESS_TTL_S, after=after, limit=2
+        )
+    finally:
+        event.remove(host_store._engine, "before_cursor_execute", explain)
+
+    assert len(plans) == 1
+    assert "USING INDEX ix_hosts_user_status_updated" in plans[0], plans[0]
+    assert "TEMP B-TREE" not in plans[0], plans[0]
+
+
 def test_get_host_returns_none_for_unknown(
     host_store: HostStore,
 ) -> None:
@@ -2341,6 +2420,120 @@ def test_managed_sandbox_reaper_mysql_deep_page_seeks_to_the_cursor(
         float(value) for value in re.findall(r"actual time=[^)]*? rows=([\d.]+)", plans[0])
     ]
     assert examined and max(examined) <= 51, plans[0]
+
+
+def _online_page_plan_rows(owner: str, now: int) -> list[dict[str, Any]]:
+    """Host rows for the online-page plan tests; the first 200 are *owner*'s live hosts.
+
+    The owner's offline and stale ``online`` rows outnumber the live ones 20 to 1, and another
+    user's live rows share the workspace. The live rows span 50 distinct seconds, so pages
+    start inside a run of equal ``updated_at``.
+    """
+    cutoff = now - HOST_LIVENESS_TTL_S
+
+    def row(index: int, user_id: str, status: str, updated_at: int) -> dict[str, Any]:
+        return {
+            "workspace_id": current_workspace_id(),
+            "host_id": uuid.UUID(int=index + 1).hex,
+            "user_id": user_id,
+            "name": f"host-{index}",
+            "status": encode_host_status(status),
+            "created_at": updated_at,
+            "updated_at": updated_at,
+        }
+
+    rows = [row(i, owner, "online", now - i // 4) for i in range(200)]
+    rows += [row(1000 + i, owner, "offline", now - i % 500) for i in range(3000)]
+    rows += [row(5000 + i, owner, "online", cutoff - 1 - i) for i in range(1000)]
+    rows += [row(7000 + i, "bob@example.com", "online", now - i % 50) for i in range(500)]
+    return rows
+
+
+def test_list_online_hosts_page_mysql_deep_page_examines_o_limit_rows(db_uri: str) -> None:
+    """On MySQL a deep online page examines O(limit) rows however many offline rows exist."""
+    store = HostStore(db_uri)
+    if store._engine.dialect.name != "mysql":
+        pytest.skip("MySQL execution-plan regression")
+    owner = "alice@example.com"
+    now = now_epoch()
+    cutoff = now - HOST_LIVENESS_TTL_S
+
+    rows = _online_page_plan_rows(owner, now)
+    with store._engine.begin() as connection:
+        connection.execute(insert(SqlHost), rows)
+        connection.exec_driver_sql("ANALYZE TABLE hosts").all()
+    keys = sorted(
+        ((r["updated_at"], r["host_id"]) for r in rows[:200]),
+        reverse=True,
+    )
+    first, after = store.list_online_hosts_page(owner, online_since=cutoff, after=None, limit=99)
+    assert after == keys[98]
+    plans: list[str] = []
+
+    def explain(conn: Any, _cursor: object, statement: str, params: object, *_: object) -> None:
+        if statement.startswith("SELECT hosts.") and "LIMIT" in statement:
+            plans.append(conn.exec_driver_sql("EXPLAIN ANALYZE " + statement, params).scalar_one())
+
+    event.listen(store._engine, "before_cursor_execute", explain)
+    try:
+        page, _ = store.list_online_hosts_page(owner, online_since=cutoff, after=after, limit=50)
+    finally:
+        event.remove(store._engine, "before_cursor_execute", explain)
+
+    assert [(h.updated_at, h.host_id) for h in first + page] == keys[:149]
+    assert len(plans) == 1
+    assert "Index range scan on hosts using ix_hosts_user_status_updated" in plans[0], plans[0]
+    assert "sort" not in plans[0].lower(), plans[0]
+    examined = [
+        float(value) for value in re.findall(r"actual time=[^)]*? rows=([\d.]+)", plans[0])
+    ]
+    assert examined and max(examined) <= 51, plans[0]
+
+
+def test_list_online_hosts_page_postgres_continuation_page_is_bounded(db_uri: str) -> None:
+    """On PostgreSQL a continuation page walks the online index backward, reading O(limit) rows."""
+    store = HostStore(db_uri)
+    if store._engine.dialect.name != "postgresql":
+        pytest.skip("PostgreSQL execution-plan regression")
+    owner = "alice@example.com"
+    now = now_epoch()
+    cutoff = now - HOST_LIVENESS_TTL_S
+
+    rows = _online_page_plan_rows(owner, now)
+    with store._engine.begin() as connection:
+        connection.execute(insert(SqlHost), rows)
+        connection.exec_driver_sql("ANALYZE hosts")
+    keys = sorted(((r["updated_at"], r["host_id"]) for r in rows[:200]), reverse=True)
+    first, after = store.list_online_hosts_page(owner, online_since=cutoff, after=None, limit=99)
+    assert after == keys[98]
+    plans: list[Any] = []
+
+    def explain(conn: Any, _cursor: object, statement: str, params: object, *_: object) -> None:
+        if statement.startswith("SELECT hosts.") and "LIMIT" in statement:
+            plans.append(
+                conn.exec_driver_sql(
+                    "EXPLAIN (ANALYZE, FORMAT JSON) " + statement, params
+                ).scalar_one()[0]["Plan"]
+            )
+
+    event.listen(store._engine, "before_cursor_execute", explain)
+    try:
+        page, _ = store.list_online_hosts_page(owner, online_since=cutoff, after=after, limit=50)
+    finally:
+        event.remove(store._engine, "before_cursor_execute", explain)
+
+    assert [(h.updated_at, h.host_id) for h in first + page] == keys[:149]
+    assert len(plans) == 1
+
+    def nodes(node: dict[str, Any]) -> list[dict[str, Any]]:
+        return [node] + [n for child in node.get("Plans", []) for n in nodes(child)]
+
+    plan = nodes(plans[0])
+    scans = [n for n in plan if n.get("Index Name") == "ix_hosts_user_status_updated"]
+    assert scans and scans[0]["Node Type"] == "Index Scan", plans[0]
+    assert scans[0]["Scan Direction"] == "Backward", plans[0]
+    assert not any(n["Node Type"] in {"Sort", "Seq Scan"} for n in plan), plans[0]
+    assert max(n["Actual Rows"] + n.get("Rows Removed by Filter", 0) for n in plan) <= 51, plans[0]
 
 
 def test_detach_and_resume_rearm_are_atomic_competitors(db_uri: str) -> None:

@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import re
 import secrets
 import time
 import weakref
@@ -103,7 +104,7 @@ from omnigent.server.routes._workspace_validation import (
 )
 from omnigent.server.schemas import SessionGitOptions
 from omnigent.stores import AgentStore, ConversationStore
-from omnigent.stores.host_store import Host, HostStore, host_is_live
+from omnigent.stores.host_store import HOST_LIVENESS_TTL_S, Host, HostStore, host_is_live
 from omnigent.stores.permission_store import PermissionStore
 
 _logger = logging.getLogger(__name__)
@@ -834,6 +835,25 @@ class HostDiskStatusResponse(BaseModel):
 
 class HostListDiskStatusResponse(BaseModel):
     hosts: list[HostDiskStatusResponse] = Field(default_factory=list)
+    # Only ``?status=online`` responses carry it; ``None`` on the last page.
+    next_cursor: str | None = None
+
+
+# Most live hosts one ``GET /v1/hosts?status=online`` page returns.
+ONLINE_HOSTS_PAGE_LIMIT = 100
+# ``<updated_at>:<host_id>`` of the previous page's last host.
+_ONLINE_HOSTS_CURSOR = re.compile(r"([0-9]{1,10}):([0-9a-f]{32})")
+# ``hosts.updated_at`` is a 32-bit column.
+_MAX_UPDATED_AT = 2**31 - 1
+
+
+def _parse_online_hosts_cursor(cursor: str | None) -> tuple[int, str] | None:
+    if cursor is None:
+        return None
+    match = _ONLINE_HOSTS_CURSOR.fullmatch(cursor)
+    if match is None or int(match.group(1)) > _MAX_UPDATED_AT:
+        raise OmnigentError("Invalid host list cursor", code=ErrorCode.INVALID_INPUT)
+    return int(match.group(1)), match.group(2)
 
 
 def _disk_status(host_registry: HostRegistry, host_id: str) -> dict[str, Any] | None:
@@ -1038,13 +1058,29 @@ def create_hosts_router(
         return conn.hello.configured_harnesses, conn.hello.harness_accounts
 
     @router.get("/hosts", responses={200: {"model": HostListDiskStatusResponse}})
-    async def list_hosts(request: Request) -> dict[str, list[dict[str, Any]]]:
-        """List all hosts owned by the authenticated user.
+    async def list_hosts(
+        request: Request,
+        status: Literal["online"] | None = Query(default=None),
+        limit: int | None = Query(default=None, ge=1, le=ONLINE_HOSTS_PAGE_LIMIT),
+        cursor: str | None = Query(default=None, max_length=64),
+    ) -> dict[str, Any]:
+        """List the hosts owned by the authenticated user.
 
-        Returns both online and offline hosts, with live runner
+        Returns both online and offline hosts by default, with live runner
         information for online hosts.
 
         :param request: The incoming request (for auth).
+        :param status: ``"online"`` pages through only the live hosts
+            (online and seen within the liveness window), most recently
+            seen first, and adds ``next_cursor`` to the response. A walk is
+            not a snapshot: a host whose heartbeat lands between page
+            requests moves ahead of the cursor and is missing from that
+            walk; the next walk lists it first. Omitted returns every host
+            in one response.
+        :param limit: Hosts per ``?status=online`` page, at most
+            ``ONLINE_HOSTS_PAGE_LIMIT`` (the default).
+        :param cursor: The previous ``?status=online`` page's
+            ``next_cursor``.
         :returns: ``{"hosts": [...]}`` with host details — ``host_id``,
             ``name``, ``owner``, ``status``, ``sandbox_provider``,
             ``configured_harnesses``, and ``gateway_inference`` (``None`` when
@@ -1054,14 +1090,31 @@ def create_hosts_router(
         # only when auth is disabled entirely — there the single-user
         # server's hosts are owned by the reserved "local" user.
         user_id = require_user(request, auth_provider)
-        if user_id is None:
-            hosts = await asyncio.to_thread(host_store.list_hosts, "local")
+        owner = "local" if user_id is None else user_id
+        next_cursor: tuple[int, str] | None = None
+        if status == "online":
+            after = _parse_online_hosts_cursor(cursor)
+            # The cutoff and the classification below share one clock, so
+            # every host the page returns reads "online".
+            now = now_epoch()
+            hosts, next_cursor = await asyncio.to_thread(
+                lambda: host_store.list_online_hosts_page(
+                    owner,
+                    online_since=now - HOST_LIVENESS_TTL_S,
+                    after=after,
+                    limit=limit or ONLINE_HOSTS_PAGE_LIMIT,
+                )
+            )
         else:
-            hosts = await asyncio.to_thread(host_store.list_hosts, user_id)
-
-        # One clock for the whole batch so every host is classified
-        # against a consistent "now" (host_is_live's documented idiom).
-        now = now_epoch()
+            if limit is not None or cursor is not None:
+                raise OmnigentError(
+                    "limit and cursor apply only with status=online",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            hosts = await asyncio.to_thread(host_store.list_hosts, owner)
+            # One clock for the whole batch so every host is classified
+            # against a consistent "now" (host_is_live's documented idiom).
+            now = now_epoch()
         harness_setup_enabled = harness_install_enabled(harness_install_gate)
         result: list[dict[str, Any]] = []
         for host in hosts:
@@ -1115,7 +1168,12 @@ def create_hosts_router(
                     conn is not None and CAP_HARNESS_LOGIN in conn.hello.capabilities
                 )
             result.append(item)
-        return {"hosts": result}
+        if status != "online":
+            return {"hosts": result}
+        return {
+            "hosts": result,
+            "next_cursor": None if next_cursor is None else f"{next_cursor[0]}:{next_cursor[1]}",
+        }
 
     @router.get("/hosts/{host_id}", responses={200: {"model": HostDiskStatusResponse}})
     async def get_host(

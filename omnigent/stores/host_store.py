@@ -158,6 +158,8 @@ class Host:
 
 ManagedSandboxScanCursor = tuple[str, int, str]
 ManagedSandboxScanRow = tuple[int, Host]
+# ``(updated_at, host_id)`` of the last host on an online-host page.
+OnlineHostsCursor = tuple[int, str]
 
 
 def host_is_live(host: Host, now: int | None = None) -> bool:
@@ -964,6 +966,62 @@ class HostStore:
                 .all()
             )
             return [_row_to_host(row) for row in rows]
+
+    def list_online_hosts_page(
+        self,
+        user_id: str,
+        *,
+        online_since: int,
+        after: OnlineHostsCursor | None,
+        limit: int,
+    ) -> tuple[list[Host], OnlineHostsCursor | None]:
+        """
+        Page through a user's live hosts, most recently seen first.
+
+        A live row has stored status ``"online"`` and ``updated_at`` at or
+        after *online_since*. The walk follows
+        ``ix_hosts_user_status_updated`` backwards, so a page reads
+        O(*limit*) rows however many offline or stale rows the user has.
+        Soft-deleted rows are always stored offline, so the
+        ``deleted_at`` guard rejects nothing on this range. A host whose
+        heartbeat lands mid-walk moves ahead of the cursor and is not
+        repeated; the next walk lists it first.
+
+        :param user_id: User ID to filter by, e.g. ``"alice@example.com"``.
+        :param online_since: Liveness cutoff in Unix epoch seconds, e.g.
+            ``now - HOST_LIVENESS_TTL_S``.
+        :param after: The previous page's continuation key, or ``None``
+            for the first page.
+        :param limit: Maximum hosts returned, e.g. ``100``.
+        :returns: The page's hosts and the key to pass as *after* for the
+            next page, or ``None`` when this page is the last.
+        """
+        if limit <= 0:
+            raise ValueError("limit must be positive")
+        order = (SqlHost.updated_at, SqlHost.host_id)
+        stmt = (
+            select(SqlHost)
+            .with_hint(SqlHost, "FORCE INDEX (ix_hosts_user_status_updated)", dialect_name="mysql")
+            .where(
+                SqlHost.workspace_id == current_workspace_id(),
+                SqlHost.user_id == user_id,
+                SqlHost.status == encode_host_status("online"),
+                SqlHost.updated_at >= online_since,
+                SqlHost.deleted_at.is_(None),
+            )
+            .order_by(SqlHost.updated_at.desc(), SqlHost.host_id.desc())
+            .limit(limit + 1)
+        )
+        if after is not None:
+            stmt = stmt.where(
+                keyset_after(self._engine.dialect.name, order, after, descending=True)
+            )
+        with self._session("list_online_hosts_page") as session:
+            rows = session.execute(stmt).scalars().all()
+            hosts = [_row_to_host(row) for row in rows[:limit]]
+        if len(rows) <= limit:
+            return hosts, None
+        return hosts, (hosts[-1].updated_at, hosts[-1].host_id)
 
     def list_current_managed_sandbox_hosts_page(
         self,

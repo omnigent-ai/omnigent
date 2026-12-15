@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import time
+import uuid
 from collections.abc import Callable
 from pathlib import Path
 
@@ -13,6 +14,7 @@ from asgiref.testing import ApplicationCommunicator
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy import event
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.host.frames import (
@@ -36,6 +38,7 @@ from omnigent.host.frames import (
 from omnigent.runner.chrome_browser_profile import ChromeBrowserProfileSetup
 from omnigent.server.auth import LEVEL_OWNER, RESERVED_USER_LOCAL
 from omnigent.server.host_registry import HostRegistry
+from omnigent.server.routes import hosts as hosts_routes
 from omnigent.server.routes._host_launch import HostLaunchTarget, resolve_host_launch
 from omnigent.server.routes.host_tunnel import create_host_tunnel_router
 from omnigent.server.routes.hosts import create_hosts_router
@@ -44,7 +47,7 @@ from omnigent.server.sharing_settings import SiblingSessionDestinations
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
-from omnigent.stores.host_store import HostStore
+from omnigent.stores.host_store import HOST_LIVENESS_TTL_S, HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.sandbox_profile_store import SandboxProfileStore
 from tests.budgets import budget
@@ -293,6 +296,119 @@ async def test_list_hosts_reports_sandbox_provider_for_managed_host(
     # host process dials the tunnel.
     assert hosts[0]["status"] == "offline"
     assert hosts[0]["sandbox_provider"] == "modal"
+
+
+async def test_list_hosts_status_online_pages_only_live_hosts(
+    host_api_app: tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore],
+) -> None:
+    """``?status=online`` pages the live hosts with a cursor; the default lists every host.
+
+    The stored offline row stands in for the long-dead hosts a heavy user
+    accumulates. Each page's entries match the default list's for the same host.
+    """
+    app, registry, host_store, _cs = host_api_app
+    _comm = await _connect_host(app, registry)
+    live_ids = {_HOST_ID}
+    for i in range(2):
+        host = host_store.upsert_on_connect(uuid.uuid4().hex, f"live-{i}", "local")
+        live_ids.add(host.host_id)
+    host_store.upsert_on_connect("2f0c1d9e8b7a46c5a3e1f0d9c8b7a6e5", "old-laptop", "local")
+    host_store.set_offline("2f0c1d9e8b7a46c5a3e1f0d9c8b7a6e5")
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        first = await client.get("/v1/hosts", params={"status": "online", "limit": 2})
+        assert first.status_code == 200, first.text
+        cursor = first.json()["next_cursor"]
+        assert cursor is not None
+        second = await client.get(
+            "/v1/hosts", params={"status": "online", "limit": 2, "cursor": cursor}
+        )
+        every = await client.get("/v1/hosts")
+
+    assert second.status_code == 200, second.text
+    assert len(first.json()["hosts"]) == 2
+    assert second.json()["next_cursor"] is None
+    walked = first.json()["hosts"] + second.json()["hosts"]
+    assert {h["host_id"] for h in walked} == live_ids
+    assert all(h["status"] == "online" for h in walked)
+    assert every.status_code == 200, every.text
+    # The default response keeps its shape: every host, no cursor.
+    assert set(every.json()) == {"hosts"}
+    assert {(h["host_id"], h["status"]) for h in every.json()["hosts"]} == {
+        *((host_id, "online") for host_id in live_ids),
+        ("2f0c1d9e8b7a46c5a3e1f0d9c8b7a6e5", "offline"),
+    }
+    by_id = {h["host_id"]: h for h in every.json()["hosts"]}
+    assert walked == [by_id[h["host_id"]] for h in walked]
+
+
+@pytest.mark.parametrize(
+    ("params", "status_code"),
+    [
+        ({"status": "online", "limit": 0}, 422),
+        ({"status": "online", "limit": 101}, 422),
+        ({"status": "online", "cursor": "not-a-cursor"}, 400),
+        ({"status": "online", "cursor": f"{2**31}:{'a' * 32}"}, 400),
+        ({"limit": 10}, 400),
+        ({"cursor": f"1:{'a' * 32}"}, 400),
+    ],
+)
+async def test_list_hosts_rejects_bad_paging_params(
+    host_api_app: tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore],
+    params: dict[str, str | int],
+    status_code: int,
+) -> None:
+    """Out-of-range limits, malformed cursors and paging without ``status=online`` are
+    rejected rather than ignored."""
+    app, _reg, _store, _cs = host_api_app
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.get("/v1/hosts", params=params)
+    assert resp.status_code == status_code, resp.text
+
+
+async def test_list_hosts_liveness_clock_when_ttl_expires_during_read(
+    host_api_app: tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A heartbeat that expires while the rows are read is classified per path.
+
+    The default list classifies against a clock read after the store call,
+    so it reports the host offline. ``?status=online`` filters and classifies
+    against its pre-read cutoff, so the host it returns reads online.
+    """
+    app, registry, host_store, _cs = host_api_app
+    _comm = await _connect_host(app, registry)
+    host = host_store.get_host(_HOST_ID)
+    assert host is not None
+    # The last second the heartbeat is still within the TTL.
+    clock = [host.updated_at + HOST_LIVENESS_TTL_S]
+    monkeypatch.setattr(hosts_routes, "now_epoch", lambda: clock[0])
+
+    armed = [False]
+
+    def tick_after_hosts_read(_conn: object, _cursor: object, statement: str, *_: object) -> None:
+        # The request's hosts SELECT finishes one second later, past the TTL.
+        if armed[0] and statement.lstrip().startswith("SELECT") and "FROM hosts" in statement:
+            armed[0] = False
+            clock[0] += 1
+
+    event.listen(host_store._engine, "after_cursor_execute", tick_after_hosts_read)
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            armed[0] = True
+            every = await client.get("/v1/hosts")
+            clock[0] = host.updated_at + HOST_LIVENESS_TTL_S
+            armed[0] = True
+            online = await client.get("/v1/hosts", params={"status": "online"})
+    finally:
+        event.remove(host_store._engine, "after_cursor_execute", tick_after_hosts_read)
+    assert armed == [False], "the hosts SELECT did not run"
+
+    assert every.status_code == 200, every.text
+    assert [(h["host_id"], h["status"]) for h in every.json()["hosts"]] == [(_HOST_ID, "offline")]
+    assert online.status_code == 200, online.text
+    assert [(h["host_id"], h["status"]) for h in online.json()["hosts"]] == [(_HOST_ID, "online")]
+    assert online.json()["next_cursor"] is None
 
 
 async def test_get_host_returns_details(
