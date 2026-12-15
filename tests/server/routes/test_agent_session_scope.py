@@ -395,6 +395,52 @@ async def test_with_factory_on_a_runner_token_call_without_a_source_header_is_sc
     assert own.status_code == 200, own.text
 
 
+async def test_with_factory_on_bulk_update_applies_the_single_patchs_scope_per_item(
+    multi_user_app: FastAPI, multi_user_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    """Each bulk item gets the agent's PATCH outcome: other-project and unfiled archives are
+    not found, its own project's session can't be moved, and its own archive commits."""
+    _set_factory(multi_user_app, True)
+    client = multi_user_client
+    alice = await _alice_with_two_projects(client, db_uri)
+    agent = alice["agent"]
+    other_project = await _project_id(client, "Elsewhere")
+    conversations = SqlAlchemyConversationStore(db_uri)
+    cases = [
+        (alice["other_session"], {"archived": True}),
+        (alice["other_child"], {"archived": True}),
+        (alice["unfiled"], {"archived": True}),
+        (alice["own_session"], {"project_id": other_project}),
+        (alice["own_session"], {"project_id": ""}),
+    ]
+    for session_id, fields in cases:
+        single = await client.patch(f"/v1/sessions/{session_id}", json=fields, headers=agent)
+        assert single.status_code in (403, 404), (fields, single.text)
+        bulk = await client.post(
+            "/v1/sessions/bulk-update",
+            json={"items": [{"session_id": session_id, **fields}]},
+            headers=agent,
+        )
+        assert bulk.status_code == 200, bulk.text
+        item = bulk.json()["results"][0]
+        assert (item["status"], item["error"]) == (single.status_code, single.json()["error"]), (
+            session_id,
+            fields,
+        )
+        row = conversations.get_conversation(session_id)
+        assert row is not None and row.archived is False
+    assert conversations.get_conversation(alice["own_session"]).project_id != other_project
+
+    own = await client.post(
+        "/v1/sessions/bulk-update",
+        json={"items": [{"session_id": alice["own_session"], "archived": True}]},
+        headers=agent,
+    )
+    assert own.status_code == 200, own.text
+    assert own.json()["results"][0]["status"] == 200, own.text
+    assert conversations.get_conversation(alice["own_session"]).archived is True
+
+
 async def test_with_factory_on_an_agent_is_refused_its_owners_unfiled_sessions(
     multi_user_app: FastAPI, multi_user_client: httpx.AsyncClient, db_uri: str
 ) -> None:

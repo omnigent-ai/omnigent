@@ -55,6 +55,10 @@ class AgentSource:
     unresolved: bool = False
 
 
+# PATCH fields that move or rebind a session; an agent may only confirm its capped runner.
+_PLACEMENT_PATCH_FIELDS = frozenset({"project_id", "nest_source_id", "runner_id"})
+
+
 def agent_scope_enabled(connection: HTTPConnection) -> bool:
     """Whether this call needs agent scope, without querying session storage."""
     return is_agent_connection(connection) and factory_may_be_enabled(
@@ -464,6 +468,22 @@ class AgentSessionScope:
             raise OmnigentError("Agents cannot move or rebind sessions", code=ErrorCode.FORBIDDEN)
         connection.scope["agent_runner_confirmation"] = (session_id, target.runner_id)
 
+    def require_patch(
+        self, connection: HTTPConnection, session_id: str, body: dict[str, Any]
+    ) -> None:
+        """Apply ``PATCH /sessions/{id}``'s scope to an id a request body names.
+
+        For ``POST /sessions/bulk-update``, whose ids are not in its path: the same
+        placement check and ``change`` check that :meth:`dependency` runs for the PATCH.
+        """
+        if not agent_scope_enabled(connection):
+            return
+        if self._auth_provider is not None and self._owner(connection) is None:
+            return  # Preserve the route's authentication response before scope lookup.
+        if _PLACEMENT_PATCH_FIELDS.intersection(body):
+            self._require_patch_scope(connection, session_id, body)
+        self.require(connection, session_id, "change")
+
     def dependency(self) -> Callable[[HTTPConnection], Awaitable[None]]:
         async def refuse_other_project_session(connection: HTTPConnection) -> None:
             if not agent_scope_enabled(connection):
@@ -486,11 +506,7 @@ class AgentSessionScope:
                     body = await connection.json()
                 except ValueError:
                     return  # Leave malformed bodies to the route's request validation.
-                if isinstance(body, dict) and {
-                    "project_id",
-                    "nest_source_id",
-                    "runner_id",
-                }.intersection(body):
+                if isinstance(body, dict) and _PLACEMENT_PATCH_FIELDS.intersection(body):
                     await asyncio.to_thread(
                         self._require_patch_scope, connection, session_id, body
                     )

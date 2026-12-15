@@ -1026,6 +1026,24 @@ def _wrong_replica_error_body(request: Request, exc: WrongReplicaError) -> dict[
     }
 
 
+def omnigent_error_body(request: Request, exc: OmnigentError) -> dict[str, Any]:
+    """The ``error`` object a response carries for *exc*, as the app's handler renders it.
+
+    :param request: The request that failed; a wrong-replica error compares its slice key.
+    :param exc: The application error.
+    :returns: ``code`` and ``message``, the wrong-replica routing fields when they apply,
+        and ``details`` when the error has any.
+    """
+    error: dict[str, Any] = (
+        _wrong_replica_error_body(request, exc)
+        if isinstance(exc, WrongReplicaError)
+        else {"code": exc.code, "message": exc.message}
+    )
+    if getattr(exc, "details", None):
+        error["details"] = exc.details
+    return error
+
+
 # polly's and debby's multi-file bundles are packaged under
 # omnigent.resources.examples (see pyproject package-data), so they resolve
 # in both a repo checkout and an installed wheel. The presence check in each
@@ -4242,13 +4260,7 @@ def create_app(
                     error_phase=exc.phase.value,
                 ),
             )
-        error: dict[str, Any] = (
-            _wrong_replica_error_body(request, exc)
-            if isinstance(exc, WrongReplicaError)
-            else {"code": exc.code, "message": exc.message}
-        )
-        if getattr(exc, "details", None):
-            error["details"] = exc.details
+        error = omnigent_error_body(request, exc)
         # A rate limit says when to retry, as the server's own 429s do. It relays a
         # limit that work for this request hit, not a server budget, so it names no
         # ``error.limit``.

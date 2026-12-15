@@ -15,7 +15,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from collections import deque
-from collections.abc import Iterable
+from collections.abc import Awaitable, Callable, Iterable
+
+from omnigent.inner._subprocess_lifecycle import await_joined
 
 _queues: dict[str, deque[asyncio.Future[None]]] = {}
 
@@ -69,3 +71,20 @@ def enqueue_session_writes(session_ids: Iterable[str]) -> SessionWriteTicket:
             waiter.set_result(None)
         waiters.append((key, waiter))
     return SessionWriteTicket(waiters)
+
+
+async def run_in_session_write_order[T](
+    session_ids: Iterable[str], write: Callable[[], Awaitable[T]]
+) -> T:
+    """Run *write* holding a place in every named session's queue, taken on arrival.
+
+    The place is taken before this coroutine first suspends, so awaiting it directly keeps
+    arrival order. A caller cancelled mid-write still waits for the write, including any
+    worker thread it started, to finish before the place passes to the next arrival.
+    """
+    ticket = enqueue_session_writes(session_ids)
+    try:
+        await ticket.wait()
+        return await await_joined(write())
+    finally:
+        ticket.release()

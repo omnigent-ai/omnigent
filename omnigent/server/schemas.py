@@ -2926,7 +2926,9 @@ class BulkUpdateSessionResult(BaseModel):
     :param session_id: The item's session id, as sent.
     :param status: 200 on success. On failure, the status the single PATCH would return
         for this session: 400, 403, 404 or 409, or another status for another error.
-    :param error: ``{"code", "message"}`` on failure, absent on success.
+    :param error: On failure, the ``error`` object the single PATCH would return: ``code``
+        and ``message``, plus ``slice_key_header`` and ``slice_key`` for ``wrong_replica``
+        and ``details`` when present. Absent on success.
     :param updated_at: Committed ``updated_at`` on success.
     :param archived: Committed archived state on success.
     :param project_id: Committed project id on success.
@@ -2934,7 +2936,7 @@ class BulkUpdateSessionResult(BaseModel):
 
     session_id: str
     status: int
-    error: dict[str, str] | None = None
+    error: dict[str, Any] | None = None
     updated_at: int | None = None
     archived: bool | None = None
     project_id: str | None = None

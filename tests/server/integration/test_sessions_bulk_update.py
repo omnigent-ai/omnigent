@@ -19,9 +19,9 @@ import pytest
 from fastapi import FastAPI
 
 from omnigent.runtime.agent_cache import AgentCache
+from omnigent.server import session_write_order
 from omnigent.server.app import create_app
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
-from omnigent.server.routes.sessions import routes_core
 from omnigent.server.scheduled import session_triggers
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
@@ -77,7 +77,7 @@ def events(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str]]:
 @pytest.fixture()
 def arrivals(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
     """Record the session ids of every write ticket, in arrival order."""
-    real = routes_core.enqueue_session_writes
+    real = session_write_order.enqueue_session_writes
     seen: list[list[str]] = []
 
     def record(session_ids: Any) -> Any:
@@ -85,7 +85,7 @@ def arrivals(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
         seen.append(ids)
         return real(ids)
 
-    monkeypatch.setattr(routes_core, "enqueue_session_writes", record)
+    monkeypatch.setattr(session_write_order, "enqueue_session_writes", record)
     return seen
 
 
@@ -264,6 +264,10 @@ async def test_revoked_grant_is_denied_on_the_next_bulk_request(
     )
     assert grant.status_code == 200, grant.text
     # Read access alone still cannot archive; the revoke below removes it entirely.
+    read_only = await _bulk(
+        auth_client, [{"session_id": session_id, "archived": True}], user="editor-user"
+    )
+    assert read_only.json()["results"][0]["status"] == 403, read_only.text
     revoke = await _revoke_permission(
         auth_client, session_id, revoker=OWNER, target_user="editor-user"
     )
@@ -353,9 +357,7 @@ async def test_duplicate_session_is_a_whole_request_400(
     assert (await _get(auth_client, s1, user=OWNER))["archived"] is False
 
 
-async def test_mixed_200_403_404_in_one_request(
-    auth_client: httpx.AsyncClient, db_uri: str
-) -> None:
+async def test_mixed_200_403_404_in_one_request(auth_client: httpx.AsyncClient) -> None:
     """One request carries an owned success, an editor's 403, a stranger's 404 and a missing id."""
     owned = (await _create_session_as(auth_client, "", "user-b"))["id"]
     shared = (await _create_session_as(auth_client, "", OWNER))["id"]
@@ -380,11 +382,49 @@ async def test_mixed_200_403_404_in_one_request(
     assert (await _get(auth_client, shared, user=OWNER))["archived"] is False
 
 
+async def test_malformed_and_provisional_ids_are_item_404s_beside_a_committed_archive(
+    auth_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Ids no row can match fail on their own items as the single PATCH does; the valid
+    archive commits and is read back label-free, alone."""
+    valid = (await _create_session_as(auth_client, "", OWNER))["id"]
+    bad_ids = ["temp:0123456789abcdef0123456789abcdef", "not-a-session-id"]
+    singles = [
+        await auth_client.patch(
+            f"/v1/sessions/{bad}", json={"archived": True}, headers={"X-Forwarded-Email": OWNER}
+        )
+        for bad in bad_ids
+    ]
+    reads: list[tuple[list[str], tuple[str, ...] | None]] = []
+    real_read = SqlAlchemyConversationStore.get_conversations
+
+    def spy(self: Any, ids: list[str], *, label_keys: tuple[str, ...] | None = None) -> Any:
+        reads.append((list(ids), label_keys))
+        return real_read(self, ids, label_keys=label_keys)
+
+    monkeypatch.setattr(SqlAlchemyConversationStore, "get_conversations", spy)
+
+    resp = await _bulk(
+        auth_client,
+        [{"session_id": sid, "archived": True} for sid in [valid, *bad_ids]],
+        user=OWNER,
+    )
+
+    assert resp.status_code == 200, resp.text
+    first, *failed = resp.json()["results"]
+    assert first["status"] == 200 and first["archived"] is True, first
+    for item, single in zip(failed, singles, strict=True):
+        assert item["status"] == single.status_code == 404, (item, single.text)
+        assert item["error"]["code"] == single.json()["error"]["code"]
+    assert (await _get(auth_client, valid, user=OWNER))["archived"] is True
+    assert ([valid], ()) in reads, reads
+
+
 # ── Events ───────────────────────────────────────────────────
 
 
 async def test_bulk_archive_emits_the_same_events_as_a_single_patch(
-    auth_client: httpx.AsyncClient, db_uri: str, events: list[tuple[str, str]]
+    auth_client: httpx.AsyncClient, events: list[tuple[str, str]]
 ) -> None:
     """A bulk archive of one session reports the same per-session events as a single PATCH."""
     single_id = (await _create_session_as(auth_client, "", OWNER))["id"]

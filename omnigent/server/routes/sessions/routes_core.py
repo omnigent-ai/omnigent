@@ -29,6 +29,7 @@ from fastapi import (
 )
 from fastapi.responses import Response
 from pydantic import ValidationError
+from sqlalchemy.exc import StatementError
 from starlette.datastructures import UploadFile as StarletteUploadFile
 from starlette.requests import HTTPConnection
 from starlette.websockets import WebSocketState
@@ -36,6 +37,7 @@ from starlette.websockets import WebSocketState
 from omnigent.codex_approval_modes import (
     CODEX_NATIVE_PERMISSION_VALUES,
 )
+from omnigent.db.db_models import InvalidUuidError
 from omnigent.db.utils import (
     generate_agent_id,
     generate_conversation_id,
@@ -324,7 +326,7 @@ from omnigent.server.session_orchestration import (
 )
 from omnigent.server.session_provenance import with_execution_source
 from omnigent.server.session_sharing import drop_disallowed_continuation_grants
-from omnigent.server.session_write_order import enqueue_session_writes
+from omnigent.server.session_write_order import run_in_session_write_order
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.comment_store import CommentStore
@@ -4642,39 +4644,60 @@ def register_core_routes(
         """
         # Only the fields the bulk route writes need ordering against bulk writes. Any other
         # PATCH skips the queue, so a runner's silent write-back can't wait behind it.
-        # Take the place before any await, so a later bulk write can't commit first.
-        ordered = body.model_fields_set & _BULK_ORDERED_FIELDS
-        ticket = (
-            enqueue_session_writes([normalize_uuid(session_id) or session_id]) if ordered else None
-        )
-        try:
-            if ticket is not None:
-                await ticket.wait()
-            # A live effort/model change must read the settings its predecessor confirmed
-            # or restored; otherwise a refusal can restore a value Codex never applied.
-            if not body.silent and {"reasoning_effort", "model_override"} & body.model_fields_set:
-                live_change = _live_settings_change(session_id)
-                async with live_change.lock:
-                    return await _update_session(
-                        request, session_id, body, include_usage, live_change
-                    )
-            return await _update_session(request, session_id, body, include_usage)
-        finally:
-            if ticket is not None:
-                ticket.release()
+        # The place is taken before any await, so a later bulk write can't commit first.
+        if body.model_fields_set & _BULK_ORDERED_FIELDS:
+            return await run_in_session_write_order(
+                [normalize_uuid(session_id) or session_id],
+                lambda: _update_session_live(request, session_id, body, include_usage),
+            )
+        return await _update_session_live(request, session_id, body, include_usage)
+
+    async def _update_session_live(
+        request: Request,
+        session_id: str,
+        body: UpdateSessionRequest,
+        include_usage: bool,
+    ) -> SessionResponse:
+        """Apply the PATCH, behind the session's live settings lock for a live change."""
+        # A live effort/model change must read the settings its predecessor confirmed
+        # or restored; otherwise a refusal can restore a value Codex never applied.
+        if not body.silent and {"reasoning_effort", "model_override"} & body.model_fields_set:
+            live_change = _live_settings_change(session_id)
+            async with live_change.lock:
+                return await _update_session(request, session_id, body, include_usage, live_change)
+        return await _update_session(request, session_id, body, include_usage)
 
     async def _bulk_update_session_one(
         request: Request, item: BulkUpdateSessionItem
     ) -> dict[str, Any]:
         """Run one bulk item through the single PATCH's write path and report its outcome."""
+        from omnigent.server.app import omnigent_error_body
+
         fields = {key: getattr(item, key) for key in item.model_fields_set if key != "session_id"}
         try:
+            # The agent scope the single PATCH's route dependency applies to its path id.
+            if agent_scope_enabled(request):
+                await asyncio.to_thread(
+                    request.app.state.agent_session_scope.require_patch,
+                    request,
+                    item.session_id,
+                    fields,
+                )
             await _write_session_update(request, item.session_id, UpdateSessionRequest(**fields))
         except OmnigentError as exc:
             return {
                 "session_id": item.session_id,
                 "status": exc.http_status,
-                "error": {"code": exc.code, "message": str(exc)},
+                "error": omnigent_error_body(request, exc),
+            }
+        except StatementError as exc:
+            if not isinstance(exc.orig, InvalidUuidError):
+                raise
+            # A malformed id addresses no row: the app's 404 for the single PATCH.
+            return {
+                "session_id": item.session_id,
+                "status": 404,
+                "error": {"code": ErrorCode.NOT_FOUND, "message": "Not found."},
             }
         except Exception:
             _logger.exception("Bulk session update failed for %s", item.session_id)
@@ -4696,19 +4719,15 @@ def register_core_routes(
     ) -> dict[str, list[dict[str, Any]]]:
         """Apply the same session PATCH to up to 100 sessions in one request.
 
-        Each item runs through the single PATCH's decide-and-write path, so access
-        decisions, guards, writes, deferred stops and events match a single PATCH on that
-        session. Items are processed in request order, each committing on its own. An
-        item's failure is reported on that item and does not stop the others.
-
-        Partial success is possible. Each item commits on its own, so a request can
-        succeed on some items and fail on others, and each failure is reported on its
-        item. There is no transaction across items. Ordering holds only in-process: the
-        request takes each session's place in the write queue, and replicas are last-commit-wins.
+        Each item runs through the single PATCH's scope checks and decide-and-write path,
+        so its outcome matches a single PATCH on that session. Items apply independently,
+        in request order, and a failed item can be retried on its own; a request is never
+        replayed whole, since its other items already committed.
 
         :returns: One result per item, in request order. A success carries the committed
             row's ``updated_at``, ``archived`` and ``project_id``. A failure carries the
-            status and error the single PATCH would have returned.
+            status and ``error`` object the single PATCH would have returned, including a
+            ``wrong_replica`` error's slice key.
         :raises OmnigentError: 400 for the whole request if it has more than
             :data:`BULK_UPDATE_SESSIONS_MAX_ITEMS` items or repeats a session id.
         """
@@ -4722,22 +4741,24 @@ def register_core_routes(
             raise OmnigentError(
                 "bulk-update lists a session more than once", code=ErrorCode.INVALID_INPUT
             )
-        ticket = enqueue_session_writes(keys)
-        try:
-            await ticket.wait()
-            results = []
-            for item in body.items:
-                results.append(await _bulk_update_session_one(request, item))
-            committed = await asyncio.to_thread(
-                conversation_store.get_conversations,
-                [normalize_uuid(item.session_id) or item.session_id for item in body.items],
+
+        async def write_all() -> tuple[list[dict[str, Any]], dict[str, Conversation]]:
+            results = [await _bulk_update_session_one(request, item) for item in body.items]
+            # Only written rows, which have valid ids, and no labels: the response needs
+            # three scalar columns.
+            written = [
+                key for key, result in zip(keys, results, strict=True) if result["status"] == 200
+            ]
+            rows = await asyncio.to_thread(
+                conversation_store.get_conversations, written, label_keys=()
             )
-        finally:
-            ticket.release()
-        for item, result in zip(body.items, results, strict=True):
+            return results, rows
+
+        results, committed = await run_in_session_write_order(keys, write_all)
+        for key, result in zip(keys, results, strict=True):
             if result["status"] != 200:
                 continue
-            row = committed.get(normalize_uuid(item.session_id) or item.session_id)
+            row = committed.get(key)
             if row is None:
                 result.update(
                     status=404, error={"code": ErrorCode.NOT_FOUND, "message": "Session not found"}

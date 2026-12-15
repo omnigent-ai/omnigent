@@ -1139,16 +1139,14 @@
           "error": {
             "anyOf": [
               {
-                "additionalProperties": {
-                  "type": "string"
-                },
+                "additionalProperties": true,
                 "type": "object"
               },
               {
                 "type": "null"
               }
             ],
-            "description": "`{\"code\", \"message\"}` on failure, absent on success.",
+            "description": "On failure, the `error` object the single PATCH would return: `code` and `message`, plus `slice_key_header` and `slice_key` for `wrong_replica` and `details` when present. Absent on success.",
             "title": "Error"
           },
           "project_id": {
@@ -24684,7 +24682,7 @@
     },
     "/v1/sessions/bulk-update": {
       "post": {
-        "description": "Apply the same session PATCH to up to 100 sessions in one request.\n\nEach item runs through the single PATCH's decide-and-write path, so access\ndecisions, guards, writes, deferred stops and events match a single PATCH on that\nsession. Items are processed in request order, each committing on its own. An\nitem's failure is reported on that item and does not stop the others.\n\nPartial success is possible. Each item commits on its own, so a request can\nsucceed on some items and fail on others, and each failure is reported on its\nitem. There is no transaction across items. Ordering holds only in-process: the\nrequest takes each session's place in the write queue, and replicas are last-commit-wins.\n\n**Returns:** One result per item, in request order. A success carries the committed row's `updated_at`, `archived` and `project_id`. A failure carries the status and error the single PATCH would have returned.\n\n**Raises**\n\n- `OmnigentError` \u2014 400 for the whole request if it has more than `BULK_UPDATE_SESSIONS_MAX_ITEMS` items or repeats a session id.",
+        "description": "Apply the same session PATCH to up to 100 sessions in one request.\n\nEach item runs through the single PATCH's scope checks and decide-and-write path,\nso its outcome matches a single PATCH on that session. Items apply independently,\nin request order, and a failed item can be retried on its own; a request is never\nreplayed whole, since its other items already committed.\n\n**Returns:** One result per item, in request order. A success carries the committed row's `updated_at`, `archived` and `project_id`. A failure carries the status and `error` object the single PATCH would have returned, including a `wrong_replica` error's slice key.\n\n**Raises**\n\n- `OmnigentError` \u2014 400 for the whole request if it has more than `BULK_UPDATE_SESSIONS_MAX_ITEMS` items or repeats a session id.",
         "operationId": "bulk_update_sessions_v1_sessions_bulk_update_post",
         "requestBody": {
           "content": {

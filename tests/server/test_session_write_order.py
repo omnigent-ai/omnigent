@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 
 import pytest
 
 from omnigent.server import session_write_order
-from omnigent.server.session_write_order import enqueue_session_writes
+from omnigent.server.session_write_order import (
+    enqueue_session_writes,
+    run_in_session_write_order,
+)
 
 pytestmark = pytest.mark.asyncio
 
@@ -89,4 +93,36 @@ async def test_release_hands_the_queue_to_the_next_arrival() -> None:
     holder.release()
     await asyncio.wait_for(follower, timeout=5)
     assert order == ["follower"]
+    assert session_write_order._queues == {}
+
+
+async def test_a_cancelled_writer_keeps_its_place_until_its_thread_write_finishes() -> None:
+    """Cancelling a caller mid-write must not let the next arrival start before the write ends."""
+    in_write = threading.Event()
+    finish_write = threading.Event()
+    order: list[str] = []
+
+    def thread_write() -> None:
+        in_write.set()
+        finish_write.wait(timeout=10)
+        order.append("first write done")
+
+    async def first_write() -> None:
+        await asyncio.to_thread(thread_write)
+
+    async def second_write() -> None:
+        order.append("second write started")
+
+    first = asyncio.create_task(run_in_session_write_order(["s1"], first_write))
+    await asyncio.to_thread(in_write.wait, 5)
+    first.cancel()
+    second = asyncio.create_task(run_in_session_write_order(["s1"], second_write))
+    await _settle()
+    assert order == [], "the next arrival started while the cancelled caller's write still ran"
+    assert not first.done(), "a cancelled caller must wait for its in-flight write"
+    finish_write.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(first, timeout=5)
+    await asyncio.wait_for(second, timeout=5)
+    assert order == ["first write done", "second write started"]
     assert session_write_order._queues == {}

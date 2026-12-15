@@ -1,16 +1,16 @@
 """E2E budget: archiving many sessions costs the server no more than the bulk route allows.
 
-The web archives a batch of sessions through the public API. When the server has
-``POST /v1/sessions/bulk-update`` it sends the batch in chunks of up to 100 items, one
-request per chunk. When the server answers 404 or 405 to that route (an older server), the
-web falls back to one ``PATCH /v1/sessions/{id}`` per session.
+This measures the server's cost per archived session for a batch archive through the
+public API. When the server has ``POST /v1/sessions/bulk-update``, the batch goes in chunks
+of up to 100 items, one request per chunk. When the server answers 404 or 405 to that route
+(an older server), each session gets its own ``PATCH /v1/sessions/{id}``.
 
 This test starts a real server, creates ``N_SESSIONS`` Claude Code sessions as the owner,
-and archives them all the way the web would. Every request is traced in its own trace, so
-the SQL statements and connection checkouts of each archive are counted from the server's
-own OpenTelemetry spans. Then it asserts one fixed per-session budget and checks that every
-session ends archived, that a fresh GET agrees, and (on the bulk route) that each item's
-``updated_at`` equals the GET's.
+and archives them all through whichever path the server offers. Every request is traced
+in its own trace, so the SQL statements and connection checkouts of each archive are
+counted from the server's own OpenTelemetry spans. Then it asserts one fixed per-session
+budget and checks that every session ends archived, that a fresh GET agrees, and (on the
+bulk route) that each item's ``updated_at`` equals the GET's.
 
 The budget is the same for both paths and is not per-branch: on a server without the bulk
 route the fallback's per-session cost must exceed it, and on a server with the route the
@@ -93,8 +93,10 @@ def _probe_bulk_route(client: httpx.Client) -> int:
 
 def _archive_bulk(
     collector: OtlpTraceCollector, client: httpx.Client, session_ids: list[str]
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Archive through the bulk route; return the spans and each session's result."""
     spans: list[dict[str, Any]] = []
+    results_by_id: dict[str, dict[str, Any]] = {}
     for chunk in _chunks(session_ids, CHUNK):
         body = {"items": [{"session_id": sid, "archived": True} for sid in chunk]}
         response, chunk_spans = collector.traced_request(
@@ -104,8 +106,9 @@ def _archive_bulk(
         results = response.json()["results"]
         assert [r["session_id"] for r in results] == chunk, "results must follow request order"
         assert all(r["status"] == 200 for r in results), results
+        results_by_id.update((r["session_id"], r) for r in results)
         spans += chunk_spans
-    return spans
+    return spans, results_by_id
 
 
 def _archive_one_by_one(
@@ -153,19 +156,25 @@ def test_archiving_many_sessions_fits_the_per_session_sql_budget(
         probe_status = _probe_bulk_route(client)
         absent = probe_status in (404, 405)
         cpu_before = server.cpu_times()
+        bulk_results: dict[str, dict[str, Any]] = {}
         if absent:
             spans = _archive_one_by_one(collector, client, session_ids)
             route = "per-session PATCH"
         else:
-            spans = _archive_bulk(collector, client, session_ids)
+            spans, bulk_results = _archive_bulk(collector, client, session_ids)
             route = "bulk-update"
         cpu_after = server.cpu_times()
 
-        # Every session ends archived, and a fresh GET agrees.
+        # Every session ends archived, and a fresh GET agrees, including each bulk
+        # result's updated_at.
         for session_id in session_ids:
             snap = client.get(f"/v1/sessions/{session_id}", headers=OWNER)
             assert snap.status_code == 200, snap.text
             assert snap.json()["archived"] is True, f"{session_id} did not end archived"
+            if bulk_results:
+                assert bulk_results[session_id]["updated_at"] == snap.json()["updated_at"], (
+                    f"{session_id}: bulk result {bulk_results[session_id]} vs GET {snap.json()}"
+                )
 
         statements, checkouts = _db_spans(spans)
         per_statements = statements / N_SESSIONS
