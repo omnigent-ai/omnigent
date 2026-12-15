@@ -9713,6 +9713,7 @@ def test_item_data_seam_subclass_encodes_and_decodes(db_uri: str) -> None:
     # Reads reverse the transform and recover the entity.
     [item] = store.list_items(conv.id).data
     assert item.data.content[0]["text"] == "secret-payload"
+    assert store.get_item(conv.id, item.id) == item
 
 
 def test_item_search_text_seam_redirects_persisted_value(db_uri: str) -> None:
@@ -10478,6 +10479,61 @@ def test_get_item_returns_the_persisted_item_or_none(
     assert conversation_store.transcript_boundary_after_item(conv.id, stable) == boundary
     assert conversation_store.transcript_boundary_after_item(other.id, stable) is None
     assert conversation_store.transcript_boundary_after_item(conv.id, "ef" * 16) is None
+
+
+@pytest.mark.parametrize("store_fixture", ["conversation_store", "split_db_conversation_store"])
+@pytest.mark.parametrize("response_id", ["response", PENDING_INPUT_RESPONSE_ID])
+def test_get_item_reads_only_the_item_projection(
+    request: pytest.FixtureRequest, store_fixture: str, response_id: str
+) -> None:
+    from omnigent.db.db_models import SqlConversationItem, workspace_scope
+
+    store: SqlAlchemyConversationStore = request.getfixturevalue(store_fixture)
+    with workspace_scope(73):
+        conv = store.create_conversation()
+        [persisted] = store.append(
+            conv.id,
+            [
+                NewConversationItem(
+                    type="message",
+                    response_id=response_id,
+                    status="in_progress",
+                    created_by="reader@example.test",
+                    data=MessageData(
+                        role="user",
+                        content=[{"type": "input_text", "text": "large prompt " * 8192}],
+                    ),
+                )
+            ],
+        )
+        projections: list[tuple[str, ...]] = []
+        loaded: list[str] = []
+
+        def record_projection(_conn, cursor, statement, *_args) -> None:
+            if statement.startswith("SELECT") and cursor.description is not None:
+                projections.append(tuple(column[0] for column in cursor.description))
+
+        def record_item_load(row: SqlConversationItem, _context: object) -> None:
+            loaded.append(row.id)
+
+        event.listen(store._conv_engine, "after_cursor_execute", record_projection)
+        event.listen(SqlConversationItem, "load", record_item_load)
+        try:
+            with recorded_statements(engines=[store._engine, store._conv_engine]) as statements:
+                found = store.get_item(conv.id, persisted.id)
+        finally:
+            event.remove(store._conv_engine, "after_cursor_execute", record_projection)
+            event.remove(SqlConversationItem, "load", record_item_load)
+
+        assert found == persisted
+        reads = [statement for statement in statements if statement.startswith("SELECT")]
+        assert len(reads) == 1, statements
+        assert projections == [
+            ("id", "response_id", "created_at", "status", "position", "type", "data", "created_by")
+        ]
+        assert loaded == []
+    with workspace_scope(74):
+        assert store.get_item(conv.id, persisted.id) is None
 
 
 def test_append_without_stable_id_still_duplicates(

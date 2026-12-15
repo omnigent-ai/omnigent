@@ -894,7 +894,7 @@ _SELECT_BULK_LABELS = select(
 _SELECT_BULK_LABELS_WITH_KEYS = _SELECT_BULK_LABELS.where(
     _CONVERSATION_LABELS.c.key.in_(bindparam("keys", expanding=True))
 )
-_SELECT_ITEM_ROWS = select(
+_SELECT_ITEM_PROJECTION = select(
     _CONVERSATION_ITEMS.c.id,
     _CONVERSATION_ITEMS.c.response_id,
     _CONVERSATION_ITEMS.c.created_at,
@@ -906,7 +906,10 @@ _SELECT_ITEM_ROWS = select(
 ).where(
     _CONVERSATION_ITEMS.c.workspace_id == bindparam("workspace_id"),
     _CONVERSATION_ITEMS.c.conversation_id == bindparam("conversation_id"),
-    _CONVERSATION_ITEMS.c.response_id != PENDING_INPUT_RESPONSE_ID,
+)
+_SELECT_ITEM_ROW = _SELECT_ITEM_PROJECTION.where(_CONVERSATION_ITEMS.c.id == bindparam("item_id"))
+_SELECT_ITEM_ROWS = _SELECT_ITEM_PROJECTION.where(
+    _CONVERSATION_ITEMS.c.response_id != PENDING_INPUT_RESPONSE_ID
 )
 
 
@@ -4411,12 +4414,13 @@ class SqlAlchemyConversationStore(ConversationStore):
         """
         with self._conv_session("get_item") as session:
             row = session.execute(
-                select(SqlConversationItem).where(
-                    SqlConversationItem.workspace_id == current_workspace_id(),
-                    SqlConversationItem.conversation_id == conversation_id,
-                    SqlConversationItem.id == item_id,
-                )
-            ).scalar_one_or_none()
+                _SELECT_ITEM_ROW,
+                {
+                    "workspace_id": current_workspace_id(),
+                    "conversation_id": conversation_id,
+                    "item_id": item_id,
+                },
+            ).one_or_none()
             if row is None:
                 return None
             [data] = self._decode_item_data_batch([row.data])
