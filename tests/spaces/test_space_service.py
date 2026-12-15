@@ -4998,8 +4998,7 @@ def test_a_discarded_draft_is_gone_and_its_description_goes_with_it(spaces: Fixt
     with pytest.raises(NotFound):
         service.get(app["id"])
     # The viewer's private folder for it, description included, goes with it.
-    own = spaces.store._user_dir(person(1)) / "spaces" / app["id"]
-    assert not own.exists() or not [path for path in own.rglob("*") if path.is_file()]
+    assert not spaces.stored_user_folder(person(1), app)
 
 
 def test_a_failed_draft_write_leaves_neither_space_nor_folder_behind(
@@ -5021,8 +5020,8 @@ def test_a_failed_draft_write_leaves_neither_space_nor_folder_behind(
     with pytest.raises(RuntimeError):
         service.create("Reading list", "Lost before it was written")
     assert service.list_owned() == {"items": [], "next_cursor": None}
-    user_dir = spaces.store._user_dir(person(1))
-    assert not [path for path in user_dir.rglob("*") if path.is_file()]
+    left_behind = spaces.user_tree(person(1))
+    assert not left_behind, left_behind
 
 
 def test_only_the_request_that_creates_an_action_reports_it(

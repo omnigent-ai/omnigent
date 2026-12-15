@@ -17,6 +17,7 @@ def test_input_attributes_reject_content_and_malformed_identifiers() -> None:
     assert input_attributes(
         {
             "input_stable_id": "a" * 32,
+            "persisted_item_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "pending_id": "pending_" + "b" * 32,
             "delivery_attempt_id": "private prompt",
             "input_enqueued_at_ms": True,
@@ -24,7 +25,11 @@ def test_input_attributes_reject_content_and_malformed_identifiers() -> None:
             "created_by": "person@example.com",
             "response_id": "untrusted response",
         }
-    ) == {"input_stable_id": "a" * 32, "pending_id": "pending_" + "b" * 32}
+    ) == {
+        "input_stable_id": "a" * 32,
+        "pending_id": "pending_" + "b" * 32,
+        "persisted_item_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    }
     assert input_attributes({"input_stable_id": {"text": "private prompt"}}) == {}
 
 

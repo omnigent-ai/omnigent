@@ -134,7 +134,12 @@ def _opens_settings(request: Request, user_id: str | None) -> bool:
 
 def shared_project_response(project: Project, level: int) -> dict[str, Any]:
     """A project shared with the caller, without its owner's session defaults."""
-    return {**_to_response(project, config={}), "shared": True, "permission_level": level}
+    return {
+        **_to_response(project, config={}),
+        "shared": True,
+        "permission_level": level,
+        "owner_id": project.user_id,
+    }
 
 
 async def _shared_projects(

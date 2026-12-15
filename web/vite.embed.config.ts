@@ -57,6 +57,9 @@ const APP_HIGHLIGHTS = new Set([
   "::highlight(md-preview-search)",
   "::highlight(md-preview-search-current)",
   "::highlight(diff-review-find-current)",
+  "::highlight(md-preview-comment)",
+  "::highlight(md-preview-comment-active)",
+  "::highlight(md-preview-comment-pending)",
 ]);
 
 function prefixSelector(selector: string): string {
@@ -403,6 +406,10 @@ export default defineConfig({
         // FINAL content-hashing downstream. The Monaco worker + wasm assets are
         // emitted under `assets/` and re-emitted by rspack.
         entryFileNames: "omnigent-embed.js",
+        // Vite's library default with mangling off: the host bundler minifies the final
+        // output, and short mangled names can collide with name-matching host transforms
+        // (FormatJS message extraction treats any `$t(...)` call as a message descriptor).
+        minify: { compress: true, mangle: false, codegen: false },
         chunkFileNames: "chunks/[name]-[hash].js",
         assetFileNames: (assetInfo) => {
           const name = assetInfo.names?.[0] ?? "";

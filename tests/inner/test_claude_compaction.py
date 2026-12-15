@@ -337,3 +337,86 @@ async def test_transport_answers_mcp_forms_without_blocking_other_control_frames
                 ]
     finally:
         await transport.close()
+
+
+@pytest.mark.parametrize("finish", ["answer", "cancel", "close"])
+async def test_duplicate_inflight_elicitation_keeps_original_request(monkeypatch, finish) -> None:
+    from claude_agent_sdk import ClaudeAgentOptions
+    from claude_agent_sdk._internal.transport.subprocess_cli import SubprocessCLITransport
+
+    from omnigent.inner.claude_compaction import compaction_transport
+
+    started = {key: asyncio.Event() for key in ("a", "b")}
+    released = {key: asyncio.Event() for key in ("a", "b")}
+    finished = {key: asyncio.Event() for key in ("a", "b")}
+    calls: list[str] = []
+    replies: list[dict] = []
+    written = asyncio.Event()
+
+    async def answer(request):
+        key = request["message"]
+        calls.append(key)
+        started[key].set()
+        try:
+            await released[key].wait()
+            return {"action": "accept", "content": {"answer": key}}
+        finally:
+            finished[key].set()
+
+    async def frames(self):
+        def request(key):
+            return {
+                "type": "control_request",
+                "request_id": key,
+                "request": {"subtype": "elicitation", "message": key},
+            }
+
+        yield request("a")
+        await started["a"].wait()
+        yield request("a")
+        await asyncio.sleep(0)
+        yield request("b")
+        await started["b"].wait()
+        if finish == "answer":
+            released["a"].set()
+            await written.wait()
+        elif finish == "cancel":
+            yield {"type": "control_cancel_request", "request_id": "a"}
+            await finished["a"].wait()
+        yield {"type": "control_cancel_request", "request_id": "b"}
+        await finished["b"].wait()
+
+    async def write(self, data):
+        replies.append(json.loads(data))
+        written.set()
+
+    monkeypatch.setattr(SubprocessCLITransport, "read_messages", frames)
+    monkeypatch.setattr(SubprocessCLITransport, "write", write)
+    monkeypatch.setattr(SubprocessCLITransport, "close", AsyncMock())
+    transport = compaction_transport(
+        ClaudeAgentOptions(), ClaudeCompactionTranscript(), elicitation_handler=answer
+    )
+    try:
+        async with asyncio.timeout(2):
+            assert [frame async for frame in transport.read_messages()] == []
+            await transport.close()
+            assert calls == ["a", "b"]
+            assert all(event.is_set() for event in finished.values())
+            assert replies == (
+                [
+                    {
+                        "type": "control_response",
+                        "response": {
+                            "subtype": "success",
+                            "request_id": "a",
+                            "response": {"action": "accept", "content": {"answer": "a"}},
+                        },
+                    }
+                ]
+                if finish == "answer"
+                else []
+            )
+    finally:
+        for event in released.values():
+            event.set()
+        await transport.close()

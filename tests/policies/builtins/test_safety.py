@@ -818,6 +818,18 @@ def test_reminder_approval_quotes_every_line_of_the_message() -> None:
     assert closing == "Approve?"
 
 
+def test_reminder_approval_shows_the_normalized_title() -> None:
+    """The approver sees the headline the reminder will carry, not the raw argument."""
+    result = _reminder_review(
+        {"message": "Check CI.", "title": "  Check   CI\non PR #12 ", "delay_seconds": 1800}
+    )
+    assert result["result"] == "ASK"
+    assert "Title: Check CI on PR #12\n" in result["reason"]
+    # No title, no line: the reason stays exactly as before.
+    plain = _reminder_review({"message": "Check CI.", "delay_seconds": 1800})
+    assert "Title:" not in plain["reason"]
+
+
 def test_reminder_approval_shows_the_resolved_time_whatever_the_raw_text() -> None:
     """Padding or a long fraction can't push the time or its offset out of view."""
     local, shown = _nine_am_pacific_two_days_out()
