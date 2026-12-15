@@ -68,7 +68,8 @@ class SlidingWindowRateLimiter:
 
     Memory is bounded by :data:`RATE_LIMITER_MAX_KEYS`: keys are dropped
     when they age out (on touch) and, when the cap is reached, a full sweep
-    reclaims every aged-out key before admitting a new one.
+    reclaims every aged-out key before admitting a new one. Sweeps are
+    skipped until a retained key could have expired.
     """
 
     def __init__(self, max_events: int, window_seconds: int, max_keys: int) -> None:
@@ -83,12 +84,23 @@ class SlidingWindowRateLimiter:
         self._window = window_seconds
         self._max_keys = max_keys
         self._hits: dict[str, list[float]] = {}
+        self._next_sweep_cutoff = float("-inf")
 
     def _sweep(self, cutoff: float) -> None:
         """Drop every key whose hits have all aged out."""
-        dead = [k for k, ts in self._hits.items() if not any(t > cutoff for t in ts)]
-        for k in dead:
-            self._hits.pop(k, None)
+        if cutoff < self._next_sweep_cutoff:
+            return
+        dead = []
+        next_sweep_cutoff = float("inf")
+        for key, timestamps in self._hits.items():
+            newest = max((t for t in timestamps if t > cutoff), default=None)
+            if newest is None:
+                dead.append(key)
+            else:
+                next_sweep_cutoff = min(next_sweep_cutoff, newest)
+        for key in dead:
+            self._hits.pop(key, None)
+        self._next_sweep_cutoff = next_sweep_cutoff
 
     def allow(self, key: str, now: float) -> bool:
         """Record a hit for *key* and report whether it is under the limit.
@@ -113,6 +125,8 @@ class SlidingWindowRateLimiter:
         # Opportunistically bound memory: drop keys that fully aged out.
         if not hits:
             self._hits.pop(key, None)
+            # A new or refilled key can predate the watermark after a clock rollback.
+            self._next_sweep_cutoff = float("-inf")
         if len(hits) >= self._max:
             self._hits[key] = hits
             return False
