@@ -4773,6 +4773,49 @@ async def test_auto_pause_leaves_an_automation_changed_while_its_run_dispatched(
 
 
 @pytest.mark.asyncio
+async def test_a_cancelled_fire_waits_for_its_auto_pause_write() -> None:
+    """The pause write never lands after the fire ends and its startup is recovered."""
+    entered = threading.Event()
+    release = threading.Event()
+
+    class _SlowPauseStore(FakeScheduledTaskStore):
+        def update(self, scheduled_task_id: str, **kwargs: Any) -> ScheduledTask | None:
+            if kwargs.get("state") == "paused":
+                entered.set()
+                assert release.wait(10)
+            return super().update(scheduled_task_id, **kwargs)
+
+    conv_store = _ExistingConversationStore(_continued_session())
+    store = _SlowPauseStore(rows={"task_1": _continuing_task()})
+    _seed_runs(store, *_NINE_FAILED)
+
+    async def _launch(conv: Any, task: Any) -> None:
+        raise fire_mod._SessionUnreachableError("no runner can be reached or woken")
+
+    deps = _deps(
+        store,
+        conversation_store=conv_store,
+        host_registry=FakeHostRegistry(online=set()),
+        app_state=_scheduler_state("serving_capacity", False),
+    )
+    await build_on_fire(deps, launch_dispatch=_launch)(0, "task_1")
+    try:
+        assert await asyncio.to_thread(entered.wait, 10)
+        fires = [fire for fire in fire_mod._PENDING_FIRES if not fire.done()]
+        assert len(fires) == 1
+        fires[0].cancel()
+        done, _ = await asyncio.wait(fires, timeout=0.2)
+        assert not done, "the cancelled fire ended while its pause write was still running"
+    finally:
+        release.set()
+    await asyncio.wait(fires, timeout=10)
+    assert fires[0].done()
+    assert [update for update in store.updates if update.get("state") == "paused"] == [
+        {"id": "task_1", "state": "paused"}
+    ]
+
+
+@pytest.mark.asyncio
 async def test_auto_pause_keeps_firing_when_the_run_history_cannot_be_read() -> None:
     class _BrokenRunsStore(FakeScheduledTaskStore):
         def list_runs(self, scheduled_task_id: str, **_: Any) -> Any:

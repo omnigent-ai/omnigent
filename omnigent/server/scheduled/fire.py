@@ -1811,10 +1811,21 @@ async def _pause_for_unreachable_session(deps: FireDeps, task: ScheduledTask) ->
                 "The automation changed after this run was claimed", code=ErrorCode.CONFLICT
             )
 
-    try:
-        paused = await asyncio.to_thread(
+    pause = asyncio.ensure_future(
+        asyncio.to_thread(
             deps.scheduled_task_store.update, task.id, state="paused", guard=unchanged
         )
+    )
+    try:
+        try:
+            paused = await asyncio.shield(pause)
+        except asyncio.CancelledError:
+            # A cancelled fire waits for the write, so it never lands after the
+            # run's startup lease is recovered.
+            await asyncio.wait([pause])
+            if not pause.cancelled() and pause.exception() is not None:
+                _logger.warning("scheduled fire: could not pause task %s", task.id)
+            raise
     except Exception as exc:
         if isinstance(exc, OmnigentError) and exc.code == ErrorCode.CONFLICT:
             _logger.info("scheduled fire: did not pause task %s: %s", task.id, exc)
