@@ -1407,6 +1407,28 @@ async def test_elicitation_page_returns_resolved_json(
     assert "message" not in data
 
 
+async def test_elicitation_page_reports_the_first_verdict(
+    client: httpx.AsyncClient,
+) -> None:
+    """
+    A resolved prompt reports the verdict that won, so a client whose own
+    reply was lost can't mistake a decline from elsewhere for its approve.
+    """
+    agent = await create_test_agent(client, "test-elicit-page-verdict")
+    session_id = await _create_session(client, agent["id"])
+    hook_task, elicitation_id = await _park_permission_hook(client, session_id)
+    url = f"/v1/sessions/{session_id}/elicitations/{elicitation_id}"
+
+    for action in ("decline", "accept"):
+        verdict = await client.post(f"{url}/resolve", json={"action": action})
+        assert verdict.status_code == 202, verdict.text
+    resp = await hook_task
+    assert resp.json()["hookSpecificOutput"]["decision"]["behavior"] == "deny"
+
+    data = (await client.get(url)).json()
+    assert (data["status"], data.get("action")) == ("resolved", "decline")
+
+
 async def test_elicitation_page_unknown_session_returns_404(
     client: httpx.AsyncClient,
 ) -> None:

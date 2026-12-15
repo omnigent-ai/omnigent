@@ -825,6 +825,27 @@ def test_native_resolution_evidence_is_bounded_and_eviction_is_unknown(
     assert pending_elicitations.native_resolution_for("session", "new") == "confirmed"
 
 
+def test_resolved_action_keeps_the_first_verdict_until_a_repark() -> None:
+    """A late duplicate verdict can't overwrite the one the awaiter took."""
+
+    def resolved(**fields: str) -> dict[str, Any]:
+        return {"type": "response.elicitation_resolved", "elicitation_id": "e1", **fields}
+
+    pending_elicitations.record_publish("session", _elicit_event("e1"))
+    assert pending_elicitations.resolved_action_for("session", "e1") is None
+    pending_elicitations.record_publish("session", resolved())
+    pending_elicitations.record_publish("session", resolved(action="decline"))
+    pending_elicitations.record_publish("session", resolved(action="accept"))
+    assert pending_elicitations.resolved_action_for("session", "e1") == "decline"
+    assert pending_elicitations.resolved_action_for("other", "e1") is None
+
+    pending_elicitations.record_publish("session", _elicit_event("e1"))
+    assert pending_elicitations.resolved_action_for("session", "e1") is None
+    pending_elicitations.record_publish("session", resolved(reason="unanswered"))
+    pending_elicitations.record_publish("session", resolved(action="accept"))
+    assert pending_elicitations.resolved_action_for("session", "e1") == "unanswered"
+
+
 def test_revision_changes_on_park_and_resolve_even_when_count_reads_the_same() -> None:
     """
     A prompt answered and re-asked with no read in between keeps the count at 1,

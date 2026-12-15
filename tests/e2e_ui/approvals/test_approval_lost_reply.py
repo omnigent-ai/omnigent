@@ -6,6 +6,9 @@ once it gives up. For an approval that means the server applied the verdict and 
 agent went ahead, yet the card offered "Not sent" and Retry. Here a TCP proxy in front
 of the server forwards every resolve request and drops the connection when its reply
 starts, so the verdict lands and no reply ever reaches the page.
+
+The opposite case must not read as approved either: another client declines first and
+the page's approval is lost before it reaches the server, so the card offers Retry.
 """
 
 from __future__ import annotations
@@ -14,7 +17,7 @@ import asyncio
 import re
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 
 import httpx
 import pytest
@@ -33,9 +36,14 @@ class _LosesResolveReplies:
     kept-alive connections as they would with the server. Each
     ``POST /v1/sessions/{id}/elicitations/{eid}/resolve`` still reaches the server; its
     connection is closed when the reply starts, before any of it reaches the browser.
+
+    With ``drop_unforwarded`` set, a resolve never reaches the server: the proxy runs
+    ``before_dropping`` once (another client answering first), then closes the connection.
     """
 
     def __init__(self, upstream: str) -> None:
+        self.drop_unforwarded = False
+        self.before_dropping: Callable[[], None] | None = None
         port = httpx.URL(upstream).port
         assert port is not None
         self._upstream_port = port
@@ -75,6 +83,12 @@ class _LosesResolveReplies:
                 while data := await client_in.read(65536):
                     if _RESOLVE_REQUEST.match(data):
                         self.resolve_requests += 1
+                        if self.drop_unforwarded:
+                            callback, self.before_dropping = self.before_dropping, None
+                            if callback is not None:
+                                await asyncio.to_thread(callback)
+                            client_out.transport.abort()
+                            return
                         losing = True
                     server_out.write(data)
                     await server_out.drain()
@@ -194,3 +208,82 @@ def test_approval_whose_replies_are_lost_shows_as_approved(
             )
         asking.join(timeout=30)
     assert not failures, "approval with lost replies:\n" + "\n".join(failures)
+
+
+def test_approval_lost_after_a_decline_elsewhere_offers_retry(
+    page: Page, seeded_session: tuple[str, str], lossy_proxy: _LosesResolveReplies
+) -> None:
+    """Another client declined first and the page's approval was lost: no "Approved"."""
+    base_url, session_id = seeded_session
+    page.goto(f"{lossy_proxy.url}/c/{session_id}")
+    expect(page.get_by_label("Message the agent")).to_be_visible(timeout=_TIMEOUT_MS)
+
+    hook: dict = {}
+
+    def ask() -> None:
+        try:
+            hook["response"] = httpx.post(
+                f"{base_url}/v1/sessions/{session_id}/hooks/permission-request",
+                json={"tool_name": "Bash", "tool_input": {"command": "rm -rf /tmp/old-build"}},
+                timeout=120.0,
+            )
+        except Exception as exc:  # reported below
+            hook["error"] = exc
+
+    asking = threading.Thread(target=ask, daemon=True)
+    asking.start()
+    card = page.get_by_test_id("approval-card").first
+    expect(card).to_have_attribute("data-state", "pending", timeout=_TIMEOUT_MS)
+    eid = _pending_elicitations(base_url, session_id)[0]["elicitation_id"]
+
+    def decline_elsewhere() -> None:
+        httpx.post(
+            f"{base_url}/v1/sessions/{session_id}/elicitations/{eid}/resolve",
+            json={"action": "decline"},
+            timeout=10.0,
+        ).raise_for_status()
+
+    lossy_proxy.drop_unforwarded = True
+    lossy_proxy.before_dropping = decline_elsewhere
+
+    failures: list[str] = []
+    try:
+        with page.expect_event(
+            "requestfailed",
+            lambda r: r.method == "POST" and r.url.endswith("/resolve"),
+            timeout=_TIMEOUT_MS,
+        ):
+            card.get_by_role("button", name="Approve", exact=True).click()
+
+        # Give the card time to settle after the page gave up on the approval.
+        page.wait_for_timeout(_SETTLE_S * 1000)
+        state, text = card.get_attribute("data-state"), card.inner_text()
+        if "Approved" in text.splitlines():
+            failures.append(f"the card doesn't read Approved: state {state!r}, text {text!r}")
+        if not page.get_by_test_id("approval-send-failure").count():
+            failures.append(f"the card offers Retry: state {state!r}, text {text!r}")
+
+        asking.join(timeout=30)
+        if asking.is_alive():
+            failures.append("the agent got the decline: it is still blocked")
+        elif "error" in hook:
+            failures.append(f"the agent's permission request failed: {hook['error']!r}")
+        else:
+            decision = hook["response"].json()["hookSpecificOutput"]["decision"]
+            if decision.get("behavior") != "deny":
+                failures.append(f"the agent was told no: got {decision!r}")
+        if lossy_proxy.resolve_requests < 1 or lossy_proxy.before_dropping is not None:
+            failures.append(
+                "the page's approval was dropped after the decline: "
+                f"{lossy_proxy.resolve_requests} dropped"
+            )
+    finally:
+        for event in _pending_elicitations(base_url, session_id):
+            httpx.post(
+                f"{base_url}/v1/sessions/{session_id}/elicitations/"
+                f"{event['elicitation_id']}/resolve",
+                json={"action": "decline"},
+                timeout=10.0,
+            )
+        asking.join(timeout=30)
+    assert not failures, "approval lost after a decline elsewhere:\n" + "\n".join(failures)

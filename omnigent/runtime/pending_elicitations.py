@@ -69,6 +69,13 @@ _roots: WorkspaceScopedCache[str, str] = WorkspaceScopedCache()
 _native_resolutions: WorkspaceScopedCache[tuple[str, str], Literal["unanswered", "confirmed"]] = (
     WorkspaceScopedCache(lambda: LRUCache(maxsize=4096))
 )
+# The first verdict (or ``"unanswered"``) each recently resolved prompt carried,
+# so a client whose resolve reply was lost can tell its own verdict landed from
+# one answered elsewhere. First wins: a late duplicate POST re-publishes its own
+# action, but the parked awaiter already took the first. Bounded like above.
+_resolved_actions: WorkspaceScopedCache[tuple[str, str], str] = WorkspaceScopedCache(
+    lambda: LRUCache(maxsize=4096)
+)
 # Per-session pending revision: a value that changes on every park and every
 # resolve, including a resolve followed by a re-park inside one stream tick,
 # where the count alone reads the same. Clients key their snapshot on it.
@@ -184,6 +191,7 @@ def record_publish(conversation_id: str, event: dict[str, Any]) -> None:
             ids = _pending.setdefault(conversation_id, {})
             ids[elicitation_id] = event
             _native_resolutions.pop((conversation_id, elicitation_id), None)
+            _resolved_actions.pop((conversation_id, elicitation_id), None)
             revision = _bump_revision_locked(conversation_id)
             count = len(ids)
         _notify_count_hook(conversation_id, count, revision)
@@ -203,6 +211,9 @@ def record_publish(conversation_id: str, event: dict[str, Any]) -> None:
                 _native_resolutions[key] = (
                     "unanswered" if event.get("reason") == "unanswered" else "confirmed"
                 )
+            outcome = event.get("action") or event.get("reason")
+            if isinstance(outcome, str) and key not in _resolved_actions:
+                _resolved_actions[key] = outcome
         resolve(conversation_id, elicitation_id)
         _notify_observer(conversation_id, event)
 
@@ -527,6 +538,20 @@ def native_resolution_for(
         return _native_resolutions.get((conversation_id, elicitation_id))
 
 
+def resolved_action_for(conversation_id: str, elicitation_id: str) -> str | None:
+    """
+    Return the first verdict a recently resolved prompt carried.
+
+    :param conversation_id: Session the prompt was published on.
+    :param elicitation_id: The prompt's correlation id.
+    :returns: ``"accept"``/``"decline"``/``"cancel"``, ``"unanswered"`` when
+        it expired unanswered, or ``None`` when unknown (no verdict carried,
+        evicted, or resolved on another replica).
+    """
+    with _lock:
+        return _resolved_actions.get((conversation_id, elicitation_id))
+
+
 def reset_for_tests() -> None:
     """
     Clear the entire index. For test isolation only.
@@ -542,5 +567,6 @@ def reset_for_tests() -> None:
         _pending.clear()
         _roots.clear()
         _native_resolutions.clear()
+        _resolved_actions.clear()
         _revisions.clear()
     _observer = None

@@ -5004,7 +5004,7 @@ describe("chatStore — submitApproval", () => {
     useChatStore.setState({ conversationId: "conv_abc", blocks: [elicitationBlock("elic_lost")] });
     fetchMock
       .mockImplementationOnce(() => Promise.reject(new TypeError("Failed to fetch")))
-      .mockImplementationOnce(() => mockResponse({ status: "resolved" }));
+      .mockImplementationOnce(() => mockResponse({ status: "resolved", action: "accept" }));
 
     await useChatStore.getState().submitApproval("elic_lost", "accept");
 
@@ -5015,6 +5015,21 @@ describe("chatStore — submitApproval", () => {
       status: "responded",
       response: { action: "accept" },
       sendFailure: null,
+    });
+  });
+
+  it.each([
+    ["with another verdict", { status: "resolved", action: "decline" }],
+    ["with no verdict known", { status: "resolved" }],
+  ])("offers Retry when a lost reply's prompt was resolved %s", async (_label, body) => {
+    useChatStore.setState({ conversationId: "conv_abc", blocks: [elicitationBlock("elic_lost")] });
+    fetchMock
+      .mockImplementationOnce(() => Promise.reject(new TypeError("Failed to fetch")))
+      .mockImplementationOnce(() => mockResponse(body));
+    await useChatStore.getState().submitApproval("elic_lost", "accept");
+    expect(useChatStore.getState().blocks[0]).toMatchObject({
+      status: "pending",
+      sendFailure: { reason: "offline", action: "accept" },
     });
   });
 

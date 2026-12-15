@@ -90,7 +90,7 @@ import {
   bindOnlyOnlineRunner,
   createSession,
   getSessionSlim,
-  isElicitationResolved,
+  getElicitationResolvedAction,
   getSessionUsage,
   fetchSessionItemsPage,
   HOST_OFFLINE_CODE,
@@ -4698,11 +4698,13 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         });
       } catch (error) {
         // A network error can mean the server applied the verdict and only its
-        // reply was lost. One read of the prompt tells: a resolved one stays answered.
+        // reply was lost. One read of the prompt tells: it stays answered only
+        // when the server resolved it with this same verdict.
         if (
           originalBlock?.nativeDelivery ||
           approvalSendFailureReason(error) !== "offline" ||
-          !(await isElicitationResolved(targetSessionId, elicitationId).catch(() => false))
+          (await getElicitationResolvedAction(targetSessionId, elicitationId).catch(() => null)) !==
+            action
         ) {
           throw error;
         }

@@ -172,6 +172,9 @@ def register_elicitations_routes(
             ``phase``, ``policy_name``, ``content_preview``. Native requests
             may include ``resolution`` (``"unanswered"`` or ``"confirmed"``)
             after clearing; absence alone does not prove native confirmation.
+            A recently resolved prompt includes ``action``, the first verdict
+            it received (``"accept"``/``"decline"``/``"cancel"``), when this
+            process saw it; absence means unknown, not unanswered.
         :raises OmnigentError: 404 if the session does not exist.
         """
         user_id = _get_user_id(request, auth_provider)
@@ -186,7 +189,12 @@ def register_elicitations_routes(
         found = pending_elicitations.lookup(elicitation_id, conversation_id=session_id)
         if found is None:
             resolution = pending_elicitations.native_resolution_for(session_id, elicitation_id)
-            return {"status": "resolved", **({"resolution": resolution} if resolution else {})}
+            action = pending_elicitations.resolved_action_for(session_id, elicitation_id)
+            return {
+                "status": "resolved",
+                **({"resolution": resolution} if resolution else {}),
+                **({"action": action} if action in ("accept", "decline", "cancel") else {}),
+            }
 
         _conv_id, event = found
         params_value = event.get("params")
