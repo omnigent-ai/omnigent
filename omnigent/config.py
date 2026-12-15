@@ -255,8 +255,9 @@ def load_effective_config(
     """Merge global and project config, preserving user-owned launch settings.
 
     Project values take precedence except for server selection, the default
-    agent, provider and auth settings, and harness executables and arguments. When supplied, *workspace* selects the project
-    config directory instead of the process cwd.
+    agent, provider and auth settings, and harness executables and arguments.
+    When supplied, *workspace* selects the project config directory instead of
+    the process cwd.
     """
     local_path = Path(workspace) / _LOCAL_CONFIG_RELPATH if workspace is not None else None
     return resolve_effective_config(
