@@ -7371,11 +7371,13 @@ class _SPAStaticFiles(StaticFiles):
         self._index_html: bytes | None = None
         self._index_html_gzip: bytes | None = None
         self._index_etag: str | None = None
-        # Gzipped file bodies keyed by served file path, tagged with the
+        # Gzipped file bodies keyed by physical file (st_dev, st_ino), so
+        # path spellings that resolve to one file (e.g. case variants on a
+        # case-insensitive filesystem) share an entry, tagged with the
         # (mtime_ns, size) they were compressed from so an edited file is
         # recompressed. Bounded by the files in the build directory.
-        self._gzip_cache: dict[str, tuple[int, int, bytes]] = {}
-        self._gzip_inflight: dict[tuple[str, int, int], asyncio.Future[bytes]] = {}
+        self._gzip_cache: dict[tuple[int, int], tuple[int, int, bytes]] = {}
+        self._gzip_inflight: dict[tuple[int, int, int, int], asyncio.Future[bytes]] = {}
         index_file = Path(self.directory) / "index.html"  # type: ignore[arg-type]
         if index_file.is_file():
             html = _rewrite_web_ui_index(index_file.read_text(encoding="utf-8"), base_path)
@@ -7428,9 +7430,7 @@ class _SPAStaticFiles(StaticFiles):
             or _has_range(scope)
         ):
             return response
-        body = await self._gzip_file(
-            str(response.path), stat_result.st_mtime_ns, stat_result.st_size
-        )
+        body = await self._gzip_file(str(response.path), stat_result)
         gzipped = Response(body, status_code=200)
         headers = MutableHeaders(
             raw=[(k, v) for k, v in response.raw_headers if k != b"content-length"]
@@ -7440,7 +7440,7 @@ class _SPAStaticFiles(StaticFiles):
         gzipped.raw_headers = headers.raw
         return gzipped
 
-    async def _gzip_file(self, path: str, mtime_ns: int, size: int) -> bytes:
+    async def _gzip_file(self, path: str, stat_result: os.stat_result) -> bytes:
         """
         Return ``path``'s gzip bytes, compressing it in a worker thread once.
 
@@ -7448,16 +7448,18 @@ class _SPAStaticFiles(StaticFiles):
         of each compressing it.
 
         :param path: Absolute path of the file being served.
-        :param mtime_ns: The file's modification time, from its ``stat``.
-        :param size: The file's size in bytes, from its ``stat``.
+        :param stat_result: The file's ``stat``, which identifies the file
+            and its version.
         :returns: The gzip-encoded file contents.
         """
-        cached = self._gzip_cache.get(path)
+        file_id = (stat_result.st_dev, stat_result.st_ino)
+        mtime_ns, size = stat_result.st_mtime_ns, stat_result.st_size
+        cached = self._gzip_cache.get(file_id)
         if cached is not None and cached[:2] == (mtime_ns, size):
             return cached[2]
         # Keyed by version too, so a request never awaits bytes compressed
         # from a different version of the file than the one it stat'ed.
-        key = (path, mtime_ns, size)
+        key = (*file_id, mtime_ns, size)
         task = self._gzip_inflight.get(key)
         if task is None:
             # A task of its own, so a cancelled request doesn't cancel the
@@ -7467,8 +7469,12 @@ class _SPAStaticFiles(StaticFiles):
 
             def _finish(done: asyncio.Future[bytes]) -> None:
                 self._gzip_inflight.pop(key, None)
-                if not done.cancelled() and done.exception() is None:
-                    self._gzip_cache[path] = (mtime_ns, size, done.result())
+                if done.cancelled() or done.exception() is not None:
+                    return
+                # Don't let an older version that finished late replace a newer one.
+                current = self._gzip_cache.get(file_id)
+                if current is None or current[0] <= mtime_ns:
+                    self._gzip_cache[file_id] = (mtime_ns, size, done.result())
 
             task.add_done_callback(_finish)
         return await asyncio.shield(task)

@@ -210,11 +210,11 @@ async def test_web_ui_assets_gzip_once_off_the_event_loop(
     entered: list[int] = []
     gzip_file = app_module._SPAStaticFiles._gzip_file
 
-    async def counting_gzip_file(self: object, path: str, mtime_ns: int, size: int) -> bytes:
+    async def counting_gzip_file(self: object, path: str, stat_result: os.stat_result) -> bytes:
         # The in-flight lookup runs before the first await, so a request
         # counted here has already joined or started a compression.
-        entered.append(mtime_ns)
-        return await gzip_file(self, path, mtime_ns, size)  # type: ignore[arg-type]
+        entered.append(stat_result.st_mtime_ns)
+        return await gzip_file(self, path, stat_result)  # type: ignore[arg-type]
 
     async def until(condition: Callable[[], bool]) -> None:
         for _ in range(3000):
@@ -256,6 +256,10 @@ async def test_web_ui_assets_gzip_once_off_the_event_loop(
         first, second = await asyncio.gather(first_task, second_task)
         assert len(compressions) == 1, compressions
         again = await client.get("/assets/chunk-AbCd1234.js", headers=gzip_headers)
+        # Another path to the same physical file reuses its compression.
+        os.link(asset, assets_dir / "chunk-alias.js")
+        alias = await client.get("/assets/chunk-alias.js", headers=gzip_headers)
+        assert len(compressions) == 1, compressions
         head = await client.head("/assets/chunk-AbCd1234.js", headers=gzip_headers)
         identity = await client.get(
             "/assets/chunk-AbCd1234.js", headers={"Accept-Encoding": "identity"}
@@ -277,7 +281,7 @@ async def test_web_ui_assets_gzip_once_off_the_event_loop(
         newer_task = asyncio.create_task(
             client.get("/assets/chunk-AbCd1234.js", headers=gzip_headers)
         )
-        await until(lambda: len(entered) == 5)
+        await until(lambda: len(entered) == 6)
         release.set()
         edited, newer = await asyncio.gather(edited_task, newer_task)
         newer_identity = await client.get(
@@ -287,7 +291,7 @@ async def test_web_ui_assets_gzip_once_off_the_event_loop(
     loop_thread = threading.get_ident()
     assert len(compressions) == 3, compressions
     assert all(thread != loop_thread for _path, thread in compressions)
-    for response in (first, second, again):
+    for response in (first, second, again, alias):
         assert response.status_code == 200
         assert response.headers["content-encoding"] == "gzip"
         assert response.headers["vary"] == "Accept-Encoding"
