@@ -6324,6 +6324,17 @@ def _publish_sandbox_status(*args: Any, **kwargs: Any) -> None:
     return _facade._publish_sandbox_status(*args, **kwargs)
 
 
+_SANDBOX_LAUNCH_LOG_REASON_MAX_CHARS = 200
+
+
+def _one_line_bounded(text: str, max_chars: int) -> str:
+    """Collapse launcher text to one printable line with a bounded prefix."""
+    line = " ".join("".join(ch if ch.isprintable() else " " for ch in text).split())
+    if len(line) > max_chars:
+        line = line[: max_chars - 1] + "…"
+    return line
+
+
 def _publish_sandbox_status_impl(
     session_id: str,
     stage: str,
@@ -6387,6 +6398,12 @@ def _publish_sandbox_status_impl(
             stage=(previous.stage if previous else "unknown") if stage == "failed" else stage,
             # Every stage row names the sandbox, even when the launch's host never connects.
             provider=status.provider,
+            # Launcher text can name the owner, so the log keeps only a bounded prefix.
+            error=(
+                _one_line_bounded(error, _SANDBOX_LAUNCH_LOG_REASON_MAX_CHARS)
+                if stage == "failed" and error
+                else None
+            ),
         ),
     )
     # "ready" evicts launch state; failures stay cached (like ManagedLaunchTracker)
