@@ -17,6 +17,7 @@
 import { useCallback, useEffect, useMemo, useRef } from "react";
 import {
   type DefaultOptions,
+  type QueryStatus,
   type QueryClient,
   type UseQueryResult,
   useQueries,
@@ -480,7 +481,7 @@ async function listViaWorkspaceApi(
 }
 
 /** The most entries the filesystem endpoint returns in one page. */
-const LISTING_PAGE_SIZE = 1000;
+export const LISTING_PAGE_SIZE = 1000;
 /** Where a folder listing stops, so a runaway folder can't stall the tree. */
 export const LISTING_ENTRY_LIMIT = 50_000;
 
@@ -729,10 +730,10 @@ export function useWorkspaceAllFiles(
         : undefined,
     staleTime: 30_000,
     refetchInterval: autoRefresh
-      ? (query) =>
-          query.state.data?.available === false
-            ? false
-            : filesTreePollInterval(query.state.data?.data, query.state.status === "error")
+      ? (query) => {
+          if (query.state.data?.available === false) return false;
+          return filesTreePollInterval(query.state.data?.data, query.state.status === "error");
+        }
       : false,
   });
 }
@@ -1625,7 +1626,7 @@ export function useWorkspaceDirectories(
       retry,
       enabled,
       refetchInterval: autoRefresh
-        ? (query: { state: { data?: WorkspaceFile[]; status: string } }) =>
+        ? (query: { state: { data?: WorkspaceFile[]; status: QueryStatus } }) =>
             filesTreePollInterval(query.state.data, query.state.status === "error")
         : false,
     })),

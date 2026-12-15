@@ -579,8 +579,22 @@ describe("FilesPanel auto-refresh", () => {
     return { root: rootOptions?.autoRefresh, folders: folderAutoRefresh };
   }
 
-  it("refreshes the tree's root and expanded folders while on screen with the flag on", () => {
+  it("refreshes the tree while on screen with the flag on, pausing during a tree search", () => {
+    vi.useFakeTimers();
     renderWithFlag({});
+    expect(lastAutoRefresh()).toEqual({ root: true, folders: true });
+
+    const search = screen.getByRole("searchbox", { name: "Search all files" });
+    fireEvent.change(search, { target: { value: "App" } });
+    act(() => {
+      vi.advanceTimersByTime(300);
+    });
+    expect(lastAutoRefresh()).toEqual({ root: false, folders: false });
+
+    fireEvent.change(search, { target: { value: "" } });
+    act(() => {
+      vi.advanceTimersByTime(300);
+    });
     expect(lastAutoRefresh()).toEqual({ root: true, folders: true });
   });
 
