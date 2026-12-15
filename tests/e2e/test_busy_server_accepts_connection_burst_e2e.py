@@ -9,7 +9,10 @@ request takes milliseconds once accepted and timer lag stays low.
 The server is the real ``omnigent server`` with ``serving_capacity`` on (the
 fix's ``accept_drain`` follows it; main has no such feature and serves the
 same). Two client processes keep it busy with keep-alive clients polling
-``GET /v1/sessions``, the web UI sidebar's read. Then the test opens a burst of
+``GET /v1/sessions``, the web UI sidebar's read. ``serving_capacity`` would
+also let identical in-flight polls share one read; these clients stand in for
+many different users, whose polls are never shared, so the test turns that
+sharing off (``OMNIGENT_POLL_SINGLE_FLIGHT=0``, on both sides). Then the test opens a burst of
 fresh connections at once, sends ``GET /health`` on each and times connect to
 first response byte. Every one must answer within the bound, and every load
 client must keep completing requests while the burst is measured, so the pass
@@ -134,9 +137,8 @@ def _responses(loader: subprocess.Popen[str]) -> int:
 
 
 def test_busy_server_accepts_a_connection_burst_promptly(tmp_path: Path) -> None:
-    with isolated_local_server(
-        tmp_path, env={"OMNIGENT_FEATURES": "serving_capacity"}
-    ) as base_url:
+    env = {"OMNIGENT_FEATURES": "serving_capacity", "OMNIGENT_POLL_SINGLE_FLIGHT": "0"}
+    with isolated_local_server(tmp_path, env=env) as base_url:
         url = urlsplit(base_url)
         host, port = url.hostname or "127.0.0.1", url.port or 80
         with httpx.Client(base_url=base_url, trust_env=False, timeout=30) as api:
