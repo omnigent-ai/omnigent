@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import builtins
 import io
 import os
 from pathlib import Path
@@ -18,8 +19,9 @@ def record_file_access(
     relative: bool = False,
 ) -> tuple[list[str], list[str]]:
     """From here on, the files opened and the directories scanned under *root*: what reached
-    the filesystem there. *binary_reads_only* counts only binary reads, as a store reads its
-    files; *relative* reports each path relative to *root*. The caller keeps its own faults and
+    the filesystem there, through ``open``, ``io.open`` (which ``Path.open`` calls) or
+    ``os.scandir``. *binary_reads_only* counts only binary reads, as a store reads its files;
+    *relative* reports each path relative to *root*. The caller keeps its own faults and
     assertions; *monkeypatch* undoes the recording."""
     opened: list[str] = []
     scanned: list[str] = []
@@ -40,5 +42,6 @@ def record_file_access(
         return real_scandir(path)
 
     monkeypatch.setattr(io, "open", recording_open)
+    monkeypatch.setattr(builtins, "open", recording_open)
     monkeypatch.setattr(os, "scandir", recording_scandir)
     return opened, scanned

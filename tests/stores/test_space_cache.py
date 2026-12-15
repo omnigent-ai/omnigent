@@ -804,6 +804,32 @@ def test_writes_past_the_batch_bound_run_in_further_batches_and_all_land(
         {"n": index} for index in range(5)
     ]
 
+    # Lone writes run their flushes on their own callers' threads, and still share the pool's
+    # bound: six at once, with two workers, never run more than two operations together.
+    bounded = GroupCommit(linger_seconds=0, workers=2)
+    counted = threading.Lock()
+    running, peak = [0], [0]
+
+    def slow_create(index: int) -> None:
+        with counted:
+            running[0] += 1
+            peak[0] = max(peak[0], running[0])
+        time.sleep(0.05)  # long enough for the other callers to arrive meanwhile
+        scope.create_json(f"data/cards/bounded-{index}.json", {"n": index})
+        with counted:
+            running[0] -= 1
+
+    callers = [
+        threading.Thread(target=bounded.run, args=(lambda index=index: slow_create(index),))
+        for index in range(6)
+    ]
+    for caller in callers:
+        caller.start()
+    for caller in callers:
+        caller.join(10)
+    assert peak[0] == 2, peak
+    assert len(scope.list_paths("data/cards")) == 5 + 6
+
 
 @pytest.mark.parametrize("budget", ["per-space", "global"])
 def test_an_insert_that_evicts_a_spaces_only_entry_stays_reachable(
