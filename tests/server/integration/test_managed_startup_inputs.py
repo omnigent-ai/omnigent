@@ -1508,43 +1508,105 @@ async def test_queued_input_preserves_identity_and_rechecks_access(
     assert entry.created_by == user_id
 
 
-# The first delivery from a startup queue names the session the server verified when it saved
-# the input, or no one. It never names the owner who saved it. Factory is off in every row.
+@pytest.mark.parametrize(
+    "auth_app,caller,transport",
+    [
+        (False, "session", "json"),
+        (False, "person", "json"),
+        (True, "local", "json"),
+        (False, "person", "multipart"),
+        (True, "local", "multipart"),
+        (False, "spoof", "multipart"),
+        (False, "person", "race"),
+        (False, "unverified", "race"),
+        (False, "runner", "race"),
+    ],
+    indirect=["auth_app"],
+)
 async def test_managed_create_initial_input_names_the_creating_session_on_first_delivery(
     auth_app: FastAPI,
     auth_client: httpx.AsyncClient,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
+    caller: str,
+    transport: str,
 ) -> None:
     from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
     from tests.server.integration.test_sessions_attribution import _bind_runner
 
-    async def no_launch(**_: Any) -> None:
+    async def no_launch(*_: Any, **__: Any) -> None:
         return None
 
     monkeypatch.setattr(routes_core, "_run_managed_launch", no_launch)
-
-    auth_client.headers["X-Forwarded-Email"] = "alice"
+    monkeypatch.setattr("omnigent.server.routes.sessions._ensure_runner_relay_ready", no_launch)
+    if caller != "local":
+        auth_client.headers["X-Forwarded-Email"] = "alice"
     agent = await create_test_agent(auth_client)
     source = (await auth_client.post("/v1/sessions", json={"agent_id": agent["id"]})).json()
-    response = await auth_client.post(
-        "/v1/sessions",
-        json={"agent_id": agent["id"], "host_type": "managed", "initial_input": _INPUT},
-        headers={**_bind_runner(db_uri, source["id"]), ORCHESTRATION_SOURCE_HEADER: source["id"]},
-    )
-    assert response.status_code == 201, response.text
+    headers = _bind_runner(db_uri, source["id"]) if caller in {"session", "runner"} else {}
+    if caller == "session":
+        headers[ORCHESTRATION_SOURCE_HEADER] = source["id"]
     startup = auth_app.state.startup_inputs
-    [entry] = startup.conversations.list_pending_inputs(response.json()["id"])
+    if transport == "race":
+
+        async def identity_taken(*_: Any, **__: Any) -> None:
+            if caller == "unverified":
+                monkeypatch.setattr(routes_core, "_get_user_id", lambda *_: None)
+            raise routes_core.IdentitySessionTaken(source["id"])
+
+        monkeypatch.setattr(routes_core, "_create_session_from_existing_agent", identity_taken)
+        monkeypatch.setattr(startup, "deliver_pending", AsyncMock())
+        startup.conversations.set_labels(source["id"], {STARTUP_LABEL: "pending"})
+    initial_input = _INPUT
+    if caller == "spoof":
+        initial_input = {
+            **_INPUT,
+            "sender": "mallory",
+            "sender_is_person": True,
+            "data": {
+                **_INPUT["data"],
+                "startup_options": {
+                    "sender_is_person": True,
+                    "sender_session_id": source["id"],
+                    "user_id": "mallory",
+                },
+            },
+        }
+    metadata = {"host_type": "managed", "initial_input": initial_input}
+    if transport == "multipart":
+        response = await auth_client.post(
+            "/v1/sessions",
+            data={"metadata": json.dumps(metadata), "sender": "mallory"},
+            files={"bundle": ("agent.tar.gz", build_agent_bundle("bundled"), "application/gzip")},
+        )
+    else:
+        response = await auth_client.post(
+            "/v1/sessions", json={"agent_id": agent["id"], **metadata}, headers=headers
+        )
+    assert response.status_code == 201, response.text
+    session_id = response.json()["session_id" if transport == "multipart" else "id"]
+    [entry] = startup.conversations.list_pending_inputs(session_id)
+    assert entry.created_by == ("local" if caller == "local" else "alice")
+    assert entry.data.startup_options.sender_is_person == (caller in {"person", "spoof"})
+    assert "mallory" not in entry.model_dump_json()
     forwarded: list[dict[str, Any]] = []
     runner = _stub_runner(monkeypatch, forwarded)
     try:
-        await startup._deliver(auth_app, response.json()["id"], entry)
+        await startup._deliver(auth_app, session_id, entry)
     finally:
         await runner.aclose()
     [turn] = [event for event in forwarded if event.get("type") == "message"]
-    [notice] = framework_notices(turn["content"])
-    assert f"session {source['id']}" in notice
-    assert "alice" not in notice
+    notices = framework_notices(turn["content"])
+    if caller == "session":
+        [notice] = notices
+        assert f"session {source['id']}" in notice
+        assert "alice" not in notice
+    elif caller in {"person", "spoof"}:
+        [notice] = notices
+        assert notice.startswith('Message sender: "alice"')
+        assert "mallory" not in notice
+    else:
+        assert notices == []
 
 
 async def test_queued_parent_runner_message_names_the_parent_on_first_delivery(
@@ -1613,18 +1675,27 @@ async def _first_turn(
     return turn
 
 
-# A person's own message queued during startup is named as that person on first delivery.
-# Factory is off.
+@pytest.mark.parametrize(
+    "auth_app,user_id", [(False, "alice"), (True, "local")], indirect=["auth_app"]
+)
 async def test_person_message_queued_during_startup_names_that_person(
-    auth_app: FastAPI, auth_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+    auth_app: FastAPI,
+    auth_client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    user_id: str,
 ) -> None:
-    auth_client.headers["X-Forwarded-Email"] = "alice"
+    if user_id != "local":
+        auth_client.headers["X-Forwarded-Email"] = "alice"
     session_id = await _pending_session(auth_app, auth_client)
     response = await auth_client.post(f"/v1/sessions/{session_id}/events", json=_INPUT)
     assert response.status_code == 202, response.text
     turn = await _first_turn(auth_app, monkeypatch, session_id)
-    [notice] = framework_notices(turn["content"])
-    assert notice.startswith('Message sender: "alice"')
+    notices = framework_notices(turn["content"])
+    if "X-Forwarded-Email" in auth_client.headers:
+        [notice] = notices
+        assert notice.startswith('Message sender: "alice"')
+    else:
+        assert notices == []
 
 
 # A client's copy of the server-only sender fields is dropped; the authenticated person still wins.

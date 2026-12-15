@@ -5077,7 +5077,7 @@ def register_events_routes(
                 request.sender_session_id, conversation_store, request.authorized_source
             )
             if isinstance(request, StartupInputContext) and request.sender_session_id
-            else request.user_id
+            else _attribution_user(request.user_id)
             if isinstance(request, StartupInputContext) and request.sender_is_person
             else NO_SENDER_NOTE
             if isinstance(request, StartupInputContext)
