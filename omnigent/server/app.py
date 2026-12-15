@@ -2409,9 +2409,7 @@ _GIL_SWITCH_INTERVAL_RANGE_MS = (0.1, 5.0)
 def _apply_gil_switch_interval() -> float | None:
     """Apply the optional interpreter switch interval, in milliseconds.
 
-    A shorter interval keeps the event loop responsive while worker threads are busy in
-    Python. Unset or blank leaves Python's default alone. So does a value outside 0.1 to
-    5, which is logged as an error: a mistyped value must not stop the server starting.
+    An invalid setting is logged and ignored, so a mistyped value cannot stop startup.
 
     :returns: The interval to restore at shutdown, in seconds, or ``None`` when unchanged.
     """
@@ -2426,7 +2424,7 @@ def _apply_gil_switch_interval() -> float | None:
     if not shortest <= milliseconds <= longest:  # Also true for nan.
         _logger.error(
             "Ignoring %s=%r: expected a number of milliseconds from %g to %g. "
-            "Keeping Python's default switch interval.",
+            "Keeping the current switch interval.",
             _SERVER_GIL_SWITCH_INTERVAL_ENV,
             raw,
             shortest,

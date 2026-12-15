@@ -259,6 +259,7 @@ async def test_lifespan_starts_despite_a_switch_interval_it_cannot_use(
 async def test_lifespan_releases_startup_heap_when_it_fails_after_freezing(
     app: FastAPI,
     monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
     failure: str,
 ) -> None:
     """A server that fails while serving, or partway through shutdown, still unfreezes.
@@ -269,7 +270,10 @@ async def test_lifespan_releases_startup_heap_when_it_fails_after_freezing(
 
     monkeypatch.delenv("OMNIGENT_SERVER_GC_FREEZE", raising=False)
     monkeypatch.setenv("OMNIGENT_SERVER_GIL_SWITCH_INTERVAL_MS", "0.5")
-    switch_interval_before = sys.getswitchinterval()
+    request.addfinalizer(lambda original=sys.getswitchinterval(): sys.setswitchinterval(original))
+    # Not Python's default, so putting it back is distinguishable from resetting it.
+    switch_interval_before = 0.002
+    sys.setswitchinterval(switch_interval_before)
     registry = get_terminal_registry()
     real_shutdown = registry.shutdown
 
