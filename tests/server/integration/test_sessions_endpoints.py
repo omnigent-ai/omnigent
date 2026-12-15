@@ -9599,71 +9599,169 @@ async def test_relay_tool_call_ask_decline_does_not_record_checkpoint(
     assert (await _evaluate_tool(client, sid)).get("verdict") == "pending"
 
 
+@pytest.mark.parametrize(
+    "turn_proof",
+    ["verified", "old-runner", "missing-echo", "wrong-turn", "wrong-item", "missing-item-header"],
+)
 async def test_mcp_relay_tool_call_ask_approval_persists_checkpoint(
-    client: httpx.AsyncClient,
+    auth_client: httpx.AsyncClient,
     db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    turn_proof: str,
 ) -> None:
-    """Approving an MCP relay ``tools/call`` ASK records the checkpoint (no re-prompt).
-
-    The MCP proxy gate parks a soft-threshold ASK as an ``input_required``
-    result; the client re-sends (retry) carrying the approval. The deciding
-    policy's ``state_updates`` (the cost checkpoint) must be applied on that
-    approved retry — otherwise it is dropped and re-prompts every call. This
-    is the path openai-agents / MCP-relay sessions actually use (distinct from
-    the native ``/policies/evaluate`` and the ``function_call`` query paths).
-    The retry's tool execution fails here (no runner bound), but the policy
-    write is applied before execution, which is what we assert.
-    """
+    """A shared-session approval retains its turn opener and executes only once."""
     from omnigent.policies.builtins.cost import _ASK_APPROVED_KEY
+    from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
+    from omnigent.server.routes import sessions as sessions_mod
+    from omnigent.server.routes._sessions import orchestration
+    from omnigent.server.routes._sessions.common import (
+        _TURN_ACTOR_LABEL,
+        _pending_policy_ask_writes,
+    )
+    from omnigent.server.routes._sessions.helpers import _publish_status
+    from omnigent.spec.types import Phase
+    from tests.server.integration.test_session_agent_owner import _share_editor
+    from tests.server.test_factory_turn_actor import _deliver_runner_events, _forward_user_input
 
-    agent = await create_test_agent(client, guardrails=_COST_GUARD_SOFT_GUARDRAILS)
-    session = await _create_session(client, agent["id"])
-    sid = session["id"]
+    monkeypatch.delenv("OMNIGENT_LOCAL_SINGLE_USER", raising=False)
+    alice, bob = "alice@example.test", "bob@example.test"
+    auth_client.headers["X-Forwarded-Email"] = alice
+    agent = await create_test_agent(
+        auth_client, user=alice, guardrails=_COST_GUARD_SOFT_GUARDRAILS
+    )
+    sid = agent["_session_id"]
+    await _share_editor(auth_client, sid, alice, bob)
+    other_session = await _create_session(auth_client, agent["id"])
     store = SqlAlchemyConversationStore(db_uri)
+    binding = "test-approval-turn-runner"
+    store.set_runner_id(sid, token_bound_runner_id(binding))
+    turn_id = f"resp_{uuid.uuid4().hex}"
+    executions: list[dict[str, Any]] = []
+    evaluations = []
+    evaluate = orchestration._evaluate_policy_with_fresh_engine
 
-    resp = await client.post(
-        f"/v1/sessions/{sid}/events",
-        json={"type": "external_session_usage", "data": {"cumulative_cost_usd": 0.1}},
-    )
-    assert resp.status_code == 202, resp.text
+    async def capture_evaluation(session_id, spec, conversation_store, conv, context):
+        evaluations.append(context)
+        return await evaluate(session_id, spec, conversation_store, conv, context)
 
-    # First tools/call → over the $0.05 checkpoint → ASK (input_required).
-    resp = await client.post(
-        f"/v1/sessions/{sid}/mcp",
-        json={
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/call",
-            "params": {"name": "mcp__test__echo", "arguments": {}},
-        },
-    )
-    assert resp.status_code == 200, resp.text
-    result = resp.json()["result"]
-    assert result["resultType"] == "input_required", result
-    request_state = result["requestState"]
-    eid = next(iter(result["inputRequests"]))
+    def runner_response(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/mcp/execute"):
+            executions.append(json.loads(request.content))
+            return httpx.Response(200, json={"result": {"output": "executed"}})
+        return httpx.Response(202, json={"queued": True})
 
-    # Not recorded until approve.
-    assert (store.get_conversation(sid).session_state or {}).get(_ASK_APPROVED_KEY) is None
+    monkeypatch.setattr(orchestration, "_evaluate_policy_with_fresh_engine", capture_evaluation)
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(runner_response), base_url="http://runner.test"
+    ) as runner:
+        monkeypatch.setattr(sessions_mod, "_get_runner_client", AsyncMock(return_value=runner))
+        response = await auth_client.post(
+            f"/v1/sessions/{sid}/events",
+            json={"type": "external_session_usage", "data": {"cumulative_cost_usd": 0.1}},
+        )
+        assert response.status_code == 202, response.text
+        opening_id = await _forward_user_input(store, sid, created_by=alice)
+        await _deliver_runner_events(
+            store,
+            sid,
+            [
+                {
+                    "type": "response.in_progress",
+                    "response": {"id": turn_id, "model": "test"},
+                    **({} if turn_proof == "missing-echo" else {"persisted_item_id": opening_id}),
+                }
+            ],
+        )
+        headers = {RUNNER_TUNNEL_TOKEN_HEADER: binding}
+        if turn_proof != "old-runner":
+            headers["X-Omnigent-Turn-Id"] = (
+                "different-response" if turn_proof == "wrong-turn" else turn_id
+            )
+            headers["X-Omnigent-Turn-Item-Id"] = (
+                uuid.uuid4().hex if turn_proof == "wrong-item" else opening_id
+            )
+            if turn_proof == "missing-item-header":
+                headers.pop("X-Omnigent-Turn-Item-Id")
 
-    # Retry carrying the approval → the deferred checkpoint must persist
-    # (the subsequent tool exec errors for lack of a runner, after the write).
-    await client.post(
-        f"/v1/sessions/{sid}/mcp",
-        json={
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/call",
-            "params": {
+        async def call(params, session_id=sid, *, caller=alice):
+            response = await auth_client.post(
+                f"/v1/sessions/{session_id}/mcp",
+                headers={**headers, "X-Forwarded-Email": caller},
+                json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params},
+            )
+            assert response.status_code == 200, response.text
+            return response.json()
+
+        elicitation_id = None
+        try:
+            initial = await call({"name": "mcp__test__echo", "arguments": {}})
+            result = initial["result"]
+            assert result["resultType"] == "input_required", result
+            elicitation_id = next(iter(result["inputRequests"]))
+            pending = _pending_policy_ask_writes[elicitation_id]
+            assert pending.mcp_call_identity == (sid, "mcp__test__echo", alice, alice)
+            assert not executions
+            assert (store.get_conversation(sid).session_state or {}).get(_ASK_APPROVED_KEY) is None
+
+            await _forward_user_input(store, sid, created_by=bob)
+            assert store.get_conversation(sid).labels[_TURN_ACTOR_LABEL] == bob
+            approval = await auth_client.post(
+                f"/v1/sessions/{sid}/events",
+                json={
+                    "type": "approval",
+                    "data": {"elicitation_id": elicitation_id, "action": "accept"},
+                },
+            )
+            assert approval.status_code == 202, approval.text
+            retry = {
                 "name": "mcp__test__echo",
                 "arguments": {},
-                "requestState": request_state,
-                "inputResponses": {eid: {"action": "accept"}},
-            },
-        },
-    )
-    recorded = (store.get_conversation(sid).session_state or {}).get(_ASK_APPROVED_KEY)
-    assert recorded == 0.05, f"checkpoint not recorded on MCP approve: {recorded!r}"
+                "requestState": result["requestState"],
+                "inputResponses": {elicitation_id: {"action": "accept"}},
+            }
+            for params, target in [
+                (retry, other_session["id"]),
+                ({**retry, "name": "mcp__test__different"}, sid),
+                ({**retry, "arguments": {"changed": True}}, sid),
+            ]:
+                refused = await call(params, target)
+                assert "error" in refused, refused
+                assert _pending_policy_ask_writes.get(elicitation_id) is pending
+                assert not executions
+
+            refused = await call(retry, caller=bob)
+            assert refused["error"]["message"] == "Approval does not match this call"
+            assert _pending_policy_ask_writes.get(elicitation_id) is pending
+            assert not executions
+
+            approved = await call(retry)
+            if turn_proof != "verified":
+                assert approved["error"]["message"] == "Approval does not match this call"
+                assert not executions
+                assert (store.get_conversation(sid).session_state or {}).get(
+                    _ASK_APPROVED_KEY
+                ) is None
+                return
+
+            assert "result" in approved, approved
+            assert approved["result"]["content"][0]["text"] == "executed"
+            assert executions == [
+                {"method": "tools/call", "params": {"name": "mcp__test__echo", "arguments": {}}}
+            ]
+            assert (store.get_conversation(sid).session_state or {}).get(_ASK_APPROVED_KEY) == 0.05
+            assert [context.phase for context in evaluations] == [
+                Phase.TOOL_CALL,
+                Phase.TOOL_CALL,
+                Phase.TOOL_RESULT,
+            ]
+            assert all(context.actor == {"run_as": alice} for context in evaluations)
+            replay = await call(retry)
+            assert replay["error"]["message"] == "Elicitation not found or already resolved"
+            assert len(executions) == 1
+        finally:
+            if elicitation_id is not None:
+                _pending_policy_ask_writes.pop(elicitation_id, None)
+            _publish_status(sid, "idle", persist_live_status=False)
 
 
 async def test_post_external_model_change_publishes_session_model(

@@ -9,21 +9,16 @@ from typing import Any
 from fastapi import HTTPException, Request, Response
 
 from omnigent.entities import Conversation
-from omnigent.entities.conversation import MessageData
 from omnigent.errors import OmnigentError
 from omnigent.mcp_selection import FACTORY_MCP_SERVICE
 from omnigent.server.auth import LEVEL_EDIT, AuthProvider
 from omnigent.server.mcp_gateway import gateway_backend
-from omnigent.server.mcp_identity import mcp_policy_actor, runner_authorized
+from omnigent.server.mcp_identity import mcp_policy_actor, mcp_turn_opener_actor, runner_authorized
 from omnigent.server.mcp_registry import McpRegistry, McpService
 from omnigent.server.mcp_validation import validate_rpc_header, validate_tool_call
-from omnigent.server.permissions import check_session_access, session_owner_id
+from omnigent.server.permissions import session_owner_id
 from omnigent.server.registry_gateway import execute_registry_tool, registry_user
 from omnigent.server.routes._auth_helpers import require_access, require_user
-from omnigent.server.routes._sessions.common import (
-    _session_active_response_cache,
-    _session_response_opener_cache,
-)
 from omnigent.server.routes._sessions.helpers import (
     _build_actor,
     _load_agent_spec_for_session,
@@ -266,13 +261,8 @@ class McpPolicyAdapter:
             )
         name = f"{context.config.name}__{params['name']}"
         actor = context.policy_actor
-        turn_id = request.headers.get("X-Omnigent-Turn-Id")
-        item_id = request.headers.get("X-Omnigent-Turn-Item-Id")
-        if (
-            context.service is None
-            and turn_id
-            and item_id
-            and params["name"]
+        if context.service is not None or (
+            params["name"]
             in {
                 "ticket_create",
                 "ticket_update",
@@ -300,44 +290,16 @@ class McpPolicyAdapter:
                 params["name"] == "file_comments"
                 and params.get("arguments", {}).get("action") == "list"
             )
-            # Only the running turn's opener counts, and that's known without a query.
-            and _session_active_response_cache.get(context.conversation.id) == turn_id
-            and _session_response_opener_cache.get(context.conversation.id) == (turn_id, item_id)
         ):
-            item = await asyncio.to_thread(
-                self.conversation_store.get_item, context.conversation.id, item_id
+            actor = await mcp_turn_opener_actor(
+                request,
+                context.conversation,
+                actor,
+                self.conversation_store,
+                self.permission_store,
+                authorized_caller=context.authorized_caller,
+                ancestry=context.ancestry,
             )
-            if (
-                item is not None
-                and item.type == "message"
-                and isinstance(item.data, MessageData)
-                and item.data.role == "user"
-                and _session_active_response_cache.get(context.conversation.id) == turn_id
-                and _session_response_opener_cache.get(context.conversation.id)
-                == (turn_id, item_id)
-                and item.created_by
-            ):
-                author_allowed = (
-                    item.created_by == context.authorized_caller
-                    or self.permission_store is None
-                    or await asyncio.to_thread(
-                        check_session_access,
-                        item.created_by,
-                        context.conversation.id,
-                        LEVEL_EDIT,
-                        self.permission_store,
-                        self.conversation_store,
-                        conversation=context.conversation,
-                        ancestry=context.ancestry,
-                    )
-                )
-                if (
-                    author_allowed
-                    and _session_active_response_cache.get(context.conversation.id) == turn_id
-                    and _session_response_opener_cache.get(context.conversation.id)
-                    == (turn_id, item_id)
-                ):
-                    actor = {**(actor or {}), "run_as": item.created_by}
 
         async def execute(arguments: dict[str, Any]) -> dict[str, Any]:
             if context.service is None:
