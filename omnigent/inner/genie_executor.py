@@ -27,9 +27,9 @@ import os
 from collections.abc import AsyncIterator
 from typing import Any
 
-from omnigent._platform import resolve_cli_binary
 from omnigent.inner.codex_executor import CodexElicitationHandler, CodexExecutor
 from omnigent.inner.executor import ExecutorConfig, ExecutorEvent, Message, ToolSpec
+from omnigent.onboarding.genie_app_server import find_genie_cli
 from omnigent.server.schemas import ElicitationRequestParams, ElicitationResult
 
 # Env override for an explicit genie binary, mirroring codex's
@@ -61,7 +61,7 @@ _GENIE_AUTH_SELECTOR_ENV = ("DATABRICKS_CONFIG_FILE", "DATABRICKS_AUTH_STORAGE")
 
 def _find_genie_cli() -> str | None:
     """Resolve the ``genie`` CLI binary (override → ``PATH`` → global dirs)."""
-    return resolve_cli_binary("genie", env_var=_GENIE_PATH_ENV)
+    return find_genie_cli()
 
 
 class GenieExecutor(CodexExecutor):

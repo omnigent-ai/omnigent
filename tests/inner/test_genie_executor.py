@@ -100,7 +100,7 @@ class TestGenieExecutor:
                 GenieExecutor()
 
     def test_find_genie_cli_uses_genie_name_and_env(self) -> None:
-        with patch("omnigent.inner.genie_executor.resolve_cli_binary") as resolve:
+        with patch("omnigent.onboarding.genie_app_server.resolve_cli_binary") as resolve:
             resolve.return_value = "/usr/bin/genie"
             assert _find_genie_cli() == "/usr/bin/genie"
         resolve.assert_called_once_with("genie", env_var="OMNIGENT_GENIE_PATH")
