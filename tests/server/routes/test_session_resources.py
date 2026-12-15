@@ -921,13 +921,19 @@ async def test_claude_native_assistant_message_rejected_not_forwarded(
             "Claude terminal message delivery failed: Host disk is full.",
         ),
         (
+            503,
+            json.dumps({"error": "codex_side_chat_unavailable", "detail": "x" * 20_000}),
+            "application/json",
+            "Claude terminal message delivery failed (503)",
+        ),
+        (
             500,
             "Internal Server Error",
             "text/plain",
             "Claude terminal message delivery failed (500)",
         ),
     ],
-    ids=["sse-failure", "json-detail", "plain-text"],
+    ids=["sse-failure", "json-detail", "oversized-json", "plain-text"],
 )
 async def test_claude_native_message_surfaces_runner_failure(
     client: httpx.AsyncClient,

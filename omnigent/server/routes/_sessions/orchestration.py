@@ -10059,13 +10059,21 @@ async def _forward_codex_side_chat_turn(
     return _SessionEventDispatchResult(item_id=None, pending_id=None)
 
 
+# Runner error details are short sentences; larger bodies fall back to the status
+# code so parsing one costs at most about 15 µs on the event loop.
+_RUNNER_ERROR_DETAIL_MAX_BYTES = 16 * 1024
+
+
 def _runner_json_detail(resp: httpx.Response) -> str | None:
     """
     Return the ``detail`` message of a runner's JSON error body.
 
-    :param resp: Non-2xx response from the runner.
-    :returns: The detail, or ``None`` for a non-JSON body or one without a detail.
+    :param resp: Non-2xx response from the runner, already read.
+    :returns: The detail, or ``None`` for a non-JSON body, one without a detail,
+        or one larger than ``_RUNNER_ERROR_DETAIL_MAX_BYTES``.
     """
+    if len(resp.content) > _RUNNER_ERROR_DETAIL_MAX_BYTES:
+        return None
     try:
         payload = resp.json()
     except ValueError:

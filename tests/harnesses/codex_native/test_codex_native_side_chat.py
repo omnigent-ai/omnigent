@@ -8,6 +8,7 @@ faked. No live Codex is needed.
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import threading
 from collections.abc import AsyncIterator
@@ -641,6 +642,20 @@ def test_side_chat_requests_peek_does_not_consume_until_discarded(tmp_path: Path
         side_chat.discard_side_chat_request(request.path)
     # Discarded, so a later drain never re-forks them.
     assert side_chat.peek_side_chat_requests(tmp_path) == []
+
+
+def test_request_side_chat_removes_its_temp_file_when_publishing_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail_replace(self: Path, target: Path) -> Path:
+        raise OSError(errno.EACCES, "Permission denied")
+
+    monkeypatch.setattr(Path, "replace", fail_replace)
+
+    with pytest.raises(OSError, match="Permission denied"):
+        side_chat.request_side_chat(tmp_path, "q")
+
+    assert list((tmp_path / "side_chat_requests").iterdir()) == []
 
 
 def test_peek_side_chat_requests_discards_corrupt_payloads(tmp_path: Path) -> None:
