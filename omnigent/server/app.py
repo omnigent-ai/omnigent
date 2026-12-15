@@ -7469,11 +7469,7 @@ class _SPAStaticFiles(StaticFiles):
 
             def _finish(done: asyncio.Future[bytes]) -> None:
                 self._gzip_inflight.pop(key, None)
-                if done.cancelled() or done.exception() is not None:
-                    return
-                # Don't let an older version that finished late replace a newer one.
-                current = self._gzip_cache.get(file_id)
-                if current is None or current[0] <= mtime_ns:
+                if not done.cancelled() and done.exception() is None:
                     self._gzip_cache[file_id] = (mtime_ns, size, done.result())
 
             task.add_done_callback(_finish)
