@@ -144,17 +144,12 @@ import { relativeTime } from "@/lib/relativeTime";
 import { Link, useNavigate } from "@/lib/routing";
 import { readOnlyReasonForSessionLabels } from "@/lib/sessionCapabilities";
 import { useOmnigentAnalytics } from "@/lib/analytics";
-import {
-  ApiError,
-  HOST_OFFLINE_CODE,
-  fetchSessionItemsPage,
-  getSessionSlim,
-  postEvent,
-} from "@/lib/sessionsApi";
+import { ApiError, HOST_OFFLINE_CODE, fetchSessionItemsPage, postEvent } from "@/lib/sessionsApi";
 import { userColor, userInitials } from "@/lib/userBadge";
 import { cn } from "@/lib/utils";
 import { FileViewerContext } from "@/shell/FileViewerContext";
 import type { Conversation } from "@/hooks/useConversations";
+import { sessionQueryOptions } from "@/hooks/useSession";
 import { conversationDisplayLabel, getConversationAgentType } from "@/shell/sidebarNav";
 import { InboxPaletteCommands } from "./inboxPaletteCommands";
 
@@ -328,11 +323,8 @@ export function InboxPage() {
   const targetSessionQueries = useQueries({
     queries: subagentReadOnlyChecks
       ? items.map((item) => ({
-          queryKey: ["session", item.resolveSessionId],
-          queryFn: () => getSessionSlim(item.resolveSessionId, { refreshState: true }),
+          ...sessionQueryOptions(item.resolveSessionId),
           enabled: item.resolveSessionId !== item.row.id,
-          staleTime: Infinity,
-          retry: false,
         }))
       : [],
   });
