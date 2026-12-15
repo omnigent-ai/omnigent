@@ -910,11 +910,12 @@ class SpaceService:
             self._forget_deleted(space_id)
 
     def _forget_deleted(self, space_id: str) -> None:
-        """Drop the owner cache's state for a space this request deleted."""
-        if self._cache is not None:
-            self._cache.drop_space(space_id)
+        """Drop the owner cache's state for a space this request deleted: through the request's
+        *on_gone* hook (the routes wire it to the owner cache), else through its own cache."""
         if self._on_gone is not None:
             self._on_gone(space_id)
+        elif self._cache is not None:
+            self._cache.drop_space(space_id)
 
     def _cache_for(self, space_id: str) -> SpaceCache | None:
         """The owner cache, for the space the request was admitted for only: another space this

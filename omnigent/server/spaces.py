@@ -1629,11 +1629,7 @@ def create_spaces_router(
         if not isinstance(method, str):
             raise InvalidInput("RPC method must be a string")
         note(space_rpc_method=method)
-        if getattr(request.state, "space_owner_unknown", False) and method in {
-            "data.v1.create",
-            "data.v1.replace",
-            "data.v1.delete",
-        }:
+        if getattr(request.state, "space_owner_unknown", False) and method in _WRITE_RPC_METHODS:
             raise _ownership_unknown()
         params = body.get("params", {})
         if method not in _WRITE_RPC_METHODS:

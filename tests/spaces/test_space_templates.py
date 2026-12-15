@@ -922,7 +922,7 @@ def test_a_rename_whose_metadata_write_fails_after_its_settings_is_repaired_on_t
 
     def failing_metadata_commit(source, target, *args, **kwargs):  # type: ignore[no-untyped-def]
         # The settings are saved first; the metadata commit then fails at the filesystem.
-        if armed["on"] and os.fspath(target).endswith("/space.json"):
+        if armed["on"] and posix_path(target).endswith("/space.json"):
             armed["on"] = False
             raise OSError("synthetic failure committing the metadata after the settings")
         return real_replace(source, target, *args, **kwargs)

@@ -99,9 +99,11 @@ class _Ownership(SpaceOwnership):
 
 
 async def test_an_owned_space_through_unknown_and_lost_ownership(
-    stores: SimpleNamespace, tmp_path: Path
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # One space through owned, lost, unknown and not-owned answers.
+    # One space through owned, lost, unknown and not-owned answers, then under a zero epoch.
+    offset = _shifted_clock(monkeypatch)
+
     class _Keyed(_Ownership):
         def routing_key(self, workspace_id: str | None, space_id: str) -> str:
             return "f" * 32
@@ -251,9 +253,34 @@ async def test_an_owned_space_through_unknown_and_lost_ownership(
         stored = await other.get(base, headers=_as(ALICE))
         assert stored.json()["name"] == "Elsewhere"
 
-        # A zero cache epoch stops caching, not ownership: a read elsewhere still names the key,
-        # and an unknown owner's write is still refused, retryably, leaving the store unchanged.
+        # A zero cache epoch stops caching, not ownership. The space is acquired again and its
+        # grace passes, so a positive epoch would cache it now; under a zero one a write
+        # elsewhere is seen at once. A read elsewhere still names the key, and an unknown
+        # owner's write is still refused, retryably, leaving the store unchanged.
+        owner.answer = True
+        owner.notify_acquired(space["id"])
+        offset[0] += 46
         owner.epoch = 0
+        for _ in range(2):  # the catch-up, then a read a positive epoch would fill the cache with
+            await owned.post(rpc, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE))
+        v3 = await other.post(
+            rpc,
+            json=_rpc(
+                space,
+                "replace",
+                id=record["id"],
+                if_version=replaced.json()["result"]["version"],
+                value={"title": "v3"},
+                operation_id="r3",
+            ),
+            headers=_as(ALICE),
+        )
+        assert v3.status_code == 200, v3.text
+        uncached = await owned.post(
+            rpc, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
+        )
+        assert uncached.json()["result"]["value"] == {"title": "v3"}
+        owner.answer = False
         not_owned = await owned.post(rpc, json=_rpc(space, "list"), headers=_as(ALICE))
         assert not_owned.status_code == 400, not_owned.text
         assert not_owned.json()["error"]["details"] == {"routing_key": "f" * 32}
@@ -266,7 +293,7 @@ async def test_an_owned_space_through_unknown_and_lost_ownership(
         assert unknown_write.status_code == 503, unknown_write.text
         assert unknown_write.json()["error"]["details"]["reason"] == "ownership_unknown"
         still = await other.post(rpc, json=_rpc(space, "list"), headers=_as(ALICE))
-        assert [item["value"] for item in still.json()["result"]["items"]] == [{"title": "v2"}]
+        assert [item["value"] for item in still.json()["result"]["items"]] == [{"title": "v3"}]
 
 
 async def test_losses_applied_before_their_notifier_returns_leave_no_bookkeeping(
@@ -1419,9 +1446,7 @@ async def _cached_then_written_elsewhere(
     ("provider", "seen"),
     [
         ("default-unattested", "v2"),
-        ("default-attested", "v1"),
         ("custom-without-an-epoch", "v2"),
-        ("custom-with-a-zero-epoch", "v2"),
         ("attested-over-a-store-without-the-fence", "v2"),
     ],
 )
@@ -1430,14 +1455,14 @@ async def test_the_owner_cache_serves_only_when_the_provider_attests_the_write_f
 ) -> None:
     # The flag alone is not enough: the default provider caches only when the operator attests,
     # and a provider that gives no cache epoch, so cannot tell a write made while this replica
-    # was off, or a zero one (caching off), is read through the store. A store whose writes skip
-    # the fence (the volume store, over the fake Files API) is never served cached, whatever the
-    # provider attests.
+    # was off, is read through the store. A store whose writes skip the fence (the volume store,
+    # over the fake Files API) is never served cached, whatever the provider attests. (The
+    # attested default caching: the warm list and get test; a zero epoch: the ownership journey.)
     from tests.stores import fake_databricks_files
 
     choice: dict[str, Any] = {"single_process": provider != "default-unattested"}
-    if provider.startswith("custom-"):
-        choice = {"ownership": _Ownership(True, epoch=None if "without" in provider else 0)}
+    if provider == "custom-without-an-epoch":
+        choice = {"ownership": _Ownership(True, epoch=None)}
     volume = None
     if provider == "attested-over-a-store-without-the-fence":
         volume, _, _ = fake_databricks_files.make_volume_space_store(maintain=False)
@@ -1847,26 +1872,6 @@ class _HeldBodies:
         await self.app(scope, receive, send)
 
 
-class _OffAfterFirstRead:
-    """Feature flags that read the owner cache as on once, then off: the flag turns off in the
-    middle of the admission that read it."""
-
-    def __init__(self, on: Any, off: Any) -> None:
-        self._on, self._off, self._read = on, off, False
-
-    def enabled(self, feature: Any) -> bool:
-        from omnigent.server.feature_flags import Feature
-
-        if feature is Feature.SPACE_OWNER_CACHE:
-            answer = self._off if self._read else self._on
-            self._read = True
-            return answer.enabled(feature)
-        return self._on.enabled(feature)
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._on, name)
-
-
 @pytest.mark.parametrize("flag_off", ["before-the-body", "during-admission"])
 async def test_a_write_admitted_as_owner_is_refused_after_ownership_becomes_unknown(
     stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flag_off: str
@@ -1915,9 +1920,20 @@ async def test_a_write_admitted_as_owner_is_refused_after_ownership_becomes_unkn
 
         off = resolve_feature_flags({"OMNIGENT_FEATURES": "spaces"})
         if flag_off == "during-admission":
-            former_app.state.feature_flags = _OffAfterFirstRead(
-                former_app.state.feature_flags, off
-            )
+            from omnigent.server.feature_flags import Feature, FeatureFlags
+
+            on = former_app.state.feature_flags
+            real_enabled = FeatureFlags.enabled
+
+            def read_then_turned_off(self: FeatureFlags, feature: Feature) -> bool:
+                # The real flags answer; right after the admission's reading of the owner
+                # cache, the app's flags are replaced, as a live flag change replaces them.
+                answer = real_enabled(self, feature)
+                if self is on and feature is Feature.SPACE_OWNER_CACHE:
+                    former_app.state.feature_flags = off
+                return answer
+
+            monkeypatch.setattr(FeatureFlags, "enabled", read_then_turned_off)
         write = asyncio.create_task(
             former.post(
                 base,
