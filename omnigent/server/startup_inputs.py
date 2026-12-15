@@ -45,7 +45,7 @@ from omnigent.server.scheduled.telemetry import (
     scheduled_run_scope,
     start_fire_stage,
 )
-from omnigent.server.schemas import SessionEventInput, SessionStartupInput
+from omnigent.server.schemas import ErrorDetail, SessionEventInput, SessionStartupInput
 from omnigent.stores.automatic_updates import EXPIRED_AUTOMATIC_LABEL, parse_automatic_expiry
 from omnigent.stores.conversation_store import (
     MAX_PENDING_INPUTS,
@@ -2063,7 +2063,12 @@ class ManagedStartupInputs:
                 _publish_external_conversation_item(session_id, item)
         if publish_status:
             _publish_sandbox_status(session_id, "failed", message)
-            _publish_status(session_id, "failed", failure_origin="startup_input_failed")
+            _publish_status(
+                session_id,
+                "failed",
+                failure_origin="startup_input_failed",
+                failure_detail=ErrorDetail(code="startup_input_failed", message=message),
+            )
 
     async def shutdown(self) -> None:
         self._factory_idle_unsubscribe()

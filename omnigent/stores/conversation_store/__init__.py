@@ -1143,14 +1143,15 @@ class ConversationStore(ABC):
         label_values: Mapping[str, Collection[str]],
         *,
         after: str | None = None,
+        include_archived: bool = False,
     ) -> PagedList[Conversation]:
         """
         Examine the next window of a parent's sub-agent children for a label value.
 
         Walks the children in ``list_conversations(kind="sub_agent",
-        parent_conversation_id=...)`` order, so archived children are left out
-        and the store's usual visibility rules apply. Each call covers the next
-        stretch of children and returns the ones that match; a caller that needs
+        parent_conversation_id=...)`` order. Archived children are left out unless
+        ``include_archived`` is true; the store's usual visibility rules apply. Each call
+        covers the next stretch of children and returns the ones that match; a caller that needs
         every match, or the first one, pages until ``has_more`` is false.
 
         What a call bounds depends on the store. This default is one listing
@@ -1165,6 +1166,7 @@ class ConversationStore(ABC):
             matches when any one of its labels has an accepted value. Keys with
             no values are ignored, and with no values at all nothing is read.
         :param after: ``last_id`` of the previous page, or ``None`` for the first.
+        :param include_archived: Also match archived children for idempotent starts.
         :returns: The window's matching children, newest first. ``data`` may be
             empty while ``has_more`` is true. ``last_id`` is the last child
             examined, not the last match: pass it back as *after*.
@@ -1179,6 +1181,7 @@ class ConversationStore(ABC):
             parent_conversation_id=parent_conversation_id,
             limit=100,
             after=after,
+            include_archived=include_archived,
         )
         data = [
             child

@@ -121,7 +121,12 @@ from omnigent.server.background_session_titles import (
     BackgroundSessionTitleCoordinator,
     BackgroundTitleRequest,
 )
-from omnigent.server.bundles import agent_needs_own_copy, copy_agent_bundle, validate_agent_bundle
+from omnigent.server.bundles import (
+    agent_needs_own_copy,
+    copy_agent_bundle,
+    validate_agent_bundle,
+    validate_cross_user_agent,
+)
 from omnigent.server.creation_logging import creation_metadata, creation_stage, session_created
 from omnigent.server.failed_status_diagnostics import bound_runner_connection
 from omnigent.server.feature_flags import Feature
@@ -895,6 +900,9 @@ class _SessionBatchReads:
     comments_fingerprints: dict[str, CommentsFingerprint]
     pull_request_summaries: dict[str, SessionSummary]
     project_levels: dict[str, int] = dataclasses.field(default_factory=dict)
+    # Resolved after the read scope closes: a harness lookup may fetch a bundle.
+    agent_names_by_id: dict[str, str] = dataclasses.field(default_factory=dict)
+    harnesses_by_id: dict[str, str | None] = dataclasses.field(default_factory=dict)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -3737,13 +3745,20 @@ def register_core_routes(
                             pull_request_summaries=_pull_request_summaries_sync(conv_ids),
                         )
                     )
-                return _SessionPageReads(
-                    page=page,
-                    page_boundary=page_boundary,
-                    family_info=family_info,
-                    user_is_admin=user_is_admin,
-                    batches=batches,
+            # Harness resolution may load agent bundles, so it runs after the
+            # scope closes, still in this worker hop.
+            for index, batch in enumerate(batches):
+                names, harnesses = _session_agent_metadata(batch.conversations, batch.agents_by_id)
+                batches[index] = dataclasses.replace(
+                    batch, agent_names_by_id=names, harnesses_by_id=harnesses
                 )
+            return _SessionPageReads(
+                page=page,
+                page_boundary=page_boundary,
+                family_info=family_info,
+                user_is_admin=user_is_admin,
+                batches=batches,
+            )
 
         reads = await asyncio.to_thread(_read_page)
         page = reads.page
@@ -3756,10 +3771,6 @@ def register_core_routes(
             perms_by_conv = batch.perms_by_conv
             child_ids_by_parent = batch.child_ids_by_parent
             comments_fingerprints = batch.comments_fingerprints
-            # Harness resolution may load agent bundles, so it runs after the scope closes.
-            agent_names_by_id, harnesses_by_id = await asyncio.to_thread(
-                _session_agent_metadata, list_batch, batch.agents_by_id
-            )
             # In-memory lookup — no I/O, so batching avoids re-acquiring
             # the index's lock per row but otherwise has no DB cost.
             pending_counts, pending_revisions = pending_elicitations.counts_and_revisions_for(
@@ -3792,8 +3803,8 @@ def register_core_routes(
                 [
                     _build_session_list_item(
                         conv,
-                        agent_names_by_id=agent_names_by_id,
-                        harness=harnesses_by_id.get(conv.id),
+                        agent_names_by_id=batch.agent_names_by_id,
+                        harness=batch.harnesses_by_id.get(conv.id),
                         grants=perms_by_conv.get(conv.id, []),
                         user_id=user_id,
                         user_is_admin=user_is_admin,
@@ -6375,7 +6386,10 @@ def register_core_routes(
                 conversation=source,
             )
         )
-        needs_own_copy = redacted_fork or agent_needs_own_copy(base_agent, user_id)
+        cross_user = agent_needs_own_copy(base_agent, user_id)
+        if not redacted_fork:
+            await asyncio.to_thread(validate_cross_user_agent, base_agent, user_id, artifact_store)
+        needs_own_copy = redacted_fork or cross_user
         if needs_own_copy and artifact_store is None:
             raise OmnigentError("artifact store is not configured", code=ErrorCode.INTERNAL_ERROR)
 
@@ -6869,6 +6883,7 @@ def register_core_routes(
                 fork_agent_id,
                 redacted_name=base_agent.name if redacted_fork else None,
                 operator_authored=base_agent.operator_authored,
+                cross_user=cross_user,
             )
 
         async def drop_unused_copy() -> None:

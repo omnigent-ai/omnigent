@@ -6608,7 +6608,9 @@ def test_launch_stage_rows_name_the_provider(caplog: pytest.LogCaptureFixture) -
     session_id = "conv_provider_rows"
     try:
         with caplog.at_level(logging.INFO):
-            helpers._publish_sandbox_status_impl(session_id, "provisioning", provider="arclet")
+            helpers._publish_sandbox_status_impl(
+                session_id, "provisioning", provider="test-sandbox"
+            )
             helpers._publish_sandbox_status_impl(session_id, "starting")
             helpers._publish_sandbox_status_impl(session_id, "failed", "host never connected")
     finally:
@@ -6619,9 +6621,15 @@ def test_launch_stage_rows_name_the_provider(caplog: pytest.LogCaptureFixture) -
         if getattr(record, "event_name", None) in {"sandbox_launch_stage", "sandbox_launch_failed"}
     ]
     assert rows == [
-        ("sandbox_launch_stage", {"stage": "provisioning", "provider": "arclet"}),
-        ("sandbox_launch_stage", {"stage": "starting", "provider": "arclet"}),
-        ("sandbox_launch_failed", {"stage": "starting", "provider": "arclet"}),
+        (
+            "sandbox_launch_stage",
+            {"stage": "provisioning", "provider": "test-sandbox", "error": None},
+        ),
+        ("sandbox_launch_stage", {"stage": "starting", "provider": "test-sandbox", "error": None}),
+        (
+            "sandbox_launch_failed",
+            {"stage": "starting", "provider": "test-sandbox", "error": "host never connected"},
+        ),
     ]
 
 
@@ -7803,3 +7811,31 @@ async def test_wait_for_host_online_polls_when_the_host_registers_elsewhere(
     finally:
         set_server_host_registry(None)
     assert checks == ["host_remote"] * 3
+
+
+def test_failed_launch_stage_logs_a_bounded_single_line_reason(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.server.routes._sessions import helpers
+
+    reason = "sandbox launch failed: quota\nexceeded for owner " + "x" * 300
+    # The publisher is the subject; isolate its external stream sink.
+    monkeypatch.setattr("omnigent.runtime.session_stream.publish", lambda _sid, _event: None)
+    try:
+        with caplog.at_level(logging.INFO):
+            helpers._publish_sandbox_status_impl("conv_stage_log", "provisioning")
+            helpers._publish_sandbox_status_impl("conv_failed_log", "failed", reason)
+    finally:
+        helpers._session_sandbox_status_cache.pop("conv_stage_log", None)
+        helpers._session_sandbox_status_cache.pop("conv_failed_log", None)
+    stage, failure = [
+        record
+        for record in caplog.records
+        if getattr(record, "event_name", None) in {"sandbox_launch_stage", "sandbox_launch_failed"}
+    ]
+    logged_reason = vars(failure)["attributes"]["error"]
+    assert failure.levelno == logging.ERROR
+    assert logged_reason.startswith("sandbox launch failed: quota exceeded for owner ")
+    assert len(logged_reason) == 200
+    assert logged_reason.endswith("…")
+    assert vars(stage)["attributes"]["error"] is None

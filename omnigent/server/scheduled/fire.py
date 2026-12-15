@@ -1988,6 +1988,11 @@ def continued_session_placement_problem(
         else None
     )
     if host is not None:
+        if task.execution_target == "managed_sandbox" and not _task_owns_host(task, host):
+            return (
+                "the session runs in a sandbox the automation's owner does not own",
+                "host_not_owned",
+            )
         in_sandbox = host.sandbox_provider is not None
         if in_sandbox != (task.execution_target == "managed_sandbox"):
             where = "in a sandbox" if in_sandbox else "on a connected host"
@@ -2132,6 +2137,8 @@ async def _continued_host_binding(deps: FireDeps, task: ScheduledTask) -> tuple[
     host = await asyncio.to_thread(deps.host_store.get_host, host_id)
     if host is None or host.sandbox_provider is None:
         return None
+    if not _task_owns_host(task, host):
+        return None
     earlier = await asyncio.to_thread(
         deps.conversation_store.get_conversation, task.last_run_conversation_id
     )
@@ -2207,6 +2214,15 @@ async def _resolve_effective_task(deps: FireDeps, task: ScheduledTask) -> Schedu
                 "managed sandboxes are not configured on this server",
                 error_code="managed_sandbox_unavailable",
             )
+        if task.session_mode == "continue" and deps.host_store is not None:
+            host = await _read_host_row(
+                deps, continued_sandbox_host_id(task.id, task.workspace_id)
+            )
+            if host is not None and not _task_owns_host(task, host):
+                raise _CannotLaunchScheduledFire(
+                    f"sandbox host {host.host_id!r} is not owned by the scheduled task owner",
+                    error_code="host_not_owned",
+                )
         return replace(task, host_id=None, workspace=None)
 
     host_id = await _await_host_reconnect(deps, task)
@@ -3266,6 +3282,26 @@ def _validate_connected_host_inputs(task: ScheduledTask) -> tuple[str, str] | No
     return None
 
 
+def _task_owns_host(task: ScheduledTask, host: Any) -> bool:
+    """Whether the host belongs to the task owner's current account."""
+    if task.user_id is None:
+        return True
+    return host.user_id == task.user_id and host.account_generation == task.account_generation
+
+
+async def _read_host_row(deps: FireDeps, host_id: str) -> Any:
+    """Read a host row or record a launch refusal on store failure."""
+    assert deps.host_store is not None
+    try:
+        return await asyncio.to_thread(deps.host_store.get_host, host_id)
+    except Exception as exc:
+        _logger.exception("scheduled fire: could not read sandbox host %s", host_id)
+        raise _CannotLaunchScheduledFire(
+            "could not read the automation's sandbox host registration",
+            error_code="host_store_failed",
+        ) from exc
+
+
 async def _authorize_pinned_host(
     deps: FireDeps,
     owner: str | None,
@@ -3411,6 +3447,8 @@ def _is_unreachable_session(exc: Exception) -> bool:
 
 def _launch_failure(exc: Exception) -> dict[str, str]:
     """The error and code a failed launch or dispatch records; a rate-limited start is deferred."""
+    if isinstance(exc, _CannotLaunchScheduledFire):
+        return {"error": str(exc), "error_code": exc.error_code}
     if isinstance(exc, RunnerConnectRateLimited):
         return {"error": _RATE_LIMITED_START_ERROR, "error_code": RATE_LIMITED_STARTUP_ERROR_CODE}
     return {"error": "runner launch/dispatch failed", "error_code": "launch_failed"}
@@ -3561,6 +3599,21 @@ def _make_reuse_dispatch(deps: FireDeps) -> LaunchDispatch:
                 raise _SessionUnreachableError(
                     f"session {conv.id} is not bound to the automation's sandbox"
                 )
+            if task.execution_target == "managed_sandbox":
+                host = (
+                    await _read_host_row(deps, conv.host_id)
+                    if deps.host_store is not None and conv.host_id is not None
+                    else None
+                )
+                if host is None:
+                    raise _CannotLaunchScheduledFire(
+                        "the automation's sandbox host was not found", error_code="host_not_found"
+                    )
+                if not _task_owns_host(task, host):
+                    raise _CannotLaunchScheduledFire(
+                        f"sandbox host {host.host_id!r} is not owned by the scheduled task owner",
+                        error_code="host_not_owned",
+                    )
             runner_client, conv = await ensure_runner_connected(
                 session_id=conv.id,
                 conv=conv,
@@ -3725,6 +3778,11 @@ def _make_managed_sandbox_start(deps: FireDeps) -> ManagedLaunchStart:
                     if host_id is not None
                     else None
                 )
+                if existing is not None and not _task_owns_host(task, existing):
+                    raise _CannotLaunchScheduledFire(
+                        f"sandbox host {host_id!r} is not owned by the scheduled task owner",
+                        error_code="host_not_owned",
+                    )
                 await _run_managed_launch(
                     session_id=conv.id,
                     owner=task.user_id or RESERVED_USER_LOCAL,
@@ -3761,7 +3819,9 @@ def _make_managed_sandbox_start(deps: FireDeps) -> ManagedLaunchStart:
                     task,
                     conv.id,
                     reason,
-                    _launch_error_code(tracker, conv.id, begun, error_codes),
+                    exc.error_code
+                    if isinstance(exc, _CannotLaunchScheduledFire)
+                    else _launch_error_code(tracker, conv.id, begun, error_codes),
                     launch=begun,
                 )
                 raise

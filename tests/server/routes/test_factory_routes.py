@@ -47,6 +47,7 @@ from omnigent.stores.project_store.sqlalchemy_store import (
     SqlAlchemyProjectStore,
     decode_config,
 )
+from tests._helpers.factory_key import factory_row_open_audit  # noqa: F401
 from tests._helpers.statements import recorded_statements
 from tests.server.test_factory_access import _app, _RecordingShares
 from tests.server.test_factory_lifecycle import FACTORY_TABLES, _PilotOnlyFlags
@@ -1470,6 +1471,48 @@ async def test_a_cold_factory_settings_read_opens_the_seal_off_the_event_loop(
         response = await client.patch(f"{url}/settings", json={}, headers=AS_ALICE)
     assert response.status_code == 200, response.text
     assert key_service.threads and loop_thread not in key_service.threads
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("factory_row_open_audit")
+async def test_factory_row_decrypts_run_off_the_event_loop(
+    server: Any, db_uri: str, key_service: _CountingKeyService
+) -> None:
+    client, _provider, _app = await server("factory")
+    project_id = await _project(client, db_uri, opted_in=False)
+    enabled = await client.put(
+        f"/v1/projects/{project_id}/factory", json={"enabled": True}, headers=AS_ALICE
+    )
+    assert enabled.status_code == 200, enabled.text
+    loop_thread = threading.get_ident()
+    key_service.threads.clear()
+    identities = f"/v1/projects/{project_id}/identities"
+    created_identity = await client.post(
+        identities, json={"name": "Reviewer", "instructions": "Review changes."}, headers=AS_ALICE
+    )
+    assert created_identity.status_code == 200, created_identity.text
+    assert key_service.threads and loop_thread not in key_service.threads
+    identity_id = created_identity.json()["id"]
+    key_service.threads.clear()
+    tickets = f"/v1/projects/{project_id}/tickets"
+    created_ticket = await client.post(
+        tickets,
+        json={"title": "Review change", "labels": [{"key": "assignee", "value": "Reviewer"}]},
+        headers=AS_ALICE,
+    )
+    assert created_ticket.status_code == 200, created_ticket.text
+    assert key_service.threads and loop_thread not in key_service.threads
+    ticket = f"{tickets}/{created_ticket.json()['id']}"
+    for method, url, body in (
+        ("GET", ticket, None),
+        ("POST", f"{ticket}/comments", {"text": "Ready for review."}),
+        ("GET", identities, None),
+        ("GET", f"{identities}/{identity_id}", None),
+    ):
+        key_service.threads.clear()
+        response = await client.request(method, url, json=body, headers=AS_ALICE)
+        assert response.status_code == 200, response.text
+        assert key_service.threads and loop_thread not in key_service.threads, url
 
 
 @pytest.mark.asyncio

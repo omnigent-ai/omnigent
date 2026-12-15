@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { MarkdownManager } from "@tiptap/markdown";
 import { Node } from "@tiptap/pm/model";
 import type { Comment } from "@/hooks/useComments";
-import { MAX_PREVIEW_MARKDOWN_BYTES, MAX_RICH_MARKDOWN_BYTES } from "./codeViewerHelpers";
+import { MAX_PREVIEW_MARKDOWN_BYTES } from "./codeViewerHelpers";
 import { remapFormattedMarkdownComment } from "./markdownCommentRemap";
 
 describe("formatted Markdown source offsets", () => {
@@ -75,7 +75,6 @@ describe("formatted Markdown source offsets", () => {
     }
   });
   it.each([
-    [MAX_RICH_MARKDOWN_BYTES + 1, true],
     [MAX_PREVIEW_MARKDOWN_BYTES, true],
     [MAX_PREVIEW_MARKDOWN_BYTES + 1, false],
   ])("parses a %i-byte document for remapping: %s", (bytes, parses) => {
