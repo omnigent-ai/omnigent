@@ -1617,6 +1617,9 @@ def create_runner_app(
     _session_root_spec_cache: dict[str, _SpecEntry] = {}  # session_id → unresolved root spec
     _resp_to_conv: dict[str, str] = {}  # harness response_id → conversation_id
     _live_response_id: dict[str, str] = {}
+    # Every response this process streamed per session: the catch-up scan's identity for
+    # the turn output the runner already recorded live. One short ID per turn.
+    _session_own_response_ids: dict[str, set[str]] = {}
     _turn_occurrences: dict[str, ScheduledRunLogContext | None] = {}
     app.state.live_response_id = _live_response_id
     _session_start_cache: dict[str, float] = {}  # session_id → registered start time
@@ -4634,6 +4637,7 @@ def create_runner_app(
             _binding.relay.close()
         _session_histories.pop(session_id, None)
         _last_server_item_id.pop(session_id, None)
+        _session_own_response_ids.pop(session_id, None)
         for pending in pending_elicitations.snapshot_for(session_id):
             pending_elicitations.resolve(session_id, pending["elicitation_id"])
         if torn_down_event_queue := _session_event_queues.pop(session_id, None):
@@ -4681,6 +4685,8 @@ def create_runner_app(
         import uuid as _uuid
 
         response_id = f"cancel_{_uuid.uuid4().hex}"
+        # These items are already in the session's history; a catch-up must not re-add them.
+        _session_own_response_ids.setdefault(conv_id, set()).add(response_id)
         for item in items:
             item_type = item.get("type", "message")
             item_data = {k: v for k, v in item.items() if k != "type"}
@@ -7924,6 +7930,9 @@ def create_runner_app(
                                     if _response_id and conv_id:
                                         _resp_to_conv[_response_id] = conv_id
                                         _live_response_id[conv_id] = _response_id
+                                        _session_own_response_ids.setdefault(conv_id, set()).add(
+                                            _response_id
+                                        )
                                         manager.mark_in_flight(conv_id, _response_id)
 
                                 _overflow = _is_context_overflow_error(event)
@@ -10445,7 +10454,11 @@ def create_runner_app(
                 new_items = _convert_raw_items_to_input(all_new)
                 history = _session_histories.setdefault(session_id, [])
                 # The cursor predates this runner's own recent turns; add only what it missed.
-                history.extend(unseen_catch_up_items(history, new_items))
+                unseen = unseen_catch_up_items(
+                    history, all_new, _session_own_response_ids.get(session_id, ())
+                )
+                if unseen:
+                    history.extend(_convert_raw_items_to_input(unseen))
                 if (
                     session_id not in _active_turns
                     and new_items

@@ -6,7 +6,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import logging
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Collection, Coroutine
 from typing import Any, Protocol, cast
 
 import httpx
@@ -60,125 +60,48 @@ def is_cancellation_marker(item: dict[str, object]) -> bool:
     )
 
 
-def _message_text(content: object) -> str:
-    if isinstance(content, str):
-        return content
-    if not isinstance(content, list):
-        return ""
-    return "".join(
-        text
-        for block in content
-        if isinstance(block, dict) and isinstance(text := block.get("text"), str)
+def _is_turn_output(item: _JsonObject) -> bool:
+    """Whether *item* is a kind the runner records live for its own responses."""
+    item_type = item.get("type")
+    if item_type in ("function_call", "function_call_output"):
+        return True
+    return item_type == "message" and (
+        item.get("role") == "assistant" or is_cancellation_marker(item)
     )
 
 
-def _held_key(item: _JsonObject) -> tuple[str, str, str] | None:
-    item_type = item.get("type")
-    if item_type in ("function_call", "function_call_output"):
-        call_id = item.get("call_id")
-        return (item_type, str(call_id), "") if call_id else None
-    if item_type == "message":
-        return ("message", str(item.get("role", "user")), _message_text(item.get("content")))
-    return None
-
-
 def unseen_catch_up_items(
-    history: list[_JsonObject], fetched: list[_JsonObject]
+    history: list[_JsonObject],
+    fetched: list[_JsonObject],
+    own_response_ids: Collection[str],
 ) -> list[_JsonObject]:
     """
-    Drop the fetched catch-up items that *history* already holds.
+    Drop the fetched catch-up items that *history* already holds, by identity.
 
     The runner appends its own turns' items to history as they happen, but the
     catch-up cursor moves only on history loads and scans, so a reconnect scan
-    re-fetches them. A fetched message matches a held one by server item ID.
-    Content stands in for identity only where the runner has none: tool items
-    match by type and call ID, and a message the runner recorded without an ID
-    matches by role and text. Those matches look only at the items appended
-    after the cursor and use each held item once, so a message stored while
-    the runner was away is kept even when it repeats earlier text. The cursor
-    sits just after the last held message whose server ID is not among the
-    fetched items. The runner records a turn's assistant text as one message,
-    while the server stores the text before each tool call separately, so a
-    fetched assistant message matches the unmatched part of a held one that
-    contains its text, and only when both follow the same persisted user
-    message, so an earlier attempt's partial reply is not matched to a later
-    reply that repeats its text. A held message matched to a fetched one takes that
-    item's server ID, so the next scan treats it as already reconciled.
-
-    Live items have no server ID to match by: the server stores the runner's
-    tool calls, outputs and replies as it relays them and never returns their
-    IDs to the runner.
+    re-fetches them. A fetched message the history holds by server item ID is
+    dropped (live inputs carry their persisted ID). So is a tool call, tool
+    output, assistant message or Stop marker stored under a response this
+    runner streamed or persisted: the runner recorded it live, in its own
+    shape. Anything else, such as a message stored while the runner was away,
+    is kept, even when it repeats earlier text. Matching never compares
+    content.
 
     :param history: The session's in-memory harness input.
-    :param fetched: Converted server items newer than the catch-up cursor.
+    :param fetched: Raw server items newer than the catch-up cursor, as
+        ``GET /v1/sessions/{id}/items`` returns them.
+    :param own_response_ids: IDs of the responses this runner streamed or
+        persisted for the session, e.g. ``{"resp_4cca8aa25e04"}``.
     :returns: The fetched items the runner has not seen, in server order.
     """
     held_ids = {item["id"] for item in history if item.get("type") == "message" and item.get("id")}
-    fetched_ids = {item.get("id") for item in fetched if item.get("type") == "message"}
-    since_cursor = 0
-    for index, item in enumerate(history):
-        if item.get("id") in held_ids and item["id"] not in fetched_ids:
-            since_cursor = index + 1
-    # The turn the server cursor sits in: the last persisted user message before it.
-    cursor_turn = _last_user_id(history[:since_cursor])
-    held: dict[tuple[str, str, str], list[_JsonObject]] = {}
-    held_assistant: list[tuple[int, _JsonObject]] = []
-    held_assistant_text: list[str] = []
-    for position, item in enumerate(history[since_cursor:], since_cursor):
-        key = None if item.get("id") in held_ids else _held_key(item)
-        if key is None:
-            continue
-        if key[:2] == ("message", "assistant") and key[2]:
-            held_assistant.append((position, item))
-            held_assistant_text.append(key[2])
-        else:
-            held.setdefault(key, []).append(item)
-    unseen: list[_JsonObject] = []
-    for position, item in enumerate(fetched):
-        if item.get("type") == "message" and item.get("id") in held_ids:
-            continue
-        key = _held_key(item)
-        if key is not None and key[:2] == ("message", "assistant") and key[2]:
-            text = key[2]
-            turn = _last_user_id(fetched[:position]) or cursor_turn
-            index = next(
-                (
-                    i
-                    for i, held_text in enumerate(held_assistant_text)
-                    if text in held_text and _last_user_id(history[: held_assistant[i][0]]) == turn
-                ),
-                None,
-            )
-            if index is not None:
-                held_assistant_text[index] = held_assistant_text[index].replace(text, "", 1)
-                if not held_assistant_text[index].strip():
-                    _adopt_server_id(held_assistant[index][1], item)
-                continue
-        elif key is not None and held.get(key):
-            _adopt_server_id(held[key].pop(), item)
-            continue
-        unseen.append(item)
-    return unseen
-
-
-def _last_user_id(items: list[_JsonObject]) -> str | None:
-    """The server ID of the last persisted user message in *items*, if any."""
-    for item in reversed(items):
-        if item.get("type") == "message" and item.get("role") == "user" and item.get("id"):
-            return str(item["id"])
-    return None
-
-
-def _adopt_server_id(held_item: _JsonObject, fetched_item: _JsonObject) -> None:
-    """
-    Record the server ID of the fetched item that a held item was matched to.
-
-    Once a held message carries a server ID, a later scan starts its window
-    after it, so a reply with the same text stored during a later outage is
-    not matched to it.
-    """
-    if fetched_item.get("id"):
-        held_item["id"] = fetched_item["id"]
+    return [
+        item
+        for item in fetched
+        if not (item.get("type") == "message" and item.get("id") in held_ids)
+        and not (item.get("response_id") in own_response_ids and _is_turn_output(item))
+    ]
 
 
 def build_session_history(
