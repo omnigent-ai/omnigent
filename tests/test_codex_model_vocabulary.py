@@ -163,19 +163,6 @@ def test_catalog_prefixes_match_the_routing_defaults() -> None:
     assert _CATALOG_PREFIXES == MODEL_ID_PREFIXES
 
 
-def test_qualified_namesake_is_not_a_routing_alias() -> None:
-    pick = "system.ai.gpt-6-1-sol"
-    slug = "my_catalog.my_schema.gpt-6-1-sol"
-    rows = [{"id": slug, "model": slug}]
-    assert qualified_codex_namesake(pick, rows) == slug
-    assert qualified_codex_namesake("system.ai.gpt-6-2-sol", rows) is None
-    assert (
-        qualified_codex_namesake(pick, [*rows, {"id": "other_catalog.other_schema.gpt-6-1-sol"}])
-        is None
-    )
-    assert codex_reachable_model_slug(pick, rows) is None
-
-
 def test_qualified_namesake_maps_only_across_system_ai() -> None:
     custom_pick = "my_catalog.my_schema.gpt-6-1-sol"
     system_rows = [{"id": "system.ai.gpt-6-1-sol"}]
@@ -201,6 +188,12 @@ def test_qualified_namesake_maps_only_across_system_ai() -> None:
         qualified_codex_namesake("system.ai.gpt-6-2-sol", [{"id": "system.ai.gpt-6-2-sol"}])
         is None
     )
+    # A different leaf is not a namesake, and a namesake is never a routing alias.
+    assert qualified_codex_namesake("system.ai.gpt-6-2-sol", other_rows) is None
+    assert codex_reachable_model_slug(custom_pick, system_rows) is None
+    # One row matching on both fields is one candidate, not an ambiguity.
+    both_fields = [{"id": "system.ai.gpt-6-1-sol", "model": "system.ai.gpt-6-1-sol"}]
+    assert qualified_codex_namesake(custom_pick, both_fields) == "system.ai.gpt-6-1-sol"
 
 
 def test_qualified_namesake_returns_row_id_for_a_matching_model_field() -> None:

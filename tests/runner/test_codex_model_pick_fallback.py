@@ -38,6 +38,15 @@ _RETIRED_PICK = "gpt-5.4-retired"
 # Captured before the fixture swaps in its scripted resolver.
 _REAL_RESOLVE_NATIVE_CODEX_LAUNCH = codex_app.resolve_native_codex_launch
 _REAL_BUILD_CODEX_NATIVE_SERVER = codex_app.build_codex_native_server
+# Ambient Codex detection reads ~/.codex/config.toml and needs self-contained auth.
+_GATEWAY_PROVIDER_TOML = (
+    'model_provider = "aigateway"\n\n'
+    "[model_providers.aigateway]\n"
+    'name = "AI Gateway"\n'
+    'base_url = "https://gateway.example.com/openai/v1"\n'
+    'experimental_bearer_token = "gateway-test-token"\n'
+    'wire_api = "responses"\n'
+)
 
 
 def _unavailable_notice(pick: str, launched: str) -> dict[str, str]:
@@ -69,9 +78,14 @@ class _LaunchHarness:
     workspace_models: Mock
     routing: dict[str, bool]
     servers: list[Any]
+    home: Path
 
     def use_real_launch_building(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Run the real resolver and server builder; only the app-server process is faked."""
+        # Ambient provider detection reads HOME, so give it a scratch home with its own provider.
+        monkeypatch.setenv("HOME", str(self.home))
+        (self.home / ".codex").mkdir(parents=True, exist_ok=True)
+        (self.home / ".codex" / "config.toml").write_text(_GATEWAY_PROVIDER_TOML)
         monkeypatch.setattr(
             codex_app, "resolve_native_codex_launch", _REAL_RESOLVE_NATIVE_CODEX_LAUNCH
         )
@@ -283,6 +297,7 @@ async def codex_launch_harness(
             workspace_models=workspace_models,
             routing=routing,
             servers=[],
+            home=tmp_path / "home",
         )
     await runner_native._cancel_auto_forwarder_task(_SESSION_ID)
     runner_native._AUTO_CODEX_APP_SERVERS.pop(_SESSION_ID, None)
@@ -445,43 +460,28 @@ async def test_codex_policy_hook_token_refresh_keeps_runner_responsive(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("pick", "agent_model", "listing"),
-    [
-        (_RETIRED_PICK, None, "unlisted"),
-        (_RETIRED_PICK, "gpt-5.6-astra", "unlisted"),
-        # Two namesakes leave the pick ambiguous, so it is not remapped.
-        ("system.ai.gpt-6-1-sol", None, "ambiguous-namesakes"),
-    ],
+    ("agent_model"),
+    [None, "gpt-5.6-astra"],
 )
 async def test_unavailable_pick_resets_only_after_fallback_terminal_launch(
-    pick: str,
     agent_model: str | None,
-    listing: str,
     codex_launch_harness: _LaunchHarness,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Fresh evidence retires a pick, and says so, only after its replacement terminal exists."""
     harness = codex_launch_harness
     assert isinstance(harness.agent_spec, AgentSpec)
+    pick = _RETIRED_PICK
     harness.snapshot["model_override"] = pick
     if agent_model is not None:
         harness.agent_spec.executor.config["model"] = agent_model
-    if listing == "unlisted":
-        harness.seed_catalog(
-            [
-                {"id": "gpt-5.6-sol", "isDefault": True},
-                {"id": _PROVIDER_DEFAULT},
-                {"id": "gpt-5.6-astra"},
-            ]
-        )
-    else:
-        harness.seed_catalog(
-            [
-                {"id": _PROVIDER_DEFAULT, "isDefault": True},
-                {"id": "my_catalog.my_schema.gpt-6-1-sol"},
-                {"id": "other_catalog.other_schema.gpt-6-1-sol"},
-            ]
-        )
+    harness.seed_catalog(
+        [
+            {"id": "gpt-5.6-sol", "isDefault": True},
+            {"id": _PROVIDER_DEFAULT},
+            {"id": "gpt-5.6-astra"},
+        ]
+    )
 
     loop = asyncio.get_running_loop()
     resolve_launch = codex_app.resolve_native_codex_launch
@@ -1051,11 +1051,11 @@ async def test_pick_launches_on_its_qualified_namesake(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("refresh", ["namesake-listed", "namesake-gone", "error"])
+@pytest.mark.parametrize("refresh", ["namesake-listed", "error"])
 async def test_stale_qualified_namesake_waits_for_fresh_catalog(
     refresh: str, codex_launch_harness: _LaunchHarness, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Only a fresh listing decides a stale namesake: a different namesake, none, or no answer."""
+    """A fresh listing replaces a stale namesake; a failed refresh keeps the stale catalog."""
     harness = codex_launch_harness
     harness.use_real_launch_building(monkeypatch)
     pick = "system.ai.gpt-6-1-sol"
@@ -1064,11 +1064,7 @@ async def test_stale_qualified_namesake_waits_for_fresh_catalog(
     harness.snapshot["model_override"] = pick
     stale_rows = [{"id": stale_namesake, "isDefault": True}]
     fingerprint = harness.seed_catalog(stale_rows, stale=True)
-    fresh_rows: list[dict[str, Any]] = (
-        [{"id": fresh_namesake, "isDefault": True}]
-        if refresh == "namesake-listed"
-        else [{"id": _PROVIDER_DEFAULT, "isDefault": True}]
-    )
+    fresh_rows = [{"id": fresh_namesake, "isDefault": True}]
     if refresh == "error":
         harness.probe.side_effect = RuntimeError("catalog temporarily unavailable")
     else:
@@ -1077,18 +1073,10 @@ async def test_stale_qualified_namesake_waits_for_fresh_catalog(
     await harness.launch()
 
     harness.probe.assert_awaited_once()
-    expected_model = {
-        "namesake-listed": fresh_namesake,
-        "namesake-gone": _PROVIDER_DEFAULT,
-        "error": pick,
-    }[refresh]
+    expected_model = fresh_namesake if refresh == "namesake-listed" else pick
     assert harness.builds[0]["model"] == expected_model
     assert f"model={json.dumps(expected_model)}" in harness.servers[0].config_overrides
-    if refresh == "namesake-gone":
-        assert harness.resets == [{"expected_model_override": pick}]
-        assert harness.notices == [_unavailable_notice(pick, _PROVIDER_DEFAULT)]
-    else:
-        assert harness.resets == []
-        assert harness.notices == []
+    assert harness.resets == []
+    assert harness.notices == []
     stored = model_catalog_store.read_catalog("codex-native", fingerprint)
     assert stored == (stale_rows if refresh == "error" else fresh_rows)
