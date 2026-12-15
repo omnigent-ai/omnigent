@@ -48,6 +48,9 @@ _BODY_SNIPPET_MAX = 500
 # Rejections that mean the runner or session is transiently gone, not a server bug.
 TRANSIENT_REJECTION_STATUSES = frozenset({404, 410, 503})
 
+# About twice the runner's 30 s harness spawn cap, so a slow but working setup is not cut off.
+SESSION_HANDSHAKE_DEADLINE_S = 60.0
+
 
 def runner_response_error_body(response: httpx.Response) -> str:
     """Return a bounded error snippet from a non-2xx runner response.
@@ -99,6 +102,17 @@ async def _await_attempt(task: asyncio.Task[httpx.Response]) -> httpx.Response:
             # Retiring a shared attempt must not cancel its independent callers.
             raise ConnectionError("runner session initialization was cancelled") from None
         raise
+
+
+async def _within_handshake_deadline(
+    attempt: Coroutine[Any, Any, httpx.Response],
+) -> httpx.Response:
+    """Bound one shared setup attempt; an expired one fails as a lost connection."""
+    try:
+        async with asyncio.timeout(SESSION_HANDSHAKE_DEADLINE_S):
+            return await attempt
+    except TimeoutError:
+        raise ConnectionError("runner session initialization timed out") from None
 
 
 class RunnerSessionInitializer:
@@ -225,7 +239,9 @@ class RunnerSessionInitializer:
             conversation.sub_agent_name,
             False,
         )
-        task = asyncio.create_task(send, name=f"runner-session-init-{uuid4().hex}")
+        task = asyncio.create_task(
+            _within_handshake_deadline(send), name=f"runner-session-init-{uuid4().hex}"
+        )
         self._tasks[key] = task
         task.add_done_callback(functools.partial(self._drop_failed, key))
         return await _await_attempt(task)
@@ -410,7 +426,7 @@ class RunnerSessionInitializer:
                 )
 
             task = asyncio.create_task(
-                post_session_init(),
+                _within_handshake_deadline(post_session_init()),
                 name=f"runner-session-init-{init_attempt_id}",
             )
             self._tasks[key] = task

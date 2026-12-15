@@ -543,6 +543,29 @@ function harnessPageScenario(harness: NativeHarnessId): SettingsAuditScenario {
 
 const SCENARIOS: readonly SettingsAuditScenario[] = [
   {
+    section: "notifications",
+    scenario: "desktop notification settings",
+    ready: [{ row: "notification-mode" }],
+    setup: () => {
+      vi.stubGlobal("omnigentDesktop", {
+        kind: "electron",
+        getNotificationSettings: async () => ({
+          mode: "when-away",
+          soundEnabled: false,
+          soundName: "Glass",
+          sounds: ["Glass", "Ping"],
+        }),
+      });
+    },
+    actions: [
+      {
+        name: "notification sound choices",
+        open: () => userEvent.click(screen.getByRole("combobox", { name: "Notification sound" })),
+        witness: { option: "Ping" },
+      },
+    ],
+  },
+  {
     section: "general",
     scenario: "desktop trusted hosts",
     ready: [TITLES_LOADED, "https://server.example.com/"],

@@ -470,6 +470,9 @@ the header menu), and each place is a separate entry point.
   work before notifying** holds a finished turn's notification and unread dot
   while the session's background work outlives the turn, then delivers them
   once it ends. Approvals, questions, failures and Mark as unread are not held.
+  The separate macOS desktop delivery mode, sound, preview, test notification,
+  and system-settings controls are mapped under `desktop-notifications` in
+  [Preferences and config defaults](./preferences.md).
 - `project`: **Move session → Projects** in the sidebar (Add to project in the header) puts a session in a
   project folder from the row menu, the header menu, or the header's folder tag.
   Agents file sessions the same way with `sys_session_update` (see
@@ -909,6 +912,20 @@ the header menu), and each place is a separate entry point.
   While proposals wait, the owner and Managers see their count on the menu's
   **Edit mandate** and on Rules → Mandate's **Edit mandate**, and a dot on ⋯; the
   count re-reads every minute and clears as each one is accepted or dismissed.
+  When the Lead proposes one, its reply carries a `factory-mandate-proposal` block
+  (`{"id": …}`, format in `web/src/lib/factoryFences.ts`) that its chat draws as a
+  **Mandate proposal** card. The card loads the text by id from the session's own
+  project, shows it rendered with **What changed** (not for a first mandate), and
+  lets the owner and Managers **Accept**, **Edit** then **Save as mandate**, or
+  **Dismiss**; others read it. It reads Waiting for review, Replaced by a newer
+  proposal (Dismiss only), Accepted, Accepted with edits (pointing to Edit mandate),
+  Dismissed, or No longer waiting; once resolved its text folds under **Proposed
+  text**. An edit closed because the proposal was replaced or resolved elsewhere
+  offers **Copy your edits**. Outcomes are kept 30 days. An invalid block, or an
+  id unknown to the project, stays a code block, and the `mandate_propose` call
+  stays a tool row
+  (`web/src/components/blocks/MandateProposalCard.test.tsx`). Resolving it in either
+  place updates both.
   Lane headers show each stage's color, icon and, on hover, its instructions. Editors
   drag a card to another lane to move it (the ticket's Stage picker stays the
   keyboard way). **Collapse** shrinks a lane to a strip, remembered per project;
@@ -1137,6 +1154,9 @@ Mark all as read skips a held session, as it skips a running one.
 Sub-agents and async waits already show the session as running, so their parent
 never notifies early. Approvals, questions, failed turns and Mark as unread
 notify or show as before. Turning the setting off releases held notifications.
+This browser-local hold applies before either browser or desktop delivery. It is
+independent of Settings → Notifications in the macOS desktop app, which decides
+whether the focused active conversation notifies and configures its native sound.
 
 **Project folder:** right-click its header or open its three-dot menu, then
 choose Rename project. Start typing as soon as the dialog opens. Or double-click
