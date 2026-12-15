@@ -57,12 +57,17 @@ YAML usage::
 from __future__ import annotations
 
 import contextlib
+import itertools
 import json
-from collections.abc import Callable
+import logging
+import re
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import Any, cast
 
 from omnigent.policies.schema import PolicyEvent, PolicyResponse, StateUpdateEntry
+
+_log = logging.getLogger(__name__)
 
 # ── Constants ─────────────────────────────────────────────────────────────────
 
@@ -86,6 +91,75 @@ _DEFAULT_LABEL_KEYS: tuple[str, ...] = (
 # real results are only a few levels deep. Truncating is fail-safe here — an
 # unscanned label simply adds no risk (it never *lowers* the score).
 _MAX_RESULT_SCAN_DEPTH = 20
+
+# Failed JSON decode attempts allowed per segment of a scanned string (see _embedded_json).
+# Bounds the work a segment of unclosed brackets causes; other segments are decoded regardless.
+_MAX_FAILED_DECODES_PER_SEGMENT = 8
+
+# Characters handed to one embedded-record decode. A larger record is skipped, adding no
+# labels — fail-safe for scoring — so one giant embedded record cannot hold the GIL-bound
+# C parse. Records this policy reads labels from are configuration-sized, far below it.
+_EMBEDDED_DECODE_WINDOW_CHARS = 64 * 1024
+
+# Work allowed for scanning one tool result, across every string and nested record in it:
+# characters handed to the decoder, decode attempts, and containers walked. Exhausting any of
+# them scores the result as if it carried the riskiest configured label, so a result too
+# large to scan can never let a guarded tool through.
+_MAX_RESULT_SCAN_CHARS = 16 * 1024 * 1024
+_MAX_RESULT_SCAN_DECODES = 32_768
+_MAX_RESULT_SCAN_NODES = 262_144
+
+
+class _ScanBudgetExhausted(Exception):
+    """A tool result needs more scanning than :class:`_ScanBudget` allows."""
+
+
+@dataclass
+class _ScanBudget:
+    """
+    The work left for scanning one tool result; see ``_MAX_RESULT_SCAN_*``.
+
+    :param chars: Characters the decoder may still be handed.
+    :param decodes: Decode attempts left.
+    :param nodes: Dicts and lists left to walk.
+    """
+
+    chars: int
+    decodes: int
+    nodes: int
+
+    @classmethod
+    def for_one_result(cls) -> _ScanBudget:
+        """A fresh budget for one result."""
+        return cls(
+            chars=_MAX_RESULT_SCAN_CHARS,
+            decodes=_MAX_RESULT_SCAN_DECODES,
+            nodes=_MAX_RESULT_SCAN_NODES,
+        )
+
+    def charge(self, *, chars: int = 0, decodes: int = 0, nodes: int = 0) -> None:
+        """
+        Spend work from the budget.
+
+        :raises _ScanBudgetExhausted: When any allowance goes below zero.
+        """
+        self.chars -= chars
+        self.decodes -= decodes
+        self.nodes -= nodes
+        if self.chars < 0 or self.decodes < 0 or self.nodes < 0:
+            raise _ScanBudgetExhausted
+
+
+# A segment starts at a line whose first character does not continue a JSON block: inner lines of
+# a pretty-printed block are indented, close it, or (without indentation) open with a quoted key.
+_SEGMENT_BOUNDARY = re.compile(r'\n(?=[^ \t\r\n}\],"])')
+
+_JSON_OPENER = re.compile(r"[\[{]")
+
+# A string field is decoded only when it is serialized JSON, not text that quotes some.
+_SERIALIZED_JSON_PREFIX = re.compile(r"\s*[\[{]")
+
+_JSON_DECODER = json.JSONDecoder()
 
 # The two verdicts a guarded tool may escalate to. Validated at factory build.
 _VALID_ESCALATIONS = frozenset({"ASK", "DENY"})
@@ -188,12 +262,16 @@ def _parse_result_payload(data: Any) -> Any:  # type: ignore[explicit-any]
     if isinstance(data, dict) and "result" in data:
         inner = data["result"]
     if isinstance(inner, str):
-        with contextlib.suppress(ValueError, TypeError):
+        # RecursionError: a deeply nested string falls back to the raw text, which
+        # _collect_text_labels still scans block by block.
+        with contextlib.suppress(ValueError, TypeError, RecursionError):
             return json.loads(inner)
     return inner
 
 
-def _collect_labels(payload: Any, label_keys: tuple[str, ...], max_depth: int) -> set[str]:  # type: ignore[explicit-any]
+def _collect_labels(  # type: ignore[explicit-any]
+    payload: Any, label_keys: tuple[str, ...], max_depth: int, budget: _ScanBudget
+) -> set[str]:
     """
     Recursively collect data-classification labels from a result payload.
 
@@ -202,25 +280,118 @@ def _collect_labels(payload: Any, label_keys: tuple[str, ...], max_depth: int) -
     response can't exhaust the recursion stack; unscanned labels simply add no
     risk (fail-safe — the score never drops).
 
+    A string is decoded only where a server puts serialized records: the ``text``
+    of an MCP text content block, and a string that itself starts with ``{`` or
+    ``[``. Any other string (an email body, a file's content) is data, so label
+    JSON it merely quotes is not a label of the result.
+
     :param payload: Parsed ``tool_result`` payload — dict, list, or scalar, e.g.
         ``{"label_classification": "Highly Confidential"}``.
     :param label_keys: Keys whose string value is a classification label.
     :param max_depth: Remaining levels to descend; decremented per recursion. At
         ``0`` the walk stops.
+    :param budget: The work left for scanning this result.
     :returns: Set of lower-cased label strings found under any *label_keys* key.
+    :raises _ScanBudgetExhausted: When the result needs more work than *budget* holds.
     """
     if max_depth <= 0:
         return set()
     labels: set[str] = set()
+    if isinstance(payload, dict | list):
+        budget.charge(nodes=1)
     if isinstance(payload, dict):
+        is_text_block = payload.get("type") == "text"
         for key, nested in payload.items():
             if key in label_keys and isinstance(nested, str) and nested.strip():
                 labels.add(nested.strip().lower())
-            labels.update(_collect_labels(nested, label_keys, max_depth - 1))
+            if not isinstance(nested, str):
+                labels.update(_collect_labels(nested, label_keys, max_depth - 1, budget))
+            elif (is_text_block and key == "text") or _SERIALIZED_JSON_PREFIX.match(nested):
+                labels.update(_collect_text_labels(nested, label_keys, max_depth - 1, budget))
     elif isinstance(payload, list):
         for item in payload:
-            labels.update(_collect_labels(item, label_keys, max_depth - 1))
+            if not isinstance(item, str):
+                labels.update(_collect_labels(item, label_keys, max_depth - 1, budget))
+            elif _SERIALIZED_JSON_PREFIX.match(item):
+                labels.update(_collect_text_labels(item, label_keys, max_depth - 1, budget))
     return labels
+
+
+def _collect_text_labels(
+    text: str, label_keys: tuple[str, ...], max_depth: int, budget: _ScanBudget
+) -> set[str]:
+    """
+    Collect labels from the JSON embedded in a result envelope's text.
+
+    :param text: The top-level result text, an MCP text block's ``text``, or a
+        string holding serialized JSON.
+    :param label_keys: Keys whose string value is a classification label.
+    :param max_depth: Remaining levels to descend, as in :func:`_collect_labels`.
+    :param budget: The work left for scanning this result.
+    :returns: Set of lower-cased label strings found in the embedded JSON.
+    :raises _ScanBudgetExhausted: When the result needs more work than *budget* holds.
+    """
+    labels: set[str] = set()
+    for fragment in _embedded_json(text, budget):
+        labels.update(_collect_labels(fragment, label_keys, max_depth, budget))
+    return labels
+
+
+def _embedded_json(text: str, budget: _ScanBudget) -> Iterator[Any]:  # type: ignore[explicit-any]
+    """
+    Decode every JSON object or array embedded in *text*.
+
+    Tool results reach the policy as one string when MCP text blocks are joined with newlines,
+    or when JSON follows prose or an ``Error:`` prefix, so ``json.loads`` on the whole string
+    fails. The text is split at ``_SEGMENT_BOUNDARY``: a block starts at a line start, and a
+    JSON string cannot hold a raw newline. Each segment is decoded on its own, from its first
+    ``{`` or ``[`` through the values that follow, so the scan is linear in ``len(text)`` and a
+    segment that fails to decode (malformed, or too deeply nested for the decoder) hides no
+    other. Decodes read from a chunk of at most twice ``_EMBEDDED_DECODE_WINDOW_CHARS``
+    characters that starts at most one window before the record, so a record up to one window
+    long always decodes, a record over two windows is skipped rather than parsed, and the
+    chunks copied add up to about twice the segment. Each attempt, and the characters it could
+    read, is charged to *budget*.
+
+    :param text: A tool-result string, e.g.
+        ``'{"label_classification": "public"}\n{"label_classification": "Highly Confidential"}'``.
+    :param budget: The work left for scanning this result.
+    :returns: Decoded objects and arrays, in order of appearance.
+    :raises _ScanBudgetExhausted: When the text needs more work than *budget* holds.
+    """
+    if "{" not in text and "[" not in text:
+        return
+    segment_start = 0
+    boundaries = itertools.chain(
+        (match.end() for match in _SEGMENT_BOUNDARY.finditer(text)), (len(text),)
+    )
+    for segment_end in boundaries:
+        segment = text[segment_start:segment_end]
+        segment_start = segment_end
+        failures = 0
+        chunk = ""
+        chunk_start = 0
+        opener = _JSON_OPENER.search(segment)
+        while opener is not None and failures < _MAX_FAILED_DECODES_PER_SEGMENT:
+            start = opener.start()
+            # Re-slice once fewer than a window of chunk is left, so one record's decode
+            # can't parse the whole multi-megabyte segment and copies stay linear.
+            chunk_end = chunk_start + len(chunk)
+            if start + _EMBEDDED_DECODE_WINDOW_CHARS > chunk_end and chunk_end < len(segment):
+                chunk_start = start
+                chunk = segment[start : start + 2 * _EMBEDDED_DECODE_WINDOW_CHARS]
+            offset = start - chunk_start
+            try:
+                value, value_end = _JSON_DECODER.raw_decode(chunk, offset)
+            except (ValueError, RecursionError):
+                budget.charge(chars=len(chunk) - offset, decodes=1)
+                failures += 1
+                resume_at = start + 1
+            else:
+                budget.charge(chars=value_end - offset, decodes=1)
+                yield value
+                resume_at = chunk_start + value_end
+            opener = _JSON_OPENER.search(segment, resume_at)
 
 
 def _current_score(event: PolicyEvent, cfg: _RiskCfg) -> int:
@@ -313,17 +484,52 @@ def _decide_tool_result(event: PolicyEvent, cfg: _RiskCfg) -> PolicyResponse | N
 
     :param event: The ``tool_result`` policy event.
     :param cfg: Resolved risk configuration.
-    :returns: An ALLOW-with-increment when a sensitive label matched, else
-        ``None`` to abstain.
+    :returns: An ALLOW-with-increment when a sensitive label matched or the result was
+        too large to scan, else ``None`` to abstain.
     """
     if not cfg.sensitive_labels:
         return None
     payload = _parse_result_payload(event.get("data"))
-    labels = _collect_labels(payload, cfg.label_keys, _MAX_RESULT_SCAN_DEPTH)
-    matched = [cfg.sensitive_labels[label] for label in labels if label in cfg.sensitive_labels]
+    budget = _ScanBudget.for_one_result()
+    try:
+        if isinstance(payload, str):
+            labels = _collect_text_labels(payload, cfg.label_keys, _MAX_RESULT_SCAN_DEPTH, budget)
+        else:
+            labels = _collect_labels(payload, cfg.label_keys, _MAX_RESULT_SCAN_DEPTH, budget)
+    except _ScanBudgetExhausted:
+        # Labels past the scanned part are unknown, so score the riskiest configured one.
+        points = max(cfg.sensitive_labels.values())
+        _log.warning(
+            "risk_score: result of tool %r was too large to scan for labels; added %d points"
+            " to %r as for its riskiest configured label",
+            _result_tool_name(event),
+            points,
+            cfg.state_key,
+        )
+        return _increment(cfg.state_key, points)
+    matched = sorted(label for label in labels if label in cfg.sensitive_labels)
     if not matched:
         return None
-    return _increment(cfg.state_key, max(matched))
+    points = max(cfg.sensitive_labels[label] for label in matched)
+    # Label names come from the policy's configuration; result content is never logged.
+    _log.info(
+        "risk_score: result of tool %r added %d points to %r (sensitive labels: %s)",
+        _result_tool_name(event),
+        points,
+        cfg.state_key,
+        matched,
+    )
+    return _increment(cfg.state_key, points)
+
+
+def _result_tool_name(event: PolicyEvent) -> str:
+    """Name the tool behind a ``tool_result`` event; native hooks carry it in ``request_data``."""
+    target = event.get("target")
+    if isinstance(target, str) and target:
+        return target
+    request_data = event.get("request_data")
+    name = request_data.get("name") if isinstance(request_data, dict) else None
+    return name if isinstance(name, str) else ""
 
 
 # ── Factory ───────────────────────────────────────────────────────────────────

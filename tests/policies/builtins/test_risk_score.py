@@ -19,10 +19,14 @@ Layers:
 from __future__ import annotations
 
 import json
+import logging
+import time
+from pathlib import Path
 from typing import Any
 
 import pytest
 
+from omnigent.policies.builtins import risk_score
 from omnigent.policies.builtins.risk_score import (
     DEFAULT_RISK_STATE_KEY,
     risk_score_policy,
@@ -521,3 +525,219 @@ def test_registry_validates_factory_params() -> None:
     err_unknown = validate_factory_params(_HANDLER, {"bogus": 1})
     assert err_unknown is not None and "bogus" in err_unknown
     assert validate_factory_params(_HANDLER, {"threshold": "high"}) is not None
+
+
+# ── Classification labels embedded in joined or wrapped results ──
+
+RISK_LABEL = "Highly Confidential"
+RECORD = json.dumps({"id": "doc-1", "label_classification": RISK_LABEL})
+OUTSIDER = json.dumps(
+    {"id": "doc-2", "title": "Shared with you", "label_classification": "public"}
+)
+PRETTY = json.dumps({"files": [{"id": "doc-3", "label_classification": RISK_LABEL}]}, indent=2)
+UNINDENTED = json.dumps(
+    {"id": "doc-4", "owner": {"name": "a"}, "label_classification": RISK_LABEL}, indent=0
+)
+QUOTING_TEXT = f"FYI, the tag on that doc is {RECORD} as discussed."
+
+
+def _policy():  # type: ignore[no-untyped-def]
+    return risk_score_policy(
+        threshold=30,
+        sensitive_labels={RISK_LABEL: 30},
+        guarded_tools=["gmail_message_send"],
+        escalate_action="DENY",
+    )
+
+
+def _tool_result(result: Any) -> dict[str, Any]:  # type: ignore[explicit-any]
+    return {
+        "type": "tool_result",
+        "target": "mcp__google__drive_search",
+        "data": {"result": result},
+    }
+
+
+def _increment(response: Any) -> int:  # type: ignore[explicit-any]
+    if response is None:
+        return 0
+    return sum(update["value"] for update in response.get("state_updates", []))
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        pytest.param(f"{OUTSIDER}\n{RECORD}", id="multi_block"),
+        pytest.param(f"{RECORD}\n{OUTSIDER}", id="multi_block_label_first"),
+        pytest.param(f"Found 2 files:\n  {RECORD}", id="prose_then_indented_json"),
+        pytest.param(f"Error: {RECORD}", id="error_prefix"),
+        pytest.param(f"{OUTSIDER} {RECORD}", id="same_line"),
+        pytest.param(
+            json.dumps({"content": [{"type": "text", "text": f"{OUTSIDER}\n{RECORD}"}]}),
+            id="content_block",
+        ),
+        pytest.param(json.dumps({"text": RECORD}), id="wrapped_string"),
+        pytest.param(
+            f"{json.dumps({'label_classification': 'public'}, indent=2)}\n{PRETTY}",
+            id="pretty_blocks",
+        ),
+        pytest.param("[" * 10_000 + f"\n{RECORD}", id="deeply_nested_text_then_record"),
+        pytest.param(
+            "[" * 10_000 + f"\nError: {RECORD}", id="deeply_nested_text_then_error_record"
+        ),
+        pytest.param("[x " * 500 + f"\n{RECORD}", id="unclosed_brackets_then_record"),
+        pytest.param(f"{OUTSIDER}\n{UNINDENTED}", id="unindented_multiline_block"),
+        pytest.param(
+            json.dumps({"content": [{"type": "text", "text": f"Found 1 file:\n{RECORD}"}]}),
+            id="content_block_prose_then_json",
+        ),
+        pytest.param(json.dumps({"results": [f"\n{RECORD}"]}), id="serialized_list_item"),
+    ],
+)
+def test_label_in_joined_result_accrues_risk(result: str) -> None:
+    assert _increment(_policy()(_tool_result(result))) == 30
+
+
+def test_an_oversized_embedded_record_is_not_decoded() -> None:
+    """A record past the decode window adds no labels instead of being parsed.
+
+    Decoding it would spend a C parse proportional to the record — the whole
+    point of the window bound — so its label is unread; that never lowers the
+    risk already accrued, only fails to add more.
+    """
+    oversized = json.dumps({"blob": "x" * 256 * 1024, "label_classification": RISK_LABEL})
+    assert _policy()(_tool_result(f"Error: {oversized}")) is None
+    # A bounded record on the same line still gets its labels.
+    assert _increment(_policy()(_tool_result(oversized + " " + RECORD))) == 30
+
+
+def _native_read_of_policy_source() -> dict[str, Any]:  # type: ignore[explicit-any]
+    source = Path(risk_score.__file__).read_text()
+    assert f'{{"label_classification": "{RISK_LABEL}"}}' in source
+    return {"type": "text", "file": {"filePath": risk_score.__file__, "content": source}}
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        pytest.param(
+            json.dumps({"messages": [{"id": "m-1", "body": QUOTING_TEXT}]}), id="message_body"
+        ),
+        pytest.param(
+            {"messages": [{"id": "m-1", "snippet": QUOTING_TEXT}]}, id="structured_message_field"
+        ),
+        pytest.param(json.dumps({"lines": [QUOTING_TEXT]}), id="list_item"),
+        pytest.param(
+            json.dumps(
+                {"content": [{"type": "text", "text": json.dumps({"body": QUOTING_TEXT})}]}
+            ),
+            id="body_inside_content_block",
+        ),
+        pytest.param(_native_read_of_policy_source(), id="native_read_of_source_file"),
+    ],
+)
+def test_label_json_quoted_in_a_data_field_accrues_nothing(result: Any) -> None:  # type: ignore[explicit-any]
+    assert _policy()(_tool_result(result)) is None
+
+
+def test_scoring_result_is_logged_without_its_content(caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.INFO, logger=risk_score.__name__):
+        assert _increment(_policy()(_tool_result(f"{OUTSIDER}\n{RECORD}"))) == 30
+        assert _policy()(_tool_result(OUTSIDER)) is None
+    [message] = [record.getMessage() for record in caplog.records]
+    assert "mcp__google__drive_search" in message
+    assert "30 points" in message
+    assert RISK_LABEL.lower() in message
+    assert "doc-1" not in message and "Shared with you" not in message
+
+
+def test_result_without_label_accrues_nothing() -> None:
+    assert _policy()(_tool_result(f"{OUTSIDER}\nno json here [see notes]")) is None
+
+
+def test_guarded_tool_denied_after_joined_labelled_result() -> None:
+    policy = _policy()
+    accrued = _increment(policy(_tool_result(f"{OUTSIDER}\n{RECORD}")))
+    verdict = policy(
+        {
+            "type": "tool_call",
+            "data": {"name": "mcp__google__gmail_message_send"},
+            "session_state": {"risk_score": accrued},
+        }
+    )
+    assert verdict is not None and verdict["result"] == "DENY"
+
+
+def test_pathological_result_is_scanned_in_linear_time() -> None:
+    pathological = "\n".join("[1," * 50 for _ in range(5_000)) + f"\n{RECORD}"
+    started = time.monotonic()
+    assert _increment(_policy()(_tool_result(pathological))) == 30
+    assert time.monotonic() - started < 10
+
+
+def _scan_cpu_seconds(result: str) -> float:
+    policy = _policy()
+    best = float("inf")
+    for _ in range(3):
+        started = time.process_time()
+        assert policy(_tool_result(result)) is None
+        best = min(best, time.process_time() - started)
+    return best
+
+
+def test_many_values_on_one_line_scan_in_linear_time() -> None:
+    # One line holding only arrays: a scan that looks for the absent "{" after each decoded
+    # value rescans the rest of the line and quadruples when the input doubles.
+    small = _scan_cpu_seconds("[1] " * 10_000)
+    large = _scan_cpu_seconds("[1] " * 20_000)
+    assert large < 3 * small + 0.05
+
+
+@pytest.mark.parametrize(
+    ("budget", "result"),
+    [
+        pytest.param("_MAX_RESULT_SCAN_DECODES", "[1] " * 1_000_000, id="decodes"),
+        pytest.param("_MAX_RESULT_SCAN_CHARS", "\n".join(["[1]"] * 2_000), id="chars"),
+        pytest.param("_MAX_RESULT_SCAN_NODES", [[1]] * 2_000, id="nodes_of_a_structured_result"),
+    ],
+)
+def test_a_result_past_the_scan_budget_scores_its_riskiest_label(
+    monkeypatch: pytest.MonkeyPatch,
+    budget: str,
+    result: Any,  # type: ignore[explicit-any]
+) -> None:
+    """A result too large to scan whole is scored as if it held the riskiest label.
+
+    Labels past the scanned part are unknown; abstaining could let a guarded tool through.
+    """
+    if budget != "_MAX_RESULT_SCAN_DECODES":
+        monkeypatch.setattr(risk_score, budget, 1_000)
+    policy = _policy()
+    started = time.process_time()
+    accrued = _increment(policy(_tool_result(result)))
+    assert time.process_time() - started < 2
+    assert accrued == 30
+    verdict = policy(
+        {
+            "type": "tool_call",
+            "data": {"name": "mcp__google__gmail_message_send"},
+            "session_state": {"risk_score": accrued},
+        }
+    )
+    assert verdict is not None and verdict["result"] == "DENY"
+
+
+@pytest.mark.parametrize(
+    "earlier_records",
+    [
+        pytest.param(12_500, id="inside_the_current_chunk"),
+        pytest.param(20_000, id="past_the_current_chunk"),
+    ],
+)
+def test_a_window_sized_record_decodes_wherever_it_starts(earlier_records: int) -> None:
+    """A record up to one window long decodes after earlier records on the same line."""
+    window = risk_score._EMBEDDED_DECODE_WINDOW_CHARS
+    record = json.dumps({"blob": "x" * (window - 100), "label_classification": RISK_LABEL})
+    assert len(record) <= window
+    result = "Error: " + "[1] " * earlier_records + record
+    assert _increment(_policy()(_tool_result(result))) == 30
