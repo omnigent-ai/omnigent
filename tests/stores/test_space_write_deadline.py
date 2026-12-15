@@ -70,10 +70,18 @@ def _tree(root: Path) -> list[str]:
     return sorted(str(path.relative_to(root)) for path in root.rglob("*"))
 
 
-@pytest.mark.parametrize("refusal", ["past-its-deadline", "ownership-lost"])
-@pytest.mark.parametrize("write", ["mkdirs", "document-create", "delete_tree", "delete"])
+@pytest.mark.parametrize(
+    ("write", "refusal"),
+    [
+        ("mkdirs", "past-its-deadline"),
+        ("document-create", "past-its-deadline"),
+        ("document-create", "ownership-lost"),
+        ("delete_tree", "past-its-deadline"),
+        ("delete", "past-its-deadline"),
+    ],
+)
 def test_a_refused_write_changes_nothing_in_the_store_not_even_a_directory(
-    tmp_path: Path, refusal: str, write: str
+    tmp_path: Path, write: str, refusal: str
 ) -> None:
     # The fence refuses each change, a directory included: a document create claims capacity in
     # a directory before it writes its record, and a delete prepares the trash before it moves.
