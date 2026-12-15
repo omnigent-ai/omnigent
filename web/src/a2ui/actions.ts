@@ -67,6 +67,8 @@ export async function submitAction(
       headers: { "content-type": "application/json" },
       body,
       signal: controller.signal,
+      // A 429 comes back as a rejected action the user can send again.
+      retryRateLimited: false,
     }).then(readActionResponse);
     // When the timeout wins, the aborted exchange still rejects later; nothing waits on it.
     exchange.catch(() => {});
