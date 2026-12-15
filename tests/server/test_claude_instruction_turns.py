@@ -294,6 +294,30 @@ def test_a_stale_write_to_a_shared_bridge_never_lands_last(
     ):
         assert (shared / name).read_text().endswith("C")
 
+    # A newer write whose prompt file lands but whose startup write fails must still fence
+    # an older write that resumes afterwards, and the failed newer write stays retryable.
+    delayed, failing = (
+        instructions.claim_instructions_publication(),
+        instructions.claim_instructions_publication(),
+    )
+    startup_fails = True
+    real_startup_write = bridge.write_startup_instructions_update
+
+    def write_startup_unless_failing(bridge_dir: Path, text: str) -> None:
+        if startup_fails and text.endswith("D"):
+            raise OSError("startup write failed")
+        real_startup_write(bridge_dir, text)
+
+    monkeypatch.setattr(bridge, "write_startup_instructions_update", write_startup_unless_failing)
+    with pytest.raises(OSError):
+        instructions.deliver_in_claim_order(shared, "D", publication=failing)
+    instructions.deliver_in_claim_order(shared, "E", publication=delayed)
+    assert (shared / bridge.CLAUDE_INSTRUCTIONS_UPDATE_FILE).read_text().endswith("D")
+    assert not (shared / bridge.CLAUDE_STARTUP_INSTRUCTIONS_UPDATE_FILE).read_text().endswith("E")
+    startup_fails = False
+    instructions.deliver_in_claim_order(shared, "D", publication=failing)
+    assert (shared / bridge.CLAUDE_STARTUP_INSTRUCTIONS_UPDATE_FILE).read_text().endswith("D")
+
 
 def test_a_relaunch_barrier_skips_an_older_write_but_not_a_newer_one(
     tmp_path: Path, monkeypatch: Any
