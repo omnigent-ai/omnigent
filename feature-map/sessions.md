@@ -468,6 +468,9 @@ the header menu), and each place is a separate entry point.
   work before notifying** holds a finished turn's notification and unread dot
   while the session's background work outlives the turn, then delivers them
   once it ends. Approvals, questions, failures and Mark as unread are not held.
+  The separate macOS desktop delivery mode, sound, preview, test notification,
+  and system-settings controls are mapped under `desktop-notifications` in
+  [Preferences and config defaults](./preferences.md).
 - `project`: **Move session → Projects** in the sidebar (Add to project in the header) puts a session in a
   project folder from the row menu, the header menu, or the header's folder tag.
   Agents file sessions the same way with `sys_session_update` (see
@@ -1135,6 +1138,9 @@ Mark all as read skips a held session, as it skips a running one.
 Sub-agents and async waits already show the session as running, so their parent
 never notifies early. Approvals, questions, failed turns and Mark as unread
 notify or show as before. Turning the setting off releases held notifications.
+This browser-local hold applies before either browser or desktop delivery. It is
+independent of Settings → Notifications in the macOS desktop app, which decides
+whether the focused active conversation notifies and configures its native sound.
 
 **Project folder:** right-click its header or open its three-dot menu, then
 choose Rename project. Start typing as soon as the dialog opens. Or double-click

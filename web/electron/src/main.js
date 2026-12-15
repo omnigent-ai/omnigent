@@ -4130,6 +4130,7 @@ async function confirmHostEnrollment(win) {
 function signalForeground() {
   try {
     if (process.platform === "darwin" && app.dock) {
+      if (activeWindow()?.isFocused()) return;
       // "informational" bounces once; "critical" bounces until focused. We use
       // the gentler one — this is an FYI, not an alert.
       app.dock.bounce("informational");
@@ -5165,7 +5166,7 @@ function registerIpc() {
     ) {
       throw new Error("Invalid notification settings");
     }
-    const settings = loadSettings();
+    const settings = loadSettings({ strict: true });
     if (patch.mode !== undefined) settings.notification_mode = patch.mode;
     if (patch.soundEnabled !== undefined) settings.notification_sound_enabled = patch.soundEnabled;
     if (patch.soundName !== undefined) settings.notification_sound_name = patch.soundName;

@@ -409,11 +409,22 @@ describe("native notification mode", () => {
     expect(desktop.openNotificationSettings).toHaveBeenCalledOnce();
   });
 
-  it("reports unavailable settings on old shells and preserves save failures", async () => {
+  it("reports notification settings methods unavailable on old shells", async () => {
     setElectron(true);
     await expect(getNativeNotificationSettings()).resolves.toBeNull();
     await expect(setNativeNotificationSettings({ mode: "always" })).rejects.toThrow(
       /Update the desktop app/,
+    );
+  });
+
+  it("preserves a notification settings save rejection from a current shell", async () => {
+    setElectron(true);
+    const desktop = (window as unknown as { omnigentDesktop: Record<string, unknown> })
+      .omnigentDesktop;
+    desktop.setNotificationSettings = vi.fn().mockRejectedValue(new Error("settings write failed"));
+
+    await expect(setNativeNotificationSettings({ mode: "always" })).rejects.toThrow(
+      /settings write failed/,
     );
   });
   it("reads and subscribes to the Electron preference", async () => {

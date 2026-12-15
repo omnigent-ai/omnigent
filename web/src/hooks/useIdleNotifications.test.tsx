@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type * as BrowserNotifications from "@/lib/browserNotifications";
 import type * as NativeBridge from "@/lib/nativeBridge";
 import {
   useConversations as useTestConversations,
@@ -25,10 +26,10 @@ vi.mock("@/lib/routing", () => ({ useNavigate: () => navigateMock }));
 
 vi.mock("@/hooks/useConversations", () => ({ useConversations: vi.fn() }));
 
-vi.mock("@/lib/browserNotifications", () => ({
+vi.mock("@/lib/browserNotifications", async (importOriginal) => ({
+  ...(await importOriginal<typeof BrowserNotifications>()),
   getNotificationPermission: vi.fn(),
   requestNotificationPermission: vi.fn(),
-  showNotification: vi.fn(),
 }));
 
 // Keep notification-mode calls on the real nativeBridge wrappers. Only the
@@ -56,7 +57,6 @@ import type { Conversation } from "@/hooks/useConversations";
 import {
   getNotificationPermission,
   requestNotificationPermission,
-  showNotification,
 } from "@/lib/browserNotifications";
 import { onNativeNotificationActivated, setBadgeCount } from "@/lib/nativeBridge";
 import { fetchLastAssistantText } from "@/lib/lastAssistantText";
@@ -75,7 +75,15 @@ import { useIdleNotifications } from "./useIdleNotifications";
 const useConvMock = vi.mocked(useConversations);
 const getPermMock = vi.mocked(getNotificationPermission);
 const requestPermMock = vi.mocked(requestNotificationPermission);
-const showMock = vi.mocked(showNotification);
+interface DeliveredNotification {
+  title: string;
+  body?: string;
+  tag?: string;
+  navigatePath?: string;
+  onClick?: () => void;
+}
+
+const showMock = vi.fn<(params: DeliveredNotification) => void>();
 const onNativeActivatedMock = vi.mocked(onNativeNotificationActivated);
 const setBadgeMock = vi.mocked(setBadgeCount);
 const fetchPreviewMock = vi.mocked(fetchLastAssistantText);
@@ -88,6 +96,10 @@ function installNotificationPreload(): void {
   Object.assign(window, {
     omnigentDesktop: {
       kind: "electron",
+      notify: async (params: DeliveredNotification) => {
+        showMock(params);
+        return true;
+      },
       getNotificationMode: () => getNotificationMode(),
       onNotificationModeChanged: (callback: (mode: NotificationMode) => void) => {
         notificationModeChanged = callback;
@@ -160,6 +172,25 @@ beforeEach(() => {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   navigateMock.mockReset();
   showMock.mockReset();
+  const notificationConstructor = vi.fn(function (
+    this: Notification,
+    title: string,
+    options?: NotificationOptions,
+  ) {
+    Object.assign(this, { close: vi.fn(), onclick: null });
+    const delivered: DeliveredNotification = {
+      title,
+      body: options?.body,
+      tag: options?.tag,
+      onClick: () => this.onclick?.(new Event("click")),
+    };
+    showMock(delivered);
+  });
+  Object.assign(notificationConstructor, {
+    permission: "granted",
+    requestPermission: vi.fn().mockResolvedValue("granted"),
+  });
+  vi.stubGlobal("Notification", notificationConstructor);
   requestPermMock.mockReset();
   setBadgeMock.mockClear();
   onNativeActivatedMock.mockClear();
@@ -186,6 +217,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.useRealTimers();
+  vi.unstubAllGlobals();
   vi.restoreAllMocks();
   clearSessionMuteState();
   localStorage.removeItem(HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_STORAGE_KEY);
@@ -286,15 +318,18 @@ describe("useIdleNotifications turn-end transitions", () => {
     showMock.mock.calls[0][0].onClick?.();
     // Click routes to the session's chat page.
     expect(navigateMock).toHaveBeenCalledWith("/c/a");
-    // The desktop shell can't carry the onClick closure across IPC, so the
-    // same destination is also passed as a plain path for the native path.
-    expect(showMock.mock.calls[0][0].navigatePath).toBe("/c/a");
   });
 
   it("routes to the conversation when the desktop shell reports a notification click", async () => {
     installNotificationPreload();
     setConversations([conv("a", "running")]);
-    renderHook(() => useIdleNotifications());
+    const { rerender } = renderHook(() => useIdleNotifications());
+    await flushPreview();
+
+    setConversations([conv("a", "idle")]);
+    rerender();
+    await settle();
+    expect(showMock.mock.calls[0][0].navigatePath).toBe("/c/a");
 
     // The hook registers one native-activation listener; grab its callback
     // and simulate the shell delivering a clicked notification's path.
