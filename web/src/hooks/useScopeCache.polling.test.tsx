@@ -8,6 +8,7 @@ import { resolveIdentity } from "@/lib/identity";
 import { sessionUpdatesSocket } from "@/lib/sessionUpdatesSocket";
 import { sessionRowsPage } from "@/lib/sidebarData";
 import { wireListRow } from "@/test/sessionListWire";
+import { useProjects } from "./useConversations";
 import { useScopeCache } from "./useScopeCache";
 
 // Only the browser transport is replaced; the socket's subscription and watchdog stay real.
@@ -64,6 +65,13 @@ beforeEach(async () => {
       return Response.json({ features: { reduced_ui_polling: serverReducedPolling } });
     }
     if (url.pathname === "/v1/me") return Response.json({ user_id: "alice" });
+    if (url.pathname === "/v1/sessions/projects") {
+      requests.push(url);
+      return Response.json(
+        listStatus === 200 ? [{ id: "project", name: "Project" }] : { detail: "List unavailable" },
+        { status: listStatus },
+      );
+    }
     if (url.pathname === "/v1/sessions") {
       requests.push(url);
       if (listStatus !== 200)
@@ -118,15 +126,21 @@ async function advance(duration: number) {
 }
 
 // A cached flag can otherwise strand an already-mounted list on its old cadence.
-it("switches connected polling on, off and on after stale show and reconnect triggers", async () => {
+it("switches session and project polling on, off and on after stale show and reconnect triggers", async () => {
   let hidden = false;
   vi.spyOn(document, "visibilityState", "get").mockImplementation(() =>
     hidden ? "hidden" : "visible",
   );
   await connect();
-  renderHook(() => useScopeCache("mine", 60_000), { wrapper });
+  renderHook(
+    () => {
+      useScopeCache("mine", 60_000);
+      useProjects();
+    },
+    { wrapper },
+  );
   await advance(60_001);
-  expect(requests).toHaveLength(1);
+  expect(requests).toHaveLength(2);
   const initialInfoRequests = infoRequests;
   serverReducedPolling = false;
   hidden = true;
@@ -147,7 +161,7 @@ it("switches connected polling on, off and on after stale show and reconnect tri
   expect(infoRequests).toBe(initialInfoRequests + 1);
   const afterShow = requests.length;
   await advance(60_000);
-  expect(requests).toHaveLength(afterShow + 1);
+  expect(requests).toHaveLength(afterShow + 2);
   document.dispatchEvent(new Event("visibilitychange"));
   expect(infoRequests).toBe(initialInfoRequests + 1);
   await advance(240_001);
@@ -162,7 +176,7 @@ it("switches connected polling on, off and on after stale show and reconnect tri
   await advance(60_000);
   expect(requests).toHaveLength(afterReconnect);
   await advance(240_000);
-  expect(requests).toHaveLength(afterReconnect + 1);
+  expect(requests).toHaveLength(afterReconnect + 2);
 });
 
 // Each scope must stop its old HTTP cadence while push is live, then recover after a drop.
@@ -257,4 +271,68 @@ it.each([false, 0] as const)("keeps polling disabled with interval %s", async (i
   renderHook(() => useScopeCache("mine", interval), { wrapper });
   await advance(300_001);
   expect(requests).toHaveLength(1);
+});
+
+it.each([true, false])(
+  "paces project reconciliation with reduced_ui_polling=%s and restores it after a drop",
+  async (reducedPolling) => {
+    const info = await resolveServerInfo();
+    info.features.reduced_ui_polling = reducedPolling;
+    const socket = await connect();
+    const { result } = renderHook(() => useProjects(), { wrapper });
+    await advance(1);
+    expect(result.current.data).toEqual([{ id: "project", name: "Project" }]);
+    expect(requests).toHaveLength(1);
+
+    await advance(60_000);
+    expect(requests).toHaveLength(reducedPolling ? 1 : 2);
+    if (!reducedPolling) return;
+
+    await advance(240_000);
+    expect(requests).toHaveLength(2);
+    await act(async () => {
+      socket.close();
+    });
+    const beforeDrop = requests.length;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+    expect(requests).toHaveLength(beforeDrop + 1);
+    await act(async () => {
+      BrowserSocket.latest.open();
+    });
+    await advance(60_000);
+    expect(requests).toHaveLength(beforeDrop + 1);
+    await advance(240_000);
+    expect(requests).toHaveLength(beforeDrop + 2);
+  },
+);
+
+it("keeps project push invalidations immediate and recovers failed reads at the normal cadence", async () => {
+  await connect();
+  const { result } = renderHook(() => useProjects(), { wrapper });
+  await advance(1);
+  expect(requests).toHaveLength(1);
+
+  await act(async () => {
+    await client.invalidateQueries({ queryKey: ["projects"] });
+  });
+  expect(requests).toHaveLength(2);
+  listStatus = 503;
+  await act(async () => {
+    await result.current.refetch();
+  });
+  await advance(1);
+  expect(result.current.isError).toBe(true);
+  const failedRequests = requests.length;
+  listStatus = 200;
+  await advance(60_001);
+  expect(requests).toHaveLength(failedRequests + 1);
+  expect(result.current.data).toEqual([{ id: "project", name: "Project" }]);
+  expect(result.current.isSuccess).toBe(true);
+
+  await advance(60_000);
+  expect(requests).toHaveLength(failedRequests + 1);
+  await advance(240_000);
+  expect(requests).toHaveLength(failedRequests + 2);
 });

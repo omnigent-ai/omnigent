@@ -79,6 +79,7 @@ import {
 import { ApiError, apiErrorFromResponse, stopSession } from "@/lib/sessionsApi";
 import { isStaleCursorError, useRestartOnStaleCursor } from "@/lib/staleCursor";
 import { isRetryableRequestError } from "@/lib/queryRetry";
+import { reducedUiPollingEnabled } from "@/lib/capabilities";
 import { sessionRoutingHostId, setSessionHost, setSessionParent } from "@/lib/sessionHost";
 import {
   createProject as apiCreateProject,
@@ -102,6 +103,7 @@ import { isSessionWorking } from "./useSessionState";
 export const CONNECTED_STREAM_REFETCH_INTERVAL_MS = 60_000;
 export const DISCONNECTED_STREAM_REFETCH_INTERVAL_MS = 45_000;
 export const PROJECTS_REFETCH_INTERVAL_MS = 60_000;
+const CONNECTED_PROJECTS_REFETCH_INTERVAL_MS = 5 * 60_000;
 
 /**
  * Client-side deadline for a *search* page fetch (`?search_query=`). Content
@@ -2763,6 +2765,7 @@ export function useProjects({
   enabled = true,
   subscribed = true,
 }: { enabled?: boolean; subscribed?: boolean } = {}) {
+  const streamConnected = useSessionUpdatesConnected();
   return useQuery<ProjectSummary[]>({
     queryKey: ["projects"],
     queryFn: async ({ signal }) => {
@@ -2772,8 +2775,16 @@ export function useProjects({
     },
     staleTime: 30_000,
     // A `projects_changed` push reaches only the updates streams on the replica
-    // that handled the write, so this poll picks up projects made elsewhere.
-    refetchInterval: PROJECTS_REFETCH_INTERVAL_MS,
+    // that handled the write; keep a slower reconciliation for other replicas.
+    refetchInterval: ({ state }) => {
+      if (!enabled) return false;
+      return reducedUiPollingEnabled() &&
+        streamConnected &&
+        state.status === "success" &&
+        state.fetchFailureCount === 0
+        ? CONNECTED_PROJECTS_REFETCH_INTERVAL_MS
+        : PROJECTS_REFETCH_INTERVAL_MS;
+    },
     enabled,
     subscribed,
   });
