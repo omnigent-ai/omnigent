@@ -90,6 +90,10 @@ logger = logging.getLogger(__name__)
 
 _TMUX_CONFIG_PATH = os.devnull
 _TMUX_CONVERSATION_LINK_OPTION = "@omnigent-conversation-link"
+# Holds the launch directory: ``new-session -c`` would expand a format in the
+# path (e.g. ``#(cmd)``) as a tmux job outside the sandbox, while an option's
+# value is substituted without a second expansion.
+_TMUX_START_DIR_OPTION = "@omnigent-start-dir"
 
 _TMUX_START_ON_ATTACH_CHANNEL = "omnigent-start-on-attach"
 # Each terminal instance lives in a private tmpdir with this prefix
@@ -1990,6 +1994,13 @@ class TerminalInstance:
                 _TMUX_CONVERSATION_LINK_OPTION,
                 self.conversation_link or _TMUX_EMPTY_OPTION_VALUE,
             ],
+            # A trailing ``;`` would end the tmux command, so it is escaped.
+            [
+                "set-option",
+                "-g",
+                _TMUX_START_DIR_OPTION,
+                f"{host_cwd[:-1]}\\;" if host_cwd.endswith(";") else host_cwd,
+            ],
         ]
         if self.tmux_start_on_attach:
             option_commands.append(
@@ -2028,7 +2039,7 @@ class TerminalInstance:
                         "-y",
                         "24",
                         "-c",
-                        host_cwd,
+                        f"#{{{_TMUX_START_DIR_OPTION}}}",
                         inner_str,
                     ],
                     *pane_died_hook,
