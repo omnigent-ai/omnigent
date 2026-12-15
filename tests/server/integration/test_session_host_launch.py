@@ -2754,6 +2754,7 @@ async def test_saved_native_input_runner_never_connects_fails_once(
             connection = app.state.host_registry.get(_HOST_ID)
             for _ in range(3):
                 await recoverer.recover(connection, [])
+            await recoverer.wait_for_deliveries()
         finally:
             if responder is not None:
                 responder.cancel()

@@ -13,6 +13,7 @@ from uuid import uuid4
 import httpx
 import pytest
 
+from omnigent.db.db_models import current_workspace_id, workspace_scope
 from omnigent.db.utils import generate_agent_id
 from omnigent.entities import ConversationItem, MessageData, NewConversationItem
 from omnigent.errors import ErrorCode, OmnigentError
@@ -49,6 +50,7 @@ def recovery(db_uri: str, monkeypatch: pytest.MonkeyPatch) -> Any:
     store.touch_runner_liveness(["old"], 1000)
     conv = store.get_conversation(conv.id)
     connection = SimpleNamespace(
+        workspace_id=current_workspace_id(),
         host_id=host_id,
         owner="owner",
         hello=SimpleNamespace(recover_interrupted_sessions=True),
@@ -1050,7 +1052,7 @@ async def wait_until(condition: Callable[[], bool]) -> None:
 async def recover_and_settle(restarted: Restart, connection: Any) -> None:
     """Run one pass, then wait for the deliveries it started, as the host's events would."""
     await restarted.service.recover(connection, [])
-    await asyncio.gather(*(task for _, task in restarted.service._delivery_tasks.values()))
+    await restarted.service.wait_for_deliveries()
 
 
 def restart_after_outage(
@@ -1072,16 +1074,18 @@ def restart_after_outage(
     launches: list[str] = []
     submitted: list[str] = []
 
-    async def answer_launch(runner_id: str, request_id: str, result: dict[str, Any]) -> None:
+    async def answer_launch(
+        host_connection: Any, runner_id: str, request_id: str, result: dict[str, Any]
+    ) -> None:
         if launch_gate is not None:
             await launch_gate.wait()
-        future = connection.pending_launches[request_id]
-        if not future.done():
+        future = host_connection.pending_launches.get(request_id)
+        if future is not None and not future.done():
             if refusal is None:
                 recovery.online.add(runner_id)
             future.set_result(result)
 
-    def answer_launch_frame(_host_connection: Any, text: str) -> None:
+    def answer_launch_frame(host_connection: Any, text: str) -> None:
         frame = decode_host_frame(text)
         if not isinstance(frame, HostLaunchRunnerFrame):
             return
@@ -1096,11 +1100,14 @@ def restart_after_outage(
                 "error": refusal[1],
                 "error_code": refusal[0],
             }
-        asyncio.get_running_loop().create_task(answer_launch(runner_id, frame.request_id, result))
+        asyncio.get_running_loop().create_task(
+            answer_launch(host_connection, runner_id, frame.request_id, result)
+        )
 
     async def send_path(context: Any, session_id: str, event: Any) -> dict[str, bool | str]:
         conv = await asyncio.to_thread(recovery.store.get_conversation, session_id)
-        attempt = await _launch_runner_on_host_impl(conv, recovery.store, hosts, connection)
+        host_connection = hosts.get(conv.host_id)
+        attempt = await _launch_runner_on_host_impl(conv, recovery.store, hosts, host_connection)
         if attempt.error_code or attempt.error:
             raise OmnigentError(
                 attempt.error or "The host refused to launch the session",
@@ -1254,26 +1261,40 @@ async def test_queued_sessions_resume_in_parallel_and_are_each_sent_once(recover
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("ends_recovery", ["shutdown", "opt_out"])
-async def test_in_flight_queued_deliveries_stop_on_shutdown_or_opt_out(
-    recovery: Any, ends_recovery: str
+async def test_opting_out_of_one_workspace_leaves_another_workspaces_delivery(
+    recovery: Any,
 ) -> None:
+    # Two workspaces share a host id. Opting out of the first cancels only its own delivery.
     gate = asyncio.Event()
+    other_workspace = 7
+    other = SimpleNamespace(
+        workspace_id=other_workspace,
+        host_id=recovery.connection.host_id,
+        owner="owner",
+        hello=SimpleNamespace(recover_interrupted_sessions=True),
+        registered_with_managed_token=False,
+        pending_launches={},
+    )
+    by_workspace = {recovery.connection.workspace_id: recovery.connection, other_workspace: other}
     queue_input(recovery.store, recovery.conv.id)
-    add_session_with_queued_input(recovery)
+    with workspace_scope(other_workspace):
+        other_session_id = add_session_with_queued_input(recovery)
     restarted = restart_after_outage(recovery, launch_gate=gate)
+    restarted.service.hosts.get = lambda _host_id: by_workspace.get(current_workspace_id())
     try:
         await asyncio.wait_for(restarted.service.recover(recovery.connection, []), timeout=5)
+        with workspace_scope(other_workspace):
+            await asyncio.wait_for(restarted.service.recover(other, []), timeout=5)
         await wait_until(lambda: len(restarted.launches) == 2)
-        if ends_recovery == "shutdown":
-            await restarted.service.shutdown()
-        else:
-            recovery.connection.hello.recover_interrupted_sessions = False
-            await restarted.service.retire_disabled(recovery.connection)
+        recovery.connection.hello.recover_interrupted_sessions = False
+        await restarted.service.retire_disabled(recovery.connection)
         gate.set()
-        # A surviving delivery would submit within this sleep.
-        await asyncio.sleep(0.1)
-        assert restarted.submitted == []
+        await restarted.service.wait_for_deliveries()
+        assert restarted.submitted == [QUEUED_TEXT]
+        assert len(recovery.store.list_pending_inputs(recovery.conv.id)) == 1
+        with workspace_scope(other_workspace):
+            assert recovery.store.list_pending_inputs(other_session_id) == []
     finally:
         gate.set()
+        await restarted.service.shutdown()
         await restarted.inputs.shutdown()

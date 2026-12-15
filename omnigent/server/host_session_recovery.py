@@ -35,6 +35,9 @@ if TYPE_CHECKING:
 
 _logger = logging.getLogger(__name__)
 
+# (workspace_id, session_id) or (workspace_id, host_id); ids are unique per workspace.
+_Scope = tuple[int, str]
+
 
 def record_turn(
     store: ConversationStore,
@@ -199,8 +202,8 @@ class HostSessionRecoverer:
         self.startup_inputs = startup_inputs
         self.app = app
         self._retirement_tasks: set[asyncio.Task[None]] = set()
-        # Queued-input deliveries, one task per session, with the session's host.
-        self._delivery_tasks: dict[str, tuple[str | None, asyncio.Task[None]]] = {}
+        # Queued-input deliveries by (workspace, session), owned by (workspace, host).
+        self._delivery_tasks: dict[_Scope, tuple[_Scope, asyncio.Task[None]]] = {}
         self._validate_prompt(recovery_prompt)
         for config in sandbox_config.configs if sandbox_config is not None else ():
             settings = (config.host_config or {}).get("host", {})
@@ -309,7 +312,8 @@ class HostSessionRecoverer:
         ):
             return
         # Opted out: the host's queued deliveries stop with its recovery episodes.
-        await asyncio.gather(*self._cancel_deliveries(connection.host_id), return_exceptions=True)
+        owner = (connection.workspace_id, connection.host_id)
+        await asyncio.gather(*self._cancel_deliveries(owner), return_exceptions=True)
         after = None
         while self.hosts.get(connection.host_id) is connection:
             ids = await asyncio.to_thread(
@@ -386,7 +390,7 @@ class HostSessionRecoverer:
             return
         queued = await asyncio.to_thread(self.store.list_pending_inputs, session_id)
         if queued:
-            await self._deliver_queued_input(conv, queued, live_runners)
+            await self._deliver_queued_input(connection, conv, queued, live_runners)
             return
         recovery = await asyncio.to_thread(self.store.get_session_recovery, session_id)
         if recovery is not None:
@@ -538,29 +542,39 @@ class HostSessionRecoverer:
             if attempt.attempts >= MAX_RECOVERY_ATTEMPTS:
                 await self._fail(conv, retry, f"Automatic session recovery stopped: {exc}")
 
-    def _delivering(self, session_id: str) -> bool:
-        entry = self._delivery_tasks.get(session_id)
+    def _delivering(self, key: _Scope) -> bool:
+        entry = self._delivery_tasks.get(key)
         return entry is not None and not entry[1].done()
 
-    def _cancel_deliveries(self, host_id: str | None = None) -> list[asyncio.Task[None]]:
-        """Cancel the queued deliveries of one host, or of every host, and return them."""
+    def _cancel_deliveries(self, owner: _Scope | None = None) -> list[asyncio.Task[None]]:
+        """Cancel the deliveries one (workspace, host) owns, or every one, and return them."""
         tasks = [
             task
-            for owner, task in self._delivery_tasks.values()
-            if host_id is None or owner == host_id
+            for entry_owner, task in self._delivery_tasks.values()
+            if owner is None or entry_owner == owner
         ]
         for task in tasks:
             task.cancel()
         return tasks
 
-    def _delivery_done(self, session_id: str, task: asyncio.Task[None]) -> None:
-        if (entry := self._delivery_tasks.get(session_id)) is not None and entry[1] is task:
-            del self._delivery_tasks[session_id]
+    def _delivery_done(self, key: _Scope, task: asyncio.Task[None]) -> None:
+        if (entry := self._delivery_tasks.get(key)) is not None and entry[1] is task:
+            del self._delivery_tasks[key]
         if not task.cancelled() and (error := task.exception()) is not None:
-            _logger.error("Queued input delivery failed for %s", session_id, exc_info=error)
+            _logger.error("Queued input delivery failed for %s", key[1], exc_info=error)
+
+    async def wait_for_deliveries(self) -> None:
+        """Wait until the queued deliveries started so far have finished; failures are logged."""
+        await asyncio.gather(
+            *(task for _, task in list(self._delivery_tasks.values())), return_exceptions=True
+        )
 
     async def _deliver_queued_input(
-        self, conv: Conversation, queued: list[ConversationItem], live_runners: list[str]
+        self,
+        connection: HostConnection,
+        conv: Conversation,
+        queued: list[ConversationItem],
+        live_runners: list[str],
     ) -> None:
         """Deliver saved input through the send path once its host is back.
 
@@ -571,7 +585,8 @@ class HostSessionRecoverer:
         startup = self.startup_inputs
         if startup is None or self.app is None or conv.labels.get(STARTUP_LABEL) == "cancelled":
             return
-        if self._delivering(conv.id):
+        key = (connection.workspace_id, conv.id)
+        if self._delivering(key):
             return
         head = next((item for item in queued if item.status != "failed"), None)
         if head is None:
@@ -586,8 +601,8 @@ class HostSessionRecoverer:
         task = asyncio.create_task(
             startup._deliver(self.app, conv.id, head), name=f"host-recovery-deliver-{conv.id}"
         )
-        self._delivery_tasks[conv.id] = (conv.host_id, task)
-        task.add_done_callback(lambda done: self._delivery_done(conv.id, done))
+        self._delivery_tasks[key] = ((connection.workspace_id, connection.host_id), task)
+        task.add_done_callback(lambda done: self._delivery_done(key, done))
 
     async def _continue(
         self, connection: HostConnection, conv: Conversation, attempt: SessionRecovery
