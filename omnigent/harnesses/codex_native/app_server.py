@@ -1210,7 +1210,7 @@ def codex_resume_required_model_provider(exc: BaseException) -> str | None:
 
     Codex 0.166+ resumes a thread only under its effective provider, and a
     managed config layer can outrank the launch's ``-c model_provider`` pin.
-    Codex 0.177+ also refuses a thread whose provider an organization policy
+    Codex 0.166+ also refuses a thread whose provider an organization policy
     does not allow.
 
     :param exc: The exception raised by the resume request.
