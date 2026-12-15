@@ -4592,3 +4592,98 @@ async def test_child_routing_refusal_persists_nothing(tmp_path: Path) -> None:
         assert forwarded == []
     finally:
         await runner_client.aclose()
+
+
+@pytest.mark.parametrize("parent_routing", ["on", "off"])
+async def test_child_dispatch_resolves_harness_off_loop_under_allowlist(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, parent_routing: str
+) -> None:
+    """Under an allowlist a child message never resolves its harness on the event loop.
+
+    Dispatch resolves and admits the child's harness off the loop; the child-routing
+    check before persisting reuses that result, so the allowlist adds at most that
+    one resolution to an unrestricted child dispatch.
+    """
+    import threading
+
+    from omnigent.server.routes._sessions import orchestration
+    from omnigent.server.schemas import SessionEventInput
+
+    db_uri = f"sqlite:///{tmp_path / 'chat.db'}"
+    agent_store = SqlAlchemyAgentStore(db_uri)
+    conversation_store = SqlAlchemyConversationStore(db_uri)
+    file_store = SqlAlchemyFileStore(db_uri)
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    agent_cache = AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache")
+    _ensure_default_agents(agent_store, artifact_store, agent_cache)
+    init_runtime(
+        conversation_store=conversation_store,
+        agent_store=agent_store,
+        agent_cache=agent_cache,
+        file_store=file_store,
+    )
+    polly = agent_store.get_by_name("polly")
+    assert polly is not None
+    parent = conversation_store.create_conversation(
+        title="parent", agent_id=polly.id, subagent_routing_override=parent_routing
+    )
+    real_resolve = orchestration._resolve_harness
+    polly_harness = real_resolve(parent)
+    assert polly_harness
+
+    loop_thread = threading.get_ident()
+    on_loop: dict[str, list[bool]] = {}
+
+    def _recording_resolve(conv: Any, *args: Any, **kwargs: Any) -> str | None:
+        if conv.id in on_loop:
+            on_loop[conv.id].append(threading.get_ident() == loop_thread)
+        return real_resolve(conv, *args, **kwargs)
+
+    async def _route_to_own_harness(*_a: Any, **_kw: Any) -> Any:
+        return polly_harness, None, None, None
+
+    monkeypatch.setattr(orchestration, "_resolve_harness", _recording_resolve)
+    monkeypatch.setattr(
+        "omnigent.server.smart_routing.route_session_harness", _route_to_own_harness
+    )
+    forwarded: list[bytes] = []
+    runner_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda req: (
+                forwarded.append(req.content) or httpx.Response(200, json={"status": "accepted"})
+            )
+        ),
+        base_url="http://runner",
+    )
+
+    async def _dispatch_child(allowed: frozenset[str] | None) -> list[bool]:
+        child = conversation_store.create_conversation(
+            title=f"child-{len(on_loop)}", agent_id=polly.id, parent_conversation_id=parent.id
+        )
+        on_loop[child.id] = []
+        res = await orchestration._dispatch_session_event_to_runner(
+            child.id,
+            child,
+            SessionEventInput(
+                type="message",
+                data={"role": "user", "content": [{"type": "input_text", "text": "go"}]},
+            ),
+            conversation_store,
+            runner_client,
+            agent_name=polly.name,
+            file_store=file_store,
+            artifact_store=artifact_store,
+            allowed_harnesses=allowed,
+        )
+        assert res.item_id is not None
+        return on_loop[child.id]
+
+    try:
+        unrestricted = await _dispatch_child(None)
+        restricted = await _dispatch_child(parse_allowed_harnesses([polly_harness]))
+    finally:
+        await runner_client.aclose()
+
+    assert len(forwarded) == 2
+    assert not any(restricted), restricted
+    assert len(restricted) <= len(unrestricted) + 1, (unrestricted, restricted)

@@ -9444,7 +9444,12 @@ async def _forward_event_to_runner(
         _prechecked_parent = await asyncio.to_thread(
             conversation_store.get_conversation, conv.parent_conversation_id
         )
-        _prechecked_child_harness = _resolve_harness(conv)
+        # Dispatch already resolved and admitted this harness off the loop.
+        _prechecked_child_harness = (
+            _declared_harness
+            if _declared_harness is not None
+            else await asyncio.to_thread(_resolve_harness, conv)
+        )
         if (
             _prechecked_parent is not None
             and subagent_routing_enabled(_prechecked_parent.subagent_routing_override)
