@@ -381,3 +381,42 @@ async def test_held_text_of_every_recovered_reply_is_dropped_up_to_the_first_new
 
     assert _shown(events) == ["input:msg_user", "message:a_st", "message:b_st", "message:f_live"]
     assert [e.delta for e in events if isinstance(e, OutputTextDeltaEvent)] == ["after"]
+
+
+def _status(status: str) -> object:
+    from omnigent.server.schemas import SessionStatusEvent
+
+    return SessionStatusEvent(type="session.status", conversation_id="conv_1", status=status)
+
+
+async def test_a_turn_queued_behind_the_read_prints_once_and_its_end_closes_the_overlap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.server.schemas import OutputTextDeltaEvent
+
+    opens = 0
+
+    async def stream(session_id: str, *, opened: asyncio.Event | None = None):
+        nonlocal opens
+        opens += 1
+        if opens == 1:
+            yield _consumed("msg_user", "hi")
+            raise httpx.ReadError("dropped")
+        assert opened is not None
+        opened.set()
+        # A whole turn queued behind the catch-up read, which renders it.
+        yield _status("running")
+        yield _consumed("msg_q", "question")
+        yield OutputTextDeltaEvent(type="response.output_text.delta", delta="Done.")
+        yield _done(_reply("run_a", "Done."))
+        yield _status("idle")
+        # A later, separately stored reply with the same text.
+        yield _done(_reply("msg_b", "Done."))
+        await asyncio.Event().wait()
+
+    question = {"id": "msg_q", "type": "message", "role": "user", "content": []}
+    list_items = AsyncMock(return_value=_page(question, _reply("msg_a", "Done.")))
+    events = await _pump(stream, list_items, monkeypatch, expect=4, at_start=True)
+
+    assert _shown(events) == ["input:msg_user", "input:msg_q", "message:msg_a", "message:msg_b"]
+    assert not [e for e in events if isinstance(e, OutputTextDeltaEvent)]

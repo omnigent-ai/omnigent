@@ -1353,6 +1353,10 @@ class _StreamGapTracker:
         self.start_at(None)
         self.known = False
 
+    def end_overlap(self) -> None:
+        """Stop matching live items against caught-up ones, e.g. when their turn ends."""
+        self._caught_up.clear()
+
     def is_caught_up_copy(self, item: Mapping[str, object]) -> bool:
         """Whether a live *item* repeats one a catch-up already showed.
 
@@ -2659,13 +2663,16 @@ class _SessionsChatReplAdapter:
                     item = _stream_event_item(event)
                     if item is not None and self._gap.is_caught_up_copy(item):
                         continue
+                    if isinstance(event, _StatusEv) and event.status in ("idle", "failed"):
+                        # The stream repeats caught-up items before their turn ends.
+                        self._gap.end_overlap()
                     if self._gap.drop_live_text:
                         # Text held while the catch-up read ran may repeat the
                         # replies it rendered, up to the first item it didn't
                         # show; a message the stream completes arrives whole.
                         if isinstance(event, _TextDeltaEv):
                             continue
-                        if item is not None or isinstance(event, _StatusEv):
+                        if item is not None:
                             self._gap.drop_live_text = False
                     if item is not None:
                         self._gap.note_live(item, stored_id=not isinstance(event, _OIDE))
