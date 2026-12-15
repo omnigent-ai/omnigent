@@ -13,7 +13,6 @@ import posixpath
 import re
 import tarfile
 import time
-import uuid
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import AbstractContextManager, asynccontextmanager, suppress
 from dataclasses import dataclass
@@ -266,6 +265,7 @@ from omnigent.stores.user_settings_store import (
 )
 from omnigent.tools.builtins.session_message import SESSION_MESSAGE_MAX_CHARS
 from omnigent.util.event_loop_watchdog import monitor_event_loop
+from omnigent.util.uuid import nonsecret_uuid4_hex
 
 if TYPE_CHECKING:
     from omnigent.db.utils import SchemaOptions
@@ -1166,7 +1166,7 @@ class _HttpMetricsMiddleware:
         :param send: ASGI send callable.
         """
         request = Request(scope, receive)
-        request_id = uuid.uuid4().hex
+        request_id = nonsecret_uuid4_hex()
         request.state.audit_request_id = request_id
         set_request_id_for_access_log(request_id)
         set_current_request_id(request_id)

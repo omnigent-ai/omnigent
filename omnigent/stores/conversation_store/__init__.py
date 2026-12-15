@@ -5,7 +5,7 @@ import logging
 import math
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
@@ -1136,6 +1136,61 @@ class ConversationStore(ABC):
         the workspace/parent/creation-time/ID index.
         """
         ...
+
+    def find_sub_agent_children_by_label_page(
+        self,
+        parent_conversation_id: str,
+        label_values: Mapping[str, Collection[str]],
+        *,
+        after: str | None = None,
+    ) -> PagedList[Conversation]:
+        """
+        Examine the next window of a parent's sub-agent children for a label value.
+
+        Walks the children in ``list_conversations(kind="sub_agent",
+        parent_conversation_id=...)`` order, so archived children are left out
+        and the store's usual visibility rules apply. Each call covers the next
+        stretch of children and returns the ones that match; a caller that needs
+        every match, or the first one, pages until ``has_more`` is false.
+
+        What a call bounds depends on the store. This default is one listing
+        page: it bounds the children returned, as the listing always has, not
+        the rows the listing reads to produce them. A store that matches labels
+        without hydrating every child overrides it; the SQL store's window bounds
+        the rows examined.
+
+        :param parent_conversation_id: Parent conversation id, e.g. ``"conv_parent987"``.
+        :param label_values: Accepted values per label key, e.g.
+            ``{"omnigent.codex_native.subagent_thread_id": ["019e8720"]}``. A child
+            matches when any one of its labels has an accepted value. Keys with
+            no values are ignored, and with no values at all nothing is read.
+        :param after: ``last_id`` of the previous page, or ``None`` for the first.
+        :returns: The window's matching children, newest first. ``data`` may be
+            empty while ``has_more`` is true. ``last_id`` is the last child
+            examined, not the last match: pass it back as *after*.
+        :raises omnigent.errors.StaleCursorError: If *after* names a vanished
+            conversation.
+        """
+        wanted = {key: frozenset(values) for key, values in label_values.items() if values}
+        if not wanted:
+            return PagedList()
+        page = self.list_conversations(
+            kind="sub_agent",
+            parent_conversation_id=parent_conversation_id,
+            limit=100,
+            after=after,
+        )
+        data = [
+            child
+            for child in page.data
+            if any(child.labels.get(key) in values for key, values in wanted.items())
+        ]
+        return PagedList(
+            data=data,
+            first_id=data[0].id if data else None,
+            last_id=page.last_id,
+            has_more=page.has_more,
+        )
 
     def project_text_refresh_page(
         self,

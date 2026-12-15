@@ -6,7 +6,7 @@ import asyncio
 import json
 import logging
 import uuid
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import asdict, fields, replace
 from itertools import batched
@@ -210,6 +210,9 @@ _logger = logging.getLogger(__name__)
 _DELETE_METADATA_BATCH_SIZE = 100
 _DELETE_LABEL_BATCH_SIZE = 100
 _FAMILY_READ_BATCH_SIZE = 10
+# Children one sub-agent label lookup statement examines, and matches one hydration reads.
+_CHILD_LABEL_WINDOW = 500
+_CHILD_LABEL_HYDRATE_BATCH_SIZE = 100
 # Runners show agents only the first 200 characters of an error body; this fits.
 FAMILY_FULL_MESSAGE = (
     f"Session family full: {MAX_SESSION_FAMILY_MEMBERS} sessions. "
@@ -2298,6 +2301,148 @@ class SqlAlchemyConversationStore(ConversationStore):
                     ).limit(limit)
                 ).all()
             ]
+
+    # The window read below queries the tables directly. A subclass whose listing
+    # translates ids or filters rows would get children its listing doesn't
+    # return, so it serves only a class that sets this in its own body.
+    _CHILD_LABEL_WINDOW_READ: ClassVar[bool] = True
+
+    def find_sub_agent_children_by_label_page(
+        self,
+        parent_conversation_id: str,
+        label_values: Mapping[str, Collection[str]],
+        *,
+        after: str | None = None,
+    ) -> PagedList[Conversation]:
+        """Examine the next window of the parent's children and hydrate its matches.
+
+        One window SELECT, plus a cursor lookup on later pages, then the matches'
+        hydration in batches. A subclass gets the listing-based
+        default until it sets ``_CHILD_LABEL_WINDOW_READ = True`` in its own class
+        body.
+        """
+        # SQLite's listing breaks creation-time ties by rowid, which the parent index
+        # does not serve, so a bounded window cannot follow its order.
+        if (
+            not type(self).__dict__.get("_CHILD_LABEL_WINDOW_READ", False)
+            or self._conv_engine.dialect.name == "sqlite"
+        ):
+            return super().find_sub_agent_children_by_label_page(
+                parent_conversation_id, label_values, after=after
+            )
+        matched_ids, last_id, has_more = self._sub_agent_child_label_window(
+            parent_conversation_id, label_values, after
+        )
+        children: dict[str, Conversation] = {}
+        for batch_ids in batched(matched_ids, _CHILD_LABEL_HYDRATE_BATCH_SIZE):
+            children.update(self.get_conversations(list(batch_ids)))
+        # A match archived or deleted since the window was read is not listed either.
+        data = [
+            children[child_id]
+            for child_id in matched_ids
+            if child_id in children and not children[child_id].archived
+        ]
+        return PagedList(
+            data=data,
+            first_id=data[0].id if data else None,
+            last_id=last_id,
+            has_more=has_more,
+        )
+
+    def _sub_agent_child_label_window(
+        self,
+        parent_conversation_id: str,
+        label_values: Mapping[str, Collection[str]],
+        after: str | None,
+    ) -> tuple[list[str], str | None, bool]:
+        """
+        Match labels over the next ``_CHILD_LABEL_WINDOW`` children of a parent.
+
+        One window SELECT, plus a cursor lookup on later pages; nothing is hydrated
+        here. The window is an index range on ``idx_conversations_parent``
+        with no residual filter, so it examines at most the window's rows however
+        many of them are archived; ``archived`` and the label probe (on the
+        ``conversation_labels`` primary key) apply to the window's rows only.
+
+        :param parent_conversation_id: Parent conversation id, e.g. ``"conv_parent987"``.
+        :param label_values: Accepted values per label key; keys with no values
+            are ignored.
+        :param after: Id of the last child the previous window examined, or ``None``.
+        :returns: The window's unarchived matching child ids in ``list_conversations``
+            order, the last child id examined (``None`` for an empty window), and
+            whether children remain after it.
+        :raises StaleCursorError: If *after* no longer exists.
+        """
+        wanted = {key: list(values) for key, values in label_values.items() if values}
+        if not wanted:
+            return [], None, False
+        with self._conv_session("find_sub_agent_children_by_label_page") as session:
+            window_stmt: Any = select(
+                SqlConversation.workspace_id,
+                SqlConversation.id,
+                SqlConversation.archived,
+                SqlConversation.created_at,
+                self._tiebreaker_col.label("tiebreaker"),
+            ).where(
+                SqlConversation.workspace_id == current_workspace_id(),
+                SqlConversation.parent_conversation_id == parent_conversation_id,
+            )
+            if after:
+                window_stmt = self._apply_cursor(
+                    session,
+                    window_stmt,
+                    after,
+                    SqlConversation.created_at,
+                    True,
+                    tiebreaker_col=self._tiebreaker_col,
+                    forward=True,
+                )
+            # A derived table, since MySQL rejects LIMIT inside IN (subquery).
+            window = (
+                window_stmt.order_by(desc(SqlConversation.created_at), desc(self._tiebreaker_col))
+                .limit(_CHILD_LABEL_WINDOW + 1)
+                .subquery("child_window")
+            )
+            # MySQL collations usually ignore case and trailing spaces. The plain key
+            # comparison stays beside the exact one so the probe seeks the primary key.
+            exact: Callable[[Any], Any] = (
+                _mysql_byte_exact
+                if self._conv_engine.dialect.name == "mysql"
+                else lambda expression: expression
+            )
+            label_match = (
+                select(SqlConversationLabel.conversation_id)
+                .where(
+                    SqlConversationLabel.workspace_id == window.c.workspace_id,
+                    SqlConversationLabel.conversation_id == window.c.id,
+                    or_(
+                        *(
+                            and_(
+                                SqlConversationLabel.key == key,
+                                exact(SqlConversationLabel.key) == exact(literal(key)),
+                                exact(SqlConversationLabel.value).in_(
+                                    [exact(literal(value)) for value in values]
+                                ),
+                            )
+                            for key, values in wanted.items()
+                        )
+                    ),
+                )
+                .exists()
+            )
+            rows = session.execute(
+                select(
+                    window.c.id,
+                    case((and_(window.c.archived.is_(False), label_match), 1), else_=0),
+                ).order_by(desc(window.c.created_at), desc(window.c.tiebreaker))
+            ).all()
+        has_more = len(rows) > _CHILD_LABEL_WINDOW
+        rows = rows[:_CHILD_LABEL_WINDOW]
+        return (
+            [child_id for child_id, matched in rows if matched],
+            rows[-1][0] if rows else None,
+            has_more,
+        )
 
     def list_project_conversation_ids_page(
         self,
@@ -6196,6 +6341,23 @@ class SqlAlchemyConversationStore(ConversationStore):
         )
         cursor_row_values = tuple_(literal(sort_val, sort_col.type), cursor_tiebreaker)
         descending_scan = is_desc if forward else not is_desc
+        if session.get_bind().dialect.name == "mysql":
+            # MySQL is the reverse of PostgreSQL: it filters on the row-values form, reading
+            # every row before the cursor, and seeks only when given the bounds spelled out.
+            sort_bound = literal(sort_val, sort_col.type)
+            if descending_scan:
+                return stmt.where(
+                    or_(
+                        sort_col < sort_bound,
+                        and_(sort_col == sort_bound, tiebreaker_col < cursor_tiebreaker),
+                    )
+                )
+            return stmt.where(
+                or_(
+                    sort_col > sort_bound,
+                    and_(sort_col == sort_bound, tiebreaker_col > cursor_tiebreaker),
+                )
+            )
         return stmt.where(row < cursor_row_values if descending_scan else row > cursor_row_values)
 
     def update_conversation_with_changes(
@@ -8540,6 +8702,12 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
             if cutoff_position is not None:
                 items_query = items_query.where(SqlConversationItem.position <= cutoff_position)
+            if session.get_bind().dialect.driver == "mysqldb":
+                # mysqlclient's buffered cursor keeps the whole native result while it
+                # builds the rows, about doubling a long history's peak memory; streamed,
+                # the read peaks at the rows' own size. PyMySQL builds rows as it reads,
+                # so it keeps its default cursor.
+                items_query = items_query.execution_options(stream_results=True)
             source_items = session.execute(items_query).scalars().all() if copy_items else []
             # The fork carries the journal its history wrote: all of it, or for a
             # truncated fork what was written by its last copied item. A side chat

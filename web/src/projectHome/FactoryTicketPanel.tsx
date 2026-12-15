@@ -493,8 +493,14 @@ function FactoryTicketPanelBody({
                 Labels
               </dt>
               <dd data-testid="factory-ticket-labels" className="flex min-w-0 items-start gap-1">
-                <TicketLabelChips labels={rowLabels} ask={ticket.ask} viewerId={viewerId} />
-                {canEdit && <TicketLabelEditor labels={ticket.labels} write={labelWrite} />}
+                <TicketLabelChips
+                  labels={rowLabels}
+                  ask={ticket.ask}
+                  viewerId={viewerId}
+                  fullTextTooltips
+                >
+                  {canEdit && <TicketLabelEditor labels={ticket.labels} write={labelWrite} />}
+                </TicketLabelChips>
               </dd>
             </div>
           )}
