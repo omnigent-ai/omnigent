@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from omnigent.harnesses.claude_native.bridge import ClaudeNativeToolRelay
     from omnigent.harnesses.claude_native.main import ClaudeNativeUcodeConfig
     from omnigent.inner.terminal import TerminalInstance
+    from omnigent.mcp_disabled_servers import ServerKey
     from omnigent.terminals.registry import TerminalListEntry, TerminalRegistry
 
 import httpx
@@ -688,6 +689,7 @@ def register_resource_routes(
                 tmux_start_on_attach=bool(spec.get("tmux_start_on_attach", False)),
             )
         prepare_settings = None
+        project_mcp_entries: tuple[ServerKey, ...] = ()
         settings_start = body.get("claude_settings_args_start")
         settings_command = body.get("claude_settings_command")
         if body.get("bridge_inject_dir") and settings_start is not None:
@@ -719,6 +721,7 @@ def register_resource_routes(
                     bridge_dir=bridge_dir_for_bridge_id(bridge_id),
                     args_start=settings_start,
                     active_harnesses=runner_mcp_disabled_servers_active_harnesses(),
+                    extra_mcp_entries=project_mcp_entries,
                     selected_command=settings_command,
                 )
 
@@ -732,6 +735,22 @@ def register_resource_routes(
             bridge_id = await _claude_native_bridge_id_for_session(
                 server_client=server_client,
                 session_id=session_id,
+            )
+            from omnigent.harnesses.claude_native.bridge import (
+                apply_claude_project_mcp_denials,
+                bridge_dir_for_bridge_id,
+            )
+            from omnigent.mcp_disabled_servers import launch_project_entries
+            from omnigent.runner.native.orchestration import fetch_session_mcp_project_disabled
+
+            # The wrapper wrote its settings without an init snapshot; read the current list.
+            project_mcp_entries = launch_project_entries(
+                await fetch_session_mcp_project_disabled(server_client, session_id),
+                executor="claude-native",
+                session_id=session_id,
+            )
+            apply_claude_project_mcp_denials(
+                bridge_dir_for_bridge_id(bridge_id), project_mcp_entries
             )
             relay_before = _session_comment_relays.get(session_id)
             await _ensure_comment_relay_started(session_id, bridge_id=bridge_id)

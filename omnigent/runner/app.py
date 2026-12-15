@@ -1656,6 +1656,9 @@ def create_runner_app(
     _recovery_turn_ids: dict[str, set[str]] = {}
     _recovery_blocked_sessions: set[str] = set()
     _session_init_envelopes: dict[str, tuple[float, RunnerSessionInitEnvelope]] = {}
+    # Whether the session's latest init envelope carried project MCP disables; a server
+    # applying none (gate off, older) sends no field, so later spawns skip the read.
+    _session_mcp_project_carried: dict[str, bool] = {}
     # session_id → canonical reasoning effort, seeded from the session-init
     # snapshot and updated by ``effort_change``. In-process harnesses learn the
     # effort only from the forwarded turn body, which is built field by field.
@@ -3084,6 +3087,9 @@ def create_runner_app(
         if snapshot.reasoning_effort:
             _session_reasoning_effort[session_id] = snapshot.reasoning_effort
         _session_init_envelopes[session_id] = (time.monotonic(), envelope)
+        _session_mcp_project_carried[session_id] = (
+            envelope.snapshot.mcp_project_disabled is not None
+        )
         # Save the session's instructions so that every launch after this one adds them.
         # An empty string clears the saved text; a message without the field keeps it.
         remember_session_instructions(session_id, envelope.session_instructions)
@@ -4618,6 +4624,7 @@ def create_runner_app(
         _session_snapshot_cache.pop(session_id, None)
         _session_snapshot_locks.pop(session_id, None)
         _session_init_envelopes.pop(session_id, None)
+        _session_mcp_project_carried.pop(session_id, None)
         _session_reasoning_effort.pop(session_id, None)
         _session_spec_locks.pop(session_id, None)
         _session_fs_registries.pop(session_id, None)
@@ -5613,6 +5620,22 @@ def create_runner_app(
     # — they simply fall back to the orphan-callback backstop.
     if process_manager is not None and hasattr(process_manager, "set_respawn_hook"):
         process_manager.set_respawn_hook(_resync_turn_state_on_harness_respawn)
+    if process_manager is not None and hasattr(process_manager, "set_spawn_env_hook"):
+        from omnigent.runner.project_mcp_disabled import with_project_mcp_disabled_spawn_env
+
+        async def _complete_spawn_env(
+            session_id: str, harness: str, env: dict[str, str] | None
+        ) -> dict[str, str] | None:
+            return await with_project_mcp_disabled_spawn_env(
+                env,
+                harness=harness,
+                session_id=session_id,
+                envelope=_fresh_session_init_envelope(session_id),
+                server_carries=_session_mcp_project_carried.get(session_id),
+                server_client=server_client,
+            )
+
+        process_manager.set_spawn_env_hook(_complete_spawn_env)
 
     async def _claude_prompt_bridge_dir(session_id: str) -> Path:
         """Resolve the bridge label before inspecting a native prompt."""

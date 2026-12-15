@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from omnigent.inner.terminal import TerminalInstance
+    from omnigent.mcp_disabled_servers import ServerKey
 
 _logger = logging.getLogger(__name__)
 _CALLER_SETTINGS_MAX_BYTES = 1024 * 1024
@@ -76,10 +77,15 @@ async def prepare_claude_caller_settings(
     bridge_dir: Path,
     args_start: int,
     active_harnesses: Collection[str] | None = None,
+    extra_mcp_entries: Collection[ServerKey] = (),
     selected_command: str | None = None,
     shell_launch_env: Mapping[str, str] | None = None,
 ) -> None:
-    """Compose into the new terminal's private directory without changing its baseline."""
+    """Compose into the new terminal's private directory without changing its baseline.
+
+    Host and project (*extra_mcp_entries*) MCP denials are reapplied after the
+    caller's settings, so neither replaces them.
+    """
     from omnigent.harnesses.claude_native.bridge import (
         _INVOCATION_SETTINGS_FILE,
         _atomic_write_user_json,
@@ -243,6 +249,7 @@ async def prepare_claude_caller_settings(
             merged,
             executor="claude-native",
             active_harnesses=active_harnesses,
+            extra_entries=extra_mcp_entries,
             discover_inherited=False,
         )
         return kept, merged

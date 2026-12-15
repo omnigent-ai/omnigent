@@ -1134,7 +1134,7 @@ async def test_legacy_claude_metadata_keeps_one_request_and_defaults(result: int
         requests.append(request)
         assert request.method == "GET"
         assert request.url.path == "/v1/sessions/conv_legacy"
-        assert dict(request.url.params) == orchestration._SESSION_METADATA_PARAMS
+        assert dict(request.url.params) == orchestration._NATIVE_LAUNCH_METADATA_PARAMS
         assert (
             request.extensions["timeout"]["read"] == orchestration._LAUNCH_CONFIG_FETCH_TIMEOUT_S
         )

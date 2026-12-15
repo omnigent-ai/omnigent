@@ -102,6 +102,7 @@ from omnigent.inner.executor import Executor
 from omnigent.inner.model_egress import UCODE_SIGNER_BINDING_ID, registered_model_provider_binding
 from omnigent.inner.model_signer import SignerLaunchConfig
 from omnigent.inner.os_env_serialization import resolve_harness_os_env
+from omnigent.mcp_disabled_servers import launch_project_entries, project_entries_from_env
 from omnigent.runner.identity import runner_mcp_disabled_servers_active_harnesses
 from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
 from omnigent.spec.types import RetryPolicy
@@ -355,6 +356,8 @@ def _build_codex_executor() -> Executor:
     route = _codex_route(os.environ)
     return CodexExecutor(
         active_harnesses=runner_mcp_disabled_servers_active_harnesses(),
+        # Set by the runner for this conversation's subprocess only.
+        extra_mcp_entries=launch_project_entries(project_entries_from_env(), executor="codex"),
         cwd=os.environ.get(_ENV_CWD) or os.environ.get("OMNIGENT_RUNNER_WORKSPACE") or None,
         os_env=_resolve_os_env(),
         model=os.environ.get(_ENV_MODEL),

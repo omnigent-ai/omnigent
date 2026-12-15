@@ -106,6 +106,7 @@ from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
 from omnigent.inner.datamodel import OSEnvSpec
 from omnigent.inner.executor import Executor
 from omnigent.inner.os_env_serialization import resolve_harness_os_env
+from omnigent.mcp_disabled_servers import launch_project_entries, project_entries_from_env
 from omnigent.runner.identity import runner_mcp_disabled_servers_active_harnesses
 from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
 from omnigent.spec.types import RetryPolicy
@@ -261,6 +262,10 @@ def _build_claude_sdk_executor() -> Executor:
     agent_name = agent_name_raw or None
     return ClaudeSDKExecutor(
         active_harnesses=runner_mcp_disabled_servers_active_harnesses(),
+        # Set by the runner for this conversation's subprocess only.
+        extra_mcp_entries=launch_project_entries(
+            project_entries_from_env(), executor="claude-sdk"
+        ),
         # Run the CLI in the session workspace: an explicit
         # HARNESS_CLAUDE_SDK_CWD wins, else the runner's
         # OMNIGENT_RUNNER_WORKSPACE (the folder the user launched in, and
