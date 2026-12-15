@@ -7120,6 +7120,14 @@ async def _recover_side_chat_runner_via_source(
             source_client = await _get_runner_client(source_id, runner_router, conversation=source)
         reuse_existing = source_client is not None
         if not reuse_existing:
+            if request is not None:
+                from omnigent.server.routes._sessions.helpers import (
+                    require_session_harness_admitted,
+                )
+
+                # Recovery may relaunch the source's runner, so the source itself is
+                # admitted: an allowed side chat cannot start a disallowed source.
+                await require_session_harness_admitted(request, source)
             source_client, source = await ensure_runner_connected(
                 session_id=source_id,
                 conv=source,

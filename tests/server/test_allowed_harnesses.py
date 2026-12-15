@@ -4210,3 +4210,93 @@ async def test_tightened_policy_refuses_codex_terminal_wake_before_host_or_runne
         answering.cancel()
         await asyncio.gather(answering, return_exceptions=True)
         await runner.aclose()
+
+
+async def test_tightened_policy_refuses_side_chat_recovery_that_would_launch_disallowed_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An allowed side chat cannot relaunch the runner of a disallowed source session.
+
+    The source is a host-bound codex-native session with no runner online. The side chat is an
+    allowed claude-sdk polly session that shares the source's runner through its labels. The
+    allowlist is then tightened to claude-sdk only, so the side chat's own admission passes but
+    the source's codex-native harness does not. Recovering the side chat's runner would launch
+    the source on the host, so a retry is refused with 400 before any launch frame is sent and
+    the source's runner binding is left as it was. With codex-native allowed as well, the same
+    retry relaunches the source's runner on the host.
+    """
+    from omnigent.runtime import get_conversation_store
+    from omnigent.server.routes import sessions as routes_sessions
+    from omnigent.server.routes._sessions import orchestration
+    from omnigent.stores.conversation_store import SIDE_CHAT_LABEL_KEY, SIDE_CHAT_SOURCE_LABEL_KEY
+    from tests.server.integration.test_host_session_binding import _connect_host
+
+    state: dict[str, Any] = {"allowed": None}
+    app = _build_host_app(tmp_path, allowed_harnesses=lambda: state["allowed"])
+    comm = await _connect_host(app, app.state.host_registry)
+    runner_posts: list[str] = []
+    runner = _recording_runner(runner_posts)
+
+    async def _runner_handoff(*_args: Any, **_kwargs: Any) -> httpx.AsyncClient:
+        return runner
+
+    # No connect grace; a relaunched source runner is handed over directly to the route.
+    monkeypatch.setattr(routes_sessions, "_HOST_BOUND_RUNNER_CONNECT_GRACE_S", 0)
+    monkeypatch.setattr(orchestration, "_wait_for_host_bound_runner_client", _runner_handoff)
+    store = get_conversation_store()
+
+    async def _side_chat_runner(session_id: str, *_args: Any, **_kwargs: Any) -> Any:
+        # The source has no tunnel until it is relaunched. Once a side chat is rebound to its
+        # source's runner, that runner is reachable through the side chat's own lookup.
+        conv = store.get_conversation(session_id)
+        if conv is not None and conv.labels.get(SIDE_CHAT_LABEL_KEY) == "1" and conv.runner_id:
+            return runner
+        return None
+
+    monkeypatch.setattr(routes_sessions, "_get_runner_client", _side_chat_runner)
+    host_frames: list[Any] = []
+    answering = asyncio.create_task(_answer_every_host_frame(comm, host_frames))
+    transport = httpx.ASGITransport(app=app)
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            agents = {a["name"]: a["id"] for a in (await client.get("/v1/agents")).json()["data"]}
+            source_id = await _create_host_bound_codex_session(client)
+            source_before = store.get_conversation(source_id)
+            assert source_before is not None and source_before.host_id is not None
+            assert source_before.runner_id is not None
+            # The side chat is built directly: its own agent is an allowed claude-sdk agent.
+            side = store.create_conversation(
+                kind="default",
+                title="side chat",
+                agent_id=agents["polly"],
+                labels={SIDE_CHAT_LABEL_KEY: "1", SIDE_CHAT_SOURCE_LABEL_KEY: source_id},
+            )
+            host_frames.clear()
+
+            state["allowed"] = ["claude-sdk"]
+            refused = await client.post(
+                f"/v1/sessions/{side.id}/events", json={"type": "retry_session", "data": {}}
+            )
+            assert _launch_frames(host_frames) == [], host_frames
+            assert refused.status_code == 400, refused.text
+            assert "codex-native" in refused.text, refused.text
+            assert runner_posts == [], runner_posts
+            source_after = store.get_conversation(source_id)
+            assert source_after is not None
+            assert source_after.runner_id == source_before.runner_id
+            assert source_after.host_id == source_before.host_id
+
+            # With codex-native allowed too, the same retry relaunches the source's runner. The
+            # fake runner never opens its event stream, so the request ends after the launch; the
+            # launch frame is the assertion.
+            state["allowed"] = ["claude-sdk", "codex-native"]
+            host_frames.clear()
+            allowed = await client.post(
+                f"/v1/sessions/{side.id}/events", json={"type": "retry_session", "data": {}}
+            )
+            assert "is not allowed" not in allowed.text, allowed.text
+            assert len(_launch_frames(host_frames)) >= 1, host_frames
+    finally:
+        answering.cancel()
+        await asyncio.gather(answering, return_exceptions=True)
+        await runner.aclose()
