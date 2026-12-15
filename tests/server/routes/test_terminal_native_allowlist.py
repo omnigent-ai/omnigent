@@ -140,3 +140,28 @@ async def test_editor_native_terminal_for_allowed_harness_reaches_runner(
 
     assert resp.status_code == 200, resp.text
     assert runner_client.posts == [(_TERMINALS_PATH, _CURSOR_ENSURE_BODY)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("session_key", ["main", "s1"])
+async def test_ordinary_terminal_sharing_a_native_name_is_not_refused(
+    client: httpx.AsyncClient,
+    runner_client: _RecordingRunnerClient,
+    policy: dict[str, Any],
+    session_key: str,
+) -> None:
+    """A declared terminal that only shares a native agent's name launches no native harness.
+
+    Without the native-ensure marker the runner opens the declared terminal, so the
+    allowlist does not refuse it even when the same-named native harness is excluded.
+    """
+    policy["allowed"] = ["claude-native"]
+    body = {"terminal": "cursor", "session_key": session_key}
+    resp = await client.post(
+        _TERMINALS_PATH,
+        json=body,
+        headers={"X-Forwarded-Email": "editor@example.com"},
+    )
+
+    assert resp.status_code == 200, resp.text
+    assert runner_client.posts == [(_TERMINALS_PATH, body)]

@@ -4736,3 +4736,73 @@ async def test_scheduled_harness_resolution_error_fails_the_fire(
         await _require_scheduled_harness_allowed(fire_deps, None, agent_id=codex.id)
     assert exc.value.error_code == "harness_not_allowed"
     assert isinstance(exc.value.__cause__, RuntimeError)
+
+
+@pytest.mark.parametrize(("allowed", "admitted"), [(["codex-native"], False), (None, True)])
+async def test_timer_admits_its_session_harness_before_waking_it(
+    tmp_path: Path, allowed: list[str] | None, admitted: bool
+) -> None:
+    """A timer on a session the allowlist excludes fails before its runner is woken.
+
+    Waking or initializing the runner starts the session's harness, so the timer's
+    dispatch never runs and the run is recorded with ``harness_not_allowed``.
+    Unrestricted, the same timer dispatches as before.
+    """
+    from types import SimpleNamespace
+
+    from omnigent.server.scheduled.fire import FireDeps, _fire_timer
+
+    db_uri = f"sqlite:///{tmp_path / 'chat.db'}"
+    agent_store = SqlAlchemyAgentStore(db_uri)
+    conversation_store = SqlAlchemyConversationStore(db_uri)
+    file_store = SqlAlchemyFileStore(db_uri)
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    agent_cache = AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache")
+    _ensure_default_agents(agent_store, artifact_store, agent_cache)
+    init_runtime(
+        conversation_store=conversation_store,
+        agent_store=agent_store,
+        agent_cache=agent_cache,
+        file_store=file_store,
+    )
+    polly = agent_store.get_by_name("polly")
+    assert polly is not None
+    conv = conversation_store.create_conversation(title="timer target", agent_id=polly.id)
+    state = type("_State", (), {"allowed_harnesses": staticmethod(lambda: allowed)})()
+    fire_deps = FireDeps(
+        scheduled_task_store=None,  # type: ignore[arg-type]
+        agent_store=agent_store,
+        conversation_store=conversation_store,
+        permission_store=None,
+        host_store=None,
+        host_registry=None,
+        agent_cache=agent_cache,
+        file_store=file_store,
+        artifact_store=artifact_store,
+        app_state=state,
+    )
+    task = SimpleNamespace(
+        id="timer_1", session_id=conv.id, name="Timer", host_id=None, user_id=None, kind="timer"
+    )
+    dispatched: list[str] = []
+    finished: list[tuple[str, dict[str, Any]]] = []
+
+    async def _dispatch(target: Any, _task: Any) -> None:
+        dispatched.append(target.id)
+
+    class _Recorder:
+        async def finish(self, status: str, **kwargs: Any) -> None:
+            finished.append((status, kwargs))
+
+    await _fire_timer(fire_deps, task, _Recorder(), _dispatch)  # type: ignore[arg-type]
+
+    if admitted:
+        assert dispatched == [conv.id]
+        assert finished == [("succeeded", {"conversation_id": conv.id})]
+    else:
+        assert dispatched == []
+        assert len(finished) == 1
+        status, details = finished[0]
+        assert status == "failed"
+        assert details["error_code"] == "harness_not_allowed"
+        assert "claude-sdk" in details["error"]

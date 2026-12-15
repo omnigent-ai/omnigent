@@ -4402,6 +4402,15 @@ async def _fire_timer(
         await recorder.hand_back_timer_firing(conv.host_id)
         return
     try:
+        # Waking or initializing the runner starts the session's harness, so the
+        # allowlist admits it first, as for a continued session's fire.
+        await _require_scheduled_harness_allowed(deps, None, conversation=conv)
+    except _CannotLaunchScheduledFire as exc:
+        await recorder.finish(
+            "failed", conversation_id=conv.id, error=str(exc), error_code=exc.error_code
+        )
+        return
+    try:
         await dispatch(conv, task)
     except TimerWakeRefused as refused:
         _logger.info("scheduled fire: a policy refused timer %s's wake: %s", task.id, refused)
