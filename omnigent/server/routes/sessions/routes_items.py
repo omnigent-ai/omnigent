@@ -13,8 +13,10 @@ from fastapi import (
     Response,
 )
 
-from omnigent.entities import Conversation
+from omnigent.db.utils import shared_read_scope
+from omnigent.entities import Conversation, ConversationItem
 from omnigent.entities.conversation import ITEM_TYPE_TO_DATA_CLS
+from omnigent.entities.pagination import PagedList
 from omnigent.errors import StaleCursorError
 from omnigent.harness_aliases import canonicalize_harness, is_native_harness
 from omnigent.runtime.agent_cache import AgentCache
@@ -48,6 +50,7 @@ from omnigent.server.routes._auth_helpers import (
 from omnigent.server.routes._auth_helpers import (
     require_access_and_level as _require_access_and_level,
 )
+from omnigent.server.routes._auth_helpers import require_access_and_level_sync
 from omnigent.server.routes._errors import (
     STALE_CURSOR_RESPONSE,
 )
@@ -224,23 +227,27 @@ def register_items_routes(
         after = after or None
         before = before or None
         user_id = _get_user_id(request, auth_provider)
-        access = await _require_access_and_level(
-            user_id, session_id, LEVEL_READ, permission_store, conversation_store
-        )
-        conv = access.conversation
-        if conv is None:
-            conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
-            if conv is None:
-                raise _session_not_found()
-        page = await asyncio.to_thread(
-            conversation_store.list_items,
-            session_id,
-            limit=limit,
-            after=after,
-            before=before,
-            order=order,
-            type=type,
-        )
+
+        def _read_page() -> tuple[Conversation, PagedList[ConversationItem]]:
+            # One worker hop and one pool checkout: the access check, the
+            # session row and the page.
+            with shared_read_scope():
+                access = require_access_and_level_sync(
+                    user_id, session_id, LEVEL_READ, permission_store, conversation_store
+                )
+                conv = access.conversation or conversation_store.get_conversation(session_id)
+                if conv is None:
+                    raise _session_not_found()
+                return conv, conversation_store.list_items(
+                    session_id,
+                    limit=limit,
+                    after=after,
+                    before=before,
+                    order=order,
+                    type=type,
+                )
+
+        conv, page = await asyncio.to_thread(_read_page)
         data = [m.to_api_dict() for m in page.data]
         if await session_sender_context(request.app, conv):
             harness = canonicalize_harness(
