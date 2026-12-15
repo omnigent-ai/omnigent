@@ -812,22 +812,30 @@ def resolve_oldest(
         return _drained_input(entry)
 
 
-def mark_uncertain(conversation_id: str) -> None:
+def mark_uncertain(conversation_id: str, *, exclude: Iterable[str] = ()) -> int:
     """
     Flag every queued, unheld entry as possibly already mirrored.
 
     Called right after a mirror that matched no entry drained the oldest one
-    by position. The mirror's true owner may be any entry still queued (its
-    text was reformatted beyond what matching normalizes), so those entries
-    can no longer be declared undelivered with confidence: a later match that
-    jumps over them drains them as ``uncertain`` instead of ``skipped``.
+    by position, or was refused that guess. The mirror's true owner may be any
+    entry still queued (its text was reformatted beyond what matching
+    normalizes), so those entries can no longer be declared undelivered with
+    confidence: a later match that jumps over them drains them as ``uncertain``
+    instead of ``skipped``.
 
     :param conversation_id: Conversation/session id, e.g. ``"conv_abc123"``.
+    :param exclude: Stable ids of entries to leave alone, e.g. saved inputs whose
+        stored rows must settle through their own echo, not an uncertain release.
+    :returns: How many entries were flagged.
     """
+    excluded = frozenset(exclude)
     with _lock:
+        flagged = 0
         for entry in _pending.get(conversation_id, {}).values():
-            if not entry.held:
+            if not entry.held and entry.stable_id not in excluded:
                 entry.uncertain = True
+                flagged += 1
+        return flagged
 
 
 def pending_ids(conversation_id: str) -> list[str]:

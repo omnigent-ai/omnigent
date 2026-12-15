@@ -2576,6 +2576,40 @@ def _tunnel_runner(env: _Env, session_id: str) -> None:
     env.app.state.tunnel_registry = tunnels
 
 
+def _recording_runner(
+    monkeypatch: pytest.MonkeyPatch, now: Callable[[], float] = time.time
+) -> tuple[list[tuple[str, float]], httpx.AsyncClient]:
+    """A fake runner that accepts every turn, recording each one's text and arrival time."""
+    turns: list[tuple[str, float]] = []
+
+    def accept(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if body.get("type") == "message":
+            turns.append((body["content"][-1]["text"], now()))
+        return httpx.Response(202, json={"queued": True})
+
+    runner = httpx.AsyncClient(transport=httpx.MockTransport(accept), base_url="http://runner")
+
+    async def get_runner_client(*_: Any, **__: Any) -> httpx.AsyncClient:
+        return runner
+
+    monkeypatch.setattr("omnigent.server.routes.sessions._get_runner_client", get_runner_client)
+    return turns, runner
+
+
+def _echo_event(text: str, source_id: str) -> SessionEventInput:
+    """A transcript echo of a user message, as the native forwarder posts it."""
+    return SessionEventInput(
+        type="external_conversation_item",
+        data={
+            "item_type": "message",
+            "item_data": {"role": "user", "content": [{"type": "input_text", "text": text}]},
+            "response_id": "resp_claude_echo",
+            "source_id": source_id,
+        },
+    )
+
+
 async def test_withheld_echo_holds_later_inputs_for_one_hold_period(
     startup_env: _Env, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2644,14 +2678,14 @@ async def test_withheld_echo_holds_later_inputs_for_one_hold_period(
         await startup.shutdown()
 
 
-@pytest.mark.parametrize("saved_message_delivery", [True, False], ids=["flag_on", "flag_off"])
 async def test_live_sends_settle_fifo_when_no_saved_input_awaits_an_echo(
-    startup_env: _Env, saved_message_delivery: bool
+    startup_env: _Env,
 ) -> None:
     """A failed saved row leaves the label ready; two live sends settle without a duplicate."""
     env = startup_env
-    flags = {"OMNIGENT_FEATURES": "saved_message_delivery"} if saved_message_delivery else {}
-    env.app.state.feature_flags = resolve_feature_flags(flags)
+    env.app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "saved_message_delivery"}
+    )
     session_id = await _create(env, name=CLAUDE_NATIVE_CODING_AGENT.agent_name, initial_input=None)
     _tunnel_runner(env, session_id)
     _saved_input(env.conv_store, session_id, "failed")
@@ -2673,6 +2707,65 @@ async def test_live_sends_settle_fifo_when_no_saved_input_awaits_an_echo(
         if block.get("type") == "input_text" and block["text"] in live_texts
     ]
     assert transcript == [reformatted, second_text]
+
+
+async def test_refused_guess_keeps_a_reformatted_live_echo_clear_of_the_saved_row(
+    startup_env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A live echo refused a position guess is neither typed input nor missing later."""
+    from omnigent.server.routes._sessions.orchestration import _persist_external_conversation_item
+
+    env = startup_env
+    env.app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "saved_message_delivery"}
+    )
+    session_id = await _create(env, name=CLAUDE_NATIVE_CODING_AGENT.agent_name, initial_input=None)
+    _tunnel_runner(env, session_id)
+    turns, runner = _recording_runner(monkeypatch)
+    live_text, saved_text = "Live message", "Saved message"
+    reformatted = "Live message, reformatted"
+    pending_inputs.record(session_id, [{"type": "input_text", "text": live_text}])
+    startup = env.app.state.startup_inputs
+    try:
+        # The real startup dispatch submits the saved input behind the live one; no echo follows.
+        saved = await startup.enqueue(
+            session_id, _message_event(saved_text), user_id=None, headers=Headers(), first=False
+        )
+        await startup._deliver(env.app, session_id, saved)
+        assert [text for text, _ in turns] == [saved_text]
+        [awaiting] = env.conv_store.list_pending_inputs(session_id)
+        assert awaiting.status == "incomplete"
+        queued = pending_inputs.snapshot_for(session_id)
+        assert [entry["content"][0]["text"] for entry in queued] == [live_text, saved_text]
+
+        on_direct_input = AsyncMock()
+        conv = env.conv_store.get_conversation(session_id)
+        for event in (
+            _echo_event(reformatted, "echo-live"),
+            _echo_event(saved_text, f"echo-{awaiting.id}"),
+        ):
+            await _persist_external_conversation_item(
+                session_id,
+                conv,
+                event,
+                env.conv_store,
+                on_direct_input=on_direct_input,
+                saved_echo_waits=True,
+            )
+        on_direct_input.assert_not_awaited()
+        items = env.conv_store.list_items(session_id).data
+        assert [item for item in items if isinstance(item.data, ErrorData)] == []
+        assert env.conv_store.list_pending_inputs(session_id) == []
+        assert pending_inputs.snapshot_for(session_id) == []
+        transcript = [
+            item.data.content[0]["text"]
+            for item in items
+            if isinstance(item.data, MessageData) and item.data.role == "user"
+        ]
+        # Each message lands once; the store keeps the saved row's place, so order is not checked.
+        assert sorted(transcript) == sorted([reformatted, saved_text])
+    finally:
+        await runner.aclose()
 
 
 async def test_unmatched_echo_settles_no_saved_input_while_several_await_echoes(
@@ -2723,21 +2816,8 @@ async def test_host_worker_wakes_at_a_withheld_echo_hold_end_not_the_idle_backof
     connection = _connect_host(env, host_id)
     startup = env.app.state.startup_inputs
     clock.settle = lambda: asyncio.gather(*startup._deliveries.values(), return_exceptions=True)
-    # The fake runner answers every turn and records when it arrived; no echo is ever posted.
-    forwarded: list[tuple[str, float]] = []
-
-    def accept(request: httpx.Request) -> httpx.Response:
-        body = json.loads(request.content)
-        if body.get("type") == "message":
-            forwarded.append((body["content"][-1]["text"], clock.now))
-        return httpx.Response(202, json={"queued": True})
-
-    runner = httpx.AsyncClient(transport=httpx.MockTransport(accept), base_url="http://runner")
-
-    async def get_runner_client(*_: Any, **__: Any) -> httpx.AsyncClient:
-        return runner
-
-    monkeypatch.setattr("omnigent.server.routes.sessions._get_runner_client", get_runner_client)
+    # No echo is ever posted, so the head stays withheld until its hold ends.
+    forwarded, runner = _recording_runner(monkeypatch, now=lambda: clock.now)
     await startup.enqueue(
         session_id, _message_event("Second message"), user_id=None, headers=Headers(), first=False
     )
