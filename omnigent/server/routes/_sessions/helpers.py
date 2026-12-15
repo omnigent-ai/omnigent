@@ -2048,6 +2048,26 @@ def _targeted_elicitation_event(
     return mirrored
 
 
+def _untargeted_elicitation_event(event: dict[str, Any]) -> dict[str, Any]:
+    """
+    Return ``event`` without an externally supplied ``params.target_session_id``.
+
+    Runner streams are not trusted to name a resolve target; only
+    :func:`_targeted_elicitation_event` sets one.
+
+    :param event: ``response.elicitation_request`` event received from
+        outside the server, e.g. from a runner stream.
+    :returns: ``event`` itself when it names no target, else a shallow
+        copy whose ``params`` omit the target.
+    """
+    params = event.get("params")
+    if not isinstance(params, dict) or params.get("target_session_id") is None:
+        return event
+    untargeted = dict(event)
+    untargeted["params"] = {k: v for k, v in params.items() if k != "target_session_id"}
+    return untargeted
+
+
 def _ancestor_session_ids(
     conv_store: ConversationStore,
     session_id: str,
