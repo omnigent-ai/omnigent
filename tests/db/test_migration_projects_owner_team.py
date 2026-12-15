@@ -81,10 +81,16 @@ def test_upgrade_leaves_projects_unowned_and_appends_only_owner_team(engine: sa.
 def test_retry_after_failed_version_stamp(
     engine: sa.Engine, monkeypatch: pytest.MonkeyPatch, direction: str
 ) -> None:
+    table = SqlProject.__table__
     upgrading = direction == "upgrade"
     start, target = (_PREVIOUS, _REVISION) if upgrading else (_REVISION, _PREVIOUS)
     _migrate_on_one_connection(engine, _PREVIOUS, downgrade=True)
+    with engine.begin() as connection:
+        connection.execute(table.insert(), {**_PROJECT, "user_id": "alice"})
     _migrate_on_one_connection(engine, start)
+    if not upgrading:
+        with engine.begin() as connection:
+            connection.execute(table.update().values(owner_team="platform"))
 
     def fail_stamp(*args: object, **kwargs: object) -> None:
         raise RuntimeError("version stamp interrupted")
@@ -93,6 +99,13 @@ def test_retry_after_failed_version_stamp(
         patch.setattr(HeadMaintainer, "update_to_step", fail_stamp)
         with pytest.raises(RuntimeError, match="version stamp interrupted"):
             _migrate_on_one_connection(engine, target, downgrade=not upgrading)
+    if not upgrading and engine.dialect.name == "sqlite":
+        # The table rebuild and the stamp share one transaction, so both roll back.
+        inspector = sa.inspect(engine)
+        assert "owner_team" in {column["name"] for column in inspector.get_columns(_TABLE)}
+        assert f"_alembic_tmp_{_TABLE}" not in inspector.get_table_names()
+        with engine.connect() as connection:
+            assert connection.execute(sa.select(table.c.owner_team)).scalar_one() == "platform"
     assert _get_current_db_revision(engine) == start
     _migrate_on_one_connection(engine, target, downgrade=not upgrading)
     assert _get_current_db_revision(engine) == target
@@ -107,6 +120,10 @@ def test_retry_after_failed_version_stamp(
     assert _get_current_db_revision(engine) == target
     columns = [column["name"] for column in sa.inspect(engine).get_columns(_TABLE)]
     assert columns.count("owner_team") == (1 if upgrading else 0)
+    with engine.connect() as connection:
+        assert connection.execute(
+            sa.select(table.c.name, table.c.user_id, table.c.created_at)
+        ).one() == ("Platform", "alice", 1)
 
 
 def test_owner_team_bounds_stored_bytes(schema_engine: sa.Engine) -> None:
