@@ -1031,6 +1031,14 @@ class Restart:
     inputs: ManagedStartupInputs
     launches: list[str]
     submitted: list[str]
+    finished: list[str]
+
+
+def delivery_tasks_alive() -> int:
+    return sum(
+        task.get_name().startswith("host-recovery-deliver") and not task.done()
+        for task in asyncio.all_tasks()
+    )
 
 
 def add_session_with_queued_input(recovery: Any) -> str:
@@ -1080,6 +1088,7 @@ def restart_after_outage(
     refusal: tuple[str, str] | None = None,
     *,
     launch_gate: asyncio.Event | LaunchSteps | None = None,
+    claim_gate: LaunchSteps | None = None,
 ) -> Restart:
     """Restart on the same store, faking only the host's launch frame and the runner's arrival.
 
@@ -1093,6 +1102,7 @@ def restart_after_outage(
     connection.pending_launches = {}
     launches: list[str] = []
     submitted: list[str] = []
+    finished: list[str] = []
 
     async def answer_launch(
         host_connection: Any, runner_id: str, request_id: str, result: dict[str, Any]
@@ -1133,8 +1143,12 @@ def restart_after_outage(
                 attempt.error or "The host refused to launch the session",
                 code=ErrorCode.RUNNER_UNAVAILABLE,
             )
+        text = event.data["content"][0]["text"]
         if await context.claim(recovery.store, session_id):
-            submitted.append(event.data["content"][0]["text"])
+            submitted.append(text)
+            if claim_gate is not None:
+                await claim_gate.wait()
+            finished.append(text)
         return {}
 
     hosts.send_text = answer_launch_frame
@@ -1158,7 +1172,7 @@ def restart_after_outage(
         startup_inputs=inputs,
         app=app,
     )
-    return Restart(service, inputs, launches, submitted)
+    return Restart(service, inputs, launches, submitted, finished)
 
 
 @pytest.mark.asyncio
@@ -1261,15 +1275,18 @@ async def test_refused_launch_fails_the_queued_input_and_is_not_retried(recovery
 async def test_queued_sessions_resume_up_to_the_host_cap_and_are_each_sent_once(
     recovery: Any,
 ) -> None:
-    # Launch answers are released one at a time. A session scanned after one finishes must
-    # still wait for a slot: the cap belongs to the connection, not to a pass or to a finish.
+    # Launch answers are released one at a time over 40 queued sessions, more than a store page.
+    # A session scanned after one finishes must still wait for a slot: the cap belongs to the
+    # connection, not to a pass or to a finish, and no more than four delivery tasks are alive.
     steps = LaunchSteps()
     queue_input(recovery.store, recovery.conv.id)
-    session_ids = [recovery.conv.id, *(add_session_with_queued_input(recovery) for _ in range(5))]
+    session_ids = [recovery.conv.id, *(add_session_with_queued_input(recovery) for _ in range(39))]
     restarted = restart_after_outage(recovery, launch_gate=steps)
     try:
         await asyncio.wait_for(restarted.service.recover(recovery.connection, []), timeout=5)
         await wait_until(lambda: len(restarted.launches) >= 4)
+        # Spawns happen inside recover(), so an extra task is already alive by now.
+        assert delivery_tasks_alive() <= 4
         await asyncio.sleep(0.2)
         # Every unanswered launch is in flight, so a launch past the fourth breaks the cap.
         assert restarted.launches[4:] == []
@@ -1277,6 +1294,7 @@ async def test_queued_sessions_resume_up_to_the_host_cap_and_are_each_sent_once(
         await wait_until(lambda: len(restarted.launches) >= 5)
         session_ids.append(add_session_with_queued_input(recovery))
         await asyncio.wait_for(restarted.service.recover(recovery.connection, []), timeout=5)
+        assert delivery_tasks_alive() <= 4
         await asyncio.sleep(0.2)
         assert restarted.launches[5:] == []
         steps.set()
@@ -1291,33 +1309,66 @@ async def test_queued_sessions_resume_up_to_the_host_cap_and_are_each_sent_once(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stop", ["retire", "teardown", "successor", "overlap", "flag_off"])
+@pytest.mark.parametrize(
+    "stop", ["retire", "teardown", "successor", "overlap", "flag_off", "claimed", "stale", "late"]
+)
 async def test_input_waiting_for_a_slot_stays_queued_when_the_host_stops_taking_it(
     recovery: Any, stop: str
 ) -> None:
     # Four launches are held and two wait. Retiring or tearing down the connection, a successor
-    # taking over the host, or the gate turning off before a slot frees leaves the input queued.
+    # taking over, or the gate turning off leaves the waiting input queued. A send already
+    # claimed runs to its own bound through a stop, and a replaced pass starts nothing.
     steps = LaunchSteps()
+    claim_steps = LaunchSteps() if stop == "claimed" else None
     gate_on = [True]
     queue_input(recovery.store, recovery.conv.id)
     session_ids = [recovery.conv.id, *(add_session_with_queued_input(recovery) for _ in range(5))]
-    restarted = restart_after_outage(recovery, launch_gate=steps)
+    restarted = restart_after_outage(
+        recovery, launch_gate=None if stop == "claimed" else steps, claim_gate=claim_steps
+    )
     restarted.service.deployment_gate = lambda: gate_on[0]
+    successor = copy.copy(recovery.connection)
+    started: list[Any] = []
+    start_consumer = restarted.service._consume
+
+    async def record_consumer(state: Any, inputs: Any) -> None:
+        started.append(state.connection)
+        await start_consumer(state, inputs)
+
+    restarted.service._consume = record_consumer
     try:
-        await asyncio.wait_for(restarted.service.recover(recovery.connection, []), timeout=5)
+        if stop == "stale":
+            restarted.service.hosts.get = lambda _host_id: successor
+        if stop == "late":
+            read_pending = recovery.store.list_pending_inputs
+
+            def swap_after_read(session_id: str) -> Any:
+                # The connection is replaced between a pass's read and its enqueue.
+                rows = read_pending(session_id)
+                restarted.service.hosts.get = lambda _host_id: successor
+                return rows
+
+            recovery.store.list_pending_inputs = swap_after_read
+        first = successor if stop == "stale" else recovery.connection
+        await asyncio.wait_for(restarted.service.recover(first, []), timeout=5)
+        if stop == "late":
+            await asyncio.wait_for(restarted.service.recover(successor, []), timeout=5)
         await wait_until(lambda: len(restarted.launches) >= 4)
         if stop == "retire":
             recovery.connection.hello.recover_interrupted_sessions = False
             await restarted.service.retire_disabled(recovery.connection)
             assert restarted.submitted == []
         elif stop == "teardown":
-            # The tunnel's disconnect cleanup calls this for the closing connection only.
-            await restarted.service.stop_connection_deliveries(recovery.connection)
+            # The tunnel's disconnect cleanup stops only the closing connection's unsent work.
+            await restarted.service.stop_connection_deliveries(
+                recovery.connection, unclaimed_only=True
+            )
             steps.set()
             await restarted.service.wait_for_deliveries()
             assert restarted.submitted == []
+            assert not restarted.service._deliveries
+            assert all(recovery.store.list_pending_inputs(sid) for sid in session_ids)
         elif stop == "successor":
-            successor = copy.copy(recovery.connection)
             restarted.service.hosts.get = lambda _host_id: successor
             steps.set()
             await restarted.service.wait_for_deliveries()
@@ -1325,15 +1376,31 @@ async def test_input_waiting_for_a_slot_stays_queued_when_the_host_stops_taking_
             assert len(restarted.submitted) == 4
         elif stop == "overlap":
             # Old launches are mid-dispatch when a successor's pass runs; then the old tears down.
-            successor = copy.copy(recovery.connection)
             restarted.service.hosts.get = lambda _host_id: successor
             await asyncio.wait_for(restarted.service.recover(successor, []), timeout=5)
-            await restarted.service.stop_connection_deliveries(recovery.connection)
+            await restarted.service.stop_connection_deliveries(
+                recovery.connection, unclaimed_only=True
+            )
             steps.set()
             await restarted.service.wait_for_deliveries()
             # Each input goes out once, from the successor; the old teardown finds nothing left.
             assert restarted.submitted == [QUEUED_TEXT] * len(session_ids)
-        else:
+        elif stop == "claimed":
+            await wait_until(lambda: len(restarted.submitted) == 4)
+            await restarted.service.stop_connection_deliveries(
+                recovery.connection, unclaimed_only=True
+            )
+            # The four claimed sends keep running; the stop dropped only the two still waiting.
+            claim_steps.set()
+            await restarted.service.wait_for_deliveries()
+            assert restarted.finished == [QUEUED_TEXT] * 4
+        elif stop == "stale":
+            # A pass from the replaced connection returns before it stops the successor's sends.
+            await asyncio.wait_for(restarted.service.recover(recovery.connection, []), timeout=5)
+            steps.set()
+            await restarted.service.wait_for_deliveries()
+            assert restarted.submitted == [QUEUED_TEXT] * len(session_ids)
+        elif stop == "flag_off":
             gate_on[0] = False
             steps.step()
             await asyncio.sleep(0.2)
@@ -1342,13 +1409,16 @@ async def test_input_waiting_for_a_slot_stays_queued_when_the_host_stops_taking_
         gate_on[0] = True
         recovery.connection.hello.recover_interrupted_sessions = True
         steps.set()
-        await recover_and_settle(
-            restarted, successor if stop in ("successor", "overlap") else recovery.connection
-        )
+        current = successor if stop in ("successor", "overlap", "stale", "late") else None
+        await recover_and_settle(restarted, current or recovery.connection)
         assert restarted.submitted == [QUEUED_TEXT] * len(session_ids)
         assert all(recovery.store.list_pending_inputs(sid) == [] for sid in session_ids)
+        if stop == "late":
+            assert all(connection is successor for connection in started)
     finally:
         steps.set()
+        if claim_steps is not None:
+            claim_steps.set()
         await restarted.service.shutdown()
         await restarted.inputs.shutdown()
 

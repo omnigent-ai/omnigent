@@ -273,6 +273,7 @@ if TYPE_CHECKING:
     from omnigent.inner.native_attachments import FilesystemAttachmentPolicy
     from omnigent.onboarding.acp_auth import AcpAgentEntry
     from omnigent.planes.api import RoleSessions, SessionEvents, TurnDelivery
+    from omnigent.server.host_registry import HostConnection
 
 _logger = logging.getLogger(__name__)
 
@@ -6871,6 +6872,13 @@ def create_app(
             if connection is not None and host_session_recoverer is not None:
                 host_session_recoverer.schedule_retirement(connection)
 
+        async def _on_host_connection_closed(connection: "HostConnection") -> None:
+            # The socket is dead, so a send already accepted runs to its own bounds, not cancelled.
+            if host_session_recoverer is not None:
+                await host_session_recoverer.stop_connection_deliveries(
+                    connection, unclaimed_only=True
+                )
+
         app.include_router(
             create_host_tunnel_router(
                 host_registry,
@@ -6881,11 +6889,7 @@ def create_app(
                 on_session_recovery=(
                     host_session_recoverer.recover if host_session_recoverer is not None else None
                 ),
-                on_connection_closed=(
-                    host_session_recoverer.stop_connection_deliveries
-                    if host_session_recoverer is not None
-                    else None
-                ),
+                on_connection_closed=_on_host_connection_closed,
                 on_host_connect=_on_host_connected,
                 on_host_disconnect=_on_hosts_changed,
                 on_host_update=_on_hosts_changed,

@@ -600,6 +600,8 @@ class ManagedStartupInputs:
         ] = {}
         self._runner_workers: dict[tuple[int, str], tuple[Any, asyncio.Task[None]]] = {}
         self._deliveries: dict[tuple[int, str], asyncio.Task[Any]] = {}
+        # Each delivery task's send context, so a host connection can tell an accepted send.
+        self._delivery_contexts: dict[asyncio.Task[Any], StartupInputContext] = {}
         self._receipt_watches: dict[tuple[int, str, str], asyncio.Task[None]] = {}
         # When each submitted input still awaiting its echo was sent, for its hold.
         self._sent_at: dict[tuple[int, str, str], float] = {}
@@ -1586,6 +1588,7 @@ class ManagedStartupInputs:
                 input_created_at=item.created_at,
                 factory_source_session_id=options.factory_source_session_id if options else None,
             )
+            self._delivery_contexts[task] = context
             event = SessionEventInput(
                 type=item.type,
                 data={**item.data.model_dump(exclude={"startup_options"}), "stable_id": item.id},
@@ -1726,12 +1729,18 @@ class ManagedStartupInputs:
             )
         finally:
             self._deliveries.pop(key, None)
+            self._delivery_contexts.pop(task, None)
             if context is not None and context.deferred:
                 _, previous = self._closed_retries.get(key, (0.0, 0.0))
                 backoff = min(max(previous * 2, 1.0), 60.0)
                 self._closed_retries[key] = (time.monotonic() + backoff, backoff)
             else:
                 self._closed_retries.pop(key, None)
+
+    def delivery_accepted(self, task: asyncio.Task[Any]) -> bool:
+        """Whether the runner accepted this delivery task's input, which must then finish."""
+        context = self._delivery_contexts.get(task)
+        return context is not None and context.submitted
 
     def _closed_retry_wait(self, key: tuple[int, str]) -> float:
         """Seconds before a session whose queue a continuation closed is tried again."""
