@@ -2049,6 +2049,8 @@ class _SessionsChatReplAdapter:
                         file=sys.stderr,
                         flush=True,
                     )
+                # ``created`` is False here, but a bool does not narrow the id for pyrefly.
+                assert self._session_id is not None
                 session = await self._client.sessions.get(self._session_id)
                 self._hydrate_from_session_snapshot(session)
             await self._bind_runner_if_needed()
@@ -8813,7 +8815,7 @@ def _coerce_arguments_dict(raw: object) -> dict[str, object]:
     return {}
 
 
-def _extract_message_text(item: dict[str, object]) -> str:
+def _extract_message_text(item: Mapping[str, object]) -> str:
     """
     Concatenate ``input_text`` / ``output_text`` content blocks
     in a message item into a single string.
