@@ -119,12 +119,35 @@ describe("the team card", () => {
   });
 
   it("reads a badge's session without refreshing its runner state", async () => {
+    vi.stubGlobal("fetch", async (input: string | Request) => {
+      requests.push(typeof input === "string" ? input : input.url);
+      return Response.json({
+        id: "engineer-1",
+        labels: {},
+        created_at: 0,
+        harness: "codex-native",
+      });
+    });
     client.removeQueries({ queryKey: ["session", "engineer-1"] });
     show();
-    await waitFor(() => expect(requests).toHaveLength(1));
+    const engineer = screen.getAllByTestId("factory-team-row")[1]!;
+    expect(await within(engineer).findByTestId("factory-team-harness")).toBeInTheDocument();
+    expect(requests).toHaveLength(1);
     const url = new URL(requests[0]!, "http://localhost");
     expect(url.pathname).toBe("/v1/sessions/engineer-1");
     expect(url.searchParams.has("refresh_state")).toBe(false);
+  });
+
+  it("doesn't send a failed badge read again when the card remounts", async () => {
+    client.removeQueries({ queryKey: ["session", "engineer-1"] });
+    show();
+    await waitFor(() =>
+      expect(client.getQueryState(["session", "engineer-1"])?.status).toBe("error"),
+    );
+    cleanup();
+    show();
+    expect(screen.getByTestId("factory-team-card")).toBeVisible();
+    expect(requests).toHaveLength(1);
   });
 
   it("offers Edit to owners and Managers only, in the team editor", () => {

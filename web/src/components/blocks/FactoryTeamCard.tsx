@@ -95,6 +95,8 @@ export function FactoryTeamCardView({
     queries: rows.map(({ identity: { active_session_id: sessionId } }) => ({
       ...sessionQueryOptions(sessionId),
       queryFn: () => getSessionSlim(sessionId as string),
+      // A session the viewer can't read stays unbadged, not one read per remount.
+      retryOnMount: false,
     })),
   });
   const title = fence.title ?? DEFAULT_TEAM_TITLE;
