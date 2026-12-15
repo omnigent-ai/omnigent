@@ -18,6 +18,7 @@ from omnigent.stores.space_store import (
     Conflict,
     CorruptData,
     NotFound,
+    SpaceFiles,
 )
 from omnigent.stores.space_store.cache import _MISS, SpaceCache
 from omnigent.stores.space_store.local import LocalSpaceFiles
@@ -102,24 +103,36 @@ def test_a_large_file_is_cached_as_the_bytes_it_was_read_from_never_encoded_agai
 def test_an_owners_write_replaces_its_own_cached_entries_and_keeps_its_siblings(
     scope: LocalSpaceFiles, tmp_path: Path, mutation: str, reads: dict, listings: dict
 ) -> None:
-    # Another scope of the space (a viewer's) and another space hold the same path with values
-    # of their own: neither shares the owner's entries, before or after its write.
+    # Another scope of the space (a viewer's) and other spaces hold the same path with values
+    # of their own: none shares the owner's entries, before or after its write. One of them is
+    # a store with no raw bytes to give (the default read_json_raw): it is read through, uncached.
+    class _NoRawBytes(LocalSpaceFiles):
+        def read_json(self, path: str) -> dict:
+            return LocalSpaceFiles.read_json_raw(self, path)[0]
+
+        read_json_raw = SpaceFiles.read_json_raw  # the default: a value and no bytes
+
     _write(scope, "data/cards/one.json", {"title": "One"})
-    _write(scope, "data/cards/two.json", {"title": "Two"})
+    _write(scope, "data/cards/two.json", {"title": "Two", "tags": {"color": "red"}})
     cache = _cache()
     files = cache.files(scope, SPACE, SHARED)
     neighbours = {}
-    for name, space_id, cache_scope in (
-        ("viewer", SPACE, "viewer:key-of-bob"),
-        ("second-space", "b" * 32, SHARED),
+    stores = {}
+    for name, space_id, cache_scope, kind in (
+        ("viewer", SPACE, "viewer:key-of-bob", LocalSpaceFiles),
+        ("second-space", "b" * 32, SHARED, LocalSpaceFiles),
+        ("no-raw-bytes", "c" * 32, SHARED, _NoRawBytes),
     ):
         (tmp_path / name).mkdir()
-        neighbour = LocalSpaceFiles(tmp_path / name, tmp_path / "tmp")
-        _write(neighbour, "data/cards/one.json", {"owner": name})
-        neighbours[name] = cache.files(neighbour, space_id, cache_scope)
+        stores[name] = kind(tmp_path / name, tmp_path / "tmp")
+        _write(stores[name], "data/cards/one.json", {"owner": name})
+        neighbours[name] = cache.files(stores[name], space_id, cache_scope)
         assert neighbours[name].read_json("data/cards/one.json") == {"owner": name}
     files.read_json("data/cards/one.json")
-    files.read_json("data/cards/two.json")
+    # A caller changing what a cached read answered, deep inside it, changes no later answer.
+    files.read_json("data/cards/two.json")  # now cached
+    files.read_json("data/cards/two.json")["tags"]["color"] = "changed by caller"
+    assert files.read_json("data/cards/two.json") == {"title": "Two", "tags": {"color": "red"}}
     # A listing not yet cached is paged by the store.
     assert files.list_page("data/cards", after=None, limit=1) == (["one.json"], True)
     files.list_paths("data")
@@ -143,6 +156,10 @@ def test_an_owners_write_replaces_its_own_cached_entries_and_keeps_its_siblings(
     assert files.read_json("data/cards/one.json") == {"title": "One"}
     for name, neighbour in neighbours.items():
         assert neighbour.read_json("data/cards/one.json") == {"owner": name}
+    for name in ("viewer", "no-raw-bytes"):
+        _write_behind_the_cache(stores[name], "data/cards/one.json", {"owner": "rewritten"})
+    assert neighbours["viewer"].read_json("data/cards/one.json") == {"owner": "viewer"}  # cached
+    assert neighbours["no-raw-bytes"].read_json("data/cards/one.json") == {"owner": "rewritten"}
     for path, value in reads.items():
         for reader in (files, scope):  # through the cache, and as stored
             if value is NotFound:
