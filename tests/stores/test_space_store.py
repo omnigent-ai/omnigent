@@ -380,6 +380,8 @@ def test_a_delete_succeeds_whatever_retiring_its_emptied_segment_meets_after_it_
             stack.enter_context(_hold_owner_index(store, location, ALICE))
         stack.enter_context(write_fence(20.0, lambda: True))
         assert store.delete(first.id) is True
+    if after_commit == "deadline-passes":
+        assert clock[0] >= 1060.0  # the deadline passed once the directory reached the trash
 
     assert store.get(first.id) is None
     assert [space.id for space in store.iter_owned(ALICE)] == [second.id]

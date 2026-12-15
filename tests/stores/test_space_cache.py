@@ -501,6 +501,18 @@ def _batch_size(commit: GroupCommit) -> int:
         return len(commit._open or [])
 
 
+def _held_linger(monkeypatch: pytest.MonkeyPatch) -> threading.Event:
+    """Hold every batch leader's linger until the returned event is set, so a batch admits
+    exactly the callers a test sends it, however slowly they arrive."""
+    from types import SimpleNamespace
+
+    from omnigent.stores.space_store import group_commit
+
+    over = threading.Event()
+    monkeypatch.setattr(group_commit, "time", SimpleNamespace(sleep=lambda _: over.wait(10)))
+    return over
+
+
 @pytest.mark.parametrize("drop", ["drop_all", "set_epoch", "drop_space"])
 def test_a_cache_wide_or_whole_space_drop_refuses_fills_in_flight_and_frees_entries_off_the_lock(
     scope: LocalSpaceFiles, drop: str
@@ -594,7 +606,7 @@ def test_a_whole_space_drop_of_a_large_space_never_serves_an_entry_it_has_not_ye
 
 
 def test_a_batch_fails_only_the_callers_whose_own_write_fails_under_their_own_deadline(
-    scope: LocalSpaceFiles,
+    scope: LocalSpaceFiles, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Four writers join one batch behind a held flush: two plain creates, one of a file that
     # exists, and one made under a fence whose deadline has passed. The pool runs them all, each
@@ -604,6 +616,7 @@ def test_a_batch_fails_only_the_callers_whose_own_write_fails_under_their_own_de
     scope.mkdirs("data/cards")
     scope.create_json("data/cards/taken.json", {"by": "earlier"})
     commit = GroupCommit(linger_seconds=2.0)
+    linger_over = _held_linger(monkeypatch)
     started = threading.Event()
     release = threading.Event()
 
@@ -650,6 +663,7 @@ def test_a_batch_fails_only_the_callers_whose_own_write_fails_under_their_own_de
     while _batch_size(commit) < 4 and time.monotonic() < deadline:
         time.sleep(0.001)
     assert _batch_size(commit) == 4
+    linger_over.set()  # the batch closes with all four
     release.set()
     for thread in [holder, *writers]:
         thread.join(timeout=10)
@@ -668,13 +682,14 @@ def test_a_batch_fails_only_the_callers_whose_own_write_fails_under_their_own_de
 
 
 def test_writes_past_the_batch_bound_run_in_further_batches_and_all_land(
-    scope: LocalSpaceFiles,
+    scope: LocalSpaceFiles, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Five writers arrive one at a time while a flush is held, with at most two per batch: the
     # open batch never holds more than two, a third writer opens the next one, and every write
     # lands once.
     scope.mkdirs("data/cards")
     commit = GroupCommit(linger_seconds=2.0, max_batch=2)
+    linger_over = _held_linger(monkeypatch)
     started, release = threading.Event(), threading.Event()
 
     def holds_the_flush() -> None:
@@ -700,6 +715,7 @@ def test_writes_past_the_batch_bound_run_in_further_batches_and_all_land(
         while _batch_size(commit) != expected and time.monotonic() < deadline:
             time.sleep(0.001)
         open_sizes.append(_batch_size(commit))
+    linger_over.set()  # every batch closes with the writers it admitted
     for writer in writers:
         writer.join(timeout=10)
     release.set()
