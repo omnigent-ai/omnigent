@@ -969,6 +969,8 @@ class SqlProject(OmnigentBase):
     :param user_id: Owning user, or ``None`` in single-user mode.
     :param created_at: Unix epoch seconds at row creation.
     :param updated_at: Unix epoch seconds of the last write, or ``None``.
+    :param owner_team: The team that owns the project, while ``user_id`` stays its
+        creator. ``None`` when no team owns it.
     """
 
     __tablename__ = "projects"
@@ -996,8 +998,15 @@ class SqlProject(OmnigentBase):
     # can always override. Opaque and never SQL-filtered — stored compressed
     # (CompressedText).
     config: Mapped[str | None] = mapped_column(CompressedText, nullable=True)
+    # The team that owns the project; user_id stays its creator. Sized like user_id.
+    # Deferred, like project_tickets' filter columns, so a project read never names it
+    # unless asked, and a database migrated before it keeps serving project reads.
+    owner_team: Mapped[str | None] = mapped_column(
+        String(128), nullable=True, deferred=True, deferred_raiseload=True
+    )
 
     __table_args__ = (
+        *sqlite_value_checks("projects", text_chars={"owner_team": 128}),
         # "list my projects" — prefix scan on (workspace_id, user_id) with
         # created_at in the key so the ORDER BY created_at, id is served by the
         # index (no filesort). Personal display order lives in preferences.
