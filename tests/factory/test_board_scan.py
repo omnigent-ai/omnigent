@@ -523,7 +523,8 @@ async def test_stall_delivery_survives_repeated_pass_restart_and_new_activity(sc
             .payload["text"]
             .startswith("Automatic board check:")
         )
-        clock.now += 181
+        # A digest window closes within BACKGROUND_DIGEST_SECONDS (600), so wait past it.
+        clock.now += 601
         await board.worker.run_pass()
         pending = board.conversations.list_pending_inputs(lead)
         assert len(pending) == 1
@@ -1253,7 +1254,7 @@ async def test_person_filed_untriaged_ticket_reaches_router_once_across_restarts
         replica = _worker(board, clock, deliver=deliver)
         await replica._board_scan.maybe_scan(leased=False)
         assert len(_reminders(board, project, ticket)) == 1
-        clock.now += 181
+        clock.now += 601  # The digest window closes within BACKGROUND_DIGEST_SECONDS (600).
         await replica.run_pass()
         pending = board.conversations.list_pending_inputs(lead)
         assert len(pending) == 1

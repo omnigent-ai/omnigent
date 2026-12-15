@@ -433,6 +433,9 @@ def helper_limit_section(limit: int) -> str:
     """A role's helper limit, how to re-read it, and that it is guidance, not enforcement."""
     return (
         "## Helper sessions\n"
+        "You're a long-lived session, and your context is the project's most expensive resource. "
+        "You are recommended to focus on decisions and leverage helpers with fresh context and "
+        "potentially cheaper models to take repeated or expensive actions.\n\n"
         f"Keep to at most {limit} helper sessions at once. A helper is any background session "
         "or subagent you start for parallel work, including your harness's own subagents; your "
         "own session doesn't count. If the project's or your role's instructions name a lower "
