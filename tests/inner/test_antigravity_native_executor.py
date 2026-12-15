@@ -151,6 +151,7 @@ class _AgyStatusScript:
     screens: list[bool | None] = field(default_factory=lambda: [None])
     screen_reads: int = 0
     before_read: Callable[[int], None] | None = None
+    read_timeouts: list[float | None] = field(default_factory=list)
 
 
 @pytest.fixture
@@ -163,8 +164,9 @@ def agy_status(monkeypatch: pytest.MonkeyPatch) -> _AgyStatusScript:
     """
     script = _AgyStatusScript()
 
-    def _summaries(port: int) -> dict[str, object]:
+    def _summaries(port: int, *, timeout_s: float | None = None) -> dict[str, object]:
         assert port == _PORT
+        script.read_timeouts.append(timeout_s)
         if script.before_read is not None:
             script.before_read(script.reads)
         entry = script.entries[min(script.reads, len(script.entries) - 1)]
@@ -1015,6 +1017,40 @@ def test_interrupt_during_delivery_keeps_the_message_unsent(
     assert agy_status.reads == 0
     assert len(events) == 1
     assert isinstance(events[0], TurnCancelled)
+
+
+def test_interrupt_reads_agy_status_with_a_short_timeout(
+    tmp_path: Path,
+    injected: dict[str, object],
+    agy_status: _AgyStatusScript,
+    cancel_key: list[Path],
+) -> None:
+    """
+    Once a stop is requested, a slow status read cannot hold it up for the RPC's usual 30s.
+
+    The stop lands before agy shows the turn running, so it waits on further reads.
+    """
+    _seed_state(tmp_path)
+    agy_status.entries = [_summary("IDLE")]
+    agy_status.screens = [False, True]
+    executor = _executor(tmp_path)
+
+    async def _drive() -> tuple[bool, list[ExecutorEvent]]:
+        turn = asyncio.create_task(_run(executor, "count to a million"))
+        await poll_until_async(lambda: agy_status.reads > 0, timeout_s=5)
+        stopped = await executor.interrupt_session("main")
+        return stopped, await asyncio.wait_for(turn, timeout=5)
+
+    stopped, events = asyncio.run(_drive())
+    assert stopped is True
+    assert len(cancel_key) == 1
+    assert isinstance(events[0], TurnCancelled)
+    timeouts = agy_status.read_timeouts
+    short = executor_mod._STOP_STATUS_READ_TIMEOUT_S
+    # Reads before the stop keep the RPC's default; every read after it is short.
+    assert timeouts[0] is None
+    assert short in timeouts
+    assert set(timeouts[timeouts.index(short) :]) == {short}
 
 
 def test_cancelled_turn_stops_typing_its_message_before_it_unwinds(

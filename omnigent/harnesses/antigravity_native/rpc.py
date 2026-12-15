@@ -943,7 +943,9 @@ def get_available_models(port: int) -> dict[str, object]:
     return inner if isinstance(inner, dict) else body
 
 
-def get_all_cascade_trajectories(port: int) -> dict[str, object]:
+def get_all_cascade_trajectories(
+    port: int, *, timeout_s: float | None = None
+) -> dict[str, object]:
     """
     Return agy's cascade-trajectory summaries from ``GetAllCascadeTrajectories``.
 
@@ -985,6 +987,8 @@ def get_all_cascade_trajectories(port: int) -> dict[str, object]:
     these summaries; this function only fetches them.
 
     :param port: Validated connect-RPC port, e.g. ``52548``.
+    :param timeout_s: How long the call may take, or ``None`` for
+        :data:`_RPC_CALL_TIMEOUT_S`.
     :returns: The parsed response body (at minimum ``{"trajectorySummaries":
         {...}}``), or ``{}`` when the 200 body is not a dict (guards against a
         future agy returning a non-object 200).
@@ -997,7 +1001,7 @@ def get_all_cascade_trajectories(port: int) -> dict[str, object]:
     """
     url = _rpc_url(port, _METHOD_GET_ALL_CASCADE_TRAJECTORIES)
     _assert_loopback_url(url)
-    with _sync_client(_RPC_CALL_TIMEOUT_S) as client:
+    with _sync_client(_RPC_CALL_TIMEOUT_S if timeout_s is None else timeout_s) as client:
         response = client.post(
             url,
             headers=_rpc_headers(port),

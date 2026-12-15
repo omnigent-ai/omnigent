@@ -6266,6 +6266,11 @@ def create_runner_app(
         logger=_logger,
         subagent_work_id_for_session=_subagent_work_id_for_session,
         has_live_turn=_has_live_or_arriving_turn,
+        cached_bridge_dir=lambda conv_id: (
+            None
+            if (binding := _session_comment_relays.get(conv_id)) is None
+            else binding.bridge_dir
+        ),
     )
 
     def _discard_comment_relay(session_id: str, relay: ClaudeNativeToolRelay) -> None:
@@ -9014,6 +9019,7 @@ def create_runner_app(
                     _cond.notify_all()
 
         if body_type == "interrupt":
+            _interrupt_began = time.monotonic()
             with _interrupting_compaction(conversation_id):
                 await _cancel_session_compaction(conversation_id)
                 # Stop fences even recovery initialization that has not arrived yet.
@@ -9033,7 +9039,7 @@ def create_runner_app(
             if _had_live_turn:
                 # The harness's own stop may not have taken while its turn still got cancelled.
                 _still_running = await _native_interrupt_runner.confirm_native_stop(
-                    _harness, conversation_id
+                    _harness, conversation_id, began=_interrupt_began
                 )
                 if _still_running is not None:
                     return _still_running

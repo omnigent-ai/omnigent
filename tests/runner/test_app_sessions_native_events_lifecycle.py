@@ -3591,11 +3591,11 @@ async def test_events_interrupt_on_antigravity_native_checks_agy_after_the_turn_
         ),
     )
 
-    async def _no_labels(*, server_client: Any, session_id: str) -> dict[str, str]:
+    async def _no_labels(*, server_client: Any, session_id: str, **_kw: Any) -> dict[str, str]:
         del server_client, session_id
         return {}
 
-    monkeypatch.setattr(native_interrupt, "_session_labels_for_runner_spawn", _no_labels)
+    monkeypatch.setattr(native_interrupt, "_session_labels_or_none", _no_labels)
     presses: list[tuple[bool, object]] = []
 
     class _HarnessEndingOnInterrupt(_BlockingHarnessClient):

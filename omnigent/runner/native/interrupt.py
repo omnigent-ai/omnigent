@@ -32,6 +32,7 @@ import asyncio
 import contextlib
 import importlib
 import logging
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
@@ -41,9 +42,10 @@ from fastapi.responses import JSONResponse, Response
 
 from omnigent.native.native_coding_agents import native_coding_agent_for_harness
 from omnigent.runner.native.orchestration import (
+    _SESSION_LABEL_LOOKUP_TIMEOUT_SECONDS,
     _cancel_auto_forwarder_task,
     _claude_native_bridge_id_for_session,
-    _session_labels_for_runner_spawn,
+    _session_labels_or_none,
 )
 from omnigent.runner.resource_registry import (
     _STATUS_EMITTING_TERMINAL_ROLES,
@@ -335,9 +337,12 @@ def native_cancel_capability(wrapper_label: str | None) -> str:
 # hanging; a confirmed completion that lands later still corrects the record.
 _NATIVE_INTERRUPT_CANCEL_GRACE_S = 20.0
 _CODEX_INTERRUPT_TIMEOUT_S = 5.0
-# How long agy has to stop after the runner's own cancel key, once the in-process cancel ran;
-# the whole interrupt must answer within the server's 5s forward.
+# How long agy has to stop after the runner's own cancel key, once the in-process cancel ran.
 _ANTIGRAVITY_CONFIRM_STOP_TIMEOUT_S = 1.0
+# The server stops waiting for an interrupt after 5s, so the runner answers by this point.
+_ANTIGRAVITY_INTERRUPT_DEADLINE_S = 4.5
+# Kept from that deadline for reading agy's pane and typing the key around the verify wait.
+_ANTIGRAVITY_TMUX_MARGIN_S = 0.3
 _CODEX_INTERRUPT_CLOSE_TIMEOUT_S = 1.0
 
 
@@ -357,6 +362,7 @@ class NativeInterruptRunner:
         logger: logging.Logger,
         subagent_work_id_for_session: SubagentWorkIdForSession | None = None,
         has_live_turn: Callable[[str], bool] | None = None,
+        cached_bridge_dir: Callable[[str], Path | None] | None = None,
     ) -> None:
         self._server_client = server_client
         self._resource_registry = resource_registry
@@ -369,6 +375,8 @@ class NativeInterruptRunner:
         self._subagent_work_id_for_session = subagent_work_id_for_session
         # Whether the runner has an in-process turn for a session, e.g. a web message.
         self._has_live_turn = has_live_turn
+        # The bridge dir the runner already resolved for a session, if any.
+        self._cached_bridge_dir = cached_bridge_dir
         # Sessions whose native interrupt was injected but whose turn outcome is
         # still unknown; resolved by the next terminal edge or the grace timer,
         # whichever lands first. The value is the ``work_id`` of the dispatch the
@@ -891,22 +899,26 @@ class NativeInterruptRunner:
         self._defer_parent_wake_after_native_interrupt(conv_id)
         return Response(status_code=204)
 
-    async def confirm_native_stop(self, harness_name: str | None, conv_id: str) -> Response | None:
+    async def confirm_native_stop(
+        self, harness_name: str | None, conv_id: str, *, began: float
+    ) -> Response | None:
         """
         Check the native agent once the in-process cancel ended an interrupted turn.
 
         The harness's own stop can fail while the runner still cancels its turn, which
-        would leave the agent running under a turn shown as stopped.
+        would leave the agent running under a turn shown as stopped. The check fits in
+        what is left of :data:`_ANTIGRAVITY_INTERRUPT_DEADLINE_S`.
 
         :param harness_name: The session's harness, e.g. ``"antigravity-native"``.
         :param conv_id: Session whose turn was interrupted.
+        :param began: When the interrupt request arrived, on :func:`time.monotonic`.
         :returns: A 503 when the agent still runs the turn, else ``None``.
         """
         agent = native_coding_agent_for_harness(harness_name)
         if agent is None or agent.key != "antigravity":
             return None
         return await self._antigravity_stop(
-            conv_id, verify_timeout_s=_ANTIGRAVITY_CONFIRM_STOP_TIMEOUT_S
+            conv_id, deadline=began + _ANTIGRAVITY_INTERRUPT_DEADLINE_S
         )
 
     async def _antigravity_interrupt(self, conv_id: str) -> Response | None:
@@ -927,31 +939,56 @@ class NativeInterruptRunner:
         return await self._antigravity_stop(conv_id)
 
     async def _antigravity_stop(
-        self, conv_id: str, *, verify_timeout_s: float | None = None
+        self, conv_id: str, *, deadline: float | None = None
     ) -> Response | None:
         """
         Press agy's cancel key into its running turn, in this session's own bridge.
 
         :param conv_id: Session whose agy turn to stop.
-        :param verify_timeout_s: How long agy has to show its idle footer after the
-            key, or ``None`` for the bridge's default.
+        :param deadline: When the interrupt must be answered, on :func:`time.monotonic`;
+            agy then has :data:`_ANTIGRAVITY_CONFIRM_STOP_TIMEOUT_S` at most to stop. ``None``
+            gives agy the bridge's default.
         :returns: ``None`` once agy shows no running turn, while an in-process turn
             runs, or when this session's agy is not attached; a 503 when agy's turn
-            did not stop or its terminal could not be read.
+            did not stop, its terminal could not be read, or its bridge could not be
+            looked up.
         """
         from omnigent.harnesses.antigravity_native.bridge import (
             ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY,
             bridge_dir_for_bridge_id,
+            bridge_root,
             interrupt_turn_via_tui,
             read_bridge_state,
         )
 
-        labels = await _session_labels_for_runner_spawn(
-            server_client=self._server_client, session_id=conv_id
-        )
-        bridge_dir = bridge_dir_for_bridge_id(
-            labels.get(ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY) or conv_id
-        )
+        bridge_dir = None if self._cached_bridge_dir is None else self._cached_bridge_dir(conv_id)
+        if bridge_dir is None or bridge_dir.parent != bridge_root():
+            lookup_s = _SESSION_LABEL_LOOKUP_TIMEOUT_SECONDS
+            if deadline is not None:
+                lookup_s = min(lookup_s, deadline - time.monotonic())
+            labels = (
+                await _session_labels_or_none(
+                    server_client=self._server_client, session_id=conv_id, timeout_s=lookup_s
+                )
+                if lookup_s > 0
+                else None
+            )
+            if labels is None:
+                # Typing into the session id's bridge could miss agy, and report it stopped.
+                self._logger.warning(
+                    "antigravity-native interrupt could not look up agy's bridge for session=%s",
+                    conv_id,
+                )
+                return JSONResponse(
+                    status_code=503,
+                    content={
+                        "error": "antigravity_native_interrupt_failed",
+                        "detail": "Omnigent could not look up this session's agy terminal.",
+                    },
+                )
+            bridge_dir = bridge_dir_for_bridge_id(
+                labels.get(ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY) or conv_id
+            )
         state = await asyncio.to_thread(read_bridge_state, bridge_dir)
         if state is None or state.session_id != conv_id:
             # A bridge another session owns (or none yet) is not this session's to type into.
@@ -959,7 +996,10 @@ class NativeInterruptRunner:
         if self._has_live_turn is not None and self._has_live_turn(conv_id):
             # A message arrived during the lookups; its harness owns typing into agy now.
             return None
-        verify = {} if verify_timeout_s is None else {"timeout_s": verify_timeout_s}
+        verify: dict[str, float] = {}
+        if deadline is not None:
+            left_s = deadline - time.monotonic() - _ANTIGRAVITY_TMUX_MARGIN_S
+            verify["timeout_s"] = max(0.0, min(_ANTIGRAVITY_CONFIRM_STOP_TIMEOUT_S, left_s))
         try:
             stopped = await asyncio.to_thread(interrupt_turn_via_tui, bridge_dir, **verify)
         except RuntimeError as exc:
