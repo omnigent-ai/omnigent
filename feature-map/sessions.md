@@ -912,6 +912,20 @@ the header menu), and each place is a separate entry point.
   While proposals wait, the owner and Managers see their count on the menu's
   **Edit mandate** and on Rules → Mandate's **Edit mandate**, and a dot on ⋯; the
   count re-reads every minute and clears as each one is accepted or dismissed.
+  When the Lead proposes one, its reply carries a `factory-mandate-proposal` block
+  (`{"id": …}`, format in `web/src/lib/factoryFences.ts`) that its chat draws as a
+  **Mandate proposal** card. The card loads the text by id from the session's own
+  project, shows it rendered with **What changed** (not for a first mandate), and
+  lets the owner and Managers **Accept**, **Edit** then **Save as mandate**, or
+  **Dismiss**; others read it. It reads Waiting for review, Replaced by a newer
+  proposal (Dismiss only), Accepted, Accepted with edits (pointing to Edit mandate),
+  Dismissed, or No longer waiting; once resolved its text folds under **Proposed
+  text**. An edit closed because the proposal was replaced or resolved elsewhere
+  offers **Copy your edits**. Outcomes are kept 30 days. An invalid block, or an
+  id unknown to the project, stays a code block, and the `mandate_propose` call
+  stays a tool row
+  (`web/src/components/blocks/MandateProposalCard.test.tsx`). Resolving it in either
+  place updates both.
   Lane headers show each stage's color, icon and, on hover, its instructions. Editors
   drag a card to another lane to move it (the ticket's Stage picker stays the
   keyboard way). **Collapse** shrinks a lane to a strip, remembered per project;
