@@ -908,6 +908,17 @@ _SELECT_ITEM_ROWS = select(
     _CONVERSATION_ITEMS.c.conversation_id == bindparam("conversation_id"),
     _CONVERSATION_ITEMS.c.response_id != PENDING_INPUT_RESPONSE_ID,
 )
+_SELECT_PENDING_INPUTS_TO_SETTLE = (
+    select(SqlConversationItem)
+    .options(load_only(SqlConversationItem.id, SqlConversationItem.status))
+    .where(
+        SqlConversationItem.workspace_id == bindparam("workspace_id"),
+        SqlConversationItem.conversation_id == bindparam("conversation_id"),
+        SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
+    )
+    .order_by(SqlConversationItem.id)
+    .limit(MAX_PENDING_INPUTS + 1)
+)
 
 
 def _fetch_labels(
@@ -4188,14 +4199,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             self._lock_conversation(session, conversation_id)
             rows = list(
                 session.scalars(
-                    select(SqlConversationItem)
-                    .where(
-                        SqlConversationItem.workspace_id == current_workspace_id(),
-                        SqlConversationItem.conversation_id == conversation_id,
-                        SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
-                    )
-                    .order_by(SqlConversationItem.id)
-                    .limit(MAX_PENDING_INPUTS + 1)
+                    _SELECT_PENDING_INPUTS_TO_SETTLE,
+                    {"workspace_id": current_workspace_id(), "conversation_id": conversation_id},
                 )
             )
             if len(rows) > MAX_PENDING_INPUTS:
@@ -4906,8 +4911,12 @@ class SqlAlchemyConversationStore(ConversationStore):
             for item, prepared, _ in prepared_rows:
                 if item.replaces_pending_id is None or item.stable_id in existing_by_id:
                     continue
-                row = session.scalar(
-                    select(SqlConversationItem)
+                row = session.execute(
+                    select(
+                        SqlConversationItem.id,
+                        SqlConversationItem.position,
+                        SqlConversationItem.created_at,
+                    )
                     .where(
                         SqlConversationItem.workspace_id == workspace_id,
                         SqlConversationItem.conversation_id == conversation_id,
@@ -4915,7 +4924,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                         SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
                     )
                     .limit(1)
-                )
+                ).first()
                 if row is not None:
                     replacements[cast(str, prepared["id"])] = (row.position, row.created_at)
                     session.execute(
