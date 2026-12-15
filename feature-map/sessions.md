@@ -582,7 +582,7 @@ the header menu), and each place is a separate entry point.
   a server restart. Embedded deployments stay off until their deployment gate allows it.
 - `interrupted-run-inbox`: when a host or runner disconnect stops a top-level
   session's turn (or automatic recovery fails), the Inbox lists a red **Run
-  interrupted** card in place of its unread card, counted in the badge. It stays
+  interrupted** card, counted in the badge. It stays
   after the host reconnects, until the agent produces output, a new turn starts,
   the user stops it, or the viewer dismisses it. **Resume** (editors only) sends the
   same system-tagged continue prompt host recovery uses; an offline host keeps the

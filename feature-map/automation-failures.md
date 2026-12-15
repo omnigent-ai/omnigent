@@ -27,7 +27,7 @@ and Kanban card instead.
   cards show the warning. With the detail page enabled, open the card for run history.
 - **Inbox:** open Inbox from the sidebar or visit `/inbox`. Expand an Automation
   failed item, then choose Open automation or Mark as read. These items appear in
-  All and Unread, and do not appear in Awaiting response or, where the server
+  All, and do not appear in Awaiting response or, where the server
   offers Omni Advisor, in its Omni Advisor filter, which lists only that agent's
   suggestions.
 - **Inbox header:** on All, Mark all as read dismisses every listed
