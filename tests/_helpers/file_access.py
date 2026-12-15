@@ -1,4 +1,5 @@
-"""Record which files a block opens and which directories it scans under a root."""
+"""Record which files a block opens and which directories it scans under a root, and match
+filesystem paths the same way on every platform."""
 
 from __future__ import annotations
 
@@ -9,6 +10,14 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+
+
+def posix_path(path: Any) -> str:
+    """*path* with ``/`` separators, so a fault predicate that names a path matches on every
+    platform; a file descriptor, which names no path, as its number."""
+    if not isinstance(path, (str, bytes, os.PathLike)):
+        return str(path)
+    return Path(os.fsdecode(path)).as_posix()
 
 
 def record_file_access(

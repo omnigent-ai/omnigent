@@ -13,6 +13,7 @@ from omnigent.stores.space_store import deadline as deadline_module
 from omnigent.stores.space_store import local as local_module
 from omnigent.stores.space_store.deadline import WriteDeadlineExceeded, write_fence
 from omnigent.stores.space_store.local import LocalSpaceFiles, LocalSpaceStore
+from tests._helpers.file_access import posix_path
 
 
 def _files(tmp_path: Path) -> LocalSpaceFiles:
@@ -64,12 +65,15 @@ def _tree(root: Path) -> list[str]:
     return sorted(str(path.relative_to(root)) for path in root.rglob("*"))
 
 
-@pytest.mark.parametrize("refusal", ["past-its-deadline", "ownership-lost"])
-def test_a_refused_document_create_changes_nothing_in_the_store_not_even_a_directory(
-    tmp_path: Path, refusal: str
+@pytest.mark.parametrize(
+    "refusal", ["past-its-deadline", "ownership-lost", "passes-while-a-level-is-made"]
+)
+def test_a_refused_write_makes_no_directory_past_its_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, refusal: str
 ) -> None:
-    # A document create claims capacity in a directory before it writes its record: the fence
-    # refuses that directory too, so nothing in the store changes.
+    # Refused from the start (past its deadline, or its ownership lost), a document create, which
+    # claims capacity in a directory before it writes its record, changes nothing in the store,
+    # not even a directory. A deadline that passes while one level is made stops before the next.
     from omnigent.spaces.documents import ImmutableDocumentStore, StoreLimits
 
     root = tmp_path / "spaces"
@@ -79,38 +83,31 @@ def test_a_refused_document_create_changes_nothing_in_the_store_not_even_a_direc
     files.mkdirs("data/cards")
     files.create_json("data/cards/one.json", {"title": "Ship"})
     before = _tree(root)
+
+    if refusal == "passes-while-a-level-is-made":
+        clock = [1000.0]
+        monkeypatch.setattr(deadline_module, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+        real_mkdir = os.mkdir
+
+        def slow_mkdir(path: Any, *args: Any, **keywords: Any) -> None:
+            real_mkdir(path, *args, **keywords)
+            clock[0] += 10  # the filesystem took long to make this level
+
+        monkeypatch.setattr(os, "mkdir", slow_mkdir)
+        with pytest.raises(WriteDeadlineExceeded), write_fence(5.0, admitted_at=1000.0):
+            files.mkdirs("data/.capacity/cards")
+        assert clock[0] == 1010.0  # one level was made, as intended
+        made = sorted(set(_tree(root)) - set(before))
+        assert len(made) == 1 and Path(made[0]).parts[-2:] == ("data", ".capacity"), made
+        return
     fence = (
         write_fence(-1.0) if refusal == "past-its-deadline" else write_fence(20.0, lambda: False)
     )
-
     with pytest.raises(WriteDeadlineExceeded), fence:
         documents = ImmutableDocumentStore(files, "state", limits=StoreLimits())
         documents.create("settings", "current", {"a": 1}, "o1", "alice@example.com")
 
     assert _tree(root) == before
-
-
-def test_a_deadline_that_passes_while_a_directory_is_made_stops_before_the_next_one(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # A deadline that passes while a level is made stops before the next. (One past its deadline
-    # from the start makes no directory at all: see the refused document create above.)
-    files = _files(tmp_path)
-    clock = [1000.0]
-    monkeypatch.setattr(deadline_module, "time", SimpleNamespace(monotonic=lambda: clock[0]))
-    real_mkdir = os.mkdir
-
-    def slow_mkdir(path: Any, *args: Any, **keywords: Any) -> None:
-        real_mkdir(path, *args, **keywords)
-        clock[0] += 10  # the filesystem took long to make this level
-
-    monkeypatch.setattr(os, "mkdir", slow_mkdir)
-    with pytest.raises(WriteDeadlineExceeded), write_fence(5.0, admitted_at=1000.0):
-        files.mkdirs("data/.capacity/cards")
-
-    assert clock[0] == 1010.0  # one level was made, as intended
-    assert (tmp_path / "space" / "data").is_dir()
-    assert not (tmp_path / "space" / "data" / ".capacity").exists()
 
 
 @pytest.mark.parametrize("primitive", ["delete", "delete_tree"])
@@ -171,7 +168,7 @@ def test_a_create_whose_deadline_passes_after_its_record_commits_succeeds(
 
     def late_after_the_record(source, target, *args, **keywords):  # type: ignore[no-untyped-def]
         real_link(source, target, *args, **keywords)
-        if "/data/cards/" in str(target) and "/." not in str(target):
+        if "/data/cards/" in posix_path(target) and "/." not in posix_path(target):
             clock[0] += 60  # the record committed; the deadline passes before its index
 
     monkeypatch.setattr(os, "link", late_after_the_record)

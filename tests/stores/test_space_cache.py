@@ -21,6 +21,7 @@ from omnigent.stores.space_store import (
 )
 from omnigent.stores.space_store.cache import _MISS, SpaceCache
 from omnigent.stores.space_store.local import LocalSpaceFiles
+from tests._helpers.file_access import posix_path
 
 SPACE = "a" * 32
 SHARED = "shared"
@@ -99,11 +100,24 @@ def test_a_large_file_is_cached_as_the_bytes_it_was_read_from_never_encoded_agai
 
 @pytest.mark.parametrize(("mutation", "reads", "listings"), OWNER_MUTATIONS)
 def test_an_owners_write_replaces_its_own_cached_entries_and_keeps_its_siblings(
-    scope: LocalSpaceFiles, mutation: str, reads: dict, listings: dict
+    scope: LocalSpaceFiles, tmp_path: Path, mutation: str, reads: dict, listings: dict
 ) -> None:
+    # Another scope of the space (a viewer's) and another space hold the same path with values
+    # of their own: neither shares the owner's entries, before or after its write.
     _write(scope, "data/cards/one.json", {"title": "One"})
     _write(scope, "data/cards/two.json", {"title": "Two"})
-    files = _cache().files(scope, SPACE, SHARED)
+    cache = _cache()
+    files = cache.files(scope, SPACE, SHARED)
+    neighbours = {}
+    for name, space_id, cache_scope in (
+        ("viewer", SPACE, "viewer:key-of-bob"),
+        ("second-space", "b" * 32, SHARED),
+    ):
+        (tmp_path / name).mkdir()
+        neighbour = LocalSpaceFiles(tmp_path / name, tmp_path / "tmp")
+        _write(neighbour, "data/cards/one.json", {"owner": name})
+        neighbours[name] = cache.files(neighbour, space_id, cache_scope)
+        assert neighbours[name].read_json("data/cards/one.json") == {"owner": name}
     files.read_json("data/cards/one.json")
     files.read_json("data/cards/two.json")
     # A listing not yet cached is paged by the store.
@@ -127,6 +141,8 @@ def test_an_owners_write_replaces_its_own_cached_entries_and_keeps_its_siblings(
         files.delete_tree("data/cards/two.json")
 
     assert files.read_json("data/cards/one.json") == {"title": "One"}
+    for name, neighbour in neighbours.items():
+        assert neighbour.read_json("data/cards/one.json") == {"owner": name}
     for path, value in reads.items():
         for reader in (files, scope):  # through the cache, and as stored
             if value is NotFound:
@@ -175,31 +191,6 @@ def test_deleting_a_tree_drops_what_was_cached_under_it(
     with pytest.raises(NotFound):
         scope.read_json("data/cards/one.json")
     assert files.list_paths("data") == scope.list_paths("data") == []
-
-
-def test_scopes_and_spaces_never_share_cached_files(
-    scope: LocalSpaceFiles, tmp_path: Path
-) -> None:
-    other_root = tmp_path / "other"
-    other_root.mkdir()
-    other = LocalSpaceFiles(other_root, tmp_path / "tmp")
-    second_space_root = tmp_path / "second-space"
-    second_space_root.mkdir()
-    second_space = LocalSpaceFiles(second_space_root, tmp_path / "tmp")
-    _write(scope, "data/cards/one.json", {"owner": "shared"})
-    _write(other, "data/cards/one.json", {"owner": "viewer"})
-    _write(second_space, "data/cards/one.json", {"owner": "second space"})
-    cache = _cache()
-
-    shared = cache.files(scope, SPACE, SHARED)
-    viewer = cache.files(other, SPACE, "viewer:key-of-bob")
-    other_space = cache.files(second_space, "b" * 32, SHARED)
-
-    assert shared.read_json("data/cards/one.json") == {"owner": "shared"}
-    assert viewer.read_json("data/cards/one.json") == {"owner": "viewer"}
-    assert other_space.read_json("data/cards/one.json") == {"owner": "second space"}
-    # Each cached answer still matches its own store after the others are warm.
-    assert shared.read_json("data/cards/one.json") == {"owner": "shared"}
 
 
 def _one_entry_bytes(scope: LocalSpaceFiles, path: str) -> int:
@@ -429,8 +420,8 @@ def _hold_link(monkeypatch: pytest.MonkeyPatch, wanted: Callable[[str], bool]) -
 
     def link(source, target, *args, **kwargs):  # type: ignore[no-untyped-def]
         result = real_link(source, target, *args, **kwargs)
-        if hold.armed and wanted(os.fspath(target)):
-            hold.pause(os.fspath(target))
+        if hold.armed and wanted(posix_path(target)):
+            hold.pause(posix_path(target))
         return result
 
     monkeypatch.setattr(os, "link", link)
@@ -443,10 +434,10 @@ def _hold_scandir(monkeypatch: pytest.MonkeyPatch, wanted: Callable[[str], bool]
     real_scandir = os.scandir
 
     def scandir(path="."):  # type: ignore[no-untyped-def]
-        if hold.armed and wanted(str(path)):
+        if hold.armed and wanted(posix_path(path)):
             with real_scandir(path) as entries:
                 snapshot = list(entries)
-            hold.pause(str(path))
+            hold.pause(posix_path(path))
             return _Snapshot(snapshot)
         return real_scandir(path)
 
@@ -460,11 +451,11 @@ def _hold_missing_open(monkeypatch: pytest.MonkeyPatch, wanted: Callable[[str], 
     real_open = io.open
 
     def opened(file, mode="r", *args, **kwargs):  # type: ignore[no-untyped-def]
-        if hold.armed and "b" in mode and wanted(os.fspath(file)):
+        if hold.armed and "b" in mode and wanted(posix_path(file)):
             try:
                 return real_open(file, mode, *args, **kwargs)
             except FileNotFoundError:
-                hold.pause(os.fspath(file))
+                hold.pause(posix_path(file))
                 raise
         return real_open(file, mode, *args, **kwargs)
 

@@ -31,6 +31,7 @@ from omnigent.stores.space_store import (
     NotFound,
 )
 from omnigent.stores.space_store.local import LocalSpaceFiles
+from tests._helpers.file_access import posix_path
 from tests.spaces.conftest import (
     DATA_EDIT,
     EDIT,
@@ -1683,7 +1684,7 @@ def test_a_cascade_whose_deadline_passes_between_its_commits_is_finished_by_its_
 
     def late_after_the_parent(source, target, *args, **keywords):  # type: ignore[no-untyped-def]
         real_link(source, target, *args, **keywords)
-        if "/data/parents/p/" in str(target) and clock[0] == 1000.0:
+        if "/data/parents/p/" in posix_path(target) and clock[0] == 1000.0:
             clock[0] += 60  # the parent's tombstone committed; the deadline passes now
 
     monkeypatch.setattr(os, "link", late_after_the_parent)

@@ -22,6 +22,7 @@ from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissi
 from omnigent.stores.proactive_agent_settings_store import ProactiveAgentSettingsStore
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 from omnigent.stores.workflow_store import WorkflowStore
+from tests._helpers.file_access import posix_path
 from tests.spaces.grant_store import SpaceGrantStore
 
 
@@ -2726,7 +2727,7 @@ def test_a_viewer_write_that_lands_after_deletion_is_still_cleaned_up(
         real_link = os.link
 
         def fail_after_the_record(source, target, *args, **keywords):  # type: ignore[no-untyped-def]
-            if "/viewer-data/.creates/" in str(target):
+            if "/viewer-data/.creates/" in posix_path(target):
                 raise OSError("synthetic failure after the record committed")
             real_link(source, target, *args, **keywords)
 
@@ -2744,7 +2745,7 @@ def test_a_viewer_write_that_lands_after_deletion_is_still_cleaned_up(
 
         def late_after_the_record(source, target, *args, **keywords):  # type: ignore[no-untyped-def]
             real_link(source, target, *args, **keywords)
-            if "/viewer-data/progress/a1/" in str(target):
+            if "/viewer-data/progress/a1/" in posix_path(target):
                 clock[0] += 60  # the record committed; the requeue of its cleanup comes next
 
         monkeypatch.setattr(os, "link", late_after_the_record)

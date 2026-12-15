@@ -47,7 +47,7 @@ from omnigent.spaces.ownership import SpaceOwnership
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.space_store.cache import SpaceCache
-from tests._helpers.file_access import record_file_access
+from tests._helpers.file_access import posix_path, record_file_access
 from tests._helpers.polling import poll_until, poll_until_async
 from tests._helpers.statements import is_write_statement, recorded_statements
 from tests._helpers.websocket import receive_json_before
@@ -96,14 +96,6 @@ _ROUTING_KEY = re.compile(r"[0-9a-f]{32}")
 
 
 _TOKEN = "runner-binding-token"
-
-
-def _posix(path: Any) -> str:
-    """*path* with ``/`` separators, so a fault predicate matches on every platform; a file
-    descriptor, which names no path, as its number."""
-    if not isinstance(path, (str, bytes, os.PathLike)):
-        return str(path)
-    return Path(os.fsdecode(path)).as_posix()
 
 
 def _shifted_clock(monkeypatch: pytest.MonkeyPatch, *, process_wide: bool = False) -> list[float]:
@@ -857,7 +849,11 @@ async def test_a_write_started_with_the_feature_off_bars_cached_serving_after_it
     resume_after_commit = threading.Event()
 
     def held_link(source, target, *args, **kwargs):  # type: ignore[no-untyped-def]
-        if armed["on"] and "/data/cards/" in _posix(target) and "/.creates/" not in _posix(target):
+        if (
+            armed["on"]
+            and "/data/cards/" in posix_path(target)
+            and "/.creates/" not in posix_path(target)
+        ):
             armed["on"] = False
             entered.set()
             resume_commit.wait(10)
@@ -942,7 +938,7 @@ async def test_a_read_during_a_fallback_write_held_at_commit_is_not_admitted_to_
     real_link = os.link
 
     def held_link(source, target, *args, **kwargs):  # type: ignore[no-untyped-def]
-        if armed["on"] and "/data/cards/" in _posix(target):
+        if armed["on"] and "/data/cards/" in posix_path(target):
             armed["on"] = False
             entered.set()
             resume_commit.wait(10)
@@ -1107,7 +1103,7 @@ async def test_an_uncached_rpc_bars_cached_serving_only_until_its_body_shows_a_r
     reading, finish_reading = threading.Event(), threading.Event()
 
     def held_store_read(file: Any, *args: Any, **keywords: Any) -> Any:
-        if hold["armed"] and "/data/cards/" in _posix(file):
+        if hold["armed"] and "/data/cards/" in posix_path(file):
             hold["armed"] = False
             reading.set()
             finish_reading.wait(10)
@@ -1627,7 +1623,7 @@ async def test_a_request_for_one_space_reads_and_repairs_no_other_owner_s_space(
     written: list[str] = []
 
     def replace(source: Any, target: Any, *args: Any, **keywords: Any) -> None:
-        if failing["on"] and _posix(target).endswith("/space.json"):
+        if failing["on"] and posix_path(target).endswith("/space.json"):
             failing["on"] = False
             raise OSError("synthetic failure writing the metadata")
         written.append(os.fspath(target))
@@ -1769,7 +1765,7 @@ async def test_a_cached_read_never_admits_a_value_an_uncached_rename_is_still_re
     def replace_in_steps(source, target, *args, **kwargs):  # type: ignore[no-untyped-def]
         # The rename's metadata commit (the replace onto space.json): held before it, and again
         # after it has committed, so the rename is still in flight while reads run.
-        if armed["on"] and _posix(target).endswith("/space.json"):
+        if armed["on"] and posix_path(target).endswith("/space.json"):
             armed["on"] = False
             started.set()
             commit_gate.wait(10)
@@ -2110,7 +2106,7 @@ async def test_a_space_made_by_a_copy_reads_as_made_once_its_request_answers(
     holding, release = threading.Event(), threading.Event()
 
     def held_link(source: Any, target: Any, *args: Any, **keywords: Any) -> None:
-        if armed["on"] and "/state/publication/current/" in _posix(target):
+        if armed["on"] and "/state/publication/current/" in posix_path(target):
             armed["on"] = False
             holding.set()  # the new space's publication commit is held at the filesystem
             release.wait(10)
@@ -2392,7 +2388,7 @@ async def test_repeated_cancellation_of_an_uncached_request_still_lets_cached_se
 
     def open_stalls_once(file, mode="r", *args, **kwargs):  # type: ignore[no-untyped-def]
         # The first data-file read after the stall starts is held before the store opens the file.
-        if stalling["on"] and "b" in mode and "/data/" in _posix(file):
+        if stalling["on"] and "b" in mode and "/data/" in posix_path(file):
             stalling["on"] = False
             stalled.set()
             release.wait(10)
@@ -2751,7 +2747,7 @@ def test_changes_committed_during_a_snapshot_are_sent_after_it(
     release = threading.Event()
 
     def held_read(file: Any, *args: Any, **keywords: Any) -> Any:
-        if armed["on"] and "/.order/cards" in str(file) and not listing.is_set():
+        if armed["on"] and "/.order/cards" in posix_path(file) and not listing.is_set():
             listing.set()
             release.wait(10)
         return real_open(file, *args, **keywords)
@@ -2841,7 +2837,7 @@ def test_losing_the_space_closes_its_socket_and_refuses_the_next_with_the_routin
         real_open = io.open
 
         def held_open(file: Any, *args: Any, **kwargs: Any) -> Any:
-            if armed["on"] and "/.order/cards" in _posix(file) and not reached.is_set():
+            if armed["on"] and "/.order/cards" in posix_path(file) and not reached.is_set():
                 reached.set()  # the snapshot's first read of the collection
                 release.wait(10)
             return real_open(file, *args, **kwargs)
@@ -3019,8 +3015,8 @@ def test_a_socket_s_snapshot_waits_only_for_a_write_that_cannot_push_its_change(
     def held_link(source, target, *args, **kwargs):  # type: ignore[no-untyped-def]
         if (
             armed["on"]
-            and "/data/cards/" in os.fspath(target)
-            and "/.creates/" not in os.fspath(target)
+            and "/data/cards/" in posix_path(target)
+            and "/.creates/" not in posix_path(target)
         ):
             armed["on"] = False
             entered.set()
@@ -3255,9 +3251,9 @@ def test_a_commit_during_a_shared_load_reaches_its_joiner_after_it(
         # The leader's second collection read is held at the filesystem — the first open
         # of the notes collection's files — across the joiner's join and the commit that
         # lands in between.
-        if walks_only["on"] and "/.order/cards" in str(file):
+        if walks_only["on"] and "/.order/cards" in posix_path(file):
             cards_order_reads.append(str(file))
-        if armed["on"] and "/notes/" in str(file) and not held.is_set():
+        if armed["on"] and "/notes/" in posix_path(file) and not held.is_set():
             held.set()
             release.wait(10)
         return real_open(file, *args, **kwargs)
@@ -3489,7 +3485,7 @@ def test_turning_the_feature_off_stops_a_snapshot_between_its_collections(
 
     def held_open(file: Any, *args: Any, **kwargs: Any) -> Any:
         if armed["on"]:
-            if "/.order/cards" in str(file) and not listing.is_set():
+            if "/.order/cards" in posix_path(file) and not listing.is_set():
                 # The snapshot's first storage read of the collection is held at the filesystem.
                 listing.set()
                 release.wait(10)
@@ -3529,7 +3525,7 @@ def test_a_viewer_revoked_while_its_snapshot_load_is_held_is_closed_and_cannot_r
     member_release = threading.Event()
 
     def held_notes_open(file: Any, *args: Any, **kwargs: Any) -> Any:
-        if armed["on"] and "/.order/notes" in str(file) and not member_held.is_set():
+        if armed["on"] and "/.order/notes" in posix_path(file) and not member_held.is_set():
             member_held.set()
             member_release.wait(10)
         return real_open(file, *args, **kwargs)
@@ -3989,7 +3985,7 @@ def test_a_republish_without_read_ends_the_old_sockets(
 
             def held_link(source: Any, target: Any, *args: Any, **keywords: Any) -> None:
                 # The publication's commit is held at the filesystem while its caller leaves.
-                if "/state/publication/current/" in str(target) and not held.is_set():
+                if "/state/publication/current/" in posix_path(target) and not held.is_set():
                     held.set()
                     release.wait(10)
                     real_link(source, target, *args, **keywords)
@@ -4017,7 +4013,7 @@ def test_a_republish_without_read_ends_the_old_sockets(
 
             def committing_link(source: Any, target: Any, *args: Any, **keywords: Any) -> None:
                 real_link(source, target, *args, **keywords)
-                if "/state/publication/current/" in _posix(target):
+                if "/state/publication/current/" in posix_path(target):
                     committed.set()
 
             def held_unlink(path: Any, *args: Any, **keywords: Any) -> None:
@@ -4055,11 +4051,11 @@ def test_a_republish_without_read_ends_the_old_sockets(
 
             def link(source: Any, target: Any, *args: Any, **keywords: Any) -> None:
                 real_link(source, target, *args, **keywords)
-                if "/state/publication/current/" in str(target):
+                if "/state/publication/current/" in posix_path(target):
                     committed.set()  # the publication is committed
 
             def failing_settings_read(file: Any, *args: Any, **keywords: Any) -> Any:
-                if committed.is_set() and "/state/settings/current/" in str(file):
+                if committed.is_set() and "/state/settings/current/" in posix_path(file):
                     raise OSError("synthetic failure reading the settings after the commit")
                 return real_open(file, *args, **keywords)
 
@@ -4094,7 +4090,7 @@ def test_a_republish_without_read_ends_the_old_sockets(
 
             def held_load(file: Any, *args: Any, **keywords: Any) -> Any:
                 # The socket's snapshot read of the collection is held at the filesystem.
-                if "/.order/cards" in str(file) and not load_held.is_set():
+                if "/.order/cards" in posix_path(file) and not load_held.is_set():
                     load_held.set()
                     load_release.wait(10)
                 return real_open(file, *args, **keywords)
@@ -4192,7 +4188,7 @@ def test_a_resubscribe_to_a_revision_a_readable_republish_replaced_waits_for_the
     later: dict[str, str] = {}
 
     def held_publication_read(file: Any, *args: Any, **keywords: Any) -> Any:
-        if armed.is_set() and "/state/publication/" in os.fspath(file) and not holding.is_set():
+        if armed.is_set() and "/state/publication/" in posix_path(file) and not holding.is_set():
             holding.set()  # R1's check, under way
             release.wait(10)
         return real_open(file, *args, **keywords)
@@ -4474,7 +4470,11 @@ def test_a_socket_being_denied_pins_no_stream_capacity(
     real_open = io.open
 
     def held_record_read(file: Any, *args: Any, **keywords: Any) -> Any:
-        if armed.is_set() and os.fspath(file).endswith("/space.json") and not authorizing.is_set():
+        if (
+            armed.is_set()
+            and posix_path(file).endswith("/space.json")
+            and not authorizing.is_set()
+        ):
             authorizing.set()  # the first record read after arming is BOB's admission check
             release.wait(10)
         return real_open(file, *args, **keywords)
@@ -4817,7 +4817,7 @@ def test_a_viewer_revoked_during_an_overflow_re_read_receives_no_snapshot(
         await original_send(self, message)
 
     def held_open(file: Any, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
-        if armed["on"] and "b" in mode and "/data/cards/" in str(file):
+        if armed["on"] and "b" in mode and "/data/cards/" in posix_path(file):
             armed["on"] = False
             read_held.set()
             if not read_release.wait(10):
@@ -4879,7 +4879,7 @@ def test_an_unsubscribe_while_a_snapshot_loads_retires_it(
     real_open = io.open
 
     def held_open(file: Any, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
-        if armed["on"] and "b" in mode and "/data/cards/" in str(file):
+        if armed["on"] and "b" in mode and "/data/cards/" in posix_path(file):
             armed["on"] = False
             read_held.set()
             read_release.wait(10)
