@@ -51,6 +51,9 @@ function serve({
   mandate = "## Goals\nShip weekly.",
   sessions = [] as (string | null)[],
   listRefused = false,
+  // Proposals the server says their session has replaced; unset, it says nothing, as an
+  // older server doesn't.
+  replacedIds = undefined as string[] | undefined,
 } = {}) {
   const state = {
     mandate,
@@ -90,7 +93,9 @@ function serve({
         return json({ data: [{ id: PROJECT_ID, name: "Payments" }], next_cursor: null });
       if (url.pathname === proposals && method === "GET") {
         if (listRefused) return json({ error: { code: "forbidden", message: "No access" } }, 403);
-        const snapshot = [...state.proposals];
+        const snapshot = state.proposals.map((item) =>
+          replacedIds === undefined ? item : { ...item, replaced: replacedIds.includes(item.id) },
+        );
         if (state.listGate) await state.listGate;
         return json({ items: snapshot, next_cursor: null });
       }
@@ -186,6 +191,16 @@ describe("a factory-mandate-proposal block", () => {
     expect(server.requests.map((request) => request.path)).not.toContain(
       `${PROJECT}/factory/mandate-proposals/${PROPOSAL}`,
     );
+  });
+
+  it("leaves an unfinished block as code, with charts off", async () => {
+    const server = serve();
+    const { view } = renderTranscript([
+      reply(`Review my draft:\n\n\`\`\`factory-mandate-proposal\n{"id": "${PROPOSAL}"}`),
+    ]);
+    await waitFor(() => expect(codeBlocks(view.container)).toHaveLength(1));
+    expect(screen.queryByRole("region", { name: "Mandate proposal" })).toBeNull();
+    expect(server.requests).toEqual([]);
   });
 
   it("leaves an id unknown to this project as code", async () => {
@@ -363,6 +378,21 @@ describe("the mandate proposal card", () => {
     await statusOf("Replaced by a newer proposal");
     expect(within(card()).getAllByRole("button", { name: /Dismiss|Edit|Accept/ })).toHaveLength(1);
     expect(within(card()).getByRole("button", { name: "Dismiss" })).toBeVisible();
+  });
+
+  it("stays replaced, as the server says, once the newer proposal is accepted", async () => {
+    // Proposed in the same second, so no timestamp could tell them apart.
+    const server = serve({ pending: [PROPOSAL, NEWER], replacedIds: [PROPOSAL] });
+    server.proposals.forEach((item) => (item.updated_at = 1));
+    const { client } = renderTranscript([proposalReply()]);
+    await statusOf("Replaced by a newer proposal");
+    // The newer one is accepted elsewhere and leaves the list; the server still says so.
+    server.proposals = server.proposals.filter((item) => item.id !== NEWER);
+    await act(() =>
+      client.invalidateQueries({ queryKey: factoryKeys.mandateProposals(PROJECT_ID) }),
+    );
+    await statusOf("Replaced by a newer proposal");
+    expect(within(card()).queryByRole("button", { name: "Accept" })).toBeNull();
   });
 
   it("isn't replaced by another session's newer proposal", async () => {

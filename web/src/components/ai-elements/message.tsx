@@ -846,6 +846,9 @@ export const MessageResponse = memo(
       [components],
     );
 
+    // A card, like a chart, draws only from a closed fence, so either needs unclosed ones marked.
+    const fenceCards = useContext(FenceCardContext) !== null;
+    const markUnclosedFences = renderCharts || fenceCards;
     const messageControls = useMemo(() => getChatCodeControls(controls), [controls]);
     const mermaidOptions = useMemo(() => mermaidOptionsForTheme(themeMode), [themeMode]);
     const rehypePlugins = useMemo(() => {
@@ -856,9 +859,9 @@ export const MessageResponse = memo(
       const plugins = rehypePluginsAfterSanitizing?.length
         ? [...secured, ...rehypePluginsAfterSanitizing]
         : secured;
-      return renderCharts ? [...plugins, rehypeMarkUnclosedFences] : plugins;
+      return markUnclosedFences ? [...plugins, rehypeMarkUnclosedFences] : plugins;
     }, [
-      renderCharts,
+      markUnclosedFences,
       allowWorkspaceImages,
       markFileLinks,
       allowGitHubAttachmentImages,
@@ -867,13 +870,13 @@ export const MessageResponse = memo(
     const requestedRemarkPlugins = props.remarkPlugins;
     const remarkPlugins = useMemo(
       () =>
-        renderCharts
+        markUnclosedFences
           ? [
               ...(requestedRemarkPlugins ?? Object.values(defaultRemarkPlugins)),
               remarkFindUnclosedFences,
             ]
           : requestedRemarkPlugins,
-      [renderCharts, requestedRemarkPlugins],
+      [markUnclosedFences, requestedRemarkPlugins],
     );
 
     return (

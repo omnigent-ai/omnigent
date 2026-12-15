@@ -1525,6 +1525,8 @@ export interface MandateProposal {
   text: string;
   source_session_id: string | null;
   updated_at: number;
+  /** Its session has proposed again since; absent from a server that doesn’t say. */
+  replaced?: boolean;
 }
 
 /** A project's pending mandate proposals; the server keeps at most 50 per project. */
@@ -1570,6 +1572,8 @@ export interface MandateProposalStatus {
   id: string;
   state: MandateProposalState;
   text: string;
+  /** For a pending one: its session has proposed again since. */
+  replaced?: boolean;
 }
 
 /** One proposal by id, for its card; a 404 once it's unknown here or past those 30 days. */

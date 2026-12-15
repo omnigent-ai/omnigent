@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import uuid
 from typing import Any
 
@@ -9,7 +10,11 @@ import pytest
 from sqlalchemy.exc import StatementError
 
 from omnigent.db.envelope import EnvelopeCipherUnavailableError
-from omnigent.factory.beta.store import BetaCapError, SqlAlchemyBetaFactoryStore
+from omnigent.factory.beta.store import (
+    BetaCapError,
+    BetaRateLimitError,
+    SqlAlchemyBetaFactoryStore,
+)
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
@@ -149,7 +154,7 @@ async def test_a_proposal_reports_how_it_was_resolved(make: Any, db_uri: str) ->
     async def state(key: str) -> str:
         response = await client.get(f"{path}/{key}")
         assert response.status_code == 200, response.text
-        assert set(response.json()) == {"id", "state", "text"}
+        assert {"id", "state", "text"} <= set(response.json())
         return response.json()["state"]
 
     accepted = (await client.post(path, json={"text": "Ship weekly."})).json()["id"]
@@ -223,44 +228,103 @@ async def test_a_refused_outcome_write_still_accepts(
 
 
 @pytest.mark.asyncio
-async def test_a_proposal_another_request_claimed_is_not_applied(
+async def test_a_refused_save_leaves_the_proposal_exactly_as_it_was(
     make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """An accept that loses the proposal to a concurrent resolution changes nothing."""
+    """A mandate the project's config has no room for is refused, and the proposal stays
+    as it was, even with no proposal writes left in this pod's bucket."""
+    app, client, project, _ = await make("factory", opted_in=True)
+    path = _path(project)
+    key = (await client.post(path, json={"text": "Ship it. " * 40})).json()["id"]
+    before = (await client.get(path)).json()["items"]
+    # The project's own config leaves only a little room, as a real full project would.
+    projects = SqlAlchemyProjectStore(db_uri)
+    filler = 1_000
+    projects.update(project, user_id=None, config={"notes": "x" * filler})
+    stored = projects.get(project, user_id=None)
+    assert stored is not None
+    filler += 64 * 1024 - 100 - len(json.dumps(stored.config, separators=(",", ":")))
+    projects.update(project, user_id=None, config={"notes": "x" * filler})
+    beta = app.state.factory.beta
+    real_put, real_update = beta.put_doc, beta.update_doc
+
+    def no_proposal_writes(write: Any) -> Any:
+        def guarded(project_id: str, kind: str, *args: Any, **kwargs: Any) -> Any:
+            if kind == "mandate_proposal":
+                raise BetaRateLimitError("mandate_proposal", retry_after_seconds=1)
+            return write(project_id, kind, *args, **kwargs)
+
+        return guarded
+
+    monkeypatch.setattr(beta, "put_doc", no_proposal_writes(real_put))
+    monkeypatch.setattr(beta, "update_doc", no_proposal_writes(real_update))
+    response = await client.post(f"{path}/{key}/accept")
+    assert response.status_code == 400, response.text
+    assert response.json()["error"]["message"].startswith("Not enough room")
+    assert (await client.get(path)).json()["items"] == before
+    assert beta.get_doc(project, "mandate_claim", key) is None
+    # Nothing holds it, so trying again meets the same refusal, not a conflict.
+    assert (await client.post(f"{path}/{key}/accept")).status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_a_held_proposal_refuses_a_second_resolution_until_its_claim_lapses(
+    make: Any, db_uri: str
+) -> None:
+    """While one request resolves a proposal, another accept or dismiss gets CONFLICT and
+    changes nothing; a claim left behind lapses after CLAIM_SECONDS."""
+    import time
+
     app, client, project, _ = await make("factory", opted_in=True)
     path = _path(project)
     key = (await client.post(path, json={"text": "Ship daily."})).json()["id"]
     beta = app.state.factory.beta
-    real_delete = beta.delete_doc
-
-    def lost_race(project_id: str, kind: str, doc_key: str) -> bool:
-        # A dismiss deleted it between this accept's read and its claim.
-        real_delete(project_id, kind, doc_key)
-        return False
-
-    monkeypatch.setattr(beta, "delete_doc", lost_race)
-    assert (await client.post(f"{path}/{key}/accept")).status_code == 404
+    beta.put_doc(project, "mandate_claim", key, {"v": 1, "until": time.time() + 60})
+    assert (await client.post(f"{path}/{key}/accept")).status_code == 409
+    assert (await client.post(f"{path}/{key}/dismiss")).status_code == 409
+    assert (await client.get(f"{path}/{key}")).json()["state"] == "pending"
     stored = SqlAlchemyProjectStore(db_uri).get(project, user_id=None)
     assert stored is not None and stored.config["factory"].get("mandate", "") != "Ship daily."
-    assert beta.get_doc(project, "mandate_outcome", key) is None
+    # One that crashed mid-resolution leaves a claim that lapses.
+    beta.put_doc(project, "mandate_claim", key, {"v": 1, "until": time.time() - 1})
+    assert (await client.post(f"{path}/{key}/accept")).json() == {"accepted": True}
+    assert beta.get_doc(project, "mandate_claim", key) is None
 
 
 @pytest.mark.asyncio
-async def test_a_failed_save_puts_the_proposal_back(
-    make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+async def test_a_proposal_stays_replaced_after_the_newer_one_is_accepted(
+    make: Any, db_uri: str
 ) -> None:
-    """When saving the mandate fails, the claimed proposal is pending again."""
-    app, client, project, _ = await make("factory", opted_in=True)
+    """A session's earlier proposal reads as replaced from the moment it proposes again, in
+    the same second or not, and stays so once the newer one is accepted."""
+    _, client, project, session_id = await make("factory", opted_in=True)
     path = _path(project)
-    key = (await client.post(path, json={"text": "Ship daily."})).json()["id"]
 
-    def unavailable(*args: Any, **kwargs: Any) -> Any:
-        raise RuntimeError("settings store unavailable")
+    async def tool_propose(text: str) -> None:
+        response = await _rpc(
+            client,
+            session_id,
+            "tools/call",
+            {"name": "mandate_propose", "arguments": {"text": text}},
+        )
+        assert not response.json()["result"].get("isError"), response.text
 
-    monkeypatch.setattr(app.state.factory.settings, "update", unavailable)
-    with pytest.raises(RuntimeError, match="settings store unavailable"):
-        await client.post(f"{path}/{key}/accept")
-    assert (await client.get(f"{path}/{key}")).json()["state"] == "pending"
+    await tool_propose("Ship weekly.")
+    first = (await client.get(path)).json()["items"][0]
+    assert first["replaced"] is False
+    await tool_propose("Ship daily.")
+    items = {item["text"]: item for item in (await client.get(path)).json()["items"]}
+    assert items["Ship weekly."]["replaced"] is True
+    assert items["Ship daily."]["replaced"] is False
+    newer = items["Ship daily."]["id"]
+    assert (await client.post(f"{path}/{newer}/accept")).json() == {"accepted": True}
+    remaining = (await client.get(path)).json()["items"]
+    assert [(item["id"], item["replaced"]) for item in remaining] == [(first["id"], True)]
+    state = (await client.get(f"{path}/{first['id']}")).json()
+    assert state["state"] == "pending" and state["replaced"] is True
+    # A proposal a person made has no session, so nothing replaces it.
+    own = (await client.post(path, json={"text": "Ship hourly."})).json()
+    assert own["replaced"] is False
 
 
 @pytest.mark.asyncio

@@ -114,17 +114,23 @@ export function MandateProposalCard({
     cardState = resolution.state;
     text = resolution.text;
   } else if (listed !== undefined) {
-    // Only the same session's later proposal replaces it; other roles propose on their own.
-    const newer = proposals.data!.items.some(
-      (item) =>
-        item.id !== listed.id &&
-        item.source_session_id === listed.source_session_id &&
-        item.updated_at > listed.updated_at,
-    );
+    // The server says whether its session has proposed since; an older server can't, so
+    // compare with the same session's other waiting proposals.
+    const newer =
+      listed.replaced ??
+      proposals.data!.items.some(
+        (item) =>
+          item.id !== listed.id &&
+          item.source_session_id === listed.source_session_id &&
+          item.updated_at > listed.updated_at,
+      );
     cardState = newer ? "replaced" : "pending";
     text = listed.text;
   } else if (status.data !== undefined) {
-    cardState = status.data.state;
+    cardState =
+      status.data.state === "pending" && status.data.replaced === true
+        ? "replaced"
+        : status.data.state;
     text = status.data.text;
   } else if (missing && seenText !== null) {
     cardState = "gone";
