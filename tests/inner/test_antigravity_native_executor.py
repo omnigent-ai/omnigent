@@ -620,6 +620,8 @@ def test_run_turn_fails_when_agy_never_starts_the_turn(
         ("/model", _CONVERSATION_ID, [_summary("IDLE")], 3),
         # A first message that mints no conversation leaves the placeholder.
         ("/help", _PLACEHOLDER_ID, [_summary("IDLE")], 0),
+        # A side question is answered outside the conversation agy's status covers.
+        ("/btw what changed?", _CONVERSATION_ID, [_summary("IDLE")], 3),
         # A skill also resolves as ``/name``, but runs a turn agy finishes.
         (
             "/review the diff",
@@ -628,7 +630,7 @@ def test_run_turn_fails_when_agy_never_starts_the_turn(
             5,
         ),
     ],
-    ids=["clear", "model-picker", "help-first-turn", "skill-runs-a-turn"],
+    ids=["clear", "model-picker", "help-first-turn", "side-question", "skill-runs-a-turn"],
 )
 def test_run_turn_completes_a_command_agy_handles_without_a_turn(
     tmp_path: Path,
