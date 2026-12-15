@@ -150,9 +150,12 @@ def test_run_now_with_a_lost_reply_records_one_run(
     # The server took the request, its reply was lost, and the browser sent it again;
     # the app only sees the reply to the copy.
     assert answered.value.status == 202
+    answered_run_id = answered.value.json()["run_id"]
     assert lossy_proxy.lost_replies == 1
     assert lossy_proxy.run_now_requests == 2
-    assert _run_ids(automations_v2_server, task_id) == [answered.value.json()["run_id"]]
+    run_ids = _run_ids(automations_v2_server, task_id)
+    # The run history lists what the server recorded.
     page.reload()
     runs = page.get_by_test_id("task-detail-runs").get_by_test_id("task-detail-run")
-    expect(runs).to_have_count(1, timeout=30_000)
+    expect(runs).to_have_count(len(run_ids), timeout=30_000)
+    assert run_ids == [answered_run_id]
