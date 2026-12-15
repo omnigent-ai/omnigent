@@ -664,11 +664,14 @@ class HostSessionRecoverer:
             self._deliveries[id(connection)] = state
         state.pending.append((key, conv.id, head))
         self._queued.add(key)
+        self._spawn_consumer(state, startup)
+
+    def _spawn_consumer(self, state: _HostDeliveries, startup: ManagedStartupInputs) -> None:
         # A busy consumer still counts toward the cap, so a new one starts only below it.
         if len(state.consumers) < HOST_RESUME_CONCURRENCY:
             consumer = asyncio.create_task(
                 self._consume(state, startup),
-                name=f"host-recovery-deliver-{connection.host_id}",
+                name=f"host-recovery-deliver-{state.connection.host_id}",
             )
             state.consumers.add(consumer)
             # A consumer cancelled before its first step never runs its finally.
@@ -677,14 +680,27 @@ class HostSessionRecoverer:
     def _release_consumer(
         self, state: _HostDeliveries, consumer: asyncio.Task[Any] | None
     ) -> None:
-        """Free a consumer's slot; forget the connection once it has no consumers or input."""
+        """Free a consumer's slot; forget the connection once it has no consumers or input.
+
+        Input queued while the consumers wound down gets a replacement; a cancel drops it first.
+        """
+        if consumer not in state.consumers:
+            return
         state.consumers.discard(consumer)
-        if (
-            not state.consumers
-            and not state.pending
-            and self._deliveries.get(id(state.connection)) is state
-        ):
-            del self._deliveries[id(state.connection)]
+        connection = state.connection
+        startup = self.startup_inputs
+        if state.pending:
+            if (
+                startup is not None
+                and self.hosts.get(connection.host_id) is connection
+                and connection.hello.recover_interrupted_sessions is True
+                and deployment_gate_enabled(self.deployment_gate, "host_session_recovery")
+            ):
+                self._spawn_consumer(state, startup)
+                return
+            self._drop_pending(state)
+        if not state.consumers and self._deliveries.get(id(connection)) is state:
+            del self._deliveries[id(connection)]
 
     async def _consume(self, state: _HostDeliveries, startup: ManagedStartupInputs) -> None:
         """Deliver this connection's queued sessions one at a time until none are left."""

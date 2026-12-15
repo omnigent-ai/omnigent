@@ -1340,6 +1340,38 @@ async def test_consumers_cancelled_before_their_first_step_free_their_slots(
 
 
 @pytest.mark.asyncio
+async def test_input_queued_while_cancelled_consumers_wind_down_is_still_delivered(
+    recovery: Any,
+) -> None:
+    # A full cap of consumers is cancelled, and one more session is queued before they release.
+    queue_input(recovery.store, recovery.conv.id)
+    for _ in range(4):
+        add_session_with_queued_input(recovery)
+    restarted = restart_after_outage(recovery)
+    service = restarted.service
+    enqueue = service._deliver_queued_input
+    held: list[tuple[Any, ...]] = []
+
+    async def enqueue_all_then_cancel(*args: Any) -> None:
+        held.append(args)
+        if len(held) == 5:
+            for earlier in held[:4]:
+                await enqueue(*earlier)
+            service._cancel_deliveries()
+            await enqueue(*held[4])
+
+    service._deliver_queued_input = enqueue_all_then_cancel
+    try:
+        await asyncio.wait_for(service.recover(recovery.connection, []), timeout=5)
+        await wait_until(lambda: restarted.submitted == [QUEUED_TEXT])
+        await service.wait_for_deliveries()
+        assert not service._deliveries
+    finally:
+        await service.shutdown()
+        await restarted.inputs.shutdown()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "stop", ["retire", "teardown", "successor", "overlap", "flag_off", "claimed", "stale", "late"]
 )
