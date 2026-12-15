@@ -13,6 +13,7 @@ import itertools
 import logging
 import signal
 import sys
+import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -40,6 +41,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
 from omnigent.telemetry.surface import CLIENT_SURFACE_LABEL_KEY
+from tests._helpers.polling import poll_until_async
 from tests.runner.conftest import _FakeProcessManager, _ScriptedHarnessClient
 from tests.runner.helpers import NullServerClient
 from tests.server.helpers import create_test_agent, install_recording_runner
@@ -684,6 +686,11 @@ async def test_get_session_reports_and_logs_input_dropped_past_the_cap(
     """Three messages past the cap are counted in the snapshot; the log names two of them."""
     cap = pending_inputs._MAX_ENTRIES_PER_CONVERSATION
     caplog.set_level(logging.WARNING, logger=pending_inputs.__name__)
+    loop_thread = threading.get_ident()
+
+    def drop_warnings() -> list[logging.LogRecord]:
+        return [record for record in caplog.records if record.levelno == logging.WARNING]
+
     try:
         pending_ids = [
             pending_inputs.record(session_id, [{"type": "input_text", "text": f"secret {i}"}])
@@ -694,7 +701,11 @@ async def test_get_session_reports_and_logs_input_dropped_past_the_cap(
         body = resp.json()
         assert body["dropped_pending_inputs"] == 3
         assert len(body["pending_inputs"]) == cap
-        warnings = [record for record in caplog.records if record.levelno == logging.WARNING]
+        # Warnings may be written off the event loop, so wait for them before checking.
+        await poll_until_async(lambda: len(drop_warnings()) >= 2)
+        warnings = drop_warnings()
+        # The drops came from record() on this event-loop thread; their log writes must not.
+        assert all(record.thread != loop_thread for record in warnings), caplog.text
         # Logged at the first drop and at counts 2, not at 3.
         assert len(warnings) == 2, caplog.text
         first, second = (record.getMessage() for record in warnings)

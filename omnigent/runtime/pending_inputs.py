@@ -107,6 +107,7 @@ lease still expires. Failure, rejection, or cancellation retires its shell input
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import logging
 import re
@@ -114,6 +115,7 @@ import threading
 import time
 import uuid
 from collections.abc import Iterable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
@@ -361,6 +363,8 @@ _pending: WorkspaceScopedCache[str, dict[str, _Entry]] = WorkspaceScopedCache()
 _cap_drops: WorkspaceScopedCache[str, int] = WorkspaceScopedCache()
 _lock = threading.Lock()
 _logger = logging.getLogger(__name__)
+# One worker keeps drop warnings in order; drops are rare (powers of two per session).
+_drop_log_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pending-input-drops")
 
 
 def _awaits_shell_mirror(entry: _Entry) -> bool:
@@ -501,7 +505,30 @@ def record(
         entries = _pending.setdefault(conversation_id, {})
         entries[pending_id] = entry
         logged_drops = _evict_beyond_cap(entries, conversation_id)
-    for dropped_id, running_count in logged_drops:
+    _report_cap_drops(conversation_id, logged_drops)
+    return pending_id
+
+
+def _report_cap_drops(conversation_id: str, drops: list[tuple[str, int]]) -> None:
+    """
+    Log cap drops, handing the writes to a worker when the caller is on an event loop.
+
+    The process log file blocks on each write, so a :func:`record` made from
+    async code must not write on the loop. Other callers log inline.
+    """
+    if not drops:
+        return
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        _write_cap_drop_logs(conversation_id, drops)
+        return
+    _drop_log_executor.submit(_write_cap_drop_logs, conversation_id, drops)
+
+
+def _write_cap_drop_logs(conversation_id: str, drops: list[tuple[str, int]]) -> None:
+    """Write one warning per logged drop. Names the pending id and count, never content."""
+    for dropped_id, running_count in drops:
         _logger.warning(
             "Dropped pending input %s for session %s: over the cap of %d waiting messages"
             " (%d dropped for this session so far)",
@@ -510,7 +537,6 @@ def record(
             _MAX_ENTRIES_PER_CONVERSATION,
             running_count,
         )
-    return pending_id
 
 
 def _evict_beyond_cap(entries: dict[str, _Entry], conversation_id: str) -> list[tuple[str, int]]:
@@ -1237,13 +1263,24 @@ def snapshot_for(conversation_id: str) -> list[dict[str, Any]]:
         backward-compatible with older clients.  Empty list when the
         session has no un-consumed messages.
     """
+    return snapshot_and_dropped(conversation_id)[0]
+
+
+def snapshot_and_dropped(conversation_id: str) -> tuple[list[dict[str, Any]], int]:
+    """
+    Return :func:`snapshot_for` and :func:`dropped_count` from one lock and expiry pass.
+
+    The session read uses this so the waiting list and the drop count describe
+    the same instant.
+
+    :param conversation_id: Conversation/session id, e.g. ``"conv_abc123"``.
+    :returns: ``(snapshot, dropped)``.
+    """
     with _lock:
         now = _now()
         _evict_stale_locked(conversation_id, now)
-        entries = _pending.get(conversation_id)
-        if entries is None:
-            return []
-        return [
+        entries = _pending.get(conversation_id) or {}
+        snapshot = [
             {
                 "pending_id": entry.pending_id,
                 "content": copy.deepcopy(entry.content),
@@ -1253,6 +1290,7 @@ def snapshot_for(conversation_id: str) -> list[dict[str, Any]]:
             for _pending_id, entry in _active_entries(entries, now)
             if not entry.interrupted
         ]
+        return snapshot, _cap_drops.get(conversation_id, 0)
 
 
 def _drained_input(entry: _Entry) -> DrainedInput:

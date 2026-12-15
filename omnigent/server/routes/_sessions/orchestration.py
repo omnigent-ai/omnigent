@@ -1912,6 +1912,7 @@ def _build_session_response(
         conv.background_work_running is True,
         _blocked_on_for(conv.id, conv.blocked_on),
     )
+    waiting_pending_inputs, dropped_pending_inputs = pending_inputs.snapshot_and_dropped(conv.id)
     return SessionResponse(
         id=conv.id,
         agent_id=conv.agent_id,
@@ -1975,8 +1976,8 @@ def _build_session_response(
         # so a client that posted then navigated away / rebound re-
         # hydrates the optimistic bubble. Empty for non-native sessions
         # (their message is already persisted into ``items``).
-        pending_inputs=pending_inputs.snapshot_for(conv.id),
-        dropped_pending_inputs=pending_inputs.dropped_count(conv.id),
+        pending_inputs=waiting_pending_inputs,
+        dropped_pending_inputs=dropped_pending_inputs,
         workspace=conv.workspace,
         git_branch=conv.git_branch,
         archived=conv.archived,
