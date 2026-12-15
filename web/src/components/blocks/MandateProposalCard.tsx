@@ -100,8 +100,8 @@ export function MandateProposalCard({
 
   // A proposal shown waiting that then leaves with no outcome on record, such as one
   // another server resolved mid-rollout, says so rather than turning back into code.
-  const [seen, setSeen] = useState(false);
-  if (listed !== undefined && !seen) setSeen(true);
+  const [seenText, setSeenText] = useState<string | null>(null);
+  if (listed !== undefined && seenText !== listed.text) setSeenText(listed.text);
   const missing = status.error instanceof ApiError && status.error.status === 404;
 
   let cardState: CardState | null = null;
@@ -119,8 +119,9 @@ export function MandateProposalCard({
   } else if (status.data !== undefined) {
     cardState = status.data.state;
     text = status.data.text;
-  } else if (missing && seen) {
+  } else if (missing && seenText !== null) {
     cardState = "gone";
+    text = seenText;
   }
 
   const canAccept = known && teamAccess(owner, settings.data?.permission_level ?? 0).canManage;

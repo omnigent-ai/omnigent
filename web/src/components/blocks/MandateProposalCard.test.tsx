@@ -374,6 +374,9 @@ describe("the mandate proposal card", () => {
       client.invalidateQueries({ queryKey: factoryKeys.mandateProposals(PROJECT_ID) }),
     );
     await statusOf("No longer waiting");
+    // It keeps the text it showed, folded like any resolved proposal's.
+    fireEvent.click(within(card()).getByRole("button", { name: "Proposed text" }));
+    expect(within(card()).getByText("Ship daily.")).toBeVisible();
   });
 
   it("is read-only for someone who can't accept it", async () => {
