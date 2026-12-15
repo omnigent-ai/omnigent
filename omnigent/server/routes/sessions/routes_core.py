@@ -4296,7 +4296,11 @@ def register_core_routes(
         dumps: TickDumps = dict.fromkeys(watched)
         # The user's admin flag is one row, the same for every chunk: read it once per tick.
         read_is_admin = functools.cache(
-            lambda: permission_store.is_admin(user_id) if user_id is not None else False
+            lambda: (
+                permission_store.is_admin(user_id)
+                if permission_store is not None and user_id is not None
+                else False
+            )
         )
         # At most one socket's worth of ids per read, so no statement binds more
         # ids than a socket's own read does.
