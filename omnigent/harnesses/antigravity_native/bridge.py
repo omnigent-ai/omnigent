@@ -1756,6 +1756,7 @@ _AGY_ACTIVITY_WINDOW_ROWS = 3
 _AGY_FOOTER_ROWS = 2
 # agy's prompt row drawn without rules; a numbered ``> 1. Yes`` row is a menu's cursor.
 _AGY_UNFRAMED_PROMPT_RE = re.compile(r"^>(?!\s*\d+\.\s)")
+_AGY_APPROVAL_CHOICE_RE = re.compile(r"^>?\s*\d+\.\s+(?:Yes|No)\b")
 # agy's "send immediately" key: Alt+M delivers a draft into the running turn, while
 # Enter only queues it until agy finishes its current step. Idle, it submits like Enter.
 _AGY_STEER_KEY = "M-m"
@@ -1783,7 +1784,7 @@ _AGY_TRUST_PROMPT_MARKER = "Do you trust the contents of this project?"
 # Text under the question on the live menu: its "Yes" choice and agy's menu key hints.
 _AGY_TRUST_MENU_CHOICE_MARKERS = ("Yes, I trust this folder", "↑/↓ Navigate", "enter Confirm")
 # Bottom rows that hold the live menu, with room for a description under the question.
-_AGY_TRUST_MENU_ROWS = 10
+_AGY_MENU_ROWS = 10
 # How long after a submit to watch for a running turn before reading the pane for
 # the verification notice. Both signals render effectively immediately (measured
 # against agy 1.1.8), so this only bounds the fail-open path.
@@ -1996,6 +1997,7 @@ def _pane_before_typing(
     tmux_target: str,
     *,
     unreadable: str = _UNREADABLE_BEFORE_TYPING,
+    interaction: bool = False,
 ) -> str:
     """
     Capture agy's pane for a decision to type into it.
@@ -2005,6 +2007,7 @@ def _pane_before_typing(
     :param tmux_target: tmux pane target.
     :param unreadable: Error when the capture fails, saying what was already typed,
         e.g. :data:`_UNREADABLE_AFTER_SUBMIT` once a submit key went out.
+    :param interaction: Only an explicit interaction verdict can target a menu.
     :returns: The pane text, which does not show agy's trust menu.
     :raises RuntimeError: When the capture fails, since keys sent blind could answer the
         trust menu, or when the menu is up.
@@ -2013,6 +2016,11 @@ def _pane_before_typing(
     if pane is None:
         raise RuntimeError(unreadable)
     _raise_if_agy_trust_prompt(bridge_dir, socket_path, tmux_target, pane)
+    if not interaction and not _agy_composer_ready(pane):
+        raise RuntimeError(
+            "agy's input box is not showing, so delivery stopped; "
+            f"pane_tail:\n{_format_pane_debug_tail(pane)}"
+        )
     return pane
 
 
@@ -2249,7 +2257,14 @@ def _agy_composer_ready(pane: str) -> bool:
     if _agy_trust_prompt_shown(pane):
         return False
     lines = pane.splitlines()
-    if _agy_prompt_box_bounds(lines) is not None:
+    box = _agy_prompt_box_bounds(lines)
+    # A boxed approval also has a '>' cursor. Check the menu and any rows below
+    # an old composer, leaving quoted choices in the transcript alone.
+    bottom = lines[box[0] + 1 :] if box else lines[-_AGY_MENU_ROWS:]
+    choices = [line.strip() for line in bottom if _AGY_APPROVAL_CHOICE_RE.match(line.strip())]
+    if len(choices) >= 2 and any(choice.startswith(">") for choice in choices):
+        return False
+    if box is not None:
         return True
     rows = [line.strip() for line in lines if line.strip()]
     footer = rows[-_AGY_FOOTER_ROWS:]
@@ -2402,7 +2417,7 @@ def _agy_trust_prompt_shown(pane: str) -> bool:
     lines = pane.splitlines()
     rows = [index for index, line in enumerate(lines) if line.strip()]
     rows = [index for index in rows if not _agy_separator_line(lines[index])]
-    rows = rows[-_AGY_TRUST_MENU_ROWS:]
+    rows = rows[-_AGY_MENU_ROWS:]
 
     def text_from(start: int, end: int | None = None) -> str:
         return _collapse_ws(" ".join(lines[start:end]))
@@ -2675,12 +2690,7 @@ def _paste_and_submit(
         menu or no composer, the TUI has exited, a tmux command fails, the pasted
         draft never renders, or the submit never starts a turn.
     """
-    pane = _pane_before_typing(bridge_dir, socket_path, tmux_target)
-    if not _agy_composer_ready(pane):
-        raise RuntimeError(
-            "agy's input box is not showing, so the message was not typed; "
-            f"pane_tail:\n{_format_pane_debug_tail(pane)}"
-        )
+    _pane_before_typing(bridge_dir, socket_path, tmux_target)
     # Clear any leftover draft before typing: Home (C-a) + kill-to-end (C-k).
     _type_into_agy(bridge_dir, socket_path, "send-keys", "-t", tmux_target, "C-a")
     _type_into_agy(bridge_dir, socket_path, "send-keys", "-t", tmux_target, "C-k")
@@ -2885,7 +2895,7 @@ def send_interaction_keys_via_tui(
         raise RuntimeError(
             "the agy terminal is no longer running (the TUI exited); restart the session"
         )
-    _pane_before_typing(bridge_dir, socket_path, tmux_target)
+    _pane_before_typing(bridge_dir, socket_path, tmux_target, interaction=True)
     _type_into_agy(bridge_dir, socket_path, "send-keys", "-t", tmux_target, *keys)
 
 
