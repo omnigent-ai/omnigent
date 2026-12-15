@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef } from "react";
 import { toast } from "sonner";
 import { create } from "zustand";
 import { Button } from "@/components/ui/button";
+import { useConversationEntryState } from "@/hooks/useConversationEntryState";
 import { useSession } from "@/hooks/useSession";
 import { useSkills } from "@/hooks/useSkills";
 import type { ProjectIdentity } from "@/lib/factoryApi";
@@ -9,6 +10,7 @@ import { isNativeTerminalSession } from "@/lib/nativeCodingAgents";
 import { cn } from "@/lib/utils";
 import { useNavigate, useSearchParams } from "@/lib/routing";
 import { useChatStore } from "@/store/chatStore";
+import { conversationRegistry } from "@/store/conversationRegistry";
 import { projectOpenLeadSearch } from "./projectHomeNavigation";
 import { useFactoryLead, useFactoryLeadSession, useFactoryLeadStart } from "./useFactoryLead";
 import { usePendingMandateProposals } from "./usePendingMandateProposals";
@@ -63,30 +65,57 @@ function useSetupRun(projectId: string): SetupRun {
 }
 
 /**
- * "Set up my project", above the board or atop the Lead's chat: it opens the Lead's chat,
- * starting the Lead first when it has no session, and sends `/setup-project` there as if the
- * owner typed it. `FactorySetupProjectSender` does the sending.
+ * Whether the setup prompt shows, for a viewer *eligible* to run setup: until it has sent, while
+ * no mandate proposal waits (the board's ⋯ badge reads the same query), and while the project
+ * still needs setup. Callers pass the prompt anywhere only when this is true.
+ */
+export function useSetupPromptVisible(
+  projectId: string,
+  mandate: string | undefined,
+  eligible: boolean,
+): boolean {
+  const { data } = useFactoryLead(projectId, eligible);
+  const run = useSetupRun(projectId);
+  const proposalsWaiting = usePendingMandateProposals(projectId, eligible, eligible) > 0;
+  return eligible && !run.sent && !proposalsWaiting && projectNeedsSetup(mandate, data?.data);
+}
+
+/**
+ * Whether a Lead chat's transcript is still empty, read from the state its chat shows. A chat
+ * that isn't live or is still loading its history counts as not empty, so an ongoing setup
+ * never gets the prompt, even for a moment after a reload.
+ */
+export function useLeadTranscriptEmpty(sessionId: string | null): boolean {
+  const state = useConversationEntryState(sessionId);
+  return (
+    sessionId !== null &&
+    conversationRegistry.has(sessionId) &&
+    !state.loadingConversation &&
+    state.blocks.length === 0 &&
+    state.pendingUserMessages.length === 0 &&
+    state.activeResponse === null
+  );
+}
+
+/**
+ * "Set up my project", above the board or atop the Lead's chat, shown where
+ * `useSetupPromptVisible` allows: it opens the Lead's chat, starting the Lead first when it
+ * has no session, and sends `/setup-project` there as if the owner typed it.
+ * `FactorySetupProjectSender` does the sending.
  */
 export function FactorySetupProject({
   projectId,
-  mandate,
   placement,
 }: {
   projectId: string;
-  mandate: string;
   placement: "board" | "chat";
 }) {
-  const { data } = useFactoryLead(projectId);
   const leadSession = useFactoryLeadSession();
   const starting = useFactoryLeadStart(projectId).starting;
   const run = useSetupRun(projectId);
   const update = useSetupRuns((state) => state.update);
   const navigate = useNavigate();
   const [search] = useSearchParams();
-  // A proposal waiting to be accepted means setup already ran; the board's ⋯ badge reads it too.
-  const proposalsWaiting = usePendingMandateProposals(projectId, true, true) > 0;
-  const identities = data?.data;
-  if (run.sent || proposalsWaiting || !projectNeedsSetup(mandate, identities)) return null;
 
   async function setUp() {
     // The Lead request waits out the read and start below, and yields to a panel the viewer

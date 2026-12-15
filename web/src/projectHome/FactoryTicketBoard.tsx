@@ -108,7 +108,12 @@ import { FactoryProjectSummary } from "./FactoryProjectSummary";
 import { useSpacesEnabled } from "@/spaces/ui/spaceQueries";
 import { FactoryNewTicketTrigger, focusNewTicketTrigger } from "./FactoryProjectActions";
 import { StageBadge, StageIcon } from "./FactoryStageAppearance";
-import { FactorySetupProject, FactorySetupProjectSender } from "./FactorySetupProject";
+import {
+  FactorySetupProject,
+  FactorySetupProjectSender,
+  useLeadTranscriptEmpty,
+  useSetupPromptVisible,
+} from "./FactorySetupProject";
 import { FactoryTeamDialog, reviewerEmptyStateText, teamAccess } from "./FactoryTeamDialog";
 import { FactoryTeamPanel } from "./FactoryTeamPanel";
 import { FactoryProjectAutomations, useUnavailableProjectTools } from "./FactoryProjectAutomations";
@@ -704,6 +709,15 @@ function FactoryProjectHome({
     owner,
     hasReviewWorkflow(settings.data?.review_stage),
   );
+  // The setup prompt's proposals need the beta, and only the owner and Managers accept them.
+  const setupEligible =
+    settings.data?.beta_available === true &&
+    teamAccess(owner, settings.data.permission_level).canManage;
+  const setupVisible = useSetupPromptVisible(projectId, settings.data?.mandate, setupEligible);
+  // In the Lead's chat, only while its transcript is empty, so it never sits above a setup underway.
+  const leadTranscriptEmpty = useLeadTranscriptEmpty(
+    sessionPanelIdentity?.is_lead ? sessionPanelId : null,
+  );
 
   if (settings.isPending) {
     return (
@@ -729,8 +743,6 @@ function FactoryProjectHome({
   const { stages } = settings.data.stages;
   const initialStageId = stages[0]?.id ?? "";
   const level = settings.data.permission_level;
-  // The setup prompt's proposals need the beta, and only the owner and Managers accept them.
-  const setupEligible = settings.data.beta_available === true && teamAccess(owner, level).canManage;
   const reviewWorkflow = hasReviewWorkflow(settings.data.review_stage);
   return (
     <FactoryProjectToolsRail
@@ -814,12 +826,8 @@ function FactoryProjectHome({
               projectName={projectName}
               // With the Lead's chat open, the prompt moves into it, so one shows at a time.
               setupPrompt={
-                setupEligible && !sessionPanelIdentity?.is_lead ? (
-                  <FactorySetupProject
-                    projectId={projectId}
-                    mandate={settings.data.mandate}
-                    placement="board"
-                  />
+                setupVisible && !sessionPanelIdentity?.is_lead ? (
+                  <FactorySetupProject projectId={projectId} placement="board" />
                 ) : null
               }
               viewerId={viewerId}
@@ -951,12 +959,8 @@ function FactoryProjectHome({
             sessionId={sessionPanelId}
             panelTitle={sessionPanelIdentity.name}
             notice={
-              setupEligible && sessionPanelIdentity.is_lead ? (
-                <FactorySetupProject
-                  projectId={projectId}
-                  mandate={settings.data.mandate}
-                  placement="chat"
-                />
+              setupVisible && sessionPanelIdentity.is_lead && leadTranscriptEmpty ? (
+                <FactorySetupProject projectId={projectId} placement="chat" />
               ) : undefined
             }
             onClose={closeSessionPanel}

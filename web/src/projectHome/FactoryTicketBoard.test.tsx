@@ -61,6 +61,7 @@ import { readPanelSizePreference } from "@/lib/panelSizePreferences";
 import { projectTicketChatSearch } from "./projectHomeNavigation";
 import { useStartFactoryLead } from "./useFactoryLead";
 import { resetSetupRunsForTesting } from "./FactorySetupProject";
+import { conversationRegistry } from "@/store/conversationRegistry";
 import { useChatStore } from "@/store/chatStore";
 import { SIGNED_OUT_DRAFT_OWNER } from "@/lib/workspaceDraftOwner";
 import { dropFactoryDrafts } from "./factoryTicketDrafts";
@@ -107,7 +108,7 @@ vi.mock("@/projectHome/ProjectSessionPanel", () => ({
   }) => (
     <section data-testid="project-session-panel">
       {panelTitle ?? `Chat with ${sessionId}`}
-      {notice}
+      {notice && <div data-testid="project-session-panel-notice">{notice}</div>}
       <textarea aria-label="Message" />
       <Link to={`/c/${sessionId}`} aria-label="Open full session">
         Expand
@@ -5802,6 +5803,7 @@ describe("Set up my project", () => {
   });
   afterEach(() => {
     useChatStore.setState({ send: chat.send, sendSlashCommand: chat.sendSlashCommand });
+    conversationRegistry.clear();
   });
 
   /** The Lead's session on a host and workspace, offering *skills* to its chat. */
@@ -6062,6 +6064,8 @@ describe("Set up my project", () => {
       betaAvailable: true,
       override: (method, path) => roster(method, path) ?? leadChat(method, path),
     });
+    // The Lead's chat has loaded an empty transcript, as a new project's does.
+    conversationRegistry.acquire("lead-1");
     renderHome(true, "/projects/Payments?session=lead-1");
 
     const leadChatPanel = await screen.findByTestId("project-session-panel");
@@ -6084,8 +6088,69 @@ describe("Set up my project", () => {
     expect(screen.queryByRole("region", { name: "Set up this project" })).toBeNull();
   });
 
+  it.each([
+    ["a project with a mandate", "Ship the board.", []],
+    ["a project with a mandate proposal waiting", "", [{ id: "p1", text: "Ship daily." }]],
+  ] as const)("passes the Lead's chat no notice for %s", async (_case, mandate, proposals) => {
+    const roster = serveRoster();
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      betaAvailable: true,
+      extraSettings: () => ({ mandate }),
+      override: (method, path) =>
+        method === "GET" && path === `/v1/projects/${PROJECT_ID}/factory/mandate-proposals`
+          ? [
+              200,
+              {
+                items: proposals.map((item) => ({
+                  ...item,
+                  source_session_id: null,
+                  updated_at: 1,
+                })),
+                next_cursor: null,
+              },
+            ]
+          : roster(method, path),
+    });
+    renderHome(true, "/projects/Payments?session=lead-1");
+
+    expect(await screen.findByTestId("project-session-panel")).toBeVisible();
+    // A notice that would render nothing still takes the panel's space, so none is passed.
+    await waitFor(() => expect(screen.queryByTestId("project-session-panel-notice")).toBeNull());
+    expect(screen.queryByRole("region", { name: "Set up this project" })).toBeNull();
+  });
+
+  it.each([
+    ["still loading its history", { loadingConversation: true }],
+    [
+      "already holding messages",
+      {
+        blocks: [
+          {
+            type: "text_done",
+            ctx: { agent: null, depth: 0, turn: 0, timestamp: 0, responseId: "r1", itemId: "i1" },
+            fullText: "Let's set up Payments.",
+            hasCodeBlocks: false,
+          },
+        ],
+      },
+    ],
+  ] as const)("keeps the Lead's chat clear while its transcript is %s", async (_case, state) => {
+    serve({ owned: true, level: LEVEL_EDIT, betaAvailable: true, override: serveRoster() });
+    conversationRegistry.acquire("lead-1").setState(state as never);
+    renderHome(true, "/projects/Payments?session=lead-1");
+
+    expect(await screen.findByTestId("project-session-panel")).toBeVisible();
+    await screen.findByRole("button", { name: "Lead chat" });
+    // An ongoing setup gets no prompt above it, and none moves back to the board meanwhile.
+    expect(screen.queryByTestId("project-session-panel-notice")).toBeNull();
+    expect(screen.queryByRole("region", { name: "Set up this project" })).toBeNull();
+  });
+
   it("shows above the board again once the viewer closes the Lead's chat unsent", async () => {
     serve({ owned: true, level: LEVEL_EDIT, betaAvailable: true, override: serveRoster() });
+    conversationRegistry.acquire("lead-1");
     renderHome(true, "/projects/Payments?session=lead-1");
 
     const leadChatPanel = await screen.findByTestId("project-session-panel");
