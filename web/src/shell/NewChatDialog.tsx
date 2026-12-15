@@ -339,6 +339,7 @@ import {
   CODEX_NATIVE_APPROVAL_MODES,
   GENIE_DEFAULT_PERMISSION_MODE,
   GENIE_PERMISSION_MODES,
+  genieLaunchArgs,
   CODEX_NATIVE_BYPASS_APPROVAL_OPTION,
   CODEX_NATIVE_BYPASS_APPROVAL_VALUE,
   CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
@@ -7111,20 +7112,23 @@ function NewChatLandingContent({
           // terminal_launch_args. Omitted for the default and non-native agents.
           terminal_launch_args: smartRoutingHarnessSelected
             ? undefined
-            : agentSupportsPermissionMode &&
-                permissionMode !== CLAUDE_NATIVE_DEFAULT_PERMISSION_MODE
-              ? ["--permission-mode", permissionMode]
-              : agentSupportsApprovalMode && approvalMode !== CODEX_NATIVE_DEFAULT_APPROVAL_MODE
-                ? (approvalModeTable.find((m) => m.value === approvalMode)?.args ?? [])
-                : agentSupportsCursorMode && cursorExecMode !== CURSOR_NATIVE_DEFAULT_EXEC_MODE
-                  ? (CURSOR_NATIVE_EXEC_MODES.find((m) => m.value === cursorExecMode)?.args ?? [])
-                  : agentSupportsAgySkip && agySkipMode !== AGY_NATIVE_DEFAULT_SKIP_MODE
-                    ? (AGY_NATIVE_SKIP_MODES.find((m) => m.value === agySkipMode)?.args ?? [])
-                    : agentSupportsDevinPermission &&
-                        devinPermissionMode !== DEVIN_NATIVE_DEFAULT_PERMISSION_MODE
-                      ? (DEVIN_NATIVE_PERMISSION_MODES.find((m) => m.value === devinPermissionMode)
-                          ?.args ?? [])
-                      : undefined,
+            : geniePermissionPickable
+              ? genieLaunchArgs(approvalMode)
+              : agentSupportsPermissionMode &&
+                  permissionMode !== CLAUDE_NATIVE_DEFAULT_PERMISSION_MODE
+                ? ["--permission-mode", permissionMode]
+                : agentSupportsApprovalMode && approvalMode !== CODEX_NATIVE_DEFAULT_APPROVAL_MODE
+                  ? (approvalModeTable.find((m) => m.value === approvalMode)?.args ?? [])
+                  : agentSupportsCursorMode && cursorExecMode !== CURSOR_NATIVE_DEFAULT_EXEC_MODE
+                    ? (CURSOR_NATIVE_EXEC_MODES.find((m) => m.value === cursorExecMode)?.args ?? [])
+                    : agentSupportsAgySkip && agySkipMode !== AGY_NATIVE_DEFAULT_SKIP_MODE
+                      ? (AGY_NATIVE_SKIP_MODES.find((m) => m.value === agySkipMode)?.args ?? [])
+                      : agentSupportsDevinPermission &&
+                          devinPermissionMode !== DEVIN_NATIVE_DEFAULT_PERMISSION_MODE
+                        ? (DEVIN_NATIVE_PERMISSION_MODES.find(
+                            (m) => m.value === devinPermissionMode,
+                          )?.args ?? [])
+                        : undefined,
           // Smart Routing starts the routed CLI in automatic review; Manual asks the
           // server for the routed CLI's explicit manual mode.
           ...(smartRoutingHarnessSelected &&

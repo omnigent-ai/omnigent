@@ -3010,11 +3010,11 @@ def create_runner_app(
                 if isinstance(raw_model, str) and raw_model:
                     model_override = raw_model
                 raw_args = body.get("terminal_launch_args")
-                launch_args = (
-                    raw_args
-                    if isinstance(raw_args, list) and all(isinstance(arg, str) for arg in raw_args)
-                    else []
-                )
+                if raw_args is None:
+                    launch_args = []
+                elif isinstance(raw_args, list) and all(isinstance(arg, str) for arg in raw_args):
+                    launch_args = raw_args
+                # Unreadable args stay None, so a Genie session asks rather than runs unflagged.
             else:
                 _logger.warning(
                     "legacy init fields for %s: session GET returned HTTP %s; a model-pinned "
@@ -6886,6 +6886,8 @@ def create_runner_app(
                 [] if is_native_harness(harness_name) else await _load_history_as_input(conv)
             )
         _raw_per_request_instructions = cast(str | None, msg_body.get("instructions"))
+        # The turn's Genie mode, recorded so a later spawn that serves this turn carries it.
+        turn_genie_mode = _turn_genie_mode(conv, msg_body)
         if cached_spec is not None:
             spawn_env = _build_spawn_env_from_spec(
                 cached_spec,
@@ -6895,7 +6897,7 @@ def create_runner_app(
                 model_override=cast(str | None, msg_body.get("model_override")),
                 session_id=conv,
                 resource_registry=resource_registry,
-                genie_permission_mode=_turn_genie_mode(conv, msg_body),
+                genie_permission_mode=turn_genie_mode,
             )
             # Gated harnesses use nullable to avoid the fallback literal.
             _authored_bg = raw_author_instructions(cached_spec) is not None
@@ -6963,8 +6965,6 @@ def create_runner_app(
         _model_override = msg_body.get("model_override")
         if isinstance(_model_override, str) and _model_override:
             harness_body["model_override"] = _model_override
-        # Record the turn's Genie mode, so a spawn that serves this turn carries it.
-        _turn_genie_mode(conv, msg_body)
         # The web's stable id for this message: stamped on the turn's failure
         # so the server can settle exactly this queued entry, not the oldest.
         _stable_id = msg_body.get("stable_id")
@@ -11141,14 +11141,14 @@ def _build_spawn_env_from_spec(
             )
         elif harness == "genie":
             env = _build_genie_spawn_env(effective_spec, cwd=cwd, workdir=workdir)
-            mode = genie_permission_mode or ""
-            if mode and mode not in PERMISSION_LAUNCH_ARGS["genie"]:
+            mode = genie_permission_mode or GENIE_UNKNOWN_PERMISSION_MODE
+            if mode not in PERMISSION_LAUNCH_ARGS["genie"]:
                 _logger.warning(
                     "unknown genie permission mode %r; the session asks for approval",
                     genie_permission_mode,
                 )
                 mode = GENIE_UNKNOWN_PERMISSION_MODE
-            # Set even when empty (the unflagged mode), so an ambient value can't reach Genie.
+            # Always set, so an ambient value can't reach Genie; a caller with no mode asks.
             env[GENIE_PERMISSION_MODE_ENV] = mode
             env["HARNESS_GENIE_SKILLS_DIR"] = (
                 str(resource_registry.codex_skills_dir(session_id))

@@ -521,7 +521,14 @@ def _validate_session_approval_edit(
     if codex_might_skip:
         skips_approval = canonicalize_harness(harness) in (None, "codex-native")
     if genie_might_skip and not skips_approval:
-        skips_approval = canonicalize_harness(harness) in (None, "genie")
+        from omnigent.native.permission_modes import genie_permission_mode_from_launch_args
+
+        # An unresolved harness counts as Genie only for a session that carries Genie's flag.
+        skips_approval = canonicalize_harness(harness) == "genie" or (
+            harness is None
+            and session is not None
+            and genie_permission_mode_from_launch_args(session.terminal_launch_args) is not None
+        )
     _validate_factory_role_edit(session, body, harness=harness, skips_approval=skips_approval)
     return skips_approval
 

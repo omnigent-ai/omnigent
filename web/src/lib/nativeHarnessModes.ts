@@ -283,6 +283,14 @@ export const GENIE_PERMISSION_MODES: NativeHarnessMode[] = [
   },
 ];
 
+/** A Genie pick's launch args; a value that isn't a Genie row asks, since no flag is Full Access. */
+export function genieLaunchArgs(mode: string): string[] {
+  const row =
+    GENIE_PERMISSION_MODES.find((option) => option.value === mode) ??
+    GENIE_PERMISSION_MODES.find((option) => option.value === "ask-for-approval");
+  return row?.args ?? ["--genie-permission-mode", "ask-for-approval"];
+}
+
 // Conversation-label key for the DANGEROUS codex full-bypass opt-in. When
 // set to "1" the runner launches Codex with
 // `--dangerously-bypass-approvals-and-sandbox` (no approval prompts, no
