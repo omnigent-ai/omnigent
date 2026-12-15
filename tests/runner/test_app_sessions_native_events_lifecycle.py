@@ -4274,6 +4274,75 @@ def test_interrupted_sessions_isolated_per_app_instance() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ("reader_statuses", "runner_idle"),
+    [([], True), (["running"], False), (["running", "idle"], True)],
+    ids=["agy-never-ran", "reader-closes-it", "reader-already-closed"],
+)
+@pytest.mark.asyncio
+async def test_antigravity_native_turn_end_publishes_idle_only_when_agy_reader_has_no_turn(
+    reader_statuses: list[str], runner_idle: bool
+) -> None:
+    """
+    A web turn agy never ran, such as ``/clear``, still ends with the session idle.
+
+    agy's reader closes a turn it saw start, so the runner leaves that idle to it.
+    """
+    from omnigent.runner.app import _session_event_queues_ref
+    from tests.runner.conftest import _BlockingHarnessClient, _sse
+
+    conv_id = "7d3f1a9c2b4e4f6a8c0e2d4b6f8a1c3e"
+    harness = _BlockingHarnessClient(
+        [
+            _sse({"type": "response.created", "response": {"id": "resp_agy"}}),
+            _sse({"type": "response.completed", "response": {"id": "resp_agy"}}),
+        ],
+        asyncio.Event(),
+    )
+    spec = _harness_spec("antigravity-native")
+
+    async def _resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
+        del agent_id, session_id
+        return spec
+
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(harness),  # type: ignore[arg-type]
+        spec_resolver=_resolver,
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+    async with _runner_client(app) as client:
+        created = await client.post(
+            "/v1/sessions",
+            json={"session_id": conv_id, "agent_id": "880b5afda28ad55ff74cbeb9b5fc67fb"},
+        )
+        assert created.status_code == 201, created.text
+        sent = await client.post(
+            f"/v1/sessions/{conv_id}/events",
+            json={
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "/clear"}],
+            },
+        )
+        assert sent.status_code == 202, sent.text
+        await asyncio.wait_for(harness.post_seen.wait(), timeout=5)
+        turn = app.state.active_turns[conv_id]
+        queue = _session_event_queues_ref.get(conv_id)
+        _drain_session_event_queue(queue)
+        for status in reader_statuses:
+            relayed = await client.post(
+                f"/v1/sessions/{conv_id}/events",
+                json={"type": "external_session_status", "data": {"status": status}},
+            )
+            assert relayed.status_code < 300, relayed.text
+        harness._gate.set()
+        await asyncio.wait_for(turn, timeout=5)
+        events = _drain_session_event_queue(queue)
+
+    statuses = [e.get("status") for e in events if e.get("type") == "session.status"]
+    assert ("idle" in statuses) is runner_idle, events
+
+
 @pytest.mark.asyncio
 async def test_events_stop_session_on_native_kills_tmux_and_publishes_idle(
     monkeypatch: pytest.MonkeyPatch,
