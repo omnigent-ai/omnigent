@@ -4212,8 +4212,8 @@ async def test_the_server_vouches_for_its_prs_and_owns_unlinks(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("features", "stamp"),
-    [(None, None), ("", True), ("-github_read_budget", False)],
-    ids=["outside-a-server", "default-on", "off"],
+    [(None, None), ("", True), ("-github_read_budget", False), ("github_etag_reads", True)],
+    ids=["outside-a-server", "default-on", "off", "etag-reads-on"],
 )
 async def test_the_server_stamps_its_read_budget_on_every_github_request(
     pr_client: httpx.AsyncClient,
@@ -4230,15 +4230,23 @@ async def test_the_server_stamps_its_read_budget_on_every_github_request(
     set_runner_router(_FakeRunnerRouter(runner))  # type: ignore[arg-type]
     path = f"/v1/sessions/{_PR_SESSION}/resources/github"
 
+    # github_etag_reads is off unless turned on, and stamped beside the budget.
+    etag_reads = None if features is None else features == "github_etag_reads"
     for read in (path, f"{path}/changes"):
         assert (await pr_client.get(read)).status_code == 200
         assert (runner.get_params[-1] or {}).get("github_read_budget") is stamp
+        assert (runner.get_params[-1] or {}).get("github_etag_reads") is etag_reads
 
     # A write's stamp also goes in the runner's query, where the runner reads it.
     labels = {"pr_url": _FIRST_PR, "add": ["bug"], "remove": []}
     await pr_client.post(f"{path}/prs", json={"url": _FIRST_PR, "action": "attach"})
     assert (await pr_client.post(f"{path}/labels", json=labels)).status_code == 200
-    expected = "" if stamp is None else f"?github_read_budget={str(stamp).lower()}"
+    expected = (
+        ""
+        if stamp is None
+        else f"?github_read_budget={str(stamp).lower()}"
+        f"&github_etag_reads={str(etag_reads).lower()}"
+    )
     assert runner.post_json_calls[-1][0] == f"{path}/labels{expected}"
 
 

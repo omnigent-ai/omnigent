@@ -1,427 +1,721 @@
 # OLTP database best practices
 
-Use this guide when designing or reviewing Omnigent's application schemas,
-queries, transactions, and storage code. It is the database reference for Polly
-and its reviewers, and is maintained alongside the code it governs.
+The rules Polly and its reviewers apply to Omnigent's schemas, migrations,
+queries, transactions, and storage code. Each rule names what to look for in a
+diff, its level, when not to report it, and the fix.
 
 ## Review contract
 
 **Required** rules are blocking when the PR demonstrably violates them.
-**Recommended** practices require judgment about the workload; report them as
+**Recommended** rules require judgment about the workload; report them as
 non-blocking unless there is also a concrete correctness, security, or required
 contract violation. **Optional** practices are design choices. Respect the
 conditions attached to each rule.
 
-Apply this guide to new tables and changes introduced by the PR. Existing tables
-do not need a wholesale migration to satisfy it. Do not report unchanged
-historical definitions, code moves, test-only fixtures, illustrative examples,
-or downgrade-only restorations as new schema violations. A newly introduced
-unsafe query or destructive migration is still in scope even on an old table.
+Scope:
 
-For every finding, cite the guide section, changed file and line, affected
-table/column/query, and concrete evidence. Follow ORM types, migration helpers,
-constants, validation, and dialect variants before concluding that a rule is
-violated. Engine-specific explanations apply only to that engine; evaluate the
-schema across the engines supported by the changed code. When requirements
-conflict or a recommendation does not fit the workload, describe the tradeoff
-for maintainers instead of inventing an exception or a speculative blocker.
+- Apply the guide to new tables and to changes the PR introduces. Existing
+  tables do not need a wholesale migration.
+- Do not report unchanged historical definitions, code moves, test-only
+  fixtures, illustrative examples, or downgrade-only restorations.
+- A newly introduced unsafe query or destructive migration is in scope even on
+  an old table.
+- Existing SQL that the PR uses differently (a new caller, new parameters, or a
+  different transaction) is in scope for
+  [Bounded queries](#bounded-queries-and-pagination); report other rules on it
+  as non-blocking. A projection-only edit, such as a column added to a `SELECT`
+  list, does not make the rest of an unchanged statement new.
 
-## Quick checklist
+Findings:
 
-- Reuse the application storage layer and managed migrations.
-- Bound reads, writes, and transactions. Paginate every list API from launch,
-  with an index that bounds scanned rows as well as returned rows.
-- Start with third normal form. Prefer hard deletion when product behavior
-  does not require soft deletion.
-- Give every table an explicit, stable primary key; favor compact, owner-first
-  keys and preserve parent-child locality when the ownership is immutable.
-- Build named indexes for actual queries, including the primary-key columns
-  needed for deterministic pagination. Avoid redundant and unused indexes.
-- Keep every new column value **below 16,384 bytes**, including serialization
-  and encoding overhead. Store large payloads in the artifact store.
-- Declare a new binary column with a length-bounded type on engines that have
-  one: `VARBINARY(n)` or `BINARY(n)` on MySQL, never a BLOB-family type. An
-  application-side cap supplements the declared bound; it does not replace it.
-- Use compact types, explicit nullability, binary UUIDs, and exact numeric
-  representations. Avoid the prohibited types and constraints below.
-- Treat encryptable data as opaque and keep its storage format unambiguous.
-- Stage destructive changes with a reversible observation period, and keep
-  schema and application rollouts independently deployable and reversible.
+- Cite the guide section, the changed file and line, the table, column, or
+  query, and the evidence. End with the fix: the statement, index, or migration
+  to write.
+- Follow ORM types, migration helpers, constants, validation, and dialect
+  variants before concluding that a rule is violated. An engine-specific rule
+  applies only on that engine; evaluate the engines the changed code runs on
+  (SQLite, PostgreSQL, CockroachDB, MySQL).
+- A bound or invariant stated only in prose ("one row per owner") is not
+  evidence. Name the schema or code line that enforces it.
+- When rules conflict, or a Recommended rule does not fit the workload,
+  describe the tradeoff instead of inventing an exception or a speculative
+  blocker.
 
-## Storage layer and workload design
+**Optional:** When a PR touches a table, one non-blocking comment may list that
+table's pre-existing issues that are cheap to fix, each with its exact action.
+This is the only place to report them; do not repeat an issue under several
+rules.
 
-**Required:** New features must use the existing application storage
-abstractions. In Omnigent, these are the stores under `omnigent/stores/`, managed
-SQLAlchemy sessions, and Alembic migrations. Use
-`make_named_managed_session_maker` and stable operation names as described in
-[`AGENTS.md`](../AGENTS.md#database-query-names). Use the artifact store for
-large opaque payloads and retain small references in relational tables.
+## Storage layer and workload
 
-Transactional consistency with existing storage can justify retaining that
-storage path. Before introducing a separate persistence path or bypassing the
-managed client/migration layer, document why the existing abstraction cannot
-support the feature, why the feature cannot be redesigned to use it, and obtain
-maintainer design review. This is a requirement to reuse and extend the
-repository's storage layer, not to adopt another storage service.
+**Required:** Use the existing storage layer: the stores under
+`omnigent/stores/`, sessions from `make_named_managed_session_maker` with a
+stable operation name ([`AGENTS.md`](../AGENTS.md#database-query-names)), and
+Alembic migrations. Large opaque payloads go to the artifact store with a small
+reference in the table. Look for a new engine or session factory, a raw DBAPI
+connection, a second persistence path, or table DDL (`CREATE`/`ALTER`/`DROP`
+`TABLE` or `INDEX`, `metadata.create_all()`) outside
+`omnigent/db/migrations/`. Exempt: the existing bootstrap paths
+(`omnigent/db/cockroachdb.py`, and `_run_migrations` and
+`get_or_create_conversation_engine` in `omnigent/db/utils.py`) and databases
+Omnigent does not own, such as a harness's local SQLite file. A new persistence
+path needs a stated reason the existing layer cannot serve the feature and
+maintainer design review.
 
-**Recommended:** Design the schema around known and plausible future workloads.
-List insert, lookup, ordering, pagination, update, and deletion operations before
-choosing keys. For a messaging application, both conversations and messages need
-paginated chronological lists from the first release; deleting a conversation
-must handle arbitrarily many messages in bounded batches.
+**Recommended:** Design keys from the workload: list the inserts, lookups,
+orders, pages, updates, and deletes before choosing keys. When the only safe
+schema needs a product change (for example group permissions instead of one row
+per user), raise it before accepting unbounded work.
 
-The workload may also need to change to make a safe schema possible. For
-example, group-based permissions avoid updating every individual user's access
-when creating a conversation shared with a large department. Discuss such
-product changes before accepting unbounded database work.
+**Required:** A PR that adds a table, column, or index states in its
+description:
+
+- what the change does and why, and the reason for each deviation from this
+  guide;
+- for each query shape that reads or writes the new column, index, or table,
+  the SQL or a one-line `WHERE` / `ORDER BY` / `LIMIT` description (a keyset
+  page is two shapes: first page and cursor page), or that none uses the new
+  columns;
+- for each new table: rows now and in a year, bytes now, read and write QPS,
+  when rows are inserted, updated, and deleted, and the retention or purge.
+
+Other rules take their numbers from this description. A link to another PR does
+not supply them. Ask for more figures (peak concurrency, tenant skew) only when
+one bears on a finding, and then as non-blocking.
 
 ## Bounded queries and pagination
 
-**Required:** Every read and write must examine, return, and affect a bounded
-number of rows. Bound transactions and background jobs with batches as well.
-A bound can come from a finite set of full unique keys, an explicit limit, or a
-true invariant independent of product growth, such as the seven days of a week.
-A current tenant size or configurable product quota is not such an invariant.
+**Required:** Every read and write examines, returns, and affects a bounded
+number of rows (`rows scanned = O(limit)`), including subqueries, transactions,
+and background jobs. A statement is bounded only when:
 
-**Required:** Every list operation must be paginated from its first release,
-including previews and APIs whose current product limits are small. Do not defer
-pagination until the data grows.
+- equality on every column of a unique key fixes each lookup to one row, so `N`
+  lookups read at most `N` rows; or
+- a `LIMIT` of at most **10,001** runs over an index whose columns are the
+  equality columns, then the `ORDER BY` columns, and the index serves every
+  other filter. A filter the index cannot serve runs after the read, so the page
+  reads rows until `LIMIT` of them pass; that is unbounded unless the PR shows
+  the filter rejects a bounded number of rows. Add the column to the index, or
+  use "Bounded scan" under [Fix patterns](#fix-patterns).
 
-**Required:** Design queries and indexes so `numRowsScanned = O(limit)`.
-Returning few rows with `LIMIT` does not bound an otherwise unbounded scan.
+Not bounds: equality on a key prefix (one owner or parent can have any number
+of rows), an application cap that is configurable or not enforced on every
+write, a current row count, a growth rate, a one-time job, a timeout, or a
+product quota. A true invariant independent of growth
+(seven days of a week) is a bound. When the caller needs every row and code
+enforces a cap of at most 10,000, read `LIMIT cap + 1` and fail when the extra
+row returns; otherwise page.
 
-- Paginate over an index containing the filter and ordering columns, plus
-  enough key columns to identify each row uniquely. The pagination order must
-  match a supported traversal of the index.
-- Use a deterministic continuation key, including tie-breakers for duplicate
-  sort values. Deep offset pagination that scans all prior pages does not meet
-  the scan bound.
-- Include limits in subqueries when an outer limit alone does not bound their
-  work. Apply the same analysis to updates, deletions, and purge jobs.
-- Verify execution plans against the intended indexes and constrain plans where
-  supported and needed to preserve the bound. A covering index for the filters
-  and ordering is the starting point; verify the actual plan and residual
-  filters rather than assuming the index guarantees bounded work.
+**Required:** Paginate every list operation from its first release, including
+previews and APIs whose current limits are small. The one exception is a set
+whose cap of at most 10,000 the code enforces on every write path and checks on
+read with `LIMIT cap + 1`, failing when the extra row returns.
 
-## Deletion, normalization, and vertical splits
+**Required:** An `IN` list, tuple `IN`, or chain of equality `OR` branches looks
+up at most **500** keys per statement. Lists on one index multiply:
+`a IN (3 values) AND b IN (4 values)` is 12. A run-time collection
+(`col.in_(ids)`) passes only when the caller sends chunks of at most 500 (sorted
+by primary key for writes and locking reads) or the code caps the collection at
+500 before the statement; a validated cap above 500 does not pass. A tuple counts
+as one key; keep a tuple list under the driver's bind-parameter limit too.
 
-**Required:** Use hard deletion unless application behavior requires soft
-deletion. When soft deletion is necessary, design the active-row queries and
-eventual purge operations with appropriate indexes and bounded batches.
+**Required:** These shapes read more rows than they return. Report them when the
+filter can remove many rows or the range can match many; do not report them on
+a statement a full unique key fixes:
 
-**Recommended:** Start in third normal form: every non-key column depends on
-the whole primary key, and no non-key column depends on another non-key column.
-Deviate only for a documented, compelling reason. Normalization reduces
-duplication and the work needed to keep copies consistent, and makes familiar
-relational tools and query patterns easier to use.
+- a negative filter (`NOT IN`, `!=`, `<>`, `NOT LIKE`, `~col.in_(...)`), a
+  `LIKE` that starts with a wildcard, `NOT` over a range;
+- a function or type conversion on an indexed column (`func.lower(col) == x`,
+  a string column compared with a number on MySQL), unless an index on that exact
+  expression serves the filter and the order on the engines the code runs on;
+- `ORDER BY` an expression, a column outside the index, columns from more than
+  one joined table, or mixed `ASC` and `DESC` among the columns the `WHERE` does
+  not fix by equality (`WHERE owner = ? ORDER BY owner, id DESC` reads the index
+  backward and passes);
+- an `IN` list on an index column before the `ORDER BY` columns, or a read
+  through a prefix-length index;
+- `col = ? OR col IS NULL`, or `OR` branches that do not share a leading index
+  column;
+- a tuple `IN` that skips an index column: `tuple_(a, c).in_(...)` on an index
+  `(a, b, c)` scans every `b`; add `b` to the tuple;
+- an aggregate (`COUNT`, `SUM`, `MIN(COALESCE(...))`) or `DISTINCT` over an
+  unbounded range (`MIN` or `MAX` of a bare column passes only when an index
+  leads with the `WHERE`'s equality columns and then that column, so the read
+  seeks to the qualifying extremum; a residual filter makes it scan);
+- a per-key reduction in SQL, such as a `GROUP BY` derived table that finds each
+  key's newest row, unless it reduces a `LIMIT`-capped derived table and detects
+  truncation ("Conditional aggregate" under [Fix patterns](#fix-patterns));
+- a `LEFT JOIN` whose `WHERE` rejects `NULL` on the right table (it runs as an
+  inner join, and the outer read continues until `LIMIT` rows pass that
+  filter); an anti-join filter such as `right.id IS NULL` keeps the outer join
+  and is judged as a `NOT EXISTS`;
+- `UNION`, `UNION ALL`, or a derived table in `FROM`, unless every branch is a
+  unique-key lookup or an index seek (equality, at most one range, `ORDER BY`
+  on the next index columns in one direction, no other filter, no `GROUP BY`,
+  `DISTINCT`, or aggregate) and the branches' bounds sum to at most 10,001. A
+  derived table returning only the primary key and the `ORDER BY` columns of the
+  index it reads, under an index-backed `LIMIT`, joined back by primary key,
+  passes. `EXCEPT` and `INTERSECT` read both sides; for a `NOT NULL` indexed key,
+  use `[NOT] EXISTS` with `DISTINCT` where the set semantics matter.
+  **Recommended:** `UNION` branches that differ only by a literal in `WHERE`
+  and have no `LIMIT` of their own become one query with an `IN` list (a
+  literal in the select list needs a `case()` column; keep `DISTINCT` where
+  `UNION` removed duplicates). Branches with their own `LIMIT`, such as a top-N
+  per owner, stay separate: one `LIMIT` over the merged query returns different
+  rows.
 
-**Recommended:** Consider vertically splitting small, frequently accessed fields
-from larger, rarely accessed fields into tables with identical primary keys.
-This can improve buffer-pool locality and reduce disk I/O. With full-row binary
-logging or change-data capture, it also avoids copying unchanged large fields on
-every update to a small field. Account for the cost of keeping both tables
-consistent. Separate metadata or lifecycle entities can preserve third normal
-form. A vertical split does not waive the column-size limit.
+Do not report a staged rollout whose end state the description states ("this PR
+adds the index; the next PR moves the query to it").
+
+**Required:** Subqueries count toward the statement's bound:
+
+- A correlated subquery (`exists()`, `in_(select(...))`, or a scalar subquery
+  that references an outer column) runs once per outer row. The outer rows must
+  be bounded and an index must lead with the correlated columns.
+- An uncorrelated subquery runs once; add its bound to the statement's.
+- A derived table that the engine materializes is written and read again:
+  count its rows twice.
+- `EXISTS` stops at the first matching row, so it is bounded when an index
+  serves its filter.
+- `OR` of conditions on parameters only with an `EXISTS`
+  (`or_(literal(is_admin), exists(...))`) may run the subquery for every row.
+  Decide the parameter part in Python and add the `EXISTS` only when needed.
+- A subquery that fixes a column to a value and also correlates it with an
+  outer column the outer query already fixes to the same value (`g.owner_id = 1
+  AND g.owner_id = o.id` under `WHERE o.id = 1`) repeats the filter; drop the
+  correlation. When the outer query does not fix that column, the correlation
+  restricts which outer rows match; keep it.
+- **Recommended:** two `EXISTS` in an `OR` that differ only by a value become one
+  `EXISTS` with an `IN` list.
+
+**Required:** Write keyset cursors with `omnigent.db.keyset.keyset_after`, which
+emits a row-value comparison on every engine except MySQL and the expanded
+`a > ? OR (a = ? AND b > ?)` on MySQL, where a row-value comparison may seek only
+the first index column. Do not hand-write a row-value cursor, and do not use
+`OFFSET` for later pages. A cursor on a nullable sort key must handle `NULL`
+(`col > NULL` is never true and ends the walk early); prefer `NOT NULL` sort
+keys. **Recommended:** the cursor is the page's only range: drop a cursor term on
+a column the `WHERE` fixes by equality, and do not put the cursor's `OR` on a
+column an `IN` list also filters.
+
+**Required:** Test existence with `select(literal(1)).where(...).limit(1)` or
+`exists()`, not `COUNT(*)` compared with zero. Do not report a count the caller
+uses as a number, or, on MySQL only, a `COUNT(*) ... FOR UPDATE` that
+deliberately locks a range. Elsewhere, guard a check-then-write by locking the
+owning parent row with `with_for_update()` or by a unique constraint, which
+also covers rows that do not exist yet; PostgreSQL rejects `FOR UPDATE` with
+an aggregate. SQLite ignores `with_for_update()`; there, use a session from
+`make_named_managed_session_maker(..., immediate=True)`, which starts with
+`BEGIN IMMEDIATE`.
+
+**Recommended:** A read that returns or locks more than one row, or has a
+`LIMIT`, orders by columns that, with the `WHERE`'s equality columns, contain
+the primary key or a `NOT NULL` unique key. Do not report a read whose caller
+folds the rows into a map or set, sorts them, or only tests existence, or a
+`LIMIT 1` whose matching rows are interchangeable.
+
+**Recommended:** A new inner join names its driving table: a `LEFT JOIN` when
+the match always exists (with a test for a driving row without one), two
+bounded queries joined in Python with at most 500 keys per `IN` list, or a
+MySQL join-order hint. A join is bounded when the driving side reads at most a
+`LIMIT` of rows or one row per key and every other table is probed by key;
+otherwise the bounded-row rule above makes it blocking. Remove a join that no
+column selects, filters, or orders on only when a unique key guarantees the row
+count cannot change.
+
+**Required:** A select-list label must not reuse a column's name for a
+different value (`func.coalesce(SqlX.title, "").label("title")` beside a
+selected or ordered `SqlX.title`); code that reads by name gets the wrong value.
+Rename the label.
+
+**Recommended:** Cap long statements on the server, not only in the client:
+`SET LOCAL statement_timeout` on PostgreSQL, as conversation search does, or a
+`MAX_EXECUTION_TIME` hint of at most 60 seconds on MySQL. A statement that needs
+longer reads too many rows; bound it instead.
+
+**Recommended:** On MySQL, pin a plan that statistics can change with
+`with_hint(Model, "FORCE INDEX (ix_...)", "mysql")`, as the session journal store
+does. **Required:** a hint names an index that exists and is visible.
+**Recommended:** the filter binds the hinted index's leading columns.
+
+**Recommended:** Test every variant a query can send: each optional filter
+present and absent, and the first page and a cursor page. The store suites run
+on SQLite, PostgreSQL, CockroachDB, and MySQL in CI, so one store test covers
+each engine. Different bound values or `IN` list lengths are one variant.
+
+## Writes, locking, and transactions
+
+**Recommended:** A write that can touch many rows runs in batches: select a page
+of primary keys in the order of the index it walks (`LIMIT n`), then write those
+rows by key, repeating the predicate, until a batch is short. An `UPDATE`'s
+`WHERE` excludes rows it already changed. Commit per batch when a partial run is
+safe; otherwise say how a partial run is handled. PostgreSQL has no
+`UPDATE`/`DELETE ... LIMIT` and SQLite has it only in some builds, so use the
+key-page form. An index must serve the batch's filter and order. A multi-table
+`UPDATE` or `DELETE` cannot take `LIMIT` on MySQL; split it into a key read and
+a keyed write. Do not report a write that a full primary or unique key fixes to
+one row.
+
+**Recommended:** Replace a loop of single-row `INSERT`s in one transaction with
+multi-row inserts of at most 200 rows, sorted by primary key; cap any multi-row
+statement at 1,000 rows and below the driver's packet and parameter limits.
+Upsert with the dialect's construct in batches of 100 to 200 rows when writers
+overlap.
+
+**Recommended:** A transaction that writes several rows takes their locks in one
+order on every path: lock them first with one
+`select(...).where(key.in_(sorted_chunk)).order_by(key).with_for_update()`, or
+issue one single-row write per key in sorted key order. A single `UPDATE` or
+`DELETE ... WHERE key IN (sorted ids)` does not fix the order: the engine
+chooses the row order, so sorting the list alone does not prevent deadlocks. On
+MySQL `REPEATABLE READ`, locking a missing key takes a gap lock, so two
+transactions that lock and then insert the same missing key deadlock; use one
+upsert. Do not send concurrent writes for one key. Plain managed sessions do not
+retry. Run a transaction that can deadlock through `run_write_transaction`
+(`omnigent/db/utils.py`), which replays the whole callback on MySQL deadlocks
+and CockroachDB serialization failures; the callback holds database work only,
+with side effects after it returns.
+
+**Required:** A new or changed `with_for_update()` in a transaction that writes
+nothing after it (autocommit included) names what the lock keeps consistent:
+the later reads it serializes and the concurrent writer that takes the same
+lock. Without that, it is blocking: remove it. Do not set
+`SERIALIZABLE` for application transactions (on MySQL every read becomes a
+shared lock and read-then-update transactions deadlock); the CockroachDB
+schema-change transaction is exempt.
+
+**Recommended:** Any other new or changed locking read, isolation level, or new
+caller of a locking read names the concurrent writer it guards against; with
+none, remove the lock. Prefer a unique key with duplicate-key handling to a
+lock that only tests existence, and `UPDATE ... WHERE <expected state>` that
+treats zero rows as a conflict to a read followed by an update. Do not use
+shared locks (`with_for_update(read=True)`).
+
+**Required:** Do not add a row that the request path updates on most requests
+(a global counter, a "last value" row, a singleton settings or stats row):
+writers queue on its lock. Key it by owner, shard a counter into `N` rows keyed
+`(owner, counter, shard)` and sum on read, or append one row per event and
+aggregate asynchronously with a purge. Do not report a row with no request-path
+writer you can name, or one written only by an admin action or a single
+serialized job.
+
+**Recommended:** Skip an `UPDATE` that changes nothing; it still locks the row.
+
+## Deletion and normalization
+
+**Required:** Use hard deletion unless code reads deleted rows (a restore path,
+an audit or history view, a retention window, a consumer that must see the
+delete). Soft deletion needs indexes for the active-row queries and a bounded
+purge.
+
+**Required:** A new table that can grow has a cleanup plan: rows are deleted
+with their owner, expire by a stored day or time column, or are deleted when
+their work completes. A row limit alone is not a plan. A plan the description
+defers to a later PR counts when it names the predicate or index that finds
+expired rows. Blocking: no plan, soft deletion with no purge, or a purge
+`DELETE` with no batch bound. A table with a fixed set of rows that no code path
+adds to needs no purge.
+
+**Recommended:** Start in third normal form. A copy of a value is justified when
+a query needs it (it leads or completes an index, records a value as of write
+time, or avoids a join on a hot path) and one write path keeps it correct; it is
+blocking when the PR's code writes the source and never the copy. A column no
+write path sets belongs in the PR that first uses it.
+
+**Recommended:** Split small, frequently read or updated columns from large,
+rarely used ones into a table with the same primary key, judged by which columns
+queries touch together, not column count. When the PR adds a large column to,
+or widens, an often-updated row on a table its workload shows is large and
+write-heavy, say so with those figures. A split does not waive the column-size
+limit.
+
+**Recommended:** A table kept ready for time partitioning (its `created_at` in
+the primary key, as conversation items do) keeps that column in every unique
+index, since PostgreSQL and MySQL require the partition key in each. A query on
+a partitioned table filters the partition column by equality or by a range that
+prunes to a bounded set of partitions, and is bounded within them; otherwise it
+probes every partition. Retention by dropping partitions needs `RANGE` or `LIST`
+partitions on the time column and a job that drops them.
 
 ## Primary keys
 
-**Required:** Every table must have an explicit primary key. It identifies a row
-uniquely and stably. Treat it as immutable; model a key change as a delete and
-insert with the necessary consistency guarantees.
+**Required:** Every table has an explicit primary key, and application code
+never updates primary-key columns (delete and insert in one transaction).
 
-**Recommended:** Choose keys with physical locality in mind. In clustered
-storage engines, rows are stored in primary-key order. MySQL/InnoDB has this
-property; for TiDB, explicitly choose a clustered primary key when appropriate
-and account for limitations on later primary-key changes. Do not assume that a
-primary key physically clusters rows on every supported engine.
+**Required:** A new table's primary key leads with the immutable column that
+owns the row: the tenant column (`workspace_id`, `account_id`, `user_id`) when
+there is one, otherwise the owning queue, lease, worker, or user id. A globally
+unique id, a small table, or no per-owner query does not waive this. The one
+exception is a table whose dominant lookup comes from a caller that cannot
+supply the owner, which the PR must show. A table with no owning entity (a
+server-wide registry) keys on its dominant lookup column and says so in the
+description. `(owner, id)` with a generated id
+needs no second `UNIQUE (id)`; on MySQL a second unique key also lets
+`ON DUPLICATE KEY UPDATE` match the wrong row. Changing an existing key's order
+is out of scope.
 
-- Put the immutable owning entity first where possible, such as `workspace_id`,
-  `account_id`, or `user_id`. This keeps an owner's rows together and helps active
-  owners' working sets fit in the buffer pool. Do not put mutable ownership in
-  the key merely to achieve this layout.
-- Reflect immutable parent-child relationships in keys. For example, users can
-  have `(user_id)`, conversations `(user_id, conversation_id)`, and messages
-  `(user_id, conversation_id, message_id)`. Moving a message between conversations
-  then requires delete-and-insert semantics; omit the parent component if that
-  conflicts with the required identity model.
-- Keep key types short: appropriately sized integers and 16-byte binary IDs are
-  good choices. Long strings consume index space and length budgets; clustered
-  primary keys are also carried in secondary indexes.
-- Consider ordering within binary IDs. Random UUIDs or uniform hashes scatter
-  an owner's rows; use an ordered UUID scheme when approximate insertion order
-  is useful. If a long hierarchical path needs a compact key, consider preserving
-  prefix locality rather than hashing the whole path uniformly. Any abbreviated
-  hash scheme also needs collision handling to preserve unique row identity.
+**Required:** Do not use auto-incrementing primary keys: `autoincrement=True`,
+`Identity()`, or a lone integer primary key without `autoincrement=False`
+(SQLAlchemy makes that one auto-increment).
 
-**Required:** Do not use auto-incrementing primary keys. A leading auto-increment
-key groups inserts by statement time rather than ownership, can concentrate
-inserts at the end of the table, and complicates online migrations. As part of a
-composite key it can also require an additional globally unique index.
+**Required:** A migration that changes a table's primary-key columns adds, in
+the same migration, an index on the old key's columns (unique if callers rely on
+it). A `UNIQUE` key the new primary key duplicates, and later the old-key index
+once no query uses it, are retired through [Deployment
+practices](#deployment-practices) (hints removed, invisible, dropped in a later
+migration). Writers that upsert or deduplicate on the old key show how
+duplicates are avoided.
+
+**Recommended:** Reflect immutable parent-child relationships in keys
+(`conversations` `(workspace_id, id)`, its items `conversation_items`
+`(workspace_id, conversation_id, id, created_at)`), and keep keys short:
+integers and 16-byte binary ids (`Uuid16`). Measure width in bytes: a `utf8mb4`
+character takes up to four, so `VARCHAR(64)` costs up to 258 bytes of MySQL's
+3,072-byte index key limit, in every secondary index entry. Key a long free-form
+value (path, URL) on its 32-byte SHA-256 and keep the value in the row, citing
+the workload figures that make the width costly. Use an ordered id when
+insertion locality matters.
 
 ## Secondary indexes
 
-**Required:** Indexes must support real query patterns and the bounded-scan
-requirement. Give each index an explicit name, since generated names can differ
-across engines and break queries that reference an index by name.
+**Required:** Every index has an explicit name and serves a query the PR,
+`main`, or the description names; a purge index names its `DELETE` or job.
 
-**Required:** Include the full primary key at the end of non-unique ordered
-secondary indexes, such as B-tree indexes, appending only key columns not already
-present. This provides unique tie-breakers for pagination. Prefer explicit
-columns even on engines that implicitly append the primary key; the optimizer
-may not reliably use implicit suffixes, and other engines may not provide them.
-Preserve the intended key of a unique constraint: appending primary-key columns
-to it can weaken the uniqueness it enforces. Add a separate pagination index if
-the unique index cannot support the required traversal.
+**Required:** A non-unique B-tree index ends with the primary-key columns it does
+not already contain. Do not append them to a unique index (that weakens its
+invariant); add a separate pagination index. Search or inverted indexes (GIN,
+trigram) take no suffix or direction, and a query on one still needs a bounded
+plan.
 
-Specialized search or inverted indexes, such as GIN, have different structures;
-do not mechanically append primary-key columns or assign a sort direction to
-them. Queries using them still need evidence of bounded work and a supported
-pagination path; a search index alone does not establish either property.
+**Required:** Do not add a redundant index: a non-unique index whose columns are
+a leading prefix of another index or the primary key with the same partial-index
+predicate and collation. A `UNIQUE` prefix index enforces an invariant the
+longer index does not, so it is not redundant. Apply the same checks
+(uniqueness, predicate, ordering, collation) before removing a prefix index.
 
-**Recommended:** Put the owning entity first where the query permits it. Some
-cross-owner workloads need a different leading column. Fine-grained timestamps
-usually belong later in the index, after the columns used to narrow the query.
-For purging, use the coarsest time buckets that still meet application retention
-requirements, while keeping each purge bounded.
+**Required:** Do not add descending index parts (`col.desc()` or `text("col
+DESC")` in `Index`). Use an ascending index read backward. For an `ORDER BY`
+that mixes directions on columns the `WHERE` does not fix by equality, store a
+negated column (`neg_created_at`, written with `created_at`) and index it
+ascending, or read the whole capped set and sort it in Python (see "Small
+bounded set" under [Fix patterns](#fix-patterns)); sorting one page of an
+ascending read does not give the rows a mixed-direction page would.
 
-**Required:** Do not add an index that is redundant with the leading columns of
-another index. Before removing a prefix index, verify equivalent uniqueness,
-predicates, ordering, collation, and query support: a shorter unique index, for
-example, may enforce an invariant that a longer index does not. Remove unused
-indexes through the staged process in [Deployment practices](#deployment-practices).
+**Required:** Do not reorder, remove, or insert columns of an existing index
+(drop and recreate it under the same name with different columns). Add the new
+index, move the queries, and retire the old one per
+[Deployment practices](#deployment-practices). To extend an index, create the
+extended index under a new name, move the queries and hints to it, then retire
+the old one the same way: MySQL runs each DDL statement separately, so dropping
+and recreating under one name leaves a window where a `FORCE INDEX` naming it
+fails.
 
-**Recommended:** Scrutinize tables with more than **10 indexes**. This is a review
-trigger, not an automatic rejection. Each index consumes disk and cache space
-and adds write I/O. Updating an indexed column also moves its entry, potentially
-to a different disk page. Frequently updated, fine-grained timestamps can be
-particularly expensive; coarser values can reduce this churn.
+**Recommended:** Lead with the owning entity where the query permits; put
+fine-grained timestamps after the columns that narrow the query; lead a purge
+index with the coarsest time bucket the retention allows (a date, not a
+microsecond timestamp).
 
-**Optional:** Use unique indexes when needed for application invariants. First
-check whether the primary key should express that identity instead. Where
-possible, include the owning entity as a prefix. Account for added locking and
-deadlock risk; in MySQL, unique-index writes also bypass the change-buffer
-optimization available to eligible non-unique secondary-index writes. Unique
-indexes are permitted, not categorically banned.
+**Recommended:** Weigh write cost. State the update rate of an indexed column
+that changes more than once or twice per row (a heartbeat, a state) or index a
+coarser column. When a new index replaces one, state the plan to retire the old
+one. Scrutinize tables with more than **10 indexes**; on a large, write-heavy
+table, name an existing index that could serve the query instead, with the
+workload figures.
 
-**Required:** Do not introduce descending indexes. For ordered indexes, use
-ascending order and a backward traversal where appropriate, and verify the query plan.
-Descending-index support and semantics vary across engine versions; a descending
-query order alone does not require a descending index.
+**Recommended:** A `UNIQUE` index enforces an invariant the application relies
+on; first check whether the primary key should express it. Flag one on a
+nullable column (any number of `NULL`s pass) unless the PR says what `NULL`
+rows mean. A unique index added to an existing table needs a check that the
+data holds no duplicates, stated in the migration or PR.
 
 ## Columns
 
-### Size and layout
+### Size
 
-**Required:** Every column must have a size bound. For every **new** application
-column, each stored value must be **less than 16 KB (16,384 bytes)**, including
-columns added to existing tables and columns in new tables. The maximum allowed
-size is **16,383 bytes**. This per-value limit also applies to binary payloads;
-there is no larger BLOB allowance.
+**Required:** Every new column has a size bound, and each stored value is at
+most **16,383 bytes**, counting multibyte encoding, serialization, compression,
+and encryption overhead. The bound comes from a fixed-size type, an enforced
+type limit, or validation on every write path; a declared length on an engine
+that does not enforce it, an expected compression ratio, sample data, or
+current usage is not a bound. SQLite enforces neither declared lengths nor
+types; bound its columns with `sqlite_value_checks` in `db_models.py`, as the
+existing tables do. Fix: a byte cap, or the artifact store with a
+small reference.
 
-The bound may come from a fixed-size type, an enforced type/constraint limit, or
-application validation on every write path. Check actual dialect behavior:
-declaring a string length is insufficient on an engine that does not enforce
-it. Account for multibyte encoding, serialization, compression, and encryption
-overhead in the bytes actually stored. Expected compression ratios, small
-defaults, sample data, nullability, and current usage are not upper bounds.
-
-An unbounded type without such enforcement is blocking. Require a strict byte
-cap or move the payload to the artifact store with a small database reference.
-Passing the size check does not permit a type prohibited elsewhere in this guide.
-In particular, a binary column must also satisfy the declared-type rule under
-"Opaque binary payloads": where the engine has a length-bounded binary type, the
-column's own type must carry the bound, and an application-side cap alone does
-not pass.
-
-| Definition or enforced storage limit | Size-policy result |
+| Definition | Result |
 | --- | --- |
-| At most 16,383 bytes on every write path | Passes the size check |
-| At most 16,384 bytes | Blocking: includes the prohibited boundary |
+| At most 16,383 bytes on every write path | Passes |
+| At most 16,384 bytes | Blocking (the boundary is prohibited) |
+| `String(4096)` in `utf8mb4` without a byte cap | Blocking (permits 16,384 bytes) |
 | Unbounded binary without a byte cap | Blocking |
-| BLOB-family column with only an application-side byte cap, on an engine that has `VARBINARY` | Blocking: see "Opaque binary payloads" |
-| 4,096 characters at up to four bytes each, without a byte cap | Blocking: permits 16,384 bytes |
+| BLOB-family type with only an application cap, on MySQL | Blocking (see [Binary payloads](#binary-payloads)) |
 
-**Recommended:** Keep columns as short as the application needs. Choose string
-lengths deliberately; an arbitrary `255` is not a justification. Scrutinize
-tables with more than **20 columns**, without treating that count as a hard cap.
+**Required:** A string column in a primary key, unique key, or index has
+evidence for its length: a limit enforced before the write, an external
+specification, or the column it is copied from or joined with. "Other tables
+use 255" is not evidence.
+
+**Recommended:** Keep columns as short as the value needs (a 40-byte message does
+not need `VARBINARY(1024)`), and scrutinize tables with more than **20
+columns**. Values every read and write touches together go in one compressed
+payload; keep them apart when one is updated or read alone, or they differ in
+encryption or compression.
 
 ### Nullability, defaults, and timestamps
 
-**Required:** Mark a column `NOT NULL` if the value can never be absent. Use `NULL`
-for missing or unspecified data instead of non-null sentinel values. For a
-numeric enum, prefer an application-supplied zero value for unspecified/default
-unless `NULL` has a meaning distinct from every enum value.
+**Required:** A column that is never absent is `NOT NULL`. Use `NULL`, not a
+sentinel, for missing data, and state what `NULL` means for each new nullable
+column in the model or migration ("NULL until the task completes"). For a
+numeric enum, use an application zero value for "unspecified" unless `NULL`
+means something different.
 
-**Required:** Do not declare database `DEFAULT` values on new tables, except
-`CURRENT_TIMESTAMP` for timestamp columns. Application code must intentionally
-supply values. Defaults may be necessary when adding columns to existing tables
-so that existing rows and older application versions remain compatible; explain
-that migration requirement. Application enum defaults do not authorize a new
-table's SQL `DEFAULT 0`.
+**Required:** A new table declares no `server_default` except
+`CURRENT_TIMESTAMP` on a timestamp column; application code supplies values. A
+column added to an existing table may need a default for existing rows and
+older code; the migration says so. An application enum default does not justify
+`server_default="0"`.
 
-**Optional:** Include a last-updated timestamp. On MySQL, a non-null
-`TIMESTAMP(6)` with `DEFAULT CURRENT_TIMESTAMP(6)` and
-`ON UPDATE CURRENT_TIMESTAMP(6)` can maintain it automatically. Implement and
-test equivalent behavior for other supported engines rather than copying
-engine-specific syntax unconditionally.
+**Required:** Store instants as integer epoch values with a stated unit (seconds
+or milliseconds, in the column name or its comment), or as `TIMESTAMP`; not as
+`DATETIME`. MySQL `TIMESTAMP` and a 32-bit `Integer` of epoch seconds both end
+in January 2038, so an instant that can fall later (an expiry, a scheduled time)
+uses a `BigInteger` epoch. Never store or default `0000-00-00 00:00:00`, in a
+column default or in a migration's data.
 
-**Required:** Never store or default a timestamp to `0000-00-00 00:00:00`.
-Although some engines accept it, it is not a valid date and can break replication
-and downstream tools.
+**Optional:** A last-updated column, set by application code. Its absence is
+never a finding.
 
 ### Types and constraints
 
-**Required:** Follow these rules for newly introduced definitions:
+**Required:** New definitions avoid these types:
 
-| Avoid | Use instead or reason |
+| Avoid | Use instead |
 | --- | --- |
-| Generated columns | Maintain an ordinary column in application code when needed, with explicit consistency handling. This is a justified normalization tradeoff and avoids engine/tooling compatibility problems. |
-| Foreign-key constraints | Maintain relationships through bounded application operations. Cascading deletes can create unbounded transactions, and online table replacement is difficult with incoming foreign keys. |
-| `FLOAT` or `DOUBLE` | Use an appropriately sized integer, scaled integer, or `DECIMAL` with deliberate precision and scale. Binary floating point cannot represent most decimal fractions exactly. |
-| Native SQL `ENUM` | Use compact integer codes with a single application/protobuf definition and stable numeric values. Avoid string spellings, capitalization errors, and conflicting lexical versus enum ordering. |
-| `LONGBLOB` or `LONGTEXT` | These permit excessively large values. Use bounded fields or artifact storage. |
-| `BLOB` or `MEDIUMBLOB`, including SQLAlchemy `LargeBinary` without a MySQL variant | Use `VARBINARY(n)`, or `BINARY(n)` for fixed-size values, with `n` at most 16,383. In SQLAlchemy, `LargeBinary()` and `LargeBinary(n)` both render as BLOB types on MySQL; declare the bound with `with_variant(VARBINARY(n), "mysql")`, as `Uuid16` does with `BINARY(16)`. Engines whose binary type has no length (`BYTEA`, SQLite `BLOB`) take the same cap from application validation. |
-| Native SQL `JSON` | Normalize repeated entries into a child table, or use a bounded opaque binary representation when relational access is unnecessary. |
-| `TEXT` or `MEDIUMTEXT` | Use bounded strings for actual text, or a bounded binary payload for serialized/compressed data. Charset checks on text columns are incompatible with arbitrary compressed or encrypted bytes. |
-| String UUIDs | Use 16-byte binary UUID storage. In Omnigent, reuse `Uuid16` and its dialect variants rather than storing formatted UUID strings. |
+| Generated columns (`Computed`) | An ordinary column the application maintains. |
+| Foreign keys (`ForeignKey`, `ForeignKeyConstraint`, `op.create_foreign_key`) | Relationships maintained by bounded application operations; cascades make unbounded transactions. |
+| `Float`, `Double`, `REAL` | A scaled integer (153 minor units for 1.53, named so the scale is clear; basis points for percentages) or `Numeric` with deliberate precision. |
+| Native `Enum` | An append-only integer code mapped in `omnigent.db.enum_codecs`, with a named `CheckConstraint` listing the codes where useful. |
+| String enum columns: values from a fixed, code-defined set (a state, type, or kind) | The same integer code. A column whose values a user or an external provider defines stays a string. |
+| `JSON`, `JSONB` | A child table for repeated entries, or a bounded opaque binary payload. |
+| `Text`, `MEDIUMTEXT`, `LONGTEXT` | A bounded `String(n)` for text, a bounded binary payload for serialized data. |
+| `LargeBinary` (BLOB family on MySQL) | `BoundedBinary(max_bytes)`: `VARBINARY(n)` on MySQL, and the cap checked on every write elsewhere. |
+| String UUIDs | `Uuid16` (`BINARY(16)` on MySQL). |
+| Hex digests as text | The digest's bytes: `BINARY(16)` for MD5, `BINARY(20)` for SHA-1 (including a SHA-1 git object id), `BINARY(32)` for SHA-256. Text only when compared with an existing text column the PR names. |
 
-For exact quantities, choose the smallest sufficient integer type or an exact
-decimal. For example, store 1.53 currency units as 153 minor units; name the
-column to make the scale clear. A percentage with two fractional decimal places
-can use integer basis points from 0 through 10,000. Choose enum storage large
-enough for its codes, such as an unsigned byte for 0 through 255 or an unsigned
-small integer for 0 through 65,535 on engines that support those types; provide
-compatible mappings on other engines.
+**Recommended:** A string compared exactly (an id, key, or path) declares a
+binary collation on MySQL, whose default collation (`utf8mb4_0900_ai_ci`)
+ignores case and accents: `with_variant(MySQLVarchar(n, charset="utf8mb4",
+collation="utf8mb4_0900_bin"), "mysql")`, as the memory tables do. A collation
+override carries a comment saying why.
 
-Use dedicated diagnostics and observability for human-readable enum or payload
-inspection instead of compromising the storage representation for direct
-database browsing.
+### Binary payloads
 
-### Opaque binary payloads
+**Required:** A new binary column declares its bound in its type on MySQL
+(`BoundedBinary`, or `VARBINARY(n)` with `n` at most 16,383, or `BINARY(n)` with
+`n` at most 255); no
+`BLOB`, `MEDIUMBLOB`, or `LONGBLOB`, whatever the application checks. On
+`BYTEA` and SQLite `BLOB`, the write-path cap is the bound. A row's bounded
+columns must also fit MySQL's 65,535-byte row limit together. An existing BLOB
+column is in scope when the PR changes or widens its definition.
 
-**Required:** A new binary column must declare its bound in the column type on
-every supported engine that has a length-bounded binary type. On MySQL that is
-`VARBINARY(n)`, or `BINARY(n)` for fixed-size values, with `n` at most 16,383;
-`BLOB`, `MEDIUMBLOB`, and `LONGBLOB` are not permitted for new columns, whatever
-the application checks. On engines without such a type (`BYTEA`, SQLite `BLOB`)
-the size cap above, enforced on every write path, is the bound. A bare
-SQLAlchemy `LargeBinary()` therefore fails this rule unless the definition
-carries a `VARBINARY` or `BINARY` variant for MySQL. Also account for MySQL's
-aggregate row-size limit (65,535 bytes across all of a row's columns): several
-individually compliant `VARBINARY(n)` columns can exceed it together, so reduce
-the declared bounds, split the row, or use artifact storage when they would.
-Existing BLOB columns are in scope only when the PR changes their definition.
+**Required:** Do not filter on a binary payload in `WHERE`; extract a queried,
+non-encryptable attribute into a typed column. Do not combine values with very
+different read or update rates in one payload, and put list values in a child
+table, one row per element. Parse payloads in application code, not with
+database JSON functions.
 
-**Recommended:** Prefer structured columns or artifact storage when they
-suffice. Depending on engine and row format, large values can require off-page
-I/O, increase cache pressure, and force disk-backed temporary tables. Full-row
-binary logging can copy an unchanged payload every time another field in the
-row changes. Keep the declared bound as small as the payload needs, far below
-the 16,383-byte maximum where possible.
-
-**Required:** Do not filter on BLOB payloads in `WHERE` clauses. Extract queried
-attributes into dedicated typed columns where they are not encryptable. Do not
-combine values with substantially different read or update frequencies into one
-payload: retrieving or rewriting the entire parcel wastes resources when only
-one small component is needed. Consider separate columns or a vertical split.
-
-Repeated/list values usually belong in child tables with one row per element.
-Opaque JSON-like parcels make partial updates expensive, complicate indexing,
-vary widely in size, and invite unbounded growth. Parse and transform payloads
-in application code rather than spending database CPU on JSON parsing. Reuse
-the storage abstraction for simple key-value needs.
-
-**Recommended, not currently a blocking requirement:** Compress serialized BLOB
-payloads in application code before storing them. Record the compression scheme
-in a column name or, preferably, a versioned envelope/protobuf field so readers
-can identify it per row. An opaque representation should not need database-side
-inspection. Compression does not replace an enforced stored-byte limit.
+**Recommended:** Compress serialized payloads in application code, record the
+scheme per row (a versioned envelope), and store the result in a bounded binary
+type (`BoundedBinary`, `EnvelopedText`, `EnvelopedJSON`, or
+`CompressedText(max_stored_bytes=n, bounded_binary=True)`, which is
+`VARBINARY(n)` on MySQL) with the declared bound far below 16,383 bytes where
+the payload allows. `CompressedText` without `bounded_binary=True` is a `BLOB`
+on MySQL and fails the rule above. Compression
+does not replace the byte limit.
 
 ### Data that may be encrypted
 
-**Required:** Treat any data that could be encrypted as opaque to the database,
-even when encryption is currently disabled. Do not index it or build filters and
-features that will fail once encryption is enabled.
-
-Store such data as bounded binary bytes in a column declared per "Opaque binary
-payloads" (`VARBINARY(n)` on MySQL), with an explicit envelope such as a
-protobuf `oneof` distinguishing plaintext from ciphertext. Include the
-encryption configuration/metadata needed to interpret the encrypted variant.
-The structure must make the variant clear without parsing arbitrary payload
-headers, keep at most one representation, and require readers to handle both.
-Keep this envelope private to the storage layer rather than exposing it as the
-public API representation.
-
-Do not store arbitrary ciphertext in `TEXT` or `VARCHAR`: it may not be valid in
-the column's character set. Do not maintain separate plaintext and ciphertext
-columns whose mutual exclusivity every caller must remember to enforce.
-Combining encryptable fields into one envelope is reasonable when they are
-accessed together; separate envelopes can suit independently accessed subsets.
-Encryption and envelope overhead count toward the same 16,383-byte maximum.
+**Required:** Data that could be encrypted, even with encryption off today, is
+opaque: no index, filter, or feature that breaks once it is encrypted. Store it
+as bounded binary in one envelope (`EnvelopedText`, `EnvelopedJSON`) that
+distinguishes plaintext from ciphertext and carries the encryption metadata;
+readers handle both. Not in `Text` or `String` (ciphertext may be invalid in
+the character set), and not as separate plaintext and ciphertext columns. Keep
+the envelope inside the storage layer. Its overhead counts toward 16,383 bytes.
 
 ## Deployment practices
 
-**Required:** Before dropping a column or table, establish that no code uses it
-and its data is no longer needed. First rename it to a deprecated name, then
-observe the deployment for a stated period of days or weeks, and only then drop
-it in a later migration. Unknown readers can be recovered quickly by reverting
-the rename; recovering dropped data requires backups. Coordinate the rename
-with application compatibility and document the observation/rollback evidence.
+**Required:** Do not change the schema or data a merged migration produces;
+environments that already ran it keep the old result. Write a new migration.
+An edit that leaves the result unchanged where the migration already ran, such
+as making it idempotent, fixing a dialect branch, or building an index
+concurrently, is allowed when the PR says why; the rules above apply to what
+the edit adds.
 
-**Required where supported:** Make an index `INVISIBLE` before dropping it.
-Start in development/staging, then a representative production deployment, and
-observe for several days before broader removal. Visibility can be restored
-quickly; rebuilding an index may take hours or days. On engines or versions
-without invisible indexes, provide a staged validation and rollback plan that
-demonstrates queries remain supported. Never emit unsupported DDL merely to
-follow this process.
+**Required:** Put schema changes in a standalone PR, without business logic or
+protobuf changes; migration tests belong with it. State the deployment order and
+how schema and application roll back independently. Add and backfill before
+switching callers; defer destructive cleanup past the compatibility window.
+Migration PRs need the reviews in
+[CONTRIBUTING.md](../CONTRIBUTING.md#database-migration-reviews).
 
-**Required:** Put schema changes in a standalone PR. Do not bundle them with
-business logic, protobuf definitions, or other changes to the application
-binary. Migration tests and documentation belong with the schema change.
-Document deployment order and compatibility so schema and application releases
-can be deployed and rolled back independently. Plan additive changes and
-backfills before switching callers; defer destructive cleanup until the
-compatibility window has elapsed. Follow the
-[database migration review requirements](../CONTRIBUTING.md#database-migration-reviews).
+**Required:** Before dropping a column or table (`op.drop_column`,
+`op.drop_table`, or their batch forms), a merged earlier migration renamed it to
+a name containing `deprecated` (such as `<name>_deprecated`), and the PR states
+the observation period, that no code uses it, and that its data is no longer
+needed (for audit or recovery as well). A type change adds the new
+column, backfills it, moves readers and writers to it, and retires the old
+column through this process. Replacing a column inside one migration (add, copy,
+drop, rename) drops the original and is held to this rule.
+
+**Required where supported:** Make an index `INVISIBLE` before dropping it,
+observe for several days, then drop it in a later migration; on engines without
+invisible indexes, state a staged validation and rollback plan. Never emit
+unsupported DDL to follow this. First remove every hint that names the index: on
+MySQL a `FORCE INDEX` naming an invisible index fails. An invisible `UNIQUE`
+index still enforces uniqueness and costs writes.
+
+**Required:** A data change in a migration (`op.execute` of `UPDATE`, `INSERT`,
+or `DELETE`, `op.bulk_insert`, `sa.update(...)`) is bounded and safe to rerun.
+Bounded: a full primary or unique key fixes the rows, the rows are a fixed set,
+or the change walks a growing table in primary-key batches. Safe to rerun:
+every write is idempotent (sets a value rather than incrementing it, inserts
+with an upsert or a not-exists guard) or its `WHERE` excludes rows already
+changed. A keyed `SET counter = counter + 1` is bounded but not safe to rerun.
+MySQL commits each DDL statement implicitly, so a failed migration
+cannot roll back its data change. A large backfill runs from application code
+before the migration that depends on it.
+
+**Required:** Do not add stored procedures, functions, triggers, or events
+(`CREATE PROCEDURE`/`FUNCTION`/`TRIGGER`/`EVENT` in `op.execute`).
+
+**Recommended:** Judge each `downgrade()` as if it runs after the new code wrote
+rows. Narrowing what the upgrade widened (a shorter type, a restored `NOT NULL`,
+unique key, or constraint) fails or truncates once a row exceeds the old limit;
+dropping a column that replaced another loses state the new code wrote only
+there. Say when the downgrade is safe, or keep writing both columns until the
+new code is past rollback. Dropping what the upgrade added, when nothing else
+held that state, is the normal undo.
 
 ## Beta tables
 
-Tables prefixed `beta_` hold data for features still in beta behind a feature
-flag, such as the `beta_factory_*` tables for the `factory` flag. They let a beta
-feature store versioned payloads in a few generic tables, so most changes to the
-feature need no schema change. These rules apply in addition to the rest of this
-guide, not instead of it.
+Tables prefixed `beta_` (for example `beta_factory_*` for the `factory` flag)
+hold versioned payloads for a feature in beta. They follow every rule above,
+and also:
 
 **Required:**
 
-- **No exemptions.** Beta tables follow every rule above, including the
-  16,383-byte value limit, bounded queries and pagination, owner-first primary
-  keys, named indexes, and a cleanup path for every row.
-- **Isolation.** A beta table has no foreign keys and no columns or indexes on
-  core tables. Core code never reads, writes, or joins it; only the beta
-  feature's own package (for example `omnigent/factory/beta/`) does, and core
-  paths reach that package only through gated hooks that cannot fail or slow
-  the core request.
-- **Off means no queries.** While the feature's flag is off for a user, no beta
-  table query runs on their behalf. Retention cleanup may keep running.
-- **Versioned payloads.** Payloads carry a version (`{"v": n, ...}`), and readers
-  skip a payload they cannot parse rather than failing the request.
-- **Retention.** Every row is deleted with its owner, expires by a stored day or
-  time column, or is deleted when its work completes. Purges run in bounded,
-  paced batches over a coarse time index.
-- **No in-place breaking changes.** Never alter or drop a column of a beta table
-  in place. A breaking change creates a new table (`beta_<name>_v2`), moves the
-  code to it, and retires the old table through the rename-before-drop process
-  in [Deployment practices](#deployment-practices).
-- **Data may be lost.** Beta data may be reset at any time, so a beta table's
-  downgrade drops it. Its migration says so, and the product labels beta views
-  as beta.
-- **Leaving beta.** Before a beta feature is enabled beyond its beta audience,
-  its data moves to reviewed, feature-specific tables in its own schema PR.
+- **Isolation.** No foreign keys, and no columns or indexes on core tables. Only
+  the feature's own package (for example `omnigent/factory/beta/`) reads, writes,
+  or joins them; core paths reach it only through gated hooks that cannot fail
+  or slow the core request.
+- **Off means no queries.** While the flag is off for a user, no beta query runs
+  on their behalf; retention cleanup may.
+- **Versioned payloads.** Payloads carry a version (`{"v": n, ...}`); readers skip
+  one they cannot parse instead of failing the request.
+- **Retention.** Every row is deleted with its owner, expires by a stored time
+  column, or is deleted when its work completes, in bounded, paced batches over
+  a coarse time index.
+- **No in-place breaking changes.** Never alter or drop a beta table's column
+  in place. A breaking change creates `beta_<name>_v2`, moves the code, and
+  retires the old table by rename before drop.
+- **Data may be lost.** A beta table's downgrade drops it; the migration says
+  so, and the product labels beta views as beta.
+- **Leaving beta.** Before the feature reaches users beyond its beta audience, its
+  data moves to reviewed, feature-specific tables in their own schema PR.
 
-## Stored procedures
+## Fix patterns
 
-**Required:** Do not introduce stored procedures. Keep application logic in the
-managed application data-access layer, where it can be reviewed, tested, and
-deployed consistently across supported databases.
+Each works on SQLite, PostgreSQL, CockroachDB, and MySQL unless it says
+otherwise. Confirm with `EXPLAIN` (`EXPLAIN QUERY PLAN` on SQLite) on each
+engine that rows examined stay near rows returned on a deep page.
+
+- **Bounded page.** One index per query shape: equality columns, then the
+  `ORDER BY` columns, ending in the primary key; a range only on the first
+  `ORDER BY` column; reject a sort no index serves. Omit the cursor on the first
+  page. For wide rows, page over a derived table of key columns and join back by
+  primary key.
+
+  ```python
+  stmt = (
+      select(SqlItem)
+      .where(SqlItem.workspace_id == workspace_id)
+      .order_by(SqlItem.created_at, SqlItem.id)
+      .limit(page_size)
+  )
+  if cursor is not None:
+      stmt = stmt.where(
+          keyset_after(dialect_name, (SqlItem.created_at, SqlItem.id), cursor)
+      )
+  ```
+
+- **Small bounded set.** For a set the code caps at `N` (at most 10,000) that
+  callers sort or filter arbitrarily: read by primary key with `LIMIT N + 1`,
+  fail if `N + 1` rows return, then sort and filter in Python.
+- **Bounded scan, filter in Python.** For a row-local filter the index lacks, or
+  many optional filters: read keyset pages and filter each page until enough
+  rows are found, a page is short, or a fixed budget of rows examined (at most
+  10,001) is spent; then return what was found with the cursor to continue. A
+  reduction across rows (newest per key, dedupe, count) cannot resume from a row
+  cursor: reduce a complete capped set ("Small bounded set") and fail on
+  truncation, or keep the result in a table maintained on write; a count stopped
+  by the budget is reported as incomplete, never as a total. Run a `NOT` range
+  as its complementary ranges, and an `OR` across columns as one bounded query
+  per branch on its own index, merged by the sort key with duplicates dropped.
+- **Conditional aggregate.** Keep only index columns in the bounded derived
+  table's `WHERE` and move the other filter into the aggregate,
+  `func.sum(case((condition, col)))`; detect truncation when `COUNT(*)` of the
+  derived table reaches its `LIMIT`.
+- **Chunked keys.** `for chunk in itertools.batched(sorted(ids), 500):`.
+- **Batched write by key.** One transaction per batch, so locks are released
+  between batches and a stopped run resumes where it left off:
+
+  ```python
+  while True:
+      with self._session("purge_expired_events") as session:
+          ids = session.scalars(
+              select(SqlEvent.id)
+              .where(SqlEvent.workspace_id == workspace_id, SqlEvent.expires_at < cutoff)
+              .order_by(SqlEvent.expires_at, SqlEvent.id)
+              .limit(200)
+          ).all()
+          if ids:
+              session.execute(
+                  delete(SqlEvent).where(
+                      SqlEvent.workspace_id == workspace_id,
+                      SqlEvent.id.in_(ids),
+                      SqlEvent.expires_at < cutoff,
+                  )
+              )
+      if len(ids) < 200:
+          break
+  ```
+
+- **Multi-row insert and upsert.** `session.execute(insert(Model), rows)` with
+  rows sorted by primary key. Upsert as `upsert_preference_row` in
+  `omnigent/db/preference_rows.py` does: `on_conflict_do_update` on the
+  PostgreSQL (also CockroachDB) or SQLite insert, `on_duplicate_key_update` on the
+  MySQL insert.
+- **Lock in key order.** Lock with one
+  `select(...).where(key.in_(sorted_chunk)).order_by(key).with_for_update()`,
+  then write. A batch that walks a secondary index while other paths write by
+  primary key reads its keys without a lock first, then locks them with that
+  ordered read, repeating the batch predicate so rows that changed in between
+  drop out, before writing. On SQLite, `with_for_update()` takes no lock; use
+  an `immediate=True` session instead.
+- **Batch jobs.** Read work keys ordered by primary key, split them into batches
+  of at most 500 keys (the `IN` cap), and run a fixed number of batches at a
+  time.
+- **Parent with unbounded children.** Mark the parent deleted by primary key and
+  return. Child writes lock the live parent before inserting. A purger claims
+  one marked parent with a conditional `UPDATE` of a lease column, deletes its
+  children in bounded batches, then deletes the parent once none remain. A
+  restore succeeds only while no purger holds the parent.
+- **Per-group sequence numbers.** A counter row per group, locked, read,
+  incremented, and used in one transaction. `MAX(...) + 1` then insert races.
+- **Retire an index.** Remove the hints naming it, make it invisible where
+  supported and observe, then drop it in a later migration. Usage data names
+  candidates, not proof: an unread `UNIQUE` index may still enforce an
+  invariant, and a prefix index is redundant only if no query relies on its
+  order (on MySQL, `WHERE a = ? ORDER BY <primary key>` is served by `(a)`,
+  since InnoDB appends the primary key).
