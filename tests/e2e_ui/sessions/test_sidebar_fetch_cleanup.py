@@ -8,7 +8,6 @@ from urllib.parse import parse_qs, urlparse
 import pytest
 from playwright.sync_api import Page, Response, Route, expect
 
-from tests._helpers.sidebar import session_actions_panel
 from tests.e2e_ui._quick_pick_palette import enable_quick_pick_palette, run_palette_command
 from tests.e2e_ui.sessions._sidebar_helpers import choose_session_filter
 
@@ -594,7 +593,7 @@ def test_opaque_cursor_survives_removing_last_visible_session(
     page.wait_for_load_state("networkidle")
     assert afters == [None, *tokens[:3]]
     row.hover()
-    session_actions_panel(page).get_by_test_id("conversation-actions").click()
+    row.get_by_test_id("conversation-actions").click()
     page.get_by_test_id(f"{operation}-conversation").click()
     if operation == "delete":
         page.get_by_role("dialog").get_by_role("button", name="Delete", exact=True).click()

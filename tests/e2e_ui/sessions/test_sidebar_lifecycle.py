@@ -8,8 +8,6 @@ import uuid
 import httpx
 from playwright.sync_api import Locator, Page, Request, expect
 
-from tests._helpers.sidebar import session_actions_panel
-
 
 def _row(page: Page, session_id: str) -> Locator:
     return page.locator("li").filter(has=page.locator(f'a[href="/c/{session_id}"]'))
@@ -31,7 +29,7 @@ def _set_title(base_url: str, session_id: str, title: str) -> None:
 def _rename_from_row(page: Page, session_id: str, title: str) -> None:
     row = _row(page, session_id)
     row.hover()
-    session_actions_panel(page).get_by_test_id("conversation-actions").click()
+    row.get_by_test_id("conversation-actions").click()
     page.get_by_test_id("rename-conversation").click()
     editor = page.get_by_test_id("rename-conversation-input")
     editor.fill(title)
@@ -42,7 +40,7 @@ def _archive_from_row(page: Page, session_id: str) -> None:
     row = _row(page, session_id)
     expect(row).to_be_visible()
     row.hover()
-    session_actions_panel(page).get_by_test_id("conversation-actions").click()
+    row.get_by_test_id("conversation-actions").click()
     page.get_by_test_id("archive-conversation").click()
 
 
@@ -86,7 +84,7 @@ def test_sidebar_session_organization_round_trip(
     row = _row(page, session_a)
     expect(row).to_be_visible()
     row.hover()
-    session_actions_panel(page).get_by_test_id("quick-pin-conversation").click()
+    row.get_by_test_id("quick-pin-conversation").click()
     expect(_section(page, "Pinned").locator(f'a[href="/c/{session_a}"]')).to_be_visible()
 
     _rename_from_row(page, session_a, renamed_title)

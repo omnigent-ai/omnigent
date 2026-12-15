@@ -423,7 +423,7 @@ the header menu), and each place is a separate entry point.
   session, keeps it running); the next message after an unarchive resumes it,
   unless the managed sandbox reaper has terminated it by then.
 - `row-quick-actions`: on non-touch desktop clients with a sidebar narrower than
-  400px, hovering a row immediately opens Pin, Archive and the "…" menu in a
+  320px, hovering a row immediately opens Pin, Archive and the "…" menu in a
   panel beside it. The same panel expands to session details after the usual
   delay; skimming preserves whether details are expanded. Keyboard focus keeps
   the actions inline and opens only the delayed details. Wider sidebars and
@@ -1095,7 +1095,7 @@ Open the imported session and choose a host and working directory to resume it,
 then continue from Chat or Terminal.
 
 **Sidebar row:** hover a row and open its menu, or right-click the row. On a
-non-touch desktop with a sidebar narrower than 400px, hover opens actions in an
+non-touch desktop with a sidebar narrower than 320px, hover opens actions in an
 adjacent panel. Keyboard users Tab through the inline actions as usual. Both
 menus offer pin, copy link, fork, rename, mark as unread or read, create automation (when
 automations are on), Move session, archive or unarchive,
@@ -1715,7 +1715,7 @@ feature overrides cannot enable unavailable ticket routes.
   checks the flush panel edge and expansion. `web/src/pages/SettingsPage.test.tsx`
   covers Reset to defaults; export and import are in
   `web/src/lib/settingsPortability.test.ts`. Manually: resize below and above
-  400px, hover a row and move onto its actions. Turn the setting off; only the
+  320px, hover a row and move onto its actions. Turn the setting off; only the
   "…" action remains and its menu lists Pin and Archive.
 - **`archive`, worktree prompt:**
   `tests/server/integration/test_sessions_archive.py::test_archive_stop_removes_worktree_when_requested`

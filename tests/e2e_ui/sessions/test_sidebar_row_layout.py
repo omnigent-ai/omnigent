@@ -19,7 +19,6 @@ from playwright.sync_api import Browser, Locator, Page, expect
 
 from tests._helpers.polling import poll_until
 from tests._helpers.session import post_session_bundle
-from tests._helpers.sidebar import session_actions_panel
 from tests.e2e_ui.conftest import _build_hello_world_bundle
 from tests.e2e_ui.sessions._sidebar_helpers import patch_session
 
@@ -80,7 +79,12 @@ def _padding(locator: Locator) -> dict[str, float]:
     )
 
 
-@pytest.mark.parametrize("sidebar_width", [320, 400])
+def _open_actions_panel(page: Page) -> Locator:
+    """Skip a previous row's panel while its closing animation finishes."""
+    return page.locator('[data-testid="session-actions-panel"][data-state="open"]')
+
+
+@pytest.mark.parametrize("sidebar_width", [280, 320])
 def test_session_row_uses_full_title_width_until_actions_are_revealed(
     page: Page,
     seeded_session: tuple[str, str],
@@ -95,7 +99,7 @@ def test_session_row_uses_full_title_width_until_actions_are_revealed(
         'localStorage.setItem("omnigent:panel-size-preferences",'
         f" JSON.stringify({{sidebarWidthPx: {sidebar_width}}}));"
     )
-    if sidebar_width == 320:
+    if sidebar_width == 280:
         page.clock.install()
     page.goto(f"{base_url}/c/{session_id}")
 
@@ -126,14 +130,14 @@ def test_session_row_uses_full_title_width_until_actions_are_revealed(
     )
     assert scrollbar_width == "thin"
 
-    if sidebar_width == 320:
+    if sidebar_width == 280:
         row_box = row.bounding_box()
         assert row_box is not None
         page.clock.pause_at(datetime.now(UTC) + timedelta(seconds=1))
         page.mouse.move(row_box["x"] + row_box["width"] / 2, row_box["y"] + row_box["height"] / 2)
     else:
         row.hover()
-    if sidebar_width == 400:
+    if sidebar_width == 320:
         expect(row.get_by_test_id("quick-pin-conversation")).to_be_visible()
         expect(row.get_by_test_id("conversation-actions")).to_be_visible()
         expect(page.get_by_test_id("session-tooltip-content")).to_be_visible()
@@ -141,7 +145,7 @@ def test_session_row_uses_full_title_width_until_actions_are_revealed(
         return
 
     page.clock.run_for(32)
-    panel = session_actions_panel(page)
+    panel = _open_actions_panel(page)
     expect(panel).to_be_visible()
     inline_pin = row.get_by_test_id("quick-pin-conversation")
     expect(inline_pin).to_have_css("opacity", "0")
@@ -210,7 +214,7 @@ def test_session_row_uses_full_title_width_until_actions_are_revealed(
     expect(badge).to_have_count(1)
     row.hover()
     expect(badge).to_have_css("opacity", "1")
-    panel = session_actions_panel(page)
+    panel = _open_actions_panel(page)
     panel_more = panel.get_by_test_id("conversation-actions")
     inline_more = row.get_by_test_id("conversation-actions")
     panel_more.click()

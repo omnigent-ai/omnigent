@@ -96,20 +96,20 @@ describe("Sidebar row renders on a session update", () => {
         return { ok: true, json: async () => sessionRowsPage(sessions) };
       }),
     );
-    setSidebarWidth(320);
+    setSidebarWidth(280);
     renderSidebar({ route: "/", features: {} });
     await screen.findByText("Session 1");
     await act(async () => {});
 
     indicatorCalls.count = 0;
-    setSidebarWidth(350);
+    setSidebarWidth(300);
     expect(indicatorCalls.count).toBe(0);
-    setSidebarWidth(400);
+    setSidebarWidth(320);
     indicatorCalls.count = 0;
-    setSidebarWidth(420);
+    setSidebarWidth(360);
     expect(indicatorCalls.count).toBe(0);
     // Back in the narrow band, the rows still open their panel on hover.
-    setSidebarWidth(320);
+    setSidebarWidth(280);
     fireEvent.pointerEnter(screen.getByRole("link", { name: "Session 1" }), {
       pointerType: "mouse",
     });

@@ -23,7 +23,6 @@ from urllib.parse import urlparse
 
 from playwright.sync_api import Page, Route, expect
 
-from tests._helpers.sidebar import session_actions_panel
 from tests.e2e_ui.conftest import fetch_with_retry
 from tests.e2e_ui.sessions._sidebar_helpers import sidebar_row, unread_dot
 
@@ -50,14 +49,8 @@ def test_mark_unread_lights_the_dot_and_persists_across_reload(
     # Open the row kebab and pick "Mark as unread". Hover first so the
     # desktop hover-revealed kebab trigger is interactable.
     row.hover()
-    session_actions_panel(page).get_by_test_id("conversation-actions").click()
+    row.get_by_test_id("conversation-actions").click()
     page.get_by_test_id("mark-unread-conversation").click()
-    # The pick leaves the pointer in the menu, outside the panel; once the menu
-    # closes and the pointer moves over the chat, the panel must not linger.
-    viewport = page.viewport_size
-    assert viewport is not None
-    page.mouse.move(viewport["width"] - 40, viewport["height"] / 2, steps=4)
-    expect(session_actions_panel(page)).to_have_count(0)
 
     # The dot lights immediately (optimistic mirror write), even though this
     # is the session you're currently viewing.
@@ -100,7 +93,7 @@ def test_unread_dot_survives_reload_from_localStorage_when_server_seed_is_empty(
     expect(unread_dot(row)).to_have_count(0)
 
     row.hover()
-    session_actions_panel(page).get_by_test_id("conversation-actions").click()
+    row.get_by_test_id("conversation-actions").click()
     page.get_by_test_id("mark-unread-conversation").click()
     expect(unread_dot(row)).to_be_visible()
 

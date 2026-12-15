@@ -27,7 +27,6 @@ from playwright.sync_api import Locator, Page, expect
 
 from tests._helpers.polling import poll_until
 from tests._helpers.session import send_user_text
-from tests._helpers.sidebar import session_actions_panel
 from tests.e2e_ui.conftest import configure_mock_llm
 
 
@@ -103,7 +102,7 @@ def test_click_pinned_project_session_keeps_project_collapsed(
     # Pin session A via the row's quick action. Hover first so the
     # hover-revealed button is interactable.
     row_a.hover()
-    pin_button = session_actions_panel(page).get_by_test_id("quick-pin-conversation")
+    pin_button = row_a.get_by_test_id("quick-pin-conversation")
     expect(pin_button).to_have_attribute("aria-label", "Pin conversation")
     pin_button.click()
 
@@ -181,7 +180,7 @@ def test_collapsing_project_of_open_session_stays_collapsed(
     pinned_row = _row(page, pinned_id)
     expect(pinned_row).to_be_visible()
     pinned_row.hover()
-    session_actions_panel(page).get_by_test_id("quick-pin-conversation").click()
+    pinned_row.get_by_test_id("quick-pin-conversation").click()
     pinned_link = _section(page, "Pinned").locator(f'a[href="/c/{pinned_id}"]')
     pinned_link.click()
     expect(page).to_have_url(re.compile(rf"/c/{pinned_id}$"))

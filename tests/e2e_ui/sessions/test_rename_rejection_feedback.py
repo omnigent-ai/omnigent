@@ -32,8 +32,6 @@ import json
 import httpx
 from playwright.sync_api import Page, Route, expect
 
-from tests._helpers.sidebar import session_actions_panel
-
 # A realistic user title that trips backends rejecting '/' in workspace items.
 _REJECTED_TITLE = "release notes/2026-09"
 
@@ -105,7 +103,7 @@ def test_backend_rejected_rename_shows_failure_feedback(
     # Open the row kebab and pick Rename. Hover first so the desktop
     # hover-revealed kebab trigger is interactable.
     row.hover()
-    session_actions_panel(page).get_by_test_id("conversation-actions").click()
+    row.get_by_test_id("conversation-actions").click()
     page.get_by_test_id("rename-conversation").click()
     edit = page.get_by_test_id("rename-conversation-input")
     expect(edit).to_be_visible()

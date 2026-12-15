@@ -93,7 +93,7 @@ def test_sidebar_keeps_a_pending_rename_over_a_list_refresh(
     expect(composer).to_be_visible(timeout=_TIMEOUT_MS)
     refused = _throttle_for(page, f"**/v1/sessions/{session_id}", "PATCH", _LIMIT_S)
 
-    page.get_by_test_id("header-conversation-actions").click()
+    page.get_by_role("button", name="Conversation actions").last.click()
     page.get_by_role("menuitem", name="Rename").first.click()
     title_box = page.locator("input:focus, textarea:focus").first
     title_box.fill(new)

@@ -31,8 +31,6 @@ import uuid
 import httpx
 from playwright.sync_api import Locator, Page, expect
 
-from tests._helpers.sidebar import session_actions_panel
-
 
 def _section(page: Page, title: str) -> Locator:
     """Locate the sidebar ``<section>`` whose header reads *title*."""
@@ -76,7 +74,7 @@ def test_delete_pinned_session_clears_it_from_pinned_section(
 
     # Pin via the row's quick action, then confirm it landed under "Pinned".
     row.hover()
-    session_actions_panel(page).get_by_test_id("quick-pin-conversation").click()
+    row.get_by_test_id("quick-pin-conversation").click()
     pinned_row = (
         _section(page, "Pinned")
         .locator("li")
@@ -86,7 +84,7 @@ def test_delete_pinned_session_clears_it_from_pinned_section(
 
     # Delete from within the Pinned section: kebab → Delete → confirm.
     pinned_row.hover()
-    session_actions_panel(page).get_by_test_id("conversation-actions").click()
+    pinned_row.get_by_test_id("conversation-actions").click()
     page.get_by_test_id("delete-conversation").click()
     dialog = page.get_by_role("dialog")
     expect(dialog).to_be_visible()

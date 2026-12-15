@@ -23,8 +23,6 @@ import uuid
 import httpx
 from playwright.sync_api import Locator, Page, expect
 
-from tests._helpers.sidebar import session_actions_panel
-
 
 def _set_title(base_url: str, session_id: str, title: str) -> None:
     """Give a session a unique title via ``PATCH /v1/sessions/{id}`` so its row
@@ -66,7 +64,7 @@ def _move_to_new_project(page: Page, row: Locator, name: str) -> None:
     picking that project from the list."""
     _create_project(page, name)
     row.hover()
-    session_actions_panel(page).get_by_test_id("conversation-actions").click()
+    row.get_by_test_id("conversation-actions").click()
     page.get_by_test_id("move-to-project").click()
     page.get_by_role("menuitem", name="Projects", exact=True).hover()
     page.get_by_role("menuitem", name=name, exact=True).click()
@@ -104,7 +102,7 @@ def test_pinned_project_row_hover_shows_project_name(
         .filter(has=page.locator(f'a[href="/c/{session_id}"]'))
     )
     project_row.hover()
-    session_actions_panel(page).get_by_test_id("quick-pin-conversation").click()
+    project_row.get_by_test_id("quick-pin-conversation").click()
 
     # Now under "Pinned" — the project folder no longer conveys its project.
     pinned_row = (

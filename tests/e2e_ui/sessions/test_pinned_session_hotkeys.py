@@ -30,8 +30,6 @@ import uuid
 import httpx
 from playwright.sync_api import Locator, Page, expect
 
-from tests._helpers.sidebar import session_actions_panel
-
 # Minimal stand-in for the Electron preload bridge. Runs before any app
 # script on every navigation (add_init_script), so the SPA's feature
 # detection (`electronApi()` in nativeBridge.ts, which checks
@@ -103,7 +101,7 @@ def _pin(page: Page, session_id: str) -> None:
     row = _row(page, session_id)
     expect(row).to_be_visible()
     row.hover()
-    pin_button = session_actions_panel(page).get_by_test_id("quick-pin-conversation")
+    pin_button = row.get_by_test_id("quick-pin-conversation")
     expect(pin_button).to_have_attribute("aria-label", "Pin conversation")
     pin_button.click()
     expect(_section(page, "Pinned").locator(f'a[href="/c/{session_id}"]')).to_be_visible()

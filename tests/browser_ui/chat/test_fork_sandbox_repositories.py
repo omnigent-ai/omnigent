@@ -7,7 +7,6 @@ from typing import Any
 import pytest
 from playwright.sync_api import Page, Request, expect
 
-from tests._helpers.sidebar import session_actions_panel
 from tests.browser_ui.chat.session_contract import (
     ChatSessionContract,
     install_chat_session_routes,
@@ -162,7 +161,7 @@ def _open_fork(page: Page, session_id: str, entry: str) -> None:
         if entry == "sidebar-context":
             row.click(button="right")
         else:
-            session_actions_panel(page).get_by_test_id("conversation-actions").click()
+            row.get_by_test_id("conversation-actions").click()
         page.get_by_role("menuitem", name="Fork", exact=True).click()
     else:
         page.get_by_test_id("header-conversation-actions").click()

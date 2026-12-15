@@ -364,8 +364,8 @@ beforeEach(() => {
   mocks.isMobile = false;
   useConvMock.mockReset();
   localStorage.clear();
-  // Existing scenarios pin the wide layout; the narrow-panel describe sets 320.
-  setSidebarWidth(400);
+  // Existing scenarios pin the wide layout; the narrow-panel describe sets 280.
+  setSidebarWidth(320);
   // Reset the server pinned set between tests.
   mocks.pinnedStore.set([]);
   // The read-state mirror is module-level (in-memory), so reset it between
@@ -1474,7 +1474,7 @@ describe("session row hover flyout", () => {
 });
 
 describe("narrow session action panel", () => {
-  beforeEach(() => setSidebarWidth(320));
+  beforeEach(() => setSidebarWidth(280));
   afterEach(() => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
@@ -1530,16 +1530,16 @@ describe("narrow session action panel", () => {
     },
   );
 
-  it("switches mounted rows between narrow and wide behavior at 400px", () => {
+  it("switches mounted rows between narrow and wide behavior at 320px", () => {
     renderSidebar();
     const link = screen.getByRole("link", { name: "My Session" });
     const actions = within(link.closest("li")!).getByTestId("conversation-actions");
     vi.useFakeTimers();
     fireEvent.pointerEnter(link, { pointerType: "mouse" });
     const panel = screen.getByTestId("session-actions-panel");
-    setSidebarWidth(350);
+    setSidebarWidth(300);
     expect(screen.getByTestId("session-actions-panel")).toBe(panel);
-    setSidebarWidth(400);
+    setSidebarWidth(320);
     expect(screen.queryByTestId("session-actions-panel")).toBeNull();
     expect(actions).toHaveClass("md:group-hover:opacity-100");
     fireEvent.pointerLeave(link, { pointerType: "mouse" });
@@ -1548,7 +1548,7 @@ describe("narrow session action panel", () => {
     expect(screen.queryByTestId("session-tooltip-content")).toBeNull();
     act(() => vi.advanceTimersByTime(1));
     expect(screen.getByTestId("session-tooltip-content")).toBeInTheDocument();
-    setSidebarWidth(320);
+    setSidebarWidth(280);
     fireEvent.pointerLeave(link, { pointerType: "mouse" });
     fireEvent.pointerEnter(link, { pointerType: "mouse" });
     expect(screen.getByTestId("session-actions-panel")).toBeInTheDocument();
@@ -1663,13 +1663,13 @@ describe("narrow session action panel", () => {
       const panel = hoverIntoActionsPanel(link);
       if (menu === "more") openActionsPanelMore(panel);
       else fireEvent.contextMenu(within(panel).getByTestId("conversation-actions"));
-      setSidebarWidth(400);
+      setSidebarWidth(320);
       expect(screen.queryByTestId("session-actions-panel")).toBeNull();
       expect(screen.queryByRole("menu")).toBeNull();
       expect(row.getByTestId("conversation-actions")).toHaveAttribute("aria-expanded", "false");
       expect(link).not.toHaveClass("md:pr-20");
       // Back in the narrow band, the row opens its panel again.
-      setSidebarWidth(320);
+      setSidebarWidth(280);
       fireEvent.pointerEnter(link, { pointerType: "mouse" });
       expect(screen.getByTestId("session-actions-panel")).toBeInTheDocument();
     },
@@ -1998,7 +1998,7 @@ describe("pinned row project flyout", () => {
   it.each(["touch", "mobile"] as const)(
     "keeps inline actions and the existing %s flyout behavior",
     (client) => {
-      setSidebarWidth(320);
+      setSidebarWidth(280);
       const original = window.matchMedia;
       mocks.isMobile = undefined;
       vi.stubGlobal("matchMedia", (query: string) => ({
@@ -2401,7 +2401,7 @@ describe("mark as unread", () => {
 
 describe("right-click context menu", () => {
   it("keeps the panel while the panel's button context menu is open", () => {
-    setSidebarWidth(320);
+    setSidebarWidth(280);
     renderSidebar();
     vi.useFakeTimers();
     try {
@@ -2421,7 +2421,7 @@ describe("right-click context menu", () => {
   });
 
   it("closes the panel when the panel's context menu dismisses away from the row", async () => {
-    setSidebarWidth(320);
+    setSidebarWidth(280);
     renderSidebar();
     vi.useFakeTimers();
     try {

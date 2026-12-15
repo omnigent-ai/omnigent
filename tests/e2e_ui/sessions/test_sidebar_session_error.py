@@ -11,7 +11,6 @@ from playwright.sync_api import Locator, Page, Request, expect
 
 from omnigent.entities import ErrorData, NewConversationItem
 from omnigent.stores.conversation_store.activity_error import LATEST_ACTIVITY_ERROR_LABEL_KEY
-from tests._helpers.sidebar import session_actions_panel
 from tests.e2e_ui.conftest import seed_committed_items, seed_committed_turn
 
 _ERROR_MESSAGE = "API Error: Request rejected (429): Exceeded input tokens per minute rate limit."
@@ -113,7 +112,7 @@ def test_failed_session_matches_headline_red_and_survives_reading(
         "Latest message is an error"
     )
     row.hover()
-    session_actions_panel(page).get_by_test_id("conversation-actions").click()
+    row.get_by_test_id("conversation-actions").click()
     page.get_by_test_id("mark-unread-conversation").click()
     page.mouse.move(0, 0)
     expect(link).to_contain_text("(unread)")

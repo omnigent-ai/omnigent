@@ -15,7 +15,6 @@ from playwright.sync_api import Page, expect
 from omnigent.runner.identity import OMNIGENT_INTERNAL_WS_ORIGIN
 from tests._helpers.server_runner import server_runner
 from tests._helpers.session import bundle_files, post_session_bundle
-from tests._helpers.sidebar import session_actions_panel
 from tests.e2e_ui.chat.test_side_chat_entrypoints import _items, _send_parent, _start_side_chat
 from tests.e2e_ui.conftest import configure_mock_llm, reset_mock_llm, set_fallback_mock_llm
 
@@ -230,7 +229,7 @@ def test_stop_session_stops_hosted_side_chats(
             cdp.detach()
         else:
             row.hover()
-            session_actions_panel(page).get_by_test_id("conversation-actions").click()
+            row.get_by_test_id("conversation-actions").click()
         page.get_by_test_id("stop-conversation").click()
         page.screenshot(path=str(tmp_path / "before-stop.png"))
         with page.expect_response(
