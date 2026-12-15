@@ -349,7 +349,15 @@ def test_more_check_runs_than_it_probes_always_reads(github: FakeGitHub) -> None
 
     github.check_runs = 501
     github.change(_checks(github.head))
-    assert [_read()["read"] for _ in range(3)] == [4, 5, 6]
+    assert _read()["read"] == 4
+    # Too many to probe for this head: each poll reads, and sends no REST request it pays for.
+    github.calls.clear()
+    assert [_read()["read"] for _ in range(3)] == [5, 6, 7]
+    assert github.probes() == []
+    # A push brings a head whose check runs may fit again: it's probed from then on.
+    github.head = "c" * 40
+    github.check_runs = 3
+    assert [_read()["read"] for _ in range(3)] == [8, 9, 9]
 
 
 @pytest.mark.parametrize(

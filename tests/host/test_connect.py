@@ -13606,11 +13606,12 @@ def test_host_reads_github_under_the_servers_read_budget_stamp(
     monkeypatch.setattr(github_resource, "_pr_token", lambda *_a: None)
     seen: list[tuple[bool, bool]] = []
 
-    def gh(*_args: object, **_kwargs: object) -> tuple[int, str, str]:
+    # Only the gh process is faked, so the real ``_gh`` and everything above it run.
+    def gh_process(_argv: list[str], **_kwargs: object) -> tuple[int, str, str]:
         seen.append((pr_resource.github_read_budget_on(), github_etag_reads.enabled()))
         return 0, "{}", ""
 
-    monkeypatch.setattr(github_resource, "_gh", gh)
+    monkeypatch.setattr(github_resource, "_run", gh_process)
     host = _make_host_process()
     stamped = {
         "pr_url": "https://github.com/example/one/pull/42",
