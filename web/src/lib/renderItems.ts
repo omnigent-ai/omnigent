@@ -863,11 +863,15 @@ function walkBubbles(
 ): { bubbles: Bubble[]; lastBubbleStart: number; lastBubbleCount: number } {
   const bubbles: Bubble[] = [...seedBubbles];
   // Re-announcements refresh one spinner, which may already be in the reused prefix.
-  let compactionLoadingIndex = seedBubbles.findIndex((b) => b.kind === "compaction_loading");
+  let compactionLoadingIndex = -1;
   // Streamed bubbles already in the reused prefix keep their numbers per opener.
   const liveIndexByOpener = new Map<string, number>();
-  for (const b of seedBubbles) {
-    if (b.kind === "assistant" && b.liveOpener !== undefined) {
+  for (let j = 0; j < seedBubbles.length; j += 1) {
+    const b = seedBubbles[j]!;
+    const kind = b.kind;
+    if (kind === "compaction_loading") {
+      compactionLoadingIndex = j;
+    } else if (kind === "assistant" && b.liveOpener !== undefined) {
       liveIndexByOpener.set(b.liveOpener, (liveIndexByOpener.get(b.liveOpener) ?? 0) + 1);
     }
   }
