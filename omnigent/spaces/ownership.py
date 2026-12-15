@@ -111,7 +111,10 @@ class SpaceOwnership(ABC):
 
     def writers_fenced(self) -> bool:
         """Whether every process that could write Spaces data runs the write fence, so this
-        process may serve cached reads. ``False`` by default: a provider must attest.
+        process may serve cached reads. ``False`` by default: a provider must attest. Cached
+        serving also needs the space store to check the fence
+        (:attr:`~omnigent.stores.space_store.SpaceStore.runs_write_fence`); the local store
+        does, the Databricks volume store does not yet, so nothing is cached over it.
 
         Called on every owner-cache decision, so it must not block and must be safe from any
         thread. It is True only while no writer without the fence can commit, including during a
