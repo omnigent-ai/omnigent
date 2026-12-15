@@ -2119,7 +2119,7 @@ _RUNNING_DRAFT = f"{_RULE}\n> do the thing\n{_RULE}\nesc to cancel"
     ],
     ids=["first-turn", "mid-turn-steer", "enter-resent", "verification-redelivery", "draft-left"],
 )
-def test_no_delivery_path_types_agy_line_clearing_keys(
+def test_delivery_types_only_the_paste_and_its_submit_keys(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     agy_pane: _FakeAgyPane,
@@ -2127,7 +2127,12 @@ def test_no_delivery_path_types_agy_line_clearing_keys(
     start: str,
     script: list[tuple[str, str]],
 ) -> None:
-    """agy 1.5.31 binds Ctrl+K in its chat view to approving a waiting sub-agent's step."""
+    """
+    Every other key is bound to something in agy, e.g. Ctrl+K to approving a sub-agent's step.
+
+    Menu answers go through :func:`send_interaction_keys_via_tui`, only once agy's RPC reports
+    the menu, so they are not message delivery.
+    """
     bridge_dir = tmp_path / "bridge"
     write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
     agy_pane.screen = start
@@ -2148,8 +2153,12 @@ def test_no_delivery_path_types_agy_line_clearing_keys(
             inject_user_message_via_tui(bridge_dir, content="do the thing", timeout_s=0.5)
 
     assert steps == []
-    typed_args = {arg for typed in agy_pane.typed for arg in typed}
-    assert not {"C-a", "C-k"} & typed_args
+    tmux = ["tmux", "-S", _AGY_SOCKET]
+    for typed in agy_pane.typed:
+        assert typed[:3] == tmux
+        assert typed[3] in {"load-buffer", "paste-buffer", "send-keys"}, typed
+        if typed[3] == "send-keys":
+            assert typed[4:] in (["-t", "main", "Enter"], ["-t", "main", "M-m"]), typed
 
 
 _TOOL_MENU = "Run `rm -rf build`?\n> 1. Yes\n  2. Yes, and don't ask again\n  3. No\n"
