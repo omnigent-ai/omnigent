@@ -489,7 +489,36 @@ describe("router digests", () => {
       payload: { audience: "agents", text: "Ran the tests." },
     },
     { line: "- execution", kind: "execution", payload: {} },
+    {
+      line: "- title: Fix\\; owner id changed\\; stage: Open \\→ Done",
+      kind: "updated",
+      payload: { changes: { title: "Fix; owner id changed; stage: Open → Done" } },
+    },
+    {
+      line: "- labels: waiting=a\\=b\\, c",
+      kind: "updated",
+      payload: { changes: { labels: [{ key: "waiting", value: "a=b, c" }] } },
+    },
+    {
+      line: "- stage: Open → A \\→ B",
+      kind: "updated",
+      payload: {
+        changes: { stage_id: "s" },
+        previous_stage: { name: "Open" },
+        stage: { name: "A → B" },
+      },
+    },
   ];
+  // The values a digest line carries, read the same way from either form.
+  const digestFields = ({ payload }: { payload: Record<string, unknown> }) => {
+    const changes = (payload.changes ?? {}) as Record<string, unknown>;
+    return {
+      title: changes.title ?? payload.title,
+      labels: changes.labels,
+      stage: payload.stage,
+      previousStage: payload.previous_stage,
+    };
+  };
   it.each(digestCases)(
     "summarizes $line as the saved JSON digest does",
     ({ line, kind, payload }) => {
@@ -501,6 +530,7 @@ describe("router digests", () => {
       expect(Object.keys(compact.payload.changes ?? {})).toEqual(
         Object.keys(saved.payload.changes ?? {}),
       );
+      expect(digestFields(compact)).toEqual(digestFields(saved));
       expect(ticketUpdateSnippet(compact)).toBe(ticketUpdateSnippet(saved));
     },
   );
@@ -614,7 +644,11 @@ describe("router digests", () => {
             stage: { name: "Agent review" },
           },
         },
-        { ticketId, kind: "updated", payload: { changes: { labels: "waiting=Reviewer" } } },
+        {
+          ticketId,
+          kind: "updated",
+          payload: { changes: { labels: [{ key: "waiting", value: "Reviewer" }] } },
+        },
         {
           ticketId: other,
           kind: "created",

@@ -116,11 +116,43 @@ def _flat(text: str) -> str:
     return " ".join(text.split())
 
 
+#: Marks a text cut at the digest limit; the chat's digest parser reads it back (DIGEST_CUT).
+_CUT_MARK = " … (full text: omnigent_factory__ticket_events)"
+#: Characters a field value backslash-escapes, so a digest line's separators stay exact.
+_FIELD_SPECIAL = frozenset("\\;,=→")
+
+
 def _quoted(text: str, limit: int) -> str:
     flat = _flat(text)
     if len(flat) <= limit:
         return flat
-    return f"{flat[:limit]} … (full text: omnigent_factory__ticket_events)"
+    return f"{flat[:limit]}{_CUT_MARK}"
+
+
+def _escaped(text: str) -> str:
+    return "".join("\\" + char if char in _FIELD_SPECIAL else char for char in text)
+
+
+def _cut_escaped(escaped: str, limit: int) -> str:
+    """*escaped*, cut after *limit* characters as they read before escaping, never mid-escape."""
+    index = count = 0
+    while index < len(escaped):
+        if count == limit:
+            return f"{escaped[:index]}{_CUT_MARK}"
+        index += 2 if escaped[index] == "\\" else 1
+        count += 1
+    return escaped
+
+
+def _field(text: str, limit: int) -> str:
+    """*text* as a field value: flattened, cut to *limit* characters, then escaped."""
+    return _cut_escaped(_escaped(_flat(text)), limit)
+
+
+def _label_text(label: Mapping[str, object]) -> str:
+    """A label as `key=value`, each side escaped so the list's `, ` and `=` stay unambiguous."""
+    key, value = _flat(str(label.get("key"))), _flat(str(label.get("value")))
+    return f"{_escaped(key)}={_escaped(value)}"
 
 
 def _sender_header(event: TicketEvent, names: Mapping[str, str]) -> str:
@@ -152,19 +184,17 @@ def _event_line(event: TicketEvent, limit: int) -> str:
     changes = payload.get("changes") if isinstance(payload.get("changes"), dict) else {}
     labels = changes.get("labels")
     if isinstance(labels, list):
-        shown = ", ".join(f"{label.get('key')}={label.get('value')}" for label in labels)
-        parts.append(f"labels: {_quoted(shown, limit)}")
+        shown = ", ".join(_label_text(label) for label in labels)
+        parts.append(f"labels: {_cut_escaped(shown, limit)}")
     stage = payload.get("stage")
     if isinstance(stage, dict):
         previous = payload.get("previous_stage")
         before = previous.get("name") if isinstance(previous, dict) else None
-        now = _quoted(str(stage.get("name")), limit)
-        parts.append(
-            f"stage: {_quoted(str(before), limit)} → {now}" if before else f"stage: {now}"
-        )
+        now = _field(str(stage.get("name")), limit)
+        parts.append(f"stage: {_field(str(before), limit)} → {now}" if before else f"stage: {now}")
     title = changes.get("title", payload.get("title"))
     if isinstance(title, str):
-        parts.append(f"title: {_quoted(title, limit)}")
+        parts.append(f"title: {_field(title, limit)}")
     others = sorted(key for key in changes if key not in ("labels", "stage_id", "title"))
     if others:
         parts.append(f"{', '.join(key.replace('_', ' ') for key in others)} changed")

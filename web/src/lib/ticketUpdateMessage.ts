@@ -183,6 +183,35 @@ const DIGEST_CUT = " … (full text: omnigent_factory__ticket_events)";
 // Each event kind but `updated`, which a line leads with only when it isn't a plain change.
 const DIGEST_KIND_WORDS = new Set(["created", "comment", "execution", "output", "ask"]);
 
+// A field value escapes `\`, `;`, `,`, `=` and `→` with a backslash, as `responder.py` writes it.
+const unescapeField = (text: string) => text.replace(/\\([\s\S])/g, "$1");
+
+// Splits at each `separator` that isn't backslash-escaped. The pieces keep their escapes.
+function splitEscaped(text: string, separator: string): string[] {
+  const pieces: string[] = [];
+  let start = 0;
+  let index = 0;
+  while (index < text.length) {
+    if (text[index] === "\\") index += 2;
+    else if (text.startsWith(separator, index)) {
+      pieces.push(text.slice(start, index));
+      index += separator.length;
+      start = index;
+    } else index += 1;
+  }
+  pieces.push(text.slice(start));
+  return pieces;
+}
+
+// A labels field: `key=value` pairs joined by `, `, each key ending at its first unescaped `=`.
+function digestLabels(field: string): { key: string; value: string }[] {
+  if (field === "") return [];
+  return splitEscaped(field, ", ").map((pair) => {
+    const [key = "", ...rest] = splitEscaped(pair, "=");
+    return { key: unescapeField(key), value: unescapeField(rest.join("=")) };
+  });
+}
+
 // One event line: a quoted comment, a sign-off, a list of what changed, or a bare kind like `created`.
 function digestEvent(line: string): Omit<TicketUpdateEvent, "ticketId"> | null {
   const signOff = DIGEST_SIGN_OFF_LINE.exec(line)?.groups;
@@ -207,27 +236,32 @@ function digestEvent(line: string): Omit<TicketUpdateEvent, "ticketId"> | null {
       : { kind: kind!, payload, flat: true, ...cutFields };
   }
   if (!line.startsWith("- ")) return null;
-  const parts = line.slice(2).split("; ");
+  const parts = splitEscaped(line.slice(2), "; ");
   if (parts.length === 1 && /^[a-z]+$/.test(parts[0]!)) return { kind: parts[0]!, payload: {} };
   // A line leads with its kind unless it's a plain update, as `responder.py` writes it.
   const kind = DIGEST_KIND_WORDS.has(parts[0]!) ? parts[0]! : "updated";
   const changes: Record<string, unknown> = {};
   const payload: Record<string, unknown> = kind === "output" ? {} : { changes };
   for (const part of parts) {
-    const move = /^stage: (.*) → (.*)$/.exec(part);
-    const stage = /^stage: (.*)$/.exec(part);
-    const field = /^(labels|title): (.*)$/.exec(part);
+    const stage = /^stage: (.*)$/.exec(part)?.[1];
+    const labels = /^labels: (.*)$/.exec(part)?.[1];
+    const title = /^title: (.*)$/.exec(part)?.[1];
     const changed = /^(.*) changed$/.exec(part);
-    if (move) {
-      payload.previous_stage = { name: move[1] };
-      payload.stage = { name: move[2] };
-      changes.stage_id = true;
-    } else if (stage) {
-      payload.stage = { name: stage[1] };
-    } else if (field) {
+    if (stage !== undefined) {
+      const names = splitEscaped(stage, " → ");
+      if (names.length === 2) {
+        payload.previous_stage = { name: unescapeField(names[0]!) };
+        payload.stage = { name: unescapeField(names[1]!) };
+        changes.stage_id = true;
+      } else {
+        payload.stage = { name: unescapeField(stage) };
+      }
+    } else if (labels !== undefined) {
+      if (kind !== "output") changes.labels = digestLabels(labels);
+    } else if (title !== undefined) {
       // A file's title sits on the event itself, as its saved payload keeps it.
-      if (kind === "output") payload.title = field[2];
-      else changes[field[1]!] = field[2];
+      if (kind === "output") payload.title = unescapeField(title);
+      else changes.title = unescapeField(title);
     } else if (changed) {
       for (const key of changed[1]!.split(", ")) changes[key.replaceAll(" ", "_")] = true;
     }

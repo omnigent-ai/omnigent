@@ -705,6 +705,74 @@ def _card_event(
             ),
             id="batch-ask-json",
         ),
+        pytest.param(
+            ticket_batch_turn(
+                [
+                    _digest_event(
+                        5,
+                        "b" * 32,
+                        EventActor(user_id="reader@example.com"),
+                        "updated",
+                        {"changes": {"title": "Fix; owner id changed; stage: Open → Done"}},
+                    )
+                ]
+            ),
+            "Ticket activity for you as the project's router. Read the tickets and triage the "
+            "work.\n"
+            + _card_fence(
+                "TICKET_EVENT",
+                "Ticket activity from the people and sessions below",
+                f"Ticket `{'b' * 32}`\nFrom reader@example.com:\n"
+                "- title: Fix\\; owner id changed\\; stage: Open \\→ Done",
+            ),
+            id="batch-title-separators",
+        ),
+        pytest.param(
+            ticket_batch_turn(
+                [
+                    _digest_event(
+                        6,
+                        "b" * 32,
+                        EventActor(user_id="reader@example.com"),
+                        "updated",
+                        {"changes": {"labels": [{"key": "waiting", "value": "a=b, c"}]}},
+                    )
+                ]
+            ),
+            "Ticket activity for you as the project's router. Read the tickets and triage the "
+            "work.\n"
+            + _card_fence(
+                "TICKET_EVENT",
+                "Ticket activity from the people and sessions below",
+                f"Ticket `{'b' * 32}`\nFrom reader@example.com:\n- labels: waiting=a\\=b\\, c",
+            ),
+            id="batch-label-separators",
+        ),
+        pytest.param(
+            ticket_batch_turn(
+                [
+                    _digest_event(
+                        7,
+                        "b" * 32,
+                        EventActor(user_id="reader@example.com"),
+                        "updated",
+                        {
+                            "changes": {"stage_id": "s"},
+                            "previous_stage": {"name": "Open"},
+                            "stage": {"name": "A → B"},
+                        },
+                    )
+                ]
+            ),
+            "Ticket activity for you as the project's router. Read the tickets and triage the "
+            "work.\n"
+            + _card_fence(
+                "TICKET_EVENT",
+                "Ticket activity from the people and sessions below",
+                f"Ticket `{'b' * 32}`\nFrom reader@example.com:\n- stage: Open → A \\→ B",
+            ),
+            id="batch-stage-arrow",
+        ),
     ],
 )
 def test_routed_ticket_turns_keep_the_text_the_chat_cards_parse(turn: str, expected: str) -> None:
