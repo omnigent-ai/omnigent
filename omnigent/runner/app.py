@@ -2232,7 +2232,10 @@ def create_runner_app(
     app.state.last_event_published_at = lambda: _last_event_published_at[0]
 
     def _publish_event(session_id: str, event: Mapping[str, object]) -> None:
+        from omnigent.runtime import pending_elicitations
+
         event_body = cast(_JsonObject, event)
+        pending_elicitations.record_publish(session_id, event_body)
         if not str(event_body.get("type", "")).startswith("session."):
             _last_event_published_at[0] = time.monotonic()
         queue = _session_event_queues.get(session_id)
@@ -4336,12 +4339,18 @@ def create_runner_app(
             _wake_input_report_delivery()
 
         async def _event_generator() -> AsyncIterator[bytes]:
+            from omnigent.runtime import pending_elicitations
+
             queue = _session_event_queues.get(session_id)
             if queue is None:
                 queue = asyncio.Queue()
                 _session_event_queues[session_id] = queue
             heartbeat_frame = b'data: {"type": "session.heartbeat"}\n\n'
             yield heartbeat_frame
+            # The server may have restarted while a harness still awaits an answer.
+            # Replaying only live prompts restores its index without replaying turns.
+            for pending in pending_elicitations.snapshot_for(session_id):
+                yield _encode_sse_event(pending)
             while True:
                 # Held input-only reports go only to a server that accepts them; one
                 # that does not leaves them held (and the watchdog with them).
@@ -4474,6 +4483,8 @@ def create_runner_app(
 
     @app.delete("/v1/sessions/{session_id}")
     async def delete_session(session_id: str) -> JSONResponse:
+        from omnigent.runtime import pending_elicitations
+
         await _cancel_session_compaction(session_id)
         resource_registry.note_terminal_control_request(session_id, "delete_session")
         _cancel_claude_prompt_waiter(session_id)
@@ -4619,6 +4630,8 @@ def create_runner_app(
             _binding.relay.close()
         _session_histories.pop(session_id, None)
         _last_server_item_id.pop(session_id, None)
+        for pending in pending_elicitations.snapshot_for(session_id):
+            pending_elicitations.resolve(session_id, pending["elicitation_id"])
         if torn_down_event_queue := _session_event_queues.pop(session_id, None):
             # A suspended event stream may still re-put its event on cancellation.
             retire_bounded_queue(torn_down_event_queue)
@@ -7608,6 +7621,7 @@ def create_runner_app(
                 _arm_native_completion(conv_id)
             _response_id: str | None = None
             _native_acceptance: NativeTurnAcceptance | None = None
+            _sdk_turn_elicitations: set[str] = set()
 
             def _owns_live_turn() -> bool:
                 return _turn_bind_epoch.get(conv_id, 0) == stream_turn_epoch and (
@@ -8344,6 +8358,23 @@ def create_runner_app(
                                     frame_lines[data_index] = f"data: {_json.dumps(event)}"
                                     raw_sse_bytes = ("\n".join(frame_lines) + "\n\n").encode()
                             if not _defer_publish and event.get("type") != "response.created":
+                                elicitation_id = event.get("elicitation_id")
+                                if isinstance(elicitation_id, str):
+                                    if event.get("type") == "response.elicitation_request":
+                                        params = event.get("params")
+                                        # The executor adapter stamps permissions and questions
+                                        # that await this turn's ctx.elicit with this policy name.
+                                        sdk_permission = (
+                                            isinstance(params, dict)
+                                            and params.get("policy_name")
+                                            == "claude_sdk_permission"
+                                        )
+                                        if sdk_permission or elicitation_id.startswith(
+                                            "elicit_claude_mcp_"
+                                        ):
+                                            _sdk_turn_elicitations.add(elicitation_id)
+                                    elif event.get("type") == "response.elicitation_resolved":
+                                        _sdk_turn_elicitations.discard(elicitation_id)
                                 _publish_event(conv_id, event)
                             if dispatch is not None and event.get(_RUNNER_DISPATCHED_FIELD):
                                 pass
@@ -8490,6 +8521,17 @@ def create_runner_app(
                     _report_held_refusal()
                 raise
             finally:
+                # A dead harness cannot run its elicitation awaiter's finally block.
+                # Only this stream's SDK tools died; other approval owners may survive.
+                for elicitation_id in _sdk_turn_elicitations:
+                    _publish_event(
+                        conv_id,
+                        {
+                            "type": "response.elicitation_resolved",
+                            "elicitation_id": elicitation_id,
+                            "reason": "unanswered",
+                        },
+                    )
                 if acceptance_request is not None:
                     _subagent_work.finish_subagent_child_acceptance(acceptance_request)
 
@@ -9492,10 +9534,12 @@ def create_runner_app(
             )
             # Ordinary Pi dialog rejection is an answer, not a tool denial.
             pi_dialog = str(_data.get("elicitation_id", "")).startswith("elicit_pi_")
+            # MCP form verdicts belong to the awaiting tool, including stale replies.
+            claude_mcp_form = str(_data.get("elicitation_id", "")).startswith("elicit_claude_mcp_")
             if (
                 _elicit_action == "decline"
                 and not answer_by_message
-                and (runner_owned_approval or not pi_dialog)
+                and (runner_owned_approval or not (pi_dialog or claude_mcp_form))
             ):
                 try:
                     _int_client = await process_manager.get_client(conversation_id, "any")
