@@ -472,6 +472,7 @@ class ProxyMcpManager:
         reattaching = False
         # This deadline bounds reconnect waits; POSTs keep their existing timeouts.
         reconnect_deadline: float | None = None
+        post_deadline_reattach_used = False
 
         async def _wait_to_reattach(
             request_generation: int,
@@ -479,7 +480,7 @@ class ProxyMcpManager:
             *,
             response: httpx.Response | None = None,
         ) -> None:
-            nonlocal reattaching, reconnect_deadline
+            nonlocal reattaching, reconnect_deadline, post_deadline_reattach_used
             started = monotonic()
             if reconnect_deadline is None:
                 reconnect_deadline = started + _SERVER_RECONNECT_WAIT_S
@@ -501,6 +502,10 @@ class ProxyMcpManager:
                     "runner operation"
                 ) from cause
             try:
+                if remaining <= 0:
+                    if post_deadline_reattach_used:
+                        raise TimeoutError
+                    post_deadline_reattach_used = True
                 await pending_approvals.wait_for_server_reconnect(
                     request_generation,
                     timeout_seconds=remaining,

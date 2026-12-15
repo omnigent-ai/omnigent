@@ -1053,19 +1053,24 @@ async def test_call_tool_server_reattach_failure_keeps_operation_evidence(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("lost_by", "repeated", "already_reconnected"),
+    ("lost_by", "repeated", "already_reconnected", "flapping"),
     [
-        (lost_by, repeated, False)
+        (lost_by, repeated, False, False)
         for lost_by in ["transport_error", 502, 503, 504]
         for repeated in [False, True]
     ]
-    + [pytest.param(502, True, True, id="exhausted-budget-already-reconnected")],
+    + [
+        pytest.param(502, True, True, False, id="exhausted-budget-already-reconnected"),
+        pytest.param(502, True, True, True, id="exhausted-budget-flapping-tunnel"),
+    ],
 )
 async def test_call_tool_reattach_shares_120_second_budget(
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
     lost_by: str | int,
     repeated: bool,
     already_reconnected: bool,
+    flapping: bool,
 ) -> None:
     clock, _ = _virtual_clock(monkeypatch)
     waits: list[float] = []
@@ -1076,7 +1081,7 @@ async def test_call_tool_reattach_shares_120_second_budget(
     async def reconnect(after_generation: int, *, timeout_seconds: float) -> int:
         assert registry._operation_leases
         waits.append(timeout_seconds)
-        if already_reconnected and len(waits) == 2:
+        if already_reconnected and len(waits) >= 2:
             return await original_reconnect(after_generation, timeout_seconds=timeout_seconds)
         if repeated and len(waits) == 1:
             clock["now"] += 80
@@ -1087,6 +1092,7 @@ async def test_call_tool_reattach_shares_120_second_budget(
 
     monkeypatch.setattr(pending_approvals, "wait_for_server_reconnect", reconnect)
     calls: list[dict[str, Any]] = []
+    post_deadline_calls: list[dict[str, Any]] = []
 
     async def work() -> McpExecutionResult:
         nonlocal executions
@@ -1107,10 +1113,13 @@ async def test_call_tool_reattach_shares_120_second_budget(
                 params={"name": "github__deploy", "arguments": {}},
                 run=work,
             )
-            if len(calls) == 2:
+            if len(calls) == 2 or (flapping and len(calls) > 2):
                 clock["now"] = 120.0
                 pending_approvals.notify_server_reconnect()
-            if len(calls) == 3:
+            if clock["now"] >= 120.0:
+                post_deadline_calls.append(body)
+                assert len(post_deadline_calls) <= 2, "Reattachment exceeded the POST bound"
+            if len(calls) == 3 and not flapping:
                 return httpx.Response(executed.status_code, json=executed.content)
         if lost_by == "transport_error":
             raise httpx.ReadError("response lost", request=request)
@@ -1123,15 +1132,26 @@ async def test_call_tool_reattach_shares_120_second_budget(
             base_url="http://ap-server",
         ) as client:
             manager = ProxyMcpManager("conv_test", client, execution_registry=registry)
-            if already_reconnected:
+            if already_reconnected and not flapping:
                 assert await manager.call_tool(None, "github__deploy", {}) == "original result"
-                assert executions == 1
             else:
                 with pytest.raises(RuntimeError, match=r"no replacement.*120s"):
                     await manager.call_tool(None, "github__deploy", {})
         assert waits == (
             [120.0, 0.0] if already_reconnected else [120.0, 40.0] if repeated else [120.0]
         )
+        if already_reconnected:
+            assert executions == 1
+            assert len(post_deadline_calls) == 2
+        if flapping:
+            [failure] = [
+                record
+                for record in caplog.records
+                if getattr(record, "event_name", None) == "mcp_proxy_call_failed"
+            ]
+            assert failure.attributes["failure_phase"] == "server_reattach"
+            assert failure.attributes["exception_type"] == "TimeoutError"
+            assert failure.attributes["http_status"] == 502
         assert clock["now"] == 120.0
         assert len(calls) == (3 if already_reconnected else 2 if repeated else 1)
         assert all(call["params"] == calls[0]["params"] for call in calls)
