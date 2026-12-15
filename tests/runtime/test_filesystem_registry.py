@@ -1003,14 +1003,18 @@ def test_git_list_changed_files_ignores_untracked_files_config(tmp_path: Path) -
         assert records == _EXPECTED_UNTRACKED_LAYOUT_RECORDS, value
 
 
-@pytest.mark.parametrize("expansion_cap", [1000, 1])
+@pytest.mark.parametrize(
+    ("expansion_cap", "character_budget", "named"),
+    [(1000, 16 * 1024, True), (1, 16 * 1024, False), (1000, 8, False)],
+    ids=["named", "past-the-count", "past-the-characters"],
+)
 def test_git_list_changed_files_expands_new_dirs_in_subdir_workspace(
-    tmp_path: Path, monkeypatch, expansion_cap: int
+    tmp_path: Path, monkeypatch, expansion_cap: int, character_budget: int, named: bool
 ) -> None:
     """A subdir workspace expands its new directories, by name or with one walk.
 
-    Past the cap the directories are not named on the command line; the
-    workspace is walked once instead, with the same records.
+    Past the count or the command-line length the directories are not named;
+    the workspace is walked once instead, with the same records.
     """
     workspace = tmp_path / "sub" / "ws"
     workspace.mkdir(parents=True)
@@ -1037,6 +1041,11 @@ def test_git_list_changed_files_expands_new_dirs_in_subdir_workspace(
     monkeypatch.setattr(
         "omnigent.runtime.filesystem_registry._MAXIMUM_EXPANDED_DIRECTORIES", expansion_cap
     )
+    monkeypatch.setattr(
+        "omnigent.runtime.filesystem_registry._MAXIMUM_EXPANDED_PATHSPEC_CHARACTERS",
+        character_budget,
+        raising=False,
+    )
     calls = _record_git_status_calls(monkeypatch)
 
     reg = GitFilesystemRegistry(watch_path=workspace, git_root=tmp_path)
@@ -1045,10 +1054,12 @@ def test_git_list_changed_files_expands_new_dirs_in_subdir_workspace(
     assert records == _EXPECTED_UNTRACKED_LAYOUT_RECORDS
     assert len(calls) == 2, calls
     assert all(any(arg.startswith(":(literal)sub/ws") for arg in argv) for argv in calls), calls
-    if expansion_cap == 1:
+    if named:
+        assert ":(literal)sub/ws/new dir/" in calls[1], calls[1]
+    else:
         fallback = calls[1][calls[1].index("--untracked-files=all") + 1 :]
         assert fallback[0] == ":(literal)sub/ws", calls[1]
-        # The walk still skips the workspace's own root skip dirs, as before.
+        # The fallback walk still excludes the workspace's root skip dirs.
         assert ":(exclude)sub/ws/node_modules" in fallback, calls[1]
         assert ":(exclude)node_modules" not in fallback, calls[1]
 
@@ -1117,6 +1128,7 @@ def test_git_list_changed_files_expanding_an_untracked_workspace_skips_its_skip_
     records = {r["path"]: r["status"] for r in reg.list_changed_files("any-conv", limit=100)}
 
     assert records == {"a.txt": "created"}
+    assert len(calls) == 2, calls
     assert ":(exclude)newproj/node_modules" in calls[1], calls[1]
 
 

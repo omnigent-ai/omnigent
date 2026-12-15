@@ -53,6 +53,8 @@ _logger = logging.getLogger(__name__)
 _DEFAULT_GIT_TIMEOUT_SECONDS = 30.0
 # New directories expanded by name in one ``git status``; beyond this, one walk.
 _MAXIMUM_EXPANDED_DIRECTORIES = 1000
+# Their pathspecs' total length, well under Windows' 32,767-character command line.
+_MAXIMUM_EXPANDED_PATHSPEC_CHARACTERS = 16 * 1024
 
 GitCommandRunner = Callable[[list[str], Path, float], subprocess.CompletedProcess[bytes]]
 
@@ -1398,11 +1400,9 @@ class GitFilesystemRegistry(FilesystemRegistry):
             ``git status`` reported as ``??``.
         :raises GitStatusUnavailable: When ``git status`` cannot answer.
         """
-        # git serves untracked files from its untracked cache only for a whole-tree
-        # status in the mode the cache was built with, which is ~3x faster than a
-        # walk on a big repo. New directories, which that mode collapses to one
-        # ``?? dir/`` line, are then expanded with a walk of just those trees.
-        # The explicit mode also overrides ``status.showUntrackedFiles=no``.
+        # A whole-tree status in normal mode can use git's untracked cache (~3x faster on
+        # big repos) and overrides status.showUntrackedFiles=no; ``?? dir/`` lines are
+        # then expanded by :meth:`_expand_untracked_directories`.
         argv = ["git", "status", "--porcelain", "--untracked-files=normal"]
         # A workspace below the root keeps its scoped walk, cheaper than the whole repo.
         argv.extend(self._workspace_pathspecs())
@@ -1605,14 +1605,18 @@ class GitFilesystemRegistry(FilesystemRegistry):
         if not directories:
             return kept
         argv = ["git", "status", "--porcelain", "--untracked-files=all"]
-        # Past the cap, or for a name decoding lost, the names can't be passed back to git.
-        if len(directories) > _MAXIMUM_EXPANDED_DIRECTORIES or any(
-            "\ufffd" in directory for directory in directories
+        pathspecs = [f":(literal){directory}" for directory in directories]
+        # Past the count or command-line length, or for a name decoding lost, walk instead.
+        if (
+            len(directories) > _MAXIMUM_EXPANDED_DIRECTORIES
+            or sum(len(pathspec) + 1 for pathspec in pathspecs)
+            > _MAXIMUM_EXPANDED_PATHSPEC_CHARACTERS
+            or any("\ufffd" in directory for directory in directories)
         ):
             argv += self._workspace_pathspecs() + self._skip_dir_pathspecs()
             return self._status_lines(argv, "list_changed_files")
         argv.append("--")
-        argv.extend(f":(literal){directory}" for directory in directories)
+        argv.extend(pathspecs)
         # Keeps skip dirs unread when the workspace itself is the new directory.
         argv.extend(self._skip_dir_pathspecs())
         return kept + self._status_lines(argv, "list_changed_files")
