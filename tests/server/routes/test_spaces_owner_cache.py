@@ -85,6 +85,8 @@ class _Ownership(SpaceOwnership):
         self.attested = attested
         self.asked: list[str] = []
         self.fence_checks = 0
+        # Run once, at the next attestation check: a test's event at that moment of a decision.
+        self.at_next_fence_check: Callable[[], None] | None = None
 
     def owns(self, space_id: str) -> bool | None:
         self.asked.append(space_id)
@@ -95,6 +97,9 @@ class _Ownership(SpaceOwnership):
 
     def writers_fenced(self) -> bool:
         self.fence_checks += 1
+        if self.at_next_fence_check is not None:
+            event, self.at_next_fence_check = self.at_next_fence_check, None
+            event()
         return self.attested
 
 
@@ -1920,20 +1925,11 @@ async def test_a_write_admitted_as_owner_is_refused_after_ownership_becomes_unkn
 
         off = resolve_feature_flags({"OMNIGENT_FEATURES": "spaces"})
         if flag_off == "during-admission":
-            from omnigent.server.feature_flags import Feature, FeatureFlags
-
-            on = former_app.state.feature_flags
-            real_enabled = FeatureFlags.enabled
-
-            def read_then_turned_off(self: FeatureFlags, feature: Feature) -> bool:
-                # The real flags answer; right after the admission's reading of the owner
-                # cache, the app's flags are replaced, as a live flag change replaces them.
-                answer = real_enabled(self, feature)
-                if self is on and feature is Feature.SPACE_OWNER_CACHE:
-                    former_app.state.feature_flags = off
-                return answer
-
-            monkeypatch.setattr(FeatureFlags, "enabled", read_then_turned_off)
+            # The admission reads the flag, then asks the provider for its attestation: the flag
+            # is turned off at that moment, after the reading, as a live flag change lands.
+            former_owner.at_next_fence_check = lambda: setattr(
+                former_app.state, "feature_flags", off
+            )
         write = asyncio.create_task(
             former.post(
                 base,

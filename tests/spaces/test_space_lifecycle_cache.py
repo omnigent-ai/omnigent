@@ -14,7 +14,7 @@ from omnigent.spaces.service import SpaceService, SpaceViewer
 from omnigent.stores.space_store import NotFound
 from omnigent.stores.space_store.cache import SpaceCache
 from omnigent.stores.space_store.deadline import WriteDeadlineExceeded, write_fence
-from tests.spaces.conftest import Fixture, person
+from tests.spaces.conftest import READ, Fixture, person
 from tests.spaces.test_space_templates import revision
 
 
@@ -129,8 +129,9 @@ def test_a_creation_whose_write_passes_its_deadline_leaves_no_space(
 ) -> None:
     # The deadline passes while the third staged file of the creation is written (for a copy: the
     # owner's head, the copy's metadata, then its settings), after the space exists. A cached
-    # reader warms that space meanwhile. The cleanup, through its rollback path, must leave no
-    # space behind, and the reader must not answer for it.
+    # reader warms that space meanwhile, and the owner grants another person access to it. The
+    # cleanup, through its rollback path, must leave no space and no grant behind, and the reader
+    # must not answer for it.
     cache = SpaceCache()
     service = SpaceService(spaces.store, spaces.access, SpaceViewer(person(1)), cache=cache)
     reader = SpaceService(spaces.store, spaces.access, SpaceViewer(person(1)), cache=cache)
@@ -147,6 +148,7 @@ def test_a_creation_whose_write_passes_its_deadline_leaves_no_space(
             if item["name"] == name:
                 warmed.append(item["id"])
                 reader.get(item["id"])
+                spaces.access.share(item, 2, READ)  # a grant that completes meanwhile
 
     _late_on_the_third_staged_file(monkeypatch, warm_the_space)
 
@@ -162,3 +164,4 @@ def test_a_creation_whose_write_passes_its_deadline_leaves_no_space(
     assert len(warmed) == 1
     with pytest.raises(NotFound):
         reader.get(warmed[0])
+    assert [key for key in spaces.access.grants if key[1] == warmed[0]] == []

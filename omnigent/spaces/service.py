@@ -1221,13 +1221,9 @@ class SpaceService:
                         self.viewer.user_id,
                     )
         except BaseException:
-            # Not left behind without what the caller asked for, nor its folder. Deletions only,
-            # so they finish even when the write deadline has passed.
-            with unfenced():
-                with contextlib.suppress(Exception):
-                    self._delete_store(space.id)
-                with contextlib.suppress(Exception):
-                    self._forget_own(space.id)
+            # Not left behind without what the caller asked for, nor its folder, nor a grant made
+            # on it while it was discoverable. Deletions only, so they finish past the deadline.
+            self._discard_new_space(space)
             raise
         finally:
             self._made(space.id)

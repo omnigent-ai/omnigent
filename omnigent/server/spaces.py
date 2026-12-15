@@ -754,6 +754,16 @@ def create_spaces_router(
             return _OwnerDecision(drop=drop, routing_key=_routing_key(space_id))
         return _OwnerDecision(drop=drop, unknown=owns is None)
 
+    def _rewarming_decision(space_id: str) -> _OwnerDecision:
+        """Serve uncached, drop everything cached, and let cached serving start only once the
+        warm-up that has restarted is over."""
+        return replace(
+            _uncached_decision(space_id),
+            drop=lambda _space_id: owner_cache.drop_all(),
+            watched=owner_cache,
+            warming=True,
+        )
+
     def _decide(enabled: bool, space_id: str | None) -> _OwnerDecision:
         """How a space request meets the owner cache.
 
@@ -778,12 +788,7 @@ def create_spaces_router(
             drain_until[0] = None
             drain_completing[0] = False
             flag_on_since[0] = clock()
-            return replace(
-                _uncached_decision(space_id),
-                drop=lambda _space_id: owner_cache.drop_all(),
-                watched=owner_cache,
-                warming=True,
-            )
+            return _rewarming_decision(space_id)
         if not enabled:
             if drain_until[0] is not None and clock() < drain_until[0]:
                 # Draining: owner routing and write refusals stay on, nothing is served or filled.
@@ -800,12 +805,7 @@ def create_spaces_router(
             # Unfenced writers may have run while attestation was missing, and the epoch need not
             # change: nothing cached before it returned is served, whatever the warm-up's length.
             attestation_returned[0] = False
-            return replace(
-                _uncached_decision(space_id),
-                drop=lambda _space_id: owner_cache.drop_all(),
-                watched=owner_cache,
-                warming=True,
-            )
+            return _rewarming_decision(space_id)
         if current != owner_cache.epoch_value:
             if current == 0:
                 flag_on_since[0] = None
