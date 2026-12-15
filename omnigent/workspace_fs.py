@@ -751,7 +751,10 @@ class WorkspaceReader:
             )
 
         is_deleted = record.get("status") == "deleted"
-        before: str | None = self._registry.get_baseline(relative_path)
+        try:
+            before: str | None = self._registry.get_baseline(relative_path)
+        except GitStatusUnavailable as exc:
+            raise WorkspaceReaderError(500, "git_status_failed", exc.reason) from exc
         after: str | None = None
         if not is_deleted:
             resolved = self._resolve(relative_path)

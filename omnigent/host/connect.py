@@ -941,6 +941,8 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         # linux_bwrap's relative-grant kill switch; the runner that resolves the
         # sandbox policy must see a host-set value.
         "OMNIGENT_BWRAP_SINGLE_GRANT_RESOLUTION_ENABLED",
+        # The workspace git reads' no-fetch opt-out, read by spawned runners.
+        "OMNIGENT_GIT_READS_ALLOW_FETCH",
         # Executable selection must survive CLI -> daemon -> runner. The
         # passthrough list is only applied at the second boundary.
         "OMNIGENT_CLAUDE_PATH",

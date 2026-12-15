@@ -516,6 +516,23 @@ def test_diff_returns_before_and_after_for_modified_file(tmp_path: Path) -> None
     assert result["after"] == "modified\n"
 
 
+def test_diff_reports_unavailable_baseline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _git_repo(tmp_path)
+    (tmp_path / "committed.txt").write_text("modified\n")
+    reader = WorkspaceReader(tmp_path)
+
+    def unavailable(path: str) -> str | None:
+        raise workspace_fs.GitStatusUnavailable("baseline unavailable")
+
+    monkeypatch.setattr(reader._registry, "get_baseline", unavailable)
+    with pytest.raises(WorkspaceReaderError) as excinfo:
+        reader.diff("conv_x", "committed.txt")
+    assert excinfo.value.status == 500
+    assert excinfo.value.code == "git_status_failed"
+
+
 def test_diff_unchanged_file_raises_not_found(tmp_path: Path) -> None:
     """A file with no working-tree change is not in the registry → 404.
 

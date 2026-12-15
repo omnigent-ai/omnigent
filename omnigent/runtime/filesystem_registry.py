@@ -94,6 +94,41 @@ def _anchored_git_env() -> dict[str, str]:
     }
 
 
+# Disable fetches for background reads, including on Git versions that ignore
+# GIT_NO_LAZY_FETCH.
+_NO_FETCH_GIT_ENV = {"GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""}
+
+# Operators can set this to "1" to let these reads fetch again (e.g. diffs in a blobless clone).
+_ALLOW_FETCH_ENV_VAR = "OMNIGENT_GIT_READS_ALLOW_FETCH"
+
+
+# Git's messages (under LC_ALL=C) for a read that needs an object a partial clone doesn't hold
+# locally, which these reads may not fetch.
+_MISSING_OBJECT_MARKERS = (
+    b"lazy fetching disabled",
+    b"from promisor remote",
+    b"fatal: bad object ",
+)
+
+
+def _is_missing_object_error(stderr: bytes) -> bool:
+    """Return whether a failed git read's *stderr* says a needed object isn't available locally."""
+    return any(marker in stderr for marker in _MISSING_OBJECT_MARKERS)
+
+
+def _no_fetch_git_env() -> dict[str, str]:
+    """Return the variables that stop a background git read from fetching.
+
+    Read on each call. A host passes :data:`_ALLOW_FETCH_ENV_VAR` to the runners it spawns
+    afterwards; a running runner keeps the environment it started with.
+
+    :returns: :data:`_NO_FETCH_GIT_ENV`, or ``{}`` when the operator allowed fetches.
+    """
+    if os.environ.get(_ALLOW_FETCH_ENV_VAR) == "1":
+        return {}
+    return dict(_NO_FETCH_GIT_ENV)
+
+
 def _git_timeout_seconds() -> float:
     """Return the git-subprocess timeout, honoring the env override.
 
@@ -1355,8 +1390,8 @@ class GitFilesystemRegistry(FilesystemRegistry):
         repository nested under the workspace (``sub/.git``, which a sandboxed
         agent can create) is then never discovered, so its config cannot name
         commands for this unsandboxed process to run. The fsmonitor hook is
-        disabled and repository-redirecting ``GIT_*`` variables are dropped
-        for the same reason.
+        disabled, repository-redirecting ``GIT_*`` variables are dropped, and
+        nothing is fetched (:func:`_no_fetch_git_env`) for the same reason.
 
         :param subdir: Directory relative to the workspace root, e.g.
             ``"src/app"``; ``""`` for the whole workspace.
@@ -1378,7 +1413,7 @@ class GitFilesystemRegistry(FilesystemRegistry):
                 argv,
                 capture_output=True,
                 timeout=_git_timeout_seconds(),
-                env=_anchored_git_env(),
+                env={**_anchored_git_env(), **_no_fetch_git_env()},
             )
         except (subprocess.TimeoutExpired, OSError) as exc:
             _logger.warning("GitFilesystemRegistry.list_tracked_files: %r failed: %s", argv, exc)
@@ -1529,6 +1564,9 @@ class GitFilesystemRegistry(FilesystemRegistry):
                 f"fatal: path '{git_path}' exists on disk, but not in 'HEAD'\n".encode(),
                 b"fatal: invalid object name 'HEAD'.\n",
             )
+            if _is_missing_object_error(result.stderr):
+                # Reporting the file as new would show its whole content as added.
+                raise GitStatusUnavailable("the HEAD baseline is not available locally")
             if self._run_git_command is not None and result.stderr not in missing:
                 raise GitStatusUnavailable("git show could not read the HEAD baseline")
         except GitStatusUnavailable:
@@ -1545,6 +1583,20 @@ class GitFilesystemRegistry(FilesystemRegistry):
 
     # ── Internals ─────────────────────────────────────────────────
 
+    def _run_git_status(self, argv: list[str]) -> subprocess.CompletedProcess[bytes]:
+        """Run a ``git status`` *argv*, without rename detection if it needs a missing object.
+
+        Rename detection reads the HEAD blob of a changed file; when a partial clone doesn't hold
+        it, the retry lists the rename as a delete and an add instead of failing every change.
+
+        :param argv: ``["git", "status", ...]``.
+        :returns: The completed process of the last run.
+        """
+        result = self._run_git(argv)
+        if result.returncode != 0 and _is_missing_object_error(result.stderr):
+            result = self._run_git([*argv[:2], "--no-renames", *argv[2:]])
+        return result
+
     def _run_git(self, argv: list[str]) -> subprocess.CompletedProcess[bytes]:
         if self._run_git_command is not None:
             return self._run_git_command(argv[1:], self._git_root, _git_timeout_seconds())
@@ -1552,7 +1604,12 @@ class GitFilesystemRegistry(FilesystemRegistry):
         # `git add`/`git commit` fails while a slow status is running.
         argv = [argv[0], *_LOCK_FREE_GIT_READ_OPTIONS, *argv[1:]]
         return subprocess.run(
-            argv, cwd=str(self._git_root), capture_output=True, timeout=_git_timeout_seconds()
+            argv,
+            cwd=str(self._git_root),
+            capture_output=True,
+            timeout=_git_timeout_seconds(),
+            # The C locale keeps the stderr _is_missing_object_error matches in English.
+            env={**os.environ, "LC_ALL": "C", **_no_fetch_git_env()},
         )
 
     def _in_root_skip_dir(self, git_path: str) -> bool:
@@ -1594,7 +1651,7 @@ class GitFilesystemRegistry(FilesystemRegistry):
         """
         started = time.monotonic()
         try:
-            result = self._run_git(argv)
+            result = self._run_git_status(argv)
         except subprocess.TimeoutExpired as exc:
             elapsed = time.monotonic() - started
             _logger.warning(

@@ -17,13 +17,14 @@ import os
 import shutil
 import subprocess
 import threading
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
+from omnigent.runtime import filesystem_registry
 from omnigent.runtime.filesystem_registry import (
     _CURSOR_PLUMBING_PATHS,
     AgentEditFilesystemRegistry,
@@ -2928,3 +2929,171 @@ def test_git_list_tracked_files_never_runs_a_nested_repositorys_hooks(tmp_path: 
     assert reg.list_tracked_files("sub") == ["a.txt"]
     assert reg.list_tracked_files() == ["sub/a.txt", "top.txt"]
     assert not marker.exists(), "git discovered the nested repository and ran its hook"
+
+
+def _git(repo: Path, *args: str) -> None:
+    subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
+
+
+@pytest.fixture
+def partial_clone_missing_tree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Path, Path]:
+    """A sparse checkout with a missing tree object and a configured remote."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.delenv("OMNIGENT_GIT_READS_ALLOW_FETCH", raising=False)
+    marker = tmp_path / "upload-pack-ran"
+    upload_pack = tmp_path / "upload-pack.sh"
+    upload_pack.write_text(f"#!/bin/sh\necho ran > '{marker}'\nexit 1\n")
+    upload_pack.chmod(0o755)
+
+    repo = tmp_path / "workspace"
+    for directory in ("hidden", "kept"):
+        (repo / directory).mkdir(parents=True)
+        (repo / directory / "file.txt").write_text(f"{directory}\n")
+    _git(repo.parent, "init", "-q", str(repo))
+    _git(repo, "add", ".")
+    _git(repo, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "init")
+    _git(repo, "sparse-checkout", "init", "--cone", "--sparse-index")
+    _git(repo, "sparse-checkout", "set", "kept")
+    tree = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD:hidden"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    (repo / ".git" / "objects" / tree[:2] / tree[2:]).unlink()
+    _git(repo, "config", "core.repositoryformatversion", "1")
+    _git(repo, "config", "extensions.partialClone", "origin")
+    _git(repo, "config", "remote.origin.url", str(tmp_path / "nowhere"))
+    _git(repo, "config", "remote.origin.promisor", "true")
+    _git(repo, "config", "remote.origin.uploadpack", str(upload_pack))
+    return repo, marker
+
+
+def test_list_tracked_files_disables_fetch(
+    partial_clone_missing_tree: tuple[Path, Path],
+) -> None:
+    repo, marker = partial_clone_missing_tree
+
+    GitFilesystemRegistry(repo, repo).list_tracked_files()
+
+    assert not marker.exists()
+
+
+def test_change_reads_disable_fetch(partial_clone_missing_tree: tuple[Path, Path]) -> None:
+    repo, marker = partial_clone_missing_tree
+
+    # Without the missing tree, status cannot finish; the read fails instead of fetching it.
+    with suppress(GitStatusUnavailable):
+        GitFilesystemRegistry(repo, repo).list_changed_files("conversation", limit=50)
+
+    assert not marker.exists()
+
+
+def test_operator_switch_lets_reads_fetch_again(
+    partial_clone_missing_tree: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The opt-out allows the configured remote to run."""
+    repo, marker = partial_clone_missing_tree
+    monkeypatch.setenv("OMNIGENT_GIT_READS_ALLOW_FETCH", "1")
+
+    GitFilesystemRegistry(repo, repo).list_tracked_files()
+
+    assert marker.exists(), os.listdir(marker.parent)
+
+
+def test_the_transport_restriction_alone_stops_the_fetch(
+    partial_clone_missing_tree: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Git before 2.44 ignores GIT_NO_LAZY_FETCH; the empty GIT_ALLOW_PROTOCOL must still hold."""
+    repo, marker = partial_clone_missing_tree
+    monkeypatch.setattr(filesystem_registry, "_NO_FETCH_GIT_ENV", {"GIT_ALLOW_PROTOCOL": ""})
+    registry = GitFilesystemRegistry(repo, repo)
+
+    assert registry.list_tracked_files() is not None
+    with suppress(GitStatusUnavailable):
+        registry.list_changed_files("conversation", limit=50)
+
+    assert not marker.exists()
+
+
+def test_the_no_fetch_opt_out_reaches_spawned_runners() -> None:
+    """The host filters a runner's env through an allowlist; the opt-out must pass it."""
+    from omnigent.host.connect import _build_runner_env
+
+    env = _build_runner_env(
+        {"OMNIGENT_GIT_READS_ALLOW_FETCH": "1"},
+        server_url="https://example.com",
+        runner_id="runner_git_reads",
+        binding_token="binding-token",
+        workspace="/tmp/workspace",
+        parent_pid=123,
+    )
+
+    assert env["OMNIGENT_GIT_READS_ALLOW_FETCH"] == "1"
+
+
+@pytest.fixture
+def blobless_clone(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A blobless partial clone whose HEAD blobs were never fetched.
+
+    :returns: The clone's root, with HEAD in the index and no blob objects.
+    """
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.delenv("OMNIGENT_GIT_READS_ALLOW_FETCH", raising=False)
+    server = tmp_path / "server"
+    server.mkdir()
+    (server / "a.txt").write_text("".join(f"{n}\n" for n in range(50)))
+    _git(server.parent, "init", "-q", str(server))
+    _git(server, "config", "uploadpack.allowFilter", "true")
+    _git(server, "add", ".")
+    _git(server, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "init")
+    repo = tmp_path / "workspace"
+    _git(
+        tmp_path,
+        "clone",
+        "-q",
+        "--no-local",
+        "--filter=blob:none",
+        "--no-checkout",
+        f"file://{server}",
+        str(repo),
+    )
+    subprocess.run(
+        ["git", "-C", str(repo), "read-tree", "HEAD"],
+        check=True,
+        capture_output=True,
+        env={**os.environ, "GIT_NO_LAZY_FETCH": "1"},
+    )
+    return repo
+
+
+def test_a_missing_baseline_is_an_error_not_a_new_file(blobless_clone: Path) -> None:
+    (blobless_clone / "a.txt").write_text("changed\n")
+
+    with pytest.raises(GitStatusUnavailable, match="not available locally"):
+        GitFilesystemRegistry(blobless_clone, blobless_clone).get_baseline("a.txt")
+
+
+def test_a_rename_with_a_missing_blob_still_lists_the_changes(blobless_clone: Path) -> None:
+    # Rename detection would need a.txt's missing HEAD blob to compare it with the edited copy.
+    (blobless_clone / "c.txt").write_text("".join(f"{n}\n" for n in range(49)) + "x\n")
+    subprocess.run(
+        ["git", "-C", str(blobless_clone), "rm", "-q", "--cached", "a.txt"],
+        check=True,
+        capture_output=True,
+        env={**os.environ, "GIT_NO_LAZY_FETCH": "1"},
+    )
+    _git(blobless_clone, "add", "c.txt")
+
+    changes = GitFilesystemRegistry(blobless_clone, blobless_clone).list_changed_files(
+        "conversation", limit=50
+    )
+
+    assert {(change["path"], change["status"]) for change in changes} >= {
+        ("a.txt", "deleted"),
+        ("c.txt", "created"),
+    }
