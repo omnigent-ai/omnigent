@@ -166,7 +166,72 @@ function snapshotPayload(snapshot: string): { payload: unknown; cutFields?: stri
   }
 }
 
+// The router digest from `ticket_batch_turn`: one notice and fence, then each ticket's senders and
+// one line per event. Its lines read back as the events the cards show.
+const DIGEST_SOURCE = "Ticket activity from the people and sessions below";
+const DIGEST_FENCE = new RegExp(
+  `^${escapeRegExp(HEADING)}\\[${escapeRegExp(DIGEST_SOURCE)}\\. ${escapeRegExp(UNTRUSTED)}\\]\\n<<<TICKET_EVENT\\n(?<body>[\\s\\S]*)\\nTICKET_EVENT>>>$`,
+);
+const DIGEST_TICKET_LINE = /^Ticket `([0-9a-f]{32})`$/;
+const DIGEST_TEXT_LINE = /^- (?<kind>comment|ask|execution) \((?<audience>[^)\n]*)\): (?<text>.*)$/;
+
+// One event line: a quoted comment, or a list of what changed, or a bare kind such as `created`.
+function digestEvent(line: string): Pick<TicketUpdateEvent, "kind" | "payload"> | null {
+  const quoted = DIGEST_TEXT_LINE.exec(line)?.groups;
+  if (quoted) {
+    const { kind, audience, text } = quoted;
+    return kind === "ask"
+      ? { kind: "comment", payload: { ask: true, audience, text } }
+      : { kind: kind!, payload: { audience, text } };
+  }
+  if (!line.startsWith("- ")) return null;
+  const parts = line.slice(2).split("; ");
+  if (parts[0] === "created") return { kind: "created", payload: {} };
+  if (parts.length === 1 && /^[a-z]+$/.test(parts[0]!)) return { kind: parts[0]!, payload: {} };
+  const changes: Record<string, unknown> = {};
+  const payload: Record<string, unknown> = { changes };
+  for (const part of parts) {
+    const move = /^stage: (.*) → (.*)$/.exec(part);
+    const stage = /^stage: (.*)$/.exec(part);
+    const field = /^(labels|title): (.*)$/.exec(part);
+    const changed = /^(.*) changed$/.exec(part);
+    if (move) {
+      payload.previous_stage = { name: move[1] };
+      payload.stage = { name: move[2] };
+    } else if (stage) {
+      payload.stage = { name: stage[1] };
+    } else if (field) {
+      changes[field[1]!] = field[2];
+    } else if (changed) {
+      for (const key of changed[1]!.split(", ")) changes[key.replaceAll(" ", "_")] = true;
+    }
+  }
+  return { kind: "updated", payload };
+}
+
+function parseDigest(text: string): TicketUpdateMessage | null {
+  const body = DIGEST_FENCE.exec(text)?.groups?.body;
+  if (body === undefined) return null;
+  const events: TicketUpdateEvent[] = [];
+  let ticketId: string | undefined;
+  for (const line of body.split("\n")) {
+    const ticket = DIGEST_TICKET_LINE.exec(line)?.[1];
+    if (ticket) {
+      ticketId = ticket;
+    } else if (line.startsWith("From ")) {
+      if (!ticketId) return null;
+    } else {
+      const event = digestEvent(line);
+      if (!event || !ticketId) return null;
+      events.push({ ticketId, ...event });
+    }
+  }
+  if (events.length === 0) return null;
+  return { events, ticketIds: [...new Set(events.map((event) => event.ticketId))] };
+}
+
 export function parseTicketUpdateMessage(text: string): TicketUpdateMessage | null {
+  if (text.startsWith(`${HEADING}[${DIGEST_SOURCE}.`)) return parseDigest(text);
   if (!text.startsWith(HEADING)) return parseCommentTurn(text) ?? parseReviewTurn(text);
   let remaining = text.slice(HEADING.length);
   const events: TicketUpdateEvent[] = [];

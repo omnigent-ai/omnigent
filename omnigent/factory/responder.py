@@ -183,7 +183,7 @@ def _digest_body(events: list[TicketEvent], names: Mapping[str, str], limit: int
     return "\n".join(blocks)
 
 
-# The chat cards in web/src/lib/ticketUpdateMessage.ts still parse the older JSON digest.
+# web/src/lib/ticketUpdateMessage.ts reads this digest into chat cards; change both together.
 def ticket_batch_turn(events: list[TicketEvent], names: Mapping[str, str] | None = None) -> str:
     """One digest of *events*: a single notice and fence, grouped by ticket then sender.
 
