@@ -214,6 +214,159 @@ async def test_wait_out_rate_limits_waits_a_long_hint_in_full(
     assert response.status_code == 200
 
 
+def _flaky_client(
+    monkeypatch: pytest.MonkeyPatch, outcomes: list[int | type[httpx.TransportError]], *, on: bool
+) -> tuple[httpx.AsyncClient, list[float], list[str]]:
+    """A client whose requests get *outcomes* in turn, on a clock the helper's waits advance.
+
+    :returns: The client, the waits, and each request's method.
+    """
+    monkeypatch.setattr(http_retry.random, "random", lambda: 0.0)
+    if on:
+        monkeypatch.setenv("OMNIGENT_FEATURES", "transient_error_retries")
+    else:
+        monkeypatch.delenv("OMNIGENT_FEATURES", raising=False)
+    now = [0.0]
+    sleeps: list[float] = []
+    methods: list[str] = []
+
+    async def _sleep(delay: float) -> None:
+        sleeps.append(delay)
+        now[0] += delay
+
+    monkeypatch.setattr(http_retry, "_clock", lambda: now[0])
+    monkeypatch.setattr(http_retry, "_sleep", _sleep)
+    pending = iter(outcomes)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        methods.append(request.method)
+        outcome = next(pending)
+        if isinstance(outcome, int):
+            return httpx.Response(outcome)
+        raise outcome("failed", request=request)
+
+    client = httpx.AsyncClient(
+        base_url="http://omnigent.test", transport=httpx.MockTransport(handler)
+    )
+    return client, sleeps, methods
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure",
+    [502, 503, 504, httpx.ReadError, httpx.RemoteProtocolError, httpx.ReadTimeout],
+)
+async def test_wait_out_rate_limits_rides_out_a_transient_read_failure(
+    monkeypatch: pytest.MonkeyPatch, failure: int | type[httpx.TransportError]
+) -> None:
+    """With the feature on, a read sends again after a gateway error or reset, as after a 429."""
+    client, sleeps, methods = _flaky_client(monkeypatch, [failure, 429, failure, 200], on=True)
+    async with client:
+        response = await http_retry.wait_out_rate_limits(lambda: client.get("/v1/x"))
+
+    assert response.status_code == 200
+    assert (methods, sleeps) == (["GET"] * 4, [0.5, 1.0, 2.0])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [502, httpx.ReadError])
+async def test_wait_out_rate_limits_never_resends_an_unkeyed_write(
+    monkeypatch: pytest.MonkeyPatch, failure: int | type[httpx.TransportError]
+) -> None:
+    """A POST whose outcome is unknown goes once, feature on or not; a 429 still goes again."""
+    client, sleeps, methods = _flaky_client(monkeypatch, [429, failure, 200], on=True)
+    async with client:
+        if isinstance(failure, int):
+            response = await http_retry.wait_out_rate_limits(lambda: client.post("/v1/x"))
+            assert response.status_code == failure
+        else:
+            with pytest.raises(failure):
+                await http_retry.wait_out_rate_limits(lambda: client.post("/v1/x"))
+
+    assert (methods, sleeps) == (["POST", "POST"], [0.5])
+
+
+@pytest.mark.asyncio
+async def test_wait_out_rate_limits_resends_any_write_after_a_connect_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Nothing was sent when the connection failed, so even a POST goes again."""
+    client, sleeps, methods = _flaky_client(monkeypatch, [httpx.ConnectError, 200], on=True)
+    async with client:
+        response = await http_retry.wait_out_rate_limits(lambda: client.post("/v1/x"))
+
+    assert (response.status_code, methods, sleeps) == (200, ["POST", "POST"], [0.5])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [502, httpx.ReadError, httpx.ConnectError])
+async def test_wait_out_rate_limits_without_the_feature_fails_at_once(
+    monkeypatch: pytest.MonkeyPatch, failure: int | type[httpx.TransportError]
+) -> None:
+    """With the feature off, only a 429 is waited out, as before."""
+    client, sleeps, methods = _flaky_client(monkeypatch, [failure, 200], on=False)
+    async with client:
+        if isinstance(failure, int):
+            response = await http_retry.wait_out_rate_limits(lambda: client.get("/v1/x"))
+            assert response.status_code == failure
+        else:
+            with pytest.raises(failure):
+                await http_retry.wait_out_rate_limits(lambda: client.get("/v1/x"))
+
+    assert (methods, sleeps) == (["GET"], [])
+
+
+@pytest.mark.asyncio
+async def test_wait_out_rate_limits_raises_the_last_failure_once_the_budget_is_spent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A reset that outlasts the budget raises, after a last send as the budget ends."""
+    client, sleeps, methods = _flaky_client(monkeypatch, [httpx.ReadError] * 9, on=True)
+    async with client:
+        with pytest.raises(httpx.ReadError):
+            await http_retry.wait_out_rate_limits(lambda: client.get("/v1/x"), budget_s=10.0)
+
+    assert (len(methods), sleeps) == (6, [0.5, 1.0, 2.0, 4.0, 2.5])
+
+
+@pytest.mark.asyncio
+async def test_wait_out_rate_limits_gives_up_on_a_failure_that_outlasts_the_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A read timeout longer than the whole budget isn't followed by another send."""
+    client, sleeps, methods = _flaky_client(monkeypatch, [httpx.ReadTimeout, 200], on=True)
+    clock = http_retry._clock
+
+    async def _send() -> httpx.Response:
+        try:
+            return await client.get("/v1/x")
+        finally:
+            monkeypatch.setattr(http_retry, "_clock", lambda: clock() + 20.0)
+
+    async with client:
+        with pytest.raises(httpx.ReadTimeout):
+            await http_retry.wait_out_rate_limits(_send, budget_s=5.0)
+
+    assert (methods, sleeps) == (["GET"], [])
+
+
+@pytest.mark.asyncio
+async def test_wait_out_rate_limits_does_not_resend_a_failure_without_its_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A response built without a request names no method, so it isn't sent again."""
+    monkeypatch.setenv("OMNIGENT_FEATURES", "transient_error_retries")
+    sends: list[int] = []
+
+    async def _send() -> httpx.Response:
+        sends.append(1)
+        return httpx.Response(502)
+
+    response = await http_retry.wait_out_rate_limits(_send)
+
+    assert (response.status_code, len(sends)) == (502, 1)
+
+
 def test_rate_limit_gate_backs_off_across_requests_until_a_success(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
