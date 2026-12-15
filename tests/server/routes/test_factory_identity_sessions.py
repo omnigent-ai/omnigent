@@ -59,7 +59,9 @@ from omnigent.server.auth import (
     UnifiedAuthProvider,
 )
 from omnigent.server.feature_flags import Feature, FeatureFlags, resolve_feature_flags
+from omnigent.server.runner_session_init import RunnerSessionInitializer
 from omnigent.server.schemas import ProjectSessionCreateRequest
+from omnigent.server.session_instructions import register_session_instructions_provider
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store import (
@@ -85,6 +87,7 @@ from tests._helpers.statements import is_write_statement, recorded_statements
 from tests.budgets import budget
 from tests.factory.test_session_ids import DECIMAL, OWNER, _project
 from tests.server.routes.test_factory_routes import AS_BOB, BOB, _from_agent, _share, _token_only
+from tests.server.test_runner_session_init import _Agents, _Client, _conversation, _Registry
 
 pytestmark = pytest.mark.asyncio
 
@@ -331,6 +334,12 @@ async def test_role_creation_off_path_matches_mains_statement_count(
 
 
 # Complete-init statements, the same as main's instructions-only init for each case.
+def _initialized_runner() -> _Client:
+    runner = _Client()
+    runner.release.set()
+    return runner
+
+
 LAUNCH_WINDOW_ROLE_BUDGET = 15
 LAUNCH_WINDOW_LEAD_BUDGET = 12
 
@@ -363,12 +372,18 @@ async def test_launch_window_statement_budget(
         if identity_by_source[label_source]
         else {}
     )
-    session = SimpleNamespace(id="launch-window-probe", project_id=project_id, labels=labels)
     factory = client._transport.app.state.factory
-    provider = FactoryInstructionsProvider(factory)
-    # The complete Factory init read: the instructions and the window come from one read.
-    with recorded_statements(db_uri) as statements:
-        provider.current_launch(session)
+    # The full session init: the instructions and the window come from the same reads.
+    conversation = replace(_conversation(), project_id=project_id, labels=labels)
+    initializer = RunnerSessionInitializer(  # type: ignore[arg-type]
+        _Registry(), server_version="test", agent_store=_Agents(conversation.agent_id)
+    )
+    unregister = register_session_instructions_provider(FactoryInstructionsProvider(factory))
+    try:
+        with recorded_statements(db_uri) as statements:
+            await initializer.initialize(conversation, _initialized_runner(), timeout=1)  # type: ignore[arg-type]
+    finally:
+        unregister()
     assert len(statements) == expected, statements
 
 

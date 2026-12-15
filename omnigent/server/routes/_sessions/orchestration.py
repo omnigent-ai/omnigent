@@ -471,7 +471,7 @@ from omnigent.server.schemas import (
     SessionUsageEvent,
 )
 from omnigent.server.session_hooks import notify_stored_turn_end
-from omnigent.server.session_instructions import with_session_instructions
+from omnigent.server.session_instructions import session_init_payload_with_window
 from omnigent.server.session_level_cap import (
     continuation_level_cap,
     has_level_cap,
@@ -7842,7 +7842,7 @@ async def _ensure_runner_session_initialized(
             resp = await runner_client.post(
                 "/v1/sessions",
                 json=await with_execution_source(
-                    await with_session_instructions(
+                    await session_init_payload_with_window(
                         build_runner_session_init_payload(
                             conv,
                             server_version=VERSION,

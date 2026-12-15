@@ -41,6 +41,7 @@ from omnigent.factory.role_guidance import (
 from omnigent.runner import session_instructions as runner_instructions
 from omnigent.runner.session_init_protocol import (
     SESSION_INIT_PAYLOAD_KEY,
+    build_runner_session_init_payload,
     parse_runner_session_init_envelope,
 )
 from omnigent.runtime.agent_cache import AgentCache
@@ -48,6 +49,9 @@ from omnigent.server import session_instructions
 from omnigent.server.app import create_app
 from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.fork_environment_instructions import ForkEnvironmentInstructionsProvider
+from omnigent.server.routes._sessions.orchestration import _ensure_runner_session_initialized
+from omnigent.server.runner_session_init import RunnerSessionInitializer
+from omnigent.server.session_instructions import session_init_payload_with_window
 from omnigent.spec.types import AgentSpec, ExecutorSpec
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
@@ -63,6 +67,7 @@ from tests._helpers.statements import recorded_statements
 from tests.db.test_envelope import _XorCipher
 from tests.server.test_factory_feature_gate import _AllowlistFlags
 from tests.server.test_factory_lifecycle import FACTORY_TABLES, _app
+from tests.server.test_runner_session_init import _Agents, _Client, _Registry
 from tests.server.test_session_instructions import _initializer, _recording_runner
 
 # The helper section that role and Lead guidance ends with at the default limit.
@@ -317,3 +322,65 @@ async def test_the_factory_provider_reads_the_spaces_gate_at_each_use(
         assert provider._spaces_on() is True
         app.state.spaces_available = lambda: False
         assert provider._spaces_on() is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["initializer", "fallback", "create"])
+@pytest.mark.parametrize("stored_window", [None, "250000"])
+async def test_every_role_launch_posts_the_window_it_resolves_now(
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    path: str,
+    stored_window: str | None,
+) -> None:
+    """A role whose override changed after its session started launches with the current window."""
+    conversation = _reviewer_session(db_uri)
+    identity_id = conversation.labels[PROJECT_IDENTITY_LABEL_KEY]
+    SqlAlchemyProjectIdentityStore(db_uri).update_identity(
+        conversation.project_id,
+        identity_id,
+        actor_user_id=None,
+        session_overrides={"auto_compact_window": 120_000},
+    )
+    labels = dict(conversation.labels)
+    if stored_window is not None:
+        labels[AUTO_COMPACT_WINDOW_LABEL_KEY] = stored_window
+    conversation = replace(conversation, labels=labels)
+    app = _app(db_uri, tmp_path, "factory")
+    client = _Client()
+    client.release.set()
+    initializer = RunnerSessionInitializer(  # type: ignore[arg-type]
+        _Registry(), server_version="test", agent_store=_Agents(conversation.agent_id)
+    )
+    async with app.router.lifespan_context(app):
+        if path == "initializer":
+            await initializer.initialize(conversation, client, timeout=1)  # type: ignore[arg-type]
+        elif path == "fallback":
+            await _ensure_runner_session_initialized(
+                conversation.id,
+                conversation,
+                client,
+                None,
+                initializer=None,  # type: ignore[arg-type]
+            )
+        else:
+            # The create route sends its own body, which is recorded before a later init.
+            body = await session_init_payload_with_window(
+                build_runner_session_init_payload(
+                    conversation, server_version="test", suppress_recovery_turn=True
+                ),
+                conversation,
+            )
+            send = asyncio.create_task(
+                initializer.record(
+                    conversation,  # type: ignore[arg-type]
+                    client,  # type: ignore[arg-type]
+                    client.post("/v1/sessions", json=body, timeout=10.0),
+                )
+            )
+            await asyncio.sleep(0)
+            await initializer.initialize(conversation, client, timeout=1)  # type: ignore[arg-type]
+            await send
+    [posted] = client.calls
+    assert posted["session_init"]["snapshot"]["labels"][AUTO_COMPACT_WINDOW_LABEL_KEY] == "120000"

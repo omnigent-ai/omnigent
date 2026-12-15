@@ -28,7 +28,10 @@ from typing import TYPE_CHECKING, Protocol, TypeVar
 
 from sqlalchemy.exc import DBAPIError, DisconnectionError
 
-from omnigent.runner.session_init_protocol import SESSION_INIT_PAYLOAD_KEY
+from omnigent.runner.session_init_protocol import (
+    SESSION_INIT_PAYLOAD_KEY,
+    with_launch_window,
+)
 from omnigent.util.http_retry import jittered_retry_delay
 
 if TYPE_CHECKING:
@@ -287,6 +290,24 @@ def _read_providers(
             )
             skills = None
     return "\n\n".join(texts) or None, failed, None if skills is None else frozenset(skills)
+
+
+async def session_init_payload_with_window(
+    payload: dict[str, object],
+    conversation: Conversation,
+    *,
+    store_slots: asyncio.Semaphore | None = None,
+) -> dict[str, object]:
+    """*payload* with the providers' text and the session's current launch window.
+
+    Every session-init body goes through this, so the window is resolved in the
+    providers' read rather than taken from the label stored at start.
+    """
+    launch = SessionInitLaunch()
+    body = await with_session_instructions(
+        payload, conversation, store_slots=store_slots, launch=launch
+    )
+    return with_launch_window(body, launch.auto_compact_window)
 
 
 async def with_session_instructions(

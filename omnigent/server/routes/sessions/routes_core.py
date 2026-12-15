@@ -315,7 +315,7 @@ from omnigent.server.schemas import (
     SupersessionReason,
     UpdateSessionRequest,
 )
-from omnigent.server.session_instructions import with_session_instructions
+from omnigent.server.session_instructions import session_init_payload_with_window
 from omnigent.server.session_journal import titled_for_workflow_run
 from omnigent.server.session_level_cap import continuation_level_cap, has_level_cap
 from omnigent.server.session_orchestration import (
@@ -2451,7 +2451,7 @@ def register_core_routes(
                             # now, so suppress the runner's recovery turn or they run
                             # twice.
                             init_body = await with_execution_source(
-                                await with_session_instructions(
+                                await session_init_payload_with_window(
                                     build_runner_session_init_payload(
                                         conv,
                                         server_version=VERSION,
@@ -5379,7 +5379,7 @@ def register_core_routes(
                         runner_init_resp = await _runner_client.post(
                             "/v1/sessions",
                             json=await with_execution_source(
-                                await with_session_instructions(
+                                await session_init_payload_with_window(
                                     build_runner_session_init_payload(
                                         conv,
                                         server_version=VERSION,

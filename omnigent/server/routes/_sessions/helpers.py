@@ -360,7 +360,7 @@ from omnigent.server.schemas import (
 )
 from omnigent.server.session_instructions import (
     current_session_skills,
-    with_session_instructions,
+    session_init_payload_with_window,
 )
 from omnigent.server.session_metadata_logging import harness_attributes
 from omnigent.server.session_provenance import with_execution_source
@@ -13169,7 +13169,7 @@ async def _notify_runner_of_bundled_child(
                 # The route forwards any initial input itself right after
                 # this notify, so a recovery turn would run it twice.
                 body = await with_execution_source(
-                    await with_session_instructions(
+                    await session_init_payload_with_window(
                         build_runner_session_init_payload(
                             conversation,
                             server_version=VERSION,

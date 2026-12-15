@@ -65,7 +65,9 @@ class _Client:
         self.calls.append(kwargs["json"])
         self.entered.set()
         await self.release.wait()
-        return httpx.Response(self.status_code, json=self.response_json)
+        return httpx.Response(
+            self.status_code, json=self.response_json, request=httpx.Request("POST", _path)
+        )
 
 
 def _conversation() -> Conversation:

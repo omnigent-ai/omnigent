@@ -17,11 +17,8 @@ from omnigent.debug_logging import debug_event, runner_log_scope
 from omnigent.entities import Conversation
 from omnigent.errors import SESSION_AGENT_MISSING_MESSAGE, ErrorCategory, ErrorCode, ErrorImpact
 from omnigent.mcp_selection import mcp_selection_revision
-from omnigent.runner.session_init_protocol import (
-    build_runner_session_init_payload,
-    with_launch_window,
-)
-from omnigent.server.session_instructions import SessionInitLaunch, with_session_instructions
+from omnigent.runner.session_init_protocol import build_runner_session_init_payload
+from omnigent.server.session_instructions import session_init_payload_with_window
 from omnigent.server.session_provenance import with_execution_source
 from omnigent.update_check import _read_build_info
 
@@ -407,13 +404,9 @@ class RunnerSessionInitializer:
                             host_registry=None,
                             tunnel_registry=self._registry,
                         )
-                launch = SessionInitLaunch()
                 session_payload = await with_execution_source(
-                    with_launch_window(
-                        await with_session_instructions(
-                            payload, conversation, store_slots=store_slots, launch=launch
-                        ),
-                        launch.auto_compact_window,
+                    await session_init_payload_with_window(
+                        payload, conversation, store_slots=store_slots
                     ),
                     conversation,
                     conversations=self._conversation_store,
