@@ -1732,9 +1732,8 @@ _MAX_SUBMIT_ATTEMPTS = 3
 _STEER_VERIFY_TIMEOUT_S = 2.0
 # How long a draft in agy's input box is re-read, in case agy is still redrawing it away.
 _DRAFT_RECHECK_TIMEOUT_S = 1.0
-# How much of a refused draft its error quotes: the first rows, each cut to a length.
-_DRAFT_QUOTE_ROWS = 3
-_DRAFT_QUOTE_ROW_CHARS = 80
+# How much of a refused draft's first row its error quotes, cut at a word.
+_DRAFT_QUOTE_CHARS = 40
 # Named tmux buffer used to stream the paste (avoids the ~16KB send-keys argv cap).
 _PASTE_BUFFER = "omnigent-agy-paste"
 # agy TUI footer when idle (input box mounted, ready for a turn).
@@ -2879,18 +2878,53 @@ def _agy_input_box_rows(pane: str) -> str | None:
     return "\n".join(rows)
 
 
-def _quote_draft_rows(rows: list[str]) -> str:
-    """Quote a refused draft's first rows, redacted, so the person knows what to clear."""
-    quoted = []
-    for row in rows[:_DRAFT_QUOTE_ROWS]:
-        # Redact before cutting, so a cut never leaves part of a secret unrecognised.
-        row = _redact_pane_secrets(row)
-        if len(row) > _DRAFT_QUOTE_ROW_CHARS:
-            row = row[: _DRAFT_QUOTE_ROW_CHARS - 1] + "…"
-        quoted.append(f"  {row}")
-    if len(rows) > _DRAFT_QUOTE_ROWS:
-        quoted.append(f"  (+{len(rows) - _DRAFT_QUOTE_ROWS} more rows)")
-    return "\n".join(quoted)
+def _redact_wrapped_rows(rows: list[str]) -> list[str]:
+    """
+    Redact emails and secret shapes in *rows*, including ones agy wrapped onto the next row.
+
+    A wrap can split a secret from its label or cut a token in two, so each pattern runs
+    over the rows joined with spaces and joined without, and the matched characters are
+    redacted in the rows they came from.
+
+    :param rows: Draft rows without agy's prompt glyph or indent.
+    :returns: The rows, each run of secret characters replaced by ``[REDACTED]``.
+    """
+    secret = [[False] * len(row) for row in rows]
+    for separator in (" ", ""):
+        joined = ""
+        origin: list[tuple[int, int] | None] = []
+        for row_index, row in enumerate(rows):
+            if row_index:
+                joined += separator
+                origin.extend([None] * len(separator))
+            joined += row
+            origin.extend((row_index, column) for column in range(len(row)))
+        for pattern in (_EMAIL_RE, *_SECRET_RES):
+            for match in pattern.finditer(joined):
+                for position in range(match.start(), match.end()):
+                    if (row_column := origin[position]) is not None:
+                        secret[row_column[0]][row_column[1]] = True
+    redacted: list[str] = []
+    for row, flags in zip(rows, secret, strict=True):
+        parts: list[str] = []
+        for column, char in enumerate(row):
+            if not flags[column]:
+                parts.append(char)
+            elif column == 0 or not flags[column - 1]:
+                parts.append("[REDACTED]")
+        redacted.append("".join(parts))
+    return redacted
+
+
+def _quote_draft_opening(rows: list[str]) -> str:
+    """Quote a refused draft's opening words, redacted, so the person can find it."""
+    first = _redact_wrapped_rows(rows)[0]
+    if len(first) <= _DRAFT_QUOTE_CHARS:
+        opening = first
+    else:
+        cut = first.rfind(" ", 0, _DRAFT_QUOTE_CHARS)
+        opening = first[: cut if cut > 0 else _DRAFT_QUOTE_CHARS]
+    return opening + ("…" if opening != first or len(rows) > 1 else "")
 
 
 def _no_input_box_before_paste(pane: str) -> str:
@@ -2934,7 +2968,7 @@ def _pane_with_empty_input_box(
                 raise AgyMessageNotSentError(_no_input_box_before_paste(pane))
             raise AgyMessageNotSentError(
                 "agy's input box still holds an earlier draft; clear it in the Terminal and "
-                f"resend. It shows:\n{_quote_draft_rows(draft_rows)}"
+                f"resend. It shows: {_quote_draft_opening(draft_rows)}"
             )
         time.sleep(_TMUX_POLL_INTERVAL_S)
         pane = _pane_before_typing(bridge_dir, socket_path, tmux_target)

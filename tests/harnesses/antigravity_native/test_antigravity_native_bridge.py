@@ -1663,22 +1663,34 @@ def test_agy_activity_row_in_the_input_box_is_not_an_earlier_draft(
     assert agy_pane.typed[-1][-1] == key
 
 
+@pytest.mark.parametrize(
+    ("draft", "secrets"),
+    [
+        (f"> deploy with ghp_{'a' * 24}\n  then tell me", ["ghp_", "aaaa"]),
+        # agy wraps a long draft onto more rows, splitting a secret from its label or itself.
+        ("> deploy it, the db password:\n  hunter2-prod-xyz then restart", ["hunter2"]),
+        (f"> deploy with ghp_{'a' * 12}\n  {'b' * 12} then go", ["ghp_", "aaaa", "bbbb"]),
+    ],
+    ids=["one-row", "label-and-value-wrapped", "token-wrapped"],
+)
 def test_refused_draft_is_quoted_in_the_error_with_secrets_redacted(
-    tmp_path: Path, agy_pane: _FakeAgyPane, _fast_tmux_timeouts: None
+    tmp_path: Path,
+    agy_pane: _FakeAgyPane,
+    _fast_tmux_timeouts: None,
+    draft: str,
+    secrets: list[str],
 ) -> None:
     """The person needs to see which draft to clear, but never a secret it holds."""
     bridge_dir = tmp_path / "bridge"
     write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
-    token = "ghp_" + "a" * 24
     rule = "─" * 60
-    agy_pane.screen = f"{rule}\n> deploy with {token}\n  then tell me\n{rule}\n? for shortcuts"
+    agy_pane.screen = f"{rule}\n{draft}\n{rule}\n? for shortcuts"
 
     with pytest.raises(AgyMessageNotSentError, match="still holds an earlier draft") as raised:
         inject_user_message_via_tui(bridge_dir, content="hi", timeout_s=0.5)
 
-    assert "deploy with [REDACTED_SECRET]" in str(raised.value)
-    assert "then tell me" in str(raised.value)
-    assert token not in str(raised.value)
+    assert "It shows: deploy" in str(raised.value)
+    assert [secret for secret in secrets if secret in str(raised.value)] == []
     assert agy_pane.typed == []
 
 
