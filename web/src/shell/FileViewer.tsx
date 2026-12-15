@@ -12,6 +12,7 @@ import { anchorStartIn } from "./commentAnchoring";
 //   └──────────────────────────────────┴──────────────────┘
 
 import { DEFAULT_FILES_PANEL_PREFERENCES } from "@/lib/filesPanelPreferences";
+import { SandboxResumeNoticeView } from "@/components/SandboxResumeNotice";
 import { FileViewerContext, useWorkspacePaths, type FilePosition } from "./FileViewerContext";
 import {
   revealInFileManager,
@@ -99,6 +100,7 @@ import {
 } from "@/components/KeyboardShortcut";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { downloadApiFile, downloadWorkspaceFile, useFileContent } from "@/hooks/useFileContent";
+import { useSandboxResume } from "@/hooks/useSandboxResume";
 import { useHostSshTarget } from "@/hooks/useHostSshTarget";
 import { useRepositoryContext } from "@/hooks/useRepositoryContext";
 import { useSessionPullRequests } from "@/hooks/useSessionPullRequests";
@@ -623,6 +625,7 @@ function FileViewerBody({
       ...(sshTarget ? { sshTarget } : {}),
     },
   );
+  const sandboxResume = useSandboxResume(project ? null : conversationId);
 
   // Build the navigable file list from all changed files (including deleted),
   // sorted the same way FilesPanel sorts its flat view so the "X/N" index
@@ -2640,6 +2643,9 @@ function FileViewerBody({
       </div>
 
       <BesideSidebarContent beside={besideSidebar}>
+        {!project && !fileQuery.data && sandboxResume.status !== "none" && (
+          <SandboxResumeNoticeView view={sandboxResume} layout="banner" purpose="open this file" />
+        )}
         {fileQuery.isRefetchError && !isDeletedFile && (
           <div
             role="status"

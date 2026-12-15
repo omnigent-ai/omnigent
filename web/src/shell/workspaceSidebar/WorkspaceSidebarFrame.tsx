@@ -69,7 +69,6 @@ export function WorkspaceSidebarFrame({
   banner,
   contentRef,
   onControlsWidth,
-  panesFloat = false,
   children,
 }: {
   stripWidth: TabStripWidth;
@@ -88,8 +87,6 @@ export function WorkspaceSidebarFrame({
   contentRef?: RefObject<HTMLDivElement | null>;
   /** Told the sidebar width at which the strip's fixed controls, such as Collapse, just fit. */
   onControlsWidth?: (width: number) => void;
-  /** The content shows floating pane cards, so with floating panes it drops its own card. */
-  panesFloat?: boolean;
   /** The tabs' content: a `WorkspaceSidebarTabPanel` each, and anything shown over them. */
   children: ReactNode;
 }) {
@@ -144,7 +141,6 @@ export function WorkspaceSidebarFrame({
       <div
         ref={contentRef}
         data-workspace-panel-content
-        data-panes-float={panesFloat || undefined}
         className="relative flex min-h-0 flex-1 flex-col overflow-hidden"
       >
         {children}
