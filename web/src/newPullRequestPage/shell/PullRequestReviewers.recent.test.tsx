@@ -3,6 +3,7 @@
 // other PRs it has read. It reads the repository's candidates once for all its PRs.
 
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, expect, it, vi } from "vitest";
 import type * as HostModule from "@/lib/host";
@@ -289,8 +290,9 @@ it.each([
 });
 
 it("removes someone from Recent with its X, for good, without requesting or withdrawing", async () => {
+  const user = userEvent.setup();
   recordRequestedReviewers(PR_URL, [{ login: "kim", kind: "user" }], requestedReviewersOwner());
-  stubFetch(never);
+  stubFetch(() => json({ object: "list", data: [alice], has_more: false }));
   const client = newClient();
   // Asked on the author's other PR, as a bot or an agent might.
   client.setQueryData(
@@ -305,19 +307,30 @@ it("removes someone from Recent with its X, for good, without requesting or with
       .getAllByRole("option")
       .map((option) => option.textContent),
   ).toEqual(["kim", "review-bot"]);
+  // Only Recent rows offer the X.
+  const people = await screen.findByRole("group", { name: "People" });
+  expect(within(people).getByRole("option", { name: /^alice/ })).toBeVisible();
+  expect(within(people).queryByRole("button", { name: /from recent$/ })).toBeNull();
 
-  fireEvent.click(within(recent).getByRole("button", { name: "Remove review-bot from recent" }));
+  // From the filter, Tab reaches each X; Space presses one and Enter the other, not the row.
+  const filter = screen.getByRole("combobox", { name: "Filter reviewers" });
+  filter.focus();
+  await user.tab();
+  expect(within(recent).getByRole("button", { name: "Remove kim from recent" })).toHaveFocus();
+  await user.keyboard(" ");
   expect(
     within(recent)
       .getAllByRole("option")
       .map((option) => option.textContent),
-  ).toEqual(["kim"]);
-  // From the keyboard: the X is reachable by Tab, and Enter presses it, not the row.
-  const removeKim = within(recent).getByRole("button", { name: "Remove kim from recent" });
-  removeKim.focus();
-  fireEvent.keyDown(removeKim, { key: "Enter" });
+  ).toEqual(["review-bot"]);
+  expect(filter).toHaveFocus();
+  await user.tab();
+  expect(
+    within(recent).getByRole("button", { name: "Remove review-bot from recent" }),
+  ).toHaveFocus();
+  await user.keyboard("{Enter}");
   expect(screen.queryByRole("group", { name: "Recent" })).toBeNull();
-  expect(screen.getByRole("combobox", { name: "Filter reviewers" })).toHaveFocus();
+  expect(filter).toHaveFocus();
   // Nothing was checked, so closing sends nothing.
   expect(screen.queryByText(/to request/)).toBeNull();
   closePicker();
@@ -330,6 +343,6 @@ it("removes someone from Recent with its X, for good, without requesting or with
   // Still gone on the organization's next PR.
   renderReviewers(client, "https://github.com/acme/web/pull/3", "conv_4");
   openPicker();
-  await screen.findByRole("combobox", { name: "Filter reviewers" });
+  expect(await screen.findByRole("option", { name: /^alice/ })).toBeVisible();
   expect(screen.queryByRole("group", { name: "Recent" })).toBeNull();
 });

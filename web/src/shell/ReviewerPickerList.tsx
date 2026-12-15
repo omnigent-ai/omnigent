@@ -261,8 +261,8 @@ function CandidateItem({
           onPointerDown={(event) => event.stopPropagation()}
           onClick={remove}
           onKeyDown={(event) => {
-            // Enter and Space press the button, not the row cmdk has highlighted.
-            if (event.key === "Enter" || event.key === " ") remove(event);
+            // cmdk takes Enter for the highlighted row; Space clicks the button natively.
+            if (event.key === "Enter") remove(event);
           }}
         >
           <XIcon aria-hidden className="size-3.5" />
