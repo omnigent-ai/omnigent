@@ -4275,13 +4275,19 @@ def test_interrupted_sessions_isolated_per_app_instance() -> None:
 
 
 @pytest.mark.parametrize(
-    ("reader_statuses", "runner_idle"),
-    [([], True), (["running"], False), (["running", "idle"], True)],
-    ids=["agy-never-ran", "reader-closes-it", "reader-already-closed"],
+    ("reader_before", "reader_statuses", "runner_idle"),
+    [
+        ([], [], True),
+        ([], ["running"], False),
+        ([], ["running", "idle"], True),
+        # The web turn steers into a turn agy's reader already had open.
+        (["running"], [], False),
+    ],
+    ids=["agy-never-ran", "reader-closes-it", "reader-already-closed", "steered-into-open-turn"],
 )
 @pytest.mark.asyncio
 async def test_antigravity_native_turn_end_publishes_idle_only_when_agy_reader_has_no_turn(
-    reader_statuses: list[str], runner_idle: bool
+    reader_before: list[str], reader_statuses: list[str], runner_idle: bool
 ) -> None:
     """
     A web turn agy never ran, such as ``/clear``, still ends with the session idle.
@@ -4316,6 +4322,12 @@ async def test_antigravity_native_turn_end_publishes_idle_only_when_agy_reader_h
             json={"session_id": conv_id, "agent_id": "880b5afda28ad55ff74cbeb9b5fc67fb"},
         )
         assert created.status_code == 201, created.text
+        for status in reader_before:
+            relayed = await client.post(
+                f"/v1/sessions/{conv_id}/events",
+                json={"type": "external_session_status", "data": {"status": status}},
+            )
+            assert relayed.status_code < 300, relayed.text
         sent = await client.post(
             f"/v1/sessions/{conv_id}/events",
             json={

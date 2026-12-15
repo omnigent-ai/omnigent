@@ -1818,7 +1818,8 @@ def create_runner_app(
     app.state.session_compact_dispatching = _session_compact_dispatching
     _native_pane_status: dict[str, str] = {}
     app.state.native_pane_status = _native_pane_status
-    # Sessions whose forwarder reported a running edge it has not closed yet.
+    # Sessions whose forwarder reported a running edge it has not closed yet. A web turn
+    # can steer into a turn agy's reader already holds open, so a new turn keeps the mark.
     _forwarder_turn_open: set[str] = set()
     # Detached watchers answering a /model confirm dialog that pops after
     # the active turn settles (a mid-turn switch queues in the composer).
@@ -5085,7 +5086,6 @@ def create_runner_app(
         """
         _active_turns[conv_id] = None
         _compaction_stopped_turns.discard(conv_id)
-        _forwarder_turn_open.discard(conv_id)
         turn_inputs = inputs if inputs is not None else [body] if body is not None else []
         _turn_occurrences[conv_id] = _shared_scheduled_run(turn_inputs)
         _turn_bind_epoch[conv_id] = next(_turn_epoch_seq)
