@@ -7411,6 +7411,17 @@ def test_connection_retry_without_certificate_evidence_keeps_waiting():
     _run(_t())
 
 
+def _advance_stall_clock_per_retry(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make each connection retry land a full stall window after the previous one."""
+    clock = SimpleNamespace(now=-120.0)
+
+    def _monotonic() -> float:
+        clock.now += 120.0
+        return clock.now
+
+    monkeypatch.setattr(codex_egress, "time", SimpleNamespace(monotonic=_monotonic))
+
+
 _STALE_FINAL_ANSWER_EVENT = {
     "method": "item/completed",
     "params": {
@@ -7430,7 +7441,7 @@ def test_connection_retries_past_stall_timeout_fail_turn(
     monkeypatch: pytest.MonkeyPatch, between_retries: list[dict]
 ):
     """Codex reconnecting to an unreachable endpoint ends the turn after the stall timeout."""
-    monkeypatch.setattr(codex_egress, "CONNECTION_STALL_TIMEOUT_S", 0.0)
+    _advance_stall_clock_per_retry(monkeypatch)
 
     async def _t():
         native_forwarder_health.clear()
@@ -7445,7 +7456,10 @@ def test_connection_retries_past_stall_timeout_fail_turn(
             assert len(errors) == 1, events
             error = errors[0]
             assert error.retryable is False
-            assert "could not connect to its model endpoint for gpt-5" in error.message
+            assert (
+                "could not connect to its model endpoint for gpt-5 after retrying for 2 minutes"
+                in error.message
+            )
             assert "Connection failed: error sending request" in error.message
             assert error.code == "model_endpoint_unreachable"
             assert error.title == "Codex can't reach its model endpoint"
@@ -7463,7 +7477,7 @@ def test_model_output_between_reconnects_restarts_stall_timeout(
     monkeypatch: pytest.MonkeyPatch,
 ):
     """An event from the model shows the endpoint answered, so the next reconnect starts over."""
-    monkeypatch.setattr(codex_egress, "CONNECTION_STALL_TIMEOUT_S", 0.0)
+    _advance_stall_clock_per_retry(monkeypatch)
     delta = {
         "method": "item/agentMessage/delta",
         "params": {"threadId": "thread-1", "turnId": "turn-1", "itemId": "msg-1", "delta": "Hel"},

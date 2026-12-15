@@ -12,7 +12,6 @@ from omnigent.harnesses.codex_egress import (
     ConnectionRetryStall,
     certificate_failure_message,
     connection_retry_detail,
-    connection_stall_message,
     detect_certificate_failure,
     is_connection_failure_text,
     is_connection_retry,
@@ -184,13 +183,6 @@ def test_connection_retry_stall_times_unbroken_retries_of_one_turn(
     assert stall.outlasted("turn_2") is False
     clock[0] += 120.0
     assert stall.outlasted("turn_2") is True
-
-
-def test_connection_stall_message_names_model_window_and_codex_reason() -> None:
-    assert connection_stall_message(_retry(_CONNECTION_FAILED), model="gpt-5") == (
-        "Codex could not connect to its model endpoint for gpt-5 after retrying for 2 minutes "
-        "(Reconnecting... waiting for network: Connection failed: error sending request)."
-    )
 
 
 def test_certificate_failure_message_names_model_cause_and_evidence() -> None:
