@@ -60,53 +60,52 @@ def is_cancellation_marker(item: dict[str, object]) -> bool:
     )
 
 
+def _is_turn_output(item: _JsonObject) -> bool:
+    """Whether *item* is a kind the runner records live for its own responses."""
+    item_type = item.get("type")
+    if item_type in ("function_call", "function_call_output"):
+        return True
+    return item_type == "message" and (
+        item.get("role") == "assistant" or is_cancellation_marker(item)
+    )
+
+
 def unseen_catch_up_items(
     history: list[_JsonObject],
     fetched: list[_JsonObject],
     own_response_ids: Collection[str],
-    replied_response_ids: Collection[str],
 ) -> list[_JsonObject]:
     """
     Drop the fetched catch-up items that *history* already holds, by identity.
 
-    The runner appends its own turns' items to history as they happen, but the
-    catch-up cursor moves only on history loads and scans, so a reconnect scan
-    re-fetches them. A fetched message the history holds by server item ID is
-    dropped (live inputs carry their persisted ID). So is a tool call, tool
-    output or Stop marker stored under a response this runner streamed or
-    persisted, and an assistant message stored under a response whose reply
-    the runner recorded: the runner holds those live, in its own shape (one
-    merged reply where the server keeps the text around each tool call
-    apart). Anything else is kept: a message stored while the runner was
-    away, even one repeating earlier text, and the partial reply of a failed
-    or stopped response, which the runner never recorded. Matching never
-    compares content.
+    After a catch-up the history is what the runner would hold had it never
+    been disconnected, plus what others stored meanwhile. The runner appends
+    its own turns' items to history as they happen, but the catch-up cursor
+    moves only on history loads and scans, so a reconnect scan re-fetches
+    them. A fetched message the history holds by server item ID is dropped
+    (live inputs carry their persisted ID). So is any tool call, tool output,
+    assistant message or Stop marker stored under a response this runner
+    streamed or persisted: the runner's own record of that response stands as
+    it made it live. That record is one merged reply, while the server keeps
+    the text around each tool call apart, and it leaves out the partial reply
+    of a failed or stopped attempt, as it does when no reconnect happens.
+    Anything else, such as a message stored while the runner was away, is
+    kept, even when it repeats earlier text. Matching never compares content.
 
     :param history: The session's in-memory harness input.
     :param fetched: Raw server items newer than the catch-up cursor, as
         ``GET /v1/sessions/{id}/items`` returns them.
     :param own_response_ids: IDs of the responses this runner streamed or
         persisted for the session, e.g. ``{"resp_4cca8aa25e04"}``.
-    :param replied_response_ids: The subset whose reply text the runner
-        recorded on completion.
     :returns: The fetched items the runner has not seen, in server order.
     """
     held_ids = {item["id"] for item in history if item.get("type") == "message" and item.get("id")}
-
-    def held(item: _JsonObject) -> bool:
-        item_type = item.get("type")
-        response_id = item.get("response_id")
-        if item_type in ("function_call", "function_call_output"):
-            return response_id in own_response_ids
-        if item_type != "message":
-            return False
-        if item.get("id") in held_ids:
-            return True
-        if item.get("role") == "assistant":
-            return response_id in replied_response_ids
-        return response_id in own_response_ids and is_cancellation_marker(item)
-
-    return [item for item in fetched if not held(item)]
+    return [
+        item
+        for item in fetched
+        if not (item.get("type") == "message" and item.get("id") in held_ids)
+        and not (item.get("response_id") in own_response_ids and _is_turn_output(item))
+    ]
 
 
 def build_session_history(
