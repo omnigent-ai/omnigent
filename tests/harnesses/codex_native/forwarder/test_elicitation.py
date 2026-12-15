@@ -176,7 +176,8 @@ async def test_elicitation_post_resets_backoff_after_a_gateway_severed_poll(
             if outcome == "cut":
                 raise httpx.ReadError("connection refused", request=request)
             if outcome == "5xx":
-                return httpx.Response(504, request=request)
+                # A severed held poll's Retry-After must not delay the re-park.
+                return httpx.Response(504, headers={"Retry-After": "60"}, request=request)
             return httpx.Response(200, json={"action": "accept"}, request=request)
 
     client = _ScriptedElicitationClient()
@@ -275,6 +276,47 @@ async def test_elicitation_post_waits_out_a_5xx_retry_after(
     assert response is not None and response.status_code == 200
     assert client.posts == 2
     assert len(sleeps) == 1 and 5.0 <= sleeps[0] <= 6.0, sleeps
+
+
+@pytest.mark.asyncio
+async def test_elicitation_post_gives_up_on_a_5xx_retry_after_past_the_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A fast 503 whose ``Retry-After`` outlasts the budget ends the wait instead of
+    re-POSTing early."""
+    monkeypatch.setattr(fwd, "_elicitation_retry_sleep", _instant_retry_sleep)
+    hint_s = int(fwd._CODEX_ELICITATION_REQUEST_TIMEOUT_SECONDS) + 60
+
+    class _UnavailableClient:
+        """Stub client that answers every POST 503 with a hint past the budget."""
+
+        def __init__(self) -> None:
+            self.posts = 0
+
+        async def post(self, url: str, *, json: dict, timeout: httpx.Timeout) -> httpx.Response:
+            """
+            Refuse the POST with a long-hinted 503.
+
+            :param url: Request URL.
+            :param json: Codex JSON-RPC request envelope (ignored).
+            :param timeout: Per-attempt budget (ignored).
+            :returns: The 503 response.
+            """
+            del json, timeout
+            self.posts += 1
+            request = httpx.Request("POST", url)
+            return httpx.Response(503, headers={"Retry-After": str(hint_s)}, request=request)
+
+    client = _UnavailableClient()
+
+    response = await fwd._post_codex_elicitation_request(
+        client,  # type: ignore[arg-type]  # stub implements the one used method
+        "conv_x",
+        event=_ELICITATION_EVENT,
+    )
+
+    assert response is None
+    assert client.posts == 1
 
 
 @pytest.mark.asyncio
