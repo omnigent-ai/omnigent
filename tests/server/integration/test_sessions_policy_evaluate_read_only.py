@@ -447,16 +447,28 @@ async def test_request_phase_skips_gate_when_web_prompt_pending(
 
 
 @pytest.mark.parametrize(
-    "renewal, expected_result",
+    "steps, expected_result",
     [
         # A runner-held input is still queued behind a slow Codex startup, so it stays exempt.
-        pytest.param("held", "POLICY_ACTION_ALLOW", id="held-past-ttl-exempt"),
+        pytest.param(
+            [(400, "hold"), (400, "hold")], "POLICY_ACTION_ALLOW", id="held-past-ttl-exempt"
+        ),
         # Heartbeats keep the entry visible but must not exempt a later TUI prompt.
-        pytest.param("heartbeat", "POLICY_ACTION_DENY", id="heartbeat-only-gated"),
+        pytest.param(
+            [(400, "heartbeat"), (400, "heartbeat")],
+            "POLICY_ACTION_DENY",
+            id="heartbeat-only-gated",
+        ),
+        # A failed persist drains the held entry and restores it; its last hold still counts.
+        pytest.param(
+            [(400, "hold"), (0, "drain_restore"), (300, None)],
+            "POLICY_ACTION_ALLOW",
+            id="restored-held-past-ttl-exempt",
+        ),
     ],
 )
 async def test_request_phase_dedup_recency_follows_record_or_runner_hold(
-    renewal: str,
+    steps: list[tuple[float, str | None]],
     expected_result: str,
     auth_client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
@@ -465,10 +477,10 @@ async def test_request_phase_dedup_recency_follows_record_or_runner_hold(
     """
     The request-phase dedup exempts a web prompt by record time or runner hold, not heartbeats.
 
-    Each row keeps the queued entry 800 s past its record time, two steps of
-    :data:`pending_inputs._TTL_S` * 2 / 3. A runner hold report refreshes the
-    dedup clock; a heartbeat renewal only keeps the entry visible. A real DENY
-    policy shows the outcome: exempt prompts return ALLOW, gated ones DENY.
+    Each step advances the clock, then applies a runner hold report, a heartbeat
+    renewal, or a drain followed by a restore. The prompt arrives 700 to 800 s
+    after recording. A real DENY policy shows the outcome: exempt prompts return
+    ALLOW, gated ones DENY.
     """
     from omnigent.runtime import pending_inputs
 
@@ -496,12 +508,16 @@ async def test_request_phase_dedup_recency_follows_record_or_runner_hold(
         session_id, [{"type": "input_text", "text": "delete prod"}], stable_id=stable_id
     )
     try:
-        for _step in range(2):
-            clock[0] += pending_inputs._TTL_S * 2 / 3
-            if renewal == "held":
+        for advance_s, action in steps:
+            clock[0] += advance_s
+            if action == "hold":
                 assert pending_inputs.mark_delivery_held(session_id, stable_id) == queued
-            else:
+            elif action == "heartbeat":
                 pending_inputs.renew_queued(session_id)
+            elif action == "drain_restore":
+                drained = pending_inputs.resolve_oldest(session_id)
+                assert drained is not None and drained.pending_id == queued
+                pending_inputs.restore(session_id, drained)
         assert [entry["pending_id"] for entry in pending_inputs.snapshot_for(session_id)] == [
             queued
         ]

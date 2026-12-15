@@ -258,6 +258,7 @@ class DrainedInput:
     uncertain: bool = False
     created_at: float | None = None
     recorded_at: float | None = None
+    delivery_held_at: float | None = None
     retired: bool = False
 
 
@@ -930,6 +931,7 @@ def restore(conversation_id: str, drained: DrainedInput) -> None:
             else _now()
         ),
         recorded_at=drained.recorded_at if drained.recorded_at is not None else _now(),
+        delivery_held_at=drained.delivery_held_at,
         retired=drained.retired,
     )
     with _lock:
@@ -1221,6 +1223,7 @@ def _drained_input(entry: _Entry) -> DrainedInput:
         lifecycle_response_id=entry.lifecycle_response_id,
         created_at=entry.created_at,
         recorded_at=entry.recorded_at,
+        delivery_held_at=entry.delivery_held_at,
         retired=entry.retired,
     )
 
