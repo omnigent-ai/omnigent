@@ -2209,11 +2209,12 @@ def _agy_input_region(pane: str) -> str:
     above a fresh empty composer, so checking the full pane would falsely think
     the draft is still present. Scans candidate separator sections from the bottom
     up looking for the active prompt box (> ...), properly skipping any background
-    task or subagent status widgets below it.
+    task or subagent status widgets below it. Only the box's rows from the prompt
+    row down count, so a queued message agy shows above the prompt is not the draft.
     """
-    prompt_box = _agy_prompt_box(pane)
-    if prompt_box is not None:
-        return prompt_box
+    box_rows = _agy_input_box_rows(pane)
+    if box_rows is not None:
+        return box_rows
     lines = pane.splitlines()
     separator_indexes = [index for index, line in enumerate(lines) if _agy_separator_line(line)]
     if len(separator_indexes) >= 2:
@@ -2249,13 +2250,6 @@ def _agy_prompt_box_bounds(lines: list[str]) -> tuple[int, int] | None:
         if any(_agy_input_box_marker_row(line) for line in lines[top + 1 : bottom]):
             return top, bottom
     return None
-
-
-def _agy_prompt_box(pane: str) -> str | None:
-    """Return the bottom-most separator-bounded section holding agy's ``>`` prompt, if any."""
-    lines = pane.splitlines()
-    bounds = _agy_prompt_box_bounds(lines)
-    return None if bounds is None else "\n".join(lines[bounds[0] + 1 : bounds[1]])
 
 
 def _agy_footer_rows(lines: list[str], box: tuple[int, int] | None) -> list[str]:
