@@ -704,6 +704,9 @@ def test_only_tools_of_a_server_named_for_the_source_serve_it() -> None:
         {"name": "harness_mcp__github__search_issues"},
         {"name": "other__search_issues"},
         {"name": "search_issues"},
+        # A tool whose own name holds a separator: its operation cannot be told.
+        {"name": "github__archive__search_issues"},
+        {"name": "harness_mcp__github__archive__search_issues"},
         {"name": "atlassian__searchJiraIssuesUsingJql"},
         {"name": None},
     ]
@@ -997,7 +1000,7 @@ async def test_a_session_without_the_tool_falls_back_to_the_harness(store, monke
     assert [call[TRIGGER_CHECK_REQUEST_FIELD] for call in runner.calls] == [
         listing,
         listing,
-        {"source": "fake", "reply_fields": FAKE_REPLY_FIELDS},
+        {"source": "fake", "tools": ["list_items"], "reply_fields": FAKE_REPLY_FIELDS},
     ]
     assert conversations.writes == [{SINCE_LABEL: format_since(NOW, FAKE_FP)}]
 

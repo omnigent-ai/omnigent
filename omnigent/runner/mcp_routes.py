@@ -468,6 +468,14 @@ def _trigger_check_request(body: _JsonObject) -> TriggerCheckRequest | None:
     return parse_trigger_check_request(body.get(TRIGGER_CHECK_REQUEST_FIELD))
 
 
+def _check_call_allowed(params: _JsonObject, check: TriggerCheckRequest) -> bool:
+    """Whether a check's call names one of its declared tools, by its exact name."""
+    from omnigent.server.scheduled.trigger_check import check_tool_allowed
+
+    name = params.get("name")
+    return isinstance(name, str) and check_tool_allowed(name, check.source, check.tools)
+
+
 def _listing_response(
     schemas: list[Any],
     tool_names: list[str],
@@ -483,13 +491,14 @@ def _listing_response(
         )
     from omnigent.server.scheduled.trigger_check import (
         TRIGGER_CHECK_PROJECTED_HEADER,
-        tools_serving_source,
+        check_tool_allowed,
     )
 
     kept = [
         schema
-        for schema in tools_serving_source(schemas, check.source)
-        if schema["name"].rpartition("__")[2] in check.tools
+        for schema in schemas
+        if isinstance(schema.get("name"), str)
+        and check_tool_allowed(schema["name"], check.source, check.tools)
     ]
     return JSONResponse(
         content={
@@ -746,6 +755,13 @@ def register_mcp_routes(
         params: _JsonObject = body.get("params") or {}
 
         check = _trigger_check_request(body)
+        if check is not None and method == "tools/call" and not _check_call_allowed(params, check):
+            # A check calls only the exact search tool it declared, on a server named for
+            # its source; any other operation is refused before it runs.
+            return JSONResponse(
+                status_code=200,
+                content={"error": {"code": -32000, "message": "Not a tool this check may call"}},
+            )
         harness_source = _harness_request_source(body)
         if harness_source is not None:
             return await _harness_mcp_execute(

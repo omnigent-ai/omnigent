@@ -340,7 +340,7 @@ async def test_a_check_request_gets_only_its_tools_and_reply_fields() -> None:
         TriggerCheckRequest,
     )
 
-    names = ["jira__search", "jira__create", "notes__search", "search"]
+    names = ["jira__search", "jira__create", "notes__search", "search", "jira__archive__search"]
     manager = _FakeMcpManager()
     manager.schemas = McpSchemasResult(
         schemas=[{"name": name} for name in names], tool_names=set(names), failures={}
@@ -351,7 +351,9 @@ async def test_a_check_request_gets_only_its_tools_and_reply_fields() -> None:
     h = Harness(mcp_manager=manager)
     h.spec_cache[SESSION] = _spec()
     listing = TriggerCheckRequest("jira", tools=("search",)).to_json()
-    fields = TriggerCheckRequest("jira", reply_fields={"total": True, "issues": {"key": True}})
+    fields = TriggerCheckRequest(
+        "jira", tools=("search",), reply_fields={"total": True, "issues": {"key": True}}
+    )
 
     ordinary = await h.response({"method": "tools/list"})
     listed = await h.response({"method": "tools/list", TRIGGER_CHECK_REQUEST_FIELD: listing})
@@ -366,6 +368,15 @@ async def test_a_check_request_gets_only_its_tools_and_reply_fields() -> None:
     assert called.headers[TRIGGER_CHECK_PROJECTED_HEADER] == "1"
     # The projection is one JSON value, so the server decodes the reply once.
     assert called.json()["result"]["output"] == {"total": 1, "issues": [{"key": "ES-1"}]}
+
+    # A call to any tool but the declared one, by its exact name, never runs.
+    calls_before = len(manager.calls)
+    for undeclared in ("jira__create", "jira__archive__search"):
+        refused = await h.response(
+            {**_call(undeclared, arguments={}), TRIGGER_CHECK_REQUEST_FIELD: fields.to_json()}
+        )
+        assert refused.json()["error"]["message"] == "Not a tool this check may call"
+    assert len(manager.calls) == calls_before
 
     # Text that is not JSON has no fields to select, so it is sent as it is.
     manager.output = "plain text reply"
@@ -870,7 +881,9 @@ async def test_a_codex_session_journey_serves_its_private_home(
             },
             "harness_tools": {"source": "github"},
             TRIGGER_CHECK_REQUEST_FIELD: TriggerCheckRequest(
-                "github", reply_fields={"total_count": True, "items": True}
+                "github",
+                tools=("search_issues",),
+                reply_fields={"total_count": True, "items": True},
             ).to_json(),
         }
     )

@@ -1280,6 +1280,9 @@ async def test_a_strict_launch_excludes_user_project_and_plugin_servers(
             id="profile-launch",
         ),
         pytest.param("DATABRICKS_HOST", None, "declined", id="no-launch-record"),
+        # Codex's filtered launch keeps no USER, so neither does the server it starts,
+        # even though the stdio transport would fill the runner's value in.
+        pytest.param("USER", {}, "<unset>", id="runner-default-not-inherited"),
     ],
 )
 async def test_a_codex_server_sees_the_sessions_launch_environment(
@@ -1300,6 +1303,7 @@ async def test_a_codex_server_sees_the_sessions_launch_environment(
     )
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "ambient-codex-home"))
     monkeypatch.delenv("DATABRICKS_HOST", raising=False)
+    monkeypatch.setenv("USER", "runner-user")
     github = stubs.make("github")
     observed = tmp_path / "observed.txt"
     codex_home = home / "codex-home"

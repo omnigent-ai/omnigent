@@ -223,6 +223,7 @@ from omnigent.server.scheduled.trigger_check import (
     TriggerCheckAdapter,
     TriggerCheckRequest,
     TriggerPollResolver,
+    check_tool_allowed,
     combine_results,
     decide_check,
     declared_search_tools,
@@ -1091,15 +1092,20 @@ async def _runner_call(
     session_id: str,
     planned: PlannedCall,
     source: str,
+    tool_names: tuple[str, ...],
     *,
     harness_source: str | None = None,
 ) -> Any | None:
-    """The planned call's output, cut down to its reply fields, or ``None`` with no result."""
+    """The planned call's output, cut down to its reply fields, or ``None`` with no result.
+
+    The call names the tools the check declared, so the runner runs it only when its
+    tool is one of them by its exact name.
+    """
     body: dict[str, Any] = {
         "method": "tools/call",
         "params": {"name": planned.tool_name, "arguments": planned.arguments},
         TRIGGER_CHECK_REQUEST_FIELD: TriggerCheckRequest(
-            source, reply_fields=planned.reply_fields
+            source, tools=tool_names, reply_fields=planned.reply_fields
         ).to_json(),
     }
     if harness_source is not None:
@@ -1457,7 +1463,7 @@ async def _run_trigger_check_once(
         # falls back to the harness's MCP servers; anything ambiguous stays
         # inconclusive.
         session_lacks_tool = not any(
-            tool["name"].rpartition("__")[2] in declared for tool in tools
+            check_tool_allowed(tool["name"], source, declared) for tool in tools
         )
         if not session_lacks_tool:
             return _inconclusive(task, "adapter_declined")
@@ -1484,7 +1490,7 @@ async def _run_trigger_check_once(
         if not _live_check_enabled(resolver, task, now):
             return _inconclusive(task, "disabled")
         output = await _runner_call(
-            runner_client, conversation.id, call, source, harness_source=harness_source
+            runner_client, conversation.id, call, source, declared, harness_source=harness_source
         )
         if output is None:
             return _inconclusive(task, "call_failed")

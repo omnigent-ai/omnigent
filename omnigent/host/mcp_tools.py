@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import TypedDict, cast
 
 from cachetools import TTLCache
-from mcp.client.stdio import get_default_environment
+from mcp.client.stdio import DEFAULT_INHERITED_ENV_VARS, get_default_environment
 
 from omnigent.host.mcp_inventory import (
     ConfiguredMcpServer,
@@ -152,9 +152,18 @@ def effective_mcp_config(
             or not all(isinstance(arg, str) for arg in args)
         ):
             raise ValueError("invalid stdio configuration")
-        inherited = (
-            get_default_environment() if harness == "codex" else strip_runner_auth_secrets(env)
-        )
+        if harness != "codex":
+            inherited = strip_runner_auth_secrets(env)
+        elif launch_env is None:
+            inherited = get_default_environment()
+        else:
+            # Codex hands a server its own defaults from its launch environment, which
+            # can lack some of the runner's (``USER``, ``SHELL``).
+            inherited = {
+                key: env[key]
+                for key in DEFAULT_INHERITED_ENV_VARS
+                if key in env and not env[key].startswith("()")
+            }
         inherited = {k: v for k, v in inherited.items() if not k.startswith("OMNIGENT_")}
         if harness == "codex":
             variables = raw.get("env_vars", [])

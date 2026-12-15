@@ -11,7 +11,7 @@ import hashlib
 import json
 import logging
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Literal, Protocol
@@ -228,21 +228,46 @@ def server_matches_source(server_name: str, source: str) -> bool:
     return any(name in lowered for name in names)
 
 
+# The namespace of a harness-configured tool, ``harness_mcp__<server>__<tool>``.
+HARNESS_MCP_TOOL_PREFIX = "harness_mcp__"
+
+
+def check_tool_parts(tool_name: str) -> tuple[str, str] | None:
+    """The (server, tool) of a listed tool name a check may use, or ``None``.
+
+    A session tool is ``<server>__<tool>`` and a harness tool
+    ``harness_mcp__<server>__<tool>``. A name with any other number of ``__``
+    separators, such as a tool whose own name holds one, does not say which part is
+    the operation a call runs, so it never serves a check.
+    """
+    rest = tool_name.removeprefix(HARNESS_MCP_TOOL_PREFIX)
+    parts = rest.split("__")
+    if len(parts) != 2 or not all(parts):
+        return None
+    return parts[0], parts[1]
+
+
+def check_tool_allowed(tool_name: str, source: str, tools: Collection[str]) -> bool:
+    """Whether a check for ``source`` may call ``tool_name``: one of ``tools``, by its
+    exact name, on a server named for the source."""
+    parts = check_tool_parts(tool_name)
+    return parts is not None and server_matches_source(parts[0], source) and parts[1] in tools
+
+
 def tools_serving_source(
     tools: Sequence[Mapping[str, Any]], source: str
 ) -> list[Mapping[str, Any]]:
     """The listed tools whose server namespace serves ``source``.
 
     A tool name alone says nothing of which source answers it, so a tool without a
-    server namespace, or from a server named for another source, never certifies one.
+    server namespace, from a server named for another source, or whose name does
+    not split into exactly a server and a tool, never certifies one.
     """
     serving: list[Mapping[str, Any]] = []
     for tool in tools:
         name = tool.get("name")
-        if not isinstance(name, str):
-            continue
-        server, separator, _ = name.rpartition("__")
-        if separator and server_matches_source(server, source):
+        parts = check_tool_parts(name) if isinstance(name, str) else None
+        if parts is not None and server_matches_source(parts[0], source):
             serving.append(tool)
     return serving
 

@@ -20,7 +20,7 @@ import logging
 import os
 import shlex
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import AsyncExitStack, suppress
 from dataclasses import dataclass, field
 from datetime import timedelta
@@ -512,6 +512,30 @@ def _refuse_sdk_default_gap(env: Mapping[str, str]) -> None:
             "the environment omits SDK default variables the child would "
             f"inherit elsewhere: {', '.join(missing)}"
         )
+
+
+def _exact_stdio_command(
+    command: str, args: Sequence[str], env: Mapping[str, str]
+) -> tuple[str, list[str]]:
+    """The command that runs ``command`` with exactly ``env``.
+
+    The SDK's stdio transport fills its default variables the session's environment
+    lacks (``USER``, ``SHELL``, ...) with the runner's values; on POSIX the child
+    unsets them again through ``env -u``. A missing ``PATH``, which decides how the
+    command itself is found, or a platform without ``/usr/bin/env`` is refused.
+    """
+    from mcp.client.stdio import get_default_environment
+
+    missing = sorted(set(get_default_environment()) - set(env))
+    if not missing:
+        return command, list(args)
+    if "PATH" in missing or os.name != "posix" or not os.path.isfile(_ENV_COMMAND):
+        _refuse_sdk_default_gap(env)
+    unset = [flag for name in missing for flag in ("-u", name)]
+    return _ENV_COMMAND, [*unset, "--", command, *args]
+
+
+_ENV_COMMAND = "/usr/bin/env"
 
 
 @dataclass
@@ -1404,11 +1428,12 @@ class McpServerConnection:
                 f"MCP server {self.config.name!r} transport='stdio' but command is "
                 "None — validator should have caught this"
             )
+        command, args = self.config.command, list(self.config.args)
         if self.exact_env:
-            _refuse_sdk_default_gap(self.config.env)
+            command, args = _exact_stdio_command(command, args, self.config.env)
         params = StdioServerParameters(
-            command=self.config.command,
-            args=list(self.config.args),
+            command=command,
+            args=args,
             cwd=self.cwd,
             # ``env=None`` inherits the SDK's ``get_default_environment``
             # allowlist (no runner-auth secret). The ``config.env`` branch

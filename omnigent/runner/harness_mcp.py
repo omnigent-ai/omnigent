@@ -27,15 +27,18 @@ from omnigent.mcp_disabled_servers import active_disabled_entries
 from omnigent.mcp_inheritance import resolve_mcp_inheritance
 from omnigent.runner.identity import runner_mcp_disabled_servers_active_harnesses
 from omnigent.runner.mcp_manager import compute_server_hash
-from omnigent.server.scheduled.trigger_check import server_matches_source
+
+# Harness tools carry their own namespace, so a check's name matching keeps working and a
+# harness tool can never be confused with a session's ``<server>__<tool>`` name.
+from omnigent.server.scheduled.trigger_check import (
+    HARNESS_MCP_TOOL_PREFIX,
+    server_matches_source,
+)
 from omnigent.spec.types import MCPServerConfig
 from omnigent.tools.mcp import McpServerConnection, McpToolDef, _normalize_input_schema
 
 _logger = logging.getLogger(__name__)
 
-# Harness tools carry their own namespace, so a check's bare-name matching keeps working
-# and a harness tool can never be confused with a session's ``<server>__<tool>`` name.
-HARNESS_MCP_TOOL_PREFIX = "harness_mcp__"
 # One runner call of a trigger check is bounded by the same timeout on the server, so a
 # stuck harness server never outlives the check that asked for it.
 CALL_TIMEOUT_SECONDS = 20.0
