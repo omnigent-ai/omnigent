@@ -24,6 +24,7 @@ from omnigent.factory.identity_routes import create_identity_router
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, ROUTER_SETTING
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.share_provider import SqlProjectShareProvider
+from omnigent.mcp_selection import FACTORY_MCP_SERVICE
 from omnigent.planes.api import TurnDeliveryRequest
 from omnigent.planes.inprocess import InProcessTurnDelivery
 from omnigent.runner.transports.ws_tunnel.frames import HelloFrame
@@ -628,9 +629,11 @@ async def test_stuck_tool_call_router_lead_by_default_grid(
                         for tool in ToolManager(AgentSpec(spec_version=1)).get_tool_schemas()
                     }
                     assert set(re.findall(r"\bsys_[a-z_]+\b", after)) <= registered
-                    assert "press Stop" not in before + untrusted
-                    assert after.count("press Stop") == 1
-                    assert "session's owner" in after
+                    tool_name = f"{FACTORY_MCP_SERVICE}__session_interrupt"
+                    assert tool_name not in before + untrusted
+                    assert after.count(tool_name) == 1
+                    assert "interrupts queued inputs" in after
+                    assert "session's owner" in after and after.count("press Stop") == 1
         if scenario == "stale-cleanup":
             # A replica cleaning an old call must not erase a newer receipt from its successor.
             with workspace_scope(0):

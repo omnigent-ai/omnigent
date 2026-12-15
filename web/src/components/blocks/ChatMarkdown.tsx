@@ -22,6 +22,8 @@ import {
   FolderIcon,
   GitPullRequestIcon,
   MessageSquareIcon,
+  PinIcon,
+  PinOffIcon,
 } from "lucide-react";
 import { toast } from "sonner";
 import { defaultRemarkPlugins } from "streamdown";
@@ -35,6 +37,7 @@ import {
   parsePullRequestRefHref,
   pullRequestRefUrl,
   remarkPullRequestRefs,
+  type PullRequestRefOptions,
   type PullRequestRef,
 } from "@/components/ai-elements/pullRequestRefs";
 import {
@@ -61,6 +64,15 @@ import { withBasePath } from "@/lib/basePath";
 import { copyText } from "@/lib/clipboard";
 import { absoluteWorkspacePath } from "@/lib/composerContext";
 import { followLinkWithPopupFallback } from "@/lib/openLinkInApp";
+import {
+  isPinned,
+  normalizePinnableUrl,
+  pinResultMessage,
+  pinSessionLink,
+  shortUrlLabel,
+  unpinSessionLink,
+  usePinnedSessionLinks,
+} from "@/lib/pinnedSessionLinks";
 import { cn } from "@/lib/utils";
 import {
   parseMentionPillTitle,
@@ -377,6 +389,55 @@ function ServerSessionLink({
   );
 }
 
+function ChatLinkPin({
+  href,
+  conversationId,
+  label,
+  children,
+}: {
+  href: string | undefined;
+  conversationId: string | undefined;
+  label: React.ReactNode;
+  children: React.ReactNode;
+}) {
+  const pins = usePinnedSessionLinks(conversationId);
+  const url = href ? normalizePinnableUrl(href) : null;
+  if (!url || !conversationId) return children;
+  const link = {
+    kind: "url" as const,
+    target: url.href,
+    label: typeof label === "string" && label.trim() ? label.trim() : shortUrlLabel(url),
+  };
+  const pinned = isPinned(pins, link);
+  const action = `${pinned ? "Unpin" : "Pin"} ${link.label}`;
+  return (
+    <span className="group/pinnable-link inline">
+      {children}
+      <button
+        type="button"
+        aria-label={action}
+        aria-pressed={pinned}
+        title={action}
+        data-testid="chat-link-pin"
+        className="ml-1 inline-flex align-middle text-muted-foreground opacity-60 hover:text-foreground hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 group-hover/pinnable-link:opacity-100"
+        onClick={() => {
+          const result = pinned
+            ? unpinSessionLink(conversationId, link)
+            : pinSessionLink(conversationId, link);
+          const message = pinResultMessage(result);
+          if (message) toast.error(message);
+        }}
+      >
+        {pinned ? (
+          <PinOffIcon className="size-3.5" aria-hidden />
+        ) : (
+          <PinIcon className="size-3.5" aria-hidden />
+        )}
+      </button>
+    </span>
+  );
+}
+
 /**
  * Anchor renderer for markdown links. A link to a workspace file, its href
  * parked on a fragment by `markWorkspaceFileLinks` and the real path moved to
@@ -391,7 +452,7 @@ function ServerSessionLink({
  * (long-press on touch): with no href, neither the browser nor the desktop shell
  * offers to copy it.
  */
-function WorkspaceFileLink({
+export function WorkspaceFileLink({
   href,
   children,
   className,
@@ -472,26 +533,30 @@ function WorkspaceFileLink({
     );
     if (!video) {
       return (
-        <WithChatPullRequestMenu
-          href={rebased}
-          reference={{
-            linkProps: { ...props, onClick },
-            plain: {
-              className: cn(STREAMDOWN_LINK_CLASS, className),
-              title: linkTitle,
-              attributes: STREAMDOWN_LINK_DATA,
-              children: label,
-            },
-            written: children === href ? undefined : children,
-          }}
-        >
-          {link}
-        </WithChatPullRequestMenu>
+        <ChatLinkPin href={rebased} conversationId={conversationId} label={children}>
+          <WithChatPullRequestMenu
+            href={rebased}
+            reference={{
+              linkProps: { ...props, onClick },
+              plain: {
+                className: cn(STREAMDOWN_LINK_CLASS, className),
+                title: linkTitle,
+                attributes: STREAMDOWN_LINK_DATA,
+                children: label,
+              },
+              written: children === href ? undefined : children,
+            }}
+          >
+            {link}
+          </WithChatPullRequestMenu>
+        </ChatLinkPin>
       );
     }
     return (
       <>
-        {link}
+        <ChatLinkPin href={rebased} conversationId={conversationId} label={children}>
+          {link}
+        </ChatLinkPin>
         <MessageVideo
           src={video}
           title={typeof children === "string" ? children : "Video recording"}
@@ -1022,7 +1087,7 @@ function FileMentionPill({
 }
 
 /** Links rendered as mention pills when their title carries the mention sentinel. */
-function MarkdownLink(props: WithHastNode<React.ComponentPropsWithoutRef<"a">>) {
+export function MarkdownLink(props: WithHastNode<React.ComponentPropsWithoutRef<"a">>) {
   const personName = trustedPersonMentionName(props);
   if (personName !== null) {
     const node = props.node as { properties?: Record<string, unknown> } | undefined;
@@ -1462,7 +1527,7 @@ export function FilePathAwareMessageResponse({
 }: React.ComponentProps<typeof MessageResponse> & {
   breaks?: boolean;
   literalHtml?: boolean;
-  linkPullRequestRefs?: boolean;
+  linkPullRequestRefs?: boolean | PullRequestRefOptions;
   personMentions?: readonly PersonMentionForm[];
   roleMentions?: readonly RoleMentionForm[];
   leadingCommand?: string;
@@ -1492,7 +1557,14 @@ export function FilePathAwareMessageResponse({
             ...Object.values(defaultRemarkPlugins),
             // Before the leading command split: PR splitting rebuilds text nodes, which
             // would drop its `kbd` tag, and its new nodes have no source position.
-            ...(linkPullRequestRefs ? [remarkPullRequestRefs] : []),
+            ...(linkPullRequestRefs
+              ? [
+                  [
+                    remarkPullRequestRefs,
+                    typeof linkPullRequestRefs === "object" ? linkPullRequestRefs : {},
+                  ] as [typeof remarkPullRequestRefs, PullRequestRefOptions],
+                ]
+              : []),
             ...(mentionForms.length > 0
               ? [
                   [remarkPersonMentions, mentionForms, personMentionMarker] as [
@@ -1598,6 +1670,7 @@ export function ProseMarkdown({
   allowWorkspaceImages,
   personMentions,
   roleMentions,
+  linkPullRequestRefs,
 }: {
   children: string;
   className?: string;
@@ -1605,6 +1678,7 @@ export function ProseMarkdown({
   allowWorkspaceImages?: boolean;
   personMentions?: readonly PersonMentionForm[];
   roleMentions?: readonly RoleMentionForm[];
+  linkPullRequestRefs?: boolean | PullRequestRefOptions;
 }) {
   return (
     <FilePathAwareMessageResponse
@@ -1615,6 +1689,7 @@ export function ProseMarkdown({
       allowWorkspaceImages={allowWorkspaceImages}
       personMentions={personMentions}
       roleMentions={roleMentions}
+      linkPullRequestRefs={linkPullRequestRefs}
       className={cn(PROSE_MARKDOWN_CLASS, className)}
     >
       {children}

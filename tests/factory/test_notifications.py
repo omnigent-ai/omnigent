@@ -842,6 +842,42 @@ async def test_indented_list_mentions_reach_the_named_role(board: _Board) -> Non
 
 
 @pytest.mark.asyncio
+async def test_wake_comment_reaches_a_custom_router_by_name(board: _Board) -> None:
+    """A Wake comment reaches a custom router by name; the name grid is in test_mentions."""
+    from omnigent.factory.assignees import identity_assignee
+    from omnigent.factory.identity_store import ROUTER_SETTING
+
+    project = board.project()
+    router_name = "Product Manager"
+    router = board.role(project, router_name)
+    router_session = router.active_session_id
+    board.factory.settings.update(
+        project.id, actor_user_id=OWNER, changes={ROUTER_SETTING: router.id}
+    )
+    builder = board.role(project, "Builder")
+    # The card's Wake text: the router's name alone on its line, then the note.
+    wake = (
+        f"@{router_name}\nWake from the board: this ticket has had no one on it for 2h. "
+        "Please find out why and get it moving."
+    )
+    ticket = tickets.create_ticket(
+        board.factory,
+        board.person(project),
+        title="Stalled work",
+        labels=[{"key": "assignee", "value": identity_assignee(builder.id)}],
+    )["id"]
+    for event in board.factory.tickets.list_events(project.id, ticket).items:
+        board.factory.tickets.set_notification_state(event, NOTIFICATION_QUEUED)
+    board.comment(project, ticket, wake)
+
+    await board.worker.run_pass()
+
+    assert board.sent.to() == [router_session]
+    assert MENTIONED in board.sent.turns[0].text
+    assert board.states(project, ticket) == [NOTIFICATION_QUEUED]
+
+
+@pytest.mark.asyncio
 async def test_inactive_and_deleted_projects_do_not_starve_an_active_project(
     board: _Board, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1351,11 +1387,11 @@ async def test_each_project_is_read_and_delivered_in_its_workspace_as_its_owner(
 
 
 @pytest.mark.asyncio
-async def test_each_turn_acts_as_its_author_at_their_level_when_delivered(
+async def test_delivered_turns_keep_their_author_but_use_the_roles_authority(
     board: _Board,
     tmp_path: Path,
 ) -> None:
-    """Delivered turns preserve their author and use current grants lowered by any level cap."""
+    """Input trust checks the author's grant, while an admitted turn uses its role's authority."""
     project = board.project()
     lead = board.lead(project)
     builder = board.role(project, "Builder")
@@ -1394,7 +1430,7 @@ async def test_each_turn_acts_as_its_author_at_their_level_when_delivered(
     assert [turn.user_id for turn in board.sent.turns] == [EDITOR]
     assert turn_level(board.factory, project, TurnActor(EDITOR)) == LEVEL_READ
     replied = await call("ticket_comment", EDITOR, ticket_id=ticket, text="Done.")
-    assert replied["isError"] and "Editor" in replied["result"]["output"]
+    assert not replied["isError"], replied
     assert not (await call("ticket_get", EDITOR, ticket_id=ticket))["isError"]
     # A cap lowers the level a turn acts at, and never raises it.
     assert turn_level(board.factory, project, TurnActor(OWNER, level_cap=LEVEL_EDIT)) == LEVEL_EDIT

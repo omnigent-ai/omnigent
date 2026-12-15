@@ -169,11 +169,11 @@ const {
   createFloatingComposerPreloader,
   fadeInFloatingComposer,
   floatingComposerAppPagePath,
-  floatingComposerLaunchMessage,
+  floatingComposerLaunchNote,
   floatingComposerSessionPath,
   floatingComposerWindowOptions,
 } = require("./floating_composer_window");
-const { createFloatingLaunchOffers } = require("./floating_launch_offers");
+const { createFloatingLaunchNotes } = require("./floating_launch_notes");
 const {
   createFloatingComposerSupport,
   floatingComposerTarget,
@@ -433,7 +433,26 @@ const sshHosts = createSshHostStore(() => path.join(app.getPath("userData"), "ss
   onChange: onSshDestinationChanged,
 });
 const workspaceSshForwards = createWorkspaceSshForwards();
-const sshTargetChecks = createSshTargetChecks({ record: sshHosts.record });
+// Servers the user let read session files over SSH, saved in settings.json.
+const sshFileAccessServers = (settings) =>
+  Array.isArray(settings.ssh_file_access_servers) ? settings.ssh_file_access_servers : [];
+const sshTargetChecks = createSshTargetChecks({
+  record: sshHosts.record,
+  isServerAllowed: (serverUrl) => {
+    try {
+      return sshFileAccessServers(loadSettings({ strict: true })).includes(serverUrl);
+    } catch {
+      return false;
+    }
+  },
+  allowServer: (serverUrl) => {
+    const settings = loadSettings({ strict: true });
+    const servers = sshFileAccessServers(settings);
+    if (servers.includes(serverUrl)) return;
+    settings.ssh_file_access_servers = [...servers, serverUrl];
+    saveSettings(settings);
+  },
+});
 // Preview identity proofs must not approve workspace file access.
 const sshPreviewDestinations = createSshHostStore(
   () => path.join(app.getPath("userData"), "ssh-preview-hosts.json"),
@@ -517,18 +536,21 @@ async function approveTrustedRemoteHost(win, serverUrl, hostId) {
  */
 async function approveSshTarget(win, serverUrl, alias) {
   if (!win || win.isDestroyed()) return null;
+  const { host } = new URL(serverUrl);
   const { response } = await dialog.showMessageBox(win, {
     type: "question",
     buttons: ["Not now", "Allow"],
     defaultId: 0,
     cancelId: 0,
-    message: `Read this session's files over SSH from "${alias}"?`,
+    message: `Read session files over SSH for ${host}?`,
     detail:
-      `${new URL(serverUrl).host} says this session's host runs on the SSH destination "${alias}". ` +
+      `Server: ${serverUrl}\n\n` +
+      `${host} says this session's host runs on the SSH destination "${alias}". ` +
       "Omnigent would connect with your SSH config and keys, check that the host is there, and read files from it directly instead of through the server.\n\n" +
-      `Allow only if you recognize "${alias}".`,
+      "Allow covers every SSH destination this server suggests from now on, so Omnigent won't ask again for it. To be asked again for its new hosts, remove it from ssh_file_access_servers in the app's settings.json.\n\n" +
+      "Allow only if you trust this server.",
   });
-  return response === 1;
+  return win.isDestroyed() || windows.get(win)?.serverUrl !== serverUrl ? null : response === 1;
 }
 
 function startArcaHostConnect(serverUrl, deps) {
@@ -2010,7 +2032,7 @@ const rightSidebarWindow = createRightSidebarWindow({
 // Main-window documents that can render the floating New Agent panel (see registerIpc).
 const floatingComposerSupport = createFloatingComposerSupport();
 // Launch messages a routed main window may send itself (see the open-in-main-window handler).
-const floatingLaunchOffers = createFloatingLaunchOffers();
+const floatingLaunchNotes = createFloatingLaunchNotes();
 
 // "Show Omnigent from anywhere" (opt-in). macOS needs app-level activation to
 // come forward from another app. The floating panel's ⇧⌘Space is held only while a
@@ -5766,8 +5788,8 @@ function registerIpc() {
       contents.removeListener("render-process-gone", revoke);
       contents.removeListener("destroyed", revoke);
       floatingComposerSupport.revoke(contents.id);
-      // Offers to this document end now, so the panel delivers without waiting out the timeout.
-      floatingLaunchOffers.forgetTaker(contents);
+      // The document is replaced or gone: its shown notes leave with it, and queued ones wait.
+      floatingLaunchNotes.forgetDocument(contents);
       // A panel built ahead goes once its server has had no supporting page for a while; a
       // reload announces again within moments, which calls the release off.
       if (!floatingComposerSupport.serves(serverUrl)) {
@@ -5812,11 +5834,11 @@ function registerIpc() {
     else floatingComposerController.filePickerClosed(panel);
   });
 
-  // From the panel: a session it launched, or an app page it links to, in a main window of
-  // its server. The panel then hides.
+  // From the panel: a session it launched, or an app page it links to, in a main window of its
+  // server. A launch's note shows its message there; the panel posts the message itself.
   ipcMain.handle(
     "omnigent:floating-composer:open-in-main-window",
-    (event, routePath, launchMessage) => {
+    (event, routePath, _retiredMessage, launchNote) => {
       const panel = BrowserWindow.fromWebContents(event.sender);
       if (!isPinnedOriginSender(event) || !floatingComposerController?.isPanel(panel)) {
         return { ok: false, error: "not-composer" };
@@ -5832,71 +5854,60 @@ function registerIpc() {
       if (target && connectionAttempts.get(target)?.pending === true) {
         return { ok: false, error: "window-loading" };
       }
+      const note =
+        sessionPath === null
+          ? null
+          : floatingComposerLaunchNote(launchNote, sessionPath.slice("/c/".length));
       // A launched session or a linked page comes forward, over the app the user was in.
-      let offer = null;
       if (target) {
+        // Sent to the same webContents before the route, so the note is in place when it opens.
+        if (note !== null)
+          floatingLaunchNotes.deliver(target.webContents, note, serverUrl, event.sender);
         sendOpenPath(target, openPath);
         focusAndRestore(target);
-        const message = sessionPath === null ? null : floatingComposerLaunchMessage(launchMessage);
-        if (message !== null && floatingLaunchOffers.isTaker(target.webContents)) {
-          offer = floatingLaunchOffers.offer(target.webContents, {
-            sessionId: sessionPath.slice("/c/".length),
-            message,
-          });
-        }
       } else {
-        createWindow(undefined, { serverUrl, path: openPath });
+        const win = createWindow(undefined, { serverUrl, path: openPath });
+        if (note !== null)
+          floatingLaunchNotes.deliver(win.webContents, note, serverUrl, event.sender);
       }
       // focusAndRestore already brought the app forward on macOS.
       if (!target || process.platform !== "darwin") app.focus({ steal: true });
       // After a launch the next open starts at the default placement again.
       floatingComposerController.hide(panel, { resetFrame: sessionPath !== null });
-      if (offer === null) return { ok: true };
-      // Only the offer's outcome is awaited, and no window is focused after it, so a reopened panel keeps focus.
-      return offer.then((confirmed) => (confirmed ? { ok: true, delivery: "page" } : { ok: true }));
+      return { ok: true };
     },
   );
 
-  // From the panel: whether a launch's first message would go to a window that can send it.
-  ipcMain.handle("omnigent:floating-composer:can-hand-off", (event) => {
-    const panel = BrowserWindow.fromWebContents(event.sender);
-    if (!isPinnedOriginSender(event) || !floatingComposerController?.isPanel(panel)) return false;
-    const target = appWindowOfServer(floatingComposerController.serverUrlFor(panel));
-    return (
-      target !== undefined &&
-      connectionAttempts.get(target)?.pending !== true &&
-      floatingLaunchOffers.isTaker(target.webContents)
-    );
-  });
-
-  // From a main window's top document: whether it sends the first messages of launches offered
-  // to it, for its server. Its unsubscribe sends false.
-  ipcMain.on("omnigent:floating-composer:launch-takers", (event, subscribed) => {
+  // From a main window's top document: whether it shows the launch notes sent to its server.
+  // Its unsubscribe sends false.
+  ipcMain.on("omnigent:floating-composer:launch-notes", (event, subscribed) => {
     const win = BrowserWindow.fromWebContents(event.sender);
     if (!isPinnedOriginSender(event) || !isMainWindow(win)) return;
     if (event.senderFrame !== event.sender.mainFrame) return;
-    if (subscribed !== true) floatingLaunchOffers.forgetTaker(event.sender);
+    if (subscribed !== true) floatingLaunchNotes.forgetTaker(event.sender);
     else if (floatingComposerSupport.supports(event.sender.id, windows.get(win).serverUrl)) {
-      floatingLaunchOffers.addTaker(event.sender);
+      floatingLaunchNotes.addTaker(event.sender, windows.get(win).serverUrl);
     }
   });
 
-  // From a main window's top document: the message of a launch offered to it, once.
-  ipcMain.handle("omnigent:floating-composer:launch-take", (event, offerId) => {
-    if (!isPinnedOriginSender(event) || event.senderFrame !== event.sender.mainFrame) return null;
-    return floatingLaunchOffers.take(event.sender, offerId);
+  // From the panel: its launch gave up on the message, so the note leaves the window holding it.
+  ipcMain.on("omnigent:floating-composer:launch-note-withdraw", (event, withdrawal) => {
+    const panel = BrowserWindow.fromWebContents(event.sender);
+    if (!isPinnedOriginSender(event) || !floatingComposerController?.isPanel(panel)) return;
+    const { sessionId, stableId } = withdrawal ?? {};
+    if (typeof sessionId === "string" && typeof stableId === "string") {
+      floatingLaunchNotes.withdraw(sessionId, stableId, event.sender);
+    }
   });
 
-  // From a main window's top document: it has rebuilt the offered message and will send it.
-  ipcMain.handle("omnigent:floating-composer:launch-confirm", (event, offerId) => {
-    if (!isPinnedOriginSender(event) || event.senderFrame !== event.sender.mainFrame) return false;
-    return floatingLaunchOffers.confirm(event.sender, offerId);
-  });
-
-  // From a main window's top document: it won't send the offered message, so the panel delivers.
-  ipcMain.handle("omnigent:floating-composer:launch-decline", (event, offerId) => {
-    if (!isPinnedOriginSender(event) || event.senderFrame !== event.sender.mainFrame) return false;
-    return floatingLaunchOffers.decline(event.sender, offerId);
+  // From the panel: its message was posted, so the copy takes the note's place.
+  ipcMain.on("omnigent:floating-composer:launch-note-settle", (event, settlement) => {
+    const panel = BrowserWindow.fromWebContents(event.sender);
+    if (!isPinnedOriginSender(event) || !floatingComposerController?.isPanel(panel)) return;
+    const { sessionId, stableId } = settlement ?? {};
+    if (typeof sessionId === "string" && typeof stableId === "string") {
+      floatingLaunchNotes.settle(sessionId, stableId, event.sender);
+    }
   });
 
   // Dock/taskbar badge. Each window's SPA reports ITS unread count; the

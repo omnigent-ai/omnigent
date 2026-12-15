@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
 
+import click
 import httpx
 import pytest
 import respx
@@ -765,6 +766,82 @@ def test_import_command_continues_batch_after_network_failure(tmp_path: Path) ->
     assert "Imported: 1" in result.output
     assert "Failed: 1" in result.output
     assert "Could not reach the Omnigent server" in result.output
+
+
+@respx.mock
+def test_import_command_reports_a_ban_as_the_servers_rejection(tmp_path: Path) -> None:
+    """The administrator ban ends a single import after one send, as the ban itself."""
+    from omnigent.server_rejection import BAN_DETAIL, ServerRejectionError
+
+    session_id = "a1b2c3d4-1234-5678-9abc-def0123456b0"
+    _write_claude_transcript(tmp_path, session_id, text="prompt")
+    route = respx.post(f"{_BASE}/v1/imports").mock(
+        return_value=httpx.Response(403, json={"detail": BAN_DETAIL})
+    )
+
+    with patch("omnigent.cli._resolve_attach_server", return_value=_BASE):
+        result = CliRunner().invoke(
+            cli,
+            ["import", "--harness", "claude", "--session", session_id],
+            env={"HOME": str(tmp_path)},
+            standalone_mode=False,
+        )
+
+    assert isinstance(result.exception, ServerRejectionError), result.output
+    assert result.exception.rejection.banned
+    assert len(route.calls) == 1
+
+
+@respx.mock
+@pytest.mark.parametrize("other_failure", [False, True], ids=["only-rate-limited", "mixed"])
+def test_import_command_batch_reports_the_rate_limit_only_if_every_failure_was_one(
+    tmp_path: Path, other_failure: bool
+) -> None:
+    """A batch ends with the rate limit only when each chat that failed was rate limited.
+
+    One chat's 429 is past the retry budget, so it's reported without a wait. Another
+    chat's ordinary failure keeps the plain error, so a script can tell the two apart.
+    """
+    from omnigent.server_rejection import RATE_LIMITED_EXIT_CODE, ServerRejectionError
+
+    session_ids = [f"a1b2c3d4-1234-5678-9abc-def0123456b{index}" for index in (1, 2, 3)]
+    for modified_at, session_id in enumerate(session_ids, start=1):
+        _write_claude_transcript(
+            tmp_path, session_id, text=f"prompt {modified_at}", modified_at=modified_at
+        )
+    limited, plain = session_ids[0], session_ids[1]
+
+    def _respond(request: httpx.Request) -> httpx.Response:
+        ext = json.loads(request.content)["external_session_id"]
+        if ext == limited:
+            return httpx.Response(429, headers={"retry-after": "120"}, json={"detail": "slow"})
+        if ext == plain and other_failure:
+            return httpx.Response(422, json={"error": {"message": "invalid transcript"}})
+        return httpx.Response(
+            201, json={"session_id": f"imported-{ext[-2:]}", "status": "imported", "item_count": 1}
+        )
+
+    route = respx.post(f"{_BASE}/v1/imports").mock(side_effect=_respond)
+
+    with patch("omnigent.cli._resolve_attach_server", return_value=_BASE):
+        result = CliRunner().invoke(
+            cli,
+            ["import", "--harness", "claude", "--last", "3"],
+            env={"HOME": str(tmp_path)},
+            standalone_mode=False,
+        )
+
+    assert len(route.calls) == 3
+    assert f"Failed: {2 if other_failure else 1}" in result.output
+    if other_failure:
+        assert isinstance(result.exception, click.ClickException)
+        assert not isinstance(result.exception, ServerRejectionError)
+    else:
+        assert isinstance(result.exception, ServerRejectionError), result.output
+        assert result.exception.rejection.exit_code == RATE_LIMITED_EXIT_CODE
+        assert str(result.exception) == (
+            "1 session(s) failed to import: Rate limited by the server; retry in 120 s."
+        )
 
 
 def test_import_command_requires_exactly_one_session_selector() -> None:

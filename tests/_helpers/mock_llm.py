@@ -55,6 +55,12 @@ def captured_tool_result(requests: list[dict], call_id: str) -> str:
     ``function_call_output`` item, so every harness reports it. Returns the
     result's own text verbatim — the runner's JSON — not a re-encoded copy.
     """
+    found = find_captured_tool_result(requests, call_id)
+    return f"no captured tool result for {call_id!r}" if found is None else found
+
+
+def find_captured_tool_result(requests: list[dict], call_id: str) -> str | None:
+    """Like :func:`captured_tool_result`, but ``None`` when the call has no result yet."""
     for request in reversed(requests):
         if not isinstance(request, dict):
             continue
@@ -77,7 +83,7 @@ def captured_tool_result(requests: list[dict], call_id: str) -> str:
                 and entry.get("call_id") == call_id
             ):
                 return tool_result_text(entry.get("output"), error=None)
-    return f"no captured tool result for {call_id!r}"
+    return None
 
 
 def tool_result_text(payload: object, *, error: object) -> str:

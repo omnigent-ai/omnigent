@@ -1550,6 +1550,20 @@ def test_spec_resolve_error_detail_relays_credential_remedy(
     assert "conv_x" not in detail
 
 
+def test_spec_resolve_error_detail_says_rate_limited_plainly() -> None:
+    """A spec fetch still rate limited after its wait reads as a rate limit, not a runner fault."""
+    from omnigent.runner._entry import AgentSpecFetchError
+    from omnigent.runner.app import _spec_resolve_error_detail
+
+    error = AgentSpecFetchError(
+        "spec_resolver: GET /v1/sessions/conv_x/agent/contents failed with HTTP 429"
+    )
+
+    assert _spec_resolve_error_detail(error) == (
+        "Could not load the agent spec: rate limited by the server. Try again in a minute."
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "failure",
@@ -16282,6 +16296,71 @@ async def test_shared_agent_selections_are_isolated_and_revision_recovers_missed
 
 
 @pytest.mark.asyncio
+async def test_a_session_start_saying_host_chrome_is_off_stops_its_watches_then(monkeypatch):
+    """The envelope's off answer stops idle watches and an action setting up, at once."""
+    from omnigent.entities import Conversation
+    from omnigent.runner import chrome_browser_agent_watch
+    from omnigent.runner.session_init_protocol import build_runner_session_init_payload
+
+    closed: list[str] = []
+
+    class _IdleWatch:
+        ended = False
+        in_use = False
+
+        def retire(self) -> None:
+            self.ended = True
+
+        async def close(self) -> None:
+            closed.append("page-1")
+
+    monkeypatch.setattr(chrome_browser_agent_watch, "_watches", {"page-1": _IdleWatch()})
+    # Another session's first action was admitted and is still setting up.
+    admitted = chrome_browser_agent_watch.watch_generation()
+    sid = "conv_host_chrome_off"
+
+    async def resolver(agent_id, session_id=None):
+        return AgentSpec(spec_version=1, name="host-chrome-off")
+
+    app = create_runner_app(
+        process_manager=cast(
+            HarnessProcessManager, _FakeProcessManager(_RecordingHarnessClient([]))
+        ),
+        spec_resolver=resolver,
+        server_client=NullServerClient(),
+    )
+    conv = Conversation(
+        id=sid,
+        agent_id="ag_host_chrome_off",
+        runner_id="runner_test",
+        created_at=0,
+        updated_at=0,
+        root_conversation_id=sid,
+    )
+    payload = build_runner_session_init_payload(
+        conv, server_version="t", chrome_browser_agent_tools=False
+    )
+    async with _runner_test_client(app) as http:
+        response = await http.post("/v1/sessions", json=payload)
+        assert response.status_code in (200, 201), response.text
+
+    assert closed == ["page-1"]
+    assert not chrome_browser_agent_watch.has_tab_watches()
+
+    async def never_connect(url: str) -> Any:
+        raise AssertionError("the admitted action opened a watch")
+
+    with pytest.raises(chrome_browser_agent_watch.WatchesStopped):
+        await chrome_browser_agent_watch.ensure_tab_watch(
+            "page-2",
+            "ws://127.0.0.1:9/devtools/browser",
+            connect=never_connect,
+            on_end=lambda _target: None,
+            admitted=admitted,
+        )
+
+
+@pytest.mark.asyncio
 async def test_routing_flip_rebuilds_advertised_tools_without_dropping_mcp(monkeypatch):
     """A routing change reaches the advertised tools and keeps the MCP tools.
 
@@ -16540,3 +16619,65 @@ async def test_eager_mcp_cache_keeps_named_child_scope_after_revision_change(mon
             assert response.status_code == 200, response.text
             assert "Worker instructions." in recording.posted_bodies[-1]["instructions"]
             assert "Root instructions." not in recording.posted_bodies[-1]["instructions"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delivery", ["merged", "queued"])
+async def test_turn_opener_echo_survives_merged_and_queued_inputs(
+    started_manager: HarnessProcessManager,
+    delivery: str,
+) -> None:
+    import uuid
+
+    opening_id, later_id = uuid.uuid4().hex, uuid.uuid4().hex
+    session_id = uuid.uuid4().hex
+    async with httpx.AsyncClient(
+        base_url="http://server",
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, json={"data": []})),
+    ) as server:
+        app = create_runner_app(process_manager=started_manager, server_client=server)
+        observed: list[dict[str, Any]] = []
+
+        def saw_start() -> bool:
+            queue = app.state.session_event_queues.get(session_id)
+            while queue is not None and not queue.empty():
+                observed.append(queue.get_nowait())
+            return any(event.get("type") == "response.in_progress" for event in observed)
+
+        async with _runner_test_client(app) as http:
+            body = {"type": "message", "role": "user", "model": "test/turn-opener"}
+            accepted = await http.post(
+                f"/v1/sessions/{session_id}/events",
+                json={
+                    **body,
+                    "persisted_item_id": opening_id,
+                    "content": [{"type": "input_text", "text": "opening"}],
+                },
+            )
+            assert accepted.status_code == 202, accepted.text
+            await poll_until_async(saw_start, timeout_s=20)
+            buffered = await http.post(
+                f"/v1/sessions/{session_id}/events",
+                json={
+                    **body,
+                    "persisted_item_id": later_id,
+                    "content": [{"type": "input_text", "text": delivery}],
+                },
+            )
+            assert buffered.status_code == 202, buffered.text
+            observed.extend(
+                await _drain_turn_events(
+                    app.state.session_event_queues,
+                    session_id,
+                    until_status="idle",
+                    timeout=20,
+                )
+            )
+    starts = [event for event in observed if event.get("type") == "response.in_progress"]
+    assert len(starts) == (2 if delivery == "merged" else 3), observed
+    assert [event.get("persisted_item_id") for event in starts] == (
+        [opening_id, opening_id] if delivery == "merged" else [opening_id, opening_id, later_id]
+    )
+    assert starts[0]["response"]["id"] == starts[1]["response"]["id"]
+    if delivery == "queued":
+        assert starts[-1]["response"]["id"] != starts[0]["response"]["id"]

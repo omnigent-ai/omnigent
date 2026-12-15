@@ -13,6 +13,7 @@ from omnigent.factory.beta.store import PAGE_MAX, BetaStoreError, Doc
 from omnigent.factory.instructions import UNTRUSTED_INPUT_NOTICE, WRAPPER_TAGS, defuse_tags
 from omnigent.factory.project_settings import validate_mandate
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE
+from omnigent.server.project_text_refresh import refresh_after_project_text_edit
 
 if TYPE_CHECKING:
     from omnigent.factory.beta.tools import BetaToolCall
@@ -123,7 +124,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         proposal_id: str,
         caller: Annotated[BetaCaller, Depends(gate.project(min_level=LEVEL_MANAGE))],
     ) -> dict[str, bool]:
-        def save() -> None:
+        def save() -> Any:
             runtime = request.app.state.factory
             doc = runtime.beta.get_doc(caller.project.id, "mandate_proposal", proposal_id)
             if doc is None or (text := _proposal_text(doc)) is None:
@@ -137,8 +138,11 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             if project is None:
                 raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
             runtime.beta.delete_doc(caller.project.id, "mandate_proposal", proposal_id)
+            return project
 
-        await asyncio.to_thread(save)
+        project = await asyncio.to_thread(save)
+        # Running sessions get the accepted mandate, as with a settings edit.
+        refresh_after_project_text_edit(request.app, project)
         return {"accepted": True}
 
     @router.post(path + "/{proposal_id}/dismiss")

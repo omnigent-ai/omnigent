@@ -8,6 +8,7 @@ the owner, so text that spells a wrapper tag in any form can't open a second blo
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import hashlib
 import uuid
 from collections.abc import Iterator
@@ -350,6 +351,56 @@ async def test_with_factory_off_an_init_carries_no_text_without_a_thread_or_a_re
     sent = await session_instructions.with_session_instructions(sent, session)
     envelope = sent[SESSION_INIT_PAYLOAD_KEY]
     assert isinstance(envelope, dict) and envelope["session_instructions"] == ""
+
+
+async def test_only_the_lead_is_offered_setup_project_and_only_while_beta_is_open(
+    db_uri: str,
+    runtime: FactoryRuntime,
+    flag: dict[str, bool],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project_id, plain_project_id = _project(db_uri), _project(db_uri, opted_in=False)
+    reviewer = SqlAlchemyProjectIdentityStore(db_uri).create_identity(
+        project_id, actor_user_id=None, name="Reviewer", instructions="Review every PR."
+    )
+    provider = FactoryInstructionsProvider(runtime)
+    monkeypatch.setattr(session_instructions, "_providers", [provider])
+
+    async def offered(session: Conversation) -> object:
+        session = dataclasses.replace(session, agent_id="agent_instr")
+        payload = build_runner_session_init_payload(session, server_version="1.0")
+        sent = await session_instructions.with_session_instructions(payload, session)
+        return sent[SESSION_INIT_PAYLOAD_KEY]["session_skills"]  # type: ignore[index]
+
+    lead = _session(project_id, LEAD_IDENTITY_UUID)
+    assert await offered(lead) == ["setup-project"]
+    assert await offered(_session(project_id, reviewer.id)) == []
+    assert await offered(_session(project_id)) == []
+    # The Lead's label on a project without Factory, or on a session in no project.
+    assert await offered(_session(plain_project_id, LEAD_IDENTITY_UUID)) == []
+    assert await offered(dataclasses.replace(lead, project_id=None)) == []
+
+    # Mandate proposals need beta storage, and the flag turns Factory off at once.
+    monkeypatch.setattr(runtime, "_beta_ready", lambda: False)
+    assert await offered(lead) == []
+    monkeypatch.setattr(runtime, "_beta_ready", None)
+    flag["on"] = False
+    assert await offered(lead) == []
+
+
+def test_a_cold_offer_check_reads_the_project_and_its_lead_once(
+    db_uri: str, runtime: FactoryRuntime
+) -> None:
+    """The skill menu asks with no cached gate, so its one check reads each row once."""
+    lead = _session(_project(db_uri), LEAD_IDENTITY_UUID)
+
+    with recorded_statements(db_uri) as statements:
+        offered = FactoryInstructionsProvider(runtime).current_skills(lead)
+
+    assert offered == {"setup-project"}
+    reads = [statement for statement in statements if not statement.startswith("PRAGMA")]
+    assert sum("FROM projects" in statement for statement in reads) == 1
+    assert sum("FROM project_identities" in statement for statement in reads) == 1
 
 
 HOME_SPACE_HEADING = "## Home space"

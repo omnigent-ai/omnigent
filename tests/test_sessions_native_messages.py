@@ -67,6 +67,29 @@ def test_codex_native_session_uses_codex_harness_for_web_messages() -> None:
     }
 
 
+def test_each_native_message_carries_the_servers_host_chrome_answer_now(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.server import feature_flags
+    from omnigent.server.feature_flags import Feature, FeatureFlags
+    from omnigent.server.routes import sessions as sessions_routes
+
+    enabled: set[Feature] = {Feature.CHROME_BROWSER}
+    monkeypatch.setattr(
+        feature_flags, "_serving_feature_flags", lambda: FeatureFlags(frozenset(enabled))
+    )
+    conv = _conversation_with_wrapper("codex-native-ui")
+
+    def forwarded() -> object:
+        event = sessions_routes._build_native_terminal_message_event(conv, _message_event())
+        return event.get("chrome_browser_agent_tools")
+
+    assert forwarded() is False
+    # Turned on live: the session's next message says so, with no reconnect.
+    enabled.add(Feature.CHROME_BROWSER_AGENT_TOOLS)
+    assert forwarded() is True
+
+
 def test_kiro_native_session_uses_kiro_harness_for_web_messages() -> None:
     """Kiro-native web messages use the native bypass, like Codex."""
     from omnigent.server.routes import sessions as sessions_routes
@@ -312,7 +335,7 @@ async def test_native_terminal_check_asks_again_after_a_failed_lookup(
     from omnigent.server.routes._sessions.orchestration import _NativeTerminalCheck
 
     answers = iter([None, "codex-native"])
-    monkeypatch.setattr(sessions_routes, "_resolve_harness", lambda _c: next(answers))
+    monkeypatch.setattr(sessions_routes, "_resolve_harness", lambda _c, **_kwargs: next(answers))
     check = _NativeTerminalCheck()
     conv = _chat_first_conversation()
 
@@ -330,7 +353,7 @@ async def test_native_terminal_check_reuses_a_resolved_answer_until_the_selectio
 
     resolved: list[Conversation] = []
 
-    def resolve(conv: Conversation) -> str:
+    def resolve(conv: Conversation, **_kwargs: object) -> str:
         resolved.append(conv)
         return conv.harness_override or "claude-sdk"
 

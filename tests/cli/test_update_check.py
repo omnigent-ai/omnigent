@@ -1808,6 +1808,15 @@ def test_resolve_index_url_ignores_non_default_uv_index(
     """A supplementary ``[[index]]`` (no ``default``) does not override pypi.org."""
     from omnigent.update_check import _resolve_index_url
 
+    # Isolate the host's system mirror while exercising the real user config parser.
+    read_text = Path.read_text
+
+    def isolated_read_text(path: Path, *args, **kwargs):
+        if path == Path("/etc/uv/uv.toml"):
+            raise FileNotFoundError(path)
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", isolated_read_text)
     _delenv_index(monkeypatch)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
     monkeypatch.setattr("omnigent.update_check._index_from_pip_config", lambda: "")

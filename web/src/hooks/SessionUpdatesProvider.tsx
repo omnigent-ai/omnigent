@@ -36,12 +36,17 @@ import { hashKey, type QueryClient, useQueryClient } from "@tanstack/react-query
 import { getCurrentUserId } from "@/lib/identity";
 import { useActiveConversationId } from "@/hooks/useActiveConversationId";
 import { useReducedUiPolling } from "@/hooks/useReducedUiPolling";
-import { childSessionsQueryKey, type ChildSessionInfo } from "@/hooks/useChildSessions";
+import {
+  childSessionsQueryKey,
+  refreshChildSessions,
+  type ChildSessionInfo,
+} from "@/hooks/useChildSessions";
 import {
   isSessionArchiving,
   isSessionDeleting,
   markRecentlyCreated,
   withMoveTombstone,
+  withPendingTitle,
 } from "@/hooks/useConversations";
 import { muteReadMarker, onMuteRecheck, reconcileMuteLabel } from "@/lib/sessionMute";
 import {
@@ -128,7 +133,9 @@ function applyItemsToCache(
       item.id,
       nullsToUndefined(
         reconcileMuteLabel(
-          withMoveTombstone(isSessionArchiving(item.id) ? { ...item, archived: true } : item),
+          withPendingTitle(
+            withMoveTombstone(isSessionArchiving(item.id) ? { ...item, archived: true } : item),
+          ),
           readMarker,
         ),
       ),
@@ -729,9 +736,7 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
               childRowFingerprintsRef.current.delete(item.id);
             }
           }
-          for (const parentId of parentIds) {
-            void queryClient.invalidateQueries({ queryKey: childSessionsQueryKey(parentId) });
-          }
+          for (const parentId of parentIds) refreshChildSessions(queryClient, parentId);
           const targets = applyItemsToCache(
             queryClient,
             frame.items,
