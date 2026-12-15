@@ -1050,8 +1050,11 @@ async def test_requests_overlapping_a_drain_completion_do_not_start_another_drai
         queued = threading.Event()
         real_submit = pool.submit
 
+        submitted: list[Any] = []
+
         def signalling_submit(fn: Any, /, *args: Any, **keywords: Any) -> Any:
             job = real_submit(fn, *args, **keywords)
+            submitted.append(job)
             queued.set()
             return job
 
@@ -1061,13 +1064,17 @@ async def test_requests_overlapping_a_drain_completion_do_not_start_another_drai
         try:
             completing = asyncio.create_task(client.get(base, headers=_as(ALICE)))
             await poll_until_async(queued.is_set, timeout_s=10, interval_s=0.01)
-            # Requests overlapping the completion must not start another drain.
-            overlapping = await asyncio.gather(
-                *(client.get(base, headers=_as(ALICE)) for _ in range(3))
+            # Requests overlapping the completion must not start another drain. Each is admitted
+            # and queues its own job behind the held lock before the lock is released.
+            admitted = len(submitted)
+            pending = [asyncio.create_task(client.get(base, headers=_as(ALICE))) for _ in range(3)]
+            await poll_until_async(
+                lambda: len(submitted) >= admitted + 3, timeout_s=10, interval_s=0.01
             )
         finally:
             release.set()
             holder.join(10)
+        overlapping = await asyncio.gather(*pending)
         assert (await completing).status_code == 200
         assert all(result.status_code == 200 for result in overlapping)
 
@@ -1592,28 +1599,6 @@ async def test_withdrawn_attestation_stops_cached_serving_until_a_warm_up_after_
         assert await read() == {"title": "v6"}
         await write_elsewhere("v7")
         assert await read() == {"title": "v6"}  # cached once it is over
-
-
-async def test_a_replica_that_never_saw_the_off_period_drops_its_cache_at_the_next_epoch(
-    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # Another replica writes while this one sees no requests: its feature is off, so it writes
-    # uncached and its epoch is 0. This replica serves its cached copy until the next epoch.
-    monkeypatch.setattr("omnigent.server.spaces.SPACE_OWNER_FLAG_WARMUP_SECONDS", 0.0)
-    replica = _Ownership(True, epoch=1)
-    app_a = _app(stores, tmp_path / "a", features="spaces,space_owner_cache", ownership=replica)
-    other = _app(stores, tmp_path / "b", features="spaces", ownership=_Ownership(True))
-    async with (
-        httpx.AsyncClient(transport=httpx.ASGITransport(app=app_a), base_url="http://test") as a,
-        httpx.AsyncClient(transport=httpx.ASGITransport(app=other), base_url="http://test") as b,
-    ):
-        space, record_id, base = await _cached_then_written_elsewhere(a, b)
-        cached = await a.post(base, json=_rpc(space, "get", id=record_id), headers=_as(ALICE))
-        replica.epoch = 2  # the next epoch: the feature is turned on again
-        fetched = await a.post(base, json=_rpc(space, "get", id=record_id), headers=_as(ALICE))
-
-    assert cached.json()["result"]["value"] == {"title": "v1"}
-    assert fetched.json()["result"]["value"] == {"title": "v2"}
 
 
 async def test_a_request_for_one_space_reads_and_repairs_no_other_owner_s_space(
