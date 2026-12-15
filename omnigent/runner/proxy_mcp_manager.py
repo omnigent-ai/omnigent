@@ -470,6 +470,7 @@ class ProxyMcpManager:
             }
 
         reattaching = False
+        # This deadline bounds reconnect waits; POSTs keep their existing timeouts.
         reconnect_deadline: float | None = None
 
         async def _wait_to_reattach(
@@ -500,8 +501,6 @@ class ProxyMcpManager:
                     "runner operation"
                 ) from cause
             try:
-                if remaining <= 0:
-                    raise TimeoutError
                 await pending_approvals.wait_for_server_reconnect(
                     request_generation,
                     timeout_seconds=remaining,

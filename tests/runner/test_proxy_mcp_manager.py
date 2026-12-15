@@ -1052,20 +1052,32 @@ async def test_call_tool_server_reattach_failure_keeps_operation_evidence(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("lost_by", ["transport_error", 502, 503, 504])
-@pytest.mark.parametrize("repeated", [False, True])
+@pytest.mark.parametrize(
+    ("lost_by", "repeated", "already_reconnected"),
+    [
+        (lost_by, repeated, False)
+        for lost_by in ["transport_error", 502, 503, 504]
+        for repeated in [False, True]
+    ]
+    + [pytest.param(502, True, True, id="exhausted-budget-already-reconnected")],
+)
 async def test_call_tool_reattach_shares_120_second_budget(
     monkeypatch: pytest.MonkeyPatch,
     lost_by: str | int,
     repeated: bool,
+    already_reconnected: bool,
 ) -> None:
     clock, _ = _virtual_clock(monkeypatch)
     waits: list[float] = []
     registry = McpExecutionRegistry()
+    original_reconnect = pending_approvals.wait_for_server_reconnect
+    executions = 0
 
     async def reconnect(after_generation: int, *, timeout_seconds: float) -> int:
         assert registry._operation_leases
         waits.append(timeout_seconds)
+        if already_reconnected and len(waits) == 2:
+            return await original_reconnect(after_generation, timeout_seconds=timeout_seconds)
         if repeated and len(waits) == 1:
             clock["now"] += 80
             pending_approvals.notify_server_reconnect()
@@ -1076,8 +1088,30 @@ async def test_call_tool_reattach_shares_120_second_budget(
     monkeypatch.setattr(pending_approvals, "wait_for_server_reconnect", reconnect)
     calls: list[dict[str, Any]] = []
 
-    def respond(request: httpx.Request) -> httpx.Response:
-        calls.append(json.loads(request.content))
+    async def work() -> McpExecutionResult:
+        nonlocal executions
+        executions += 1
+        return McpExecutionResult(
+            status_code=200,
+            content={"result": {"content": [{"type": "text", "text": "original result"}]}},
+        )
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        calls.append(body)
+        if already_reconnected:
+            executed = await registry.execute(
+                session_id="conv_test",
+                operation_id=body["params"][MCP_OPERATION_ID_PARAM],
+                step="initial",
+                params={"name": "github__deploy", "arguments": {}},
+                run=work,
+            )
+            if len(calls) == 2:
+                clock["now"] = 120.0
+                pending_approvals.notify_server_reconnect()
+            if len(calls) == 3:
+                return httpx.Response(executed.status_code, json=executed.content)
         if lost_by == "transport_error":
             raise httpx.ReadError("response lost", request=request)
         return httpx.Response(lost_by)
@@ -1089,11 +1123,17 @@ async def test_call_tool_reattach_shares_120_second_budget(
             base_url="http://ap-server",
         ) as client:
             manager = ProxyMcpManager("conv_test", client, execution_registry=registry)
-            with pytest.raises(RuntimeError, match=r"no replacement.*120s"):
-                await manager.call_tool(None, "github__deploy", {})
-        assert waits == ([120.0, 40.0] if repeated else [120.0])
+            if already_reconnected:
+                assert await manager.call_tool(None, "github__deploy", {}) == "original result"
+                assert executions == 1
+            else:
+                with pytest.raises(RuntimeError, match=r"no replacement.*120s"):
+                    await manager.call_tool(None, "github__deploy", {})
+        assert waits == (
+            [120.0, 0.0] if already_reconnected else [120.0, 40.0] if repeated else [120.0]
+        )
         assert clock["now"] == 120.0
-        assert len(calls) == (2 if repeated else 1)
+        assert len(calls) == (3 if already_reconnected else 2 if repeated else 1)
         assert all(call["params"] == calls[0]["params"] for call in calls)
         assert not registry._operation_leases
     finally:
