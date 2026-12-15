@@ -15,11 +15,14 @@ import os
 import sys
 from typing import TYPE_CHECKING
 
-import uvicorn.server
 from uvicorn.main import STARTUP_FAILURE
+
+from omnigent.server.accept_drain import AcceptDrainingServer
 
 if TYPE_CHECKING:
     import socket
+
+    import uvicorn
 
 # Seconds uvicorn waits for active connections after SIGTERM before
 # force-closing them. SSE streams drain themselves in
@@ -34,8 +37,11 @@ SERVER_GRACEFUL_SHUTDOWN_TIMEOUT_S = int(
 )
 
 
-class ShutdownSignalingServer(uvicorn.server.Server):
+class ShutdownSignalingServer(AcceptDrainingServer):
     """uvicorn.Server that drains SSE subscribers before the graceful wait.
+
+    It also accepts every queued connection per loop wake under uvloop (see
+    :mod:`omnigent.server.accept_drain`).
 
     ``Server.shutdown()`` runs in order: (1) close sockets, (2)
     ``asyncio.wait_for(_wait_tasks_to_complete(), timeout=…)``, (3) force-cancel

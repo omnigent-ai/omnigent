@@ -1,0 +1,169 @@
+"""Accept every queued connection on each loop wake under uvloop.
+
+uvloop's bundled libuv (1.48 in uvloop 0.22, still so in 1.53) calls
+``accept()`` once per readiness event: ``uv__server_io`` takes one connection
+and returns to the loop. While the loop is busy, each iteration takes one new
+connection off the listen queue, so a burst of N fresh connections (browser
+reconnects, WebSocket upgrades, runner and host tunnels after a restart) waits
+N busy iterations to be accepted, seconds under load, even though timer lag
+looks fine. Stdlib asyncio drains up to ``backlog`` connections per wake.
+
+:class:`AcceptDrainingServer` restores that: after uvicorn starts listening it
+watches a duplicate of each listening socket and, when it is readable, accepts
+until the queue is empty, handing each socket to the loop with
+``connect_accepted_socket`` and uvicorn's own protocol, the same transport
+uvicorn's server would create. The listener itself is unchanged: no extra
+sockets, no ``SO_REUSEPORT``, no thread. ``OMNIGENT_ACCEPT_DRAIN=0`` turns it
+off.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import errno
+import logging
+import os
+import socket
+from typing import TYPE_CHECKING, Any
+
+import uvicorn.server
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+logger = logging.getLogger(__name__)
+
+ACCEPT_DRAIN_ENV = "OMNIGENT_ACCEPT_DRAIN"
+# asyncio's base_events.ACCEPT_RETRY_DELAY: pause after running out of fds.
+_RESOURCE_RETRY_DELAY_S = 1.0
+_RESOURCE_ERRNOS = frozenset({errno.EMFILE, errno.ENFILE, errno.ENOBUFS, errno.ENOMEM})
+
+
+def accept_drain_enabled() -> bool:
+    """Whether :class:`AcceptDrainingServer` drains listen queues (default on)."""
+    return os.environ.get(ACCEPT_DRAIN_ENV, "1").strip().lower() not in {"0", "false", "no", "off"}
+
+
+def _is_uvloop(loop: asyncio.AbstractEventLoop) -> bool:
+    return type(loop).__module__.split(".", 1)[0] == "uvloop"
+
+
+class _ListenQueueDrain:
+    """Accept everything queued on one listening socket each time it is readable."""
+
+    def __init__(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        listener_fd: int,
+        protocol_factory: Callable[[], asyncio.Protocol],
+        max_per_wake: int,
+    ) -> None:
+        self._loop = loop
+        self._protocol_factory = protocol_factory
+        self._max_per_wake = max(1, max_per_wake)
+        # A second descriptor for the same listening socket, so the reader
+        # never touches the descriptor uvloop's server owns, and closing ours
+        # leaves that listener open.
+        self._sock = socket.socket(fileno=os.dup(listener_fd))
+        self._sock.setblocking(False)
+        self._pending: set[asyncio.Task[Any]] = set()
+        self._retry: asyncio.TimerHandle | None = None
+        self._closed = False
+        loop.add_reader(self._sock.fileno(), self._on_readable)
+
+    def _on_readable(self) -> None:
+        for _ in range(self._max_per_wake):
+            try:
+                conn, _addr = self._sock.accept()
+            except (BlockingIOError, InterruptedError):
+                return
+            except ConnectionAbortedError:
+                continue
+            except OSError as exc:
+                if exc.errno not in _RESOURCE_ERRNOS:
+                    raise
+                # Out of descriptors: stop watching for a moment rather than
+                # failing accept() every iteration. uvloop's own listener keeps
+                # its one-per-wake accept with libuv's EMFILE handling.
+                logger.warning("accept drain paused for %.0f s: %s", _RESOURCE_RETRY_DELAY_S, exc)
+                self._loop.remove_reader(self._sock.fileno())
+                self._retry = self._loop.call_later(_RESOURCE_RETRY_DELAY_S, self._resume)
+                return
+            self._hand_off(conn)
+
+    def _hand_off(self, conn: socket.socket) -> None:
+        conn.setblocking(False)
+        task = self._loop.create_task(
+            self._loop.connect_accepted_socket(self._protocol_factory, conn)
+        )
+        self._pending.add(task)
+        task.add_done_callback(lambda done: self._handed_off(done, conn))
+
+    def _handed_off(self, task: asyncio.Task[Any], conn: socket.socket) -> None:
+        self._pending.discard(task)
+        if task.cancelled() or task.exception() is not None:
+            # The transport never took the socket (e.g. the protocol factory
+            # raised); close it so the client sees a reset, not a hang.
+            if not task.cancelled():
+                logger.warning("accepted connection dropped: %r", task.exception())
+            conn.close()
+
+    def _resume(self) -> None:
+        self._retry = None
+        if not self._closed:
+            self._loop.add_reader(self._sock.fileno(), self._on_readable)
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self._retry is not None:
+            self._retry.cancel()
+        self._loop.remove_reader(self._sock.fileno())
+        self._sock.close()
+
+
+class AcceptDrainingServer(uvicorn.server.Server):
+    """uvicorn.Server whose listeners accept every queued connection per loop wake.
+
+    Only uvloop needs it (see the module docstring); on other loops, with TLS,
+    or with ``OMNIGENT_ACCEPT_DRAIN=0`` it behaves exactly like uvicorn's
+    server. Connections it accepts run uvicorn's protocol on the same loop, so
+    ``limit_concurrency``, keep-alive and graceful shutdown treat them the same.
+    """
+
+    _accept_drains: list[_ListenQueueDrain]
+
+    async def startup(self, sockets: list[socket.socket] | None = None) -> None:
+        self._accept_drains = []
+        await super().startup(sockets=sockets)
+        if not self.started or not accept_drain_enabled() or self.config.ssl is not None:
+            return
+        loop = asyncio.get_running_loop()
+        if not _is_uvloop(loop):
+            return
+        config = self.config
+        protocol_class: Callable[..., asyncio.Protocol] = config.http_protocol_class
+
+        def create_protocol() -> asyncio.Protocol:
+            # Same arguments uvicorn's startup() passes for its own listeners.
+            return protocol_class(
+                config=config,
+                server_state=self.server_state,
+                app_state=self.lifespan.state,
+                _loop=loop,
+            )
+
+        for server in self.servers:
+            for listener in server.sockets or ():
+                self._accept_drains.append(
+                    _ListenQueueDrain(loop, listener.fileno(), create_protocol, config.backlog)
+                )
+
+    async def shutdown(self, sockets: list[socket.socket] | None = None) -> None:
+        # Stop accepting first: the duplicate descriptor would otherwise keep
+        # the listening socket open after uvicorn closes its servers.
+        for drain in getattr(self, "_accept_drains", ()):
+            drain.close()
+        self._accept_drains = []
+        await super().shutdown(sockets)
