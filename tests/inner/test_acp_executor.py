@@ -3873,7 +3873,8 @@ async def test_interrupt_grace_waits_for_a_steer_as_well_as_the_first_prompt() -
 
 
 @pytest.mark.asyncio
-async def test_a_refused_steer_whose_resend_fails_ends_the_turn_with_an_error() -> None:
+@pytest.mark.parametrize("stop", ["none", "interrupt", "cancelled"])
+async def test_a_refused_steer_whose_resend_fails_ends_the_turn_with_an_error(stop: str) -> None:
     """
     When the refused steer is resent and the write fails, the turn ends with an error.
 
@@ -3891,7 +3892,8 @@ async def test_a_refused_steer_whose_resend_fails_ends_the_turn_with_an_error() 
             return  # the first prompt stays open until the steer is refused
         if len(sent) == 2:
             ex._pending[message["id"]].set_result({"error": {"message": "No active turn"}})
-            ex._pending[sent[0]["id"]].set_result({"result": {"stopReason": "end_turn"}})
+            reason = "cancelled" if stop == "cancelled" else "end_turn"
+            ex._pending[sent[0]["id"]].set_result({"result": {"stopReason": reason}})
             return
         raise BrokenPipeError("agent stdin closed")
 
@@ -3907,9 +3909,16 @@ async def test_a_refused_steer_whose_resend_fails_ends_the_turn_with_an_error() 
     while not sent:
         await asyncio.sleep(0)
     assert await ex.enqueue_session_message("key", "refused steer") is True
+    if stop == "interrupt":
+        assert await ex.interrupt_session("key")
+        assert not await ex.enqueue_session_message("key", "after stop")
     events = await asyncio.wait_for(task, timeout=5)
     assert isinstance(events[-1], ExecutorError)
-    assert "could not be sent" in events[-1].message
+    if stop == "none":
+        assert "could not be sent" in events[-1].message
+    else:
+        assert "No active turn" in events[-1].message
+        assert len([frame for frame in sent if frame["method"] == "session/prompt"]) == 2
 
 
 @pytest.mark.asyncio

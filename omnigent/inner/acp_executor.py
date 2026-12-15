@@ -2428,27 +2428,6 @@ class AcpExecutor(Executor):
                 # drained, so trailing chunks aren't truncated. A steer may answer before the
                 # first prompt's updates have finished streaming.
                 if all(turn.future.done() for turn in turns.values()) and self._queue.empty():
-                    refused = [
-                        turn
-                        for turn in turns.values()
-                        if turn.steered and _answered_with_error(turn.future)
-                    ]
-                    if refused:
-                        # A refused steer runs as a normal prompt in this same turn, not lost.
-                        for turn in refused:
-                            del turns[turn.request_id]
-                        for turn in refused:
-                            resent = self._start_prompt(turns, turn.blocks, turn.input_item_id)
-                            try:
-                                await self._send_prompt(session_id, resent)
-                            except Exception as exc:  # noqa: BLE001
-                                logger.warning("acp[%s] resend failed: %s", self._config.name, exc)
-                                close_turn()
-                                yield ExecutorError(
-                                    message=f"ACP prompt could not be sent: {exc}", retryable=True
-                                )
-                                return
-                        continue
                     responses: list[_AcpJsonObject] = []
                     for turn in turns.values():
                         try:
@@ -2461,6 +2440,38 @@ class AcpExecutor(Executor):
                                 message=f"ACP process error: {exc}", retryable=True
                             )
                             return
+                    refused = [
+                        turn
+                        for turn in turns.values()
+                        if turn.steered and _answered_with_error(turn.future)
+                    ]
+                    cancelled = self._cancel_grace_deadline is not None or any(
+                        isinstance(result := response.get("result"), dict)
+                        and result.get("stopReason") == "cancelled"
+                        for response in responses
+                    )
+                    if refused and not cancelled:
+                        # A refused steer runs as a normal prompt in this same turn, not lost.
+                        for turn in refused:
+                            del turns[turn.request_id]
+                        for turn in refused:
+                            if self._cancel_grace_deadline is not None:
+                                close_turn()
+                                yield ExecutorError(
+                                    message="ACP turn interrupted", retryable=False
+                                )
+                                return
+                            resent = self._start_prompt(turns, turn.blocks, turn.input_item_id)
+                            try:
+                                await self._send_prompt(session_id, resent)
+                            except Exception as exc:  # noqa: BLE001
+                                logger.warning("acp[%s] resend failed: %s", self._config.name, exc)
+                                close_turn()
+                                yield ExecutorError(
+                                    message=f"ACP prompt could not be sent: {exc}", retryable=True
+                                )
+                                return
+                        continue
                     failed = next(
                         (response for response in responses if "error" in response), None
                     )
@@ -2620,7 +2631,12 @@ class AcpExecutor(Executor):
         """
         turns = self._turn_prompts
         session_id = self._session_id
-        if turns is None or session_id is None or not self.supports_live_message_queue():
+        if (
+            turns is None
+            or session_id is None
+            or self._cancel_grace_deadline is not None
+            or not self.supports_live_message_queue()
+        ):
             return False
         user_text, image_blocks = self._user_content_to_prompt(content)
         steer = self._start_prompt(
@@ -2654,6 +2670,11 @@ class AcpExecutor(Executor):
         """
         if self._proc is None or self._proc.returncode is not None or self._session_id is None:
             return False
+        # Stop accepting or replaying steers before the cancel write can yield.
+        if self._cancel_grace_deadline is None:
+            self._cancel_grace_deadline = (
+                asyncio.get_running_loop().time() + ACP_CANCEL_GRACE_SECONDS
+            )
         try:
             await self._send(
                 {
@@ -2662,11 +2683,6 @@ class AcpExecutor(Executor):
                     "params": {"sessionId": self._session_id},
                 }
             )
-            # Duplicate interrupts share the original deadline, even during reap.
-            if self._cancel_grace_deadline is None:
-                self._cancel_grace_deadline = (
-                    asyncio.get_running_loop().time() + ACP_CANCEL_GRACE_SECONDS
-                )
             return True
         except Exception as exc:  # noqa: BLE001 — interrupt is best-effort
             logger.debug("acp[%s] session/cancel failed: %s", self._config.name, exc)
