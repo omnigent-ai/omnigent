@@ -11008,17 +11008,13 @@ async def _shared_session_statuses(
     """
     Read sessions' live status, sharing the store call with concurrent reads.
 
-    When a runner drops, every session relayed through it decides at grace
-    expiry whether the loss interrupted a turn, and the offline sweep decides
-    again for each bound session. A session whose status this replica never
-    cached (one adopted when its runner reconnected) needs the saved status; one
-    :meth:`ConversationStore.get_conversation` job per session queued hundreds
-    of executor jobs per outage ahead of every other request's thread. Reads that
-    arrive together, or while a read is in flight, share the next
-    :meth:`ConversationStore.get_session_activity` call instead, which reads
-    metadata columns and no message content. Each read still starts after its
-    request, and each shared call covers at most
-    :data:`_SESSION_ACTIVITY_READ_CHUNK` ids.
+    Runner-disconnect decisions for sessions this replica never cached use this
+    instead of one :meth:`ConversationStore.get_conversation` job per session.
+    Reads that arrive together, or while a read is in flight, share the next
+    :meth:`ConversationStore.get_session_activity` call, which reads metadata
+    columns and no message content. Each shared call covers at most
+    :data:`_SESSION_ACTIVITY_READ_CHUNK` ids and starts after every request it
+    serves.
 
     The key is the store's :attr:`ConversationStore.read_sharing_key`, not the
     store object, so callers holding different proxies of one store share reads.
@@ -11059,9 +11055,10 @@ async def _runner_disconnect_requires_failure(
     The fresh row comes from a shared metadata read
     (:func:`_shared_session_statuses`, or the sweep's *prefetched* read of its
     sessions). A known status that is not mid-turn settles the decision, since
-    it needs no other field. A mid-turn, unknown or missing status, and the
-    ``fail_idle_top_level`` decision, which also reads labels, read the full
-    conversation as before.
+    it needs no other field. A shared read that finds no row settles the
+    lookup as missing, as the full read would. A mid-turn or unknown status, a
+    failed shared read, and the ``fail_idle_top_level`` decision, which also
+    reads labels, read the full conversation as before.
 
     If the read is unavailable, use the sweep or relay's adoption snapshot.
     Without any known state, preserve the session: a failed read does not
@@ -11096,7 +11093,8 @@ async def _runner_disconnect_requires_failure(
         ):
             shared = row
         cached = _session_status_cache.get(session_id)
-    if cached is None and shared is None:
+    # A shared read that found no row already settled the lookup as missing.
+    if cached is None and shared is None and lookup != "missing":
         status_read = "full"
         try:
             persisted = await asyncio.to_thread(conversation_store.get_conversation, session_id)

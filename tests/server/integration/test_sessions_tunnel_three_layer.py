@@ -1325,13 +1325,15 @@ async def test_on_runner_connect_retains_idle_child_status_for_disconnect(
             await asyncio.wait_for(handle.ready.wait(), timeout=budget(10.0))
             assert sessions_module._session_status_cache.get(child.id) is None
             monkeypatch.setattr(store, "get_conversation", fail_disconnect_lookup)
-            # The shared status read misses the child too, so the full read decides.
+            # The shared status read fails for the child too, so the full read decides.
             read_activity = store.get_session_activity
-            monkeypatch.setattr(
-                store,
-                "get_session_activity",
-                lambda ids: {k: v for k, v in read_activity(ids).items() if k != child.id},
-            )
+
+            def fail_child_activity(ids: list[str]):  # type: ignore[no-untyped-def]
+                if child.id in ids:
+                    raise RuntimeError("shared status read unavailable")
+                return read_activity(ids)
+
+            monkeypatch.setattr(store, "get_session_activity", fail_child_activity)
             with capture_debug_rows("server") as rows:
                 gate.set()
                 await asyncio.wait_for(handle.task, timeout=budget(10.0))

@@ -112,8 +112,9 @@ async def test_concurrent_uncached_decisions_share_one_status_read(
     activity, full = _count(store, monkeypatch)
     assert await _decide(store, session_ids) == expected
     assert [sorted(call) for call in activity.calls] == [sorted(session_ids)]
-    # Only a mid-turn, unset or missing status still reads the full conversation.
-    assert sorted(full.calls) == sorted([*running, *unset, *missing])
+    # Only a mid-turn or unset status still reads the full conversation; a missing
+    # row is settled by the shared read.
+    assert sorted(full.calls) == sorted([*running, *unset])
     assert orchestration._session_activity_reads == {}
 
 
@@ -244,6 +245,42 @@ async def test_a_read_arriving_mid_flight_waits_for_the_next_read(
         await orchestration._runner_disconnect_requires_failure(later, store, origin=_RELAY)
         is False
     )
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_waiter_leaves_the_shared_read_to_the_others(
+    store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A relay cancelled mid-read drops out; the others still get the shared result."""
+    gone, kept = _sessions(store, "idle", 2)
+    read = store.get_session_activity
+    started = threading.Event()
+    release = threading.Event()
+
+    def held_activity(conversation_ids: list[str]) -> Any:
+        started.set()
+        assert release.wait(10)
+        return read(conversation_ids)
+
+    monkeypatch.setattr(store, "get_session_activity", held_activity)
+    cancelled = asyncio.ensure_future(
+        orchestration._runner_disconnect_requires_failure(gone, store, origin=_RELAY)
+    )
+    surviving = asyncio.ensure_future(
+        orchestration._runner_disconnect_requires_failure(kept, store, origin=_RELAY)
+    )
+    assert await asyncio.to_thread(started.wait, 10)
+    cancelled.cancel()
+    release.set()
+
+    assert await surviving is False
+    with pytest.raises(asyncio.CancelledError):
+        await cancelled
+    assert orchestration._session_activity_reads == {}
+    activity, full = _count(store, monkeypatch)
+    assert await _decide(store, [gone]) == [False]
+    assert activity.calls == [[gone]]
+    assert full.calls == []
 
 
 @pytest.mark.asyncio

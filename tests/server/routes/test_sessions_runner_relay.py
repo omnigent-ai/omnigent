@@ -42,26 +42,25 @@ factory_app = beta_make
 _TASK_TIMEOUT_S = 10.0
 
 
-def _omit_from_shared_status_read(
+def _fail_shared_status_read(
     monkeypatch: pytest.MonkeyPatch, store: SqlAlchemyConversationStore, session_id: str
 ) -> None:
-    """Leave *session_id* out of the disconnect's first shared status read.
+    """Fail the disconnect's first shared status read that covers *session_id*.
 
     The decision then reads the full conversation, where these tests inject the
     lookup outcome they pin.
     """
     read = store.get_session_activity
-    omitted = False
+    failed = False
 
-    def first_read_omits(conversation_ids: list[str]) -> Any:
-        nonlocal omitted
-        found = read(conversation_ids)
-        if session_id in found and not omitted:
-            omitted = True
-            found.pop(session_id)
-        return found
+    def first_read_fails(conversation_ids: list[str]) -> Any:
+        nonlocal failed
+        if session_id in conversation_ids and not failed:
+            failed = True
+            raise RuntimeError("shared status read unavailable")
+        return read(conversation_ids)
 
-    monkeypatch.setattr(store, "get_session_activity", first_read_omits)
+    monkeypatch.setattr(store, "get_session_activity", first_read_fails)
 
 
 class _HeartbeatStreamResponse:
@@ -2616,7 +2615,7 @@ async def test_relay_disconnect_status_after_adoption(
         if later_lookup not in {"missing", "error"}:
             store.set_session_live_status(child.id, later_lookup)
         monkeypatch.setattr(store, "get_conversation", disconnect_lookup)
-        _omit_from_shared_status_read(monkeypatch, store, child.id)
+        _fail_shared_status_read(monkeypatch, store, child.id)
 
         with capture_debug_rows("server") as rows:
             gate.set()
@@ -2738,7 +2737,7 @@ async def test_relay_adoption_snapshot_lifetime(
             assert handle.status_snapshot is not None
             assert handle.status_snapshot.live_status == "idle"
         monkeypatch.setattr(store, "get_conversation", missing_disconnect_lookup)
-        _omit_from_shared_status_read(monkeypatch, store, conv.id)
+        _fail_shared_status_read(monkeypatch, store, conv.id)
         gate.set()
         await asyncio.wait_for(handle.task, timeout=_TASK_TIMEOUT_S)
         assert lookup_attempted
