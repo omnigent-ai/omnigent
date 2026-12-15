@@ -2657,16 +2657,17 @@ class _SessionsChatReplAdapter:
                         catch_up = None
                     self._stream_ready.set()
                     item = _stream_event_item(event)
+                    if item is not None and self._gap.is_caught_up_copy(item):
+                        continue
                     if self._gap.drop_live_text:
                         # Text held while the catch-up read ran may repeat the
-                        # reply it rendered; a message it completes arrives whole.
+                        # replies it rendered, up to the first item it didn't
+                        # show; a message the stream completes arrives whole.
                         if isinstance(event, _TextDeltaEv):
                             continue
                         if item is not None or isinstance(event, _StatusEv):
                             self._gap.drop_live_text = False
                     if item is not None:
-                        if self._gap.is_caught_up_copy(item):
-                            continue
                         self._gap.note_live(item, stored_id=not isinstance(event, _OIDE))
                     if isinstance(event, _StatusEv) and event.status in (
                         "idle",

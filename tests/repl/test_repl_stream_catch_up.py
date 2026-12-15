@@ -345,3 +345,39 @@ async def test_in_progress_tool_call_does_not_stand_in_for_the_completed_one(
         "function_call:fc_live_1",
         "message:msg_next",
     ]
+
+
+async def test_held_text_of_every_recovered_reply_is_dropped_up_to_the_first_new_item(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.server.schemas import OutputTextDeltaEvent
+
+    def delta(text: str) -> OutputTextDeltaEvent:
+        return OutputTextDeltaEvent(type="response.output_text.delta", delta=text)
+
+    opens = 0
+
+    async def stream(session_id: str, *, opened: asyncio.Event | None = None):
+        nonlocal opens
+        opens += 1
+        if opens == 1:
+            yield _consumed("msg_user", "hi")
+            raise httpx.ReadError("dropped")
+        assert opened is not None
+        opened.set()
+        # Queued behind the catch-up read: both replies it renders, then new text.
+        yield delta("reply A")
+        yield _done(_reply("a_live", "reply A"))
+        yield delta("reply B")
+        yield _done(_reply("b_live", "reply B"))
+        yield delta("fresh")
+        yield _done(_reply("f_live", "fresh"))
+        yield delta("after")
+        await asyncio.Event().wait()
+
+    stored = _page(_reply("a_st", "reply A"), _reply("b_st", "reply B"))
+    list_items = AsyncMock(return_value=stored)
+    events = await _pump(stream, list_items, monkeypatch, expect=4, at_start=True)
+
+    assert _shown(events) == ["input:msg_user", "message:a_st", "message:b_st", "message:f_live"]
+    assert [e.delta for e in events if isinstance(e, OutputTextDeltaEvent)] == ["after"]
