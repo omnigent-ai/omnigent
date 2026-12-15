@@ -501,6 +501,24 @@ describe("useHosts", () => {
     }
   });
 
+  it("polls /v1/hosts at a host-supplied interval", async () => {
+    // A positive host value replaces the 60 s default poll.
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    host.setOmnigentHostConfig({ pollIntervals: { hosts: 10 } });
+    fetchMock.mockImplementation(async () => mockResponse({ hosts: [] }));
+    try {
+      const { result } = renderHook(() => useHosts(), { wrapper });
+      await waitFor(() => expect(result.current.isSuccess).toBe(true));
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      await act(async () => vi.advanceTimersByTimeAsync(10_000));
+      await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    } finally {
+      host.setOmnigentHostConfig({});
+      vi.useRealTimers();
+    }
+  });
+
   it("shows a freshly fetched host in the pickers without another poll, sandbox hosts excluded", async () => {
     // The connect-a-machine poll and the harness fix dialog fetch the list on demand
     // and select a host from it; the picker must list that host right away.

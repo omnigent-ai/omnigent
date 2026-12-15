@@ -97,13 +97,17 @@ class _PreResolvedHarnessElicitation:
         ``None`` when the producer had no params to fingerprint; a
         verdict-carrying tombstone without a fingerprint fails closed at
         consume time (dropped, prompt re-published) rather than falling
-        back to adopt-by-id.
+        back to adopt-by-id, except for a per-prompt Claude hook id
+        re-parked within a short window.
+    :param expired_on_runner_crash: Reject late user verdicts for an MCP
+        prompt cancelled when its runner crashed.
     """
 
     session_id: str
     created_at: float
     result: ElicitationResult | None = None
     request_fingerprint: str | None = None
+    expired_on_runner_crash: bool = False
 
 
 # Maps ``elicitation_id`` to its parked-elicitation state. Populated

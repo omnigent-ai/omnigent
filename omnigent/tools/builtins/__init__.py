@@ -69,6 +69,7 @@ from omnigent.tools.builtins.scheduled_tasks import (
     SysScheduledTaskDeleteTool,
     SysScheduledTaskListTool,
     SysScheduledTaskUpdateTool,
+    SysTriggerSubscriptionUpdateTool,
 )
 from omnigent.tools.builtins.session_compact import SysSessionCompactTool
 from omnigent.tools.builtins.session_projects import (
@@ -143,6 +144,7 @@ __all__ = [
     "SysSessionUpdateTool",
     "SysTimerCancelTool",
     "SysTimerSetTool",
+    "SysTriggerSubscriptionUpdateTool",
     "SysUserInboxListTool",
     "SysUserInboxPostTool",
     "UpdateCommentTool",

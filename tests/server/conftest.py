@@ -51,6 +51,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.policy_store.sqlalchemy_store import SqlAlchemyPolicyStore
+from tests._helpers.factory_key import sealed_settings_open_audit  # noqa: F401
 
 # ── Controllable mock LLM ─────────────────────────────
 

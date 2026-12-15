@@ -20,11 +20,22 @@ from sqlalchemy.exc import SQLAlchemyError
 from omnigent.db.db_models import DEFAULT_WORKSPACE_ID, workspace_scope
 from omnigent.db.envelope import EnvelopeCipherUnavailableError, EnvelopeDecodeError
 from omnigent.entities import Conversation, Project
-from omnigent.factory.assignees import Roles, assigned_identity, assigned_person, project_roles
+from omnigent.factory.assignees import Roles, project_roles
 from omnigent.factory.background import background_scope
 from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.stages import project_stages, review_stage
+from omnigent.factory.stall import (
+    agent_label,
+    assignee_person,
+    assignee_role,
+    genuine_activity,
+    needs_link,
+    positive_minutes,
+    stall_rules,
+    stall_watched,
+    system_event,
+)
 from omnigent.factory.ticket_outputs import linked_pull_requests
 from omnigent.factory.ticket_store import EventActor, PendingNotification, ScanEvent, Ticket
 from omnigent.server import github_pr_status
@@ -60,11 +71,6 @@ async def _public_credential(_user_id: str | None) -> tuple[str, str | None]:
     return github_pr_status.PUBLIC_SCOPE, None
 
 
-def system_event(event: PendingNotification) -> bool:
-    """An agent identity writing without an acting session is a system writer."""
-    return event.actor.agent_id is not None and event.actor.session_id is None
-
-
 def parse_wait(ticket: Ticket) -> tuple[str, float, str] | None:
     """Read a waiting timestamp with an explicit timezone and its optional note."""
     for label in ticket.labels:
@@ -82,6 +88,17 @@ def parse_wait(ticket: Ticket) -> tuple[str, float, str] | None:
     return None
 
 
+def _label_snapshot(event: ScanEvent) -> list[Any] | None:
+    payload = event.payload or {}
+    changes = payload.get("changes", {})
+    labels = (
+        payload.get("labels")
+        if event.kind == "created"
+        else (changes.get("labels") if isinstance(changes, dict) else None)
+    )
+    return labels if isinstance(labels, list) else None
+
+
 def wait_origin(events: list[ScanEvent], raw: str) -> ScanEvent | None:
     """Identify a proven transition into this wait within the bounded activity window."""
     if any(event.payload_unreadable for event in events):
@@ -91,13 +108,7 @@ def wait_origin(events: list[ScanEvent], raw: str) -> ScanEvent | None:
     previous = None
     origin = None
     for event in reversed(events):
-        payload = event.payload or {}
-        changes = payload.get("changes", {})
-        labels = (
-            payload.get("labels")
-            if event.kind == "created"
-            else (changes.get("labels") if isinstance(changes, dict) else None)
-        )
+        labels = _label_snapshot(event)
         if not isinstance(labels, list):
             continue
         current = next(
@@ -209,24 +220,13 @@ class BoardScan:
             raw = project.config.get("reliability")
             settings = raw if isinstance(raw, dict) else {}
             if settings.get("enabled") is False:
-                return
-            thresholds = settings.get("stage_minutes")
-            thresholds = thresholds if isinstance(thresholds, dict) else {}
-            stall_minutes = settings.get("stall_minutes", 30)
-            if (
-                not isinstance(stall_minutes, (int, float))
-                or isinstance(stall_minutes, bool)
-                or not stall_minutes > 0
-            ):
-                stall_minutes = 30
-            configured = factory_settings(project.config)
+                return  # Before opening the sealed settings, as reminders are off.
+            configured = await asyncio.to_thread(factory_settings, project.config)
             stage_list = project_stages(configured)
             board = stage_list.stages
-            stages = {
-                stage.id: stage.name
-                for stage in board
-                if not stage.is_complete and thresholds.get(stage.id) not in (0, False)
-            }
+            rules = stall_rules(project.config, board)
+            if not rules.enabled:
+                return
             triage_minutes = settings.get("triage_minutes", 5)
             triage_minutes = (
                 max(0, triage_minutes)
@@ -272,13 +272,25 @@ class BoardScan:
                 invalid_waits += sum(
                     any(label["key"] == "waiting" for label in ticket.labels)
                     and parse_wait(ticket) is None
+                    and not stall_watched(
+                        ticket.labels,
+                        ticket.stage_id,
+                        rules.watched,
+                        roles.names,
+                        linked=False,
+                        prose_wait_ok=ticket.stage_id == board[0].id,
+                    )
                     for ticket in page.items
                 )
                 # Without an `agent` label, a person's ticket needs a linked agent session.
                 link_ids = (
                     []
                     if finished
-                    else [ticket.id for ticket in page.items if self._needs_link(ticket, stages)]
+                    else [
+                        ticket.id
+                        for ticket in page.items
+                        if needs_link(ticket.labels, ticket.stage_id, rules.watched)
+                    ]
                 )
                 linked = (
                     await asyncio.to_thread(
@@ -293,8 +305,16 @@ class BoardScan:
                     if (
                         not finished
                         and (
-                            self._eligible(ticket, stages, roles.names)
-                            or ticket.id in linked
+                            stall_watched(
+                                ticket.labels,
+                                ticket.stage_id,
+                                rules.watched,
+                                roles.names,
+                                linked=ticket.id in linked,
+                                prose_wait_ok=(
+                                    ticket.stage_id == board[0].id and parse_wait(ticket) is None
+                                ),
+                            )
                             or self._triage_candidate(ticket, initial.id if initial else None)
                         )
                     )
@@ -306,7 +326,9 @@ class BoardScan:
                         project_id,
                         [ticket.id for ticket in candidates],
                         payload_ticket_ids=[
-                            ticket.id for ticket in candidates if parse_wait(ticket)
+                            ticket.id
+                            for ticket in candidates
+                            if any(label["key"] == "waiting" for label in ticket.labels)
                         ],
                     )
                     if candidates
@@ -376,11 +398,39 @@ class BoardScan:
                         unwritten_waits += not saved
                         continue
                     triage = self._triage_candidate(ticket, initial.id if initial else None)
-                    genuine = (
-                        self._triage_created(events)
-                        if triage
-                        else next((event for event in events if not system_event(event)), None)
+                    prose_wait = next(
+                        (
+                            label.get("value", "")
+                            for label in ticket.labels
+                            if label["key"] == "waiting"
+                        ),
+                        None,
                     )
+                    genuine = self._triage_created(events) if triage else genuine_activity(events)
+                    generation = None
+                    if prose_wait is not None:
+                        # Empty labels and unparseable timestamps are prose waits too.
+                        genuine = wait_origin(events, prose_wait)
+                        if (
+                            genuine is None
+                            and events
+                            and not any(event.payload_unreadable for event in events)
+                        ):
+                            # A visible wait snapshot bounds its age even without a proven origin.
+                            genuine = next(
+                                (
+                                    event
+                                    for event in reversed(events)
+                                    if any(
+                                        isinstance(label, dict)
+                                        and label.get("key") == "waiting"
+                                        and label.get("value", "") == prose_wait
+                                        for label in (_label_snapshot(event) or [])
+                                    )
+                                ),
+                                events[-1],
+                            )
+                            generation = f"prose-wait:{prose_wait}"
                     if genuine is None:
                         if (
                             triage
@@ -401,21 +451,11 @@ class BoardScan:
                         workspace,
                         project_id,
                         ticket.id,
-                        genuine.id,
+                        generation or genuine.id,
                         kind="untriaged" if triage else "stall",
                     )
-                    minutes = (
-                        triage_minutes
-                        if triage
-                        else thresholds.get(ticket.stage_id, stall_minutes)
-                    )
-                    minutes = (
-                        minutes
-                        if isinstance(minutes, (int, float))
-                        and not isinstance(minutes, bool)
-                        and minutes > 0
-                        else stall_minutes
-                    )
+                    minutes = triage_minutes if triage else rules.minutes_for(ticket.stage_id)
+                    minutes = positive_minutes(minutes, rules.default_minutes)
                     age = self._clock() - genuine.created_at
                     if (
                         age < minutes * 60
@@ -434,7 +474,7 @@ class BoardScan:
                         else (
                             f'"{ticket.title[:80]}" has stalled for {int(age // 60)} minutes. '
                             f"Assignee: {self._assignee_name(ticket, roles.names)}; "
-                            f"stage: {stages[ticket.stage_id]}. "
+                            f"stage: {rules.watched[ticket.stage_id]}. "
                             "Please check the work and decide the next step."
                         )
                     )
@@ -516,7 +556,11 @@ class BoardScan:
             after=self._merge_cursor.get(scope),
         )
         self._merge_cursor[scope] = page.next_cursor
-        link_ids = [ticket.id for ticket in page.items if self._needs_link(ticket, review)]
+        link_ids = [
+            ticket.id
+            for ticket in page.items
+            if needs_link(ticket.labels, ticket.stage_id, review)
+        ]
         linked = (
             await asyncio.to_thread(
                 self._runtime.tickets.scan_linked_tickets, project.id, link_ids
@@ -527,8 +571,16 @@ class BoardScan:
         wanted = [
             ticket
             for ticket in page.items
-            if self._role(ticket) not in roles.retired
-            and (self._eligible(ticket, review, roles.names) or ticket.id in linked)
+            if assignee_role(ticket.labels) not in roles.retired
+            and (
+                stall_watched(
+                    ticket.labels,
+                    ticket.stage_id,
+                    review,
+                    roles.names,
+                    linked=ticket.id in linked,
+                )
+            )
         ]
         if not wanted:
             return 0
@@ -697,7 +749,7 @@ class BoardScan:
         self, project: Project, ticket: Ticket, roles: Roles
     ) -> Conversation | None:
         """The assigned role's live session, while it still works as that role here."""
-        role_id = self._role(ticket)
+        role_id = assignee_role(ticket.labels)
         if not role_id or role_id in roles.retired:
             return None
         identity = self._runtime.identities.get_identity(project.id, role_id)
@@ -746,60 +798,11 @@ class BoardScan:
             "or move it on."
         )
 
-    @staticmethod
-    def _role(ticket: Ticket) -> str:
-        return next(
-            (
-                assigned_identity(label.get("value")) or ""
-                for label in ticket.labels
-                if label.get("key") == "assignee"
-            ),
-            "",
-        )
-
-    @classmethod
-    def _eligible(cls, ticket: Ticket, stages: dict[str, str], roles: Mapping[str, str]) -> bool:
-        return (
-            ticket.stage_id in stages
-            and (cls._role(ticket) in roles or cls._agent_handled(ticket))
-            and not any(label.get("key") in ("waiting", "needs-human") for label in ticket.labels)
-        )
-
-    @staticmethod
-    def _person(ticket: Ticket) -> str:
-        """The email of a person assignee, or empty for a role, a legacy name or none."""
-        value = next(
-            (label.get("value") for label in ticket.labels if label.get("key") == "assignee"), ""
-        )
-        return assigned_person(value) or ""
-
-    @staticmethod
-    def _agent_label(ticket: Ticket) -> str:
-        value = next(
-            (label.get("value") for label in ticket.labels if label.get("key") == "agent"), ""
-        )
-        return value if isinstance(value, str) else ""
-
-    @classmethod
-    def _agent_handled(cls, ticket: Ticket) -> bool:
-        """A person's ticket whose `agent` label records that their own agent works it."""
-        return bool(cls._person(ticket)) and bool(cls._agent_label(ticket))
-
-    @classmethod
-    def _needs_link(cls, ticket: Ticket, stages: dict[str, str]) -> bool:
-        """A person's unlabelled ticket that qualifies only with a linked agent session."""
-        return (
-            ticket.stage_id in stages
-            and bool(cls._person(ticket))
-            and not cls._agent_label(ticket)
-            and not any(label.get("key") in ("waiting", "needs-human") for label in ticket.labels)
-        )
-
     @classmethod
     def _assignee_name(cls, ticket: Ticket, roles: Mapping[str, str]) -> str:
-        role = roles.get(cls._role(ticket))
+        role = roles.get(assignee_role(ticket.labels))
         if role is not None:
             return role
-        agent = cls._agent_label(ticket)
+        agent = agent_label(ticket.labels)
         reason = f"agent: {agent[:80]}" if agent else "a linked agent session"
-        return f"{cls._person(ticket)} ({reason})"
+        return f"{assignee_person(ticket.labels)} ({reason})"

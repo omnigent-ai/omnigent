@@ -3,6 +3,7 @@
 
 import { useHostReviewerSearch } from "@/hooks/useHostReviewerSearch";
 import { type ReactNode, useMemo, useState } from "react";
+import { type QueryClient, useQueryClient } from "@tanstack/react-query";
 import { Loader2Icon } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
@@ -16,11 +17,12 @@ import {
 import {
   pullRequestReviewerKey,
   usePullRequestReviewCandidates,
+  type PullRequestInfo,
   type PullRequestReviewCandidate,
   type PullRequestReviewerTarget,
 } from "@/newPullRequestPage/hooks/usePullRequests";
 import { useRequestedReviewers } from "@/lib/requestedReviewers";
-import { parseCodeHostPullRequestUrl } from "@/lib/codeHosts";
+import { parseCodeHostPullRequestUrl, pullRequestLinkParts } from "@/lib/codeHosts";
 import {
   type Person,
   type PreparedPerson,
@@ -84,6 +86,54 @@ function candidatesFailureNote(prUrl: string): string {
   return reviewCandidatesFailureNote(parseCodeHostPullRequestUrl(prUrl)?.repository ?? null);
 }
 
+/** How many reviewers the PRs already read add to the recent ones. */
+const MAX_SEEN_REVIEWERS = 10;
+
+/**
+ * Who was asked on `author`'s other PRs in `prUrl`'s organization, from the PR reads already
+ * cached, latest read first. Covers reviews asked elsewhere, such as by an agent; no new calls.
+ */
+export function reviewersSeenNear(
+  queryClient: QueryClient,
+  prUrl: string,
+  prAuthor: string | null,
+): Person[] {
+  const author = prAuthor?.toLowerCase();
+  if (!author || !pullRequestLinkParts(prUrl)) return [];
+  const organizationOf = (url: string) => {
+    const parts = pullRequestLinkParts(url);
+    return parts && `${parts.host}/${parts.repository.split("/")[0]}`.toLowerCase();
+  };
+  const organization = organizationOf(prUrl);
+  const reads = queryClient
+    .getQueryCache()
+    .findAll({ queryKey: ["pr-page-github-info"] })
+    .sort((left, right) => right.state.dataUpdatedAt - left.state.dataUpdatedAt)
+    .map((query) => (query.state.data as PullRequestInfo | undefined)?.pr)
+    .filter((pr) => pr?.url && organizationOf(pr.url) === organization);
+  const seen = new Map<string, Person>();
+  for (const pr of reads) {
+    if (pr?.url === prUrl || pr?.author?.toLowerCase() !== author) continue;
+    for (const { login, kind } of pr.reviewers ?? []) {
+      if (kind === "user" && login.toLowerCase() === author) continue;
+      seen.set(pullRequestReviewerKey({ login, kind }), { login, kind, name: null });
+    }
+  }
+  return [...seen.values()].slice(0, MAX_SEEN_REVIEWERS);
+}
+
+/**
+ * Who `reviewersSeenNear` finds, read as a picker opens: the PRs read while it's open don't move
+ * its rows. A picker offers them before anything is typed only, as they weren't asked here.
+ */
+export function useReviewersSeenNear(prUrl: string, author: string | null, open: boolean) {
+  const queryClient = useQueryClient();
+  return useMemo(
+    () => (open ? reviewersSeenNear(queryClient, prUrl, author) : NO_PEOPLE),
+    [open, queryClient, prUrl, author],
+  );
+}
+
 /** The people `prUrl`'s picker offers, read while `open`. */
 export function useReviewerPeopleSource(
   conversationId: string,
@@ -134,6 +184,7 @@ export function checkedReviewersFirst(
 }
 
 const NO_CANDIDATES: readonly PullRequestReviewCandidate[] = [];
+const NO_PEOPLE: Person[] = [];
 const NO_TARGETS: readonly PullRequestReviewerTarget[] = [];
 
 function CandidateItem({
@@ -243,6 +294,7 @@ function PickerNote({ note }: { note: ReviewerPickerNote }) {
  */
 export function ReviewerPickerList({
   people,
+  recent = NO_TARGETS,
   query,
   onQueryChange,
   typed,
@@ -258,6 +310,8 @@ export function ReviewerPickerList({
 }: {
   /** Everyone to offer, prepared once per list change. */
   people: readonly PreparedPerson[];
+  /** Who to offer under Recent before anything is typed, in order, each once; from `people`. */
+  recent?: readonly PullRequestReviewerTarget[];
   query: string;
   onQueryChange: (query: string) => void;
   /** What the typed text asks for, where it names someone. */
@@ -294,7 +348,23 @@ export function ReviewerPickerList({
   const leading = (person: Person) =>
     query.trim() === "" && checkedAtOpen.has(pullRequestReviewerKey(person));
   const requestedRows = ranked.map(({ person }) => person).filter(leading);
-  const rest = ranked.filter(({ person }) => !leading(person));
+  // Unfiltered, the people asked before come next, ahead of the repository's list.
+  const recentRows = useMemo(() => {
+    if (query.trim() !== "") return [];
+    const byKey = new Map(people.map(({ person }) => [pullRequestReviewerKey(person), person]));
+    const listed = new Set<string>();
+    return recent.flatMap((target) => {
+      const key = pullRequestReviewerKey(target);
+      const person = byKey.get(key);
+      if (!person || checkedAtOpen.has(key) || listed.has(key)) return [];
+      listed.add(key);
+      return [person];
+    });
+  }, [query, people, recent, checkedAtOpen]);
+  const recentKeys = new Set(recentRows.map(pullRequestReviewerKey));
+  const rest = ranked.filter(
+    ({ person }) => !leading(person) && !recentKeys.has(pullRequestReviewerKey(person)),
+  );
   const users = rest.filter(({ person }) => person.kind === "user").map(({ person }) => person);
   const teams = rest.filter(({ person }) => person.kind === "team").map(({ person }) => person);
   const typedTarget = typed(query);
@@ -361,6 +431,11 @@ export function ReviewerPickerList({
                 {requestedRows.map((person) => item(person, true))}
               </CommandGroup>
             )}
+            {recentRows.length > 0 && (
+              <CommandGroup heading="Recent">
+                {recentRows.map((person) => item(person, true))}
+              </CommandGroup>
+            )}
             {users.length + unlistedUsers.length > 0 && (
               <CommandGroup heading="People" forceMount={unlistedUsers.length > 0}>
                 {users.map((person) => item(person))}
@@ -376,6 +451,14 @@ export function ReviewerPickerList({
           </>
         )}
       </CommandList>
+      {pending && people.length > 0 && query.trim() === "" && (
+        <p
+          role="status"
+          className="border-t border-border px-3 py-1.5 text-xs text-muted-foreground"
+        >
+          Loading the rest of the reviewers…
+        </p>
+      )}
       {summary && (
         <p
           aria-live="polite"

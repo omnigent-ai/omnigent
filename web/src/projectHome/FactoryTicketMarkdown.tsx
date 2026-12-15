@@ -10,6 +10,9 @@ import {
   type ReactNode,
   type ComponentProps,
 } from "react";
+import { parsePullRequestRefHref } from "@/components/ai-elements/pullRequestRefs";
+import { parseHttpUrl } from "@/lib/openLinkInApp";
+import { ticketPullRequestParts } from "./TicketPullRequestLink";
 import { parseMarkdownIntoBlocks } from "streamdown";
 import { MarkdownLink, ProseMarkdown } from "@/components/blocks/ChatMarkdown";
 import {
@@ -26,6 +29,7 @@ import { FileViewerContext, type OpenFileOptions } from "@/shell/FileViewerConte
 import { citedFilePosition } from "@/shell/filePositionState";
 import type { PersonMentionForm, RoleMentionForm } from "@/lib/mentionPills";
 
+import type { LoadedTicketPullRequests } from "./FactoryTicketPullRequests";
 import { FactoryTicketFileLink } from "./FactoryTicketFileLink";
 import { FactoryTicketMedia } from "./FactoryTicketMedia";
 import { TEXT_ATTACHMENT_TITLE, ticketMediaDocuments } from "./factoryTicketMediaFormat";
@@ -77,6 +81,9 @@ function TicketFileLinks({
   return <FileViewerContext.Provider value={value}>{children}</FileViewerContext.Provider>;
 }
 
+const TicketPullRequestsContext = createContext<ReadonlyMap<string, string | null> | undefined>(
+  undefined,
+);
 const TicketMediaProjectContext = createContext<string | undefined>(undefined);
 function TicketMarkdownImage({
   alt,
@@ -92,6 +99,27 @@ function TicketMarkdownImage({
 }
 function TicketMarkdownLink(props: ComponentProps<"a">) {
   const projectId = useContext(TicketMediaProjectContext);
+  const pullRequests = useContext(TicketPullRequestsContext);
+  const reference = pullRequests && parsePullRequestRefHref(props.href);
+  if (reference) {
+    const key = reference.repo
+      ? `${reference.repo.toLowerCase()}#${reference.number}`
+      : reference.afterWord
+        ? `pr-${reference.number}`
+        : reference.number;
+    const url = pullRequests?.get(key);
+    return url ? (
+      <MarkdownLink
+        {...props}
+        href={url}
+        target="_blank"
+        rel="noopener noreferrer"
+        onClick={(event) => event.stopPropagation()}
+      />
+    ) : (
+      <span>{props.children}</span>
+    );
+  }
   // File-path links park their href and keep the path on the marked attribute.
   const marked = (props as Record<string, unknown>)[WORKSPACE_FILE_LINK_ATTR];
   const match = /^\/v1\/projects\/([0-9a-f]{32})\/files\/([0-9a-f]{32})\/content$/.exec(
@@ -102,10 +130,15 @@ function TicketMarkdownLink(props: ComponentProps<"a">) {
       {props.children}
     </FactoryTicketFileLink>
   ) : (
-    <MarkdownLink {...props} />
+    <MarkdownLink
+      {...props}
+      onClick={pullRequests ? (event) => event.stopPropagation() : props.onClick}
+    />
   );
 }
 const TICKET_MEDIA_COMPONENTS = { img: TicketMarkdownImage, a: TicketMarkdownLink };
+// Without a project, only links change, so ordinary images render as before.
+const TICKET_LINK_COMPONENTS = { a: TicketMarkdownLink };
 
 /** Ticket Markdown whose file paths open in *sessionId*'s file viewer. */
 export function TicketMarkdown({
@@ -115,6 +148,9 @@ export function TicketMarkdown({
   className,
   personMentions,
   roleMentions,
+  linkComponent,
+  linkedPullRequests,
+  incompleteAt,
 }: {
   children: string;
   sessionId?: string | null;
@@ -122,26 +158,66 @@ export function TicketMarkdown({
   className?: string;
   personMentions?: readonly PersonMentionForm[];
   roleMentions?: readonly RoleMentionForm[];
+  linkComponent?: NonNullable<ComponentProps<typeof ProseMarkdown>["components"]>["a"];
+  linkedPullRequests?: LoadedTicketPullRequests;
+  incompleteAt?: number;
 }) {
+  const pullRequests = useMemo(() => {
+    if (!linkedPullRequests) return undefined;
+    const byReference = new Map<string, string | null>();
+    if (!linkedPullRequests.complete) return byReference;
+    for (const url of linkedPullRequests.urls) {
+      const parsed = parseHttpUrl(url);
+      const parts = parsed && ticketPullRequestParts(parsed);
+      if (!parts) continue;
+      const keys = [parts.number];
+      if (parts.repository) {
+        keys.push(`${parts.repository.toLowerCase()}#${parts.number}`);
+        keys.push(`pr-${parts.number}`);
+      }
+      for (const key of keys) {
+        const previous = byReference.get(key);
+        byReference.set(key, previous === undefined || previous === url ? url : null);
+      }
+    }
+    return byReference;
+  }, [linkedPullRequests]);
   return (
-    <TicketMediaProjectContext.Provider value={projectId}>
-      <TicketFileLinks sessionId={sessionId}>
-        {(projectId ? ticketMediaDocuments(children, projectId) : [children]).map(
-          (document, index) => (
-            <ProseMarkdown
-              key={index === 0 ? "prose" : "attachments"}
-              className={cn("text-sm wrap-anywhere", className)}
-              components={projectId ? TICKET_MEDIA_COMPONENTS : undefined}
-              allowWorkspaceImages={Boolean(projectId)}
-              personMentions={personMentions}
-              roleMentions={roleMentions}
-            >
-              {document}
-            </ProseMarkdown>
-          ),
-        )}
-      </TicketFileLinks>
-    </TicketMediaProjectContext.Provider>
+    <TicketPullRequestsContext.Provider value={pullRequests}>
+      <TicketMediaProjectContext.Provider value={projectId}>
+        <TicketFileLinks sessionId={sessionId}>
+          {(projectId ? ticketMediaDocuments(children, projectId) : [children]).map(
+            (document, index) => (
+              <ProseMarkdown
+                key={`${index === 0 ? "prose" : "attachments"}:${incompleteAt ?? "complete"}`}
+                className={cn("text-sm wrap-anywhere", className)}
+                components={
+                  projectId
+                    ? TICKET_MEDIA_COMPONENTS
+                    : linkComponent
+                      ? { a: linkComponent }
+                      : linkedPullRequests
+                        ? TICKET_LINK_COMPONENTS
+                        : undefined
+                }
+                // References resolve only through the ticket link component; a caller's own
+                // link component gets them as plain text.
+                linkPullRequestRefs={
+                  linkedPullRequests !== undefined && (Boolean(projectId) || !linkComponent)
+                    ? { allowRepositoryPaths: true, incompleteAt }
+                    : false
+                }
+                allowWorkspaceImages={Boolean(projectId)}
+                personMentions={personMentions}
+                roleMentions={roleMentions}
+              >
+                {document}
+              </ProseMarkdown>
+            ),
+          )}
+        </TicketFileLinks>
+      </TicketMediaProjectContext.Provider>
+    </TicketPullRequestsContext.Provider>
   );
 }
 

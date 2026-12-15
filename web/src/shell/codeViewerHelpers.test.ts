@@ -1035,20 +1035,23 @@ describe("resolveFileViewMode", () => {
 
   it.each([
     [{ preference: "editor" }, "editor"],
-    [{ preference: "preview" }, "preview"],
-    [{ preference: "source" }, "source"],
+    [{ preference: "preview" }, "editor"],
+    [{ preference: "source" }, "editor"],
+    [{ preference: "source", markdownVisitMode: "source" }, "source"],
+    [{ preference: "editor", markdownVisitMode: "preview" }, "preview"],
     [{ preference: "preview", deepLinkedComment: true }, "editor"],
     [{ preference: "editor", largeMarkdown: true }, "preview"],
     [{ preference: "preview", largeMarkdown: true }, "preview"],
-    [{ preference: "source", largeMarkdown: true }, "source"],
+    [{ preference: "source", largeMarkdown: true }, "preview"],
     [{ preference: "preview", largeMarkdown: true, deepLinkedComment: true }, "source"],
-    [{ preference: "editor", largeMarkdown: true, largeMarkdownVisitMode: "source" }, "source"],
+    [{ preference: "editor", largeMarkdown: true, markdownVisitMode: "source" }, "source"],
+    [{ preference: "editor", largeMarkdown: true, markdownVisitMode: "editor" }, "source"],
     [
       {
         preference: "source",
         largeMarkdown: true,
         deepLinkedComment: true,
-        largeMarkdownVisitMode: "preview",
+        markdownVisitMode: "preview",
       },
       "preview",
     ],

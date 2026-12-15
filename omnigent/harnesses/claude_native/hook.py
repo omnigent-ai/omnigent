@@ -175,6 +175,8 @@ def main(argv: list[str] | None = None) -> int:
         return observe_main(raw_argv[1:])
     if raw_argv and raw_argv[0] == "permission-request":
         return _main_permission_request(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "elicitation":
+        return _main_mcp_elicitation(raw_argv[1:])
     if raw_argv and raw_argv[0] == "ask-user-question":
         # Retired PreToolUse forwarder: settings written before the upgrade
         # still name it until the terminal restarts. Exit 0 with no output so
@@ -748,10 +750,12 @@ def _post_hook_with_reattach(
     watches on a headless sub-agent. Re-POSTs with one stable
     ``_omnigent_elicitation_id`` so the server re-parks the SAME
     elicitation and can hand back a gap verdict via its pre-resolved
-    tombstone. Retries transport errors and 5xx; a 4xx is final.
+    tombstone. Retries transport errors, 429 and 5xx; any other 4xx is final.
 
-    Transient transport errors and 5xx responses back off within the request's
-    day-long human-answer window. A connection held for at least the healthy
+    Transient transport errors, 429 and 5xx responses back off within the
+    request's day-long human-answer window; a 429 waits at least its
+    ``Retry-After``, and one that outlasts the time left ends the wait. A
+    connection held for at least the healthy
     poll floor and then severed re-POSTs immediately, resetting the backoff.
     Every retry carries the same elicitation id. A hard 4xx is final.
 
@@ -791,9 +795,9 @@ def _post_hook_with_reattach(
         parked wait still rides out an unreachable server. ``None`` keeps the
         day-long deadline alone.
     :returns: The successful (2xx) response, or ``None`` when the server
-        rejects the request (a 4xx, including an auth rejection that can't be
-        re-minted before any held poll), or when the answer
-        window, or deadline runs out.
+        rejects the request (a 4xx other than 429, including an auth rejection
+        that can't be re-minted before any held poll), or when the answer
+        window or deadline runs out, or a rate limit outlasts it.
     """
     body = {
         **payload,
@@ -806,6 +810,7 @@ def _post_hook_with_reattach(
         _is_login_redirect_or_unauthorized,
         is_loopback_url,
     )
+    from omnigent.util.http_retry import parse_retry_after, retry_wait_seconds
 
     # The request deadline also bounds outages and repeated proxy severs.
     deadline = time.monotonic() + _PERMISSION_TIMEOUT_S - _PERMISSION_DEADLINE_MARGIN_S
@@ -838,6 +843,7 @@ def _post_hook_with_reattach(
                 read=min(_PERMISSION_POLL_READ_TIMEOUT_S, remaining_s),
             )
             never_connected = False
+            rate_limited: httpx.Response | None = None
             try:
                 with httpx.Client(
                     headers=headers,
@@ -892,23 +898,29 @@ def _post_hook_with_reattach(
                     _sleep_before_retry(backoff_s, retry_by)
                     backoff_s = min(backoff_s * 2, _PERMISSION_RETRY_MAX_BACKOFF_S)
                     continue
-                if exc.response.status_code < 500:
+                if exc.response.status_code == 429:
+                    # A rate limiter turned the request away before the server took it:
+                    # re-POST the same elicitation once its Retry-After allows.
+                    rate_limited = exc.response
+                    is_hard_failure = True
+                elif exc.response.status_code < 500:
                     print(
                         f"omnigent {hook_label} hook: Omnigent request rejected: {exc}",
                         file=sys.stderr,
                     )
                     return None
-                # A fast 5xx is a sick server (the spin). One that arrives only
-                # after the poll was held past the floor is a gateway timing out
-                # an idle long-poll (a 504 at 300s) — a held-poll sever.
-                held_s = time.monotonic() - attempt_started
-                is_hard_failure = held_s < _PERMISSION_HELD_POLL_FLOOR_S
-                kind = "sick" if is_hard_failure else "held-poll severed by gateway"
-                print(
-                    f"omnigent {hook_label} hook: Omnigent request failed "
-                    f"({kind}); retrying: {exc}",
-                    file=sys.stderr,
-                )
+                else:
+                    # A fast 5xx is a sick server (the spin). One that arrives only
+                    # after the poll was held past the floor is a gateway timing out
+                    # an idle long-poll (a 504 at 300s) — a held-poll sever.
+                    held_s = time.monotonic() - attempt_started
+                    is_hard_failure = held_s < _PERMISSION_HELD_POLL_FLOOR_S
+                    kind = "sick" if is_hard_failure else "held-poll severed by gateway"
+                    print(
+                        f"omnigent {hook_label} hook: Omnigent request failed "
+                        f"({kind}); retrying: {exc}",
+                        file=sys.stderr,
+                    )
             except httpx.HTTPError as exc:
                 # Classify by HOW it failed, not by elapsed time (a proxy severs a
                 # legitimately-held poll in seconds-to-minutes, so wall-clock can't
@@ -951,8 +963,30 @@ def _post_hook_with_reattach(
                     file=sys.stderr,
                 )
                 return None
+            retry_delay_s = backoff_s
+            if rate_limited is not None:
+                # Never re-POST before the limit's Retry-After. One that outlasts the
+                # time left to answer ends the wait, as an exhausted retry budget does.
+                time_left_s = retry_by - time.monotonic()
+                if (
+                    parse_retry_after(rate_limited.headers.get("retry-after")) or 0.0
+                ) > time_left_s:
+                    print(
+                        f"omnigent {hook_label} hook: Omnigent rate limit outlasts the time "
+                        "left to answer — failing ask",
+                        file=sys.stderr,
+                    )
+                    return None
+                retry_delay_s = retry_wait_seconds(
+                    rate_limited, backoff=backoff_s, max_hint=time_left_s
+                )
+                print(
+                    f"omnigent {hook_label} hook: Omnigent rate limited the request; "
+                    f"retrying in {retry_delay_s:.0f}s",
+                    file=sys.stderr,
+                )
             # Two-line backoff; not worth a retry lib in this dependency-light hook.
-            _sleep_before_retry(backoff_s, retry_by)
+            _sleep_before_retry(retry_delay_s, retry_by)
             backoff_s = min(backoff_s * 2, _PERMISSION_RETRY_MAX_BACKOFF_S)
 
 
@@ -998,6 +1032,46 @@ def _permission_hook_reauth(
         return mint()
 
     return reauth
+
+
+def _main_mcp_elicitation(argv: list[str]) -> int:
+    """Forward an MCP elicitation to the session and return its verdict to Claude."""
+    args = _parse_permission_args(argv)
+    try:
+        payload = json.loads(sys.stdin.read() or "{}")
+    except json.JSONDecodeError:
+        return 0
+    if not isinstance(payload, dict):
+        return 0
+    bridge_dir = Path(args.bridge_dir)
+    session_id = read_active_session_id(bridge_dir)
+    config = read_permission_hook_config(bridge_dir)
+    server_url = args.omnigent_server_url or config.get("ap_server_url")
+    if not session_id or not isinstance(server_url, str) or not server_url:
+        return 0
+    headers = _parse_headers(args.omnigent_auth_headers_json)
+    started_from: object = None
+    if not headers:
+        raw_headers = config.get("ap_auth_headers")
+        if isinstance(raw_headers, dict):
+            headers = {str(key): str(value) for key, value in raw_headers.items()}
+            started_from = raw_headers
+    _merge_identity_headers(headers, server_url)
+    url = (
+        f"{server_url.rstrip('/')}/v1/sessions/"
+        f"{url_component(session_id)}/hooks/claude-elicitation"
+    )
+    response = _post_hook_with_reattach(
+        url,
+        headers,
+        payload,
+        "claude elicitation",
+        reauth=_permission_hook_reauth(bridge_dir, server_url, headers, started_from),
+        wait_marker=approval_wait_marker_path(session_id, bridge_dir=bridge_dir),
+    )
+    if response is not None and response.content:
+        sys.stdout.write(response.text)
+    return 0
 
 
 def _main_permission_request(argv: list[str]) -> int:

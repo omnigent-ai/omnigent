@@ -23,10 +23,12 @@ not just structure, each test fails if its feature is deleted.
 
 from __future__ import annotations
 
+import asyncio
 import secrets
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
@@ -1177,6 +1179,33 @@ def test_info_endpoint_advertises_accounts_enabled(accounts_app: TestClient) -> 
     body = resp.json()
     assert body["accounts_enabled"] is True
     assert body["login_url"] == "/login"
+
+
+def test_info_endpoint_reads_accounts_off_the_event_loop(
+    accounts_app: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``/v1/info`` reads the account list in a worker thread, not on the event loop.
+
+    The endpoint is unauthenticated and polled at every SPA boot, so a database
+    read on the loop would stall every other request while it runs.
+    """
+    real_list_users = SqlAlchemyAccountStore.list_users
+    runs_on_loop: list[bool] = []
+
+    def recording_list_users(self: SqlAlchemyAccountStore, *args: Any, **kwargs: Any) -> Any:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            runs_on_loop.append(False)
+        else:
+            runs_on_loop.append(True)
+        return real_list_users(self, *args, **kwargs)
+
+    monkeypatch.setattr(SqlAlchemyAccountStore, "list_users", recording_list_users)
+    resp = accounts_app.get("/v1/info")
+    assert resp.status_code == 200, resp.text
+    assert runs_on_loop, "/v1/info should read the account list"
+    assert not any(runs_on_loop)
 
 
 def test_info_endpoint_reports_disabled_in_header_mode(

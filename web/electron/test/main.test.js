@@ -59,7 +59,7 @@ async function until(condition, label, deadline = Date.now() + 1000) {
   await until(condition, label, deadline);
 }
 const urlHelpers = require("../src/url");
-const { FLOATING_LAUNCH_OFFER_TIMEOUT_MS } = require("../src/floating_launch_offers");
+const { FLOATING_LAUNCH_NOTE_TIMEOUT_MS } = require("../src/floating_launch_notes");
 
 // Strip block comments, then line comments (leaving `://` in URLs intact).
 const liveCode = mainSource.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:])\/\/.*$/gm, "$1");
@@ -4620,11 +4620,13 @@ describe("floating panel wiring", () => {
     assert.equal(panel.destroyed, true);
   });
 
-  const openFromPanel = async (h, routePath, launchMessage) => ({
+  // Args: route, retired message slot (always null from the panel), launch note.
+  const openFromPanel = async (h, routePath, launchMessage, launchNote) => ({
     ...(await h.ipc.get("omnigent:floating-composer:open-in-main-window")(
       fromPanel(h),
       routePath,
       launchMessage,
+      launchNote,
     )),
   });
 
@@ -4717,52 +4719,44 @@ describe("floating panel wiring", () => {
     h.ipc.get("omnigent:floating-composer:announce")(event, 1);
     return event;
   };
-  /** The same document, also subscribed to launch offers. */
+  /** The same document, also subscribed to launch notes. */
   const subscribeMain = (h, main) => {
     const event = announceMain(h, main);
-    h.ipc.get("omnigent:floating-composer:launch-takers")(event, true);
+    h.ipc.get("omnigent:floating-composer:launch-notes")(event, true);
     return event;
   };
-  const launchMessage = (overrides = {}) => ({
+  const STABLE_ID = "e".repeat(32);
+  const launchNote = (overrides = {}) => ({
+    sessionId: "abc",
+    stableId: STABLE_ID,
     text: "Fix the build",
-    skill: null,
     files: [],
     ...overrides,
   });
-  const offerTo = (main) =>
-    main.sent.findLast(([channel]) => channel === "omnigent:floating-composer:launch-offer")?.[1];
-  const confirmOffer = (h, event, offerId) =>
-    h.ipc.get("omnigent:floating-composer:launch-confirm")(event, offerId);
+  /** The launch-note events a main window was sent, in order. */
+  const notesTo = (main) =>
+    main.sent
+      .filter(([channel]) => channel === "omnigent:floating-composer:launch-note")
+      .map(([, event]) => event);
+  const expiredLines = (log) =>
+    log.mock.calls.filter(({ arguments: [line] }) => String(line).includes("launch note expired"));
 
-  it("offers a launch's message to the subscribed window it routes to, and resolves once that window confirms", async (t) => {
-    t.mock.timers.enable({ apis: ["setTimeout"] });
+  it("sends a subscribed window the launch's note, then the route, in that order", async (t) => {
     const h = loadNavigationHarness({ platform: "darwin" });
     t.after(h.cleanup);
     h.api.registerIpc();
     openPanel(h);
     const main = addMain(h);
-    const event = subscribeMain(h, main);
-    const bytes = new Uint8Array([1, 2]);
-    const opened = openFromPanel(
-      h,
-      "/c/abc",
-      launchMessage({ files: [{ name: "notes.txt", type: "text/plain", bytes }] }),
-    );
-    // Routed first, so the page can navigate before it takes the message.
-    assert.deepEqual(main.sent[0], ["omnigent:open-path", "/c/abc"]);
-    const offer = offerTo(main);
-    assert.deepEqual(offer, { offerId: offer.offerId, sessionId: "abc" });
-    const taken = await h.ipc.get("omnigent:floating-composer:launch-take")(event, offer.offerId);
-    assert.deepEqual(taken, {
-      text: "Fix the build",
-      skill: null,
-      files: [{ name: "notes.txt", type: "text/plain", bytes }],
-    });
-    assert.equal(await confirmOffer(h, event, offer.offerId), true);
-    assert.deepEqual(await opened, { ok: true, delivery: "page" });
+    subscribeMain(h, main);
+
+    assert.deepEqual(await openFromPanel(h, "/c/abc", null, launchNote()), { ok: true });
+    assert.deepEqual(main.sent, [
+      ["omnigent:floating-composer:launch-note", { kind: "show", note: launchNote() }],
+      ["omnigent:open-path", "/c/abc"],
+    ]);
   });
 
-  it("gives a window that only announced, without subscribing, the route but no offer", async (t) => {
+  it("routes an unsubscribed window at once, and sends its note when the page subscribes", async (t) => {
     t.mock.timers.enable({ apis: ["setTimeout"] });
     const h = loadNavigationHarness({ platform: "darwin" });
     t.after(h.cleanup);
@@ -4770,11 +4764,324 @@ describe("floating panel wiring", () => {
     openPanel(h);
     const main = addMain(h);
     announceMain(h, main);
-    assert.deepEqual(await openFromPanel(h, "/c/abc", launchMessage()), { ok: true });
+
+    assert.deepEqual(await openFromPanel(h, "/c/abc", null, launchNote()), { ok: true });
+    assert.deepEqual(main.sent, [["omnigent:open-path", "/c/abc"]]);
+    subscribeMain(h, main);
+    assert.deepEqual(notesTo(main), [{ kind: "show", note: launchNote() }]);
+  });
+
+  it("queues the note for the window it opens, and sends it when that page subscribes", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const h = loadNavigationHarness({ platform: "darwin" });
+    t.after(h.cleanup);
+    h.api.registerIpc();
+    openPanel(h);
+    const built = h.calls.windowOptions.length;
+
+    assert.deepEqual(await openFromPanel(h, "/c/abc", null, launchNote()), { ok: true });
+    assert.equal(h.calls.windowOptions.length, built + 1);
+    // The new window's page loads the session, announces, and subscribes: the queued note follows.
+    const opened = [...h.api.windows.keys()].at(-1);
+    const frame = { url: `${serverUrl}/c/abc` };
+    opened.webContents.getURL = () => frame.url;
+    opened.webContents.mainFrame = frame;
+    opened.webContents.send = (channel, event) => (opened.sent ??= []).push([channel, event]);
+    const fromWebContents = h.electron.BrowserWindow.fromWebContents;
+    h.electron.BrowserWindow.fromWebContents = (sender) =>
+      sender === opened.webContents ? opened : fromWebContents(sender);
+    const event = { sender: opened.webContents, senderFrame: frame };
+    h.ipc.get("omnigent:floating-composer:announce")(event, 1);
+    h.ipc.get("omnigent:floating-composer:launch-notes")(event, true);
+    assert.deepEqual(notesTo(opened), [{ kind: "show", note: launchNote() }]);
+  });
+
+  it("logs once when a note expires unsent, and never sends it afterwards", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const log = t.mock.method(console, "log", () => {});
+    const h = loadNavigationHarness({ platform: "darwin" });
+    t.after(h.cleanup);
+    h.api.registerIpc();
+    openPanel(h);
+    const main = addMain(h);
+    announceMain(h, main);
+    await openFromPanel(h, "/c/abc", null, launchNote());
+
+    t.mock.timers.tick(FLOATING_LAUNCH_NOTE_TIMEOUT_MS - 1);
+    assert.equal(expiredLines(log).length, 0);
+    t.mock.timers.tick(1);
+    assert.equal(expiredLines(log).length, 1);
+    subscribeMain(h, main);
+    assert.deepEqual(notesTo(main), []);
+  });
+
+  it("forwards a withdrawal to the window holding the note", async (t) => {
+    const h = loadNavigationHarness({ platform: "darwin" });
+    t.after(h.cleanup);
+    h.api.registerIpc();
+    openPanel(h);
+    const main = addMain(h);
+    subscribeMain(h, main);
+    await openFromPanel(h, "/c/abc", null, launchNote());
+
+    h.ipc.get("omnigent:floating-composer:launch-note-withdraw")(fromPanel(h), {
+      sessionId: "abc",
+      stableId: STABLE_ID,
+    });
+
+    assert.deepEqual(notesTo(main).at(-1), {
+      kind: "withdraw",
+      sessionId: "abc",
+      stableId: STABLE_ID,
+    });
+  });
+
+  for (const goneEvent of ["destroyed", "render-process-gone"]) {
+    it(`withdraws the notes a panel delivered when the panel goes away (${goneEvent})`, async (t) => {
+      const h = loadNavigationHarness({ platform: "darwin" });
+      t.after(h.cleanup);
+      h.api.registerIpc();
+      openPanel(h);
+      const main = addMain(h);
+      subscribeMain(h, main);
+      await openFromPanel(h, "/c/abc", null, launchNote());
+
+      // The panel's page crashed or was replaced before it could settle its note.
+      h.webContents.emit(goneEvent);
+
+      assert.deepEqual(notesTo(main).at(-1), {
+        kind: "withdraw",
+        sessionId: "abc",
+        stableId: STABLE_ID,
+      });
+    });
+  }
+
+  it("drops a queued note that is withdrawn before its page subscribes", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const h = loadNavigationHarness({ platform: "darwin" });
+    t.after(h.cleanup);
+    h.api.registerIpc();
+    openPanel(h);
+    const main = addMain(h);
+    announceMain(h, main);
+    await openFromPanel(h, "/c/abc", null, launchNote());
+
+    h.ipc.get("omnigent:floating-composer:launch-note-withdraw")(fromPanel(h), {
+      sessionId: "abc",
+      stableId: STABLE_ID,
+    });
+    subscribeMain(h, main);
+
+    assert.deepEqual(notesTo(main), []);
+  });
+
+  it("ignores a message in the old second argument, and offers nothing", async (t) => {
+    const h = loadNavigationHarness({ platform: "darwin" });
+    t.after(h.cleanup);
+    h.api.registerIpc();
+    openPanel(h);
+    const main = addMain(h);
+    subscribeMain(h, main);
+
+    const oldMessage = { text: "Fix the build", skill: null, files: [] };
+    assert.deepEqual(await openFromPanel(h, "/c/abc", oldMessage), { ok: true });
     assert.deepEqual(main.sent, [["omnigent:open-path", "/c/abc"]]);
   });
 
-  it("refuses to take a window that subscribes without announcing support", async (t) => {
+  for (const [what, routePath, overrides] of [
+    ["a route that isn't a session", "/settings/import", {}],
+    ["a session other than the route's", "/c/abc", { sessionId: "xyz" }],
+    ["a malformed stable id", "/c/abc", { stableId: "not-a-stable-id" }],
+    [
+      "attachment bytes that aren't a Uint8Array",
+      "/c/abc",
+      { files: [{ name: "a.txt", type: "text/plain", bytes: [104, 105] }] },
+    ],
+  ]) {
+    it(`drops a note with ${what}, and opens the route alone`, async (t) => {
+      const h = loadNavigationHarness({ platform: "darwin" });
+      t.after(h.cleanup);
+      h.api.registerIpc();
+      openPanel(h);
+      const main = addMain(h);
+      subscribeMain(h, main);
+
+      assert.deepEqual(await openFromPanel(h, routePath, null, launchNote(overrides)), {
+        ok: true,
+      });
+      assert.deepEqual(main.sent, [["omnigent:open-path", routePath]]);
+      assert.deepEqual(notesTo(main), []);
+    });
+  }
+
+  it("settles a shown note without sending its window anything", async (t) => {
+    const h = loadNavigationHarness({ platform: "darwin" });
+    t.after(h.cleanup);
+    h.api.registerIpc();
+    openPanel(h);
+    const main = addMain(h);
+    subscribeMain(h, main);
+    await openFromPanel(h, "/c/abc", null, launchNote());
+
+    h.ipc.get("omnigent:floating-composer:launch-note-settle")(fromPanel(h), {
+      sessionId: "abc",
+      stableId: STABLE_ID,
+    });
+    // The settled note is gone: a later withdraw has nothing left to reach.
+    h.ipc.get("omnigent:floating-composer:launch-note-withdraw")(fromPanel(h), {
+      sessionId: "abc",
+      stableId: STABLE_ID,
+    });
+
+    assert.deepEqual(notesTo(main), [{ kind: "show", note: launchNote() }]);
+  });
+
+  it("takes a shown note back from a document that has been replaced, so a later withdraw reaches none", async (t) => {
+    const h = loadNavigationHarness({ platform: "darwin" });
+    t.after(h.cleanup);
+    h.api.registerIpc();
+    openPanel(h);
+    const main = addMain(h);
+    subscribeMain(h, main);
+    await openFromPanel(h, "/c/abc", null, launchNote());
+
+    // The window navigates to a new document: the old one's shown note goes with it.
+    main.webContents.emit("did-navigate");
+    h.ipc.get("omnigent:floating-composer:launch-note-withdraw")(fromPanel(h), {
+      sessionId: "abc",
+      stableId: STABLE_ID,
+    });
+
+    assert.deepEqual(notesTo(main), [{ kind: "show", note: launchNote() }]);
+  });
+
+  it("keeps a shown note through an unsubscribe, so a later withdraw still reaches the page", async (t) => {
+    const h = loadNavigationHarness({ platform: "darwin" });
+    t.after(h.cleanup);
+    h.api.registerIpc();
+    openPanel(h);
+    const main = addMain(h);
+    const event = subscribeMain(h, main);
+    await openFromPanel(h, "/c/abc", null, launchNote());
+
+    // The page unsubscribes, but its document is still the one showing the note.
+    h.ipc.get("omnigent:floating-composer:launch-notes")(event, false);
+    h.ipc.get("omnigent:floating-composer:launch-note-withdraw")(fromPanel(h), {
+      sessionId: "abc",
+      stableId: STABLE_ID,
+    });
+
+    assert.deepEqual(notesTo(main), [
+      { kind: "show", note: launchNote() },
+      { kind: "withdraw", sessionId: "abc", stableId: STABLE_ID },
+    ]);
+  });
+
+  it("sends a queued note whose message was posted once its page subscribes, then forgets it", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const h = loadNavigationHarness({ platform: "darwin" });
+    t.after(h.cleanup);
+    h.api.registerIpc();
+    openPanel(h);
+    const main = addMain(h);
+    announceMain(h, main);
+    await openFromPanel(h, "/c/abc", null, launchNote());
+
+    // The panel's message is posted before the window's page subscribes.
+    h.ipc.get("omnigent:floating-composer:launch-note-settle")(fromPanel(h), {
+      sessionId: "abc",
+      stableId: STABLE_ID,
+    });
+    subscribeMain(h, main);
+    h.ipc.get("omnigent:floating-composer:launch-note-withdraw")(fromPanel(h), {
+      sessionId: "abc",
+      stableId: STABLE_ID,
+    });
+
+    assert.deepEqual(notesTo(main), [{ kind: "show", note: launchNote() }]);
+  });
+
+  it("expires a settled queued note at the usual time when no page takes it", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const log = t.mock.method(console, "log", () => {});
+    const h = loadNavigationHarness({ platform: "darwin" });
+    t.after(h.cleanup);
+    h.api.registerIpc();
+    openPanel(h);
+    const main = addMain(h);
+    announceMain(h, main);
+    await openFromPanel(h, "/c/abc", null, launchNote());
+    h.ipc.get("omnigent:floating-composer:launch-note-settle")(fromPanel(h), {
+      sessionId: "abc",
+      stableId: STABLE_ID,
+    });
+
+    t.mock.timers.tick(FLOATING_LAUNCH_NOTE_TIMEOUT_MS);
+    assert.equal(expiredLines(log).length, 1);
+    subscribeMain(h, main);
+    assert.deepEqual(notesTo(main), []);
+  });
+
+  it("drops a queued note whose window has moved to another server before its page subscribes", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const h = loadNavigationHarness({ platform: "darwin" });
+    t.after(h.cleanup);
+    h.api.registerIpc();
+    openPanel(h);
+    const main = addMain(h);
+    announceMain(h, main);
+    await openFromPanel(h, "/c/abc", null, launchNote());
+
+    const other = "https://other.example/omnigent";
+    const state = h.api.windows.get(main);
+    state.serverUrl = other;
+    state.origin = "https://other.example";
+    main.url = `${other}/`;
+    subscribeMain(h, main);
+
+    assert.deepEqual(notesTo(main), [], "the other server gets none of the note");
+  });
+
+  it("ignores a withdrawal or settlement from a main window or a foreign origin, and still sends the queued note", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const h = loadNavigationHarness({ platform: "darwin" });
+    t.after(h.cleanup);
+    h.api.registerIpc();
+    openPanel(h);
+    const main = addMain(h);
+    announceMain(h, main);
+    await openFromPanel(h, "/c/abc", null, launchNote());
+
+    const fromMain = { sender: main.webContents, senderFrame: { url: main.url } };
+    const foreign = { sender: h.webContents, senderFrame: { url: "https://evil.example/" } };
+    for (const event of [fromMain, foreign]) {
+      h.ipc.get("omnigent:floating-composer:launch-note-withdraw")(event, {
+        sessionId: "abc",
+        stableId: STABLE_ID,
+      });
+      h.ipc.get("omnigent:floating-composer:launch-note-settle")(event, {
+        sessionId: "abc",
+        stableId: STABLE_ID,
+      });
+    }
+    assert.deepEqual(notesTo(main), [], "nothing is forwarded");
+
+    subscribeMain(h, main);
+    assert.deepEqual(notesTo(main), [{ kind: "show", note: launchNote() }]);
+    // The note is still the panel's: a refused settlement would have ended it on subscribe.
+    h.ipc.get("omnigent:floating-composer:launch-note-withdraw")(fromPanel(h), {
+      sessionId: "abc",
+      stableId: STABLE_ID,
+    });
+    assert.deepEqual(notesTo(main).at(-1), {
+      kind: "withdraw",
+      sessionId: "abc",
+      stableId: STABLE_ID,
+    });
+  });
+
+  it("refuses to send notes to a window that subscribes without announcing support", async (t) => {
     t.mock.timers.enable({ apis: ["setTimeout"] });
     const h = loadNavigationHarness({ platform: "darwin" });
     t.after(h.cleanup);
@@ -4783,158 +5090,13 @@ describe("floating panel wiring", () => {
     const main = addMain(h);
     const frame = { url: main.url };
     main.webContents.mainFrame = frame;
-    h.ipc.get("omnigent:floating-composer:launch-takers")(
+    h.ipc.get("omnigent:floating-composer:launch-notes")(
       { sender: main.webContents, senderFrame: frame },
       true,
     );
-    assert.deepEqual(await openFromPanel(h, "/c/abc", launchMessage()), { ok: true });
+
+    assert.deepEqual(await openFromPanel(h, "/c/abc", null, launchNote()), { ok: true });
     assert.deepEqual(main.sent, [["omnigent:open-path", "/c/abc"]]);
-  });
-
-  it("delivers the message itself when the offered window doesn't confirm in time, and refuses its late confirm", async (t) => {
-    t.mock.timers.enable({ apis: ["setTimeout"] });
-    const h = loadNavigationHarness({ platform: "darwin" });
-    t.after(h.cleanup);
-    h.api.registerIpc();
-    openPanel(h);
-    const main = addMain(h);
-    const event = subscribeMain(h, main);
-    const opened = openFromPanel(h, "/c/abc", launchMessage());
-    const offer = offerTo(main);
-    t.mock.timers.tick(FLOATING_LAUNCH_OFFER_TIMEOUT_MS - 1);
-    const taken = h.ipc.get("omnigent:floating-composer:launch-take")(event, offer.offerId);
-    assert.notEqual(taken, null, "still open a tick before the timeout");
-    t.mock.timers.tick(1);
-    assert.deepEqual(await opened, { ok: true });
-    assert.equal(await confirmOffer(h, event, offer.offerId), false);
-  });
-
-  it("ends an offer at once when its document goes or its page unsubscribes, without waiting", async (t) => {
-    t.mock.timers.enable({ apis: ["setTimeout"] });
-    const h = loadNavigationHarness({ platform: "darwin" });
-    t.after(h.cleanup);
-    h.api.registerIpc();
-    openPanel(h);
-    const main = addMain(h);
-    subscribeMain(h, main);
-    const gone = openFromPanel(h, "/c/abc", launchMessage());
-    main.webContents.emit("did-navigate");
-    assert.deepEqual(await gone, { ok: true });
-
-    // The reloaded document announces and subscribes again, then unsubscribes.
-    const event = subscribeMain(h, main);
-    const unsubscribed = openFromPanel(h, "/c/def", launchMessage());
-    assert.equal(offerTo(main).sessionId, "def");
-    h.ipc.get("omnigent:floating-composer:launch-takers")(event, false);
-    assert.deepEqual(await unsubscribed, { ok: true });
-  });
-
-  it("tells the panel whether the window it would route to can take a launch", async (t) => {
-    t.mock.timers.enable({ apis: ["setTimeout"] });
-    const h = loadNavigationHarness({ platform: "darwin" });
-    t.after(h.cleanup);
-    h.api.registerIpc();
-    openPanel(h);
-    const probe = () => h.ipc.get("omnigent:floating-composer:can-hand-off")(fromPanel(h));
-    const main = addMain(h);
-    assert.equal(await probe(), false);
-    subscribeMain(h, main);
-    assert.equal(await probe(), true);
-  });
-
-  it("a decline from the offered page ends its offer at once, so the panel delivers", async (t) => {
-    t.mock.timers.enable({ apis: ["setTimeout"] });
-    const h = loadNavigationHarness({ platform: "darwin" });
-    t.after(h.cleanup);
-    h.api.registerIpc();
-    openPanel(h);
-    const main = addMain(h);
-    const event = subscribeMain(h, main);
-    const opened = openFromPanel(h, "/c/abc", launchMessage());
-    const offer = offerTo(main);
-    const decline = h.ipc.get("omnigent:floating-composer:launch-decline");
-    assert.equal(await decline(event, offer.offerId), true);
-    assert.deepEqual(await opened, { ok: true });
-    assert.equal(await confirmOffer(h, event, offer.offerId), false);
-  });
-
-  it("refuses take, confirm and decline from another window, a subframe or another origin", async (t) => {
-    t.mock.timers.enable({ apis: ["setTimeout"] });
-    const h = loadNavigationHarness({ platform: "darwin" });
-    t.after(h.cleanup);
-    h.api.registerIpc();
-    openPanel(h);
-    const main = addMain(h);
-    const event = subscribeMain(h, main);
-    const opened = openFromPanel(h, "/c/abc", launchMessage());
-    const offer = offerTo(main);
-    const take = h.ipc.get("omnigent:floating-composer:launch-take");
-    const decline = h.ipc.get("omnigent:floating-composer:launch-decline");
-    const foreign = addMain(h, { url: `${serverUrl}/` });
-    const foreignFrame = { url: foreign.url };
-    foreign.webContents.mainFrame = foreignFrame;
-    const refused = [
-      {
-        label: "another window",
-        event: { sender: foreign.webContents, senderFrame: foreignFrame },
-      },
-      { label: "a subframe", event: { sender: main.webContents, senderFrame: { url: main.url } } },
-    ];
-    const answers = await Promise.all(
-      refused.map(async ({ label, event: foreignEvent }) => ({
-        label,
-        took: await take(foreignEvent, offer.offerId),
-        confirmed: await confirmOffer(h, foreignEvent, offer.offerId),
-        declined: await decline(foreignEvent, offer.offerId),
-      })),
-    );
-    for (const { label, took, confirmed, declined } of answers) {
-      assert.equal(took, null, label);
-      assert.equal(confirmed, false, label);
-      assert.equal(declined, false, label);
-    }
-    // A top frame on another origin, from the offered window: only the origin check refuses it,
-    // since the window, the frame and the registry all match the offer.
-    const realFrame = main.webContents.mainFrame;
-    const realUrl = main.url;
-    const otherOriginFrame = { url: "https://evil.example/" };
-    main.webContents.mainFrame = otherOriginFrame;
-    main.url = otherOriginFrame.url;
-    const otherOrigin = { sender: main.webContents, senderFrame: otherOriginFrame };
-    try {
-      assert.equal(await take(otherOrigin, offer.offerId), null, "another origin");
-      assert.equal(await confirmOffer(h, otherOrigin, offer.offerId), false, "another origin");
-      assert.equal(await decline(otherOrigin, offer.offerId), false, "another origin");
-    } finally {
-      main.webContents.mainFrame = realFrame;
-      main.url = realUrl;
-    }
-    // Refusals leave the offer open for the page it was made to.
-    assert.deepEqual(await take(event, offer.offerId), {
-      text: "Fix the build",
-      skill: null,
-      files: [],
-    });
-    assert.equal(await confirmOffer(h, event, offer.offerId), true);
-    assert.deepEqual(await opened, { ok: true, delivery: "page" });
-  });
-
-  it("never offers a message that fails the shell's checks, or a page that isn't a session", async (t) => {
-    t.mock.timers.enable({ apis: ["setTimeout"] });
-    const h = loadNavigationHarness({ platform: "darwin" });
-    t.after(h.cleanup);
-    h.api.registerIpc();
-    openPanel(h);
-    const main = addMain(h);
-    subscribeMain(h, main);
-    assert.deepEqual(await openFromPanel(h, "/c/abc", launchMessage({ files: "notes" })), {
-      ok: true,
-    });
-    assert.deepEqual(await openFromPanel(h, "/settings/import", launchMessage()), { ok: true });
-    assert.deepEqual(main.sent, [
-      ["omnigent:open-path", "/c/abc"],
-      ["omnigent:open-path", "/settings/import"],
-    ]);
   });
 
   it("skips a more recent window that isn't showing the app for one that is", async (t) => {

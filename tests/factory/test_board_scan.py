@@ -281,15 +281,19 @@ async def test_wait_generations_revalidate_labels_and_choose_one_recipient(
     wakes = _reminders(board, project, ticket)
     stored = board.factory.tickets.get_ticket(project.id, ticket["id"])
     assert stored is not None
-    if case in {"changed", "malformed", "timezone-less", "capped", "future", "empty"}:
+    if case in {"malformed", "timezone-less", "empty"}:
+        assert len(wakes) == 1
+        assert wakes[0].notification_state == ticket_store.NOTIFICATION_DIGEST_PENDING
+        assert {"key": "waiting", "value": until} in stored.labels
+        assert "invalid waits=1" not in caplog.text
+        return
+    if case in {"changed", "capped", "future"}:
         assert wakes == []
         assert any(label["key"] == "waiting" for label in stored.labels)
         if case == "changed":
             assert any(label.get("value") == replacement for label in stored.labels)
         if case == "capped":
             assert "unwritten waits=1" in caplog.text
-        if case in {"malformed", "timezone-less", "empty"}:
-            assert "invalid waits=1" in caplog.text
         return
     assert len(wakes) == 1
     assert ticket_store.notification_singleton_recipient(wakes[0]) == (
@@ -548,6 +552,154 @@ async def test_stall_delivery_survives_repeated_pass_restart_and_new_activity(sc
 
 
 @pytest.mark.asyncio
+async def test_prose_wait_relabels_remind_until_the_linked_work_starts(scan_board):
+    """Model the Lead's hand-off by relabelling its queue, then moving to Building."""
+    board, clock = scan_board
+    project = board.project()
+    lead, inputs, deliver = _lead_delivery(board, project)
+    board.worker = _worker(board, clock, deliver=deliver)
+    role = board.role(project, "Engineer")
+    ticket = _ticket(board, project, role)
+    controls = [_ticket(board, project, role) for _ in range(2)]
+    for control, label in zip(
+        controls,
+        [
+            {"key": "waiting", "value": datetime.fromtimestamp(clock() + 86_400, UTC).isoformat()},
+            {"key": "needs-human", "value": "Which import should we repair?"},
+        ],
+        strict=True,
+    ):
+        tickets.update_ticket(
+            board.factory, board.agent(project, lead), control["id"], add_labels=[label]
+        )
+    try:
+        for generation, prose in enumerate(
+            [
+                "queued: Engineer after #123, T-12 and T-34",
+                "queued: Engineer after the current repair",
+            ],
+            start=1,
+        ):
+            tickets.update_ticket(
+                board.factory,
+                board.agent(project, lead),
+                ticket["id"],
+                add_labels=[{"key": "waiting", "value": prose}],
+            )
+            clock.now += 1799
+            await board.worker._run_owned_pass()
+            assert len(_reminders(board, project, ticket)) == generation - 1
+            assert len(board.conversations.list_pending_inputs(lead)) == generation - 1
+            clock.now += 61
+            await board.worker._run_owned_pass()
+            assert len(_reminders(board, project, ticket)) == generation
+            clock.now += 181
+            await board.worker.run_pass()
+            pending = board.conversations.list_pending_inputs(lead)
+            assert len(pending) == generation
+            assert "stalled" in str(pending[-1].data)
+            stored = board.factory.tickets.get_ticket(project.id, ticket["id"])
+            assert stored is not None and {"key": "waiting", "value": prose} in stored.labels
+            clock.now += 40
+        tickets.link_session(
+            board.factory,
+            board.agent(project, lead),
+            ticket["id"],
+            role.active_session_id,
+            involvement="Started the import repair",
+        )
+        tickets.update_ticket(
+            board.factory,
+            board.agent(project, role.active_session_id),
+            ticket["id"],
+            stage_id="in_progress",
+        )
+        board.comment(
+            project, ticket["id"], "Running the first import check", by=role.active_session_id
+        )
+        for _ in range(2):
+            clock.now += 1801
+            await board.worker._run_owned_pass()
+        assert len(_reminders(board, project, ticket)) == 2
+        assert (
+            sum(
+                "stalled" in str(item.data)
+                for item in board.conversations.list_pending_inputs(lead)
+            )
+            == 2
+        )
+        assert all(_reminders(board, project, control) == [] for control in controls)
+    finally:
+        await inputs.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_prose_wait_generation_dedupes_across_scans_activity_and_restart(scan_board):
+    """Unchanged queue labels keep one reminder even when other activity arrives."""
+    board, clock = scan_board
+    project = board.project()
+    lead = board.lead(project)
+    role = board.role(project, "Engineer")
+    ticket = _ticket(board, project, role)
+    tickets.update_ticket(
+        board.factory,
+        board.agent(project, lead),
+        ticket["id"],
+        add_labels=[{"key": "waiting", "value": "queued: Engineer after the current repair"}],
+    )
+    for scan in range(4):
+        if scan == 2:
+            board.worker = _worker(board, clock)
+            board.comment(project, ticket["id"], "The queue is unchanged", by=lead)
+            tickets.update_ticket(
+                board.factory,
+                board.agent(project, lead),
+                ticket["id"],
+                add_labels=[{"key": "priority", "value": "high"}],
+            )
+        clock.now += 1801
+        await board.worker._board_scan.maybe_scan(leased=False)
+        assert len(_reminders(board, project, ticket)) == 1
+
+
+@pytest.mark.asyncio
+async def test_prose_wait_without_an_earlier_label_snapshot_reminds_once(scan_board, caplog):
+    """Truncated label history keeps a bounded clock and durable dedupe without warnings."""
+    board, clock = scan_board
+    project = board.project()
+    lead = board.lead(project)
+    role = board.role(project, "Engineer")
+    ticket = _ticket(board, project, role)
+    for _ in range(20):
+        board.comment(project, ticket["id"], "Investigating the import", by=lead)
+    clock.now += 1801
+    tickets.update_ticket(
+        board.factory,
+        board.agent(project, lead),
+        ticket["id"],
+        add_labels=[{"key": "waiting", "value": "queued: Engineer after the current repair"}],
+    )
+    clock.now += 61
+    await board.worker._board_scan.maybe_scan(leased=False)
+    assert _reminders(board, project, ticket) == []
+    clock.now += 1738
+    await board.worker._board_scan.maybe_scan(leased=False)
+    assert _reminders(board, project, ticket) == []
+    clock.now += 61
+    await board.worker._board_scan.maybe_scan(leased=False)
+    assert len(_reminders(board, project, ticket)) == 1
+    for _ in range(21):
+        clock.now += 1
+        board.comment(project, ticket["id"], "The queue is unchanged", by=lead)
+    board.worker = _worker(board, clock)
+    for _ in range(3):
+        clock.now += 1801
+        await board.worker._board_scan.maybe_scan(leased=False)
+        assert len(_reminders(board, project, ticket)) == 1
+    assert "Board stall scan" not in caplog.text
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "excluded",
     [
@@ -618,9 +770,29 @@ async def test_stall_exclusion_grid(scan_board, excluded):
             user_id=OWNER,
             config={"reliability": {"enabled": excluded != "disabled", "stall_minutes": 60}},
         )
-    clock.now += 1801
-    await board.worker._board_scan.maybe_scan(leased=False)
-    assert _reminders(board, project, ticket) == []
+    cipher = None
+    if excluded == "disabled":
+        from omnigent.db.envelope import FACTORY_ENVELOPE_DOMAIN, set_envelope_cipher
+        from omnigent.stores.project_store.factory_seal import clear_opened_settings_cache
+        from tests.factory.test_project_settings import _CountingCipher
+
+        # Sealed settings, cold: opening them is a key-service call, which reminders that are off
+        # must not make.
+        cipher = _CountingCipher()
+        set_envelope_cipher(cipher, domain=FACTORY_ENVELOPE_DOMAIN)
+        board.factory.settings.update(
+            project.id, actor_user_id=OWNER, changes={"mandate": "Sealed while reminders are off."}
+        )
+        clear_opened_settings_cache()
+    try:
+        clock.now += 1801
+        await board.worker._board_scan.maybe_scan(leased=False)
+        assert _reminders(board, project, ticket) == []
+        assert cipher is None or cipher.decrypts == 0
+    finally:
+        if cipher is not None:
+            set_envelope_cipher(None, domain=FACTORY_ENVELOPE_DOMAIN)
+            clear_opened_settings_cache()
 
 
 @pytest.mark.asyncio
