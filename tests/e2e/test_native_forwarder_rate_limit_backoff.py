@@ -57,10 +57,9 @@ _ITEM_FAILURE = "Failed to forward Claude transcript item"
 class _RateLimitingDoor:
     """HTTP reverse proxy for the live server that can rate-limit sessions' event POSTs.
 
-    Every request is forwarded to the server unless it's a ``POST .../events`` for a
-    limited session until its transcript item has failed enough times; that one gets a
-    429 with the session's ``Retry-After``. Each event POST is recorded with its arrival
-    time, status and event: a re-post of the same event carries the same body.
+    A limited session gets 429s until its transcript item has failed enough times, or
+    for a fixed duration when ``for_s`` is supplied. Each event POST is recorded with
+    its arrival time, status and event: a re-post carries the same body.
     """
 
     def __init__(self, backend: str) -> None:
@@ -70,6 +69,7 @@ class _RateLimitingDoor:
         self._lock = threading.Lock()
         self._hints: dict[str, int] = {}
         self._remaining_item_rejections: dict[str, int] = {}
+        self._limit_until: float | None = None
         # (monotonic seconds, session id, event, answered status)
         self.posts: list[tuple[float, str, str, int]] = []
         door = self
@@ -90,10 +90,11 @@ class _RateLimitingDoor:
         self.port = self._server.server_address[1]
         threading.Thread(target=self._server.serve_forever, daemon=True).start()
 
-    def limit(self, hints: dict[str, int]) -> None:
+    def limit(self, hints: dict[str, int], *, for_s: float | None = None) -> None:
         with self._lock:
             self._hints = dict(hints)
             self._remaining_item_rejections = dict.fromkeys(hints, _LIMITED_ITEM_ATTEMPTS)
+            self._limit_until = None if for_s is None else time.monotonic() + for_s
 
     def _forward(self, handler: BaseHTTPRequestHandler) -> None:
         length = int(handler.headers.get("Content-Length") or 0)
@@ -104,8 +105,16 @@ class _RateLimitingDoor:
         with self._lock:
             hint = self._hints.get(session_id or "")
             tracked = hint is not None
-            limited = tracked and self._remaining_item_rejections[session_id or ""] > 0
-            if limited and event_payload.get("type") == "external_conversation_item":
+            limited = tracked and (
+                time.monotonic() < self._limit_until
+                if self._limit_until is not None
+                else self._remaining_item_rejections[session_id or ""] > 0
+            )
+            if (
+                limited
+                and self._limit_until is None
+                and event_payload.get("type") == "external_conversation_item"
+            ):
                 self._remaining_item_rejections[session_id or ""] -= 1
         if limited:
             payload = json.dumps(
