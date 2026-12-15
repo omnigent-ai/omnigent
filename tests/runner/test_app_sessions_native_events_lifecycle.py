@@ -4916,7 +4916,10 @@ async def test_required_terminal_exit_publishes_deleted_and_failed(
                 "session_name": "main",
                 "busy": False,
                 "current_task_status": "failed",
-                "last_task_error": failed_events[0]["error"],
+                "last_task_error": {
+                    "code": failed_events[0]["error"]["code"],
+                    "message": failed_events[0]["error"]["message"],
+                },
             },
         }
     ]
