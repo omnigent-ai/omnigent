@@ -1,10 +1,11 @@
-"""Unit tests for :mod:`omnigent.inner.os_env` helper-env construction."""
+"""Guard OS helper environments, command execution and file operations."""
 
 from __future__ import annotations
 
 import asyncio
 import base64
 import io
+import json
 import os
 import shlex
 import shutil
@@ -21,12 +22,13 @@ from unittest.mock import Mock
 
 import pytest
 
-from omnigent.inner._proc import process_alive
+from omnigent.inner._proc import kill_tree, process_alive, spawn_kwargs
 from omnigent.inner.datamodel import CredentialProxySpec, OSEnvSandboxSpec, OSEnvSpec
 from omnigent.inner.os_env import (
     CallerProcessOSEnvironment,
     _child_shell_env,
     _handle_helper_request,
+    _HelperProcessClient,
     _project_root,
     _read_impl,
     _shell_impl,
@@ -166,7 +168,7 @@ def test_build_helper_env_desktop_session_policy(active: bool, explicit: bool) -
 
 
 # ---------------------------------------------------------------------------
-# _shell_impl — timeout result shape
+# _shell_impl — command input and lifetime
 # ---------------------------------------------------------------------------
 
 
@@ -187,6 +189,52 @@ def test_shell_impl_timeout_includes_exit_code(tmp_path: Path) -> None:
     assert result["exit_code"] is None
     assert result["timed_out"] is True
     assert result["error"] == "Command timed out after 1 seconds"
+
+
+@pytest.mark.posix_only
+@pytest.mark.parametrize("shell_name", ["bash", "zsh"])
+@pytest.mark.parametrize(
+    ("command", "exit_code", "stdout"),
+    [
+        pytest.param("cat", 0, "", id="cat-eof"),
+        pytest.param("read x", 1, "", id="read-eof"),
+        # Explicit heredoc input must survive while a later stray read reaches EOF.
+        pytest.param("cat <<'END'\nheredoc\nEND\ncat", 0, "heredoc\n", id="heredoc-then-read"),
+    ],
+)
+def test_shell_impl_empty_stdin_grid(
+    tmp_path: Path, shell_name: str, command: str, exit_code: int, stdout: str
+) -> None:
+    # An open parent pipe exposes inherited-stdin hangs that pytest's own stdin can hide.
+    shell = shutil.which(shell_name)
+    if shell is None:
+        pytest.skip(f"{shell_name} is not installed")
+    script = (
+        "import json, sys; from pathlib import Path; "
+        "from omnigent.inner.os_env import _shell_impl; "
+        "print(json.dumps(_shell_impl(command=sys.argv[1], timeout=2, "
+        "shell_path=sys.argv[2], cwd=Path.cwd())))"
+    )
+    with subprocess.Popen(
+        [sys.executable, "-c", script, command, shell],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        cwd=tmp_path,
+        **spawn_kwargs(),
+    ) as process:
+        try:
+            process.wait(timeout=15)
+        finally:
+            if process.poll() is None:
+                kill_tree(process)
+        output, error = process.communicate()
+    assert process.returncode == 0, error
+    result = json.loads(output)
+    assert not result["timed_out"], result
+    assert result["exit_code"] == exit_code, result
+    assert result["stdout"] == stdout
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Requires POSIX shell commands and signals")
@@ -876,6 +924,73 @@ class _UnreadReply:
         self._stdout.close()
 
 
+@pytest.mark.parametrize("failure_at", ["write", "flush"])
+@pytest.mark.parametrize(
+    "payload",
+    [
+        pytest.param({"op": "read", "path": "notes.txt"}, id="read"),
+        pytest.param({"op": "write", "path": "notes.txt", "content": "next"}, id="write"),
+        pytest.param(
+            {"op": "edit", "path": "notes.txt", "oldText": "before", "newText": "after"},
+            id="edit",
+        ),
+        pytest.param({"op": "delete", "path": "notes.txt"}, id="delete"),
+        pytest.param({"op": "shell", "command": "true", "timeout": 1}, id="shell"),
+    ],
+)
+def test_helper_send_failure_does_not_prove_the_request_was_undelivered(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    payload: dict[str, object],
+    failure_at: str,
+) -> None:
+    helper = _HelperProcessClient(cwd=tmp_path, shell_path="/bin/sh", sandbox=_inactive_policy())
+    delivered: list[dict[str, object]] = []
+    processes: list[Mock] = []
+
+    def start() -> None:
+        if helper._proc is not None:
+            return
+        first = not processes
+        process = Mock()
+
+        def write(line: str) -> int:
+            delivered.append(json.loads(line))
+            if first and failure_at == "write":
+                raise BrokenPipeError("request accepted before the write failed")
+            return len(line)
+
+        process.stdin.write.side_effect = write
+        if first and failure_at == "flush":
+            process.stdin.flush.side_effect = BrokenPipeError(
+                "request accepted before flush failed"
+            )
+        process.stdout.readline.return_value = '{"content": "observed"}\n'
+        processes.append(process)
+        helper._proc = process
+
+    def stop() -> None:
+        helper._proc = None
+
+    monkeypatch.setattr(helper, "_ensure_started_locked", start)
+    monkeypatch.setattr(helper, "_stop_locked", stop)
+    try:
+        result = helper.request(payload)
+        if payload["op"] == "read":
+            assert result == {"content": "observed"}
+            assert delivered == [payload, payload]
+            assert len(processes) == 2
+        else:
+            assert "may already have run" in result.get("error", ""), result
+            assert "not sent again" in result["error"]
+            assert delivered == [payload]
+            assert len(processes) == 1 and helper._proc is None
+            assert helper.request({"op": "read", "path": "notes.txt"}) == {"content": "observed"}
+            assert delivered == [payload, {"op": "read", "path": "notes.txt"}]
+    finally:
+        helper.close()
+
+
 def _fail_next_request(
     os_env: CallerProcessOSEnvironment, *, delivered: bool
 ) -> subprocess.Popen[str]:
@@ -1034,15 +1149,17 @@ def test_read_is_answered_by_a_new_helper_when_the_first_dies_before_replying(
 
 
 @pytest.mark.parametrize("backend", _HELPER_BACKENDS)
-def test_request_that_never_reached_its_helper_runs_once_on_a_new_one(
-    tmp_path: Path, backend: str
-) -> None:
-    """Any op is safe to send again when the helper never received it."""
+def test_mutation_send_failure_requires_an_explicit_retry(tmp_path: Path, backend: str) -> None:
+    """A failed send leaves delivery uncertain even when this fault sent no bytes."""
     workspace = tmp_path.resolve()
     os_env = _helper_env(workspace, backend)
     try:
         assert asyncio.run(os_env.shell("true")).get("exit_code") == 0
         first_helper = _fail_next_request(os_env, delivered=False)
+        result = asyncio.run(os_env.shell("echo once >> marker.txt"))
+        assert "may already have run" in result.get("error", ""), result
+        assert not (workspace / "marker.txt").exists()
+        assert os_env._helper._proc is None
         result = asyncio.run(os_env.shell("echo once >> marker.txt"))
         assert result.get("exit_code") == 0, result
         assert (workspace / "marker.txt").read_text() == "once\n"

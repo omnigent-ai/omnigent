@@ -24,6 +24,17 @@ export const TERMINAL_THEME_ENTRY = settingsEntry({
   choices: ["Match app", "Light", "Dark"],
 });
 
+export const PANE_CORNERS_ENTRY = settingsEntry({
+  id: "pane-corners",
+  section: "appearance",
+  label: "Pane corners",
+  description: "Show the chat and workspace sidebar as rounded cards, or edge to edge.",
+  keywords: ["floating panes", "sharp corners", "rounded", "cards", "layout"],
+  // The select's base labels; it shows Automatic with what it gives now, e.g. "Automatic (Floating panes)".
+  choices: ["Automatic", "Floating panes", "Sharp corners"],
+  available: (availability) => availability.floatingPanes,
+});
+
 export const COLOR_THEME_ENTRY = settingsEntry({
   id: "color-theme",
   section: "appearance",
@@ -244,6 +255,15 @@ export const SESSION_ROW_QUICK_ACTIONS_ENTRY = settingsEntry({
   keywords: ["pin", "archive", "hover", "quick actions", "row buttons", "sidebar", "accidental"],
 });
 
+export const NESTED_AGENTS_PLACEMENT_ENTRY = settingsEntry({
+  id: "nested-agents-placement",
+  section: "appearance",
+  label: "Nested agents",
+  description: "Choose where to find and switch between a session and its nested agents.",
+  keywords: ["nested", "agents", "sessions", "family", "sidebar", "title", "switch", "group"],
+  choices: ["In the sidebar", "In the session title"],
+});
+
 export const PROJECT_FOLDER_PAGINATION_ENTRY = settingsEntry({
   id: "project-folder-pagination",
   section: "appearance",
@@ -259,6 +279,7 @@ export const APPEARANCE_SETTINGS = [
   THEME_MODE_ENTRY,
   TERMINAL_THEME_ENTRY,
   COLOR_THEME_ENTRY,
+  PANE_CORNERS_ENTRY,
   UI_FONT_SIZE_ENTRY,
   UI_FONT_FAMILY_ENTRY,
   CODE_FONT_SIZE_ENTRY,
@@ -275,4 +296,5 @@ export const APPEARANCE_SETTINGS = [
   DEFAULT_WORKSPACE_TAB_ENTRY,
   SESSION_ROW_QUICK_ACTIONS_ENTRY,
   PROJECT_FOLDER_PAGINATION_ENTRY,
+  NESTED_AGENTS_PLACEMENT_ENTRY,
 ] as const;

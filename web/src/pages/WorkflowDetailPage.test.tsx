@@ -57,12 +57,20 @@ vi.mock("@/hooks/useSessionJournal", async (importOriginal) => ({
   ...(await importOriginal<typeof SessionJournalHooks>()),
   useSessionJournal: vi.fn(),
 }));
-vi.mock("@/hooks/useSession", () => ({ useSession: vi.fn() }));
-vi.mock("@/hooks/useIsMobileViewport", () => ({ useIsMobileViewport: vi.fn() }));
-vi.mock("@/hooks/useSidebarData", async (importOriginal) => ({
-  ...(await importOriginal<typeof SidebarDataModule>()),
-  useOptionalLoadedConversations: vi.fn(),
+vi.mock("@/hooks/useSession", async (importOriginal) => ({
+  sessionQueryOptions: (await importOriginal<{ sessionQueryOptions: unknown }>())
+    .sessionQueryOptions,
+  useSession: vi.fn(),
 }));
+vi.mock("@/hooks/useIsMobileViewport", () => ({ useIsMobileViewport: vi.fn() }));
+vi.mock("@/hooks/useSidebarData", async (importOriginal) => {
+  const loadedPages = vi.fn();
+  return {
+    ...(await importOriginal<typeof SidebarDataModule>()),
+    useOptionalLoadedConversations: loadedPages,
+    ...(await import("@/test/loadedRowsMock")).loadedRowsSelectorMocks(() => loadedPages()),
+  };
+});
 vi.mock("@/lib/identity", async (importOriginal) => ({
   ...(await importOriginal<typeof IdentityModule>()),
   authenticatedFetch: vi.fn(),
@@ -252,6 +260,7 @@ function mockSavedWorkflows(workflows: SavedWorkflow[]) {
     isLoading: false,
     isError: false,
     refresh: vi.fn(),
+    reload: vi.fn(),
     pagination: { hasMore: false, loadingMore: false, loadMore: vi.fn() },
   });
 }
@@ -1867,6 +1876,37 @@ describe("WorkflowDetailPage", () => {
     fireEvent.click(within(overlay).getByRole("button", { name: "Close graph" }));
     expect(screen.queryByTestId("workflow-graph-overlay")).toBeNull();
   });
+
+  it.each([true, false])(
+    "links a run an automation started to that automation (automations %s)",
+    (automations) => {
+      vi.mocked(useServerInfo).mockReturnValue({
+        ...FALLBACK_SERVER_INFO,
+        automations_enabled: automations,
+        features: { automations_v2: true },
+      });
+      mockWorkflow({});
+      const automationId = "9".repeat(32);
+      mockRuns([
+        {
+          ...run("a".repeat(32), "Scheduled triage", {}),
+          automation: { id: automationId, name: "Nightly triage" },
+        },
+        run("b".repeat(32), "Manual triage", {}),
+      ]);
+      renderPage();
+
+      const [scheduled, manual] = screen.getAllByTestId("workflow-run");
+      expect(within(manual!).queryByTestId("workflow-run-automation")).toBeNull();
+      const link = within(scheduled!).queryByTestId("workflow-run-automation");
+      if (!automations) {
+        expect(link).toBeNull();
+        return;
+      }
+      expect(link).toHaveTextContent("Scheduled · Nightly triage");
+      expect(link).toHaveAttribute("href", `/tasks/${automationId}`);
+    },
+  );
 
   it("lists the workflow runs below a run, saying who started the ones further down", () => {
     mockWorkflow({});

@@ -45,18 +45,28 @@ import socket
 import subprocess
 import sys
 import time
+import traceback
 import warnings
 from collections.abc import Callable, Generator, Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from urllib.parse import parse_qs, urlsplit
 
 import filelock
 import httpx
 import pytest
-from playwright.sync_api import APIResponse, Error, Locator, Page, Route, expect
+from playwright.sync_api import (
+    APIResponse,
+    BrowserContext,
+    Error,
+    Locator,
+    Page,
+    Route,
+    expect,
+)
 
+from omnigent.process_logging import PROCESS_LOG_FILE_ENV_VAR, process_log_dir
 from tests._helpers.compat import (
     COMPAT_SERVER_VERSION_ENV,
     apply_runner_env,
@@ -68,6 +78,7 @@ from tests._helpers.compat import (
     runner_executable,
     server_executable,
 )
+from tests._helpers.mock_llm import mock_llm_answers, mock_llm_url
 from tests._helpers.native_session import create_native_session
 from tests._helpers.operator_agents import operator_agent_store, post_operator_session
 from tests._helpers.session import bind_session_runner, bundle_files, post_session_bundle
@@ -80,6 +91,7 @@ from tests.codex_parity.sidecar_harness import (
     build_sidecar_bin,
     start_codex_responses_sidecar,
 )
+from tests.helpers import ui_retry_capture
 from tests.helpers import ui_timings as timings
 from tests.helpers.ui_configuration import (
     _ALLOW_DEV_BASE_URL_ENV,
@@ -153,12 +165,21 @@ def open_right_rail(page: Page) -> None:
     on the desktop viewport these tests run at, so the generous timeout covers
     the changed-files / terminals detection that gates the button.
 
+    With floating panes the header hides Collapse right panel while the rail is open, so the
+    rail's own Collapse right panel says it's open there.
+
     :param page: Playwright page already navigated to a ``/c/{id}`` route.
     :returns: None. Leaves the Workspace rail open.
     """
-    toggle = page.locator(
-        'button[aria-label="Expand right panel"], button[aria-label="Collapse right panel"]'
-    ).first
+    toggle = (
+        page.locator(
+            'header.chat-header button[aria-label="Expand right panel"], '
+            'header.chat-header button[aria-label="Collapse right panel"], '
+            'aside[aria-label="Workspace"] button[aria-label="Collapse right panel"]'
+        )
+        .filter(visible=True)
+        .first
+    )
     expect(toggle).to_be_visible(timeout=60_000)
     if toggle.get_attribute("aria-label") == "Expand right panel":
         toggle.click()
@@ -186,7 +207,7 @@ def stub_session_pull_requests(
 def switch_markdown_view_mode(page: Page, file_viewer: Locator, mode: str) -> None:
     """Switch a markdown FileViewer to Preview / Edit / Source via the toolbar.
 
-    Markdown files default to the rendered Preview pane; the three modes live
+    Markdown files open in the rich editor; the three modes live
     behind a single "View mode" dropdown in the toolbar. Open that dropdown and
     pick the option. The menu renders in a portal (outside ``file_viewer``), so
     the menuitem is queried off ``page``, not the viewer locator.
@@ -198,31 +219,6 @@ def switch_markdown_view_mode(page: Page, file_viewer: Locator, mode: str) -> No
     """
     file_viewer.get_by_role("button", name=re.compile(r"^View mode")).first.click()
     page.get_by_role("menuitem", name=mode, exact=True).click()
-
-
-def open_previewable_files_in_preview(page: Page) -> None:
-    """Make Markdown, HTML, and notebook files open on the rendered Preview.
-
-    Seeds the stored FileViewer preferences before the app loads (Markdown
-    otherwise opens in the rich-text editor), so call it before ``page.goto``.
-
-    :param page: Playwright page that has not yet loaded the app.
-    :returns: None.
-    """
-    page.add_init_script(
-        """
-        window.localStorage.setItem(
-          "omnigent:file-view-preferences",
-          JSON.stringify({
-            diffActive: false,
-            diffLayout: "unified",
-            previewableViewMode: "preview",
-            hideWhitespace: false,
-            wrapLines: false,
-          }),
-        );
-        """
-    )
 
 
 # Populated by live_server for fixtures that need the server PID or runner ID.
@@ -432,23 +428,92 @@ def browser_type_launch_args(
 
 
 @pytest.fixture
-def browser_context_args(
-    browser_context_args: dict[str, Any],
-) -> dict[str, Any]:
+def browser_context_args(request: pytest.FixtureRequest) -> dict[str, Any]:
     """Return a new context options dict for each test.
 
     pytest-playwright already creates a fresh context for its function-scoped
     ``context`` and ``page`` fixtures. Keeping this wrapper function-scoped
     makes that contract explicit and prevents accidental mutable option reuse.
-    When ``OMNIGENT_E2E_RECORD_DIR`` is set, those fixtures record their video
+    pytest-playwright's session-scoped options are built from the configured
+    ``--video``, and an attempt that does not record drops their video
+    directory. When
+    ``OMNIGENT_E2E_RECORD_DIR`` is set, those fixtures record their video
     there unless ``--video`` already chose a directory.
     """
-    context_args = {**browser_context_args}
+    with ui_retry_capture.configured_capture(request.config):
+        context_args = {**request.getfixturevalue("browser_context_args")}
+    if request.config.getoption("--video") == "off":
+        context_args.pop("record_video_dir", None)
     record_dir = os.environ.get(_RECORD_DIR_ENV)
     if record_dir:
         Path(record_dir).mkdir(parents=True, exist_ok=True)
         context_args.setdefault("record_video_dir", record_dir)
     return context_args
+
+
+@pytest.fixture(scope="session")
+def _pw_api_request_contexts(request: pytest.FixtureRequest) -> Any:
+    """Set up pytest-playwright's API request tracing from the configured ``--tracing``.
+
+    pytest-playwright reads the option once, in the first test that needs it,
+    which is often a first attempt that records nothing.
+    """
+    with ui_retry_capture.configured_capture(request.config):
+        return request.getfixturevalue("_pw_api_request_contexts")
+
+
+def _unroute_before_close(context: BrowserContext) -> None:
+    """Make closing ``context`` remove its pages' and its own route handlers first.
+
+    A handler can still be replaying a request when its test ends. Once the
+    context closes, reading that response fails, and Playwright raises the error
+    on the worker's next call, in another test. ``ignoreErrors`` drops such late
+    failures; ``wait`` would block on routes a test parked and never handled.
+    One target failing to unroute must not leave the others' handlers in place,
+    and the context still closes; the first error, from any step, is raised.
+    """
+    close = context.close
+
+    def close_after_unrouting(*args: Any, **kwargs: Any) -> None:
+        first_error: Exception | None = None
+        try:
+            for target in (*context.pages, context):
+                try:
+                    target.unroute_all(behavior="ignoreErrors")
+                except Exception as exc:
+                    first_error = first_error or exc
+        finally:
+            try:
+                close(*args, **kwargs)
+            except Exception as exc:
+                first_error = first_error or exc
+        if first_error is not None:
+            raise first_error
+
+    context.close = close_after_unrouting  # type: ignore[method-assign]
+
+
+@pytest.fixture
+def new_context(
+    new_context: Callable[..., BrowserContext],
+) -> Callable[..., BrowserContext]:
+    """Create pytest-playwright's contexts so that closing one unroutes it first."""
+
+    def create(**kwargs: Any) -> BrowserContext:
+        context = new_context(**kwargs)
+        _unroute_before_close(context)
+        return context
+
+    return create
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_setup(item: pytest.Item) -> None:
+    """Skip Playwright artifacts on a first attempt that a retry can follow.
+
+    :param item: The test item about to run one attempt.
+    """
+    ui_retry_capture.start_attempt(item)
 
 
 @pytest.hookimpl(trylast=True)
@@ -583,7 +648,6 @@ def mock_llm_server_url(
     if url := prepared_repro_environment()["OMNIGENT_REPRO_MODEL_URL"]:
         yield url
         return
-    mock_port = _find_free_port()
     mock_log = tmp_path_factory.mktemp("mock_llm_logs") / "mock_llm.log"
     log_handle = open(mock_log, "w")  # noqa: SIM115
 
@@ -591,24 +655,18 @@ def mock_llm_server_url(
         [
             sys.executable,
             str(_REPO_ROOT / "tests" / "server" / "integration" / "mock_llm_server.py"),
-            str(mock_port),
+            "0",
         ],
         env={**os.environ, "PYTHONPATH": str(_REPO_ROOT)},
         stdout=log_handle,
         stderr=subprocess.STDOUT,
     )
-    base_url = f"http://127.0.0.1:{mock_port}"
 
     # Wait for the mock server to be ready
     deadline = time.monotonic() + 10.0
     while time.monotonic() < deadline:
-        try:
-            resp = httpx.get(f"{base_url}/stats", timeout=1.0)
-            if resp.status_code == 200:
-                break
-        except httpx.ConnectError:
-            # Expected while the mock server is still booting.
-            pass
+        if (base_url := mock_llm_url(mock_log)) and mock_llm_answers(base_url):
+            break
         time.sleep(0.1)
     else:
         proc.kill()
@@ -652,12 +710,14 @@ def configure_mock_llm(
         ``error``, ``status_code``, ``delay``, ``truncate_after``
         (emit only N SSE events then end the stream, dropping the
         completion event — a mid-stream fault for exercising the SPA's
-        stream error/recovery UI).
+        stream error/recovery UI), ``stop_reason`` (override the terminal
+        Anthropic ``stop_reason`` on ``/v1/messages``, e.g. ``"max_tokens"``
+        for a reply cut off by the model's output-token limit).
     :param key: Queue key — typically the model name baked into the
         agent spec. Omitting it allocates an independent content queue when
         ``match`` is supplied, otherwise uses ``"default"``. Explicit keys replace
         existing queues. The helper in ``tests/e2e/conftest.py`` instead uses
-        the match token as its explicit key and has no ``required_tools`` parameter.
+        the match token as its explicit key.
     :param match: Optional substring to match against the user text for
         content-based routing (in addition to model-name routing).
     :param required_tools: Only consume responses when these tools are advertised.
@@ -691,7 +751,9 @@ def reset_mock_llm(mock_url: str) -> None:
     resp.raise_for_status()
 
 
-def seed_committed_items(session_id: str, items: list[Any]) -> None:
+def seed_committed_items(
+    session_id: str, items: list[Any], *, database_uri: str | None = None
+) -> None:
     """Append committed ``NewConversationItem``s straight into the store.
 
     For tests that need a settled transcript to act on but not the model's
@@ -705,6 +767,8 @@ def seed_committed_items(session_id: str, items: list[Any]) -> None:
     :param session_id: Session to append to, e.g. ``"conv_abc123"``.
     :param items: ``omnigent.entities.NewConversationItem`` values, in
         transcript order.
+    :param database_uri: Store of a server the test started itself, e.g.
+        ``"sqlite:////tmp/server.db"``; defaults to ``live_server``'s.
     :raises RuntimeError: If the server under test isn't one we spawned
         (``--ui-base-url``), so its database isn't reachable from here.
     """
@@ -712,7 +776,7 @@ def seed_committed_items(session_id: str, items: list[Any]) -> None:
         SqlAlchemyConversationStore,
     )
 
-    database_uri = _server_state.get("database_uri")
+    database_uri = database_uri or _server_state.get("database_uri")
     if not database_uri:
         raise RuntimeError(
             "seeding needs the spawned server's database; it is "
@@ -727,6 +791,7 @@ def seed_committed_turn(
     prompt: str,
     reply: str,
     response_id: str = "resp_seeded",
+    database_uri: str | None = None,
 ) -> None:
     """Write one committed user+assistant exchange straight into the store.
 
@@ -739,6 +804,7 @@ def seed_committed_turn(
     :param reply: Assistant message text, e.g. ``"pong"``.
     :param response_id: Response id shared by both items — per-message
         actions pass it as the turn anchor (e.g. a fork's truncation point).
+    :param database_uri: Passed to :func:`seed_committed_items`.
     """
     from omnigent.entities import MessageData, NewConversationItem
 
@@ -760,6 +826,7 @@ def seed_committed_turn(
                 ),
             ),
         ],
+        database_uri=database_uri,
     )
 
 
@@ -1086,6 +1153,8 @@ def live_server(
     # OMNIGENT_RUNNER_TUNNEL_TOKEN lets the server accept
     # exactly the sibling runner's WebSocket tunnel.
     mock_url = mock_llm_server_url
+    # Under the session data dir's logs, where existing log readers already look.
+    server_process_log = process_log_dir("server") / f"server-{server_tmp.name}.log"
     env: dict[str, str] = {
         **os.environ,
         "OMNIGENT_RUNNER_TUNNEL_TOKEN": binding_token,
@@ -1105,6 +1174,8 @@ def live_server(
         # at that directory so it serves the HEAD bundle instead of whatever
         # stale (or absent) bundle ships in its own site-packages.
         "OMNIGENT_WEB_UI_DIST": str(_BUILD_OUTPUT),
+        # Product logs go to this file, not stdio, unless stderr is a terminal.
+        PROCESS_LOG_FILE_ENV_VAR: str(server_process_log),
     }
     # In normal runs, prepend the worktree so the server imports from the
     # checked-out source. In compat mode (OMNIGENT_COMPAT_SERVER_PYTHON set),
@@ -1120,6 +1191,11 @@ def live_server(
         compat_server_python() is None or meets_min_server_version(compat_version, "0.23.0")
     ):
         features = ",".join(filter(None, (features, "workflows")))
+    # Files sent to terminals are taken only by a server with the flag, new in 0.25.0.
+    if "terminal_file_upload" not in features and (
+        compat_server_python() is None or meets_min_server_version(compat_version, "0.25.0")
+    ):
+        features = ",".join(filter(None, (features, "terminal_file_upload")))
     env["OMNIGENT_FEATURES"] = features
     if "automations_v2" not in features and (
         compat_server_python() is None or meets_min_server_version(compat_version, "0.22.0")
@@ -1173,6 +1249,7 @@ def live_server(
     # the server is ready, so launching them concurrently is safe.
     runner_log_path = server_tmp / "runner.log"
     runner_log_handle = open(runner_log_path, "w")  # noqa: SIM115
+    runner_process_log = process_log_dir("runner") / f"runner-{server_tmp.name}.log"
     runner_env = {
         **os.environ,
         "PYTHONPATH": f"{_REPO_ROOT}{os.pathsep}{os.environ.get('PYTHONPATH', '')}",
@@ -1185,6 +1262,7 @@ def live_server(
         # these the openai SDK falls back to real OpenAI, which fails.
         "OPENAI_BASE_URL": f"{mock_url}/v1",
         "OPENAI_API_KEY": "mock-key",
+        PROCESS_LOG_FILE_ENV_VAR: str(runner_process_log),
     }
     runner_proc = subprocess.Popen(
         [runner_executable(), "-m", "omnigent.runner._entry"],
@@ -1264,6 +1342,10 @@ def live_server(
     # Exposed so a test can seed a committed transcript straight into the
     # store (see :func:`seed_committed_turn`) instead of driving the LLM.
     _server_state["database_uri"] = f"sqlite:///{db_path}"
+    # Failure artifacts read these log files; respawned runners append theirs.
+    _server_state["server_process_log"] = server_process_log
+    _server_state["shared_runner_logs"] = _RunnerLogFiles(server_tmp, runner_process_log)
+    _server_state["respawn_runner_logs"] = []
 
     def _restart_server() -> None:
         """Replace only the server process, preserving its runner and database."""
@@ -1465,6 +1547,10 @@ def _ensure_runner_online(
     binding_token = str(_server_state["binding_token"])
     mock_url = str(_server_state.get("mock_llm_url", ""))
     runner_tmp = tmp_path_factory.mktemp("e2e_ui_respawn_runner")
+    runner_process_log = process_log_dir("runner") / f"runner-{runner_tmp.name}.log"
+    cast(list[_RunnerLogFiles], _server_state.setdefault("respawn_runner_logs", [])).append(
+        _RunnerLogFiles(runner_tmp, runner_process_log)
+    )
     log_path = runner_tmp / "runner.log"
     log_handle = open(log_path, "w")  # noqa: SIM115 — fd dup'd into child; closed below
     env = {
@@ -1474,6 +1560,7 @@ def _ensure_runner_online(
         "OMNIGENT_RUNNER_TUNNEL_BINDING_TOKEN": binding_token,
         "OMNIGENT_RUNNER_PARENT_PID": str(os.getpid()),
         "RUNNER_SERVER_URL": base_url,
+        PROCESS_LOG_FILE_ENV_VAR: str(runner_process_log),
         # Mirror the live_server runner's mock-LLM routing so the
         # respawned runner's harness also hits the mock.
         **(
@@ -2402,21 +2489,207 @@ def _stop_recorded_context(item: pytest.Item) -> None:
             )
 
 
+_FAILURE_LOG_TAIL_BYTES = 2 * 1024 * 1024
+_FAILURE_ERROR_FILE = "failure-artifacts-error.txt"
+
+
+@dataclass(frozen=True)
+class _RunnerLogFiles:
+    """A runner's stdio capture directory and the structured log file it writes."""
+
+    stdio_dir: Path
+    process_log: Path
+
+
+@dataclass(frozen=True)
+class _TestLogStart:
+    """Log sizes when a test began, so a failure copies only the lines written after them."""
+
+    offsets: dict[Path, int]
+
+
+_TEST_LOG_START_KEY = pytest.StashKey[_TestLogStart]()
+
+
+def _file_size(path: Path) -> int:
+    try:
+        return path.stat().st_size
+    except OSError:
+        return 0
+
+
+def _respawn_runner_logs() -> list[_RunnerLogFiles]:
+    return cast(list[_RunnerLogFiles], _server_state.get("respawn_runner_logs", []))
+
+
+def _shared_log_sources() -> list[tuple[str, Path]]:
+    """Name and path of each log the shared server and its runner write."""
+    shared = _server_state.get("shared_runner_logs")
+    if shared is None:
+        return []
+    runner_logs = cast(_RunnerLogFiles, shared)
+    sources = [
+        (f"shared-{path.name}", path) for path in sorted(runner_logs.stdio_dir.glob("*.log"))
+    ]
+    sources.append(("shared-server-process.log", cast(Path, _server_state["server_process_log"])))
+    sources.append(("shared-runner-process.log", runner_logs.process_log))
+    return sources
+
+
+def _known_log_sources(respawns: list[_RunnerLogFiles]) -> list[tuple[str, Path]]:
+    """Name and path of every log the shared server and the given respawned runners write."""
+    sources = _shared_log_sources()
+    for number, respawn in enumerate(respawns, 1):
+        sources += [
+            (f"respawn-{number}-{path.name}", path)
+            for path in sorted(respawn.stdio_dir.glob("*.log"))
+        ]
+        sources.append((f"respawn-{number}-runner-process.log", respawn.process_log))
+    return sources
+
+
+def _record_test_log_start(stash: pytest.Stash) -> None:
+    """Record every known log's size now, so a failure copies only what is written later."""
+    stash[_TEST_LOG_START_KEY] = _TestLogStart(
+        offsets={path: _file_size(path) for _, path in _known_log_sources(_respawn_runner_logs())}
+    )
+
+
+@pytest.fixture(autouse=True)
+def _shared_server_log_start(request: pytest.FixtureRequest) -> None:
+    """Record log sizes at test start, so a failure copies this test's lines."""
+    _record_test_log_start(request.node.stash)
+
+
+def _write_log_tail(
+    target: Path,
+    source: Path,
+    start_offset: int = 0,
+    *,
+    after_measure: Callable[[], None] | None = None,
+) -> None:
+    """Copy up to ``_FAILURE_LOG_TAIL_BYTES`` of ``source`` written after ``start_offset``.
+
+    Only bytes before the measured end are copied, so appends made during the copy
+    cannot push the artifact past the cap. A file shorter than ``start_offset`` was
+    truncated, so its tail is copied instead. A cut at the cap starts at a whole line.
+    ``after_measure`` runs between measuring and reading; tests use it to append."""
+    try:
+        with source.open("rb") as handle:
+            end = handle.seek(0, os.SEEK_END)
+            if after_measure is not None:
+                after_measure()
+            begin = start_offset if start_offset <= end else 0
+            offset = max(begin, end - _FAILURE_LOG_TAIL_BYTES)
+            handle.seek(offset)
+            data = handle.read(end - offset)
+        if offset > begin:
+            newline = data.find(b"\n")
+            data = data[newline + 1 :] if newline >= 0 else b""
+        target.write_bytes(data)
+    except OSError as exc:
+        target.write_text(f"could not read {source}: {exc}\n")
+
+
+def _bounded_json_or_text(response: httpx.Response) -> object:
+    if len(response.content) > _FAILURE_LOG_TAIL_BYTES:
+        return response.text[:_FAILURE_LOG_TAIL_BYTES]
+    try:
+        return response.json()
+    except ValueError:
+        return response.text
+
+
+def _write_session_status(target: Path, base_url: str, session_id: str) -> None:
+    """Snapshot the session, its runner's status and /health as the server reports them now."""
+    runner_id = str(_server_state.get("runner_id", ""))
+    endpoints = {
+        "session": (f"{base_url}/v1/sessions/{session_id}", None),
+        "runner_status": (f"{base_url}/v1/runners/{runner_id}/status", None),
+        "health": (f"{base_url}/health", {"session_id": session_id}),
+    }
+    snapshot: dict[str, object] = {"session_id": session_id, "runner_id": runner_id}
+    for name, (url, params) in endpoints.items():
+        try:
+            response = httpx.get(url, params=params, timeout=5)
+        except Exception as exc:  # one failed probe must not hide the others
+            snapshot[name] = {"error": f"{type(exc).__name__}: {exc}"}
+            continue
+        snapshot[name] = {
+            "status_code": response.status_code,
+            "body": _bounded_json_or_text(response),
+        }
+    target.write_text(json.dumps(snapshot, indent=2, sort_keys=True, default=str) + "\n")
+
+
+def _write_shared_server_failure_artifacts(item: pytest.Item) -> None:
+    """Copy this test's shared-server logs and session status into its Playwright output dir."""
+    start = item.stash.get(_TEST_LOG_START_KEY, None)
+    output_path = item.funcargs.get("output_path")
+    if start is None or output_path is None or "live_server" not in item.fixturenames:
+        return
+    output_dir = Path(output_path)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    failures: list[str] = []
+    for name, source in _known_log_sources(_respawn_runner_logs()):
+        try:
+            _write_log_tail(output_dir / name, source, start.offsets.get(source, 0))
+        except OSError as exc:
+            failures.append(f"{name}: {exc}")
+    native_session = item.funcargs.get("native_claude_mock_session")
+    if native_session is not None:
+        base_url, session_id = native_session
+        try:
+            _write_session_status(output_dir / "session-status.json", base_url, session_id)
+        except OSError as exc:
+            failures.append(f"session-status.json: {exc}")
+    if failures:
+        raise OSError("; ".join(failures))
+
+
+def _capture_shared_server_failure_artifacts(item: pytest.Item, report: pytest.TestReport) -> None:
+    """Best-effort: a failed evidence write is noted on the report, never raised from the hook."""
+    try:
+        _write_shared_server_failure_artifacts(item)
+    except Exception:
+        message = traceback.format_exc()
+        report.sections.append(("Shared-server failure artifacts", message))
+        output_path = item.funcargs.get("output_path")
+        if output_path is None:
+            return
+        try:
+            (Path(output_path) / _FAILURE_ERROR_FILE).write_text(message, encoding="utf-8")
+        except Exception as write_exc:
+            report.sections.append(
+                (
+                    "Shared-server failure artifacts",
+                    f"could not write {_FAILURE_ERROR_FILE}: {write_exc}",
+                )
+            )
+
+
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_makereport(
     item: pytest.Item, call: pytest.CallInfo[None]
 ) -> Generator[None, Any, None]:
-    """Finalize recordings and reject skipped tests in selected sidecar runs.
+    """Finalize recordings, end an attempt's capture options, and reject skipped
+    tests in selected sidecar runs.
 
-    The ``context`` behind ``page`` otherwise outlives the session fixtures' teardown."""
+    The ``context`` behind ``page`` otherwise outlives the session fixtures' teardown.
+    pytest-playwright keeps or deletes an attempt's artifacts in its own, inner
+    wrapper for the teardown report, before the options are restored here."""
     outcome = yield
     report = outcome.get_result()
+    if call.when == "teardown":
+        ui_retry_capture.finish_attempt(item.config)
     if (
         item.config.getoption("--ui-codex-sidecar-only")
         or item.config.getoption("--ui-dependency-smoke")
     ) and report.skipped:
         report.outcome = "failed"
         report.longrepr = f"Selected sidecar test skipped: {report.longrepr}"
+    if call.when == "call" and report.failed:
+        _capture_shared_server_failure_artifacts(item, report)
     if call.when == "call" and _recording_requested(item):
         _stop_recorded_context(item)
 

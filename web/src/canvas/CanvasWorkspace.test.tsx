@@ -168,7 +168,6 @@ describe("CanvasWorkspace", () => {
         ]}
         onSubmit={vi.fn()}
         onReject={onReject}
-        keyboardActive
       />,
     );
     fireEvent.click(screen.getByText("Focus session"));

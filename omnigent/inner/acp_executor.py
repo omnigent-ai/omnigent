@@ -73,6 +73,7 @@ from omnigent.inner.executor import (
     ExecutorError,
     ExecutorEvent,
     Message,
+    ModelOptionsReported,
     ReasoningChunk,
     SubAgentCompleted,
     SubAgentStarted,
@@ -87,6 +88,13 @@ from omnigent.inner.executor import (
 )
 from omnigent.inner.os_env import OSEnvironment, create_os_environment
 from omnigent.process_logging import current_process_log_path, display_log_path
+
+from .sandbox import (
+    HarnessSandboxPreparationError,
+    HarnessSandboxValidationError,
+    harness_sandbox_preparation,
+    validate_harness_sandbox,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -347,6 +355,21 @@ def _parse_image_data_uri(data_uri: object) -> tuple[str, str] | None:
     return mime, payload
 
 
+def _select_option_values(options: object) -> list[tuple[str, str]]:
+    """``(value, name)`` pairs from a select config option, flattening groups."""
+    pairs: list[tuple[str, str]] = []
+    for option in options if isinstance(options, list) else []:
+        if not isinstance(option, dict):
+            continue
+        if isinstance(option.get("options"), list):
+            pairs.extend(_select_option_values(option["options"]))
+            continue
+        value, name = option.get("value"), option.get("name")
+        if isinstance(value, str) and value:
+            pairs.append((value, name if isinstance(name, str) and name else value))
+    return pairs
+
+
 def _is_auth_required_error(error: object) -> bool:
     """True when a JSON-RPC error object says authentication is required.
 
@@ -445,6 +468,22 @@ def _resolve_cwd(cwd: str | None, *, session_id: str | None = None) -> str:
         ) from None
 
 
+def _resolve_policy_cwd(
+    cwd: str | None, os_env: OSEnvSpec | None, *, session_id: str | None = None
+) -> str:
+    """Give confined sessions fixed guidance when their working directory is unavailable."""
+    sandbox_requested = os_env is not None and (
+        os_env.sandbox is None or os_env.sandbox.type != "none"
+    )
+    with harness_sandbox_preparation() if sandbox_requested else contextlib.nullcontext():
+        try:
+            return _resolve_cwd(cwd, session_id=session_id)
+        except RuntimeError as exc:
+            if not sandbox_requested:
+                raise
+            raise HarnessSandboxValidationError(str(exc), reason="cwd_unavailable") from exc
+
+
 class AcpExecutor(Executor):
     """Executor that drives any ACP agent over JSON-RPC 2.0 on stdio."""
 
@@ -471,7 +510,7 @@ class AcpExecutor(Executor):
         """
         self._config = config
         self._extension = extension
-        self._cwd = _resolve_cwd(cwd)
+        self._cwd = _resolve_policy_cwd(cwd, os_env)
         self._os_env = os_env
         # Advertise ``clientCapabilities.fs`` so the agent delegates file
         # reads/writes back to us (executed through the Omnigent OSEnvironment,
@@ -529,6 +568,9 @@ class AcpExecutor(Executor):
         # Non-empty means the agent selects models through ``session/set_model``
         # rather than a ``model`` session config option.
         self._session_model_ids: set[str] = set()
+        # The agent's own model list as ``(id, display name)``, for the picker;
+        # ``None`` until the agent advertises one.
+        self._advertised_models: list[tuple[str, str]] | None = None
 
         # ACP toolCallId → tool name / rawInput from the originating tool_call, so
         # a later tool_call_update can close the right tool card, and a permission
@@ -573,11 +615,10 @@ class AcpExecutor(Executor):
         # Re-validate cwd before every spawn and respawn: the workspace may have
         # been deleted after __init__, and this error flows through
         # _startup_error_message so the UI also shows the harness-log path.
-        _resolve_cwd(self._cwd, session_id=self._session_id)
-        # If the cwd is relative the spawn resolves it against the process cwd;
-        # fail early with a clear message if that directory was also deleted.
+        _resolve_policy_cwd(self._cwd, self._os_env, session_id=self._session_id)
+        # Relative paths also require an available inherited process directory.
         if not os.path.isabs(self._cwd):
-            _resolve_cwd(None, session_id=self._session_id)
+            _resolve_policy_cwd(None, self._os_env, session_id=self._session_id)
         # Reset handshake state: this may be a restart after the previous
         # subprocess died. ``_initialized`` is a one-way latch.
         self._initialized = False
@@ -608,8 +649,7 @@ class AcpExecutor(Executor):
 
         When ``os_env.sandbox`` requests confinement, wraps the agent binary in
         the platform sandbox so its whole process tree runs confined to the
-        spec's read/write roots. Falls back to the bare binary (never blocks
-        startup) when no sandbox is requested or the backend is unavailable.
+        spec's read/write roots. Requested sandbox failures prevent startup.
 
         ponytail: a sandboxed *generic* agent gets only its binary dir (read),
         the cwd, and private scratch space (write) — we can't know an arbitrary agent's config
@@ -622,10 +662,12 @@ class AcpExecutor(Executor):
         os_env = self._os_env
         if os_env is None:
             return binary, rest
-        sandbox_spec = os_env.sandbox or OSEnvSandboxSpec()
-        if sandbox_spec.type == "none":
-            return binary, rest
-        try:
+        with harness_sandbox_preparation():
+            cwd = Path(self._cwd or os.getcwd()).resolve(strict=False)
+            validate_harness_sandbox(os_env, "ACP", cwd=cwd)
+            sandbox_spec = os_env.sandbox or OSEnvSandboxSpec()
+            if sandbox_spec.type == "none":
+                return binary, rest
             from .sandbox import (
                 create_exec_launcher,
                 resolve_sandbox,
@@ -633,23 +675,14 @@ class AcpExecutor(Executor):
                 with_spawn_env_allowlist,
             )
 
-            cwd = Path(self._cwd or os.getcwd()).resolve(strict=False)
             sandbox = resolve_sandbox(os_env, cwd)
             if not sandbox.active:
-                return binary, rest
+                raise OSError("ACP requires an active sandbox for the requested policy")
             resolved_bin = Path(binary)
             if resolved_bin.parent != Path(".") and resolved_bin.exists():
                 sandbox = with_additional_read_roots(sandbox, [resolved_bin.resolve().parent])
             sandbox = with_spawn_env_allowlist(sandbox, spawn_env_names)
-        except (OSError, ImportError, NotImplementedError) as exc:
-            logger.warning(
-                "Could not apply sandbox for ACP agent %s; running unsandboxed: %s",
-                self._config.name,
-                exc,
-            )
-            return binary, rest
-        else:
-            return create_exec_launcher(binary, sandbox), rest
+            return create_exec_launcher(binary, sandbox, cwd=str(cwd)), rest
 
     def _startup_error_message(self, exc: BaseException) -> str:
         """Describe a handshake failure, quoting the agent's own stderr.
@@ -997,11 +1030,17 @@ class AcpExecutor(Executor):
             return
         available = models.get("availableModels")
         if isinstance(available, list):
+            advertised: list[tuple[str, str]] = []
             for entry in available:
                 if isinstance(entry, dict):
                     model_id = entry.get("modelId")
                     if isinstance(model_id, str) and model_id:
                         self._session_model_ids.add(model_id)
+                        name = entry.get("name")
+                        advertised.append(
+                            (model_id, name if isinstance(name, str) and name else model_id)
+                        )
+            self._advertised_models = advertised
         current = models.get("currentModelId")
         if isinstance(current, str) and current:
             self._active_model = current
@@ -1546,6 +1585,7 @@ class AcpExecutor(Executor):
         self._session_id = None
         self._initial_model = None
         self._system_prompt_sent = False
+        self._advertised_models = None
         self._tool_names.clear()
         self._tool_inputs.clear()
         self._bridge_tool_aliases = frozenset()
@@ -1678,6 +1718,8 @@ class AcpExecutor(Executor):
         if model_option is None:
             return None
         self._model_config_option_id = model_option["id"]
+        if not self._session_model_ids and isinstance(model_option.get("options"), list):
+            self._advertised_models = _select_option_values(model_option["options"])
         current = model_option.get("currentValue")
         if not isinstance(current, str) or not current:
             return None
@@ -1699,13 +1741,7 @@ class AcpExecutor(Executor):
         :param session_id: The live ACP session to reconfigure.
         :param model: Requested model id, or ``None`` to restore the configured default.
         """
-        # A launch override must not replace the default restored by later turns.
-        default_model = self._config.default_model
-        if default_model is None:
-            default_model = self._config.model
-        elif not default_model:
-            default_model = self._initial_model
-        model = model or default_model
+        model = model or self._default_model()
         if not model:
             return
         available = getattr(self._config, "available_models", ())
@@ -1783,6 +1819,26 @@ class AcpExecutor(Executor):
         logger.info(
             "acp[%s] model set to %s (transcript kept)", self._config.name, self._active_model
         )
+
+    def _default_model(self) -> str | None:
+        """The model a turn without a pick runs on.
+
+        A launch override must not replace the default restored by later turns:
+        ``default_model`` wins, an empty one means the agent's starting model,
+        and unset falls back to the launch model, else the agent's starting model.
+        """
+        default_model = self._config.default_model
+        if default_model is None:
+            return self._config.model or self._initial_model
+        return default_model or self._initial_model
+
+    def _model_options(self) -> list[dict[str, object]]:
+        """The agent's advertised models as picker rows, marking the reset target."""
+        default_model = self._default_model()
+        return [
+            {"id": model_id, "displayName": name, "isDefault": model_id == default_model}
+            for model_id, name in self._advertised_models or []
+        ]
 
     async def _set_model_via_catalog(self, session_id: str, model: str) -> None:
         """Warm-switch the model with ``session/set_model``.
@@ -1883,6 +1939,8 @@ class AcpExecutor(Executor):
                 await self._start_process()
             await self._ensure_initialized()
             session_id = await self._ensure_session()
+        except (HarnessSandboxPreparationError, HarnessSandboxValidationError):
+            raise
         except Exception as exc:  # noqa: BLE001
             yield ExecutorError(message=self._startup_error_message(exc), retryable=False)
             return
@@ -1892,6 +1950,9 @@ class AcpExecutor(Executor):
         # a report queued behind ``session/new`` names the option id to target.
         requested_model = config.model if config is not None else None
         await self._drain_stale_queue()
+        if not self._system_prompt_sent:
+            # The agent may report its live model just after session/new.
+            self._initial_model = self._active_model
         try:
             await self._apply_model_override(session_id, requested_model)
         except Exception as exc:  # noqa: BLE001
@@ -2015,6 +2076,9 @@ class AcpExecutor(Executor):
                     return
                 result = response.get("result", {}) if isinstance(response, dict) else {}
                 usage = self._usage_with_active_model(result) if isinstance(result, dict) else None
+                # In-process every turn; the runner posts only a list the server lacks.
+                if self._advertised_models is not None:
+                    yield ModelOptionsReported(models=self._model_options())
                 yield TurnComplete(response="".join(accumulated_text), usage=usage)
                 return
 

@@ -5,6 +5,7 @@
 import {
   createContext,
   memo,
+  Fragment,
   useCallback,
   useContext,
   useEffect,
@@ -25,13 +26,15 @@ import {
   Link2Icon,
   Loader2Icon,
   PencilIcon,
+  RepeatIcon,
   SplitIcon,
+  SquareTerminalIcon,
   XIcon,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
+import { LOOP_TIMER_ORIGIN } from "@/lib/sessionTimersApi";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { askUserQuestionPayloadOf } from "@/lib/askUserQuestion";
 import { userColor, userColorTint, userInitials } from "@/lib/userBadge";
 import {
   Message,
@@ -43,7 +46,13 @@ import {
 import { Shimmer } from "@/components/ai-elements/shimmer";
 import { renderLocalReviewComment } from "./LocalReviewCommentPreview";
 import { omitIncompleteLocalReviewComment } from "@/lib/localReviewComments";
-import { SessionMentionPill } from "@/components/blocks/ChatMarkdown";
+import { DesignRequestBody } from "@/components/BrowserPane/designTools/DesignRequestMessage";
+import {
+  clipDesignRequest,
+  parseDesignRequest,
+  type DesignRequest,
+} from "@/components/BrowserPane/designTools/parseDesignRequest";
+import { SessionMessageLabel } from "@/components/blocks/SessionMessageCard";
 import {
   BlockRenderer,
   FilePathAwareMessageResponse,
@@ -57,6 +66,8 @@ import {
 } from "@/components/blocks/StatusBlocks";
 import { SystemMessageView } from "@/components/blocks/SystemMessage";
 import { ActivityNotice } from "@/components/blocks/TaskActivityMessage";
+import { TicketUpdatePreview } from "./TicketUpdateCards";
+import { parseTicketUpdateMessage } from "@/lib/ticketUpdateMessage";
 import {
   isSystemUserContent,
   parseSystemMessage,
@@ -65,14 +76,19 @@ import {
 import { Button } from "@/components/ui/button";
 import { BrandLogo } from "@/components/BrandLogo";
 import { RunningDot } from "@/components/RunningDot";
-import { formatMessageTimestamp } from "@/lib/relativeTime";
+import { formatDuration, formatMessageTimestamp } from "@/lib/relativeTime";
 import { cn } from "@/lib/utils";
+import {
+  splitKnownSlashCommand,
+  splitNativeShellCommand,
+  usePublishedComposerCommands,
+} from "@/components/composer/composerHighlight";
 import { readableSentText, replaceSentMentions } from "@/lib/composerMentions";
 import { mentionPillMarkdown } from "@/lib/mentionPills";
 import { splitSessionMessageOrigin, type SessionMessageOrigin } from "@/lib/sessionMessageOrigin";
-import { useSessionLabel } from "@/hooks/useSessionLabel";
 import type { AnyBlock, ImageContentBlock, MessageContentBlock } from "@/lib/blocks";
 import {
+  answeredElicitationItemId,
   attachmentLabel,
   ELICITATION_RESPONSE_PREFIX,
   hasPendingOwnElicitation,
@@ -80,13 +96,31 @@ import {
   isPendingBlockingElicitation,
   isTextBlock,
   keyedAttachments,
+  PENDING_FILE_PREFIX,
+  slashCommandEchoItemId,
 } from "@/lib/blocks";
-import { type Bubble, type RenderItem, bubblesEqual } from "@/lib/renderItems";
+import {
+  type Bubble,
+  type RateLimitedSend,
+  type RenderItem,
+  bubblesEqual,
+} from "@/lib/renderItems";
+import { isCommandListed } from "@/store/paletteCommands";
+import { forkFromResponseAvailability, userMessageLinkId } from "./messageActions";
 import { getCurrentAuthorId, getCurrentUserId } from "@/lib/identity";
 import { TERMINAL_PROMPT_BLOCKED_ON } from "@/lib/events";
 import { QueryClientContext } from "@tanstack/react-query";
 import { ApiError, continueFailedTurn, retrySession } from "@/lib/sessionsApi";
-import { useChatStore, withoutFailedInputs, type PendingUserMessage } from "@/store/chatStore";
+import {
+  isRateLimitedBubbleId,
+  isRateLimitHeld,
+  pendingMessageContent,
+  rateLimitedBubbleId,
+  useChatStore,
+  withoutFailedInputs,
+  type PendingUserMessage,
+  type QueuedMessage,
+} from "@/store/chatStore";
 import { conversationRegistry } from "@/store/conversationRegistry";
 import { supersedePlanStop } from "@/store/planStops";
 import { useConversationEntryState } from "@/hooks/useConversationEntryState";
@@ -101,6 +135,7 @@ import { useForkDialog } from "@/shell/ForkDialogContext";
 import { useTerminalFirst } from "@/shell/TerminalFirstContext";
 import { DisabledActionTooltip } from "@/components/DisabledActionTooltip";
 import { ImageAttachmentPlaceholder, InlineImage, SessionImage } from "@/components/SessionImage";
+import { FailedAttachment, PendingAttachment } from "./PendingAttachment";
 import { UndeliveredMessageNotice } from "@/components/chat/UndeliveredMessageNotice";
 import { EditSentMessageContext } from "@/components/chat/editSentMessage";
 import { buildMessageDeepLink } from "@/lib/messageDeepLink";
@@ -110,6 +145,8 @@ import { codexAsyncQuestionReplyText } from "@/lib/codexAsyncQuestionReply";
 import { showToast } from "@/components/ui/toast";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useFoldAssistantNarration } from "@/lib/foldNarrationPreferences";
+import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { isFeatureEnabled } from "@/lib/capabilities";
 import { usePeerSessionMessageDisplay } from "@/lib/peerSessionMessagePreferences";
 import type { BackgroundTaskInfo, PendingInput, SessionStatus } from "@/lib/types";
 import {
@@ -144,6 +181,13 @@ export function extractUserText(content: MessageContentBlock[]): string {
   return readableSentText(userMessageBody(content)).trimEnd();
 }
 
+/** What Copy puts on the clipboard for a user message: a shell command keeps its `!`. */
+export function userBubbleCopyText(bubble: Extract<Bubble, { kind: "user" }>): string {
+  return bubble.shellCommand !== undefined
+    ? `!${bubble.shellCommand}`
+    : extractUserText(bubble.content);
+}
+
 /** A user message's text for rendering: mention markers become inline pills. */
 function userMarkdownText(content: MessageContentBlock[]): string {
   return replaceSentMentions(userMessageBody(content), mentionPillMarkdown).trimEnd();
@@ -153,28 +197,18 @@ function userMarkdownText(content: MessageContentBlock[]): string {
 function SessionMessageOriginLine({
   sourceId,
   currentSessionId,
-  className,
 }: {
   sourceId: string;
   currentSessionId: string | null;
-  className?: string;
 }) {
-  const label = useSessionLabel(sourceId, currentSessionId);
   return (
-    <div
-      data-testid="message-origin"
-      className={cn("flex shrink-0 items-center gap-1 text-xs text-muted-foreground", className)}
-    >
-      <CornerDownRightIcon className="size-3 shrink-0" />
-      <span>From</span>
-      {label ? (
-        <SessionMentionPill id={sourceId} isSubagent={label.isSubagent}>
-          @{label.title}
-        </SessionMentionPill>
-      ) : (
-        <span>another session</span>
-      )}
-    </div>
+    <SessionMessageLabel
+      sessionId={sourceId}
+      currentSessionId={currentSessionId}
+      verb="From"
+      icon={CornerDownRightIcon}
+      testId="message-origin"
+    />
   );
 }
 
@@ -294,13 +328,111 @@ export function buildPendingBubbles(
       ...(p.sentMidTurn ? { awaitingAgent: true } : {}),
       ...(p.stillSending && p.posted !== true ? { stillSending: true } : {}),
       ...(p.posted === true ? { accepted: true } : {}),
+      // Saved on the server and not yet taken: replayed from a reload, or still pending past a turn end.
+      ...(p.replayed === true || p.outlivedTurn === true ? { waiting: true } : {}),
       content: p.content,
       ...(author !== null ? { createdBy: author } : {}),
       // Stamped once at send time; absent for snapshot-replayed entries,
       // which show no timestamp rather than a re-stamped render time.
       ...(p.createdAtS !== undefined ? { createdAtS: p.createdAtS } : {}),
+      ...(p.uploadFailure !== undefined ? { uploadFailure: p.uploadFailure } : {}),
     };
   });
+}
+
+/**
+ * Bubbles for sends a rate limit refused, queued to go again: they stay in the transcript
+ * as pending messages, where they were sent, rather than in the composer's queue.
+ *
+ * @param queued - the conversation's queued messages, in queue order.
+ * @param selfAuthor - the viewer's attribution id, or null.
+ * @param actions - what Retry and Remove do to a queued message.
+ */
+export function buildRateLimitedBubbles(
+  queued: QueuedMessage[],
+  selfAuthor: string | null,
+  actions: {
+    retry: (queueId: string) => void;
+    remove: (queueId: string) => void;
+  },
+): Bubble[] {
+  return queued.flatMap((message): Bubble[] => {
+    const rateLimit = message.rateLimit;
+    if (rateLimit === undefined || !isRateLimitHeld(message, queued)) return [];
+    return [
+      {
+        kind: "user",
+        itemId: rateLimitedBubbleId(message.stableId ?? message.queueId),
+        pending: true,
+        content: pendingMessageContent(message.text, message.files),
+        ...(selfAuthor !== null ? { createdBy: selfAuthor } : {}),
+        rateLimited: {
+          resendAt: rateLimit.resendAt,
+          refused: rateLimit.retries > 0 || message.requiresRetry === true,
+          waitsForRetry: message.requiresRetry === true,
+          failed: rateLimit.failed === true,
+          retry: () => actions.retry(message.queueId),
+          remove: () => actions.remove(message.queueId),
+        },
+      },
+    ];
+  });
+}
+
+/** Under a rate-limited send: when it goes again, or that it waits for the user's Retry. */
+function RateLimitedSendNotice({ send }: { send: RateLimitedSend }) {
+  const [now, setNow] = useState(() => Date.now());
+  const counting = send.resendAt !== null && !send.waitsForRetry;
+  useEffect(() => {
+    if (!counting) return;
+    const timer = window.setInterval(() => setNow(Date.now()), 1_000);
+    return () => window.clearInterval(timer);
+  }, [counting]);
+  const seconds = send.resendAt === null ? 0 : Math.ceil((send.resendAt - now) / 1_000);
+  const action = "h-auto px-1 text-[11px] underline underline-offset-2";
+  return (
+    <div
+      data-testid="message-rate-limited"
+      className={cn(
+        "flex items-center gap-1 pt-1 text-[11px] leading-4",
+        send.waitsForRetry && send.failed ? "text-destructive" : "text-muted-foreground",
+      )}
+    >
+      {send.waitsForRetry ? (
+        <>
+          {send.failed ? "Not sent." : "Rate limited: not sent."}
+          <Button
+            variant="link"
+            size="xs"
+            className={action}
+            aria-label="Retry sending this message"
+            onClick={send.retry}
+          >
+            Retry
+          </Button>
+        </>
+      ) : (
+        <>
+          <Loader2Icon size={12} className="animate-spin" aria-hidden />
+          {!send.refused
+            ? "Sending…"
+            : seconds > 0
+              ? `Rate limited, retrying in ${formatDuration(seconds)}`
+              : "Rate limited, sending…"}
+        </>
+      )}
+      {/* Until it goes, the user can drop it. */}
+      <Button
+        variant="link"
+        size="xs"
+        className={action}
+        aria-label="Remove this unsent message"
+        onClick={send.remove}
+      >
+        Remove
+      </Button>
+    </div>
+  );
 }
 
 /**
@@ -334,15 +466,129 @@ function isStartupFailureBubble(bubble: Bubble): boolean {
   );
 }
 
-/**
- * Place undelivered messages above the startup failure notice that explains
- * them, or at the end of the transcript when that notice isn't loaded.
- */
-export function placeUndeliveredBubbles(committed: Bubble[], undelivered: Bubble[]): Bubble[] {
-  if (undelivered.length === 0) return committed;
+interface BubbleSpan {
+  first: number;
+  last: number;
+}
+
+/** The first and last committed bubble showing each transcript item. */
+function bubbleSpansByItemId(committed: Bubble[]): Map<string, BubbleSpan> {
+  const spans = new Map<string, BubbleSpan>();
+  committed.forEach((bubble, index) => {
+    for (const id of bubble.kind === "assistant" ? (bubble.itemIds ?? []) : [bubble.itemId]) {
+      const span = spans.get(id);
+      if (span === undefined) spans.set(id, { first: index, last: index });
+      else span.last = index;
+    }
+  });
+  return spans;
+}
+
+// A skill receipt also shows the user's typed command, and an answered question or plan call
+// shows its rebuilt card, each under an id derived from the item's.
+function itemSpan(spans: Map<string, BubbleSpan>, id: string): BubbleSpan | undefined {
+  let combined: BubbleSpan | undefined;
+  for (const key of [id, slashCommandEchoItemId(id), answeredElicitationItemId(id)]) {
+    const span = spans.get(key);
+    if (span === undefined) continue;
+    combined =
+      combined === undefined
+        ? span
+        : { first: Math.min(combined.first, span.first), last: Math.max(combined.last, span.last) };
+  }
+  return combined;
+}
+
+// A skill's typed echo and an answered card render under ids derived from their item, and
+// itemSpan already places them with it. Ordering them on their own would split the pair.
+function withoutDerivedItemIds(ids: string[]): string[] {
+  const derived = new Set(
+    ids.flatMap((id) => [slashCommandEchoItemId(id), answeredElicitationItemId(id)]),
+  );
+  return ids.filter((id) => !derived.has(id));
+}
+
+function undeliveredIndex(
+  input: PendingInput,
+  spans: Map<string, BubbleSpan>,
+  loadedItemIds: string[],
+  itemIndexes: Map<string, number>,
+  notice: number,
+  end: number,
+): number {
+  if (input.precedingItemIds === undefined) return notice === -1 ? end : notice;
+  if (input.precedingItemIds.length === 0) return 0;
+  const following = input.followingItemIds ?? [];
+  let position: number | undefined;
+  for (const id of input.precedingItemIds) {
+    const index = itemIndexes.get(id);
+    if (index !== undefined) {
+      position = index + 1;
+      break;
+    }
+  }
+  if (position === undefined) {
+    for (const id of following) {
+      const index = itemIndexes.get(id);
+      if (index !== undefined) {
+        position = index;
+        break;
+      }
+    }
+  }
+  if (position === undefined) return following.length === 0 ? end : 0;
+  for (let index = position - 1; index >= 0; index -= 1) {
+    const span = itemSpan(spans, loadedItemIds[index]!);
+    if (span !== undefined) return span.last + 1;
+  }
+  for (let index = position; index < loadedItemIds.length; index += 1) {
+    const span = itemSpan(spans, loadedItemIds[index]!);
+    if (span !== undefined) return span.first;
+  }
+  return 0;
+}
+
+/** Place undelivered messages where they were sent, in submission order. */
+export function placeUndeliveredBubbles(
+  committed: Bubble[],
+  failedInputs: PendingInput[],
+  selfAuthor: string | null,
+  loadedItemIds?: string[],
+): Bubble[] {
+  if (failedInputs.length === 0) return committed;
+  const bubbles = buildUndeliveredBubbles(failedInputs, selfAuthor);
+  const spans = bubbleSpansByItemId(committed);
+  const orderedIds = withoutDerivedItemIds(loadedItemIds ?? [...spans.keys()]);
+  const itemIndexes = new Map(orderedIds.map((id, index) => [id, index]));
   const notice = committed.findIndex(isStartupFailureBubble);
-  if (notice === -1) return [...committed, ...undelivered];
-  return [...committed.slice(0, notice), ...undelivered, ...committed.slice(notice)];
+  const placed = new Map<number, Bubble[]>();
+  let previous = 0;
+  for (const [index, input] of failedInputs.entries()) {
+    const at = Math.max(
+      previous,
+      undeliveredIndex(input, spans, orderedIds, itemIndexes, notice, committed.length),
+    );
+    previous = at;
+    placed.set(at, [...(placed.get(at) ?? []), bubbles[index]!]);
+  }
+  const result: Bubble[] = [];
+  for (let index = 0; index <= committed.length; index += 1) {
+    result.push(...(placed.get(index) ?? []));
+    if (index < committed.length) result.push(committed[index]!);
+  }
+  return result;
+}
+
+/** Submission order within one second: the optimistic bubble's sequence number from its temp id. */
+function sendSequence(message: PendingUserMessage): number {
+  const match = /_(\d+)$/.exec(message.tempId);
+  return match ? Number(match[1]) : 0;
+}
+
+/** Whether `later` was submitted after `earlier`: send time first, then the sequence within a second. */
+function sendsAfter(earlier: PendingUserMessage, later: PendingUserMessage): boolean {
+  const byTime = (later.createdAtS ?? 0) - (earlier.createdAtS ?? 0);
+  return byTime > 0 || (byTime === 0 && sendSequence(later) > sendSequence(earlier));
 }
 
 /**
@@ -353,20 +599,31 @@ export function placeUndeliveredBubbles(committed: Bubble[], undelivered: Bubble
  * @param pendingUserMessages - The conversation's optimistic sends.
  * @param failedInputs - The snapshot's undelivered startup messages.
  * @param selfAuthor - The viewer's attribution id, or null.
+ * @param failedUploads - Sends whose upload failed before posting, shown in send order.
+ * @param loadedItemIds - Ordered loaded items, including invisible ones.
  */
 export function withUncommittedUserBubbles(
   committed: Bubble[],
   pendingUserMessages: PendingUserMessage[],
   failedInputs: PendingInput[],
   selfAuthor: string | null,
+  failedUploads: PendingUserMessage[] = [],
+  loadedItemIds?: string[],
 ): Bubble[] {
   const withUndelivered = placeUndeliveredBubbles(
     committed,
-    buildUndeliveredBubbles(failedInputs, selfAuthor),
+    failedInputs,
+    selfAuthor,
+    loadedItemIds,
   );
-  const pending = withoutFailedInputs(pendingUserMessages, failedInputs);
-  if (pending.length === 0) return withUndelivered;
-  return mergePendingBubbles(withUndelivered, buildPendingBubbles(pending, selfAuthor));
+  // Pending sends keep their own order; each parked upload goes where its send time falls.
+  const uncommitted = [...withoutFailedInputs(pendingUserMessages, failedInputs)];
+  for (const failed of failedUploads) {
+    const at = uncommitted.findIndex((p) => sendsAfter(failed, p));
+    uncommitted.splice(at === -1 ? uncommitted.length : at, 0, failed);
+  }
+  if (uncommitted.length === 0) return withUndelivered;
+  return mergePendingBubbles(withUndelivered, buildPendingBubbles(uncommitted, selfAuthor));
 }
 
 // A committed bubble that exists ONLY to render one or more
@@ -442,18 +699,6 @@ export function collectPendingElicitations(bubbles: Bubble[]): ElicitationItem[]
     }
   }
   return pending;
-}
-
-// Keyboard input drives the newest pending AskUserQuestion. A newer one still
-// awaiting delivery holds the keys, so older questions stay inert.
-export function keyboardActiveQuestionId(pending: ElicitationItem[]): string | null {
-  for (let index = pending.length - 1; index >= 0; index -= 1) {
-    const item = pending[index]!;
-    if (askUserQuestionPayloadOf(item) === null) continue;
-    const awaitingDelivery = item.nativeDelivery && item.nativeDelivery.state !== "ready";
-    return awaitingDelivery ? null : item.elicitationId;
-  }
-  return null;
 }
 
 // Drop the pending elicitation cards from the transcript bubbles so they
@@ -576,13 +821,14 @@ export function backgroundAgentsLabel(agents: readonly BackgroundTaskInfo[]): st
 
 /**
  * Whether the agent's own turn is in progress — server `running`/`waiting`, or
- * a local send in flight.
+ * a local send in flight. Shared by the transcript's working shimmer and the
+ * composer's background-task tally, so the two surfaces never disagree.
  */
 export function computeIsTurnActive(sessionStatus: SessionStatus, localSending: boolean): boolean {
   return computeIsWorking(sessionStatus) || localSending;
 }
 
-function useAgentTurnActive(): boolean {
+export function useAgentTurnActive(): boolean {
   const sessionStatus = useChatStore((s) => s.sessionStatus);
   const localSending = useChatStore((s) => s.status === "streaming");
   return computeIsTurnActive(sessionStatus, localSending);
@@ -601,6 +847,9 @@ function hasPendingElicitationBlock(blocks: readonly AnyBlock[]): boolean {
  * @param options.answerableInChat - A pending chat card can answer the block.
  * @param options.terminalView - The Chat/Terminal toggle reaches the agent's terminal.
  */
+/** Shown while an Interrupt waits for the server to take it. */
+const STOPPING_LABEL = "Stopping…";
+
 export function workingIndicatorLabel(
   tick = 0,
   blockedOn: string | null = null,
@@ -635,6 +884,7 @@ export function WorkingIndicator() {
   const rootSessionStatus = useChatStore((s) => s.sessionStatus);
   const rootLocalSending = useChatStore((s) => s.status === "streaming");
   const rootBlockedOn = useChatStore((s) => s.blockedOn);
+  const rootStopRequested = useChatStore((s) => s.stopRequested);
   const rootHasOwnPendingElicitation = useChatStore((s) =>
     hasPendingOwnElicitation(s.blocks, s.conversationId),
   );
@@ -642,6 +892,7 @@ export function WorkingIndicator() {
   const terminalFirst = useTerminalFirst();
   const bgCount = scopedConversationId ? scopedState.backgroundTaskCount : rootBgCount;
   const blockedOn = scopedConversationId ? scopedState.blockedOn : rootBlockedOn;
+  const stopRequested = scopedConversationId ? scopedState.stopRequested : rootStopRequested;
   const hasOwnPendingElicitation = scopedConversationId
     ? hasPendingOwnElicitation(scopedState.blocks, scopedConversationId)
     : rootHasOwnPendingElicitation;
@@ -658,7 +909,8 @@ export function WorkingIndicator() {
     blockedOn,
     scopedConversationId ? scopedState.status === "streaming" : rootLocalSending,
   );
-  if (waitsOnBackgroundAgents) {
+  // A stop still waiting for the server outranks what the session waits on.
+  if (waitsOnBackgroundAgents && !stopRequested) {
     // The turn ended and the composer is free, but the session isn't idle:
     // name the agent it still waits on rather than shimmering "Working…".
     const label = backgroundAgentsLabel(backgroundAgents);
@@ -679,9 +931,9 @@ export function WorkingIndicator() {
     );
   }
   // Background shells outliving a finished turn keep the session in progress,
-  // but the agent isn't thinking: show a plain spinner instead of the shimmer.
+  // but the agent isn't thinking: show the static terminal glyph, not a spinner.
   // The main composer's pill announces the count; side chats have no pill.
-  if (isBackgroundTasksOnly(bgCount, blockedOn, agentWorking)) {
+  if (isBackgroundTasksOnly(bgCount, blockedOn, agentWorking) && !stopRequested) {
     const label = `${bgCount} background task${bgCount === 1 ? "" : "s"} running`;
     return (
       <>
@@ -693,7 +945,7 @@ export function WorkingIndicator() {
         <Message from="assistant" data-testid="background-tasks-indicator" aria-hidden="true">
           <MessageContent>
             <div className="flex items-center gap-1.5 py-0.5 text-muted-foreground">
-              <RunningDot className="size-3.5" />
+              <SquareTerminalIcon aria-hidden strokeWidth={1.5} className="size-3.5 shrink-0" />
               <span className="text-sm font-mono">{label}</span>
             </div>
           </MessageContent>
@@ -701,17 +953,19 @@ export function WorkingIndicator() {
       </>
     );
   }
-  const label = workingIndicatorLabel(tick, blockedOn, {
-    answerableInChat: hasOwnPendingElicitation,
-    // The toggle switches to the root session's terminal, not a side chat's.
-    terminalView: !scopedConversationId && (terminalFirst?.isTerminalFirst ?? false),
-  });
+  const label = stopRequested
+    ? STOPPING_LABEL
+    : workingIndicatorLabel(tick, blockedOn, {
+        answerableInChat: hasOwnPendingElicitation,
+        // The toggle switches to the root session's terminal, not a side chat's.
+        terminalView: !scopedConversationId && (terminalFirst?.isTerminalFirst ?? false),
+      });
   return (
     <>
       {/* Sole aria-live region: a stable "Working…" or block reason, so the rotating
           label isn't re-announced. The visible shimmer below stays aria-hidden. */}
       <span role="status" aria-live="polite" className="sr-only">
-        {blockedOn ? label : "Working…"}
+        {blockedOn || stopRequested ? label : "Working…"}
       </span>
       <Message from="assistant" data-testid="working-indicator" aria-hidden="true">
         <MessageContent>
@@ -738,7 +992,7 @@ const WORKING_ROW_CLOSE: KeyframeAnimationOptions = {
  * The Working row, kept while it eases closed after the turn ends, so a
  * transcript scrolled to its end doesn't drop by the row's height in one frame.
  */
-export function WorkingIndicatorRow({ show }: { show: boolean }) {
+export const WorkingIndicatorRow = memo(function WorkingIndicatorRow({ show }: { show: boolean }) {
   const rowRef = useRef<HTMLDivElement>(null);
   const [shown, setShown] = useState(show);
   const [closing, setClosing] = useState(false);
@@ -774,7 +1028,7 @@ export function WorkingIndicatorRow({ show }: { show: boolean }) {
       <WorkingIndicator />
     </div>
   );
-}
+});
 
 /**
  * Decide whether to render the main chat's "Working…" indicator.
@@ -966,6 +1220,30 @@ const USER_MESSAGE_REMARK_REHYPE_OPTIONS: MessageResponseProps["remarkRehypeOpti
   },
 };
 
+/** A user message's text as Markdown, as the bubble renders it. */
+function UserMessageMarkdown({ text, leadingCommand }: { text: string; leadingCommand?: string }) {
+  return (
+    <FilePathAwareMessageResponse
+      className="text-message"
+      breaks
+      mode="static"
+      linkPullRequestRefs
+      remarkRehypeOptions={USER_MESSAGE_REMARK_REHYPE_OPTIONS}
+      renderLocalReviewComment={renderLocalReviewComment}
+      leadingCommand={leadingCommand}
+    >
+      {text}
+    </FilePathAwareMessageResponse>
+  );
+}
+
+/** A design-tool message's card, its words rendered like any user message's. */
+function DesignRequestCard({ request }: { request: DesignRequest }) {
+  return (
+    <DesignRequestBody request={request} words={<UserMessageMarkdown text={request.request} />} />
+  );
+}
+
 /**
  * Copy a deep link to this message (``?message=<id>`` on the session URL).
  * Same confirmation UX as {@link useCopyMessage}.
@@ -1011,6 +1289,7 @@ function useMessageActionVisibility(persistentOnMobile = false, persistentOnDesk
 
   return {
     actionsId,
+    isMobile,
     visibilityToggle: isMobile ? (
       <button
         type="button"
@@ -1040,7 +1319,16 @@ function useMessageActionVisibility(persistentOnMobile = false, persistentOnDesk
   };
 }
 
-function UserBubble({ bubble }: { bubble: Extract<Bubble, { kind: "user" }> }) {
+// How a composer reply quote is serialized into the sent text (see serializeReplyDraft).
+const REPLY_QUOTE_PARAGRAPH = /(^|\n\n)> /;
+
+function UserBubble({
+  bubble,
+  skipTicketUpdates = false,
+}: {
+  bubble: Extract<Bubble, { kind: "user" }>;
+  skipTicketUpdates?: boolean;
+}) {
   // Scoped so a side-chat bubble builds attachment URLs against the CHILD, not
   // the main conversation the root store projects.
   const sessionId = useScopedConversationId();
@@ -1052,8 +1340,21 @@ function UserBubble({ bubble }: { bubble: Extract<Bubble, { kind: "user" }> }) {
   //   for a block carrying neither.
   // - input_file: always render as a chip (non-image files can't be
   //   previewed inline).
-  const isShellCommand = bubble.shellCommand !== undefined;
-  const text = isShellCommand ? `!${bubble.shellCommand}` : extractUserText(bubble.content);
+  const published = usePublishedComposerCommands(sessionId);
+  const text = userBubbleCopyText(bubble);
+  // The backend classifies the raw block, before sender and context wrappers
+  // are stripped for display.
+  const rawText =
+    bubble.content.length === 1 && bubble.content[0]?.type === "input_text"
+      ? bubble.content[0].text
+      : null;
+  // An optimistic `!cmd` has no shellCommand until the terminal mirror lands.
+  const isShellCommand =
+    bubble.shellCommand !== undefined ||
+    (bubble.pending === true &&
+      published?.nativeShell != null &&
+      rawText !== null &&
+      splitNativeShellCommand(rawText, published.nativeShell) !== null);
   const origin = isShellCommand ? null : userMessageOrigin(bubble.content);
   const collapsesOrigin = usePeerSessionMessageDisplay() === "collapse" && origin !== null;
   const [originExpanded, setOriginExpanded] = useState(false);
@@ -1061,6 +1362,10 @@ function UserBubble({ bubble }: { bubble: Extract<Bubble, { kind: "user" }> }) {
   const fileChips = bubble.content.filter(
     (c): c is Extract<MessageContentBlock, { type: "input_file" }> => c.type === "input_file",
   );
+  const ticketUpdate =
+    !skipTicketUpdates && !origin && !isShellCommand && !images.length && !fileChips.length
+      ? parseTicketUpdateMessage(text)
+      : null;
   // "@"-tagged files and sessions ride in as text markers; render them as
   // inline pills where they sit in the sentence.
   const renderedText = isShellCommand ? text : userMarkdownText(bubble.content);
@@ -1069,10 +1374,108 @@ function UserBubble({ bubble }: { bubble: Extract<Bubble, { kind: "user" }> }) {
   const { isCopied, handleCopy } = useCopyMessage(() => text);
   const ts = formatBubbleTimestamp(bubble.createdAtS);
   const awaitingAgent = Boolean(bubble.pending && bubble.awaitingAgent);
-  const { toggleActions, visibilityClassName, visibilityToggle, actionsId } =
-    useMessageActionVisibility(awaitingAgent, awaitingAgent && !text);
-  const { isLinkCopied, handleCopyLink } = useCopyMessageLink(
-    bubble.pending ? null : bubble.itemId,
+  const { toggleActions, visibilityClassName, visibilityToggle, actionsId, isMobile } =
+    useMessageActionVisibility(awaitingAgent);
+  const { isLinkCopied, handleCopyLink } = useCopyMessageLink(userMessageLinkId(bubble));
+  const author = bubble.createdBy;
+  const canEdit =
+    editSentMessage !== null &&
+    (!bubble.pending || bubble.accepted === true) &&
+    (author === undefined || author === getCurrentUserId()) &&
+    text.trim().length > 0;
+  const messageState = (
+    <>
+      {bubble.uploadFailure !== undefined && bubble.uploadFailure.fileId === undefined && (
+        <div className="flex justify-end pt-1">
+          <FailedAttachment name="this message" failure={bubble.uploadFailure} image={false} />
+        </div>
+      )}
+      {bubble.undelivered && (
+        <UndeliveredMessageNotice sessionId={sessionId} text={text} content={bubble.content} />
+      )}
+      {bubble.rateLimited !== undefined && <RateLimitedSendNotice send={bubble.rateLimited} />}
+      {bubble.pending && bubble.stillSending && (
+        <div
+          className="flex items-center gap-1 pt-1 text-[11px] leading-4 text-muted-foreground"
+          data-testid="message-still-sending"
+        >
+          <Loader2Icon size={12} className="animate-spin" aria-hidden />
+          Still sending…
+        </div>
+      )}
+      {visibilityToggle}
+      <div className="flex max-w-full items-center justify-end gap-3 pt-1 mobile-app:py-0">
+        {/* A waiting message shows only its delivery note. */}
+        {awaitingAgent && bubble.waiting !== true && (
+          <span
+            tabIndex={!text && !isMobile ? 0 : undefined}
+            className={cn(
+              "max-w-full text-balance text-right text-sm leading-4 text-muted-foreground focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-ring",
+              isMobile ? "opacity-100" : visibilityClassName,
+            )}
+            data-testid="message-awaiting-agent"
+          >
+            The agent will read this after its current step
+          </span>
+        )}
+        {bubble.waiting === true && (
+          <span
+            className="max-w-full text-balance text-right text-sm leading-4 text-muted-foreground"
+            data-testid="message-waiting"
+          >
+            Will be delivered when the agent is ready
+          </span>
+        )}
+        <div id={actionsId} className={cn("flex shrink-0 items-center gap-3", visibilityClassName)}>
+          {ts && (
+            <span
+              className="shrink-0 select-none whitespace-nowrap text-sm leading-4 text-foreground/56"
+              data-testid="message-timestamp"
+            >
+              {ts}
+            </span>
+          )}
+          <MessageActions className="shrink-0">
+            {text && (
+              <MessageAction
+                tooltip="Copy"
+                size="icon-xxs"
+                className="max-md:size-8"
+                onClick={handleCopy}
+                componentId="chat.message.copy_user"
+              >
+                {isCopied ? <CheckIcon size={14} /> : <CopyIcon size={14} />}
+              </MessageAction>
+            )}
+            {canEdit && (
+              <MessageAction
+                tooltip="Edit and resend"
+                size="icon-xxs"
+                className="max-md:size-8"
+                onClick={() =>
+                  editSentMessage({
+                    text: isShellCommand ? text : userMessageBody(bubble.content),
+                  })
+                }
+                componentId="chat.message.edit_user"
+              >
+                <PencilIcon size={14} />
+              </MessageAction>
+            )}
+            <MessageAction
+              tooltip={isLinkCopied ? "Copied!" : "Copy link"}
+              size="icon-xxs"
+              className="max-md:size-8"
+              data-testid="copy-message-link"
+              disabled={bubble.pending}
+              onClick={handleCopyLink}
+            >
+              {isLinkCopied ? <CheckIcon size={14} /> : <Link2Icon size={14} />}
+            </MessageAction>
+          </MessageActions>
+        </div>
+      </div>
+    </>
   );
   // Collapse long prompts by default to avoid expensive Markdown parsing and
   // a large DOM for text the user hasn't asked to read yet.
@@ -1081,6 +1484,17 @@ function UserBubble({ bubble }: { bubble: Extract<Bubble, { kind: "user" }> }) {
   const visibleText = isCollapsed
     ? omitIncompleteLocalReviewComment(sliceByCodePoint(renderedText, COLLAPSE_THRESHOLD))
     : renderedText;
+  // Another session's message reaches the agent as plain input, and attachments or a reply
+  // quote make a send an ordinary message, so none of these is a command.
+  const command =
+    !isShellCommand &&
+    origin === null &&
+    published &&
+    images.length === 0 &&
+    fileChips.length === 0 &&
+    !REPLY_QUOTE_PARAGRAPH.test(renderedText)
+      ? splitKnownSlashCommand(visibleText, published.commandNames)
+      : null;
   // Runtime-injected `[System: ...]` notifications ride in on role=user. When
   // the content is a pure system marker, swap in a muted centered indicator.
   // Another session's message is never one: it keeps its sender attribution.
@@ -1088,6 +1502,24 @@ function UserBubble({ bubble }: { bubble: Extract<Bubble, { kind: "user" }> }) {
     const parsed = parseSystemMessage(text);
     if (parsed) return <SystemMessageView message={parsed} />;
   }
+  if (ticketUpdate) {
+    return (
+      <TicketUpdatePreview
+        message={ticketUpdate}
+        messageId={bubble.itemId}
+        author={bubble.createdBy}
+        systemText={joinTextBlocks(bubble.content)}
+        sessionId={sessionId}
+        createdAtS={bubble.createdAtS}
+        pending={bubble.pending === true}
+        deliveryState={bubble.pending ? messageState : undefined}
+        onClick={bubble.pending ? toggleActions : undefined}
+        fallback={<UserBubble bubble={bubble} skipTicketUpdates />}
+      />
+    );
+  }
+  // Parsed from the rendered text, so its words keep their mention pills.
+  const designRequest = isShellCommand || origin ? null : parseDesignRequest(renderedText);
   if (origin && collapsesOrigin && !originExpanded) {
     return (
       <CollapsedSessionMessage
@@ -1100,15 +1532,7 @@ function UserBubble({ bubble }: { bubble: Extract<Bubble, { kind: "user" }> }) {
     );
   }
   // Badge OTHER contributors' messages only (never your own).
-  const author = bubble.createdBy;
   const showAuthorBadge = shouldShowAuthorBadge(author, getCurrentAuthorId(), isSessionShared);
-  // Edit copies the text of a message you sent, shared session or not; single-user
-  // messages carry no author. A pending message counts once the server has it.
-  const canEdit =
-    editSentMessage !== null &&
-    (!bubble.pending || bubble.accepted === true) &&
-    (author === undefined || author === getCurrentUserId()) &&
-    text.trim().length > 0;
 
   return (
     <Message
@@ -1117,12 +1541,36 @@ function UserBubble({ bubble }: { bubble: Extract<Bubble, { kind: "user" }> }) {
       data-role="user"
       data-user-message-id={bubble.itemId}
       data-message-id={bubble.itemId}
-      className={cn("max-w-[640px]", bubble.pending && "animate-user-message-enter")}
+      // A rate-limited send was already on screen: it doesn't enter again as it waits or resends.
+      className={cn(
+        "max-w-[640px]",
+        bubble.pending && !isRateLimitedBubbleId(bubble.itemId) && "animate-user-message-enter",
+      )}
       onClick={toggleActions}
     >
       <div className="ml-auto flex w-fit max-w-full flex-col items-end">
         {/* Keep the avatar beside the attachments and text as one aligned message. */}
-        <div className="flex w-fit max-w-full items-end gap-1.5">
+        <div
+          data-testid="user-message-body"
+          className={cn(
+            "flex w-fit max-w-full items-end gap-1.5 transition-opacity",
+            awaitingAgent && "opacity-70",
+          )}
+        >
+          {bubble.origin === LOOP_TIMER_ORIGIN && (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <span
+                  data-testid="message-origin"
+                  className="flex shrink-0 items-center gap-1 text-muted-foreground text-xs"
+                >
+                  <RepeatIcon className="size-3.5" aria-hidden="true" />
+                  Loop
+                </span>
+              </TooltipTrigger>
+              <TooltipContent>Sent by /loop</TooltipContent>
+            </Tooltip>
+          )}
           {showAuthorBadge && author && (
             <Tooltip>
               <TooltipTrigger asChild>
@@ -1181,11 +1629,24 @@ function UserBubble({ bubble }: { bubble: Extract<Bubble, { kind: "user" }> }) {
                       />
                     );
                   }
+                  if (preview.kind !== "pending") {
+                    return <ImageAttachmentPlaceholder key={key} label={preview.label} />;
+                  }
                   return (
-                    <ImageAttachmentPlaceholder
+                    <PendingAttachment
                       key={key}
-                      label={preview.label}
-                      pending={preview.kind === "pending"}
+                      messageId={bubble.itemId}
+                      fileId={img.file_id ?? ""}
+                      name={preview.label}
+                      image
+                      failure={bubble.uploadFailure}
+                      fallback={
+                        // Siblings of a failed message are not uploading: no spinner.
+                        <ImageAttachmentPlaceholder
+                          label={preview.label}
+                          pending={bubble.uploadFailure === undefined}
+                        />
+                      }
                     />
                   );
                 })}
@@ -1225,13 +1686,27 @@ function UserBubble({ bubble }: { bubble: Extract<Bubble, { kind: "user" }> }) {
                 {fileChips.length > 0 && (
                   <div className="flex flex-wrap gap-1.5">
                     {keyedAttachments(fileChips, (att) => att.file_id ?? att.filename).map(
-                      ({ key, item: att }) => (
-                        <AttachmentChip
-                          key={key}
-                          icon={FileTextIcon}
-                          label={attachmentLabel(att)}
-                        />
-                      ),
+                      ({ key, item: att }) => {
+                        const chip = (
+                          <AttachmentChip icon={FileTextIcon} label={attachmentLabel(att)} />
+                        );
+                        if (
+                          typeof att.file_id !== "string" ||
+                          !att.file_id.startsWith(PENDING_FILE_PREFIX)
+                        ) {
+                          return <Fragment key={key}>{chip}</Fragment>;
+                        }
+                        return (
+                          <PendingAttachment
+                            key={key}
+                            messageId={bubble.itemId}
+                            fileId={att.file_id}
+                            name={attachmentLabel(att)}
+                            failure={bubble.uploadFailure}
+                            fallback={chip}
+                          />
+                        );
+                      },
                     )}
                   </div>
                 )}
@@ -1247,16 +1722,16 @@ function UserBubble({ bubble }: { bubble: Extract<Bubble, { kind: "user" }> }) {
                         <pre className="whitespace-pre-wrap break-words font-mono text-sm">
                           <code>{visibleText}</code>
                         </pre>
+                      ) : designRequest ? (
+                        <DesignRequestCard
+                          request={
+                            isCollapsed
+                              ? clipDesignRequest(designRequest, COLLAPSE_THRESHOLD)
+                              : designRequest
+                          }
+                        />
                       ) : (
-                        <FilePathAwareMessageResponse
-                          className="text-message"
-                          breaks
-                          mode="static"
-                          remarkRehypeOptions={USER_MESSAGE_REMARK_REHYPE_OPTIONS}
-                          renderLocalReviewComment={renderLocalReviewComment}
-                        >
-                          {visibleText}
-                        </FilePathAwareMessageResponse>
+                        <UserMessageMarkdown text={visibleText} leadingCommand={command?.token} />
                       )}
                       {/* Gradient fade at the bottom of collapsed prompts to signal
                       there is more content below. */}
@@ -1281,82 +1756,7 @@ function UserBubble({ bubble }: { bubble: Extract<Bubble, { kind: "user" }> }) {
             )}
           </div>
         </div>
-        {bubble.undelivered && (
-          <UndeliveredMessageNotice sessionId={sessionId} text={text} content={bubble.content} />
-        )}
-        {bubble.pending && bubble.stillSending && (
-          <div
-            className="flex items-center gap-1 pt-1 text-[11px] leading-4 text-muted-foreground"
-            data-testid="message-still-sending"
-          >
-            <Loader2Icon size={12} className="animate-spin" aria-hidden />
-            Still sending…
-          </div>
-        )}
-        {visibilityToggle}
-        <div
-          id={actionsId}
-          className={cn(
-            "flex max-w-full items-center justify-end gap-3 pt-1 mobile-app:py-0",
-            visibilityClassName,
-          )}
-        >
-          {awaitingAgent && (
-            <span
-              className="min-w-0 truncate text-sm leading-4 text-muted-foreground"
-              data-testid="message-awaiting-agent"
-              title="The agent will read this after its current step"
-            >
-              The agent will read this after its current step
-            </span>
-          )}
-          {ts && (
-            <span
-              className="shrink-0 select-none whitespace-nowrap text-sm leading-4 text-foreground/56"
-              data-testid="message-timestamp"
-            >
-              {ts}
-            </span>
-          )}
-          <MessageActions className="shrink-0">
-            {text && (
-              <MessageAction
-                tooltip="Copy"
-                size="icon-xxs"
-                className="max-md:size-8"
-                onClick={handleCopy}
-                componentId="chat.message.copy_user"
-              >
-                {isCopied ? <CheckIcon size={14} /> : <CopyIcon size={14} />}
-              </MessageAction>
-            )}
-            {canEdit && (
-              <MessageAction
-                tooltip="Edit and resend"
-                size="icon-xxs"
-                className="max-md:size-8"
-                onClick={() =>
-                  editSentMessage({
-                    text: isShellCommand ? text : userMessageBody(bubble.content),
-                  })
-                }
-                componentId="chat.message.edit_user"
-              >
-                <PencilIcon size={14} />
-              </MessageAction>
-            )}
-            <MessageAction
-              tooltip={isLinkCopied ? "Copied!" : "Copy link"}
-              size="icon-xxs"
-              className="max-md:size-8"
-              data-testid="copy-message-link"
-              disabled={bubble.pending}
-              onClick={handleCopyLink}
-            >
-              {isLinkCopied ? <CheckIcon size={14} /> : <Link2Icon size={14} />}
-            </MessageAction>
-          </MessageActions>
-        </div>
+        {messageState}
       </div>
     </Message>
   );
@@ -1405,8 +1805,10 @@ function AssistantBubble({
   const { isLinkCopied, handleCopyLink } = useCopyMessageLink(bubble.responseId);
   const flashing = useChatStore((s) => s.flashItemId === bubble.responseId);
   const foldNarration = useFoldAssistantNarration();
+  const workflowsEnabled = isFeatureEnabled(useServerInfo(), "workflows");
   // null outside AppShell's provider (isolated tests) → hide the action.
   const forkDialog = useForkDialog();
+  const forkAvailability = forkFromResponseAvailability(forkDialog, bubble.lifecycle);
   const queryClient = useContext(QueryClientContext);
   const handleRetryError = useCallback(
     async (item: Extract<RenderItem, { kind: "error" }>) => {
@@ -1472,6 +1874,7 @@ function AssistantBubble({
     showsWorking,
     defaultExpanded: bubble.defaultExpanded,
     foldNarration,
+    workflowsEnabled,
   });
 
   // Elicitation cards want full chat-column width to match the composer.
@@ -1583,7 +1986,7 @@ function AssistantBubble({
                 {/* Fork from this response: clone the session with history
                     truncated after this turn. Hidden while streaming and when
                     the session can't be forked. */}
-                {forkDialog?.canFork && bubble.lifecycle !== "streaming" && (
+                {forkDialog && isCommandListed(forkAvailability) && (
                   <DisabledActionTooltip reason={forkDialog.disabledReason} label="Fork from here">
                     <MessageAction
                       tooltip={forkDialog.disabledReason ? undefined : "Fork from here"}
@@ -1665,7 +2068,7 @@ export function ScrollToBottomOnSend({ nonce }: { nonce: number }) {
 const POINTER_STATE_EVENTS = ["pointerdown", "pointerup", "pointercancel"] as const;
 
 /** Keep bottom-locked readers pinned when the viewport or the transcript changes height. */
-export function KeepBottomOnResize() {
+export const KeepBottomOnResize = memo(function KeepBottomOnResize() {
   const ctx = useStickToBottomContext() as ReturnType<typeof useStickToBottomContext> & {
     scrollRef?: React.RefObject<HTMLElement>;
   };
@@ -1745,7 +2148,7 @@ export function KeepBottomOnResize() {
   }, [scrollRef, contentRef, scrollToBottom, state]);
 
   return null;
-}
+});
 
 export function HistoryLoadingIndicator() {
   return (
@@ -1812,7 +2215,7 @@ function isEditableTarget(target: EventTarget | null): boolean {
   );
 }
 
-export function HistoryAutoLoader({
+export const HistoryAutoLoader = memo(function HistoryAutoLoader({
   scrollElement,
   rowCount,
 }: {
@@ -2089,7 +2492,7 @@ export function HistoryAutoLoader({
 
   // No visible control — history loads purely on reader input.
   return null;
-}
+});
 
 /** Top inset for a pinned anchor: 16px beyond the fade's fully opaque edge. */
 const PINNED_ANCHOR_TOP_GAP_PX = 96;
@@ -2113,6 +2516,7 @@ export function LatestTurnSpacer({
   conversationId,
   blockCount: blockCountProp,
   committedUserIds,
+  anchorBubbles,
   hasCommittedAnchor: hasCommittedAnchorProp,
   // Gap left above the pinned anchor. Defaults to clearing the top fade band;
   // with the Plan accordion pinned above (fade dropped, container already below
@@ -2134,6 +2538,7 @@ export function LatestTurnSpacer({
   conversationId?: string | null;
   blockCount?: number;
   committedUserIds?: ReadonlySet<string>;
+  anchorBubbles?: readonly Bubble[];
   hasCommittedAnchor?: boolean;
   topGapPx?: number;
   measureRef?: React.RefObject<(() => void) | null>;
@@ -2198,6 +2603,21 @@ export function LatestTurnSpacer({
         }
       }
       initialCommittedUserIdsRef.current = ids;
+    }
+    // Pick the latest committed user from the model, not the current window.
+    const user = anchorBubbles?.findLast(
+      (bubble) => bubble.kind === "user" && initialCommittedUserIdsRef.current!.has(bubble.itemId),
+    );
+    if (user?.kind === "user") {
+      initialAnchorRef.current = { kind: "user", id: user.itemId };
+    } else {
+      const assistant = anchorBubbles?.findLast(
+        (bubble) =>
+          bubble.kind === "assistant" && bubble.items.some((item) => item.kind === "text"),
+      );
+      if (assistant?.kind === "assistant") {
+        initialAnchorRef.current = { kind: "assistant", id: assistant.stableId };
+      }
     }
   }
 
@@ -2414,7 +2834,7 @@ export function ConversationScrollRefBridge({
  * @param scroller - Scroll container + lock controls (ConversationScrollRefBridge).
  * @param hasMoreHistory - Whether older messages exist before the loaded window.
  */
-export function JumpToTopButton({
+export const JumpToTopButton = memo(function JumpToTopButton({
   containerEl,
   scroller,
   hasMoreHistory,
@@ -2569,4 +2989,4 @@ export function JumpToTopButton({
       </Button>
     </div>
   );
-}
+});

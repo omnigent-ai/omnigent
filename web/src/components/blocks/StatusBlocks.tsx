@@ -3,7 +3,8 @@
 //
 // - ErrorBanner: centered destructive pill with an expandable message body;
 //   `level="info"` renders it as a neutral notice instead.
-// - RetryIndicator: muted one-liner about an in-flight retry.
+// - RetryIndicator: muted one-liner about an in-flight retry, with a
+//   dedicated waiting state for an unavailable safety check.
 // - CompactionMarker: permanent marker shown after compaction completes.
 //   The in-progress state renders as a Shimmer in ChatPage, mirroring
 //   the "Working…" indicator.
@@ -18,6 +19,7 @@ import {
   Loader2Icon,
   RotateCcwIcon,
   RotateCwIcon,
+  ShieldEllipsisIcon,
   ShieldXIcon,
   ShrinkIcon,
   SplitIcon,
@@ -86,6 +88,7 @@ const FAILURE_CODE_DESCRIPTIONS: Record<string, string> = {
   connection_error:
     "The connection to the agent dropped mid-turn; retrying usually continues the turn.",
   context_length_exceeded: "The conversation grew past the model's context window.",
+  output_limit_exceeded: "The model's response hit its maximum output length and was cut off.",
   executor_error: "The agent runtime hit an error while running the turn.",
   workspace_missing: "The session workspace no longer exists on the host.",
   session_agent_missing:
@@ -100,6 +103,8 @@ const FAILURE_CODE_DESCRIPTIONS: Record<string, string> = {
   native_turn_error: "The agent ran into an error during this turn.",
   native_prompt_not_recorded: "Message not delivered. Try sending it again.",
   rate_limit_exceeded: "The model's rate limit was reached. You can retry this turn.",
+  model_endpoint_disabled:
+    "The selected model endpoint is disabled because its configured rate limit is 0.",
   transient_upstream_error:
     "The model service hit a temporary error mid-response; retrying usually continues the turn.",
   budget_exhausted:
@@ -110,6 +115,8 @@ const FAILURE_CODE_DESCRIPTIONS: Record<string, string> = {
     "Codex couldn't get a token from the model provider's sign-in command on the host.",
   client_update_required:
     "The agent CLI on the host is too old for the selected model. Update it on the host, then start a new session.",
+  content_policy_refusal:
+    "The model's safeguards refused this message. Start a new session and rephrase it without the flagged content.",
   host_disk_full: "The host's disk is full, so the agent can't save the conversation.",
   harness_not_configured: "The harness isn't set up on the host, so this session can't start.",
 };
@@ -924,7 +931,15 @@ interface RetryIndicatorProps {
   attempt: number;
   maxAttempts: number;
   delaySeconds: number;
+  /** Tool being retried when `source` is "tool". */
+  toolName?: string;
+  /** Classified failure being retried, e.g. "safety_check_unavailable". */
+  errorCode?: string;
+  errorMessage?: string;
 }
+
+/** A harness waiting for its auto-mode safety check to answer before running a tool. */
+export const SAFETY_CHECK_UNAVAILABLE_CODE = "safety_check_unavailable";
 
 /**
  * Compact line that signals "we hit a transient failure and the server
@@ -935,9 +950,36 @@ export function RetryIndicator({
   attempt,
   maxAttempts,
   delaySeconds,
+  toolName,
+  errorCode,
+  errorMessage,
 }: RetryIndicatorProps) {
+  if (errorCode === SAFETY_CHECK_UNAVAILABLE_CODE) {
+    return (
+      <div
+        className="flex min-w-0 items-center gap-2 text-muted-foreground text-sm"
+        title={errorMessage || undefined}
+      >
+        <ShieldEllipsisIcon className="size-3 shrink-0" />
+        {/* The tool name comes last so a narrow column truncates it first. */}
+        <span className="min-w-0 truncate">
+          Waiting for the safety check · attempt {attempt}/{maxAttempts}
+          {delaySeconds > 0 ? ` · retrying in ${delaySeconds.toFixed(1)}s` : ""}
+          {toolName ? (
+            <>
+              {" · "}
+              <span className="font-mono">{toolName}</span>
+            </>
+          ) : null}
+        </span>
+      </div>
+    );
+  }
   return (
-    <div className="flex items-center gap-2 text-muted-foreground text-sm">
+    <div
+      className="flex items-center gap-2 text-muted-foreground text-sm"
+      title={errorMessage || undefined}
+    >
       <RotateCcwIcon className="size-3" />
       <span>
         Retrying {source} · attempt {attempt}/{maxAttempts}

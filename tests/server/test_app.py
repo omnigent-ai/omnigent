@@ -21,6 +21,7 @@ import pytest
 from fastapi import FastAPI, Request
 from PIL import Image
 
+from omnigent.db.utils import get_or_create_engine
 from omnigent.native.native_coding_agents import (
     ANTIGRAVITY_NATIVE_AGENT_NAME,
     QWEN_NATIVE_AGENT_NAME,
@@ -32,6 +33,8 @@ from omnigent.server.seeded_agents import SEEDED_AGENTS_ENV
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from tests._helpers.statements import recorded_statements
+from tests.server.test_session_read_checkout_budget import meter_engine
 
 
 @pytest.mark.asyncio
@@ -247,6 +250,7 @@ def _build_liveness_app(
 async def test_health_batch_reports_strict_runner_and_host_liveness(
     db_uri: str,
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
     ``GET /health?session_ids=`` reports the strict 4-state liveness
@@ -306,7 +310,16 @@ async def test_health_batch_reports_strict_runner_and_host_liveness(
     )
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
-        resp = await c.get(f"/health?session_ids={ids}")
+        # Guard pool round trips that response-only liveness checks cannot detect.
+        with (
+            meter_engine(get_or_create_engine(db_uri), monkeypatch) as meter,
+            recorded_statements(db_uri) as statements,
+        ):
+            resp = await c.get(f"/health?session_ids={ids}")
+        selects = [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]
+        print(f"health: {len(selects)} SELECTs, {meter.checkouts} checkouts")
+        assert meter.checkouts == 1, (len(selects), meter.checkouts)
+        assert len(selects) == 3
 
     assert resp.status_code == 200
     body = resp.json()
@@ -568,7 +581,18 @@ async def test_info_harness_install_gate_overrides_feature_snapshot(
             {},
             {},
             {
-                "extensions": [".db", ".docx", ".pptx", ".sqlite", ".sqlite3", ".xlsx", ".zip"],
+                "extensions": [
+                    ".db",
+                    ".docx",
+                    ".mov",
+                    ".mp4",
+                    ".pptx",
+                    ".sqlite",
+                    ".sqlite3",
+                    ".webm",
+                    ".xlsx",
+                    ".zip",
+                ],
                 "all_types": False,
             },
         ),
@@ -587,7 +611,18 @@ async def test_info_harness_install_gate_overrides_feature_snapshot(
             {"filesystem_attachment_allowed_extensions": [".gz"]},
             {"filesystem_attachment_allowed_extensions": lambda: ["*"]},
             {
-                "extensions": [".db", ".docx", ".pptx", ".sqlite", ".sqlite3", ".xlsx", ".zip"],
+                "extensions": [
+                    ".db",
+                    ".docx",
+                    ".mov",
+                    ".mp4",
+                    ".pptx",
+                    ".sqlite",
+                    ".sqlite3",
+                    ".webm",
+                    ".xlsx",
+                    ".zip",
+                ],
                 "all_types": True,
             },
         ),
@@ -699,6 +734,28 @@ async def test_branding_logo_route_serves_only_validated_asset_pre_auth(
     assert response.headers["x-content-type-options"] == "nosniff"
 
 
+def test_the_configs_read_only_code_hosts_reach_the_session_routes(
+    db_uri: str, runtime_init: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    received: list[object] = []
+    real_router = server_app.create_sessions_router
+
+    def recording_router(*args: Any, **kwargs: Any) -> Any:
+        received.append(kwargs.get("read_only_code_hosts"))
+        return real_router(*args, **kwargs)
+
+    monkeypatch.setattr(server_app, "create_sessions_router", recording_router)
+
+    _build_branding_app(
+        db_uri,
+        tmp_path,
+        "read-only-hosts",
+        server_config={"read_only_code_hosts": [" *.Code.Example.com "]},
+    )
+
+    assert received == [("*.code.example.com",)]
+
+
 @pytest.mark.asyncio
 async def test_branding_snapshot_performs_no_request_time_io_or_decode(
     db_uri: str,
@@ -731,7 +788,7 @@ async def test_branding_snapshot_performs_no_request_time_io_or_decode(
     original_load = server_config_module.load_server_config
     original_read_bytes = Path.read_bytes
     original_validation = server_config_module._validated_image
-    original_image_open = server_config_module.Image.open
+    original_image_open = Image.open
     resolved_logo = logo.resolve()
 
     def _counted_load() -> dict[str, object]:
@@ -760,7 +817,7 @@ async def test_branding_snapshot_performs_no_request_time_io_or_decode(
     monkeypatch.setattr(server_config_module, "load_server_config", _counted_load)
     monkeypatch.setattr(Path, "read_bytes", _counted_read_bytes)
     monkeypatch.setattr(server_config_module, "_validated_image", _counted_validation)
-    monkeypatch.setattr(server_config_module.Image, "open", _counted_image_open)
+    monkeypatch.setattr(Image, "open", _counted_image_open)
 
     app = _build_branding_app(db_uri, tmp_path, "no-request-io")
     startup_counts = (config_loads, logo_reads, validations, pillow_opens)
@@ -1071,6 +1128,116 @@ def test_generic_credentials_route_does_not_shadow_detected(
     # to the generic broker handler.
     assert endpoint_for("/v1/hosts/h1/credentials/detected") == "detect_host_credentials"
     assert endpoint_for("/v1/hosts/h1/credentials/github") == "host_credential"
+
+
+_PROFILE_SETUP_JSON = '{"setup_start_url": "https://sso.example.com/start"}'
+_EXPLICIT_START_URL = "https://explicit.example.com/start"
+
+
+@pytest.mark.parametrize(
+    ("features", "env_value", "explicit", "expected"),
+    [
+        ("chrome_browser", _PROFILE_SETUP_JSON, False, "https://sso.example.com/start"),
+        ("chrome_browser", None, False, None),
+        ("chrome_browser", "{not json", False, None),
+        ("", _PROFILE_SETUP_JSON, False, None),
+        ("chrome_browser", _PROFILE_SETUP_JSON, True, _EXPLICIT_START_URL),
+        ("", _PROFILE_SETUP_JSON, True, None),
+    ],
+    ids=[
+        "env-fallback",
+        "unset",
+        "invalid",
+        "feature-off",
+        "explicit-wins",
+        "explicit-feature-off",
+    ],
+)
+def test_create_app_sends_the_env_chrome_profile_setup_only_while_the_feature_is_on(
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    features: str,
+    env_value: str | None,
+    explicit: bool,
+    expected: str | None,
+) -> None:
+    """An explicit setting wins over the server's env var; feature off sends nothing."""
+    from omnigent.runner.chrome_browser_profile import (
+        ChromeBrowserProfileSetup,
+        parse_profile_setup,
+    )
+    from omnigent.server.app import create_app
+    from omnigent.server.feature_flags import resolve_feature_flags
+    from omnigent.server.routes import host_tunnel
+    from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+    from omnigent.stores.host_store import HostStore
+
+    parse_profile_setup.cache_clear()
+    if env_value is None:
+        monkeypatch.delenv("OMNIGENT_CHROME_BROWSER_PROFILE_SETUP", raising=False)
+    else:
+        monkeypatch.setenv("OMNIGENT_CHROME_BROWSER_PROFILE_SETUP", env_value)
+    sent: list[object] = []
+    build_router = host_tunnel.create_host_tunnel_router
+
+    def _capture(*args: Any, **kwargs: Any) -> Any:
+        sent.append(kwargs.get("chrome_profile_setup"))
+        return build_router(*args, **kwargs)
+
+    monkeypatch.setattr(host_tunnel, "create_host_tunnel_router", _capture)
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    create_app(
+        agent_store=SqlAlchemyAgentStore(db_uri),
+        file_store=SqlAlchemyFileStore(db_uri),
+        conversation_store=SqlAlchemyConversationStore(db_uri),
+        artifact_store=artifact_store,
+        host_store=HostStore(db_uri),
+        agent_cache=AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache"),
+        feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": features}),
+        chrome_browser_profile_setup=(
+            ChromeBrowserProfileSetup(setup_start_url=_EXPLICIT_START_URL) if explicit else None
+        ),
+    )
+
+    assert len(sent) == 1
+    assert getattr(sent[0], "setup_start_url", None) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("features", ["", "chrome_browser"], ids=["off", "on"])
+async def test_create_app_mounts_the_chrome_browser_routes_and_says_when_theyre_off(
+    db_uri: str, tmp_path: Path, features: str
+) -> None:
+    """Always mounted, so a server with the feature off says so instead of a bare 404."""
+    from httpx import ASGITransport, AsyncClient
+
+    from omnigent.server.app import create_app
+    from omnigent.server.feature_flags import resolve_feature_flags
+    from omnigent.server.routes.chrome_browser_setup import CHROME_BROWSER_TURNED_OFF
+    from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+    from omnigent.stores.host_store import HostStore
+
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    app = create_app(
+        agent_store=SqlAlchemyAgentStore(db_uri),
+        file_store=SqlAlchemyFileStore(db_uri),
+        conversation_store=SqlAlchemyConversationStore(db_uri),
+        artifact_store=artifact_store,
+        host_store=HostStore(db_uri),
+        agent_cache=AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache"),
+        feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": features}),
+    )
+    path = "/v1/hosts/0123456789abcdef0123456789abcdef/chrome_browser/host_chrome"
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.get(path)
+
+    message = (response.json().get("error") or {}).get("message")
+    if features:
+        # On: the route runs, and answers for the unknown host itself.
+        assert (response.status_code, response.json()) == (404, {"detail": "host not found"})
+    else:
+        assert (response.status_code, message) == (404, CHROME_BROWSER_TURNED_OFF)
 
 
 @pytest.mark.asyncio
@@ -2584,6 +2751,110 @@ async def test_offline_runner_is_logged_as_state_while_real_faults_stay_errors(
     assert internal.exc_info is not None
 
 
+def _terminal_request() -> Request:
+    return Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/terminals",
+            "raw_path": b"/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/terminals",
+            "query_string": b"",
+            "headers": [],
+        }
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("retry_after_s", "header"),
+    [
+        pytest.param(1.2, "2", id="short-hint-rounded-up"),
+        pytest.param(0.2, "1", id="sub-second-hint"),
+        pytest.param(None, "60", id="no-hint"),
+        pytest.param(900.0, "60", id="long-hint-capped"),
+    ],
+)
+async def test_rate_limited_error_says_when_to_retry(
+    app: FastAPI, retry_after_s: float | None, header: str
+) -> None:
+    """
+    A ``RATE_LIMITED`` 429 carries the limit's own hint as ``Retry-After``; others don't.
+
+    :param app: The real application, for its registered handlers.
+    :param retry_after_s: The limit's hint on the error.
+    :param header: The ``Retry-After`` the response should carry.
+    :returns: None.
+    """
+    import json
+
+    from omnigent.errors import ErrorCode, OmnigentError, RateLimitedError
+
+    handler = app.exception_handlers[OmnigentError]
+    limited = await handler(
+        _terminal_request(),
+        RateLimitedError("Rate limited by the server.", retry_after_s=retry_after_s),
+    )
+    missing = await handler(
+        _terminal_request(), OmnigentError("No such terminal.", code=ErrorCode.NOT_FOUND)
+    )
+
+    assert limited.status_code == 429
+    assert limited.headers["retry-after"] == header
+    assert json.loads(limited.body)["error"] == {
+        "code": "rate_limited",
+        "message": "Rate limited by the server.",
+    }
+    assert missing.status_code == 404
+    assert "retry-after" not in missing.headers
+
+
+@pytest.mark.asyncio
+async def test_the_cli_waits_out_a_short_hint_on_a_rate_limited_error(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    The CLI's retry transport waits out this 429's short hint and re-sends.
+
+    A fixed 60 s hint would reach the transport's 60 s budget, so it would give up at
+    once instead.
+
+    :param app: The real application, for its registered handlers.
+    :param monkeypatch: Pytest attribute patcher, for the transport's clock and sleep.
+    :returns: None.
+    """
+    from omnigent import sdk_rate_limit
+    from omnigent.errors import OmnigentError, RateLimitedError
+
+    limited = await app.exception_handlers[OmnigentError](
+        _terminal_request(),
+        RateLimitedError("Rate limited by the server.", retry_after_s=1.0),
+    )
+    replies = [
+        httpx.Response(limited.status_code, headers=limited.headers.items(), content=limited.body),
+        httpx.Response(200, json={"id": "terminal_codex_main"}),
+    ]
+    now = [1000.0]
+    waits: list[float] = []
+
+    async def sleep(seconds: float) -> None:
+        waits.append(seconds)
+        now[0] += seconds
+
+    monkeypatch.setattr(sdk_rate_limit, "_sleep", sleep)
+    monkeypatch.setattr(sdk_rate_limit, "_clock", lambda: now[0])
+    transport = sdk_rate_limit.RateLimitRetryTransport(
+        httpx.MockTransport(lambda request: replies.pop(0))
+    )
+    async with httpx.AsyncClient(transport=transport, base_url="http://server") as client:
+        response = await client.post(
+            "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/terminals",
+            json={"terminal": "codex", "session_key": "main", "ensure_native_terminal": True},
+        )
+
+    assert response.status_code == 200
+    assert len(waits) == 1 and 1.0 <= waits[0] < 2.0
+
+
 @pytest.mark.asyncio
 async def test_peer_cancelled_rpc_is_booked_upstream_while_real_faults_stay_unhandled(
     app: FastAPI,
@@ -2635,6 +2906,9 @@ async def test_peer_cancelled_rpc_is_booked_upstream_while_real_faults_stay_unha
     assert json.loads(cancelled.body)["error"]["code"] == "upstream_cancelled"
     assert fault.status_code == 500
     assert json.loads(fault.body)["error"]["code"] == "internal_error"
+    # The server closes the socket after either answer, so both say so.
+    assert cancelled.headers["connection"] == "close"
+    assert fault.headers["connection"] == "close"
 
     records = [r for r in caplog.records if r.name == "omnigent.server.app"]
     assert len(records) == 2, f"expected one record per exception, got {records}"
@@ -3052,6 +3326,73 @@ async def test_on_runner_connect_logs_deferred_init_event_for_idle_and_archived(
         assert attrs["runner_id"] == runner_id
         assert attrs["init_trigger"] == "runner_connect"
         assert "server_commit_sha" in attrs
+
+
+@pytest.mark.asyncio
+async def test_on_runner_connect_rewrites_pending_count_written_by_another_replica(
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reconnect repairs the stored pending count even after this replica wrote the same value.
+
+    This replica stored 0, then another replica stored a prompt that this replica's
+    index does not hold. Skipping the repair because it repeats this replica's last
+    write leaves the session list counting a prompt nobody can answer. A stale child
+    on the same runner is repaired too, rather than holding back its parent's repair.
+    """
+    from omnigent.entities import Conversation
+    from omnigent.runner.routing import RoutedRunner
+    from omnigent.server import session_live_state
+    from omnigent.server.routes import sessions as sessions_routes
+
+    app, captured = _build_minimal_app(db_uri, tmp_path, monkeypatch)
+    runner_id = "runner_pending_repair_test"
+    (session_id,) = _bind_sessions(db_uri, runner_id)
+    store = SqlAlchemyConversationStore(db_uri)
+    store.set_session_live_status(session_id, "idle")
+
+    async def stored_count(conversation_id: str) -> int | None:
+        # One worker applies live-state writes in order, so this lands after them.
+        await asyncio.wrap_future(session_live_state.submit("test barrier", lambda: None))
+        conv = store.get_conversation(conversation_id)
+        assert conv is not None
+        return conv.pending_elicitation_count
+
+    session_live_state.persist_pending_count(session_id, 0)
+    assert await stored_count(session_id) == 0
+    store.set_pending_elicitation_count(session_id, 1)
+    parent = store.get_conversation(session_id)
+    assert parent is not None
+    child = store.create_conversation(
+        kind="sub_agent",
+        parent_conversation_id=session_id,
+        agent_id=parent.agent_id,
+        runner_id=runner_id,
+    )
+    store.set_pending_elicitation_count(child.id, 1)
+
+    connection = _attach_live_connection(app, monkeypatch, runner_id)
+    routed = RoutedRunner(runner_id=runner_id, client=object())  # type: ignore[arg-type]
+    app.state.runner_router.client_for_session_resources = lambda *_a, **_k: routed  # type: ignore[assignment]
+
+    async def _initialize(conv: Conversation, *_a: object, **_k: object) -> httpx.Response:
+        return httpx.Response(
+            201,
+            json={"session_init_protocol_version": 2, "terminal_ready": True},
+            request=httpx.Request("POST", "http://runner/v1/sessions"),
+        )
+
+    async def _noop_async(*_a: object, **_k: object) -> None:
+        return None
+
+    monkeypatch.setattr(app.state.runner_session_initializer, "initialize", _initialize)
+    monkeypatch.setattr(sessions_routes, "_ensure_runner_relay_ready", _noop_async)
+
+    await captured["callback"](runner_id, connection)  # type: ignore[operator]
+
+    assert await stored_count(session_id) == 0
+    assert await stored_count(child.id) == 0
 
 
 @pytest.mark.asyncio

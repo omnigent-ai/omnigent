@@ -24,6 +24,7 @@ import httpx
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.responses import RangeNotSatisfiable
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from omnigent._platform import normalize_interactive_shells
 from omnigent.entities.session_resources import (
@@ -53,6 +54,7 @@ from omnigent.runner.native import (
     _REPL_TERMINAL_NAME,
     _REPL_TERMINAL_SESSION_KEY,
     NativeLaunchContext,
+    _antigravity_startup_agent_spec,
     _auto_create_qwen_terminal,
     _auto_create_repl_terminal,
     _claude_native_bridge_id_for_session,
@@ -75,8 +77,19 @@ from omnigent.runner.resource_registry import (
 )
 from omnigent.runner.slow_io import run_provider_cli, run_slow_io
 from omnigent.spec.types import AgentSpec
+from omnigent.stores.conversation_store import (
+    AUTO_COMPACT_WINDOW_MAX,
+    AUTO_COMPACT_WINDOW_MIN,
+    AUTO_COMPACT_WINDOW_REQUEST_KEY,
+)
 from omnigent.terminals.control_bridge import bridge_tmux_control_to_websocket
+from omnigent.terminals.shell_inspection import (
+    TERMINAL_SHELL_NOT_FOUND,
+    ShellInspection,
+    ShellInspector,
+)
 from omnigent.terminals.ws_common import WS_CLOSE_TERMINAL_NOT_FOUND
+from omnigent.util.fresh_call_coalescer import FreshCallCoalescer
 from omnigent.util.json_types import JsonObject as _JsonObject
 
 if TYPE_CHECKING:
@@ -85,6 +98,23 @@ if TYPE_CHECKING:
     from omnigent.runtime.filesystem_registry import FilesystemRegistry
 
 _logger = logging.getLogger("omnigent.runner.app")
+
+
+def _requested_auto_compact_disabled(body: Mapping[str, Any]) -> bool:
+    """Whether the server sent an explicit null window, meaning Factory's window is off."""
+    return (
+        AUTO_COMPACT_WINDOW_REQUEST_KEY in body and body[AUTO_COMPACT_WINDOW_REQUEST_KEY] is None
+    )
+
+
+def _requested_auto_compact_window(body: Mapping[str, Any]) -> int | None:
+    """The window the server sent with a terminal ensure, or ``None`` when absent or invalid."""
+    raw = body.get(AUTO_COMPACT_WINDOW_REQUEST_KEY)
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        return None
+    if not AUTO_COMPACT_WINDOW_MIN <= raw <= AUTO_COMPACT_WINDOW_MAX:
+        return None
+    return raw
 
 
 def _download_byte_range(header: str, size: int) -> tuple[int, int] | None:
@@ -137,6 +167,38 @@ def _server_tracking_fields(body: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _invalid_write_body(message: str) -> JSONResponse:
+    """Refuse a file write whose body isn't a JSON object.
+
+    :param message: The reason, worded as the server words it.
+    :returns: A 400 the server passes through to its caller.
+    """
+    return JSONResponse(
+        status_code=400, content={"error": {"code": "invalid_input", "message": message}}
+    )
+
+
+class _GitHubReadBudget:
+    """Serve each GitHub resource request under the server's ``github_read_budget`` stamp.
+
+    Pure ASGI, so the stamp's context reaches the route and the worker thread it runs ``gh`` on.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or "/resources/github" not in scope.get("path", ""):
+            await self.app(scope, receive, send)
+            return
+        from omnigent.runner import pr_resource
+
+        query = urllib.parse.parse_qs(scope.get("query_string", b"").decode("latin-1"))
+        stamp = query.get("github_read_budget", [None])[-1]
+        with pr_resource.github_read_budget_scope(stamp):
+            await self.app(scope, receive, send)
+
+
 def register_resource_routes(
     app: FastAPI,
     *,
@@ -182,6 +244,8 @@ def register_resource_routes(
     The keyword arguments are the runner app's shared session state and helpers.
     """
     from omnigent.runtime.filesystem_registry import detect_git_root
+
+    app.add_middleware(_GitHubReadBudget)
 
     async def _resolve_conversation_id(response_id: str) -> str | None:
         return _resp_to_conv.get(response_id)
@@ -436,6 +500,8 @@ def register_resource_routes(
                 event_dispatcher=getattr(app.state, "runner_event_dispatcher", None),
                 ensure_comment_relay=_ensure_comment_relay_started,
                 rebind_bridge=_rebind_claude_bridge,
+                auto_compact_window=_requested_auto_compact_window(body),
+                auto_compact_disabled=_requested_auto_compact_disabled(body),
             )
             _ensure_build: (
                 Callable[[NativeLaunchContext], Awaitable[NativeLaunchContext]] | None
@@ -497,13 +563,6 @@ def register_resource_routes(
                     "and could not be closed."
                 )
 
-            elif terminal_name == "antigravity":
-                _ensure_is_owned = _is_runner_owned_antigravity_terminal
-                _ensure_conflict = (
-                    "Existing antigravity terminal is not a runner-owned agy TUI "
-                    "and could not be closed."
-                )
-
             elif terminal_name in ("pi", "opencode"):
                 # pi/opencode resolve the spec unwrapped — a resolution error
                 # surfaces as a terminal-start error (the resolver does not
@@ -518,6 +577,7 @@ def register_resource_routes(
                 _ensure_build = _spec_ensure_build
 
             elif terminal_name in (
+                "antigravity",
                 "cursor",
                 "kimi",
                 "devin",
@@ -530,11 +590,22 @@ def register_resource_routes(
                 async def _spec_or_none_ensure_build(
                     ctx: NativeLaunchContext,
                 ) -> NativeLaunchContext:
-                    return dataclasses.replace(
-                        ctx, agent_spec=await _resolve_session_agent_spec_or_none(session_id)
+                    spec = (
+                        await _antigravity_startup_agent_spec(
+                            session_id, _resolve_session_agent_spec_or_none
+                        )
+                        if terminal_name == "antigravity"
+                        else await _resolve_session_agent_spec_or_none(session_id)
                     )
+                    return dataclasses.replace(ctx, agent_spec=spec)
 
                 _ensure_build = _spec_or_none_ensure_build
+                if terminal_name == "antigravity":
+                    _ensure_is_owned = _is_runner_owned_antigravity_terminal
+                    _ensure_conflict = (
+                        "Existing antigravity terminal is not a runner-owned agy TUI "
+                        "and could not be closed."
+                    )
 
             _ensure_result = await _ensure_native_terminal(
                 terminal_name,
@@ -608,6 +679,41 @@ def register_resource_routes(
                 tmux_allow_passthrough=bool(spec.get("tmux_allow_passthrough", False)),
                 tmux_start_on_attach=bool(spec.get("tmux_start_on_attach", False)),
             )
+        prepare_settings = None
+        settings_start = body.get("claude_settings_args_start")
+        settings_command = body.get("claude_settings_command")
+        if body.get("bridge_inject_dir") and settings_start is not None:
+            if (
+                type(settings_start) is not int
+                or not 0 <= settings_start <= len(env_spec.args)
+                or list(env_spec.args) != spec.get("args", [])
+                or env_spec.command != spec.get("command", "bash")
+                or (
+                    settings_command is not None
+                    and (not isinstance(settings_command, str) or not settings_command)
+                )
+            ):
+                raise OmnigentError(
+                    "Invalid Claude settings argument boundary", code=ErrorCode.INVALID_INPUT
+                )
+
+            async def prepare_settings(instance: TerminalInstance) -> None:
+                from omnigent.harnesses.claude_native.bridge import bridge_dir_for_bridge_id
+                from omnigent.harnesses.claude_native.caller_settings import (
+                    prepare_claude_caller_settings,
+                )
+                from omnigent.runner.identity import (
+                    runner_mcp_disabled_servers_active_harnesses,
+                )
+
+                await prepare_claude_caller_settings(
+                    instance,
+                    bridge_dir=bridge_dir_for_bridge_id(bridge_id),
+                    args_start=settings_start,
+                    active_harnesses=runner_mcp_disabled_servers_active_harnesses(),
+                    selected_command=settings_command,
+                )
+
         bridge_inject = bool(body.get("bridge_inject_dir"))
         bridge_id = session_id
         # Set only when this launch installed the relay, so a failure rolls
@@ -642,6 +748,7 @@ def register_resource_routes(
                 sandbox_override=sandbox_override,
                 parent_os_env=agent_os_env,
                 resource_role=(CLAUDE_NATIVE_TERMINAL_ROLE if bridge_inject else None),
+                **({"prepare_terminal": prepare_settings} if prepare_settings is not None else {}),
             )
         except RuntimeError as exc:
             if launched_relay is not None:
@@ -655,6 +762,11 @@ def register_resource_routes(
                     }
                 },
             )
+
+        except (Exception, asyncio.CancelledError):
+            if launched_relay is not None:
+                _discard_comment_relay(session_id, launched_relay)
+            raise
 
         if bridge_inject:
             _publish_tmux_target_for_bridge(
@@ -678,7 +790,10 @@ def register_resource_routes(
         The relay binding already knows the bridge dir; the session labels
         (a server round trip) are the fallback. Best-effort.
         """
-        from omnigent.harnesses.claude_native.bridge import bridge_dir_for_bridge_id
+        from omnigent.harnesses.claude_native.bridge import (
+            bridge_dir_for_bridge_id,
+            warn_if_connection_files_missing,
+        )
 
         binding = _session_comment_relays.get(conv_id)
         if binding is not None:
@@ -700,6 +815,7 @@ def register_resource_routes(
                 )
                 return
             bridge_dir = bridge_dir_for_bridge_id(bridge_id)
+        await asyncio.to_thread(warn_if_connection_files_missing, bridge_dir, conv_id)
         await asyncio.to_thread(
             _readvertise_live_claude_tmux_target,
             bridge_dir,
@@ -845,6 +961,126 @@ def register_resource_routes(
             status_code=200,
             content=session_resource_view_to_dict(resource),
         )
+
+    shell_inspector = ShellInspector()
+
+    @app.get("/v1/sessions/{session_id}/resources/terminals/{terminal_id}/shell")
+    async def get_session_terminal_shell(session_id: str, terminal_id: str) -> JSONResponse:
+        """Whether one of this session's terminals runs anything besides its login shell.
+
+        Looked up under this session only. A missing terminal, another session's and a stopped
+        one all answer the same 404, so none can be told apart from the others.
+
+        :param session_id: Owning session id.
+        :param terminal_id: Terminal resource id, e.g. ``"terminal_bash_s1"``.
+        :returns: ``{"state", "foreground", "background_jobs"}``; see :class:`ShellInspection`.
+        """
+        entry = resolve_terminal_entry_by_resource_id(session_id, terminal_id, terminal_registry)
+        if entry is None or not entry.instance.running:
+            return JSONResponse(status_code=404, content=TERMINAL_SHELL_NOT_FOUND)
+        instance = entry.instance
+
+        async def read_live_shell() -> ShellInspection | None:
+            # Live tmux state, not the optimistic flag: a stopped terminal is a miss too.
+            if not await instance.is_alive():
+                return None
+            return await instance.inspect_shell()
+
+        # Concurrent requests share one liveness check and one read, both inside the budget.
+        inspection = await shell_inspector.inspect(str(instance.socket_path), read_live_shell)
+        if inspection is None:
+            return JSONResponse(status_code=404, content=TERMINAL_SHELL_NOT_FOUND)
+        return JSONResponse(status_code=200, content=inspection.to_dict())
+
+    def _terminal_files_refused(status_code: int, code: str) -> JSONResponse:
+        return JSONResponse(
+            status_code=status_code,
+            content={"error": {"code": code, "message": "The file wasn't added to the terminal"}},
+        )
+
+    def _terminal_for_files(session_id: str, terminal_id: str) -> TerminalInstance | None:
+        # Looked up under this session only: another session's terminal is the same 404.
+        entry = resolve_terminal_entry_by_resource_id(session_id, terminal_id, terminal_registry)
+        return entry.instance if entry is not None and entry.instance.running else None
+
+    @app.get("/v1/sessions/{session_id}/resources/terminals/{terminal_id}/files")
+    async def get_session_terminal_files(session_id: str, terminal_id: str) -> JSONResponse:
+        """Whether this terminal takes staged files, asked before the server reads any body.
+
+        :param session_id: Owning session id.
+        :param terminal_id: Terminal resource id, e.g. ``"terminal_bash_s1"``.
+        :returns: ``{"max_bytes"}``, or a refusal code such as ``sandbox_unsupported``.
+        """
+        from omnigent.terminals.file_names import TERMINAL_FILE_MAX_BYTES
+        from omnigent.terminals.file_staging import StagingRefused, check_staging_anchor
+
+        instance = _terminal_for_files(session_id, terminal_id)
+        if instance is None:
+            return _terminal_files_refused(404, "not_found")
+        try:
+            # The anchor too, so an unusable one is refused before the file is sent.
+            check_staging_anchor(instance.staging_area())
+        except StagingRefused as refused:
+            return _terminal_files_refused(409, refused.code)
+        return JSONResponse(status_code=200, content={"max_bytes": TERMINAL_FILE_MAX_BYTES})
+
+    @app.post("/v1/sessions/{session_id}/resources/terminals/{terminal_id}/files")
+    async def stage_session_terminal_file(
+        session_id: str, terminal_id: str, request: Request
+    ) -> JSONResponse:
+        """Stage one file for this terminal on this host and answer its path; nothing is typed.
+
+        :param session_id: Owning session id.
+        :param terminal_id: Terminal resource id.
+        :param request: The file's bytes, its name percent-encoded in ``X-Omnigent-Filename``.
+        :returns: ``{"path"}``, or a refusal code; names and bytes are never logged.
+        """
+        from omnigent.terminals.file_names import TERMINAL_FILE_MAX_BYTES
+        from omnigent.terminals.file_staging import StagingRefused, terminal_file_staging
+
+        instance = _terminal_for_files(session_id, terminal_id)
+        if instance is None:
+            return _terminal_files_refused(404, "not_found")
+        try:
+            name = urllib.parse.unquote_to_bytes(
+                request.headers.get("x-omnigent-filename", "")
+            ).decode("utf-8")
+        except UnicodeDecodeError:
+            return _terminal_files_refused(400, "invalid_name")
+        declared = request.headers.get("content-length")
+        if declared is None:
+            return _terminal_files_refused(411, "length_required")
+        if not declared.isdigit() or int(declared) > TERMINAL_FILE_MAX_BYTES:
+            return _terminal_files_refused(413, "too_large")
+        length = int(declared)
+        chunks: list[bytes] = []
+        received = 0
+        async for chunk in request.stream():
+            received += len(chunk)
+            if received > length:
+                return _terminal_files_refused(413, "too_large")
+            chunks.append(chunk)
+        if received != length:
+            return _terminal_files_refused(400, "incomplete")
+        content = b"".join(chunks)
+        del chunks
+        # The body can take minutes: the terminal may have closed or moved meanwhile.
+        if _terminal_for_files(session_id, terminal_id) is not instance:
+            return _terminal_files_refused(404, "not_found")
+        staging = terminal_file_staging()
+        try:
+            area = instance.staging_area()
+            path = await asyncio.to_thread(staging.stage, area, name, content)
+        except StagingRefused as refused:
+            _logger.info("terminal file staging refused: %s", refused.code)
+            status_code = {"too_large": 413, "invalid_name": 400}.get(refused.code, 409)
+            return _terminal_files_refused(status_code, refused.code)
+        # Closed or moved during the write: this file goes, the terminal's earlier ones stay.
+        if _terminal_for_files(session_id, terminal_id) is not instance:
+            await asyncio.to_thread(staging.discard, area, path)
+            return _terminal_files_refused(404, "not_found")
+        _logger.info("terminal file staged (%d bytes)", len(content))
+        return JSONResponse(status_code=200, content={"path": str(path)})
 
     @app.get("/v1/sessions/{session_id}/sign-in-link")
     async def get_session_sign_in_link(session_id: str) -> JSONResponse:
@@ -1293,6 +1529,10 @@ def register_resource_routes(
             )
         return registry
 
+    # A browser abandons a slow listing but its git status keeps running, so
+    # refetches would pile up on the slow-IO pool; concurrent ones share a scan.
+    changes_scans: FreshCallCoalescer[tuple[str, str], list[dict[str, Any]]] = FreshCallCoalescer()
+
     @app.get("/v1/sessions/{session_id}/resources/environments/{environment_id}/changes")
     async def list_filesystem_changes(
         session_id: str,
@@ -1302,19 +1542,19 @@ def register_resource_routes(
 
         agent_spec = await _require_os_env(session_id)
         await _ensure_session_registered(session_id)
-        session_registry = await _changes_registry(session_id, environment_id, agent_spec)
-        try:
+
+        async def scan() -> list[dict[str, Any]]:
+            # Resolved when the scan starts, so a multi-repository Git budget
+            # does not run down while the request waits its turn.
+            session_registry = await _changes_registry(session_id, environment_id, agent_spec)
+            if session_registry is None:
+                return []
             # git status can take seconds; keep it off the loop (relay probes)
             # and off the default pool (native message delivery).
-            raw_changes = (
-                await run_slow_io(
-                    session_registry.list_changed_files,
-                    session_id,
-                    limit=10_000,
-                )
-                if session_registry is not None
-                else []
-            )
+            return await run_slow_io(session_registry.list_changed_files, session_id, limit=10_000)
+
+        try:
+            raw_changes = await changes_scans.run((session_id, environment_id), scan)
         except GitStatusUnavailable as exc:
             return JSONResponse(
                 status_code=500,
@@ -1505,11 +1745,15 @@ def register_resource_routes(
         pr_url: str | None = None,
         server_tracked: bool = False,
         default_pr_url: str | None = None,
+        allow_cached: bool = False,
+        account_rights: bool = False,
     ) -> JSONResponse:
         return await _github_call(
             session_id,
-            "pr_info",
+            "cached_pr_info",
             pr_url=pr_url,
+            allow_cached=allow_cached,
+            account_rights=account_rights,
             server_tracked=server_tracked,
             default_pr_url=default_pr_url,
         )
@@ -1644,6 +1888,7 @@ def register_resource_routes(
             "update_session_pr",
             url=body["url"],
             action=body.get("action", "attach"),
+            reply=body.get("reply"),
             **_server_tracking_fields(body),
         )
 
@@ -1761,6 +2006,7 @@ def register_resource_routes(
         base_sha: str = "",
         server_tracked: bool = False,
         default_pr_url: str | None = None,
+        account_rights: bool = False,
     ) -> JSONResponse:
         return await _github_call(
             session_id,
@@ -1769,6 +2015,7 @@ def register_resource_routes(
             after=after,
             head_sha=head_sha,
             base_sha=base_sha,
+            account_rights=account_rights,
             server_tracked=server_tracked,
             default_pr_url=default_pr_url,
         )
@@ -1781,6 +2028,7 @@ def register_resource_routes(
         after: str,
         server_tracked: bool = False,
         default_pr_url: str | None = None,
+        account_rights: bool = False,
     ) -> JSONResponse:
         return await _github_call(
             session_id,
@@ -1788,6 +2036,7 @@ def register_resource_routes(
             pr_url=pr_url,
             thread_id=thread_id,
             after=after,
+            account_rights=account_rights,
             server_tracked=server_tracked,
             default_pr_url=default_pr_url,
         )
@@ -1959,6 +2208,13 @@ def register_resource_routes(
     ) -> JSONResponse:
         from omnigent.runner.environment_filesystem import CallerProcessFilesystem
 
+        # A server forwards a large body unparsed, so refuse a bad one here as it would.
+        try:
+            body = await request.json()
+        except (ValueError, RecursionError) as exc:  # invalid JSON or text encoding
+            return _invalid_write_body(f"Request body must be a JSON object: {exc}")
+        if not isinstance(body, dict):
+            return _invalid_write_body("Request body must be a JSON object.")
         agent_spec = await _require_os_env(session_id)
         env = resource_registry.resolve_environment(
             session_id,
@@ -1966,7 +2222,6 @@ def register_resource_routes(
             agent_spec,
         )
         fs = CallerProcessFilesystem(env)
-        body = await request.json()
         content_str = body.get("content", "")
         encoding = body.get("encoding", "utf-8")
         create_parents = body.get("create_parents", True)

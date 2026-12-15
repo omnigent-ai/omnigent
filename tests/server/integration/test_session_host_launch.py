@@ -27,6 +27,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, Mock
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -73,6 +74,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
 )
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.host_store import HostStore
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests.budgets import Deadline, budget
 from tests.debug_log_helpers import capture_debug_rows
 from tests.server.helpers import create_test_agent
@@ -231,7 +233,11 @@ async def test_host_notifications_survive_recovery_retirement(
 
 
 async def _connect_host(
-    app: FastAPI, host_id: str = _HOST_ID, *, name: str = "laptop"
+    app: FastAPI,
+    host_id: str = _HOST_ID,
+    *,
+    name: str = "laptop",
+    recover_interrupted_sessions: bool = False,
 ) -> ApplicationCommunicator:
     """Connect a mock host over the WebSocket tunnel and wait for it
     to register in the app's host registry.
@@ -247,7 +253,12 @@ async def _connect_host(
     assert accepted["type"] == "websocket.accept"
 
     hello = encode_host_frame(
-        HostHelloFrame(version="0.1.0-test", frame_protocol_version=1, name=name)
+        HostHelloFrame(
+            version="0.1.0-test",
+            frame_protocol_version=1,
+            name=name,
+            recover_interrupted_sessions=recover_interrupted_sessions,
+        )
     )
     await comm.send_input({"type": "websocket.receive", "text": hello})
     registry = app.state.host_registry
@@ -589,6 +600,35 @@ async def test_inline_launch_stamps_terminal_view_label_at_creation(
     conv = SqlAlchemyConversationStore(db_uri).get_conversation(body["id"])
     assert conv is not None
     assert conv.labels.get("omnigent.ui") == "terminal"
+
+
+async def test_inline_launch_gives_genie_no_terminal_view_label(
+    client: httpx.AsyncClient,
+    app: FastAPI,
+    db_uri: str,
+) -> None:
+    """A host-launched genie session gets no ``omnigent.ui`` label.
+
+    Its runner hosts no REPL terminal (genie has no TUI yet), so the label would
+    show a Terminal view stuck on "Starting up…".
+    """
+    comm = await _connect_host(app)
+    agent = await create_test_agent(
+        client, executor={"type": "omnigent", "config": {"harness": "genie"}}
+    )
+
+    responder = asyncio.create_task(_serve_one_launch(comm, launch_status="launched"))
+    resp = await client.post(
+        "/v1/sessions",
+        json={"agent_id": agent["id"], "host_id": _HOST_ID, "workspace": _WORKSPACE},
+    )
+    await responder
+
+    assert resp.status_code == 201, resp.text
+    assert "omnigent.ui" not in resp.json()["labels"]
+    conv = SqlAlchemyConversationStore(db_uri).get_conversation(resp.json()["id"])
+    assert conv is not None
+    assert "omnigent.ui" not in conv.labels
 
 
 @pytest.mark.parametrize("harness", ["pi-native", "native-pi", "claude-native", "codex-native"])
@@ -2128,6 +2168,79 @@ async def test_message_relaunch_never_connected_names_phase_and_logs_error(
     )
 
 
+@pytest.mark.parametrize("status", ["dead", "unknown"])
+async def test_message_relaunch_reports_exit_cause_when_status_beats_exit_report(
+    client: httpx.AsyncClient,
+    app: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
+    status: str,
+) -> None:
+    """A runner the host already forgot still reports why it exited.
+
+    The host drops a dead runner before it sends its exit report, so the
+    status verdict can arrive first. The 503 must carry the reported cause,
+    not the generic never-connected message.
+    """
+    from omnigent.runtime import set_runner_client
+    from omnigent.server.routes import sessions as sessions_module
+    from omnigent.server.routes.sessions import routes_events
+
+    monkeypatch.setattr(sessions_module, "_HOST_BOUND_RUNNER_CONNECT_GRACE_S", 0.0)
+    monkeypatch.setattr(routes_events, "_HOST_RELAUNCH_RUNNER_CONNECT_TIMEOUT_S", 0.2)
+    daemon_report = "The server rejected this host's credentials, so the runner could not connect."
+
+    comm = await _connect_host(app)
+    session = await _inline_launch_session(client, comm)
+    session_id = session["id"]
+    await _stop_host_session(client, comm, session_id)
+
+    set_runner_client(None)
+
+    async def _launch_then_verdict_then_report() -> None:
+        launch = await _serve_one_launch(comm, launch_status="launched")
+        deadline = Deadline(30.0)
+        for _ in range(40):
+            output = await comm.receive_output(timeout=deadline.next_wait(30.0))
+            if output["type"] != "websocket.send":
+                continue
+            frame = decode_host_frame(output["text"])
+            if isinstance(frame, HostRunnerStatusFrame):
+                await comm.send_input(
+                    {
+                        "type": "websocket.receive",
+                        "text": encode_host_frame(
+                            HostRunnerStatusResultFrame(request_id=frame.request_id, status=status)
+                        ),
+                    }
+                )
+                break
+        await asyncio.sleep(0.05)
+        report = HostRunnerExitedFrame(
+            runner_id=token_bound_runner_id(launch.binding_token),
+            error=daemon_report,
+        )
+        await comm.send_input({"type": "websocket.receive", "text": encode_host_frame(report)})
+
+    responder = asyncio.create_task(_launch_then_verdict_then_report())
+    try:
+        msg_resp = await client.post(
+            f"/v1/sessions/{session_id}/events",
+            json={
+                "type": "message",
+                "data": {"role": "user", "content": [{"type": "input_text", "text": "hi?"}]},
+            },
+        )
+    finally:
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            _ = await responder
+
+    assert msg_resp.status_code == 503, msg_resp.text
+    error = msg_resp.json()["error"]
+    assert error["code"] == "runner_unavailable"
+    assert daemon_report in error["message"], error["message"]
+    assert "never connected" not in error["message"], error["message"]
+
+
 async def _relaunch_then_report_exit(
     client: httpx.AsyncClient,
     comm: ApplicationCommunicator,
@@ -2577,6 +2690,92 @@ async def test_native_message_relaunch_runner_never_connects_keeps_runner_failed
     assert elapsed < 0.3 + budget(5.0)
     [event] = _runner_client_wait_events(caplog)
     assert (event.attributes["outcome"], event.attributes["attempts"]) == ("never_connected", 0)
+
+
+async def _serve_launches_until_cancelled(
+    comm: ApplicationCommunicator, served: list[HostLaunchRunnerFrame]
+) -> None:
+    """Acknowledge each launch the host is asked for; the runners never connect."""
+    while True:
+        served.append(await _serve_one_launch(comm, launch_status="launched"))
+
+
+async def test_saved_native_input_runner_never_connects_fails_once(
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A queued input whose relaunched runner never connects fails once, with its error.
+
+    The real saved-input dispatch launches; the send route raises instead of persisting a
+    failure turn, so the input fails through its delivery path. Later recovery passes skip it.
+    """
+    from omnigent.entities import MessageData, NewConversationItem
+    from omnigent.server.routes import sessions as sessions_module
+    from omnigent.server.routes.sessions import routes_events
+    from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID
+
+    monkeypatch.setattr(sessions_module, "_HOST_BOUND_RUNNER_CONNECT_GRACE_S", 0.0)
+    monkeypatch.setattr(routes_events, "_HOST_RELAUNCH_RUNNER_CONNECT_TIMEOUT_S", 0.3)
+    queued_text = "Queued while the host was away."
+
+    app = _host_app(
+        db_uri,
+        tmp_path,
+        host_session_recovery=True,
+        project_store=SqlAlchemyProjectStore(db_uri),
+    )
+    comm = await _connect_host(app, recover_interrupted_sessions=True)
+    store = SqlAlchemyConversationStore(db_uri)
+    served: list[HostLaunchRunnerFrame] = []
+    recoverer = app.state.host_session_recoverer
+    responder: asyncio.Task[None] | None = None
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        try:
+            session_id = await _native_host_session(client, app, db_uri, comm)
+            store.append(
+                session_id,
+                [
+                    NewConversationItem(
+                        type="message",
+                        response_id=PENDING_INPUT_RESPONSE_ID,
+                        status="in_progress",
+                        stable_id=uuid4().hex,
+                        data=MessageData(
+                            role="user", content=[{"type": "input_text", "text": queued_text}]
+                        ),
+                    )
+                ],
+            )
+            responder = asyncio.create_task(_serve_launches_until_cancelled(comm, served))
+            connection = app.state.host_registry.get(_HOST_ID)
+            for _ in range(3):
+                await recoverer.recover(connection, [])
+        finally:
+            if responder is not None:
+                responder.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await responder
+            if recoverer is not None and recoverer.startup_inputs is not None:
+                await recoverer.startup_inputs.shutdown()
+            await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+            await comm.wait(timeout=budget(5.0))
+
+    assert len(served) == 1
+    assert [saved.status for saved in store.list_pending_inputs(session_id)] == ["failed"]
+    items = store.list_items(session_id, limit=100).data
+    assert [item.data.message for item in items if item.type == "error"] == [
+        f"The message is saved but could not be delivered. {_RUNNER_NOT_AVAILABLE}"
+    ]
+    delivered = [
+        item
+        for item in items
+        if item.type == "message" and item.data.content[0]["text"] == queued_text
+    ]
+    assert delivered == []
 
 
 async def test_native_message_relaunch_unanswered_launch_is_not_host_offline_while_connected(
@@ -3211,7 +3410,9 @@ async def test_host_session_message_waits_for_bound_runner_before_relaunch(
     )
     resolve_calls = {"n": 0}
 
-    async def _staged_get_runner_client(sid: str, router: object) -> httpx.AsyncClient | None:
+    async def _staged_get_runner_client(
+        sid: str, router: object, **_kwargs: object
+    ) -> httpx.AsyncClient | None:
         """Simulate the pinned runner becoming routable during grace.
 
         :param sid: Session id being routed, e.g. ``"d1f9214d74c38b9f9a9db17ed8352dc4"``.
@@ -3422,7 +3623,9 @@ async def test_relaunch_posts_session_init_before_forwarding_message(
         base_url="http://runner",
     )
 
-    async def _staged_get_runner_client(sid: str, router: object) -> httpx.AsyncClient | None:
+    async def _staged_get_runner_client(
+        sid: str, router: object, **_kwargs: object
+    ) -> httpx.AsyncClient | None:
         """Resolve an already-connected native runner, or drive relaunch.
 
         :param sid: Session id being routed (unused; one session here).
@@ -4901,6 +5104,11 @@ async def test_rider_of_a_refused_relaunch_surfaces_the_refusal(
 
     assert first.status_code in (200, 202), first.text
     assert second.status_code in (200, 202), second.text
+    # Each message was consumed into a turn the refusal failed, and its accepted reply
+    # says so, so a sender that needs the prompt to run doesn't count it as sent.
+    for response in (first, second):
+        assert response.json()["rejected"] is True, response.text
+        assert "omnigent setup" in response.json()["reason"], response.text
     # Reaching here at all is the guard: a rider that loses the refusal falls
     # into the 30s connect wait and the wait_for above fires. What the
     # transcript must show is that every banner carries the actionable
@@ -5546,6 +5754,8 @@ async def test_side_chat_message_source_refusal_persists_error_turn(
     assert response.status_code == 202, (
         f"expected the message to be consumed, got {response.status_code}: {response.text}"
     )
+    assert response.json()["rejected"] is True
+    assert response.json()["reason"] == expected_message
     items = await client.get(f"/v1/sessions/{side_chat_id}/items")
     assert items.status_code == 200, items.text
     data = items.json()["data"]

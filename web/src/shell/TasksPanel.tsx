@@ -27,6 +27,7 @@ import {
 } from "lucide-react";
 import { SessionActionMenuItem } from "@/components/SessionActionMenuItem";
 import { FullscreenIcon } from "@/components/ai-elements/MermaidBlock";
+import { RunWorkflowMenu } from "@/components/composer/RunWorkflowMenu";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -80,6 +81,9 @@ import { cn } from "@/lib/utils";
 import type { TaskAction } from "@/lib/workflow";
 import { PlanRunButton } from "@/shell/PlanRunButton";
 import { useSessionTasksActions } from "@/store/sessionTasksActions";
+
+/** About a second of frames for a requested task's row to appear before giving up. */
+const TASK_TO_SHOW_FRAMES = 60;
 
 const NO_ENTRIES: JournalEntry[] = [];
 
@@ -245,7 +249,7 @@ function stepDetail(item: StepProgress, failedNames: readonly string[] = []): Re
       );
     case "stopped":
       if (!item.status) return item.activeForm;
-      return [stepStatusLabel("started", item.status.created_at, false), text]
+      return [stepStatusLabel("started", item.startedAt ?? item.status.created_at, false), text]
         .filter(Boolean)
         .join(" · ");
     default:
@@ -660,7 +664,7 @@ function statusLine(
       );
     case "stopped":
       return status
-        ? `Stopped · ${stepStatusLabel("started", status.created_at, false).toLowerCase()}`
+        ? `Stopped · ${stepStatusLabel("started", startedAt ?? status.created_at, false).toLowerCase()}`
         : "Stopped";
     case "done":
       return ended ? `Done · ${ended}` : "Done";
@@ -1241,26 +1245,38 @@ export function TasksPanel({
   const scrollRef = useRef<HTMLDivElement>(null);
   const [stuck, setStuck] = useState(false);
   const [flashStep, setFlashStep] = useState<string | null>(null);
-  const jumpToStep = useCallback((stepId: string) => {
+  const jumpToStep = useCallback((stepId: string): boolean => {
     const rows = scrollRef.current?.querySelectorAll<HTMLElement>("[data-step-id]") ?? [];
     const row = [...rows].find((element) => element.dataset.stepId === stepId);
-    if (!row) return;
+    if (!row?.isConnected) return false;
     const reduceMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
     row.scrollIntoView({ block: "center", behavior: reduceMotion ? "auto" : "smooth" });
     setFlashStep(stepId);
+    return true;
   }, []);
   useEffect(() => {
     if (!flashStep) return;
     const timer = window.setTimeout(() => setFlashStep(null), 1400);
     return () => window.clearTimeout(timer);
   }, [flashStep]);
-  // A click on a task's chat marker asks for its row once the tab shows.
+  // A click on a task's chat marker asks for its row once the tab shows. The request stays
+  // until a row on the page shows it: the rail may still be opening, or remount this panel.
   const taskToShow = useSessionTasksActions((state) => state.taskToShow);
   useEffect(() => {
     if (!active || !showPlan || taskToShow?.conversationId !== conversationId) return;
-    useSessionTasksActions.setState({ taskToShow: null });
-    // The rail or drawer may still be opening; its rows mount by the next frame.
-    requestAnimationFrame(() => jumpToStep(taskToShow.stepId));
+    let frame = 0;
+    let attempts = 0;
+    const attempt = () => {
+      if (!jumpToStep(taskToShow.stepId) && ++attempts < TASK_TO_SHOW_FRAMES) {
+        frame = requestAnimationFrame(attempt);
+        return;
+      }
+      useSessionTasksActions.setState((state) =>
+        state.taskToShow === taskToShow ? { taskToShow: null } : state,
+      );
+    };
+    frame = requestAnimationFrame(attempt);
+    return () => cancelAnimationFrame(frame);
   }, [active, showPlan, taskToShow, conversationId, jumpToStep]);
   const [graphOpen, setGraphOpen] = useState(false);
   // The panel stays mounted across sessions, so a switch closes the graph rather than hiding it.
@@ -1354,16 +1370,17 @@ export function TasksPanel({
                 <>
                   {" "}
                   or you{" "}
-                  <button
-                    type="button"
-                    className="cursor-pointer font-medium text-link hover:underline focus-visible:underline focus-visible:outline-none"
-                    onClick={() => {
+                  <RunWorkflowMenu
+                    // A new one for each session, so a pending check opens nothing in the next.
+                    key={conversationId}
+                    className="cursor-pointer font-medium text-link hover:underline focus-visible:underline focus-visible:outline-none data-[state=open]:underline"
+                    onStart={(...choice) => {
                       onStartWorkflow?.();
-                      startWorkflow();
+                      startWorkflow(...choice);
                     }}
                   >
                     run a workflow
-                  </button>
+                  </RunWorkflowMenu>
                 </>
               )}
               .

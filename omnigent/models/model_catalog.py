@@ -1831,6 +1831,7 @@ def fetch_databricks_model_service_entries(
     token: str,
     *,
     transport: httpx.BaseTransport | None = None,
+    include_gemini_native: bool = False,
 ) -> tuple[ModelEntry, ...]:
     """Fetch normalized Unity Catalog model-service metadata.
 
@@ -1841,6 +1842,7 @@ def fetch_databricks_model_service_entries(
     :param workspace_url: Databricks workspace base URL.
     :param token: Workspace bearer token.
     :param transport: Optional httpx transport override for tests.
+    :param include_gemini_native: Include Gemini native wire support and native-only models.
     :returns: LLM model-service entries with normalized wire metadata.
     :raises httpx.HTTPError: On transport or HTTP failures.
     """
@@ -1913,7 +1915,7 @@ def fetch_databricks_model_service_entries(
             continue
         api_types = service.get("supported_api_types")
         normalized_api_types = {
-            api_type.lower()
+            api_type.strip().lower()
             for api_type in (api_types if isinstance(api_types, list) else [])
             if isinstance(api_type, str)
         }
@@ -1928,6 +1930,15 @@ def fetch_databricks_model_service_entries(
             "anthropic" in api_type and "messages" in api_type for api_type in normalized_api_types
         ):
             wire_apis.add(ModelWireAPI.ANTHROPIC_MESSAGES)
+        if (
+            include_gemini_native
+            and name.lower().startswith("system.ai.gemini-")
+            and any(
+                api_type == "gemini" or api_type.startswith("gemini/")
+                for api_type in normalized_api_types
+            )
+        ):
+            wire_apis.add(ModelWireAPI.GEMINI_GENERATE_CONTENT)
         if not wire_apis:
             continue
         models.append(
