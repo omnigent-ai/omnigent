@@ -986,8 +986,10 @@ async def test_newer_pick_survives_reset_after_slow_fallback_launch(
 
 
 @pytest.mark.asyncio
-async def test_pick_with_qualified_namesake_is_kept(codex_launch_harness: _LaunchHarness) -> None:
-    """A same-name model under another namespace keeps the explicit pick, with no reset."""
+async def test_pick_launches_on_its_qualified_namesake(
+    codex_launch_harness: _LaunchHarness,
+) -> None:
+    """Launch on the listed namesake without resetting the saved pick."""
     harness = codex_launch_harness
     pick = "system.ai.gpt-6-1-sol"
     harness.snapshot["model_override"] = pick
@@ -998,4 +1000,107 @@ async def test_pick_with_qualified_namesake_is_kept(codex_launch_harness: _Launc
 
     assert harness.resets == []
     assert harness.notices == []
-    assert harness.builds[0]["model"] == pick
+    assert harness.builds[0]["model"] == "my_catalog.my_schema.gpt-6-1-sol"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "namesake", ["system.ai.gpt-6-1-sol", "other_catalog.other_schema.gpt-6-1-sol"]
+)
+async def test_qualified_pick_launches_on_its_namesake(
+    namesake: str, codex_launch_harness: _LaunchHarness
+) -> None:
+    harness = codex_launch_harness
+    pick = "my_catalog.my_schema.gpt-6-1-sol"
+    harness.snapshot["model_override"] = pick
+    harness.routing["databricks_profile"] = False
+    harness.seed_catalog([{"id": namesake, "isDefault": True}])
+
+    await harness.launch()
+
+    assert harness.resets == []
+    assert harness.notices == []
+    assert harness.builds[0]["model"] == namesake
+
+
+@pytest.mark.asyncio
+async def test_qualified_namesake_rebuilds_model_config_overrides(
+    codex_launch_harness: _LaunchHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    harness = codex_launch_harness
+    pick = "system.ai.gpt-6-1-sol"
+    namesake = "my_catalog.my_schema.gpt-6-1-sol"
+    harness.snapshot["model_override"] = pick
+
+    def resolve_launch(
+        *,
+        model: str | None,
+        spec: AgentSpec | None = None,
+        terminal_launch_args: Sequence[str] = (),
+    ) -> codex_app.NativeCodexLaunch:
+        del spec, terminal_launch_args
+        model = model or _PROVIDER_DEFAULT
+        return codex_app.NativeCodexLaunch(
+            config_overrides=[
+                'model_provider="configured-provider"',
+                f"model={json.dumps(model)}",
+            ],
+            model=model,
+            profile=None,
+        )
+
+    monkeypatch.setattr(codex_app, "resolve_native_codex_launch", resolve_launch)
+    harness.seed_catalog([{"id": namesake}])
+
+    await harness.launch()
+
+    assert harness.builds[0]["model"] == namesake
+    assert f'model="{namesake}"' in harness.builds[0]["extra_config_overrides"]
+    assert all(pick not in override for override in harness.builds[0]["extra_config_overrides"])
+    assert harness.resets == []
+    assert harness.notices == []
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_qualified_namesakes_fall_back(
+    codex_launch_harness: _LaunchHarness,
+) -> None:
+    harness = codex_launch_harness
+    pick = "system.ai.gpt-6-1-sol"
+    harness.snapshot["model_override"] = pick
+    harness.seed_catalog(
+        [
+            {"id": _PROVIDER_DEFAULT, "isDefault": True},
+            {"id": "my_catalog.my_schema.gpt-6-1-sol"},
+            {"id": "other_catalog.other_schema.gpt-6-1-sol"},
+        ]
+    )
+
+    await harness.launch()
+
+    assert harness.builds[0]["model"] == _PROVIDER_DEFAULT
+    assert harness.resets == [{"expected_model_override": pick}]
+    assert harness.notices == [_unavailable_notice(pick, _PROVIDER_DEFAULT)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refresh", ["namesake", "error"])
+async def test_stale_qualified_namesake_waits_for_fresh_catalog(
+    refresh: str, codex_launch_harness: _LaunchHarness
+) -> None:
+    harness = codex_launch_harness
+    pick = "system.ai.gpt-6-1-sol"
+    namesake = "my_catalog.my_schema.gpt-6-1-sol"
+    harness.snapshot["model_override"] = pick
+    harness.seed_catalog([{"id": namesake}], stale=True)
+    if refresh == "error":
+        harness.probe.side_effect = RuntimeError("catalog temporarily unavailable")
+    else:
+        harness.probe.return_value = [{"id": namesake}]
+
+    await harness.launch()
+
+    harness.probe.assert_awaited_once()
+    assert harness.resets == []
+    assert harness.notices == []
+    assert harness.builds[0]["model"] == (namesake if refresh == "namesake" else pick)

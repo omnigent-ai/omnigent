@@ -12,7 +12,7 @@ from omnigent.models.codex_model_vocabulary import (
     codex_reachable_model_slug,
     codex_spawn_model,
     comparable_model_id,
-    has_qualified_codex_namesake,
+    qualified_codex_namesake,
 )
 from omnigent.util.reasoning_effort import clamp_effort_for_model
 
@@ -165,8 +165,48 @@ def test_catalog_prefixes_match_the_routing_defaults() -> None:
 
 def test_qualified_namesake_is_not_a_routing_alias() -> None:
     pick = "system.ai.gpt-6-1-sol"
-    rows = [{"id": "custom", "model": "my_catalog.my_schema.gpt-6-1-sol"}]
-    assert has_qualified_codex_namesake(pick, rows)
-    assert not has_qualified_codex_namesake("system.ai.gpt-6-2-sol", rows)
-    assert not has_qualified_codex_namesake("other.schema.gpt-6-1-sol", rows)
+    slug = "my_catalog.my_schema.gpt-6-1-sol"
+    rows = [{"id": slug, "model": slug}]
+    assert qualified_codex_namesake(pick, rows) == slug
+    assert qualified_codex_namesake("system.ai.gpt-6-2-sol", rows) is None
+    assert (
+        qualified_codex_namesake(pick, [*rows, {"id": "other_catalog.other_schema.gpt-6-1-sol"}])
+        is None
+    )
     assert codex_reachable_model_slug(pick, rows) is None
+
+
+def test_qualified_namesake_maps_between_namespaces_in_both_directions() -> None:
+    pick = "my_catalog.my_schema.gpt-6-1-sol"
+    system_rows = [{"id": "system.ai.gpt-6-1-sol"}]
+    other_rows = [{"id": "other_catalog.other_schema.gpt-6-1-sol"}]
+    assert qualified_codex_namesake(pick, system_rows) == system_rows[0]["id"]
+    assert qualified_codex_namesake(pick, other_rows) == other_rows[0]["id"]
+    assert qualified_codex_namesake(pick, [*system_rows, *other_rows]) is None
+    assert qualified_codex_namesake(pick, [{"id": "system.ai.gpt-6-2-sol"}]) is None
+    assert qualified_codex_namesake(pick, [*system_rows, {"id": pick}]) is None
+    assert codex_reachable_model_slug(pick, system_rows) is None
+    assert codex_reachable_model_slug(pick, other_rows) is None
+
+
+@pytest.mark.parametrize(
+    "pick", ["", "gpt-6-1-sol", "databricks-gpt-6-1-sol", "a..gpt-6-1-sol", "a. .gpt-6-1-sol"]
+)
+def test_qualified_namesake_rejects_nonqualified_picks(pick: str) -> None:
+    assert qualified_codex_namesake(pick, [{"id": "system.ai.gpt-6-1-sol"}]) is None
+
+
+def test_qualified_namesake_returns_row_id_for_a_matching_model_field() -> None:
+    pick = "system.ai.gpt-6-1-sol"
+    rows = [{"id": " custom ", "model": "my_catalog.my_schema.gpt-6-1-sol"}]
+    assert qualified_codex_namesake(pick, rows) == "custom"
+    assert codex_reachable_model_slug(pick, rows) is None
+    assert qualified_codex_namesake(pick, [{"model": rows[0]["model"]}]) is None
+    assert qualified_codex_namesake(pick, [{"id": "my_catalog..gpt-6-1-sol"}]) is None
+    assert qualified_codex_namesake(pick, [{"id": ".my_schema.gpt-6-1-sol"}]) is None
+    assert (
+        qualified_codex_namesake(
+            pick, [*rows, {"model": "other_catalog.other_schema.gpt-6-1-sol"}]
+        )
+        is None
+    )

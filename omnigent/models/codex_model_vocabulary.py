@@ -158,18 +158,32 @@ def clamp_spawn_effort(effort: str | None, model: str | None) -> str | None:
     return EXTENDED_MODEL_DEFAULT_EFFORT.get(bare, effort)
 
 
-def has_qualified_codex_namesake(model: str, options: Iterable[Mapping[str, object]]) -> bool:
-    """A same-name service elsewhere makes a system pick ambiguous, not interchangeable."""
-    if not model.startswith(_MODEL_ROUTE_PREFIX):
-        return False
-    leaf = model.removeprefix(_MODEL_ROUTE_PREFIX)
+def qualified_codex_namesake(model: str, options: Iterable[Mapping[str, object]]) -> str | None:
+    """Return the launch slug of a unique alternate qualified spelling."""
+    pick_parts = model.split(".")
+    if len(pick_parts) != 3 or not all(part.strip() for part in pick_parts):
+        return None
+    match: Mapping[str, object] | None = None
     for option in options:
-        for value in (option.get("id"), option.get("model")):
+        if not isinstance(option, Mapping):
+            continue
+        values = (option.get("id"), option.get("model"))
+        if model in values:
+            return None
+        for value in values:
             if isinstance(value, str):
                 parts = value.split(".")
-                if len(parts) == 3 and all(parts) and parts[2] == leaf:
-                    return True
-    return False
+                if (
+                    len(parts) == 3
+                    and all(part.strip() for part in parts)
+                    and parts[2] == pick_parts[2]
+                ):
+                    if match is not None:
+                        return None
+                    match = option
+                    break
+    slug = match.get("id") if match is not None else None
+    return slug.strip() if isinstance(slug, str) and slug.strip() else None
 
 
 def codex_reachable_model_slug(
