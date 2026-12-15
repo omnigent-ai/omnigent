@@ -4,14 +4,16 @@
 import {
   Fragment,
   type ReactNode,
+  type RefCallback,
   type RefObject,
-  useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
 
 import { useTerminalSurfaceColors } from "@/components/theme/useTerminalIsDark";
+import { composeRefs } from "@/lib/composeRefs";
 import { APP_PANE_HOST, CHAT_PANE_BODY, TERMINAL_SURFACE } from "@/lib/paneSurfaces";
 import { terminalSurfaceStyle } from "@/lib/terminalPalette";
 import {
@@ -88,7 +90,7 @@ export interface SplitPanesLayoutProps {
    * The pane whose body is a slot over its terminal: the chat pane's, where the web chat renders
    * while the session shows Chat beside other panes. Its terminal stays attached beneath.
    */
-  bodySlot?: { paneKey: string; ref: (element: HTMLElement | null) => void };
+  bodySlot?: { paneKey: string; ref: RefCallback<HTMLElement> };
   /**
    * Moves a pane dropped beside another, dragged by its strip row. Without it (or a row), panes
    * can't be dragged.
@@ -546,7 +548,7 @@ function ChatPaneBodyHost({
   top,
   onChatClick,
 }: {
-  hostRef: (element: HTMLElement | null) => void;
+  hostRef: RefCallback<HTMLElement>;
   /** Below the pane's row: its height in pixels, or the window-top row's CSS height. */
   top: number | string;
   onChatClick: (event: MouseEvent) => void;
@@ -560,13 +562,7 @@ function ChatPaneBodyHost({
     host.addEventListener("click", onClick);
     return () => host.removeEventListener("click", onClick);
   }, [host]);
-  const setHostRef = useCallback(
-    (element: HTMLElement | null) => {
-      hostRef(element);
-      setHost(element);
-    },
-    [hostRef],
-  );
+  const setHostRef = useMemo(() => composeRefs(hostRef, setHost), [hostRef]);
   return (
     <div
       ref={setHostRef}

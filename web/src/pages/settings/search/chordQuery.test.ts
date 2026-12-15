@@ -356,6 +356,7 @@ const SHOWN: SettingsAvailability = {
   floatingPanes: true,
   proactiveAgent: true,
   pullRequestsV2: true,
+  githubReadBudget: true,
 };
 
 describe("chord results in Settings search", () => {

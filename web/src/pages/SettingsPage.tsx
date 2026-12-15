@@ -118,6 +118,7 @@ import {
   OPEN_IN_DESKTOP_APP_ENTRY,
   OPEN_LINKS_IN_APP_ENTRY,
   PULL_REQUEST_OPEN_DESTINATION_ENTRY,
+  PULL_REQUEST_REFRESH_ENTRY,
   DEFAULT_BROWSER_ENTRY,
   OPEN_SUBAGENTS_IN_PANEL_ENTRY,
   PROACTIVE_AGENT_ENTRY,
@@ -438,6 +439,12 @@ import {
   type DefaultBrowser,
 } from "@/lib/linkOpenPreferences";
 import { usePullRequestOpenDestinationState } from "@/lib/pullRequestOpenDestination";
+import {
+  isPullRequestRefreshChoice,
+  PULL_REQUEST_REFRESH_CHOICES,
+  PULL_REQUEST_REFRESH_LABELS,
+  pullRequestRefreshPreference,
+} from "@/lib/pullRequestRefreshPreference";
 import { PROACTIVE_AGENT_DISPLAY_NAME } from "@/lib/proactiveInbox";
 import { cn } from "@/lib/utils";
 import {
@@ -2160,6 +2167,44 @@ function OpenLinksInAppControl() {
   );
 }
 
+/** How often the open pull request refreshes on this device, with the read budget on. */
+function PullRequestRefreshControl() {
+  const choice = pullRequestRefreshPreference.use();
+  return (
+    <SettingsItem
+      entry={PULL_REQUEST_REFRESH_ENTRY}
+      className="flex items-center justify-between gap-4"
+    >
+      <SettingsEntryLabel entry={PULL_REQUEST_REFRESH_ENTRY} className="flex-1" />
+      <SettingsOwner entry={PULL_REQUEST_REFRESH_ENTRY}>
+        <Select
+          value={choice}
+          onValueChange={(next) => {
+            if (isPullRequestRefreshChoice(next)) pullRequestRefreshPreference.write(next);
+          }}
+          componentId="settings.general.pull_request_refresh"
+          valueHasNoPii
+        >
+          <SelectTrigger
+            {...settingsControlProps(PULL_REQUEST_REFRESH_ENTRY)}
+            data-testid="pull-request-refresh-select"
+            className="w-full sm:w-56"
+          >
+            <SelectValue>{PULL_REQUEST_REFRESH_LABELS[choice]}</SelectValue>
+          </SelectTrigger>
+          <SelectContent {...settingsOverlayProps(PULL_REQUEST_REFRESH_ENTRY)}>
+            {PULL_REQUEST_REFRESH_CHOICES.map((value) => (
+              <SelectItem key={value} value={value} data-testid={`pull-request-refresh-${value}`}>
+                {PULL_REQUEST_REFRESH_LABELS[value]}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </SettingsOwner>
+    </SettingsItem>
+  );
+}
+
 /** Where a click on a chat's pull request link opens it; the same setting as ⌘K's row. */
 function PullRequestOpenDestinationControl() {
   const setting = pullRequestOpenDestinationSetting(usePullRequestOpenDestinationState());
@@ -2466,6 +2511,7 @@ function GeneralSection() {
   const globalShortcut = supportsGlobalShortcut();
   const widenWindowForRightSidebar = supportsWidenWindowForRightSidebar();
   const pullRequestsV2 = usePullRequestsV2();
+  const githubReadBudget = isFeatureEnabled(info, "github_read_budget");
   return (
     <Section title="General" description="Configure general Omnigent behavior.">
       <div className="flex flex-col gap-6">
@@ -2506,6 +2552,11 @@ function GeneralSection() {
               supportsBrowser() && <OpenLinksInAppControl />
             )}
             {pullRequestsV2 && <PullRequestOpenDestinationControl />}
+          </SettingsGroup>
+        )}
+        {githubReadBudget && (
+          <SettingsGroup title="Pull requests" testId="settings-group-pull-requests">
+            <PullRequestRefreshControl />
           </SettingsGroup>
         )}
         {chromeBrowserOffered && <ChromeBrowserSettingsGroup />}

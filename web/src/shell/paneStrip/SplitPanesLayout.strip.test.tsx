@@ -10,7 +10,7 @@ import {
   waitFor,
   within as inside,
 } from "@testing-library/react";
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, version, type RefCallback } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -57,6 +57,7 @@ function setup({
   withStrip = true,
   paneOf = null as PaneStripSource["paneOf"] | null,
   bodyPaneKey = null as string | null,
+  bodyRef = undefined as RefCallback<HTMLElement> | undefined,
   cards = false,
 } = {}) {
   const commands = new Map<string, PaneStripCommands>();
@@ -99,7 +100,9 @@ function setup({
         refocusPane={refocusPane}
         onFocusPane={onFocusPane}
         strip={withStrip ? strip : undefined}
-        bodySlot={bodyPaneKey === null ? undefined : { paneKey: bodyPaneKey, ref: () => {} }}
+        bodySlot={
+          bodyPaneKey === null ? undefined : { paneKey: bodyPaneKey, ref: bodyRef ?? (() => {}) }
+        }
         cards={cards}
       />
     </TooltipProvider>
@@ -112,6 +115,7 @@ function setup({
     refocusPane,
     onFocusPane,
     rerender: (next: Next) => rendered.rerender(view(next)),
+    unmount: rendered.unmount,
   };
 }
 
@@ -164,6 +168,26 @@ afterEach(() => {
 });
 
 describe("SplitPanesLayout: every pane's strip row", () => {
+  it("detaches a forwarded body-slot cleanup ref", () => {
+    const seen: (HTMLElement | null)[] = [];
+    const onDetach = vi.fn();
+    const { unmount } = setup({
+      bodyPaneKey: "a",
+      bodyRef: (element) => {
+        seen.push(element);
+        return element ? onDetach : undefined;
+      },
+    });
+    const host = document.querySelector("[data-chat-pane-body-host]");
+    expect(host).not.toBeNull();
+    expect(seen).toEqual([host]);
+    unmount();
+    // React 18 calls the ref with null; React 19 calls its cleanup.
+    const onReact18 = version.startsWith("18.");
+    expect(seen).toEqual(onReact18 ? [host, null] : [host]);
+    expect(onDetach).toHaveBeenCalledTimes(onReact18 ? 0 : 1);
+  });
+
   it("names every pane always, and shows actions on the active and the hovered pane only", () => {
     setup();
     expect(row("a").textContent).toContain("shell a");
