@@ -1621,10 +1621,192 @@ def default_os_env_spec_for_type(env_type: str) -> OSEnvSpec:
     return OSEnvSpec(type="caller_process")
 
 
-def _copy_tree(src: Path, dst: Path) -> None:
-    """Copy a directory tree preserving symlinks."""
+# Descriptor-relative copies require dir_fd and fd support.
+_NOFOLLOW_COPY_SUPPORTED = (
+    all(fn in os.supports_dir_fd for fn in (os.open, os.stat, os.readlink, os.mkdir, os.symlink))
+    and os.listdir in os.supports_fd
+    and os.chmod in os.supports_fd
+    and os.utime in os.supports_fd
+    and hasattr(os, "O_NOFOLLOW")
+    and hasattr(os, "O_DIRECTORY")
+)
+_COPY_DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
+_COPY_READ_FLAGS = (
+    os.O_RDONLY
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_NONBLOCK", 0)
+    | getattr(os, "O_CLOEXEC", 0)
+)
+_COPY_WRITE_FLAGS = (
+    os.O_WRONLY
+    | os.O_CREAT
+    | os.O_EXCL
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_CLOEXEC", 0)
+)
+_COPY_BUFFER_BYTES = 1024 * 1024
+# Linux sendfile copies between two regular files in the kernel, as copytree does. Not used
+# elsewhere: macOS sendfile needs a socket.
+_SENDFILE_COPY = sys.platform.startswith("linux") and hasattr(os, "sendfile")
+_SENDFILE_CHUNK_BYTES = 64 * 1024 * 1024
 
-    shutil.copytree(str(src), str(dst), symlinks=True)
+
+def _copy_tree(src: Path, dst: Path) -> None:
+    """Copy a directory tree, copying symlinks as links and never following one.
+
+    Contents, permission bits and times are copied; extended attributes and
+    file flags are not. Special files are refused.
+
+    :param src: Existing source directory, already resolved.
+    :param dst: Destination directory; must not exist.
+    :raises shutil.Error: When an entry is special or changes during the copy.
+    :raises OSError: When the source cannot be read or *dst* cannot be created.
+    """
+    if not _NOFOLLOW_COPY_SUPPORTED:
+        shutil.copytree(str(src), str(dst), symlinks=True)
+        return
+    src_fd = os.open(src, _COPY_DIR_FLAGS | os.O_NOFOLLOW)
+    try:
+        src_stat = os.fstat(src_fd)
+        os.mkdir(dst, 0o700)
+        dst_fd = os.open(dst, _COPY_DIR_FLAGS | os.O_NOFOLLOW)
+        try:
+            _copy_dir_contents(src_fd, dst_fd, src, dst)
+            _copy_fd_metadata(src_stat, dst_fd)
+        finally:
+            os.close(dst_fd)
+    finally:
+        os.close(src_fd)
+
+
+def _copy_dir_contents(src_fd: int, dst_fd: int, src_path: Path, dst_path: Path) -> None:
+    """Copy every entry of the directory *src_fd* into the empty directory *dst_fd*.
+
+    :param src_fd: Descriptor of the source directory.
+    :param dst_fd: Descriptor of the destination directory.
+    :param src_path: Path of *src_fd*, for error messages only.
+    :param dst_path: Path of *dst_fd*, for error messages only.
+    :raises shutil.Error: When an entry cannot be copied, naming its source and destination.
+    """
+    try:
+        names = sorted(os.listdir(src_fd))
+    except OSError as exc:
+        raise shutil.Error([(str(src_path), str(dst_path), str(exc))]) from exc
+    for name in names:
+        try:
+            _copy_dir_entry(name, src_fd, dst_fd, src_path, dst_path)
+        except shutil.Error:
+            raise
+        except OSError as exc:
+            # The descriptor calls only know the entry name; say where it was.
+            raise shutil.Error([(str(src_path / name), str(dst_path / name), str(exc))]) from exc
+
+
+def _copy_dir_entry(name: str, src_fd: int, dst_fd: int, src_path: Path, dst_path: Path) -> None:
+    """Copy the entry *name* of the directory *src_fd* into the directory *dst_fd*."""
+    entry_stat = os.stat(name, dir_fd=src_fd, follow_symlinks=False)
+    mode = entry_stat.st_mode
+    if stat.S_ISLNK(mode):
+        os.symlink(os.readlink(name, dir_fd=src_fd), name, dir_fd=dst_fd)
+        if os.utime in os.supports_follow_symlinks:
+            os.utime(
+                name,
+                ns=(entry_stat.st_atime_ns, entry_stat.st_mtime_ns),
+                dir_fd=dst_fd,
+                follow_symlinks=False,
+            )
+    elif stat.S_ISDIR(mode):
+        child_src = _open_copy_entry(name, src_fd, entry_stat, src_path, _COPY_DIR_FLAGS)
+        try:
+            os.mkdir(name, 0o700, dir_fd=dst_fd)
+            child_dst = os.open(name, _COPY_DIR_FLAGS | os.O_NOFOLLOW, dir_fd=dst_fd)
+            try:
+                _copy_dir_contents(child_src, child_dst, src_path / name, dst_path / name)
+                _copy_fd_metadata(entry_stat, child_dst)
+            finally:
+                os.close(child_dst)
+        finally:
+            os.close(child_src)
+    elif stat.S_ISREG(mode):
+        child_src = _open_copy_entry(name, src_fd, entry_stat, src_path, 0)
+        try:
+            out_fd = os.open(name, _COPY_WRITE_FLAGS, 0o600, dir_fd=dst_fd)
+            try:
+                _copy_file_contents(child_src, out_fd, entry_stat.st_size)
+                _copy_fd_metadata(entry_stat, out_fd)
+            finally:
+                os.close(out_fd)
+        finally:
+            os.close(child_src)
+    else:
+        raise shutil.Error(
+            [(str(src_path / name), name, "special files cannot be copied into a fork")]
+        )
+
+
+def _copy_file_contents(in_fd: int, out_fd: int, size_hint: int) -> None:
+    """Copy all of *in_fd* to *out_fd*, both regular files opened by the caller.
+
+    Uses Linux ``sendfile`` when it works for the pair, else a read/write loop over one buffer.
+    """
+    if _SENDFILE_COPY:
+        copied = 0
+        try:
+            while True:
+                sent = os.sendfile(out_fd, in_fd, None, _SENDFILE_CHUNK_BYTES)
+                if sent == 0:
+                    return
+                copied += sent
+        except OSError as exc:
+            # As shutil does: fall back only before any byte moved, and never on a full disk.
+            if copied or exc.errno == errno.ENOSPC:
+                raise
+    buffer = bytearray(max(1, min(size_hint, _COPY_BUFFER_BYTES)))
+    view = memoryview(buffer)
+    while True:
+        count = os.readv(in_fd, [buffer])
+        if count == 0:
+            return
+        pending = view[:count]
+        while pending:
+            pending = pending[os.write(out_fd, pending) :]
+
+
+def _open_copy_entry(
+    name: str, parent_fd: int, entry_stat: os.stat_result, src_path: Path, extra_flags: int
+) -> int:
+    """Open *name* without following it and check it is still the ``lstat``-ed entry.
+
+    :param name: Entry name relative to *parent_fd*.
+    :param parent_fd: Descriptor of the entry's parent directory.
+    :param entry_stat: The entry's ``lstat`` result.
+    :param src_path: Path of *parent_fd*, for error messages only.
+    :param extra_flags: Flags added to the read-only no-follow open.
+    :returns: An open descriptor the caller must close.
+    :raises shutil.Error: When the entry was replaced since its ``lstat``.
+    """
+    changed = shutil.Error([(str(src_path / name), name, "entry changed while being copied")])
+    try:
+        fd = os.open(name, _COPY_READ_FLAGS | extra_flags, dir_fd=parent_fd)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR, errno.ENOENT, errno.ENXIO):
+            raise changed from exc
+        raise
+    opened = os.fstat(fd)
+    if (opened.st_dev, opened.st_ino, stat.S_IFMT(opened.st_mode)) != (
+        entry_stat.st_dev,
+        entry_stat.st_ino,
+        stat.S_IFMT(entry_stat.st_mode),
+    ):
+        os.close(fd)
+        raise changed
+    return fd
+
+
+def _copy_fd_metadata(source_stat: os.stat_result, fd: int) -> None:
+    """Apply *source_stat*'s permission bits and times to the open descriptor *fd*."""
+    os.chmod(fd, stat.S_IMODE(source_stat.st_mode))
+    os.utime(fd, ns=(source_stat.st_atime_ns, source_stat.st_mtime_ns))
 
 
 def _handle_helper_request(
