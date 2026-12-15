@@ -11,9 +11,7 @@ former owner has finished or stopped before a new owner trusts its cache.
 The check runs before the commit (the replace or link), not inside the storage call. A call already
 past that check is not fenced across processes: the guarantee is time-bounded, not a fence.
 
-Together with the owner cache's max age (a cached entry is refilled from the store once it is older
-than that), this bounds staleness: a write from another process, or a former owner's write that
-paused past the grace, is seen by the owner within the max age, not indefinitely.
+A write that gets past the fence anyway is seen within the owner cache's max age.
 """
 
 from __future__ import annotations
