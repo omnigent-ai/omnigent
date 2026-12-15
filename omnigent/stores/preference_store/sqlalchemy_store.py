@@ -22,9 +22,11 @@ from omnigent.db.account_authority import require_active_account
 from omnigent.db.compression import decode
 from omnigent.db.db_models import SqlPreference, current_workspace_id
 from omnigent.db.utils import (
+    SchemaPolicy,
     get_or_create_engine,
     make_named_managed_session_maker,
     run_write_transaction,
+    schema_options,
 )
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.preference_sync import (
@@ -105,9 +107,11 @@ def _decode(raw: bytes | str | memoryview, model: type[_Model]) -> _Model:
 
 
 class SqlAlchemyPreferenceStore:
-    def __init__(self, storage_location: str, *, authority_id: str) -> None:
+    def __init__(
+        self, storage_location: str, *, schema_policy: SchemaPolicy = "create", authority_id: str
+    ) -> None:
         self._authority = _Metadata(authority_id=authority_id).authority_id
-        self._engine = get_or_create_engine(storage_location)
+        self._engine = get_or_create_engine(storage_location, **schema_options(schema_policy))
         self._session = make_named_managed_session_maker(
             self._engine, query_name_prefix="omnigent.preference_store"
         )
@@ -267,12 +271,25 @@ class SqlAlchemyPreferenceStore:
                 raise OmnigentError(
                     "Preference version is ahead of the server", code=ErrorCode.CONFLICT
                 )
-            for conflict_id in operation.resolves:
-                conflict = read_record(_CONFLICT + conflict_id.hex, PreferenceMutation)
-                if conflict is None or conflict.key != operation.key:
-                    raise OmnigentError(
-                        "Conflict no longer exists for this key", code=ErrorCode.CONFLICT
+            if operation.resolves:
+                conflict_keys = [_CONFLICT + conflict_id.hex for conflict_id in operation.resolves]
+                # The namespace lock serializes writers; each key is a bounded PK lookup.
+                conflicts = dict(
+                    session.execute(
+                        select(SqlPreference.key, type_coerce(SqlPreference.value, LargeBinary))
+                        .where(*scope, SqlPreference.key.in_(conflict_keys))
+                        .with_for_update()
                     )
+                    .tuples()
+                    .all()
+                )
+                for conflict_key in conflict_keys:
+                    raw = conflicts.get(conflict_key)
+                    conflict = None if raw is None else _decode(raw, PreferenceMutation)
+                    if conflict is None or conflict.key != operation.key:
+                        raise OmnigentError(
+                            "Conflict no longer exists for this key", code=ErrorCode.CONFLICT
+                        )
             stale = operation.expected_version != current.version
             if stale and (operation.value != current.value or operation.resolves):
                 if metadata.conflicts >= MAX_CONFLICTS:

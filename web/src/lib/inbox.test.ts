@@ -1,12 +1,16 @@
 import { describe, expect, it } from "vitest";
+import { MUTED_LABEL_KEY } from "./sessionMute";
 import type { Comment } from "@/hooks/useComments";
 import type { Conversation } from "@/hooks/useConversations";
 import {
   collectCommentInboxItems,
   collectInboxItems,
+  collectInterruptedRunItems,
   collectUnreadInboxItems,
   groupInboxEntries,
   inboxTimeGroup,
+  interruptedRunKey,
+  RUN_INTERRUPTED_AT_LABEL_KEY,
   sumPendingApprovals,
 } from "./inbox";
 
@@ -63,6 +67,16 @@ describe("collectInboxItems", () => {
     // Content must survive the parse, not just the structure.
     expect(items[0].elicitation.message).toBe("approve elicit_1?");
     expect(items[0].elicitation.policyName).toBe("ask_everything");
+  });
+
+  it("keeps a muted session's approval under Awaiting response", () => {
+    const row = makeRow({ id: "conv_muted", labels: { [MUTED_LABEL_KEY]: "1" } });
+    const items = collectInboxItems([
+      { row, pendingElicitations: [makeRawElicitation("elicit_muted")] },
+    ]);
+
+    // Muting only hides unread output; a prompt still needs an answer.
+    expect(items.map((item) => item.elicitation.message)).toEqual(["approve elicit_muted?"]);
   });
 
   it("routes mirrored child prompts to the child via target_session_id", () => {
@@ -290,10 +304,18 @@ describe("collectUnreadInboxItems", () => {
     ]);
   });
 
-  it("skips archived rows and rows already listed as approvals", () => {
+  it("skips muted and archived rows and rows already listed as approvals", () => {
     // A session with a pending prompt shows as its approval card; listing it
     // again as unread would put one session in the inbox twice.
     const rows = [
+      ...(["idle", "failed"] as const).map((status) =>
+        makeRow({
+          id: `muted_${status}`,
+          status,
+          updated_at: 2_000,
+          labels: { [MUTED_LABEL_KEY]: "1" },
+        }),
+      ),
       makeRow({ id: "archived", status: "idle", updated_at: 2_000, archived: true }),
       makeRow({ id: "awaiting", status: "idle", updated_at: 2_000, pending_elicitations_count: 1 }),
       makeRow({ id: "unread", status: "idle", updated_at: 2_000 }),
@@ -305,6 +327,58 @@ describe("collectUnreadInboxItems", () => {
   it("defers to the predicate, so running sessions stay out", () => {
     const rows = [makeRow({ id: "running", status: "running", updated_at: 2_000 })];
     expect(collectUnreadInboxItems(rows, unseenAfter(1_000))).toEqual([]);
+  });
+
+  it("skips sessions listed elsewhere, such as interrupted runs", () => {
+    const rows = [
+      makeRow({ id: "interrupted", status: "idle", updated_at: 2_000 }),
+      makeRow({ id: "unread", status: "idle", updated_at: 2_000 }),
+    ];
+    const items = collectUnreadInboxItems(rows, unseenAfter(1_000), new Set(["interrupted"]));
+    expect(items.map((i) => i.row.id)).toEqual(["unread"]);
+  });
+});
+
+describe("collectInterruptedRunItems", () => {
+  const interrupted = (id: string, at: string, overrides: Partial<Conversation> = {}) =>
+    makeRow({ id, status: "idle", labels: { [RUN_INTERRUPTED_AT_LABEL_KEY]: at }, ...overrides });
+
+  it("lists top-level sessions whose run was interrupted, newest first", () => {
+    const items = collectInterruptedRunItems(
+      [interrupted("older", "2000"), interrupted("newer", "3000"), makeRow({ id: "plain" })],
+      new Set(),
+    );
+    expect(items.map((item) => [item.row.id, item.interruptedAt])).toEqual([
+      ["newer", 3_000],
+      ["older", 2_000],
+    ]);
+  });
+
+  it("skips cleared, malformed, running, archived, muted, sub-agent and awaiting sessions", () => {
+    const rows = [
+      interrupted("cleared", ""),
+      interrupted("malformed", "soon"),
+      interrupted("running", "2000", { status: "running" }),
+      interrupted("archived", "2000", { archived: true }),
+      interrupted("child", "2000", { parent_session_id: "parent" }),
+      interrupted("awaiting", "2000", { pending_elicitations_count: 1 }),
+      makeRow({
+        id: "muted",
+        labels: { [RUN_INTERRUPTED_AT_LABEL_KEY]: "2000", [MUTED_LABEL_KEY]: "1" },
+      }),
+    ];
+    expect(collectInterruptedRunItems(rows, new Set())).toEqual([]);
+  });
+
+  it("hides a dismissed interruption but not a later one of the same session", () => {
+    const first = interrupted("session", "2000");
+    const [item] = collectInterruptedRunItems([first], new Set());
+    const dismissed = new Set([interruptedRunKey(item!)]);
+    expect(collectInterruptedRunItems([first], dismissed)).toEqual([]);
+    const later = interrupted("session", "4000");
+    expect(collectInterruptedRunItems([later], dismissed).map((i) => i.interruptedAt)).toEqual([
+      4_000,
+    ]);
   });
 });
 

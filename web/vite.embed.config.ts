@@ -29,6 +29,7 @@ import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import postcss from "postcss";
 import { defineConfig, transformWithOxc, type Plugin } from "vite";
+import { workerBuildOptions } from "./vite.workerExports";
 
 const SCOPE = ".omnigent-app";
 
@@ -51,6 +52,16 @@ function splitTopLevel(selectorList: string): string[] {
   return parts;
 }
 
+// The app's own `::highlight()` names (see index.css). Scoped, each element would walk its ancestors to match them.
+const APP_HIGHLIGHTS = new Set([
+  "::highlight(md-preview-search)",
+  "::highlight(md-preview-search-current)",
+  "::highlight(diff-review-find-current)",
+  "::highlight(md-preview-comment)",
+  "::highlight(md-preview-comment-active)",
+  "::highlight(md-preview-comment-pending)",
+]);
+
 function prefixSelector(selector: string): string {
   // Tailwind's dark variants must not inherit a dark ancestor from the host.
   const s = selector.trim().replaceAll(":is(.dark *)", `:is(${SCOPE} .dark *)`);
@@ -60,6 +71,7 @@ function prefixSelector(selector: string): string {
   if (rootMatch) {
     return `${SCOPE}${rootMatch[1]}`;
   }
+  if (APP_HIGHLIGHTS.has(s)) return s;
   return `${SCOPE} ${s}`;
 }
 
@@ -207,18 +219,55 @@ function resolveExternalCjsRequire(externals: readonly string[]): Plugin {
   };
 }
 
-// The host's process shim can make rspack miscompile Monaco's guarded Node
-// detection. Resolve the browser-only embed's process reference before rebundling.
-export function forceMonacoBrowserPlatform(): Plugin {
+// Each module below detects Node by reading `process`. A host's process shim can make
+// that detection fire, so rewrite `process` to `undefined` there and the browser branch runs.
+// Every other `process` read in these modules is typeof-guarded, so the rewrite is safe.
+const BROWSER_PLATFORM_MODULES = [
+  { packageDir: "/monaco-editor/", suffix: "/monaco-editor/esm/vs/base/common/platform.js" },
+  // xterm's core and its WebGL addon each inline their own copy of the Node check.
+  { packageDir: "/@xterm/xterm/", suffix: "/@xterm/xterm/lib/xterm.mjs" },
+  { packageDir: "/@xterm/addon-webgl/", suffix: "/@xterm/addon-webgl/lib/addon-webgl.mjs" },
+];
+
+export function forceBrowserPlatform(): Plugin {
+  const bundledPackages = new Set<string>();
+  const rewrittenModules = new Set<string>();
   return {
-    name: "force-monaco-browser-platform",
+    name: "force-browser-platform",
     enforce: "pre",
+    buildStart() {
+      bundledPackages.clear();
+      rewrittenModules.clear();
+    },
     transform(code, id) {
-      if (!id.endsWith("/monaco-editor/esm/vs/base/common/platform.js")) return;
+      for (const { packageDir } of BROWSER_PLATFORM_MODULES) {
+        if (id.includes(packageDir)) bundledPackages.add(packageDir);
+      }
+      const target = BROWSER_PLATFORM_MODULES.find(({ suffix }) => id.endsWith(suffix));
+      if (!target) return;
+      if (!code.includes("process")) {
+        this.error(`${target.suffix} no longer reads \`process\`; re-check its Node detection.`);
+      }
+      rewrittenModules.add(target.suffix);
       return transformWithOxc(code, id, {
         define: { process: "undefined" },
         sourcemap: true,
       });
+    },
+    buildEnd(error) {
+      if (error) return;
+      // A dependency upgrade that moves one of these modules would otherwise drop the rewrite
+      // without a trace and bring the Node detection back.
+      const missed = BROWSER_PLATFORM_MODULES.filter(
+        ({ packageDir, suffix }) =>
+          bundledPackages.has(packageDir) && !rewrittenModules.has(suffix),
+      );
+      if (missed.length > 0) {
+        this.error(
+          `Bundled ${missed.map(({ packageDir }) => packageDir).join(", ")} without ` +
+            `${missed.map(({ suffix }) => suffix).join(", ")}; update BROWSER_PLATFORM_MODULES.`,
+        );
+      }
     },
   };
 }
@@ -314,9 +363,11 @@ export default defineConfig({
     tailwindcss(),
     scopeOmnigentCss(),
     resolveExternalCjsRequire(SHARED_EXTERNALS),
-    forceMonacoBrowserPlatform(),
+    forceBrowserPlatform(),
     inlineWorkerUrlForHost(),
   ],
+  // Workers have no DOM, so they take a package's worker entry over its browser one.
+  worker: workerBuildOptions,
   resolve: {
     alias: {
       "@": path.resolve(__dirname, "./src"),
@@ -355,6 +406,10 @@ export default defineConfig({
         // FINAL content-hashing downstream. The Monaco worker + wasm assets are
         // emitted under `assets/` and re-emitted by rspack.
         entryFileNames: "omnigent-embed.js",
+        // Vite's library default with mangling off: the host bundler minifies the final
+        // output, and short mangled names can collide with name-matching host transforms
+        // (FormatJS message extraction treats any `$t(...)` call as a message descriptor).
+        minify: { compress: true, mangle: false, codegen: false },
         chunkFileNames: "chunks/[name]-[hash].js",
         assetFileNames: (assetInfo) => {
           const name = assetInfo.names?.[0] ?? "";

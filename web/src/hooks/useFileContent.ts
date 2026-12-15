@@ -1,3 +1,9 @@
+import {
+  useProjectFileScope,
+  projectFileContentUrl,
+  decodeProjectText,
+} from "@/projectHome/projectFileViewerScope";
+import { factoryKeys, readProjectFileContent } from "@/lib/factoryApi";
 // TanStack Query wrapper around the resources filesystem file-content endpoint:
 // `GET /v1/sessions/{sessionId}/resources/environments/{environmentId}/filesystem/{path}`.
 //
@@ -8,11 +14,14 @@
 import { useEffect, useRef } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { withBasePath } from "@/lib/basePath";
-import { isDatabricksWorkspace, resolveMediaUrl } from "@/lib/host";
+import { isDatabricksWorkspace, isHostRoutingEnabled, resolveMediaUrl } from "@/lib/host";
 import { authenticatedFetch } from "@/lib/identity";
 import { getSessionHost, isHostKeyless } from "@/lib/sessionHost";
+import { readVideoResponse } from "@/lib/videoFetch";
+import { readFileViaWorkspaceApi } from "@/lib/workspaceApi";
 import { isAndroidShell, isIOSShell } from "@/lib/nativeBridge";
 import { isTempConvId } from "@/lib/tempConversationId";
+import { ApiError, apiErrorFromResponse } from "@/lib/sessionsApi";
 import {
   browseLocationBase,
   browseLocationSegment,
@@ -26,6 +35,10 @@ import { useChatStore } from "@/store/chatStore";
 const DEFAULT_ENVIRONMENT_ID = "default";
 
 export interface FileContentResponse {
+  /** Original data-file bytes as base64, separate from Source's UTF-8 coordinates. */
+  tableContent?: string;
+  /** Project previews retain fetched bytes without expanding media into base64. */
+  blob?: Blob;
   object: "session.environment.filesystem.file_content";
   path: string;
   content_type: string | null;
@@ -68,42 +81,77 @@ function workspaceFileUrl(
  *
  * A `<video src>` load sends no request headers, so the session host's routing
  * key rides `?omnigent_slice_key=`, as the terminal attach WebSocket does. A
- * host already proven to route keyless is left unkeyed, matching
- * `authenticatedFetch`.
+ * host already proven to route keyless is left unkeyed. With the host unknown,
+ * returns null so the load goes through `authenticatedFetch`, which recovers
+ * from a wrong-replica miss.
  *
  * :param conversationId: The session/conversation ID, e.g. ``"sess_abc123"``.
  * :param path: Workspace-relative or host-absolute file path.
  */
 export function workspaceFileMediaUrl(conversationId: string, path: string): string | null {
+  if (projectFileContentUrl(conversationId)) return null;
   const query: Record<string, string> = { download: "true" };
   const hostId = getSessionHost(conversationId);
+  if (isHostRoutingEnabled() && hostId === null) return null;
   if (hostId && !isHostKeyless(hostId)) query.omnigent_slice_key = hostId;
   return resolveMediaUrl(workspaceFileUrl(conversationId, path, query));
 }
 
-/** Read complete media bytes through the host's authenticated transport, with cancellation. */
-export async function fetchWorkspaceFileBlob(
+/**
+ * A video's bytes for the player, through the host's authenticated transport,
+ * typed with its allowlisted video type and capped at the video payload limit.
+ */
+export async function fetchWorkspaceVideoBlob(
   conversationId: string,
   path: string,
   signal?: AbortSignal,
 ): Promise<Blob> {
   const res = await authenticatedFetch(
-    workspaceFileUrl(conversationId, path, { download: "true" }),
-    {
-      signal,
-    },
+    projectFileContentUrl(conversationId) ??
+      workspaceFileUrl(conversationId, path, { download: "true" }),
+    { signal },
   );
-  if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
-  return res.blob();
+  if (!res.ok) {
+    void res.body?.cancel().catch(() => {});
+    throw new Error(`${res.status} ${res.statusText}`);
+  }
+  return readVideoResponse(res, path, { signal });
 }
+
+/**
+ * A confined read the server must acknowledge: `workspace` reads only the session's own
+ * workspace; `family` reads a host-absolute path from a same-family session's workspace.
+ */
+export type FileReadScope = "workspace" | "family";
 
 export async function fetchFileContent(
   conversationId: string,
   path: string,
   signal?: AbortSignal,
+  options: { scope?: FileReadScope; sshTarget?: string | null } = {},
 ): Promise<FileContentResponse> {
-  const res = await authenticatedFetch(workspaceFileUrl(conversationId, path), { signal });
-  if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+  const { sshTarget, ...query } = options;
+  // The workspace API reads only inside the workspace, so it serves either scope.
+  if (!browseLocationBase(path)) {
+    const viaApi = await readFileViaWorkspaceApi(conversationId, path, signal, sshTarget);
+    if (viaApi) return viaApi;
+  }
+  return fetchFileContentViaRest(conversationId, path, signal, query);
+}
+
+/** {@link fetchFileContent} through the REST route only, for a caller that already asked the API. */
+export async function fetchFileContentViaRest(
+  conversationId: string,
+  path: string,
+  signal?: AbortSignal,
+  query: { scope?: FileReadScope } = {},
+): Promise<FileContentResponse> {
+  const res = await authenticatedFetch(workspaceFileUrl(conversationId, path, query), { signal });
+  if (!res.ok) throw new ApiError(`${res.status} ${res.statusText}`, res.status, null);
+  // Older servers ignore scope; automatic previews must fail closed there.
+  if (query.scope && res.headers.get("X-Omnigent-File-Scope") !== query.scope) {
+    throw new Error("Workspace-constrained file reads are unavailable");
+  }
   return (await res.json()) as FileContentResponse;
 }
 
@@ -119,6 +167,7 @@ export async function fetchFileContent(
  * :returns: A ``Blob`` suitable for a browser download.
  */
 export function fileContentToBlob(data: FileContentResponse): Blob {
+  if (data.blob instanceof Blob) return data.blob;
   if (data.encoding === "base64") {
     const binary = atob(data.content);
     const bytes = new Uint8Array(binary.length);
@@ -173,7 +222,19 @@ function clickDownloadLink(href: string, filename: string): void {
  */
 export async function downloadWorkspaceFile(conversationId: string, path: string): Promise<void> {
   const url = workspaceFileUrl(conversationId, path, { download: "true" });
-  const filename = path.split("/").pop() ?? path;
+  await downloadApiFile(url, path.split("/").pop() ?? path);
+}
+
+/**
+ * Save an app API response's bytes as `filename`; see {@link downloadWorkspaceFile}.
+ * `typeImageName` adds an image extension from the fetched type; the link path
+ * gets the server's `Content-Disposition` name instead.
+ */
+export async function downloadApiFile(
+  url: string,
+  filename: string,
+  typeImageName = false,
+): Promise<void> {
   if (!isDatabricksWorkspace() && !isIOSShell() && !isAndroidShell()) {
     // A direct anchor navigation, so it must carry the deployment subpath the
     // fetch paths get for free via hostFetch/authenticatedFetch. Without it a
@@ -184,8 +245,102 @@ export async function downloadWorkspaceFile(conversationId: string, path: string
     return;
   }
   const res = await authenticatedFetch(url);
-  if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
-  triggerBrowserDownload(await res.blob(), filename);
+  if (!res.ok) throw await apiErrorFromResponse(res);
+  const blob = await res.blob();
+  triggerBrowserDownload(blob, typeImageName ? withImageExtension(filename, blob.type) : filename);
+}
+
+// The page already holds these bytes, so saving them sends no request.
+const IN_MEMORY_IMAGE_SOURCE = /^(?:blob|data):/i;
+
+/** Each savable image type's extensions; the first is the one a name gets. */
+const IMAGE_EXTENSIONS_BY_TYPE = new Map<string, readonly string[]>([
+  ["image/png", ["png"]],
+  ["image/jpeg", ["jpg", "jpeg"]],
+  ["image/gif", ["gif"]],
+  ["image/webp", ["webp"]],
+  ["image/avif", ["avif"]],
+  ["image/bmp", ["bmp"]],
+  ["image/svg+xml", ["svg"]],
+]);
+
+function imageExtensions(type: string): readonly string[] | undefined {
+  return IMAGE_EXTENSIONS_BY_TYPE.get(type.split(";")[0].trim().toLowerCase());
+}
+
+/**
+ * End a save's name in its image type's extension. The name can come from a
+ * transcript, so an SVG named `invoice.html` saves as `invoice.html.svg`.
+ */
+function withImageExtension(name: string, type: string): string {
+  const extensions = imageExtensions(type);
+  if (!extensions) return name;
+  const extension = name.match(/\.([^./\s]+)$/)?.[1].toLowerCase();
+  return extension && extensions.includes(extension) ? name : `${name}.${extensions[0]}`;
+}
+
+/** The type a `data:` URL declares, e.g. ``"image/png"``; undefined for other sources. */
+function dataUrlType(src: string): string | undefined {
+  return src.match(/^data:([^;,]*)/i)?.[1];
+}
+
+/** Only the app's own API is re-read; anything else would be a new request elsewhere. */
+function isAppApiPath(path: string | undefined): path is string {
+  return path !== undefined && path.startsWith("/v1/");
+}
+
+/** Where to read an on-screen image's bytes from, besides the source it displays. */
+export interface ImageDownloadSource {
+  /** The app API path the image was read from. */
+  apiPath?: string;
+  /** The image's bytes, which stay valid after the page revokes its object URL. */
+  blob?: Blob;
+}
+
+/**
+ * Whether {@link downloadImage} can save an on-screen image.
+ *
+ * :param src: The source the `<img>` displays.
+ * :param source: Other places its bytes can be read from.
+ */
+export function canDownloadImage(
+  src: string | undefined,
+  { apiPath, blob }: ImageDownloadSource = {},
+): boolean {
+  // The iOS shell's web view has no download handler, so a save would never land.
+  if (src === undefined || isIOSShell()) return false;
+  if (blob !== undefined) return true;
+  // A browser shows a `data:` image of any `image/*` type it can decode; only
+  // types this can name are saved.
+  const dataType = dataUrlType(src);
+  if (dataType !== undefined) return imageExtensions(dataType) !== undefined;
+  return IN_MEMORY_IMAGE_SOURCE.test(src) || isAppApiPath(apiPath);
+}
+
+/**
+ * Save an on-screen image from held bytes, its `blob:`/`data:` source, or its
+ * app API path; never fetches a remote URL.
+ *
+ * :param src: The source the `<img>` displays.
+ * :param filename: The suggested filename for the save dialog.
+ * :param source: The held bytes or app API path, e.g. an `apiPath` of
+ *     ``"/v1/sessions/s/resources/files/f/content"``.
+ */
+export async function downloadImage(
+  src: string,
+  filename: string,
+  { apiPath, blob }: ImageDownloadSource = {},
+): Promise<void> {
+  if (!canDownloadImage(src, { apiPath, blob })) throw new Error("This image can't be downloaded");
+  if (blob) {
+    triggerBrowserDownload(blob, withImageExtension(filename, blob.type));
+    return;
+  }
+  if (IN_MEMORY_IMAGE_SOURCE.test(src)) {
+    clickDownloadLink(src, withImageExtension(filename, dataUrlType(src) ?? ""));
+    return;
+  }
+  if (apiPath) await downloadApiFile(apiPath, filename, true);
 }
 
 /** How often an on-screen text file is re-read to show other writers' edits. */
@@ -216,6 +371,23 @@ export function fileContentPollInterval(
 }
 
 /**
+ * The query for one file's contents, shared by the viewer and prefetch so a
+ * prefetched file opens from the cache.
+ */
+export function fileContentQuery(serverId: string, path: string, sshTarget?: string | null) {
+  return {
+    queryKey: ["file-content", serverId, path],
+    queryFn: async ({ signal }: { signal: AbortSignal }) => {
+      await fileWritesSettled(serverId, path);
+      // Cancelled while waiting (a newer write started): don't send the read.
+      signal.throwIfAborted();
+      return fetchFileContent(serverId, path, signal, { sshTarget });
+    },
+    staleTime: 5_000,
+  };
+}
+
+/**
  * Fetch the content of a workspace file for the given conversation.
  *
  * Disabled (no request made) when `conversationId` or `path` is
@@ -232,12 +404,15 @@ export function fileContentPollInterval(
  *
  * :param options.visible: True while the viewer is on screen, e.g. an open
  *     panel in the active viewport.
+ * :param options.sshTarget: The host's SSH alias, which the desktop may use to
+ *     read a host on another machine directly.
  */
 export function useFileContent(
   conversationId: string | undefined,
   path: string | null,
-  options: { retry?: boolean; visible?: boolean } = {},
+  options: { retry?: boolean; visible?: boolean; sshTarget?: string | null } = {},
 ) {
+  const project = useProjectFileScope(conversationId);
   const visible = options.visible ?? false;
   // A `temp:*` id (navigate-first new-chat window) has no server session yet,
   // so never request `/v1/sessions/temp:*/resources/*` for it.
@@ -273,20 +448,58 @@ export function useFileContent(
   }, [serverId, path, sessionActive, visible, queryClient]);
 
   return useQuery({
-    queryKey: ["file-content", serverId, path],
-    queryFn: async ({ signal }) => {
-      await fileWritesSettled(serverId!, path!);
-      // Cancelled while waiting (a newer write started): don't send the read.
-      signal.throwIfAborted();
-      return fetchFileContent(serverId!, path!, signal);
-    },
-    enabled: !!serverId && !!path && serveable !== false,
-    staleTime: 5_000,
-    refetchInterval: visible
-      ? (query) => fileContentPollInterval(query.state.data, query.state.status === "error")
-      : false,
+    ...fileContentQuery(serverId ?? "", path ?? "", options.sshTarget),
+    ...(project
+      ? {
+          retry: false,
+          queryKey: [...factoryKeys.file(project.projectId, project.file.id), "content", "viewer"],
+          queryFn: async ({ signal }: { signal: AbortSignal }): Promise<FileContentResponse> => {
+            await fileWritesSettled(conversationId!, path!);
+            const limit = project.file.content_type.startsWith("video/")
+              ? 50 * 1024 * 1024
+              : project.file.content_type.split(";", 1)[0] === "application/pdf"
+                ? 8 * 1024 * 1024
+                : 10 * 1024 * 1024;
+            if (project.file.bytes > limit)
+              throw new Error("File is too large to preview. Download to open it.");
+            const blob = await readProjectFileContent(project.file.url, signal);
+            if (blob.size > limit)
+              throw new Error("File is too large to preview. Download to open it.");
+            const mime = project.file.content_type.split(";", 1)[0];
+            const text =
+              mime.startsWith("text/") || ["application/json", "application/xml"].includes(mime);
+            if (text && blob.size > 2 * 1024 * 1024)
+              throw new Error("File is too large to preview. Download to open it.");
+            const content = text ? await decodeProjectText(blob) : null;
+            let tableContent: string | undefined;
+            if (["text/csv", "text/tab-separated-values"].includes(mime)) {
+              const bytes = new Uint8Array(await blob.arrayBuffer());
+              let binary = "";
+              for (let offset = 0; offset < bytes.length; offset += 32768)
+                binary += String.fromCharCode(...bytes.subarray(offset, offset + 32768));
+              tableContent = btoa(binary);
+            }
+            return {
+              object: "session.environment.filesystem.file_content",
+              path: path!,
+              content_type: project.file.content_type,
+              encoding: content === null ? "base64" : "utf-8",
+              content: content ?? "",
+              tableContent,
+              blob: content === null ? blob : undefined,
+              bytes: blob.size,
+            };
+          },
+        }
+      : {}),
+    enabled: !!path && (!!project || (!!serverId && serveable !== false)),
+    refetchInterval:
+      visible && !project
+        ? (query) => fileContentPollInterval(query.state.data, query.state.status === "error")
+        : false,
     // Catch up as soon as the browser tab returns, even within staleTime.
-    refetchOnWindowFocus: visible ? "always" : false,
+    refetchOnWindowFocus: visible && !project ? "always" : false,
+    ...(project ? { gcTime: 0 } : {}),
     ...(options.retry === undefined ? {} : { retry: options.retry }),
   });
 }

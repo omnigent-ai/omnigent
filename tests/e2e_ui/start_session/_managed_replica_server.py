@@ -30,6 +30,8 @@ from omnigent.onboarding.sandboxes.base import SandboxHostLauncher
 from omnigent.onboarding.sandboxes.types import RepoWorkspace
 
 SLICE_KEY = "x-databricks-omnigent-slice-key"
+# Startup probes that always carry the browser's own key, never a host's.
+_CLIENT_KEY_PATHS = frozenset({"/v1/info", "/v1/me"})
 _HOP_HEADERS = {"host", "connection", "keep-alive", "transfer-encoding"}
 
 
@@ -50,10 +52,14 @@ class LocalManagedHost(SandboxHostLauncher):
 
     provider: ClassVar[str] = "modal"
 
-    def __init__(self, root: Path, *, keyed_url: str, unkeyed_url: str) -> None:
+    def __init__(
+        self, root: Path, *, keyed_url: str, unkeyed_url: str, host_config: Path | None = None
+    ) -> None:
         self.root = root
         self.keyed_url = keyed_url
         self.unkeyed_url = unkeyed_url
+        # User config.yaml each sandbox host starts with, as a sandbox image would ship it.
+        self.host_config = host_config
         self.gate = threading.Event()
         self.provisioning = threading.Event()
         # Set to make the next provision fail like a cloud allocation error.
@@ -92,6 +98,9 @@ class LocalManagedHost(SandboxHostLauncher):
         host_root.mkdir(parents=True, exist_ok=True)
         workspace = host_root / "workspace"
         workspace.mkdir(exist_ok=True)
+        if self.host_config is not None:
+            (host_root / "config").mkdir(exist_ok=True)
+            (host_root / "config" / "config.yaml").write_text(self.host_config.read_text())
         if on_stage:
             on_stage("starting")
         with (host_root / "host.log").open("w") as log:
@@ -128,7 +137,12 @@ class LocalManagedHost(SandboxHostLauncher):
 
 
 def replica_app(
-    root: Path, replica: str, *, keyed_url: str, unkeyed_url: str
+    root: Path,
+    replica: str,
+    *,
+    keyed_url: str,
+    unkeyed_url: str,
+    host_config: Path | None = None,
 ) -> tuple[FastAPI, LocalManagedHost]:
     """Build the product app with shared durable stores, never shared registries."""
     from omnigent.runtime import init
@@ -160,7 +174,9 @@ def replica_app(
         artifact_store=artifacts,
         agent_cache=cache,
     )
-    launcher = LocalManagedHost(root, keyed_url=keyed_url, unkeyed_url=unkeyed_url)
+    launcher = LocalManagedHost(
+        root, keyed_url=keyed_url, unkeyed_url=unkeyed_url, host_config=host_config
+    )
     control = APIRouter()
 
     @control.post("/provision/release")
@@ -214,12 +230,16 @@ def replica_app(
 
 def ingress_app(replica_a: str, replica_b: str, *, strip_host_id: bool = False) -> FastAPI:
     """
-    Forward keyless traffic to A and host-keyed traffic to B, including SSE.
+    Forward host-keyed traffic to B and everything else to A, including SSE.
+
+    The browser keys every request; its own random key, learned from its startup
+    probes, stands for the client's replica, which here is A.
 
     With *strip_host_id*, a managed create loses its ``host_id`` and key, as
     one from a client that doesn't choose the id (the SDK, Slack).
     """
     exchanges: list[dict[str, Any]] = []
+    client_keys: set[str] = set()
 
     @contextlib.asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -238,6 +258,8 @@ def ingress_app(replica_a: str, replica_b: str, *, strip_host_id: bool = False) 
     @app.api_route("/{path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"])
     async def forward(request: Request, path: str) -> StreamingResponse:
         key = request.headers.get(SLICE_KEY)
+        if key and request.url.path in _CLIENT_KEY_PATHS:
+            client_keys.add(key)
         body = await request.body()
         headers = {k: v for k, v in request.headers.items() if k not in _HOP_HEADERS}
         if strip_host_id and request.method == "POST" and request.url.path == "/v1/sessions":
@@ -269,12 +291,13 @@ def ingress_app(replica_a: str, replica_b: str, *, strip_host_id: bool = False) 
                 if k.lower() not in {SLICE_KEY, "content-length", "content-type"}
             }
             headers["content-type"] = content_type
-        target = replica_b if key else replica_a
+        host_keyed = bool(key) and key not in client_keys
+        target = replica_b if host_keyed else replica_a
         record: dict[str, Any] = {
             "path": request.url.path,
             "method": request.method,
             "key": key,
-            "replica": "b" if key else "a",
+            "replica": "b" if host_keyed else "a",
             "request": body.decode(errors="replace"),
             "status": None,
             "body": "",
@@ -326,11 +349,19 @@ def main() -> None:
     # Shortens how long a message waits on an in-flight launch, so a test can
     # outlast it without holding provisioning for minutes.
     parser.add_argument("--message-launch-wait-s", type=float)
+    # Shortens how long a submitted first message waits for its transcript receipt.
+    parser.add_argument("--receipt-timeout-s", type=float)
+    # A config.yaml under --root that each sandbox host starts with.
+    parser.add_argument("--host-config", type=Path)
     args = parser.parse_args()
     if args.message_launch_wait_s is not None:
         import omnigent.server.managed_hosts as managed_hosts
 
         managed_hosts.MANAGED_LAUNCH_RENDEZVOUS_TIMEOUT_S = args.message_launch_wait_s
+    if args.receipt_timeout_s is not None:
+        import omnigent.server.startup_inputs as startup_inputs
+
+        startup_inputs._RECEIPT_TIMEOUT_S = args.receipt_timeout_s
     launcher = None
     if args.role == "ingress":
         app = ingress_app(args.replica_a, args.replica_b, strip_host_id=args.strip_host_id)
@@ -340,6 +371,7 @@ def main() -> None:
             args.role,
             keyed_url=args.replica_b,
             unkeyed_url=args.replica_b if args.legacy_host else args.replica_a,
+            host_config=args.root / args.host_config if args.host_config else None,
         )
     try:
         uvicorn.run(app, host="127.0.0.1", port=args.port, log_level="info")

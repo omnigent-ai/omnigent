@@ -55,6 +55,7 @@ from omnigent.harnesses.devin_native.main import (
     list_devin_cli_model_options,
     resolve_devin_launch_model,
 )
+from omnigent.native.native_policy_hook import TOOL_FAILED_PAYLOAD_KEY
 
 # A real pane capture from devin 3000.10.21 (200x50), trimmed. The composer sits
 # between two horizontal rules with the model/context status line below.
@@ -603,7 +604,7 @@ class TestAgentInstructionsPreamble:
 
 
 class TestLaunchArgs:
-    """Omnigent owns resume, workspace trust and the transcript export."""
+    """Omnigent owns resume and the transcript export."""
 
     def test_missing_cli_still_rejects_launch(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from omnigent.harnesses.devin_native import main as devin_native
@@ -634,11 +635,17 @@ class TestLaunchArgs:
             "/b/transcript.atif.json",
         ]
 
-    def test_disables_workspace_trust_prompt(self) -> None:
-        # An un-dismissable trust prompt would wedge the runner-owned pane.
+    def test_respects_workspace_trust_by_default(self) -> None:
         args = self._args()
         assert "--respect-workspace-trust" in args
-        assert args[args.index("--respect-workspace-trust") + 1] == "false"
+        assert args[args.index("--respect-workspace-trust") + 1] == "true"
+
+    @pytest.mark.parametrize(
+        "passthrough",
+        [["--respect-workspace-trust", "false"], ["--respect-workspace-trust=false"]],
+    )
+    def test_explicit_workspace_trust_override(self, passthrough: list[str]) -> None:
+        assert self._args(passthrough=passthrough)[-len(passthrough) :] == passthrough
 
     def test_resume_and_model_and_mode(self) -> None:
         args = self._args(resume_id="fancy-spring", model="swe-2-high", permission_mode="smart")
@@ -769,6 +776,19 @@ class TestNormalizeToolResult:
             {"tool_response": {"success": False, "output": "", "error": "boom"}}
         )
         assert payload["tool_output"] == "boom"
+
+    def test_failure_is_flagged_for_result_policies(self) -> None:
+        payload = _normalize_tool_result(
+            {"tool_response": {"success": False, "output": "cat: x: No such file", "error": None}}
+        )
+        assert payload["tool_output"] == "cat: x: No such file"
+        assert payload[TOOL_FAILED_PAYLOAD_KEY] is True
+
+    def test_success_is_not_flagged(self) -> None:
+        payload = _normalize_tool_result(
+            {"tool_response": {"success": True, "output": "hi", "error": None}}
+        )
+        assert TOOL_FAILED_PAYLOAD_KEY not in payload
 
     def test_existing_tool_output_wins(self) -> None:
         payload = _normalize_tool_result({"tool_output": "kept", "tool_response": {"output": "x"}})
@@ -1079,7 +1099,7 @@ class TestReservedLaunchArgs:
     def test_rejects_overriding_the_policy_gate_and_transcript(self) -> None:
         # --config carries the Omnigent hooks block: replacing it would disable
         # the PreToolUse policy gate. --export is where the forwarder reads.
-        for flag in ("--config", "--export", "--respect-workspace-trust"):
+        for flag in ("--config", "--export"):
             with pytest.raises(RuntimeError, match="Omnigent-owned"):
                 self._args([flag, "/tmp/other"])
 

@@ -84,7 +84,11 @@ from omnigent.runtime import (
     get_runner_ws_factory,
     get_terminal_registry,
 )
-from omnigent.server._runner_ws_tunnel import RunnerUnavailableWSError, WrongReplicaWSError
+from omnigent.server._runner_ws_tunnel import (
+    RunnerRuntimeSupportWSError,
+    RunnerUnavailableWSError,
+    WrongReplicaWSError,
+)
 from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, AuthProvider
 from omnigent.server.routes._auth_helpers import require_access
 from omnigent.stores import ConversationStore
@@ -102,6 +106,8 @@ _WS_CLOSE_TERMINAL_NOT_FOUND: Final[int] = WS_CLOSE_TERMINAL_NOT_FOUND
 _WS_CLOSE_INTERNAL_ERROR: Final[int] = WS_CLOSE_INTERNAL_ERROR
 _WS_CLOSE_WRONG_REPLICA: Final[int] = WS_CLOSE_WRONG_REPLICA
 _WS_CLOSE_TRY_AGAIN_LATER: Final[int] = 1013
+# A runner tunnel that dropped; browsers and the CLI both reconnect on it.
+_WS_CLOSE_RUNNER_DROPPED: Final[int] = 1011
 # Poll interval while an await_launch attach waits for a waking runner's tunnel.
 _RUNNER_WS_RETRY_S: Final[float] = 0.1
 
@@ -202,7 +208,7 @@ def create_terminal_attach_router(
                 runner_cm = (
                     await _wait_for_runner_ws(ws_factory, runner_path)
                     if await_launch
-                    else ws_factory(runner_path)
+                    else await asyncio.to_thread(ws_factory, runner_path)
                 )
             except WrongReplicaWSError:
                 # Wrong-replica routing miss: the runner tunnel is bound but not
@@ -221,6 +227,12 @@ def create_terminal_attach_router(
                 await websocket.close(
                     code=_WS_CLOSE_TRY_AGAIN_LATER,
                     reason="session runner is not connected",
+                )
+                return
+            except RunnerRuntimeSupportWSError as exc:
+                await websocket.close(
+                    code=_WS_CLOSE_INTERNAL_ERROR,
+                    reason=f"{exc.code}: upgrade host/runner or restore the session agent bundle",
                 )
                 return
             except Exception:  # noqa: BLE001
@@ -250,14 +262,9 @@ def create_terminal_attach_router(
                             ),
                         )
             except _RunnerWSClosed as closed:
-                code = (
-                    closed.code
-                    if closed.code and closed.code >= 1000
-                    else _WS_CLOSE_INTERNAL_ERROR
-                )
                 with contextlib.suppress(RuntimeError):
                     await websocket.close(
-                        code=code,
+                        code=_browser_close_code(closed.code),
                         reason=closed.reason or "",
                     )
             except Exception:  # noqa: BLE001
@@ -425,11 +432,26 @@ async def _wait_for_runner_ws(ws_factory: Callable[[str], Any], runner_path: str
     deadline = loop.time() + session_resources.TERMINAL_LAUNCH_ATTACH_WAIT_S
     while True:
         try:
-            return ws_factory(runner_path)
+            return await asyncio.to_thread(ws_factory, runner_path)
         except RunnerUnavailableWSError:
             if loop.time() >= deadline:
                 raise
             await asyncio.sleep(_RUNNER_WS_RETRY_S)
+
+
+def _browser_close_code(code: int | None) -> int:
+    """The runner's close code when a close frame may carry it, else 1011 so clients reconnect.
+
+    A runner tunnel that aborts reports 1006, which no close frame may send. Sending it
+    fails and leaves the attach open, so a browser or CLI waits on a dead attach.
+    """
+    from websockets.frames import EXTERNAL_CLOSE_CODES
+
+    if code is None:
+        return _WS_CLOSE_INTERNAL_ERROR
+    if code in EXTERNAL_CLOSE_CODES or 3000 <= code < 5000:
+        return code
+    return _WS_CLOSE_RUNNER_DROPPED
 
 
 class _RunnerWSClosed(Exception):

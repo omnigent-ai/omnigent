@@ -27,16 +27,18 @@ import pytest
 import pytest_asyncio
 from fastapi import FastAPI
 
+from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.runtime import user_session_stream
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
-from omnigent.server.auth import UnifiedAuthProvider
+from omnigent.server.auth import RESERVED_USER_LOCAL, UnifiedAuthProvider
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import (
     SqlAlchemyPermissionStore,
 )
@@ -65,6 +67,7 @@ def project_app(runtime_init: None, db_uri: str, tmp_path: Path) -> FastAPI:
             cache_dir=tmp_path / "cache",
         ),
         project_store=SqlAlchemyProjectStore(db_uri),
+        host_store=HostStore(db_uri),
     )
 
 
@@ -87,6 +90,145 @@ async def test_create_project(project_client: httpx.AsyncClient) -> None:
     assert body["object"] == "project"
     assert len(body["id"]) == 32
     assert body["updated_at"] is None
+
+
+async def test_factory_project_create_requires_complete_runtime_defaults(
+    project_client: httpx.AsyncClient,
+    project_app: FastAPI,
+) -> None:
+    """Factory creation validates path shape and the wired host store before persisting."""
+    refused = await project_client.post(
+        "/v1/projects",
+        json={
+            "name": "Incomplete Factory",
+            "config": {"host_id": "host_abc"},
+            "factory_enabled": True,
+        },
+    )
+    assert refused.status_code == 400, refused.text
+    assert "working directory" in refused.json()["error"]["message"]
+    assert (await project_client.get("/v1/projects")).json()["data"] == []
+
+    relative = await project_client.post(
+        "/v1/projects",
+        json={
+            "name": "Relative Factory",
+            "config": {"host_id": "a" * 32, "workspace": "work/project"},
+            "factory_enabled": True,
+        },
+    )
+    assert relative.status_code == 400, relative.text
+    assert "absolute" in relative.json()["error"]["message"]
+
+    unknown_host = await project_client.post(
+        "/v1/projects",
+        json={
+            "name": "Unknown-host Factory",
+            "config": {"host_id": "b" * 32, "workspace": "/work/project"},
+            "factory_enabled": True,
+        },
+    )
+    assert unknown_host.status_code == 404, unknown_host.text
+    assert unknown_host.json()["detail"] == "host not found"
+    assert (await project_client.get("/v1/projects")).json()["data"] == []
+
+    project_app.state.host_store.upsert_on_connect("a" * 32, "factory-host", RESERVED_USER_LOCAL)
+    connected = await project_client.post(
+        "/v1/projects",
+        json={
+            "name": "Connected Factory",
+            "config": {"host_id": "a" * 32, "workspace": "/work/project"},
+            "factory_enabled": True,
+        },
+    )
+    assert connected.status_code == 200, connected.text
+
+    managed = await project_client.post(
+        "/v1/projects",
+        json={
+            "name": "Managed Factory",
+            "config": {"host_type": "managed"},
+            "factory_enabled": True,
+        },
+    )
+    assert managed.status_code == 200, managed.text
+
+
+async def test_enabled_factory_project_update_requires_complete_runtime_defaults(
+    project_client: httpx.AsyncClient,
+    project_app: FastAPI,
+    db_uri: str,
+) -> None:
+    """An enabled legacy project cannot save an incomplete connected-host runtime."""
+    project_app.state.factory_enabled_for = lambda _user_id: True
+    created = await project_client.post(
+        "/v1/projects",
+        json={
+            "name": "Enabled Factory",
+            "config": {"host_id": "host_abc"},
+        },
+    )
+    assert created.status_code == 200, created.text
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        created.json()["id"], actor_user_id=None, changes={"enabled": True}
+    )
+
+    unrelated = await project_client.patch(
+        f"/v1/projects/{created.json()['id']}",
+        json={"config": {"host_id": "host_abc", "icon": "folder"}},
+    )
+    assert unrelated.status_code == 200, unrelated.text
+    assert unrelated.json()["config"]["icon"] == "folder"
+
+    refused = await project_client.patch(
+        f"/v1/projects/{created.json()['id']}",
+        json={"config": {"host_id": "host_other", "icon": "folder"}},
+    )
+    assert refused.status_code == 400, refused.text
+    assert "working directory" in refused.json()["error"]["message"]
+
+    managed = await project_client.patch(
+        f"/v1/projects/{created.json()['id']}",
+        json={"config": {"host_type": "managed", "icon": "folder"}},
+    )
+    assert managed.status_code == 200, managed.text
+
+
+@pytest.mark.parametrize("factory_gate_present", [True, False], ids=["off", "missing"])
+async def test_rollout_off_factory_project_update_can_repair_runtime(
+    project_client: httpx.AsyncClient,
+    project_app: FastAPI,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    factory_gate_present: bool,
+) -> None:
+    """A saved opt-in skips Factory validation when its rollout is unavailable."""
+    created = await project_client.post(
+        "/v1/projects",
+        json={"name": "Disabled Factory", "config": {"host_id": "host_abc"}},
+    )
+    assert created.status_code == 200, created.text
+    project_id = created.json()["id"]
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        project_id, actor_user_id=None, changes={"enabled": True}
+    )
+    if factory_gate_present:
+        project_app.state.factory_enabled_for = lambda _user_id: False
+    else:
+        del project_app.state.factory_enabled_for
+
+    def unexpected_get(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("Factory-off config updates must not pre-read the project")
+
+    monkeypatch.setattr(SqlAlchemyProjectStore, "get", unexpected_get)
+
+    repaired = await project_client.patch(
+        f"/v1/projects/{project_id}",
+        json={"config": {"host_id": "host_other"}},
+    )
+
+    assert repaired.status_code == 200, repaired.text
+    assert repaired.json()["config"]["host_id"] == "host_other"
 
 
 async def test_create_trims_and_rejects_empty(project_client: httpx.AsyncClient) -> None:
@@ -201,6 +343,31 @@ async def test_create_and_get_roundtrips_config(project_client: httpx.AsyncClien
     assert fetched["config"] == cfg
 
 
+@pytest.mark.parametrize(
+    "repository",
+    [
+        {"url": "https://git.example.com/team/app.git", "branch": "main"},
+        # A legacy bare string, and a null, are stored as-is; the composer ignores them.
+        "https://git.example.com/team/app.git",
+        None,
+    ],
+    ids=["object", "legacy-string", "null"],
+)
+async def test_repository_config_is_stored_opaquely(
+    project_client: httpx.AsyncClient, repository: object
+) -> None:
+    """The saved repository round-trips through create, get and rename untouched."""
+    config = {"agent_id": "187b7cb7ac30abf4debfaa578d052ec6", "repository": repository}
+    created = (
+        await project_client.post("/v1/projects", json={"name": "Repo", "config": config})
+    ).json()
+    assert created["config"] == config
+    fetched = (await project_client.get(f"/v1/projects/{created['id']}")).json()
+    assert fetched["config"] == config
+    renamed = await project_client.patch(f"/v1/projects/{created['id']}", json={"name": "Renamed"})
+    assert renamed.json()["config"] == config
+
+
 async def test_patch_replaces_config(project_client: httpx.AsyncClient) -> None:
     """PATCH with a new config replaces the stored one and stamps updated_at."""
     created = (
@@ -269,9 +436,9 @@ async def test_session_projects_unions_first_class_and_labels(
     resp = await project_client.get("/v1/sessions/projects")
     assert resp.status_code == 200
     assert resp.json() == [
-        {"id": both["id"], "name": "Both", "icon": None},
-        {"id": empty["id"], "name": "Empty FC", "icon": None},
-        {"id": None, "name": "Label Only", "icon": None},
+        {"id": both["id"], "name": "Both", "icon": None, "muted": False},
+        {"id": empty["id"], "name": "Empty FC", "icon": None, "muted": False},
+        {"id": None, "name": "Label Only", "icon": None, "muted": False},
     ]
 
 
@@ -293,8 +460,28 @@ async def test_session_projects_surfaces_config_icon(
     resp = await project_client.get("/v1/sessions/projects")
     assert resp.status_code == 200
     assert resp.json() == [
-        {"id": fire["id"], "name": "Fire", "icon": "🔥"},
-        {"id": plain["id"], "name": "Plain", "icon": None},
+        {"id": fire["id"], "name": "Fire", "icon": "🔥", "muted": False},
+        {"id": plain["id"], "name": "Plain", "icon": None, "muted": False},
+    ]
+
+
+async def test_session_projects_surfaces_config_muted(
+    project_client: httpx.AsyncClient,
+) -> None:
+    """Only a literal ``config.muted: true`` marks the sidebar folder muted."""
+    muted = (
+        await project_client.post("/v1/projects", json={"name": "A", "config": {"muted": True}})
+    ).json()
+    # A non-boolean value someone else wrote into the opaque config doesn't mute.
+    truthy = (
+        await project_client.post("/v1/projects", json={"name": "B", "config": {"muted": "yes"}})
+    ).json()
+
+    resp = await project_client.get("/v1/sessions/projects")
+    assert resp.status_code == 200
+    assert resp.json() == [
+        {"id": muted["id"], "name": "A", "icon": None, "muted": True},
+        {"id": truthy["id"], "name": "B", "icon": None, "muted": False},
     ]
 
 

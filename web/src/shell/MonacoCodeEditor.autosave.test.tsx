@@ -20,6 +20,7 @@ const h = vi.hoisted(() => ({
   onChange: null as ((value: string | undefined, ev: unknown) => void) | null,
   cmdS: null as (() => void) | null,
   blur: null as (() => void) | null,
+  mounts: 0,
   scrollTops: [] as number[],
   scroll: null as ((e: { scrollTop: number }) => void) | null,
   domNode: document.createElement("div"),
@@ -101,6 +102,7 @@ vi.mock("@monaco-editor/react", async () => {
     }) => {
       h.onChange = props.onChange ?? null;
       useEffect(() => {
+        h.mounts++;
         props.onMount?.(fakeEditor, fakeMonaco);
         // eslint-disable-next-line react-hooks/exhaustive-deps
       }, []);
@@ -168,13 +170,18 @@ function serverFile(content: string): FileContentResponse {
 
 // Fresh element each call so rerender() doesn't bail on an identical reference
 // (the reconnect test relies on re-reading the runner-online mock).
-function makeEditor(content: string = INITIAL) {
+function makeEditor(
+  content: string = INITIAL,
+  conversationId = "conv_monaco_autosave",
+  onDirtyChange?: (dirty: boolean) => void,
+) {
   return (
     <MonacoCodeEditor
       content={content}
-      conversationId="conv_monaco_autosave"
+      conversationId={conversationId}
       path={PATH}
       isSettled={true}
+      onDirtyChange={onDirtyChange}
       comments={[]}
       activeSelection={null}
       onSetActiveSelection={() => {}}
@@ -203,6 +210,7 @@ beforeEach(() => {
   h.onChange = null;
   h.cmdS = null;
   h.blur = null;
+  h.mounts = 0;
   h.scrollTops = [];
   h.scroll = null;
   h.domNode = document.createElement("div");
@@ -219,6 +227,48 @@ afterEach(() => {
 });
 
 describe("MonacoCodeEditor auto-save wiring (integration)", () => {
+  it("saves a pending same-path edit to the session it was made in", async () => {
+    const saveA = vi.fn().mockResolvedValue(undefined);
+    const saveB = vi.fn().mockResolvedValue(undefined);
+    vi.mocked(writeHook.useWriteFileContent).mockImplementation(
+      (session) =>
+        ({
+          isPending: false,
+          isError: false,
+          reset: vi.fn(),
+          mutateAsync: session === "session-a" ? saveA : saveB,
+        }) as unknown as ReturnType<typeof writeHook.useWriteFileContent>,
+    );
+    const contentB = "const b = 3;\n";
+    const { rerender } = await renderMounted(makeEditor(INITIAL, "session-a"));
+    await fireEdit(EDITED);
+    fakeEditor = makeFakeEditor(contentB);
+    await act(async () => rerender(makeEditor(contentB, "session-b")));
+    await act(async () => vi.advanceTimersByTime(1000));
+
+    expect(saveA).toHaveBeenCalledExactlyOnceWith({ path: PATH, content: EDITED });
+    expect(saveB).not.toHaveBeenCalled();
+    // Session B gets a fresh, clean editor holding its own content.
+    expect(h.mounts).toBe(2);
+    expect(fakeEditor.getValue()).toBe(contentB);
+  });
+
+  it("clears the previous session's dirty and conflict state on a session switch", async () => {
+    const onDirtyChange = vi.fn();
+    vi.mocked(fetchFileContent).mockResolvedValue(serverFile("const y = 3;\n"));
+    const { rerender } = await renderMounted(makeEditor(INITIAL, "session-a", onDirtyChange));
+    await fireEdit(EDITED);
+    await act(async () => vi.advanceTimersByTime(1000));
+    expect(screen.getByText(/modified externally/)).toBeInTheDocument();
+
+    fakeEditor = makeFakeEditor(INITIAL);
+    await act(async () => rerender(makeEditor(INITIAL, "session-b", onDirtyChange)));
+
+    expect(screen.queryByText(/modified externally/)).toBeNull();
+    expect(onDirtyChange).toHaveBeenLastCalledWith(false);
+    expect(mutateAsync).not.toHaveBeenCalled();
+  });
+
   it("debounced save fires after an edit (onChange → schedule → write)", async () => {
     await renderMounted(makeEditor());
     // onMount must have registered the ⌘S command and blur listener.

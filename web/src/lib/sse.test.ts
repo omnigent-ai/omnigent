@@ -2,15 +2,183 @@
 // and `withStallGuard` — the byte-level silence watchdog.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { parseEvent, withStallGuard } from "./sse";
+import { parseEvent, parseSseStream, withStallGuard } from "./sse";
 import type {
   ElicitationResolved,
   MessageDone,
   ReasoningDone,
   SessionStatusEvent,
   SessionSupersededEvent,
+  StreamEvent,
   TextDelta,
+  ToolResult,
 } from "./events";
+
+describe("parseSseStream", () => {
+  function byteStream(input: string, chunkSize: number): ReadableStream<Uint8Array> {
+    const bytes = new TextEncoder().encode(input);
+    let offset = 0;
+    return new ReadableStream({
+      pull(controller) {
+        if (offset === bytes.length) {
+          controller.close();
+          return;
+        }
+        const end = Math.min(offset + chunkSize, bytes.length);
+        controller.enqueue(bytes.subarray(offset, end));
+        offset = end;
+      },
+    });
+  }
+
+  async function collectEvents(
+    stream: ReadableStream<Uint8Array>,
+    result = { sawDone: false },
+  ): Promise<StreamEvent[]> {
+    const events: StreamEvent[] = [];
+    for await (const event of parseSseStream(stream, result)) events.push(event);
+    return events;
+  }
+
+  it.each([16_384, 65_536])(
+    "scans a fragmented %i-character tool result in linear work",
+    async (outputLength) => {
+      const output = "x".repeat(outputLength);
+      const item = {
+        type: "function_call_output",
+        id: "output-large",
+        response_id: "response-large",
+        call_id: "call-large",
+        output,
+      };
+      const input = `event: response.output_item.done\ndata: ${JSON.stringify({ item })}\n\n`;
+      const stream = byteStream(input, 64);
+      const originalIndexOf = String.prototype.indexOf;
+      const originalIncludes = String.prototype.includes;
+      let scannedCharacters = 0;
+      const scanNewline = (text: string, from = 0): number => {
+        const index = originalIndexOf.call(text, "\n", from);
+        scannedCharacters += (index === -1 ? text.length : index + 1) - from;
+        return index;
+      };
+      const indexOfSpy = vi.spyOn(String.prototype, "indexOf").mockImplementation(function (
+        this: string,
+        search,
+        from,
+      ) {
+        return search === "\n" ? scanNewline(this, from) : originalIndexOf.call(this, search, from);
+      });
+      const includesSpy = vi.spyOn(String.prototype, "includes").mockImplementation(function (
+        this: string,
+        search,
+        from,
+      ) {
+        return search === "\n"
+          ? scanNewline(this, from) !== -1
+          : originalIncludes.call(this, search, from);
+      });
+      let events: StreamEvent[];
+      try {
+        events = await collectEvents(stream);
+      } finally {
+        indexOfSpy.mockRestore();
+        includesSpy.mockRestore();
+      }
+      expect(events).toEqual([
+        {
+          type: "tool_result",
+          callId: item.call_id,
+          output,
+          itemId: item.id,
+          responseId: item.response_id,
+        } satisfies ToolResult,
+      ]);
+      expect(scannedCharacters).toBeLessThanOrEqual(input.length * 2);
+    },
+  );
+
+  it.each([1, 2, 7, 64, 4096])(
+    "preserves CRLF, UTF-8, malformed-frame recovery and DONE with %i-byte chunks",
+    async (chunkSize) => {
+      const input = [
+        'data: {"delta":"orphan"}',
+        "event: response.output_text.delta",
+        "data: malformed",
+        'data: {"delta":"unpaired"}',
+        "event: response.output_text.delta",
+        "",
+        'data: {"delta":"cleared"}',
+        "event: unsupported",
+        "data: {}",
+        "event: response.output_text.delta",
+        `data: ${JSON.stringify({ delta: "hé😀" })}`,
+        "",
+        "event: response.output_text.delta",
+        'data: {"delta":"after"}',
+        "",
+        "data: [DONE]",
+        "",
+        "event: response.output_text.delta",
+        'data: {"delta":"too late"}',
+        "",
+      ].join("\r\n");
+      const result = { sawDone: false };
+      const events = await collectEvents(byteStream(input, chunkSize), result);
+      expect(events).toMatchObject([
+        { type: "text_delta", delta: "hé😀" },
+        { type: "text_delta", delta: "after" },
+      ]);
+      expect(result.sawDone).toBe(true);
+    },
+  );
+
+  it("preserves the order of a large batch of events in one transport chunk", async () => {
+    const deltas = Array.from({ length: 2000 }, (_value, index) => `delta-${index}`);
+    const input =
+      deltas
+        .map((delta) => `event: response.output_text.delta\ndata: ${JSON.stringify({ delta })}\n\n`)
+        .join("") + "data: [DONE]\n";
+    const result = { sawDone: false };
+    const events = await collectEvents(byteStream(input, input.length), result);
+    expect(events.map((event) => (event.type === "text_delta" ? event.delta : event.type))).toEqual(
+      deltas,
+    );
+    expect(result.sawDone).toBe(true);
+  });
+
+  it("emits complete data lines at EOF but ignores an unterminated trailing line", async () => {
+    const input =
+      'event: response.output_text.delta\ndata: {"delta":"complete"}\n\n' +
+      'event: response.output_text.delta\ndata: {"delta":"partial"}';
+    const result = { sawDone: false };
+    expect(await collectEvents(byteStream(input, 7), result)).toMatchObject([
+      { type: "text_delta", delta: "complete" },
+    ]);
+    expect(result.sawDone).toBe(false);
+  });
+
+  it.each(["done", "consumer"])("cancels the source after %s termination", async (termination) => {
+    const cancel = vi.fn();
+    const input =
+      'event: response.output_text.delta\ndata: {"delta":"first"}\n\n' +
+      (termination === "done" ? "data: [DONE]\n" : "");
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(input));
+      },
+      cancel,
+    });
+    const result = { sawDone: false };
+    const events: StreamEvent[] = [];
+    for await (const event of parseSseStream(stream, result)) {
+      events.push(event);
+      if (termination === "consumer") break;
+    }
+    expect(events).toMatchObject([{ type: "text_delta", delta: "first" }]);
+    expect(result.sawDone).toBe(termination === "done");
+    expect(cancel).toHaveBeenCalledTimes(1);
+  });
+});
 
 describe("withStallGuard", () => {
   beforeEach(() => {
@@ -254,6 +422,15 @@ describe("parseEvent — session.superseded", () => {
       targetConversationId: "conv_new",
       reason: "clear",
     } satisfies SessionSupersededEvent);
+  });
+
+  it.each(["rewind", "role_restart"] as const)("keeps a %s reason", (reason) => {
+    const ev = parseEvent("session.superseded", {
+      conversation_id: "conv_old",
+      target_conversation_id: "conv_new",
+      reason,
+    });
+    expect(ev).toMatchObject({ type: "session_superseded", reason });
   });
 
   it("returns null when the target conversation id is missing", () => {

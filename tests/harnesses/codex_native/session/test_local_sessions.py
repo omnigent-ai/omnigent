@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -574,15 +575,34 @@ def test_run_with_remote_server_aligns_cwd_before_daemon_prepare(
             reattached=True,
         )
 
-    async def fake_attach_terminal_resource(**_kwargs: object) -> None:
+    async def fake_attach_terminal_resource(**kwargs: Any) -> None:
         """
         Record attach order.
 
         :returns: None.
         """
         order.append("attach")
+        headers = kwargs["headers"]
+        await kwargs["recover"]()
+        assert kwargs["headers"] is headers
+        assert headers == {"Authorization": "Bearer token-2"}
+        await kwargs["recover"]()
+        assert headers == {"Authorization": "Bearer token-3"}
 
-    monkeypatch.setattr(chat_mod, "_remote_headers", lambda *_args, **_kwargs: {})
+    caller_thread = threading.get_ident()
+    header_reads: list[int] = []
+
+    def remote_headers(*, server_url: str, host_id: str) -> dict[str, str]:
+        assert server_url == "https://example.com" and host_id == "host_local"
+        if header_reads:
+            assert threading.get_ident() != caller_thread, "reconnect auth blocked the event loop"
+        header_reads.append(1)
+        return {
+            "Authorization": f"Bearer token-{len(header_reads)}",
+            **({"old-selector": "remove-me"} if len(header_reads) == 1 else {}),
+        }
+
+    monkeypatch.setattr(chat_mod, "_remote_headers", remote_headers)
     monkeypatch.setattr(chat_mod, "_server_auth", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(cli_mod, "_ensure_host_daemon", fake_ensure_host_daemon)
     monkeypatch.setattr(
@@ -635,6 +655,7 @@ def test_run_with_remote_server_aligns_cwd_before_daemon_prepare(
     )
 
     assert order == ["align", "ensure-daemon", "prepare", "attach"]
+    assert len(header_reads) == 3
 
 
 def test_run_with_local_server_records_fresh_session_before_attach(

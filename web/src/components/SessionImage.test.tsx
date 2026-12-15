@@ -14,9 +14,20 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const getOmnigentHostConfig = vi.fn();
 const authenticatedFetch = vi.fn();
+const isAndroidShell = vi.fn(() => false);
+const toastError = vi.fn();
+
+vi.mock("@/lib/nativeBridge", () => ({
+  isIOSShell: () => false,
+  isAndroidShell: () => isAndroidShell(),
+}));
+
+vi.mock("sonner", () => ({ toast: { error: (message: string) => toastError(message) } }));
 
 vi.mock("@/lib/host", () => ({
   getOmnigentHostConfig: () => getOmnigentHostConfig(),
+  getEmbedRoot: () => null,
+  isDatabricksWorkspace: () => false,
 }));
 
 vi.mock("@/lib/identity", () => ({
@@ -29,6 +40,7 @@ vi.mock("@/components/ui/spinner", () => ({
   Spinner: () => <span data-testid="spinner" />,
 }));
 
+import { captureDownloads } from "@/test/downloadTestHelpers";
 import type {
   InlineImage as InlineImageComponent,
   SessionImage as SessionImageComponent,
@@ -57,6 +69,10 @@ afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
   vi.clearAllMocks();
+  // Also drop queued answers a test left unread, so they don't reach the next test.
+  authenticatedFetch.mockReset();
+  vi.restoreAllMocks();
+  isAndroidShell.mockReturnValue(false);
 });
 
 describe("SessionImage (standalone, no host fetcher)", () => {
@@ -86,6 +102,96 @@ describe("SessionImage (standalone, no host fetcher)", () => {
     );
   });
 
+  it("reloads an image the rate limiter refused once the page's recovery gets it through", async () => {
+    // The browser loads the <img> itself, so one authenticated read learns it was a 429;
+    // the page's rate-limit recovery then reads it again and the image loads again.
+    const { runRateLimitRecoveries } = await import("@/lib/throttleWindow");
+    authenticatedFetch
+      .mockResolvedValueOnce(new Response(null, { status: 429 }))
+      .mockResolvedValueOnce(new Response("x", { status: 200 }));
+    render(<SessionImage path="/v1/sessions/a/files/x/content" alt="diagram" />);
+    fireEvent.error(screen.getByRole("img", { name: "diagram" }));
+    await waitFor(() => expect(authenticatedFetch).toHaveBeenCalledTimes(1));
+    expect(screen.getByRole("img", { name: "diagram" })).toHaveAttribute(
+      "src",
+      "/v1/sessions/a/files/x/content",
+    );
+
+    expect(await runRateLimitRecoveries()).toBe(false);
+    await waitFor(() =>
+      expect(screen.getByRole("img", { name: "diagram" })).toHaveAttribute(
+        "src",
+        "/v1/sessions/a/files/x/content?reload=1",
+      ),
+    );
+    // Loaded, so the recovery has nothing left to retry.
+    await runRateLimitRecoveries();
+    expect(authenticatedFetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("leaves an image that failed for another reason as it is", async () => {
+    const { runRateLimitRecoveries } = await import("@/lib/throttleWindow");
+    authenticatedFetch.mockResolvedValue(new Response(null, { status: 404 }));
+    render(<SessionImage path="/v1/sessions/a/files/gone/content" alt="diagram" />);
+    fireEvent.error(screen.getByRole("img", { name: "diagram" }));
+    await waitFor(() => expect(authenticatedFetch).toHaveBeenCalledTimes(1));
+
+    await runRateLimitRecoveries();
+    expect(authenticatedFetch).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("img", { name: "diagram" })).toHaveAttribute(
+      "src",
+      "/v1/sessions/a/files/gone/content",
+    );
+  });
+
+  it("loads a readable image once more, then leaves one that still fails as it is", async () => {
+    // A readable answer may mean the limit lifted between the image's refused load and
+    // its read, so it loads once more; failing again after that, it doesn't decode.
+    const { runRateLimitRecoveries } = await import("@/lib/throttleWindow");
+    authenticatedFetch.mockResolvedValue(new Response("x", { status: 200 }));
+    render(<SessionImage path="/v1/sessions/a/files/x/content" alt="diagram" />);
+    fireEvent.error(screen.getByRole("img", { name: "diagram" }));
+    await waitFor(() =>
+      expect(screen.getByRole("img", { name: "diagram" })).toHaveAttribute(
+        "src",
+        "/v1/sessions/a/files/x/content?reload=1",
+      ),
+    );
+
+    fireEvent.error(screen.getByRole("img", { name: "diagram" }));
+    await waitFor(() => expect(authenticatedFetch).toHaveBeenCalledTimes(2));
+    await runRateLimitRecoveries();
+    expect(authenticatedFetch).toHaveBeenCalledTimes(2);
+    expect(screen.getByRole("img", { name: "diagram" })).toHaveAttribute(
+      "src",
+      "/v1/sessions/a/files/x/content?reload=1",
+    );
+  });
+
+  it("leaves nothing behind when a refused image goes away before its read answers", async () => {
+    const { runRateLimitRecoveries } = await import("@/lib/throttleWindow");
+    let answer!: (res: Response) => void;
+    authenticatedFetch.mockReturnValueOnce(
+      new Promise<Response>((resolve) => {
+        answer = resolve;
+      }),
+    );
+    const { unmount } = render(
+      <SessionImage path="/v1/sessions/a/files/x/content" alt="diagram" />,
+    );
+    fireEvent.error(screen.getByRole("img", { name: "diagram" }));
+    unmount();
+    answer(new Response(null, { status: 429 }));
+    // Let the read's answer reach the component, as it would after the page moved on.
+    await new Promise((resolve) => {
+      setTimeout(resolve, 0);
+    });
+
+    // The image is gone, so the page's recovery has nothing of it to read again.
+    await runRateLimitRecoveries();
+    expect(authenticatedFetch).toHaveBeenCalledTimes(1);
+  });
+
   it("keeps the image while the path is unresolved", () => {
     // WHY: no session loaded yet means nothing has failed — a stray error on
     // the src-less <img> must not latch and strand the slot on a chip.
@@ -94,6 +200,47 @@ describe("SessionImage (standalone, no host fetcher)", () => {
     fireEvent.error(img);
 
     expect(screen.getByRole("img", { name: "pending" }).tagName).toBe("IMG");
+  });
+
+  it("downloads a user attachment from the file path its image loads", () => {
+    const clicked = captureDownloads();
+    render(
+      <SessionImage
+        path="/v1/sessions/a/resources/files/x/content"
+        alt="shot.png"
+        variant="userAttachment"
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Download image: shot.png" }));
+
+    expect(clicked).toEqual([["/v1/sessions/a/resources/files/x/content", "shot.png"]]);
+    expect(authenticatedFetch).not.toHaveBeenCalled();
+  });
+
+  it("reports a failed download once the slow response arrives", async () => {
+    // The Android shell saves through the app's transport, which can fail.
+    isAndroidShell.mockReturnValue(true);
+    let respond: (response: { ok: boolean; status: number; statusText: string }) => void = () => {};
+    authenticatedFetch.mockReturnValue(
+      new Promise((resolve) => {
+        respond = resolve;
+      }),
+    );
+    render(
+      <SessionImage
+        path="/v1/sessions/a/resources/files/x/content"
+        alt="shot.png"
+        variant="userAttachment"
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Download image: shot.png" }));
+    expect(authenticatedFetch).toHaveBeenCalledWith("/v1/sessions/a/resources/files/x/content");
+    expect(toastError).not.toHaveBeenCalled();
+
+    respond({ ok: false, status: 503, statusText: "Service Unavailable" });
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith("Download failed"));
   });
 
   it("reserves a square for a user attachment before its session path resolves", () => {
@@ -149,6 +296,29 @@ describe("SessionImage (embedded, host fetcher present)", () => {
     expect(image.closest("div")).toHaveClass("size-20");
     expect(image).toHaveClass("max-h-20", "max-w-20", "object-contain");
     expect(screen.getByRole("button", { name: "Zoom image: shot.png" })).toHaveClass("size-20");
+  });
+
+  it("downloads the fetched bytes without a second request", async () => {
+    let resolveFetch: (response: { ok: boolean; blob: () => Promise<Blob> }) => void = () => {};
+    authenticatedFetch.mockImplementation(
+      () =>
+        new Promise<{ ok: boolean; blob: () => Promise<Blob> }>((resolve) => {
+          resolveFetch = resolve;
+        }),
+    );
+    const clicked = captureDownloads();
+    render(<SessionImage path="/thumbnail" alt="shot.png" variant="userAttachment" />);
+    expect(screen.queryByRole("button", { name: "Download image: shot.png" })).toBeNull();
+
+    const bytes = new Blob(["x"], { type: "image/png" });
+    resolveFetch({ ok: true, blob: () => Promise.resolve(bytes) });
+    fireEvent.click(await screen.findByRole("button", { name: "Download image: shot.png" }));
+
+    // Saved from the held bytes, so evicting the cached URL can't break it.
+    expect(createObjectURL).toHaveBeenCalledTimes(2);
+    expect(createObjectURL).toHaveBeenLastCalledWith(bytes);
+    expect(clicked).toEqual([["blob:fake-url", "shot.png"]]);
+    expect(authenticatedFetch).toHaveBeenCalledOnce();
   });
 
   it("keeps a failed user attachment in the same square", async () => {
