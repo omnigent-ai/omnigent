@@ -318,6 +318,40 @@ async def test_wait_out_rate_limits_without_the_feature_fails_at_once(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("outcomes", "expected"),
+    [
+        pytest.param([502, 200], 502, id="502-returned"),
+        pytest.param([httpx.ReadError, 200], httpx.ReadError, id="reset-raised"),
+        pytest.param([429, 200], 200, id="429-still-retried"),
+    ],
+)
+async def test_wait_out_rate_limits_turned_off_during_the_wait_sends_no_transient_retry(
+    monkeypatch: pytest.MonkeyPatch,
+    outcomes: list[int | type[httpx.TransportError]],
+    expected: int | type[httpx.TransportError],
+) -> None:
+    """The feature turned off while waiting stops a transient resend, not a 429's."""
+    client, sleeps, methods = _flaky_client(monkeypatch, outcomes, on=True)
+
+    async def _sleep_then_turn_off(delay: float) -> None:
+        sleeps.append(delay)
+        monkeypatch.delenv("OMNIGENT_FEATURES")
+
+    monkeypatch.setattr(http_retry, "_sleep", _sleep_then_turn_off)
+    async with client:
+        if isinstance(expected, int):
+            response = await http_retry.wait_out_rate_limits(lambda: client.get("/v1/x"))
+            assert response.status_code == expected
+        else:
+            with pytest.raises(expected):
+                await http_retry.wait_out_rate_limits(lambda: client.get("/v1/x"))
+
+    assert len(methods) == (2 if expected == 200 else 1)
+    assert len(sleeps) == 1
+
+
+@pytest.mark.asyncio
 async def test_wait_out_rate_limits_raises_the_last_failure_once_the_budget_is_spent(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

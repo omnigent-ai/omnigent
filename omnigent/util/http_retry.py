@@ -212,8 +212,10 @@ async def wait_out_rate_limits(
     connect failure to another machine on any request. A write without a key, such as a
     ``POST``, is never sent again after its outcome became unknown. *send* is expected to
     read the whole response, as ``client.get(path)`` does, so a read failed partway is
-    sent again in full, and not follow redirects: a redirected request's failure isn't
-    waited out.
+    sent again in full, and not follow redirects: a response that followed one isn't
+    waited out, but a redirect followed inside *send* can't be told apart from a direct
+    request when it fails in transport. The feature is read at each transient failure and
+    again before its resend.
 
     :param send: Builds and sends one attempt, e.g. ``lambda: client.get(path)``.
     :param budget_s: Seconds to keep trying, counted from the first send, e.g. ``60.0``.
@@ -229,12 +231,14 @@ async def wait_out_rate_limits(
     last_send = False
     while True:
         response: httpx.Response | None = None
+        failure: httpx.TransportError | None = None
         try:
             response = await send()
         except httpx.TransportError as error:
             # A failure that took the whole budget, such as a read timeout, ends it.
             if last_send or not _transient_send_failure(error=error) or _clock() >= deadline:
                 raise
+            failure = error
         else:
             limited = response.status_code == 429
             if last_send or not (limited or _transient_send_failure(response=response)):
@@ -251,6 +255,12 @@ async def wait_out_rate_limits(
         if response is not None:
             await response.aclose()
         await _sleep(wait)
+        if (response is None or response.status_code != 429) and not transient_retries_enabled():
+            # Turned off during the wait: hand back the failure instead of sending again.
+            if response is None:
+                assert failure is not None
+                raise failure
+            return response
 
 
 def _transient_send_failure(
