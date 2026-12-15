@@ -1323,9 +1323,11 @@ def test_inject_user_message_via_tui_raises_when_turn_never_starts(
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr("subprocess.run", _fake_run)
-    # agy never took the draft, so it is not sent; a resend then stops at the draft left behind.
-    with pytest.raises(AgyMessageNotSentError, match="draft is still visible"):
+    with pytest.raises(RuntimeError, match="draft is still visible") as raised:
         inject_user_message_via_tui(bridge_dir, content=content, timeout_s=0.5)
+    # agy may still read an Enter it was sent; a resend stops at the draft left behind.
+    assert not isinstance(raised.value, AgyMessageNotSentError)
+    assert "check the Terminal before resending" in str(raised.value)
     assert enters
 
 
@@ -1693,12 +1695,14 @@ _AGY_RUNNING_DRAFT_PANE = f"{'─' * 60}\n> hi\n{'─' * 60}\nesc to cancel"
 
 
 @pytest.mark.parametrize(
-    ("screen", "draft", "key"),
+    ("screen", "draft", "key", "presses"),
     [
-        (_AGY_IDLE_COMPOSER_PANE, _AGY_DRAFT_PANE, "Enter"),
-        (_AGY_RUNNING_PANE, _AGY_RUNNING_DRAFT_PANE, "M-m"),
+        (_AGY_IDLE_COMPOSER_PANE, _AGY_DRAFT_PANE, "Enter", 1),
+        (_AGY_RUNNING_PANE, _AGY_RUNNING_DRAFT_PANE, "M-m", 1),
+        # agy takes the last Enter, but the screen is lost before the bridge sees the box empty.
+        (_AGY_IDLE_COMPOSER_PANE, _AGY_DRAFT_PANE, "Enter", 3),
     ],
-    ids=["after-enter", "after-alt-m"],
+    ids=["after-enter", "after-alt-m", "after-final-enter"],
 )
 def test_unreadable_pane_after_omnigent_typed_says_what_was_sent(
     tmp_path: Path,
@@ -1708,18 +1712,23 @@ def test_unreadable_pane_after_omnigent_typed_says_what_was_sent(
     screen: str,
     draft: str,
     key: str,
+    presses: int,
 ) -> None:
     """After a submit key the message may be sent, so the error must not invite a resend."""
     bridge_dir = tmp_path / "bridge"
     write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
     agy_pane.screen = screen
     agy_pane.reactions = {"paste-buffer": draft}
+    pressed = {"n": 0}
 
     def _run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
-        """Lose the pane's screen once *key* has been typed; the draft stays in place."""
+        """Lose the pane's screen once *key* has been typed *presses* times."""
         result = agy_pane.run(cmd, **kwargs)
         if cmd[-1] == key:
-            agy_pane.capture_fault = "exit_status"
+            pressed["n"] += 1
+            if pressed["n"] == presses:
+                agy_pane.screen = _AGY_RUNNING_PANE
+                agy_pane.capture_fault = "exit_status"
         return result
 
     monkeypatch.setattr("subprocess.run", _run)
@@ -1729,6 +1738,7 @@ def test_unreadable_pane_after_omnigent_typed_says_what_was_sent(
     assert "typed nothing" not in str(raised.value)
     assert not isinstance(raised.value, AgyMessageNotSentError)
     assert agy_pane.typed[-1][-1] == key
+    assert pressed["n"] == presses
 
 
 def test_trust_note_written_while_omnigent_types_is_dropped(

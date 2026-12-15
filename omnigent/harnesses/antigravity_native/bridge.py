@@ -2701,7 +2701,8 @@ def _submit_and_verify(
         if _draft_in_input_region(pane, needle, baseline_region, extra_needles=extra_needles):
             _type_into_agy(bridge_dir, socket_path, "send-keys", "-t", tmux_target, "Enter")
         return
-    last_pane = pane
+    # Only a screen read after the latest Enter shows what agy did with it.
+    seen_after_enter: str | None = None
     for attempt in range(_MAX_SUBMIT_ATTEMPTS):
         # Re-check liveness each attempt: if the TUI exited between the paste and
         # now, every capture fails and the draft never clears — so fail
@@ -2715,7 +2716,7 @@ def _submit_and_verify(
                 "restart the session"
             )
         if attempt:
-            last_pane = _pane_for_submit_key(
+            pane = _pane_for_submit_key(
                 bridge_dir,
                 socket_path,
                 tmux_target,
@@ -2723,12 +2724,13 @@ def _submit_and_verify(
                 no_input_box=_NO_INPUT_BOX_AFTER_SUBMIT,
             )
             if not _draft_in_input_region(
-                last_pane, needle, baseline_region, extra_needles=extra_needles
+                pane, needle, baseline_region, extra_needles=extra_needles
             ):
                 return  # agy took the earlier Enter just after the last look
             _type_into_agy(bridge_dir, socket_path, "send-keys", "-t", tmux_target, "Enter")
         else:
             _type_first_submit_key(bridge_dir, socket_path, tmux_target, "Enter")
+        seen_after_enter = None
         deadline = time.monotonic() + _SUBMIT_VERIFY_TIMEOUT_S
         while time.monotonic() < deadline:
             if not _session_alive(socket_path, tmux_target):
@@ -2737,21 +2739,20 @@ def _submit_and_verify(
                     "restart the session"
                 )
             pane = _capture_pane(socket_path, tmux_target)
-            last_pane = pane or last_pane
-            if pane and not _draft_in_input_region(
-                pane, needle, baseline_region, extra_needles=extra_needles
-            ):
-                return
+            if pane:
+                seen_after_enter = pane
+                if not _draft_in_input_region(
+                    pane, needle, baseline_region, extra_needles=extra_needles
+                ):
+                    return
             time.sleep(_TMUX_POLL_INTERVAL_S)
-    draft_visible = _draft_in_input_region(
-        last_pane, needle, baseline_region, extra_needles=extra_needles
-    )
-    # A draft every Enter left in the box was never taken; a resend stops at that draft.
-    not_taken = AgyMessageNotSentError if draft_visible else RuntimeError
-    raise not_taken(
-        "agy did not accept the submitted message; the draft is still visible "
-        "in the input box; "
-        f"draft_visible={draft_visible}; pane_tail:\n{_format_pane_debug_tail(last_pane)}"
+    if seen_after_enter is None:
+        raise RuntimeError(_UNREADABLE_AFTER_SUBMIT)
+    # agy may still read an Enter it was sent, so a draft on screen does not prove it unsent.
+    raise RuntimeError(
+        "agy did not accept the submitted message; the draft is still visible in the "
+        "input box; check the Terminal before resending; "
+        f"pane_tail:\n{_format_pane_debug_tail(seen_after_enter)}"
     )
 
 
