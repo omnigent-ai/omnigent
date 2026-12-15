@@ -1254,9 +1254,7 @@ def repair_sandbox_manager(
             if live:
                 assert task is not None
                 if payload.get(INITIALIZING_FIELD) == task.id:
-                    _refuse_a_start_in_flight(
-                        tasks, task, running_since=int(time.time()) - SETTLE_SECONDS
-                    )
+                    _refuse_a_start_in_flight(tasks, task)
                 # The watcher still exists, so its own transcript is the newest state.
                 recovery = _settle_and_read(factory, tasks, task, payload, interrupt, recovery)
             elif recovery is None:
@@ -1300,13 +1298,17 @@ def repair_sandbox_manager(
     return found
 
 
-def _refuse_a_start_in_flight(
-    tasks: ScheduledTaskStore, task: ScheduledTask, *, running_since: int
-) -> None:
+def _refuse_a_start_in_flight(tasks: ScheduledTaskStore, task: ScheduledTask) -> None:
     """A marked first start still in flight answers Repair; a paused or idle one is replaced."""
+    from omnigent.server.scheduled.run_reconciler import STALE_RUN_MAX_AGE_SECONDS
+
     if task.state != "active" or task.session_id is None:
         return
-    if tasks.get_in_flight_run_for_conversation(task.session_id, running_since=running_since):
+    now = int(time.time())
+    run = tasks.get_in_flight_run_for_conversation(
+        task.session_id, running_since=now - STALE_RUN_MAX_AGE_SECONDS
+    )
+    if run is not None and (run.fired_at or run.scheduled_at) > now - SETTLE_SECONDS:
         raise OmnigentError(ALREADY_STARTING, code=ErrorCode.CONFLICT)
 
 

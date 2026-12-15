@@ -349,6 +349,7 @@ def _crash_once(monkeypatch: Any, owner: Any, name: str, error: Exception) -> No
         "paused_by_old_replica",
         "bound_never_replied",
         "replacement_gone",
+        "hour_old_check",
     ],
 )
 async def test_after_a_crash_a_later_repair_restores_one_watcher_from_the_saved_record(
@@ -375,7 +376,36 @@ async def test_after_a_crash_a_later_repair_restores_one_watcher_from_the_saved_
     assert earlier.status_code == 202, earlier.text
     assert len(_lead_inputs(app, project)) == 1
     first = None
-    if crash == "no_watcher":
+    if crash == "hour_old_check":
+        from omnigent.stores.scheduled_task_store.sqlalchemy_store import _RUNNING_RUN_READ_LIMIT
+
+        # A full page exercises the read-time stale-run backstop as well as the start guard.
+        in_flight_runs = [
+            tasks.create_run(
+                uuid.uuid4().hex,
+                watcher.id,
+                "running",
+                int(time.time()),
+                fired_at=int(time.time()) - 3600,
+                conversation_id=watcher.session_id,
+            )
+            for _ in range(_RUNNING_RUN_READ_LIMIT)
+        ]
+        conversations = app.state.factory.conversation_store
+        conversations.set_session_live_status(watcher.session_id, "running")
+        settled_runs: list[Any] = []
+
+        async def interrupt_old_check(
+            _request: Any, session_id: str, *, route_only: bool = False
+        ) -> None:
+            if route_only:
+                return
+            assert session_id == watcher.session_id
+            settled_runs.extend(tasks.get_run(run.id) for run in in_flight_runs)
+            conversations.set_session_live_status(session_id, "idle")
+
+        monkeypatch.setattr(app.state, "session_interrupt", interrupt_old_check, raising=False)
+    elif crash == "no_watcher":
         # A link saved by a server that could not start a sandbox manager has no watcher.
         app.state.factory.beta.update_claim_metadata(
             project,
@@ -452,6 +482,9 @@ async def test_after_a_crash_a_later_repair_restores_one_watcher_from_the_saved_
         assert held.status_code == 409 and "already starting" in held.text
         await _recover(app, first.id, fake)
     repaired = await _repair(client, project, binding)
+    if crash == "hour_old_check":
+        assert len(settled_runs) == len(in_flight_runs)
+        assert all(run.status == "running" and run.error is None for run in settled_runs)
     assert repaired.status_code == 200, repaired.text
     residual = repaired.json()["manager_residual"]
     [current] = _watchers(app, project, binding["id"], owner)
