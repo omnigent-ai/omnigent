@@ -2916,6 +2916,10 @@ def create_app(
             if (factory := getattr(app.state, "factory", None)) is not None
             else None
         ),
+        launch_window_enabled=lambda: (
+            (factory := getattr(app.state, "factory", None)) is not None
+            and factory.may_be_enabled()
+        ),
     )
     user_settings_store = open_user_settings_store(conversation_store)
     background_title_coordinator = BackgroundSessionTitleCoordinator(

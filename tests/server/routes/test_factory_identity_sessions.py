@@ -336,6 +336,8 @@ async def test_role_creation_off_path_matches_mains_statement_count(
         ("factory", True, False, 0),  # a session that isn't an identity's
         # Three reads (project, Lead witness, identity), each with its connection PRAGMAs.
         ("factory", True, True, 9),
+        # Deployment on, project off: one project read, with its connection PRAGMAs.
+        ("factory", False, True, 3),
     ],
 )
 async def test_launch_window_statement_budget(

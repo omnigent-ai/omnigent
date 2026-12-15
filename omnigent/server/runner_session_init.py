@@ -128,9 +128,11 @@ class RunnerSessionInitializer:
         agent_store: AgentStore | None = None,
         agent_cache: AgentCache | None = None,
         launch_window: Callable[[Conversation], int | None] | None = None,
+        launch_window_enabled: Callable[[], bool] | None = None,
     ) -> None:
         self._registry = registry
         self._launch_window = launch_window
+        self._launch_window_enabled = launch_window_enabled
         self._server_version = server_version
         build_info = _read_build_info()
         self._diagnostic_context = {
@@ -156,7 +158,10 @@ class RunnerSessionInitializer:
         read is logged and leaves the stored launch labels in place, so it never fails
         the init.
         """
-        if self._launch_window is None:
+        # The deployment gate is read live, before any slot or thread hop.
+        if self._launch_window is None or (
+            self._launch_window_enabled is not None and not self._launch_window_enabled()
+        ):
             return None
         try:
             async with store_slots or nullcontext():
