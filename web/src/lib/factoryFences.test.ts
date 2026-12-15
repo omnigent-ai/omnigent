@@ -13,13 +13,18 @@ describe("parseFactoryFence", () => {
     });
   });
 
+  it("ignores keys it doesn't know, which a newer server may add", () => {
+    expect(
+      parseFactoryFence("factory-mandate-proposal", `{"id": "${ID}", "summary": "Ship daily."}`),
+    ).toEqual({ kind: "mandate-proposal", proposalId: ID });
+  });
+
   it.each([
     ["another info string", "json", `{"id": "${ID}"}`],
     ["no info string", "", `{"id": "${ID}"}`],
     ["invalid JSON", "factory-mandate-proposal", `{"id": "${ID}"`],
     ["an array", "factory-mandate-proposal", `["${ID}"]`],
     ["a bare id", "factory-mandate-proposal", `"${ID}"`],
-    ["an extra key", "factory-mandate-proposal", `{"id": "${ID}", "text": "Ship daily."}`],
     ["no id", "factory-mandate-proposal", "{}"],
     ["a numeric id", "factory-mandate-proposal", '{"id": 42}'],
     ["a short id", "factory-mandate-proposal", `{"id": "${ID.slice(1)}"}`],

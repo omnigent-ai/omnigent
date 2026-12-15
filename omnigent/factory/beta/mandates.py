@@ -9,10 +9,9 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal
 from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, ConfigDict
 
-from omnigent.db.envelope import EnvelopeCipherUnavailableError
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.beta.routes import BetaCaller, BetaGate
-from omnigent.factory.beta.store import PAGE_MAX, BetaStoreError, Doc
+from omnigent.factory.beta.store import PAGE_MAX, BetaStoreError, Doc, cipher_unavailable
 from omnigent.factory.instructions import UNTRUSTED_INPUT_NOTICE, WRAPPER_TAGS, defuse_tags
 from omnigent.factory.project_settings import validate_mandate
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE
@@ -34,11 +33,11 @@ class ProposalInput(BaseModel):
     text: str
 
 
-class AcceptInput(BaseModel):
-    """An accept; *text*, when given, is the mandate the person edited it into."""
+class EditedAcceptInput(BaseModel):
+    """The mandate a person edited a proposal into, to save in its place."""
 
     model_config = ConfigDict(extra="forbid")
-    text: str | None = None
+    text: str
 
 
 def _proposal_text(doc: Doc) -> str | None:
@@ -67,7 +66,12 @@ def _record_outcome(
             proposal_id,
             {"v": 1, "outcome": outcome, "text": text},
         )
-    except (BetaStoreError, EnvelopeCipherUnavailableError):
+    except BetaStoreError:
+        _log.warning("Could not record a mandate proposal's outcome", exc_info=True)
+    except Exception as exc:
+        # A cipher outage can arrive wrapped by SQLAlchemy; anything else is a real bug.
+        if not cipher_unavailable(exc):
+            raise
         _log.warning("Could not record a mandate proposal's outcome", exc_info=True)
 
 
@@ -190,21 +194,22 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             raise OmnigentError("Proposal not found", code=ErrorCode.NOT_FOUND)
         return state
 
-    @router.post(path + "/{proposal_id}/accept")
-    async def accept(
-        request: Request,
-        proposal_id: str,
-        caller: Annotated[BetaCaller, Depends(gate.project(min_level=LEVEL_MANAGE))],
-        body: AcceptInput | None = None,
-    ) -> dict[str, bool]:
-        edited = None if body is None or body.text is None else validate_mandate(body.text)
+    def resolve_accept(
+        request: Request, caller: BetaCaller, proposal_id: str, edited: str | None
+    ) -> tuple[Outcome, Any]:
+        """Make the proposal, or *edited* text in its place, the mandate.
 
-        def save() -> Any:
-            runtime = request.app.state.factory
-            doc = runtime.beta.get_doc(caller.project.id, "mandate_proposal", proposal_id)
-            if doc is None or (text := _proposal_text(doc)) is None:
-                raise OmnigentError("Proposal not found", code=ErrorCode.NOT_FOUND)
-            mandate = text if edited is None else edited
+        The proposal is claimed by deleting it first, so a concurrent accept or dismiss
+        of it gets NOT_FOUND rather than recording an outcome that didn't happen.
+        """
+        runtime = request.app.state.factory
+        doc = runtime.beta.get_doc(caller.project.id, "mandate_proposal", proposal_id)
+        if doc is None or (text := _proposal_text(doc)) is None:
+            raise OmnigentError("Proposal not found", code=ErrorCode.NOT_FOUND)
+        if not runtime.beta.delete_doc(caller.project.id, "mandate_proposal", proposal_id):
+            raise OmnigentError("Proposal not found", code=ErrorCode.NOT_FOUND)
+        mandate = text if edited is None else edited
+        try:
             project = runtime.settings.update(
                 caller.project.id,
                 actor_user_id=caller.user_id,
@@ -213,16 +218,40 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             )
             if project is None:
                 raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
-            runtime.beta.delete_doc(caller.project.id, "mandate_proposal", proposal_id)
-            outcome: Outcome = "accepted" if mandate == text else "edited"
-            _record_outcome(runtime, caller.project.id, proposal_id, outcome, text)
-            return project, outcome == "edited"
+        except Exception:
+            # Nothing was saved: put the claimed proposal back so it can be tried again.
+            runtime.beta.put_doc(caller.project.id, "mandate_proposal", proposal_id, doc.payload)
+            raise
+        outcome: Outcome = "accepted" if mandate == text else "edited"
+        _record_outcome(runtime, caller.project.id, proposal_id, outcome, text)
+        return outcome, project
 
-        project, saved_edit = await asyncio.to_thread(save)
+    @router.post(path + "/{proposal_id}/accept")
+    async def accept(
+        request: Request,
+        proposal_id: str,
+        caller: Annotated[BetaCaller, Depends(gate.project(min_level=LEVEL_MANAGE))],
+    ) -> dict[str, bool]:
+        _, project = await asyncio.to_thread(resolve_accept, request, caller, proposal_id, None)
         # Running sessions get the accepted mandate, as with a settings edit.
         refresh_after_project_text_edit(request.app, project)
-        # Says whether the edit was saved: a server without edited accepts drops the text.
-        return {"accepted": True, "edited": saved_edit}
+        return {"accepted": True}
+
+    # Its own route, so a server without it refuses an edit instead of accepting the
+    # proposal as written.
+    @router.post(path + "/{proposal_id}/accept-edited")
+    async def accept_edited(
+        request: Request,
+        proposal_id: str,
+        body: EditedAcceptInput,
+        caller: Annotated[BetaCaller, Depends(gate.project(min_level=LEVEL_MANAGE))],
+    ) -> dict[str, bool]:
+        edited = validate_mandate(body.text)
+        outcome, project = await asyncio.to_thread(
+            resolve_accept, request, caller, proposal_id, edited
+        )
+        refresh_after_project_text_edit(request.app, project)
+        return {"accepted": True, "edited": outcome == "edited"}
 
     @router.post(path + "/{proposal_id}/dismiss")
     async def dismiss(

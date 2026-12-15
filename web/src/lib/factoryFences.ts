@@ -21,7 +21,8 @@ const PROPOSAL_ID = /^[0-9a-f]{32}$/;
  * The card a fenced block asks for, or `null` for any other block, which stays code.
  *
  * @param language - The block's info string, lowercased.
- * @param body - The block's text: exactly `{"id": "<proposal id>"}`, with no other keys.
+ * @param body - The block's text, a JSON object with `"id": "<proposal id>"`. Unknown keys
+ *   are ignored, so a newer server can add one without older clients dropping the card.
  */
 export function parseFactoryFence(language: string, body: string): FactoryFence | null {
   if (language !== MANDATE_PROPOSAL_FENCE) return null;
@@ -32,9 +33,7 @@ export function parseFactoryFence(language: string, body: string): FactoryFence 
     return null;
   }
   if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
-  const { id, ...rest } = value as Record<string, unknown>;
-  if (Object.keys(rest).length > 0 || typeof id !== "string" || !PROPOSAL_ID.test(id)) {
-    return null;
-  }
+  const { id } = value as Record<string, unknown>;
+  if (typeof id !== "string" || !PROPOSAL_ID.test(id)) return null;
   return { kind: "mandate-proposal", proposalId: id };
 }

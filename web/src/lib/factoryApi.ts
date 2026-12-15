@@ -1541,16 +1541,25 @@ function mandateProposalPath(projectId: string, proposalId: string, action: stri
   );
 }
 
-/** Make a proposal the mandate, or *edited* text in its place (Manager or owner, in person). */
+/** Make a proposal the mandate (Manager or owner, in person). */
 export function acceptMandateProposal(
   projectId: string,
   proposalId: string,
-  edited?: string,
-): Promise<{ accepted: boolean; edited?: boolean }> {
-  const path = mandateProposalPath(projectId, proposalId, "accept");
-  return edited === undefined
-    ? request(path, { method: "POST" })
-    : send(path, "POST", { text: edited });
+): Promise<{ accepted: boolean }> {
+  return request(mandateProposalPath(projectId, proposalId, "accept"), { method: "POST" });
+}
+
+/**
+ * Save *text*, the person's edit of a proposal, as the mandate in its place (Manager or
+ * owner, in person). A server without edited accepts answers its unmatched route and
+ * changes nothing; `edited` says whether the text differed from the proposal.
+ */
+export function acceptEditedMandateProposal(
+  projectId: string,
+  proposalId: string,
+  text: string,
+): Promise<{ accepted: boolean; edited: boolean }> {
+  return send(mandateProposalPath(projectId, proposalId, "accept-edited"), "POST", { text });
 }
 
 /** Where a proposal stands: waiting, or how a person resolved it. */

@@ -10,8 +10,10 @@ import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Textarea } from "@/components/ui/textarea";
 import {
+  acceptEditedMandateProposal,
   acceptMandateProposal,
   dismissMandateProposal,
+  factoryFilesUnsupported,
   factoryKeys,
   getMandateProposalState,
   listMandateProposals,
@@ -21,10 +23,12 @@ import {
   type MandateProposalStatus,
 } from "@/lib/factoryApi";
 import { countHiddenCharacters } from "@/lib/hiddenCharacters";
-import { LEVEL_MANAGE } from "@/lib/permissionsApi";
 import { isRetryableRequestError } from "@/lib/queryRetry";
 import { ApiError } from "@/lib/sessionsApi";
+import { Link } from "@/lib/routing";
 import { cn } from "@/lib/utils";
+import { teamAccess } from "@/projectHome/FactoryTeamDialog";
+import { projectHomePath } from "@/projectHome/projectHomeNavigation";
 import { TextLineDiff } from "@/projectHome/TextLineDiff";
 import { MANDATE_PREVIEW_CLASS, mandateTooLarge, sameMandate } from "@/projectHome/mandateText";
 import { FilePathAwareMessageResponse } from "./ChatMarkdown";
@@ -59,7 +63,13 @@ export function MandateProposalCard({
   /** The block as code, shown when the proposal can't be found in the session's project. */
   fallback: ReactNode;
 }) {
-  const { projectId, settings, sessionLoading } = useFenceCardProject();
+  const {
+    projectId,
+    settings,
+    projectName,
+    owner,
+    loading: projectLoading,
+  } = useFenceCardProject();
   const known = settings.data?.enabled === true && settings.data.beta_available === true;
   const tracked = known && projectId !== null ? projectId : null;
   const proposals = useQuery({
@@ -97,8 +107,12 @@ export function MandateProposalCard({
   let cardState: CardState | null = null;
   let text: string | null = null;
   if (listed !== undefined) {
+    // Only the same session's later proposal replaces it; other roles propose on their own.
     const newer = proposals.data!.items.some(
-      (item) => item.id !== listed.id && item.updated_at > listed.updated_at,
+      (item) =>
+        item.id !== listed.id &&
+        item.source_session_id === listed.source_session_id &&
+        item.updated_at > listed.updated_at,
     );
     cardState = newer ? "replaced" : "pending";
     text = listed.text;
@@ -109,12 +123,13 @@ export function MandateProposalCard({
     cardState = "gone";
   }
 
-  const canAccept = known && (settings.data?.permission_level ?? 0) >= LEVEL_MANAGE;
+  const canAccept = known && teamAccess(owner, settings.data?.permission_level ?? 0).canManage;
   const open = cardState === "pending" || cardState === "replaced";
   const current = settings.data?.mandate ?? null;
-  const [editing, setEditing] = useState(false);
+  const [editingOpen, setEditing] = useState(false);
+  // A proposal resolved elsewhere mid-edit leaves nothing to save the edit to.
+  const editing = editingOpen && open;
   const [draft, setDraft] = useState("");
-  const [editDropped, setEditDropped] = useState(false);
 
   const settle = (next: MandateProposalState, proposed: string) => {
     if (tracked === null) return;
@@ -135,20 +150,21 @@ export function MandateProposalCard({
         await dismissMandateProposal(tracked!, proposalId);
         return "dismissed" as const;
       }
-      const result = await acceptMandateProposal(tracked!, proposalId, action.edited);
-      // Only the server's word counts: one without edited accepts saves the proposal as is.
-      return result.edited === true ? ("edited" as const) : ("accepted" as const);
+      if (action.edited === undefined) {
+        await acceptMandateProposal(tracked!, proposalId);
+        return "accepted" as const;
+      }
+      const result = await acceptEditedMandateProposal(tracked!, proposalId, action.edited);
+      return result.edited ? ("edited" as const) : ("accepted" as const);
     },
-    onSuccess: (outcome, action) => {
+    onSuccess: (outcome) => {
       setEditing(false);
-      setEditDropped(
-        outcome === "accepted" && action.edited !== undefined && action.edited !== text,
-      );
       settle(outcome, text ?? "");
     },
     // Someone may have resolved it elsewhere meanwhile; the list and its state say how.
-    onError: () => {
-      if (tracked === null) return;
+    onError: (error) => {
+      // A server without edited accepts changed nothing; keep the draft.
+      if (tracked === null || factoryFilesUnsupported(error)) return;
       void client.invalidateQueries({ queryKey: factoryKeys.mandateProposals(tracked) });
       void client.invalidateQueries({
         queryKey: factoryKeys.mandateProposalState(tracked, proposalId),
@@ -158,8 +174,7 @@ export function MandateProposalCard({
 
   // Nothing to show here: another session, another project, Factory off or an unknown id.
   const loading =
-    sessionLoading ||
-    (projectId !== null && settings.isPending) ||
+    projectLoading ||
     (tracked !== null && (proposals.isPending || (listed === undefined && status.isPending)));
   if (cardState === null && !loading) return fallback;
 
@@ -191,8 +206,20 @@ export function MandateProposalCard({
       )}
       {cardState === "edited" && (
         <p className="text-sm text-muted-foreground">
-          The saved mandate differs from this proposal. Edit mandate in the project’s ⋯ menu shows
-          it.
+          The saved mandate differs from this proposal.{" "}
+          {projectName !== null ? (
+            <>
+              <Link
+                to={projectHomePath(projectName, projectId ?? undefined)}
+                className="text-foreground underline-offset-2 hover:underline"
+              >
+                {projectName}
+              </Link>
+              ’s Edit mandate, in its ⋯ menu, shows it.
+            </>
+          ) : (
+            "The project’s Edit mandate, in its ⋯ menu, shows it."
+          )}
         </p>
       )}
       {hidden > 0 && !settled && (
@@ -242,14 +269,11 @@ export function MandateProposalCard({
       {editing && tooLarge && (
         <p className="text-sm text-destructive">Too long for a mandate. Shorten it to save.</p>
       )}
-      {editDropped && (
-        <p role="alert" className="text-sm text-destructive">
-          The server saved the proposal without your edits. Open Edit mandate to apply them.
-        </p>
-      )}
       {resolve.isError && (
         <p role="alert" className="text-sm text-destructive">
-          {writeErrorMessage(resolve.error)}
+          {factoryFilesUnsupported(resolve.error)
+            ? "This server can’t save an edited proposal yet. Accept it as written, or change the mandate in Edit mandate."
+            : writeErrorMessage(resolve.error)}
         </p>
       )}
       {open && canAccept && (

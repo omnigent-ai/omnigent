@@ -6,7 +6,9 @@ import uuid
 from typing import Any
 
 import pytest
+from sqlalchemy.exc import StatementError
 
+from omnigent.db.envelope import EnvelopeCipherUnavailableError
 from omnigent.factory.beta.store import BetaCapError, SqlAlchemyBetaFactoryStore
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER
@@ -33,10 +35,7 @@ async def test_propose_list_accept_and_dismiss(make: Any, db_uri: str) -> None:
     assert proposal.status_code == 200, proposal.text
     key = proposal.json()["id"]
     assert (await client.get(path)).json()["items"][0]["text"] == "Keep changes small."
-    assert (await client.post(f"{path}/{key}/accept")).json() == {
-        "accepted": True,
-        "edited": False,
-    }
+    assert (await client.post(f"{path}/{key}/accept")).json() == {"accepted": True}
     stored = SqlAlchemyProjectStore(db_uri).get(project, user_id=None)
     assert stored is not None and stored.config["factory"]["mandate"] == "Keep changes small."
     assert (await client.get(path)).json()["items"] == []
@@ -155,14 +154,13 @@ async def test_a_proposal_reports_how_it_was_resolved(make: Any, db_uri: str) ->
 
     accepted = (await client.post(path, json={"text": "Ship weekly."})).json()["id"]
     assert await state(accepted) == "pending"
-    assert (await client.post(f"{path}/{accepted}/accept")).json() == {
-        "accepted": True,
-        "edited": False,
-    }
+    assert (await client.post(f"{path}/{accepted}/accept")).json() == {"accepted": True}
     assert await state(accepted) == "accepted"
 
     edited = (await client.post(path, json={"text": "Ship daily."})).json()["id"]
-    response = await client.post(f"{path}/{edited}/accept", json={"text": "Ship every day."})
+    response = await client.post(
+        f"{path}/{edited}/accept-edited", json={"text": "Ship every day."}
+    )
     assert response.json() == {"accepted": True, "edited": True}, response.text
     assert await state(edited) == "edited"
     stored = SqlAlchemyProjectStore(db_uri).get(project, user_id=None)
@@ -170,7 +168,8 @@ async def test_a_proposal_reports_how_it_was_resolved(make: Any, db_uri: str) ->
 
     # The same text sent back is a plain accept.
     same = (await client.post(path, json={"text": "Ship hourly."})).json()["id"]
-    await client.post(f"{path}/{same}/accept", json={"text": "Ship hourly."})
+    response = await client.post(f"{path}/{same}/accept-edited", json={"text": "Ship hourly."})
+    assert response.json() == {"accepted": True, "edited": False}, response.text
     assert await state(same) == "accepted"
 
     dismissed = (await client.post(path, json={"text": "Never ship."})).json()["id"]
@@ -192,7 +191,7 @@ async def test_an_edited_accept_must_be_a_valid_mandate(make: Any, db_uri: str) 
     _, client, project, _ = await make("factory", opted_in=True)
     path = _path(project)
     key = (await client.post(path, json={"text": "Ship weekly."})).json()["id"]
-    response = await client.post(f"{path}/{key}/accept", json={"text": "x" * 40_000})
+    response = await client.post(f"{path}/{key}/accept-edited", json={"text": "x" * 40_000})
     assert response.status_code == 400, response.text
     assert (await client.get(f"{path}/{key}")).json()["state"] == "pending"
     stored = SqlAlchemyProjectStore(db_uri).get(project, user_id=None)
@@ -216,10 +215,71 @@ async def test_a_refused_outcome_write_still_accepts(
         return real_put(project_id, kind, *args, **kwargs)
 
     monkeypatch.setattr(beta, "put_doc", refuse_outcomes)
-    assert (await client.post(f"{path}/{key}/accept")).json() == {
-        "accepted": True,
-        "edited": False,
-    }
+    assert (await client.post(f"{path}/{key}/accept")).json() == {"accepted": True}
     assert (await client.get(f"{path}/{key}")).status_code == 404
+    stored = SqlAlchemyProjectStore(db_uri).get(project, user_id=None)
+    assert stored is not None and stored.config["factory"]["mandate"] == "Ship weekly."
+
+
+@pytest.mark.asyncio
+async def test_a_proposal_another_request_claimed_is_not_applied(
+    make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An accept that loses the proposal to a concurrent resolution changes nothing."""
+    app, client, project, _ = await make("factory", opted_in=True)
+    path = _path(project)
+    key = (await client.post(path, json={"text": "Ship daily."})).json()["id"]
+    beta = app.state.factory.beta
+    real_delete = beta.delete_doc
+
+    def lost_race(project_id: str, kind: str, doc_key: str) -> bool:
+        # A dismiss deleted it between this accept's read and its claim.
+        real_delete(project_id, kind, doc_key)
+        return False
+
+    monkeypatch.setattr(beta, "delete_doc", lost_race)
+    assert (await client.post(f"{path}/{key}/accept")).status_code == 404
+    stored = SqlAlchemyProjectStore(db_uri).get(project, user_id=None)
+    assert stored is not None and stored.config["factory"].get("mandate", "") != "Ship daily."
+    assert beta.get_doc(project, "mandate_outcome", key) is None
+
+
+@pytest.mark.asyncio
+async def test_a_failed_save_puts_the_proposal_back(
+    make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When saving the mandate fails, the claimed proposal is pending again."""
+    app, client, project, _ = await make("factory", opted_in=True)
+    path = _path(project)
+    key = (await client.post(path, json={"text": "Ship daily."})).json()["id"]
+
+    def unavailable(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("settings store unavailable")
+
+    monkeypatch.setattr(app.state.factory.settings, "update", unavailable)
+    with pytest.raises(RuntimeError, match="settings store unavailable"):
+        await client.post(f"{path}/{key}/accept")
+    assert (await client.get(f"{path}/{key}")).json()["state"] == "pending"
+
+
+@pytest.mark.asyncio
+async def test_a_cipher_outage_writing_the_outcome_still_accepts(
+    make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cipher outage, as SQLAlchemy wraps it, costs only the outcome record."""
+    app, client, project, _ = await make("factory", opted_in=True)
+    path = _path(project)
+    key = (await client.post(path, json={"text": "Ship weekly."})).json()["id"]
+    beta = app.state.factory.beta
+    real_put = beta.put_doc
+
+    def cipher_down(project_id: str, kind: str, *args: Any, **kwargs: Any) -> bool:
+        if kind == "mandate_outcome":
+            outage = EnvelopeCipherUnavailableError("cipher down")
+            raise StatementError("bind failed", None, None, outage)
+        return real_put(project_id, kind, *args, **kwargs)
+
+    monkeypatch.setattr(beta, "put_doc", cipher_down)
+    assert (await client.post(f"{path}/{key}/accept")).json() == {"accepted": True}
     stored = SqlAlchemyProjectStore(db_uri).get(project, user_id=None)
     assert stored is not None and stored.config["factory"]["mandate"] == "Ship weekly."
