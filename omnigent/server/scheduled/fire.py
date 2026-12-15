@@ -103,6 +103,7 @@ from omnigent.mcp_selection import mcp_selection_revision
 from omnigent.native.permission_modes import (
     APPROVAL_SKIPPING_PERMISSION_MODES,
     PERMISSION_LAUNCH_ARGS,
+    genie_session_permission_mode,
 )
 from omnigent.scheduled_context import current_scheduled_run
 from omnigent.server.auth import (
@@ -1982,7 +1983,13 @@ def session_approval_skipping_mode(
     from omnigent.server.routes._sessions.helpers import _resolve_harness
 
     launch_args = getattr(conv, "terminal_launch_args", None) or ()
-    harness = _resolve_harness(conv, agents_by_id=agents_by_id) if launch_args else None
+    harness = _resolve_harness(conv, agents_by_id=agents_by_id)
+    if harness == "genie":
+        # An unflagged Genie session runs with full access, so it counts as skipping.
+        genie_mode = genie_session_permission_mode(launch_args)
+        return genie_mode if genie_mode in APPROVAL_SKIPPING_PERMISSION_MODES else None
+    if not launch_args:
+        return None
     return _launch_args_approval_skipping_mode(launch_args, harness=harness)
 
 
@@ -2603,7 +2610,8 @@ async def _permission_mode_launch_options(
         if role_options is not None:
             return role_options
     if task.permission_mode is None and harness == "genie":
-        # Nobody watches an automation's turns, so an unset Genie mode asks nothing.
+        # Nobody watches an automation's runs, so a Genie one with no saved mode lets
+        # Genie's reviewer approve, rather than run unflagged with full access.
         return list(PERMISSION_LAUNCH_ARGS["genie"]["approve-for-me"]), {}
     if task.permission_mode is None and not factory_active:
         return None, {}

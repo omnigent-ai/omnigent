@@ -258,14 +258,10 @@ export const CODEX_NATIVE_APPROVAL_MODES: NativeHarnessMode[] = [
   },
 ];
 
-// Create-time Genie Code CLI permission modes, named like the rows of Genie's own
-// `/permissions` menu. Headless: the runner reads the launch-arg token and starts
-// Genie's thread with the matching sandbox and approval settings (mirrors
-// PERMISSION_LAUNCH_ARGS["genie"] in omnigent/native/permission_modes.py).
-// The New session picker starts on Full Access and sends its flag. A session without the
-// flag runs in Ask for approval, the mode the runner starts it in.
+// Genie's own `/permissions` rows, sent as launch-arg tokens the runner maps to Genie's
+// thread settings (PERMISSION_LAUNCH_ARGS["genie"] in permission_modes.py). A session
+// with no token runs in Full Access, so the picker starts there too.
 export const GENIE_DEFAULT_PERMISSION_MODE = "full-access";
-export const GENIE_UNFLAGGED_PERMISSION_MODE = "ask-for-approval";
 export const GENIE_PERMISSION_MODES: NativeHarnessMode[] = [
   {
     value: "ask-for-approval",
@@ -367,7 +363,7 @@ export function nativeDefaultPermissionMode(harness: string | null | undefined):
     case "devin-native":
       return DEVIN_NATIVE_DEFAULT_PERMISSION_MODE;
     case "genie":
-      return GENIE_UNFLAGGED_PERMISSION_MODE;
+      return GENIE_DEFAULT_PERMISSION_MODE;
     default:
       return null;
   }

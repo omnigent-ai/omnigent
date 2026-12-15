@@ -26,7 +26,7 @@ describe("nativePermissionOptions", () => {
     ["cursor-native", ["default", "auto-review", "plan", "ask", "yolo"], "default"],
     ["antigravity-native", ["default", "skip"], "default"],
     ["devin-native", ["normal", "accept-edits", "smart", "dangerous"], "normal"],
-    ["genie", ["ask-for-approval", "approve-for-me", "full-access"], "ask-for-approval"],
+    ["genie", ["ask-for-approval", "approve-for-me", "full-access"], "full-access"],
     ["unknown-harness", [], null],
     [null, [], null],
     [undefined, [], null],
@@ -93,7 +93,7 @@ describe("NEW_AUTOMATION_PERMISSION_MODES", () => {
     expect(NEW_AUTOMATION_PERMISSION_MODES.genie).toBe("approve-for-me");
   });
 
-  it("labels Ask for approval as Genie's default, the mode an unflagged session runs in", () => {
-    expect(nativeDefaultPermissionMode("genie")).toBe("ask-for-approval");
+  it("names Full Access as Genie's default, the mode an unflagged session runs in", () => {
+    expect(nativeDefaultPermissionMode("genie")).toBe("full-access");
   });
 });

@@ -651,6 +651,8 @@ async def test_tenant_agent_with_custom_handler_is_not_loaded_for_scheduled_harn
 @pytest.mark.parametrize(
     ("launch_args", "reviewed"),
     [
+        # An unflagged session's mode isn't named, so the review stays, as before Genie had modes.
+        (None, True),
         # Approve for me's reviewer never sees Omnigent's tools: the review stays.
         (["--genie-permission-mode", "approve-for-me"], True),
         (["--genie-permission-mode", "ask-for-approval"], True),
@@ -668,3 +670,30 @@ def test_genie_modes_keep_the_scheduled_task_review_unless_they_skip_approval(
     )
 
     assert session_skips_scheduled_task_review(session, "genie") is (not reviewed)
+
+
+@pytest.mark.parametrize(
+    ("creator_launch_args", "expected"),
+    [
+        (
+            ["--genie-permission-mode", "approve-for-me"],
+            (["--genie-permission-mode", "approve-for-me"], {}),
+        ),
+        (
+            ["--genie-permission-mode", "ask-for-approval"],
+            (["--genie-permission-mode", "ask-for-approval"], {}),
+        ),
+        # Full access is never inherited, even on the creator's host; the create asks instead.
+        (["--genie-permission-mode", "full-access"], None),
+        (None, None),
+    ],
+)
+def test_a_genie_creator_passes_on_only_a_mode_that_asks(
+    creator_launch_args: list[str] | None,
+    expected: tuple[list[str] | None, dict[str, str]] | None,
+) -> None:
+    creator = SimpleNamespace(labels={}, terminal_launch_args=creator_launch_args)
+    options = creator_session_launch_options(
+        creator, harness="genie", creator_harness="genie", on_creator_host=True
+    )
+    assert options == expected
