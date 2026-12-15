@@ -4687,3 +4687,52 @@ async def test_child_dispatch_resolves_harness_off_loop_under_allowlist(
     assert len(forwarded) == 2
     assert not any(restricted), restricted
     assert len(restricted) <= len(unrestricted) + 1, (unrestricted, restricted)
+
+
+async def test_scheduled_harness_resolution_error_fails_the_fire(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A harness that can't be resolved under an allowlist fails the fire through its failure path.
+
+    The fire only records a failed run for ``_CannotLaunchScheduledFire``, so a resolution
+    error (here, a bundle that won't load) must arrive as one rather than as a raw exception.
+    """
+    from omnigent.server.routes._sessions import orchestration
+    from omnigent.server.scheduled.fire import (
+        FireDeps,
+        _CannotLaunchScheduledFire,
+        _require_scheduled_harness_allowed,
+    )
+
+    db_uri = f"sqlite:///{tmp_path / 'chat.db'}"
+    agent_store = SqlAlchemyAgentStore(db_uri)
+    conversation_store = SqlAlchemyConversationStore(db_uri)
+    file_store = SqlAlchemyFileStore(db_uri)
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    agent_cache = AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache")
+    _ensure_default_agents(agent_store, artifact_store, agent_cache)
+    state = type("_State", (), {"allowed_harnesses": staticmethod(lambda: ["codex-native"])})()
+    fire_deps = FireDeps(
+        scheduled_task_store=None,  # type: ignore[arg-type]
+        agent_store=agent_store,
+        conversation_store=conversation_store,
+        permission_store=None,
+        host_store=None,
+        host_registry=None,
+        agent_cache=agent_cache,
+        file_store=file_store,
+        artifact_store=artifact_store,
+        app_state=state,
+    )
+    codex = agent_store.get_by_name("codex-native-ui")
+    assert codex is not None
+
+    def _bundle_fails(*_a: Any, **_kw: Any) -> str:
+        raise RuntimeError("bundle could not be loaded")
+
+    monkeypatch.setattr(orchestration, "_create_resolved_harness", _bundle_fails)
+
+    with pytest.raises(_CannotLaunchScheduledFire) as exc:
+        await _require_scheduled_harness_allowed(fire_deps, None, agent_id=codex.id)
+    assert exc.value.error_code == "harness_not_allowed"
+    assert isinstance(exc.value.__cause__, RuntimeError)

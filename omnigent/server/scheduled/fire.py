@@ -2752,29 +2752,36 @@ async def _require_scheduled_harness_allowed(
         # so it must be allowed too.
         effective_override = None
     resolved: str | None = None
-    if conversation is not None and getattr(conversation, "agent_id", None) is not None:
-        import dataclasses
-
-        resolved = await asyncio.to_thread(
-            _resolve_harness,
-            dataclasses.replace(conversation, harness_override=None)
-            if routes_auto
-            else conversation,
-            agent=agent,
-        )
-    if resolved is None and effective_override:
-        resolved = effective_override
-    if resolved is None:
-        if agent is None and agent_id is not None:
-            agent = await asyncio.to_thread(deps.agent_store.get, agent_id)
-        if agent is not None:
-            resolved = await asyncio.to_thread(
-                _create_resolved_harness, agent, None, deps.agent_cache
-            )
     try:
+        if conversation is not None and getattr(conversation, "agent_id", None) is not None:
+            import dataclasses
+
+            resolved = await asyncio.to_thread(
+                _resolve_harness,
+                dataclasses.replace(conversation, harness_override=None)
+                if routes_auto
+                else conversation,
+                agent=agent,
+            )
+        if resolved is None and effective_override:
+            resolved = effective_override
+        if resolved is None:
+            if agent is None and agent_id is not None:
+                agent = await asyncio.to_thread(deps.agent_store.get, agent_id)
+            if agent is not None:
+                resolved = await asyncio.to_thread(
+                    _create_resolved_harness, agent, None, deps.agent_cache
+                )
         require_harness_in_allowlist(allowed, resolved)
-    except OmnigentError as exc:
-        raise _CannotLaunchScheduledFire(exc.message, error_code="harness_not_allowed") from exc
+    except Exception as exc:
+        # An unresolvable harness fails closed like a disallowed one, and goes through
+        # the fire's failure path so the run is recorded as failed.
+        message = (
+            exc.message
+            if isinstance(exc, OmnigentError)
+            else "Could not determine the scheduled session's harness for the allowlist"
+        )
+        raise _CannotLaunchScheduledFire(message, error_code="harness_not_allowed") from exc
     return agent
 
 
