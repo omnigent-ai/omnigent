@@ -1462,9 +1462,17 @@ def test_agy_pane_that_cannot_be_read_is_never_typed_into(
     [
         f"{_QUOTED_FOOTERS}\n{_AGY_TOOL_APPROVAL_PANE}",
         f"{_AGY_TOOL_APPROVAL_PANE}esc to cancel",
+        f"{'─' * 60}\n{_AGY_TOOL_APPROVAL_PANE}{'─' * 60}\nesc to cancel",
+        f"{_AGY_IDLE_COMPOSER_PANE}\n{_AGY_TOOL_APPROVAL_PANE}",
         "Run `npm test`?\n  1. Yes\n  2. Yes, and don't ask again\n> 4. No\nesc to cancel",
     ],
-    ids=["under-quoted-footers", "above-running-footer", "last-option-above-running-footer"],
+    ids=[
+        "under-quoted-footers",
+        "above-running-footer",
+        "boxed",
+        "below-old-composer",
+        "last-option-above-running-footer",
+    ],
 )
 def test_inject_user_message_via_tui_types_nothing_without_agy_composer(
     tmp_path: Path, agy_pane: _FakeAgyPane, _fast_tmux_timeouts: None, screen: str
@@ -1547,19 +1555,28 @@ def test_trust_note_that_cannot_be_dropped_stops_typing(
     assert agy_pane.typed == []
 
 
-def test_submit_stops_at_trust_menu_shown_after_the_paste(
-    tmp_path: Path, agy_pane: _FakeAgyPane, _fast_tmux_timeouts: None
+@pytest.mark.parametrize(
+    ("screen", "error"),
+    [
+        (_AGY_TRUST_MENU_PANE, "agy is asking whether to trust /work/repo"),
+        (_AGY_TOOL_APPROVAL_PANE, "input box is not showing"),
+        (f"{_AGY_TOOL_APPROVAL_PANE}esc to cancel", "input box is not showing"),
+    ],
+    ids=["trust", "approval", "approval-running"],
+)
+def test_submit_stops_at_menu_shown_after_the_paste(
+    tmp_path: Path, agy_pane: _FakeAgyPane, _fast_tmux_timeouts: None, screen: str, error: str
 ) -> None:
-    """A submit key on agy's trust menu would answer its highlighted "Yes"."""
+    """A submit key on a menu could answer its highlighted choice."""
     bridge_dir = tmp_path / "bridge"
     write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
-    agy_pane.screen = _AGY_TRUST_MENU_PANE
+    agy_pane.screen = screen
 
-    with pytest.raises(RuntimeError, match="agy is asking whether to trust /work/repo"):
+    with pytest.raises(RuntimeError, match=error):
         _mod._submit_and_verify(bridge_dir, _AGY_SOCKET, "main", draft_seen=True)
 
     assert agy_pane.typed == []
-    assert (bridge_dir / "trust_pending.json").exists()
+    assert (bridge_dir / "trust_pending.json").exists() == (screen == _AGY_TRUST_MENU_PANE)
 
 
 def test_inject_user_message_via_tui_rejects_empty_content(tmp_path: Path) -> None:
@@ -1891,6 +1908,7 @@ def test_draft_candidate_lines_keep_prompt_text_with_status_words() -> None:
         "  The build kept Generating... output for a while",
         "Generating the migration is slow, please fix it",
         "> Generating... a reply",
+        "> 1. Yes, please continue",
         "● Running command output was empty",
     ],
 )
