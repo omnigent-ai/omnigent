@@ -17,7 +17,7 @@ directions. The prior headless RPC path delivered onto a separate
 ``StartCascade`` cascade the TUI never showed — so the agy TUI never echoed web
 turns (#1156) and TUI-typed turns never mirrored to the web (#1158). agy records
 a TUI-typed turn as a real ``CORTEX_STEP_TYPE_USER_INPUT`` step (what the read
-driver keys on); the careful inject (draft-clear + bracketed paste +
+driver keys on); the careful inject (empty-box check + bracketed paste +
 footer-verified submit) handles the attended-TUI race. RPC remains the
 read/control transport only (``StreamAgentStateUpdates`` /
 ``GetAllCascadeTrajectories`` / ``CancelCascadeSteps`` /
@@ -268,7 +268,7 @@ class AntigravityNativeExecutor(Executor):
         (the agy TUI never echoed web turns; TUI-typed turns never mirrored).
         agy records a TUI-typed turn as a real ``CORTEX_STEP_TYPE_USER_INPUT``
         step, exactly what the read driver keys on; the careful inject
-        (draft-clear + bracketed paste + footer-verified submit) handles the
+        (empty-box check + bracketed paste + footer-verified submit) handles the
         attended-TUI race. RPC remains the read/control transport
         (``StreamAgentStateUpdates`` / ``GetAllCascadeTrajectories`` /
         ``CancelCascadeSteps`` / ``HandleCascadeUserInteraction``).
