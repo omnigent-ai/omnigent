@@ -917,11 +917,17 @@ async def list_changes(
 async def _untracked_names(repository: GitRepository, deadline: Deadline) -> bytes:
     """Untracked names beneath the workspace, as ``ls-files --others --exclude-standard -z``.
 
+    A workspace below the repository top runs exactly that listing. At the top,
     git reads its untracked cache only for a whole-tree status in the default
     untracked mode, so that lists them first; it reports a new directory once,
-    as ``dir/``, and only those directories are then listed file by file. A
-    workspace that is itself new is listed whole.
+    as ``dir/``, and only those directories are then listed file by file.
     """
+    listing = ["ls-files", "--others", "--exclude-standard", "-z", "--"]
+    if repository.prefix:
+        # A pathspec stops git using the cache, so status would only add tracked-file work.
+        return await repository.run(
+            [*listing, "."], deadline=deadline, stdout_bytes=LISTING_OUTPUT_BYTES
+        )
     status = await repository.run(
         [
             "status",
@@ -930,7 +936,6 @@ async def _untracked_names(repository: GitRepository, deadline: Deadline) -> byt
             "--untracked-files=normal",
             "--no-renames",
             "--ignore-submodules=all",
-            *(["--", "."] if repository.prefix else []),
         ],
         deadline=deadline,
         stdout_bytes=LISTING_OUTPUT_BYTES,
@@ -938,27 +943,20 @@ async def _untracked_names(repository: GitRepository, deadline: Deadline) -> byt
         # GIT_OPTIONAL_LOCKS=0 keep it unwritten.
         configuration=("core.untrackedCache=keep",),
     )
-    prefix = os.fsencode(repository.prefix)
     names: list[bytes] = []
     directories: list[bytes] = []
-    workspace_is_new = False
     for record in status.split(b"\0"):
-        # Porcelain names are relative to the top, whatever the working directory.
-        if not record.startswith(b"?? ") or not record[3:].startswith(prefix):
+        if not record.startswith(b"?? "):
             continue
-        name = record[3 + len(prefix) :]
-        if not name:
-            # A workspace git hasn't seen yet is reported as itself, ``?? <prefix>``.
-            workspace_is_new = True
-        elif not name.endswith(b"/"):
+        name = record[3:]
+        if not name.endswith(b"/"):
             names.append(name)
         elif is_inside(os.fsdecode(name[:-1])):
             directories.append(name)
-    if not directories and not workspace_is_new:
+    if not directories:
         return b"".join(name + b"\0" for name in names)
     if (
-        workspace_is_new
-        or len(directories) > _MAXIMUM_EXPANDED_DIRECTORIES
+        len(directories) > _MAXIMUM_EXPANDED_DIRECTORIES
         or sum(len(directory) + 1 for directory in directories) > _MAXIMUM_EXPANDED_BYTES
         # Such a name stays off the command line; the workspace listing counts it.
         or not all(_is_utf8(directory) for directory in directories)
@@ -968,7 +966,7 @@ async def _untracked_names(repository: GitRepository, deadline: Deadline) -> byt
     else:
         pathspecs = [os.fsdecode(directory) for directory in directories]
     expanded = await repository.run(
-        ["ls-files", "--others", "--exclude-standard", "-z", "--", *pathspecs],
+        [*listing, *pathspecs],
         deadline=deadline,
         stdout_bytes=LISTING_OUTPUT_BYTES,
     )

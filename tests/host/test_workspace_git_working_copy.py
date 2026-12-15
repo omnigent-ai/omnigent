@@ -582,11 +582,15 @@ def _others_pathspecs(trace: Path) -> list[list[str]]:
 
 
 @pytest.mark.parametrize(
-    ("expansion_cap", "byte_budget", "named"),
-    [(1000, 64 * 1024, True), (1, 64 * 1024, False), (1000, 8, False)],
-    ids=["named", "past-the-count", "past-the-bytes"],
+    ("expansion_cap", "byte_budget", "named", "below_top"),
+    [
+        (1000, 64 * 1024, True, False),
+        (1, 64 * 1024, False, False),
+        (1000, 8, False, False),
+        (1000, 64 * 1024, False, True),
+    ],
+    ids=["top-named", "top-past-the-count", "top-past-the-bytes", "subdirectory"],
 )
-@pytest.mark.parametrize("below_top", [False, True], ids=["top", "subdirectory"])
 async def test_new_directories_list_each_untracked_file(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -632,9 +636,13 @@ async def test_new_directories_list_each_untracked_file(
         "top.txt",
     ]
     assert all(entry.status == CHANGE_STATUS_ADDED for entry in response.files)
-    # Naming the directories is what saves the whole-workspace walk.
+    # At the top, naming the directories is what saves the whole-workspace walk;
+    # below it the workspace is listed once, as git can't use its cache there.
     expected = [":(glob)x/", "new dir/", "other/", "star*/"] if named else ["."]
     assert [sorted(pathspecs) for pathspecs in _others_pathspecs(trace)] == [expected]
+    events = [json.loads(line) for line in trace.read_text().splitlines() if line.strip()]
+    ran_status = any(e["event"] == "start" and "status" in e["argv"] for e in events)
+    assert ran_status is not below_top
 
 
 async def test_a_new_directory_whose_name_is_not_utf8_is_counted_not_listed(
