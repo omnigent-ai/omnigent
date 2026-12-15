@@ -126,8 +126,11 @@ from omnigent.host.frames import (
     HostHelloFrame,
     HostImportedLocalSession,
     HostImportLocalByIdFrame,
+    HostImportLocalCancelFrame,
     HostImportLocalDoneFrame,
     HostImportLocalFrame,
+    HostImportLocalProgressFrame,
+    HostImportLocalProgressStopFrame,
     HostInstallHarnessFrame,
     HostInstallHarnessResultFrame,
     HostLaunchRunnerFrame,
@@ -277,6 +280,14 @@ from omnigent.runtime.websocket_metrics import (
     websocket_rate_limit_hint,
 )
 from omnigent.scheduled_context import current_scheduled_run, scheduled_run_scope
+from omnigent.session_import.errors import (
+    MISSING_SQLITE_MESSAGE,
+    SESSION_READ_FAILURE_REASONS,
+    ImportErrorCode,
+    SessionReadFailure,
+    mentions_missing_sqlite,
+)
+from omnigent.session_import.models import IMPORT_SOURCE_LABELS
 from omnigent.util.env_credentials import env_names_with_omnigent_prefix
 from omnigent.util.suspend_watch import watch_for_resume
 from omnigent.util.tls import client_ssl_context
@@ -433,6 +444,10 @@ _RUNNER_WATCH_INTERVAL_S = 0.5
 # The server's 30s send wait handles user feedback; this host check also covers
 # create-time launches and outlasts the runner's 150s pending-sign-in wait.
 _RUNNER_CONNECT_DEADLINE_S = 180.0
+
+# How often a local import that asked for progress tells the server how far it got, when
+# nothing else has: the heartbeat covers enumeration and slow reads between sessions.
+_IMPORT_PROGRESS_INTERVAL_S = 10.0
 
 # After the server rejects this host's credentials, the tunnel stays up until no
 # launch has been starting for the settle window, so a waiting send gets the cause.
@@ -686,6 +701,10 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         "LOGNAME",
         "SHELL",
         "TMPDIR",
+        # Windows' temp dirs: a runner keeps its terminal dirs where its host's
+        # orphan sweep looks for them.
+        "TEMP",
+        "TMP",
         # The daemon and runner resolve OS-keyring credentials in the user's session.
         "DBUS_SESSION_BUS_ADDRESS",
         "XDG_RUNTIME_DIR",
@@ -814,6 +833,9 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         # ``OMNIGENT_RUNNER_ENV_PASSTHROUGH=OMNIGENT_CLAUDE_SDK_NO_SANDBOX``).
         # Safe to propagate: not a secret.
         "OMNIGENT_CLAUDE_SDK_NO_SANDBOX",
+        # Opt-in routing of policy-gated claude-sdk shell through sys_os_shell, read in
+        # the runner. A plain boolean switch, not a secret.
+        "OMNIGENT_CLAUDE_SDK_GATED_SHELL_VIA_OS_TOOL_ENABLED",
         # Native-Claude launcher plugin selector: the entry-point NAME of a
         # launcher registered in the ``omnigent.claude_launcher`` group (e.g.
         # ``isaac``). Read by omnigent.claude_launcher.resolve_claude_launch in
@@ -856,6 +878,8 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         # which turns off MCP tool search and loads every tool schema eagerly.
         "CLAUDE_CODE_USE_GATEWAY",
         "ENABLE_TOOL_SEARCH",
+        # Claude Code's subagent model selector (a model name, not a secret).
+        "CLAUDE_CODE_SUBAGENT_MODEL",
         # Kubernetes config path. A filesystem path (typically
         # ``~/.kube/config``), not a bearer secret — the file *contains*
         # cluster certs/tokens but the env var is just a path string,
@@ -909,6 +933,9 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         "OMNIGENT_HARNESS_IDLE_TIMEOUT_S",
         "OMNIGENT_NATIVE_PANE_IDLE_TIMEOUT_S",
         "OMNIGENT_RUNNER_HUMAN_WAIT_HOLD_S",
+        # Preserve the Claude config-edit guard switch in spawned runners.
+        "OMNIGENT_CLAUDE_CONFIG_EDIT_GUARD_ENABLED",
+        "OMNIGENT_GOOSE_APPROVAL_GUARD",
         # Policy-server outage fallback the native policy hook reads in the
         # runner (``deny`` fails closed). Governance knob, not a secret.
         "OMNIGENT_POLICY_UNAVAILABLE_ACTION",
@@ -938,6 +965,17 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         "OMNIGENT_PROXY_BEARER_SERVER_URL",
         # The outer sandbox hint must survive both daemon and runner filtering.
         "OMNIGENT_HOST_SANDBOX_BACKEND",
+        # linux_bwrap's relative-grant kill switch; the runner that resolves the
+        # sandbox policy must see a host-set value.
+        "OMNIGENT_BWRAP_SINGLE_GRANT_RESOLUTION_ENABLED",
+        # The workspace git reads' no-fetch opt-out, read by spawned runners.
+        "OMNIGENT_GIT_READS_ALLOW_FETCH",
+        # Opt-in that puts Git's own message back into workspace git failure
+        # details; the runner-side reads honor it too.
+        "OMNIGENT_GIT_READS_VERBOSE_ERRORS",
+        # Antigravity's hidepid refusal switch; the runner runs the agy
+        # launch check, so a host-set value must reach it.
+        "OMNIGENT_ANTIGRAVITY_REQUIRE_HIDEPID",
         # Executable selection must survive CLI -> daemon -> runner. The
         # passthrough list is only applied at the second boundary.
         "OMNIGENT_CLAUDE_PATH",
@@ -1429,6 +1467,38 @@ def _host_frame_failure_context(raw: str) -> _HostFrameFailureContext:
     )
 
 
+def _session_read_failure(exc: BaseException) -> str:
+    """The :class:`SessionReadFailure` for an exception reading one transcript."""
+    # Decode and JSON errors are ValueErrors, so they're checked first.
+    if isinstance(exc, UnicodeDecodeError):
+        return SessionReadFailure.INVALID_ENCODING
+    if isinstance(exc, json.JSONDecodeError):
+        return SessionReadFailure.MALFORMED_RECORD
+    if isinstance(exc, FileNotFoundError):
+        return SessionReadFailure.FILE_MISSING
+    if isinstance(exc, PermissionError):
+        return SessionReadFailure.PERMISSION_DENIED
+    if isinstance(exc, OSError):
+        return SessionReadFailure.READ_ERROR
+    return SessionReadFailure.UNSUPPORTED_FORMAT
+
+
+def _unreadable_session_failure(exc: BaseException) -> dict[str, object]:
+    """The failure entry for a session the host could not read.
+
+    A missing SQLite module gets its own code (and the fix) so the server can say what
+    to do. Anything else sends only a :class:`SessionReadFailure` and its fixed reason,
+    since the exception text may hold local paths.
+    """
+    if isinstance(exc, ImportError) and mentions_missing_sqlite(str(exc)):
+        return {
+            "reason": MISSING_SQLITE_MESSAGE,
+            "code": ImportErrorCode.HOST_PYTHON_MISSING_SQLITE,
+        }
+    read_failure = _session_read_failure(exc)
+    return {"reason": SESSION_READ_FAILURE_REASONS[read_failure], "read_failure": read_failure}
+
+
 class HostRetryableConnectionError(Exception):
     """Server-reported channel failure that should use reconnect backoff."""
 
@@ -1688,6 +1758,10 @@ class HostProcess:
         # Strong refs to in-flight frame tasks (create_task results are
         # otherwise GC-able); each discards itself on completion.
         self._frame_tasks: set[asyncio.Task[None]] = set()
+        # In-flight import handlers by request id, so a server cancel frame can stop the
+        # one it names, and the heartbeat task of each import still sending progress.
+        self._import_tasks: dict[str, asyncio.Task[object]] = {}
+        self._import_heartbeats: dict[str, asyncio.Task[None]] = {}
         # Workspace calls in progress, by tunnel connection and request id, so the server can
         # stop a streaming read whose caller left.
         self._workspace_calls: dict[tuple[int, str], tuple[str, asyncio.Task[object]]] = {}
@@ -3365,9 +3439,16 @@ class HostProcess:
         send is skipped and counted so the rest of the batch still uploads; only
         a dead tunnel (ConnectionClosed) or a single-harness enumeration failure
         fails the whole request.
+
+        A request with ``progress`` set gets a heartbeat every
+        :data:`_IMPORT_PROGRESS_INTERVAL_S` and a progress frame before each session, until
+        the server stops them. A request that lists ``skip_external_session_ids`` gets
+        those sessions counted as skipped rather than read. A ``host.import_local_cancel``
+        from the server ends the read.
         """
 
-        def _targets() -> tuple[list[tuple[str, str]], str | None]:
+        def _targets() -> tuple[list[tuple[str, str]], tuple[str, str] | None]:
+            """The sessions to import, or ``(message, import_code)`` when listing failed."""
             from omnigent.session_import.local import (
                 list_recent_local_session_ids,
                 list_recent_sessions_across_harnesses,
@@ -3377,37 +3458,60 @@ class HostProcess:
             if isinstance(frame, HostImportLocalByIdFrame):
                 return [(frame.source, frame.session_id)], None
             if frame.source == "all":
-                return list(list_recent_sessions_across_harnesses(limit=frame.limit)), None
+                # Each harness is listed independently, so one broken reader skips only
+                # its own sessions; say which were skipped.
+                recent = list_recent_sessions_across_harnesses(limit=frame.limit)
+                for skipped_source, error_type in getattr(recent, "skipped_harnesses", ()):
+                    _logger.warning(
+                        "import_local: skipped %s sessions, listing them failed (%s)",
+                        skipped_source,
+                        error_type,
+                    )
+                return list(recent), None
             source = cast(ImportSource, frame.source)
             try:
                 ids = list_recent_local_session_ids(source, limit=frame.limit)
             except SessionImportNotFoundError:
                 return [], None
-            except (OSError, ValueError, TypeError) as exc:
-                return [], str(exc)
+            except Exception as exc:
+                _logger.exception("import_local: listing sessions failed source=%r", source)
+                # The raw text may hold local paths; only a missing SQLite module is named,
+                # so the server can say how to fix it.
+                if mentions_missing_sqlite(str(exc)):
+                    return [], (MISSING_SQLITE_MESSAGE, ImportErrorCode.HOST_PYTHON_MISSING_SQLITE)
+                label = IMPORT_SOURCE_LABELS.get(source, source)
+                return [], (
+                    f"{label} sessions could not be listed on this machine.",
+                    ImportErrorCode.HOST_READ_FAILED,
+                )
             return [(source, sid) for sid in ids], None
 
         def _load(
             source: str, session_id: str
-        ) -> tuple[HostImportedLocalSession | None, str | None]:
+        ) -> tuple[HostImportedLocalSession | None, dict[str, object] | None]:
             from omnigent.session_import.local import load_local_session
             from omnigent.session_import.models import (
                 ImportSource,
+                SessionImportEmptyError,
                 SessionImportNotFoundError,
                 import_item_payload,
             )
 
             try:
                 local = load_local_session(cast(ImportSource, source), session_id)
+            except SessionImportEmptyError as exc:
+                # Nothing to import, not a failure: the code lets the server report it as
+                # skipped (an older server still counts it as failed).
+                return None, {"reason": str(exc), "code": ImportErrorCode.SESSION_EMPTY}
             except SessionImportNotFoundError as exc:
-                # Designed to be surfaced (e.g. "…has no importable history"),
-                # so pass it through as the per-session failure reason.
-                return None, str(exc)
-            except (OSError, ValueError, TypeError):
+                # Designed to be surfaced (e.g. "…was not found"), so pass it through as
+                # the per-session failure reason.
+                return None, {"reason": str(exc)}
+            except (ImportError, OSError, ValueError, TypeError) as exc:
                 _logger.exception(
                     "import_local: could not read session source=%r id=%r", source, session_id
                 )
-                return None, "This session's transcript could not be read."
+                return None, _unreadable_session_failure(exc)
             return (
                 HostImportedLocalSession(
                     external_session_id=local.external_session_id,
@@ -3420,14 +3524,68 @@ class HostProcess:
                 None,
             )
 
+        # Read by the heartbeat and progress closures, so always the latest counts.
+        progress_done = 0
+        progress_total: int | None = None
+        progress_skipped = 0
+        # Sessions the server already has (a re-run of an interrupted batch): counted as
+        # skipped without reading, so the re-run spends its time on the rest. An exact-id
+        # import always reads its one session.
+        skip_ids = (
+            frozenset(frame.skip_external_session_ids)
+            if isinstance(frame, HostImportLocalFrame)
+            else frozenset()
+        )
+        failures: list[dict[str, object]] = []
+
+        async def _send_progress() -> None:
+            # Only an import whose request asked for progress sends it, and only until the
+            # server asks the frames to stop.
+            if frame.request_id in self._import_heartbeats:
+                await self._send_text(
+                    ws,
+                    self._encode_frame(
+                        HostImportLocalProgressFrame(
+                            request_id=frame.request_id,
+                            done=progress_done,
+                            total=progress_total,
+                            skipped=progress_skipped,
+                        )
+                    ),
+                )
+
+        async def _heartbeat() -> None:
+            # Covers the gaps no session frame fills: enumeration and slow reads.
+            while True:
+                await asyncio.sleep(_IMPORT_PROGRESS_INTERVAL_S)
+                try:
+                    await _send_progress()
+                except ConnectionClosed:
+                    return  # dead tunnel: the import handler owns recovery
+                except Exception:  # a heartbeat must not end the import
+                    _logger.debug("import heartbeat send failed", exc_info=True)
+
+        current = asyncio.current_task()
+        if current is not None:
+            self._import_tasks[frame.request_id] = current
+        if frame.progress:
+            self._import_heartbeats[frame.request_id] = asyncio.create_task(_heartbeat())
+        # How the import ended, for the import_local_finished event.
+        outcome = "failed"
+        started_at = time.monotonic()
         try:
+            await _send_progress()
             targets, enum_error = await asyncio.to_thread(_targets)
             if enum_error is not None:
+                message, import_code = enum_error
                 await self._send_text(
                     ws,
                     self._encode_frame(
                         HostImportLocalDoneFrame(
-                            request_id=frame.request_id, status="failed", error=enum_error
+                            request_id=frame.request_id,
+                            status="failed",
+                            error=message,
+                            import_code=import_code,
                         )
                     ),
                 )
@@ -3436,19 +3594,24 @@ class HostProcess:
             # Oldest first so the server imports newest last → newest sits atop the sidebar.
             ordered = list(reversed(targets))
             total = len(ordered)
-            failures: list[dict[str, object]] = []
+            progress_total = total
             for source, session_id in ordered:
+                # Before each session, so a failed or skipped one advances the count too.
+                await _send_progress()
                 try:
-                    session, reason = await asyncio.to_thread(_load, source, session_id)
+                    if session_id in skip_ids:
+                        progress_skipped += 1
+                        continue
+                    session, failure = await asyncio.to_thread(_load, source, session_id)
                     if session is None:
-                        # Unreadable/corrupt transcript: no frame to send, but
-                        # report it (with a reason) on the done frame so the
-                        # server's counts stay honest and the UI can explain it.
+                        # Unreadable or empty transcript: no frame to send, but report it on
+                        # the done frame, with its reason and code, so the server's counts
+                        # stay honest and the UI can explain it.
                         failures.append(
                             {
                                 "external_session_id": session_id,
                                 "source": source,
-                                "reason": reason or "This session could not be read.",
+                                **(failure or {"reason": "This session could not be read."}),
                             }
                         )
                         continue
@@ -3493,6 +3656,8 @@ class HostProcess:
                         }
                     )
                     continue
+                finally:
+                    progress_done += 1
             await self._send_text(
                 ws,
                 self._encode_frame(
@@ -3501,11 +3666,17 @@ class HostProcess:
                         status="ok",
                         failed=len(failures),
                         failures=failures,
+                        skipped=progress_skipped,
                     )
                 ),
             )
+            outcome = "ok"
         except ConnectionClosed:
+            outcome = "connection_closed"
             raise  # tunnel died mid-stream; _run_frame_handler owns recovery
+        except asyncio.CancelledError:
+            outcome = "cancelled"  # the server sent host.import_local_cancel
+            raise
         except Exception as exc:
             # Send a terminal failure so the server fails fast instead of waiting
             # out its per-frame timeout on an unanswered request.
@@ -3519,6 +3690,26 @@ class HostProcess:
                         )
                     ),
                 )
+        finally:
+            heartbeat = self._import_heartbeats.pop(frame.request_id, None)
+            if heartbeat is not None:
+                heartbeat.cancel()
+            if self._import_tasks.get(frame.request_id) is current:
+                self._import_tasks.pop(frame.request_id, None)
+            _logger.info(
+                "import_local finished (%s)",
+                outcome,
+                extra=debug_event(
+                    "import_local_finished",
+                    request_id=frame.request_id,
+                    source=frame.source,
+                    status=outcome,
+                    failed=len(failures),
+                    skipped=progress_skipped,
+                    total=progress_total,
+                    duration_ms=int((time.monotonic() - started_at) * 1000),
+                ),
+            )
 
     def _handle_list_dir(self, frame: HostListDirFrame) -> HostListDirResultFrame:
         """Handle a ``host.list_dir`` request from the server.
@@ -4717,7 +4908,9 @@ class HostProcess:
                     pr_resource.server_tracking(
                         params.get("server_tracked"), params.get("default_pr_url")
                     ),
-                    pr_resource.github_read_budget_scope(params.get("github_read_budget")),
+                    pr_resource.github_read_budget_scope(
+                        params.get("github_read_budget"), params.get("github_etag_reads")
+                    ),
                 ):
                     payload = self._dispatch_fs_op(reader, frame.op, frame.session_id, params)
         except WorkspaceReaderError as exc:
@@ -5393,14 +5586,18 @@ class HostProcess:
                 error="workspace directory does not exist on host",
             )
         params = {**(frame.params or {}), "session_id": frame.session_id}
-        from omnigent.runner import pr_resource
+        from omnigent.runner import github_etag_reads, pr_resource
 
         try:
             with (
                 pr_resource.server_tracking(
                     params.get("server_tracked"), params.get("default_pr_url")
                 ),
-                pr_resource.github_read_budget_scope(params.get("github_read_budget")),
+                pr_resource.github_read_budget_scope(
+                    params.get("github_read_budget"), params.get("github_etag_reads")
+                ),
+                # A write may change a pull request in ways no ETag probe sees.
+                github_etag_reads.forgetting_after(),
             ):
                 payload = self._dispatch_fs_write_op(expanded, frame.op, params)
         except ValueError as exc:
@@ -7370,6 +7567,15 @@ class HostProcess:
             # Streams one host.import_local_session per session (reads run off the
             # event loop inside), then a terminal host.import_local_done.
             await self._handle_import_local(ws, frame)
+        elif isinstance(frame, HostImportLocalCancelFrame):
+            import_task = self._import_tasks.get(frame.request_id)
+            if import_task is not None:
+                import_task.cancel()
+        elif isinstance(frame, HostImportLocalProgressStopFrame):
+            # The import keeps reading; only its heartbeat and progress frames stop.
+            heartbeat = self._import_heartbeats.pop(frame.request_id, None)
+            if heartbeat is not None:
+                heartbeat.cancel()
 
 
 def _generate_ucode_configs() -> None:

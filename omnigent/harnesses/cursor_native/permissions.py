@@ -48,7 +48,11 @@ from pathlib import Path
 
 import httpx
 
-from omnigent.harnesses.cursor_native.bridge import capture_cursor_pane, send_cursor_pane_keys
+from omnigent.harnesses.cursor_native.bridge import (
+    capture_cursor_pane,
+    send_cursor_pane_keys,
+    send_cursor_pane_text,
+)
 
 # Reuse the forwarder's store discovery and WAL-aware blob reader so the
 # transcript-based detector binds to the SAME cursor chat the forwarder mirrors
@@ -152,7 +156,11 @@ async def _send_cursor_keys(bridge_dir: Path, session_id: str, *keys: str) -> bo
         if key == "Enter":
             await asyncio.sleep(_KEY_ENTER_SETTLE_S)
         try:
-            await asyncio.to_thread(send_cursor_pane_keys, bridge_dir, key)
+            if isinstance(key, _AnswerText):
+                # Free-form answer text: typed literally, never read as tmux keys.
+                await asyncio.to_thread(send_cursor_pane_text, bridge_dir, str(key))
+            else:
+                await asyncio.to_thread(send_cursor_pane_keys, bridge_dir, key)
         except RuntimeError:
             _logger.exception(
                 "failed to send cursor keystroke %r (of %r); session=%s", key, keys, session_id
@@ -688,6 +696,16 @@ def _askquestion_preview(args: dict[str, object]) -> str:
     return "AskUserQuestion(" + json.dumps(_askquestion_payload(args)) + ")"
 
 
+class _AnswerText(str):
+    """A free-form answer to type literally, as opposed to a tmux key name.
+
+    ``_askquestion_keystrokes`` returns key names it chose itself (``Down``,
+    ``Space``, ``Enter``) mixed with answer text from the web form; only this
+    type marks the latter, so :func:`_send_cursor_keys` types it with
+    :func:`send_cursor_pane_text` instead of passing it to ``send-keys`` as keys.
+    """
+
+
 def _askquestion_keystrokes(
     args: dict[str, object],
     content: dict[str, object],
@@ -738,8 +756,9 @@ def _askquestion_keystrokes(
             keys.extend(["Down"] * (index - pos))
             pos = index
             if custom_text is not None:
-                # Typing into the Other row implicitly selects it.
-                keys.append(custom_text)
+                # Typing into the Other row implicitly selects it. The text comes
+                # from the web form, so it is typed literally, never as tmux keys.
+                keys.append(_AnswerText(custom_text))
             else:
                 keys.append("Space")
         keys.append("Enter")  # advance to the next question / submit on the last

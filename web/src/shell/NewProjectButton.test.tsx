@@ -3,6 +3,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import type * as CapabilitiesModule from "@/lib/CapabilitiesContext";
+import { projectLeadLandingPath } from "@/projectHome/projectHomeNavigation";
 import { factoryKeys } from "@/lib/factoryApi";
 import type * as FactoryApiModule from "@/lib/factoryApi";
 import type { Host } from "@/hooks/useHosts";
@@ -901,13 +902,10 @@ describe("Factory during project creation", () => {
     offerFactory();
     expect(screen.getByRole("switch", { name: "Factory" })).toBeChecked();
     expect(
-      screen.getByText(/A ticket board and a team of roles whose sessions run as you/),
+      screen.getByText("A ticket board where a team of agents collaborate on your tickets."),
     ).toBeVisible();
     expect(mocks.getFactorySettings).not.toHaveBeenCalled();
     expect(mocks.setFactoryEnabled).not.toHaveBeenCalled();
-    expect(
-      screen.getByText(/Factory will be turned on after the project is created/),
-    ).toBeVisible();
   });
 
   it("opens a connected-host working directory whenever Factory makes it required", async () => {
@@ -973,11 +971,13 @@ describe("Factory during project creation", () => {
   });
 
   it.each([
-    { outcome: "starts", startStatus: 200 },
+    { outcome: "starts", startStatus: 200, sessionId: "conv_lead" },
+    { outcome: "starts on retry", startStatus: 200, sessionId: "conv_lead", retry: true },
+    { outcome: "only appears in the roster", startStatus: 200, sessionId: undefined },
     { outcome: "cannot start without a host", startStatus: 400 },
   ])(
-    "starts the Lead once after Factory turns on, and keeps Factory on when the Lead $outcome",
-    async ({ startStatus }) => {
+    "uses the confirmed project and keeps Factory on when the Lead $outcome",
+    async ({ startStatus, sessionId, retry }) => {
       const requests: string[] = [];
       vi.stubGlobal(
         "fetch",
@@ -989,9 +989,19 @@ describe("Factory during project creation", () => {
             method === "POST" &&
             pathname === "/v1/projects/new-project/identities/orchestrator/session"
           ) {
+            if (retry && requests.length === 1)
+              return Response.json(
+                {
+                  error: {
+                    code: "runner_unavailable",
+                    message: "The role session is still starting.",
+                  },
+                },
+                { status: 503 },
+              );
             const reply =
               startStatus === 200
-                ? { identity_id: "orchestrator", session_id: "conv_lead", created: true }
+                ? { identity_id: "orchestrator", session_id: sessionId, created: true }
                 : {
                     error: {
                       code: "factory_role_agent_required",
@@ -1010,20 +1020,30 @@ describe("Factory during project creation", () => {
       );
       const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
       const identitiesKey = factoryKeys.identities("new-project");
-      queryClient.setQueryData(identitiesKey, { data: [], has_more: false });
+      queryClient.setQueryData(identitiesKey, {
+        data: [{ is_lead: true, active_session_id: "conv_cached" }],
+        has_more: false,
+      });
       offerFactory(queryClient);
       fireEvent.click(screen.getByTestId("new-project-confirm"));
       await waitFor(() =>
         expect(mocks.onCreated).toHaveBeenCalledWith("Garden", {
           id: "new-project",
           factory: true,
+          leadSessionId: startStatus === 200 ? (sessionId ?? "conv_cached") : undefined,
         }),
       );
       expect(mocks.setFactoryEnabled).toHaveBeenCalledExactlyOnceWith("new-project", true);
       await waitFor(() =>
         expect(requests).toContain("POST /v1/projects/new-project/identities/orchestrator/session"),
       );
-      expect(requests.filter((request) => request.startsWith("POST"))).toHaveLength(1);
+      expect(requests.filter((request) => request.startsWith("POST"))).toHaveLength(retry ? 2 : 1);
+      if (retry) {
+        const [name, created] = mocks.onCreated.mock.calls[0];
+        expect(projectLeadLandingPath(name, created.id, created.leadSessionId, true)).toBe(
+          "/c/conv_lead",
+        );
+      }
       // A started Lead marks the identities list stale so the Team panel refetches it.
       await waitFor(() =>
         expect(queryClient.getQueryState(identitiesKey)?.isInvalidated).toBe(startStatus === 200),
@@ -1283,8 +1303,9 @@ describe("Factory during project creation", () => {
     offerFactory();
     fireEvent.click(screen.getByRole("switch", { name: "Factory" }));
     expect(screen.getByRole("switch", { name: "Factory" })).not.toBeChecked();
-    expect(screen.getByText(/Factory will stay off after the project is created/)).toBeVisible();
-    expect(screen.queryByText(/Factory will be turned on after the project is created/)).toBeNull();
+    expect(
+      screen.getByText("A ticket board where a team of agents collaborate on your tickets."),
+    ).toBeVisible();
     fireEvent.click(screen.getByTestId("new-project-confirm"));
     await waitFor(() =>
       expect(mocks.onCreated).toHaveBeenCalledWith("Garden", { id: "new-project", factory: false }),

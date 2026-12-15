@@ -63,9 +63,19 @@ class DeliveryClaim:
     completed: str
 
 
+@dataclass(frozen=True)
+class BoundedSessionOwner:
+    """Owner resolution from a bounded grant scan."""
+
+    user_id: str | None
+    complete: bool
+
+
 # Pending inputs share the item store, but are not harness transcript history yet.
 PENDING_INPUT_RESPONSE_ID = "pending_input"
 STARTUP_LABEL = "omnigent.startup"
+# A withdrawn launch no longer accepts queued inputs.
+STARTUP_WITHDRAWN = "withdrawn"
 MAX_PENDING_INPUTS = 100
 # Most sub-agents of one spawn tree read in a single bounded read; a bigger
 # tree is read in pages or not at all, depending on the reader.
@@ -73,6 +83,8 @@ SPAWN_TREE_READ_CAP = 2000
 
 if TYPE_CHECKING:
     from omnigent.db.account_authority import AccountAuthority
+    from omnigent.session_import.errors import LocalImportError
+    from omnigent.stores.host_store import Host
 
 # Label set on a fork of a session that had a working directory, or a
 # runner-bound native session whose working-directory metadata was lost.
@@ -251,6 +263,8 @@ def muted_labels(user_id: str | None) -> dict[str, str]:
 # ``updated_at`` when it is absent. Seconds, not the pin key's epoch-ms, to
 # match that fallback's unit.
 ARCHIVED_AT_LABEL_KEY = "omnigent.archived_at"
+# A role restart can withdraw a create even when a concurrent attach already failed.
+ROLE_LAUNCH_WITHDRAWN_LABEL_KEY = "omnigent.sandbox.role_launch_withdrawn"
 
 # Server-owned origin, retained when a schedule's run history is deleted.
 SCHEDULED_TASK_ORIGIN_LABEL_KEY = "omnigent.scheduled_task_origin"
@@ -282,6 +296,11 @@ SCHEDULED_TASK_SOURCE_LABEL_KEY = "omnigent.scheduled_task_source"
 # sibling session, directly or through other launches. Forks drop it.
 SCHEDULED_TASK_LAUNCH_LABEL_KEY = "omnigent.scheduled_task_launch"
 
+# Server-owned: the automation that keeps policies on the session, by task id, so
+# a run brings them up to date even once the automation has none, and a session
+# launched from it is given them. SCHEDULED_TASK_POLICIES_CLEARED once they are gone.
+SCHEDULED_TASK_POLICIES_LABEL_KEY = "omnigent.scheduled_task_policies"
+SCHEDULED_TASK_POLICIES_CLEARED = "none"
 # Server-owned: epoch seconds when a host or runner disconnect interrupted this
 # session's turn, ``""`` once the run continues. It survives the runner's passive
 # reconnect so the Inbox can ask the user to resume a turn that never did.
@@ -312,6 +331,8 @@ FACTORY_STARTED_BY_LABEL_KEY = "omnigent.factory.started_by"
 FACTORY_STOPPED_BY_LABEL_KEY = "omnigent.factory.stopped_by"
 # Server-owned approval provenance, inherited independently of identity binding.
 ROLE_APPROVAL_REQUIRED_LABEL_KEY = "omnigent.role_approval_required"
+# Server-owned: the token count a Factory role session auto-compacts at, e.g. "250000".
+AUTO_COMPACT_WINDOW_LABEL_KEY = "omnigent.auto_compact_window"
 FAMILY_PIN_LABEL_PREFIX = "omnigent.family_pinned."
 MAX_SESSION_FAMILY_MEMBERS = 100
 
@@ -319,6 +340,53 @@ MAX_SESSION_FAMILY_MEMBERS = 100
 def family_pinned_label_key(user_id: str | None) -> str:
     """Derive the caller's family pin key within the label column's length limit."""
     return _scoped_pin_key(FAMILY_PIN_LABEL_PREFIX, user_id)
+
+
+# Smallest and largest auto-compaction token counts a session may carry.
+AUTO_COMPACT_WINDOW_MIN = 1_000
+AUTO_COMPACT_WINDOW_MAX = 1_000_000
+# The terminal-ensure request key that carries the server's resolved window to the runner.
+AUTO_COMPACT_WINDOW_REQUEST_KEY = "auto_compact_window"
+
+
+def auto_compact_window_label_value(raw: object) -> int | None:
+    """*raw* as an auto-compaction token count, or ``None`` when out of range or not a number."""
+    if not isinstance(raw, str) or not raw.isdecimal():
+        return None
+    value = int(raw)
+    return value if AUTO_COMPACT_WINDOW_MIN <= value <= AUTO_COMPACT_WINDOW_MAX else None
+
+
+def auto_compact_window_for_launch(
+    labels: Mapping[str, Any] | None,
+    *,
+    requested_window: int | None,
+    requested_off: bool,
+) -> int | None:
+    """The window a launch uses, from the session's trusted labels and the server's request.
+
+    Only a session whose labels carry the identity binding can take the request's window
+    or be switched off by it, and then the stored label applies otherwise. Any other session
+    launches with no window.
+    """
+    if labels is None or PROJECT_IDENTITY_LABEL_KEY not in labels:
+        return None
+    if requested_off:
+        return None
+    if requested_window is not None:
+        return requested_window
+    return auto_compact_window_label_value(labels.get(AUTO_COMPACT_WINDOW_LABEL_KEY))
+
+
+def auto_compact_window_from_labels(labels: Mapping[str, Any] | None) -> int | None:
+    """A role session's auto-compaction token count, or ``None``.
+
+    Only a session carrying the identity binding in the same label map has a window,
+    so a window label copied onto an ordinary session is ignored.
+    """
+    if labels is None or PROJECT_IDENTITY_LABEL_KEY not in labels:
+        return None
+    return auto_compact_window_label_value(labels.get(AUTO_COMPACT_WINDOW_LABEL_KEY))
 
 
 # Labels that must NOT cross into a new session context — deliberately
@@ -381,10 +449,13 @@ _FORK_ONLY_DROPPED_LABEL_KEYS = IMPORT_PROVENANCE_LABEL_KEYS | {
     SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
     SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
     ARCHIVED_AT_LABEL_KEY,
+    ROLE_LAUNCH_WITHDRAWN_LABEL_KEY,
     # A fork of an automation's copy isn't what the automation runs from.
     SCHEDULED_TASK_SOURCE_LABEL_KEY,
     # Nor is a fork of a session a run launched; the automation doesn't share it.
     SCHEDULED_TASK_LAUNCH_LABEL_KEY,
+    # Nor does the automation keep policies on a fork, or on what a fork launches.
+    SCHEDULED_TASK_POLICIES_LABEL_KEY,
     # Closing seals only that child (a stopped side chat, a closed sub-agent);
     # forking it is how the user continues it as a session of its own.
     CLOSED_LABEL_KEY,
@@ -394,6 +465,8 @@ _FORK_ONLY_DROPPED_LABEL_KEYS = IMPORT_PROVENANCE_LABEL_KEYS | {
     SIDE_CHAT_SOURCE_LABEL_KEY,
     _SANDBOX_REPO_LABEL_KEY,
     _SANDBOX_REQUESTED_HOST_ID_LABEL_KEY,
+    # The human who started the source's current turn; a fork's own turns stamp their actor.
+    "omnigent.turn_actor",
     # A truncated fork's newest item differs; its next append recomputes it.
     LATEST_ACTIVITY_ERROR_LABEL_KEY,
     LATEST_ACTIVITY_ERROR_RESPONSE_LABEL_KEY,
@@ -530,6 +603,10 @@ class SessionActivity:
         doesn't report it.
     :param current_run_id: The scheduled run the session is attributed to now,
         e.g. ``"run_abc"``; ``None`` when unset or not reported.
+    :param blocked_on: Why the agent is parked on a terminal prompt, e.g.
+        ``"permission prompt"``; ``None`` when it isn't or the store doesn't report it.
+    :param runner_last_seen: Epoch seconds the bound runner was last seen live, for
+        :func:`runner_seen_is_fresh`; ``None`` when never seen or not reported.
     """
 
     updated_at: int
@@ -539,6 +616,8 @@ class SessionActivity:
     runner_id: str | None = None
     archived: bool | None = None
     current_run_id: str | None = None
+    blocked_on: str | None = None
+    runner_last_seen: int | None = None
 
 
 # Freshness window for ``omnigent_conversation_metadata.runner_last_seen``. The tunnel
@@ -682,9 +761,16 @@ class ConversationStore(ABC):
     """
 
     def sessions_with_pending_inputs(self, session_ids: list[str]) -> list[str]:
-        """Find saved inputs among at most 200 sessions in the current workspace."""
-        del session_ids
-        return []
+        """Find undelivered saved inputs among at most 200 sessions in the current workspace."""
+        # Callers skip sessions this omits, so the default reads each session's queue.
+        return [
+            session_id
+            for session_id in session_ids
+            if any(
+                item.status in ("in_progress", "incomplete")
+                for item in self.list_pending_inputs(session_id)
+            )
+        ]
 
     def list_pending_inputs_page(
         self,
@@ -997,6 +1083,10 @@ class ConversationStore(ABC):
         """
         ...
 
+    def get_parent_launch_context(self, parent: Conversation) -> tuple[Conversation, Agent | None]:
+        """Refresh the authorized parent's inference snapshot with its agent when available."""
+        return parent, None
+
     @abstractmethod
     def find_conversation_by_external_session_id(
         self,
@@ -1012,6 +1102,19 @@ class ConversationStore(ABC):
         :returns: The matching conversation, or ``None``.
         """
         ...
+
+    def existing_external_session_ids(self, external_session_ids: list[str]) -> set[str]:
+        """
+        Return which of these external (harness) session ids a conversation still records.
+
+        A bounded probe per id, so a caller can check a remembered id set against
+        persistence before trusting it. A backend that does not override this
+        raises ``NotImplementedError``, and the caller then trusts nothing.
+
+        :param external_session_ids: Source harness session ids, e.g. ``["ses_abc"]``.
+        :returns: The subset that some conversation records.
+        """
+        raise NotImplementedError
 
     @abstractmethod
     def get_runner_ids(self, conversation_ids: list[str]) -> dict[str, str | None]:
@@ -1228,6 +1331,32 @@ class ConversationStore(ABC):
         raise NotImplementedError
 
     @abstractmethod
+    def retire_idle_run_sandbox(
+        self,
+        host_id: str,
+        *,
+        expected_host: Any,
+        conversation_id: str | None,
+        offline_before: int,
+        within_budget: Callable[[], bool] | None = None,
+    ) -> Any | None:
+        """
+        Tombstone a managed sandbox host that is offline, and unbind its run's session.
+
+        Retires only when the host, read under its row lock, is not live and its heartbeat is
+        at or before *offline_before*. Refuses while the session or a satellite has a pending
+        elicitation or pending input, or a satellite has its own satellite. Honors each
+        database's lock order when the conversation database is separate.
+
+        :param host_id: The run's sandbox host.
+        :param expected_host: The host snapshot the caller read.
+        :param conversation_id: The run's session, or ``None``.
+        :param offline_before: Epoch seconds; a heartbeat at or after this keeps the host.
+        :param within_budget: Checked immediately before commit; false writes nothing.
+        :returns: The tombstone, or ``None``.
+        """
+
+    @abstractmethod
     def list_side_chat_ids(
         self,
         parent_id: str,
@@ -1249,16 +1378,19 @@ class ConversationStore(ABC):
         ...
 
     @abstractmethod
-    def get_item(self, conversation_id: str, item_id: str) -> ConversationItem | None:
+    def get_item(
+        self, conversation_id: str, item_id: str, *, reject_ambiguous: bool = False
+    ) -> ConversationItem | None:
         """
         Fetch one persisted item by id, or ``None`` when absent.
 
-        A bounded point lookup on the item's key, never a scan. Lets the native
-        mirror path recognise a forwarder retry of an item it has already
-        persisted before it touches the pending-input queue.
+        Lets the native mirror path recognise a forwarder retry before it
+        touches the pending-input queue.
 
         :param conversation_id: The conversation to look in, e.g. ``"conv_abc123"``.
         :param item_id: The item id, e.g. a source-derived ``stable_id``.
+        :param reject_ambiguous: Read at most two candidates in primary-key order,
+            returning ``None`` unless exactly one matches.
         :returns: The item, or ``None``.
         """
         ...
@@ -1645,12 +1777,15 @@ class ConversationStore(ABC):
         expected_runner: Conversation,
         expected_identity: tuple[str, str] | None = None,
         stopped_by: str | None = None,
+        withdraw_startup: bool = False,
     ) -> Conversation | None:
         """Archive only while the observed runner/host binding still matches.
 
         The comparison and archive commit share the runner-binding lock. Return
         None on a changed or missing session; callers must not schedule teardown
-        then. A matching already archived session is an idempotent success.
+        then. A matching already archived session is an idempotent success
+        except when a role restart requests withdrawal of its pending launch.
+        Withdrawal must commit with the archive and leave a prior archive alone.
         Stores supporting conditional role Stop must implement this operation,
         including the ordinary archive labels.
         """
@@ -2253,6 +2388,11 @@ class ConversationStore(ABC):
         ...
 
     @abstractmethod
+    def get_session_owner_bounded(self, conversation_id: str) -> BoundedSessionOwner:
+        """Return the explicit owner and whether the bounded grant scan was complete."""
+        ...
+
+    @abstractmethod
     def get_session_owner_authority(
         self, conversation_id: str, *, owner_only: bool = False
     ) -> "AccountAuthority | None":
@@ -2489,6 +2629,27 @@ class ConversationStore(ABC):
         """
         ...
 
+    def has_runner_dependents(self, session_id: str) -> bool:
+        """Side chats and children can use the runner without a host binding."""
+        return bool(
+            self.list_side_chat_ids(session_id, limit=1)
+            or self.list_child_conversation_ids_page(session_id, limit=1)
+        )
+
+    def handoff_archived_host(
+        self,
+        previous: Conversation,
+        successor: Conversation,
+        host: "Host",
+        *,
+        reuse: bool,
+        to_stored: Callable[[str], str | None] | None = None,
+        locally_busy: Callable[[Conversation], bool] | None = None,
+    ) -> bool:
+        """Move an exclusive host to the successor or detach it after another host bound."""
+        del previous, successor, host, reuse, to_stored, locally_busy
+        return False
+
     @abstractmethod
     def clear_host_binding(
         self,
@@ -2499,7 +2660,8 @@ class ConversationStore(ABC):
         expected_runner_id: str | None = None,
         keep_runner: bool = False,
         clear_profile: bool = False,
-    ) -> Conversation:
+        return_conversation: bool = True,
+    ) -> Conversation | None:
         """
         Revert a session to fully unbound: NULL ``host_id``,
         ``workspace``, ``git_branch``, and ``runner_id`` together.
@@ -2529,7 +2691,8 @@ class ConversationStore(ABC):
             host fields, e.g. so a move keeps its claim while it detaches.
         :param clear_profile: Allow detaching a profiled session from a live host.
             When false, that binding is left unchanged. Accepted profile labels are retained.
-        :returns: The current :class:`Conversation` after the conditional clear.
+        :param return_conversation: Set to false to skip loading the result and its labels.
+        :returns: The current :class:`Conversation` if requested, otherwise ``None``.
         :raises ConversationNotFoundError: If no conversation row
             with ``conversation_id`` exists.
         """
@@ -2759,6 +2922,22 @@ class ConversationStore(ABC):
         :raises StaleCursorError: If *after* is no longer in the tree.
         """
         return None
+
+    def list_host_ids_for_runner(self, runner_id: str) -> set[str]:
+        """
+        Return the distinct host ids of the sessions bound to *runner_id*.
+
+        Stores should override this with a metadata-only read; the default
+        loads the bound sessions without labels.
+
+        :param runner_id: Runner identifier, e.g. ``"runner_token_a1b2c3d4..."``.
+        :returns: Host ids, e.g. ``{"host_a1b2c3d4..."}``; empty when none is bound.
+        """
+        return {
+            conversation.host_id
+            for conversation in self.list_conversations_by_runner_id(runner_id, label_keys=())
+            if conversation.host_id
+        }
 
     @abstractmethod
     def list_conversations_by_runner_id(
@@ -3221,3 +3400,22 @@ class ConversationStore(ABC):
             ``False`` otherwise.
         """
         ...
+
+    def classify_import_error(
+        self,
+        exc: BaseException,  # noqa: ARG002 - the default hook; backends override it
+    ) -> "LocalImportError | None":
+        """
+        Classify a storage failure raised while persisting one imported session.
+
+        The import routes call this for any non-``OmnigentError`` exception
+        from create/append/label writes, so a backend can turn its own errors
+        (e.g. a gRPC ``RESOURCE_EXHAUSTED`` for an oversized item) into an
+        actionable per-session failure instead of a generic internal error.
+
+        :param exc: The exception the store raised.
+        :returns: A :class:`~omnigent.session_import.errors.LocalImportError`
+            carrying the import code and user message, or ``None`` when the
+            backend doesn't recognize the error (reported as ``internal``).
+        """
+        return None

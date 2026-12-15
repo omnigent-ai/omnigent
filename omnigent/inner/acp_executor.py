@@ -87,6 +87,7 @@ from omnigent.inner.executor import (
     describe_exception,
 )
 from omnigent.inner.os_env import OSEnvironment, create_os_environment
+from omnigent.native.native_policy_hook import decode_json_object_arguments
 from omnigent.process_logging import current_process_log_path, display_log_path
 
 from .sandbox import (
@@ -1323,7 +1324,8 @@ class AcpExecutor(Executor):
             action: str | None
             try:
                 verdict = await policy_eval(
-                    "PHASE_TOOL_CALL", {"name": tool_name, "arguments": tool_input}
+                    "PHASE_TOOL_CALL",
+                    {"name": tool_name, "arguments": decode_json_object_arguments(tool_input)},
                 )
                 action = getattr(verdict, "action", None)
             except Exception as exc:  # noqa: BLE001 — fail open to elicitation
@@ -1564,6 +1566,8 @@ class AcpExecutor(Executor):
         """
         if not self._bridge_tool_aliases:
             return False
+        update_name = update.get("name")
+        update_name = update_name if isinstance(update_name, str) else ""
         raw = update.get("rawInput")
         raw_tool = str(raw.get("tool", "")) if isinstance(raw, dict) else ""
         # Goose reports the machine name under ``_meta.goose.toolCall.toolName``;
@@ -1577,7 +1581,7 @@ class AcpExecutor(Executor):
                 (inner.get("toolName", "") if isinstance(inner, dict) else "")
                 or goose.get("toolName", "")
             )
-        candidates = {c for c in (name, raw_tool, meta_tool) if c}
+        candidates = {c for c in (name, update_name, raw_tool, meta_tool) if c}
         return not self._bridge_tool_aliases.isdisjoint(candidates)
 
     def _reset_session_state(self) -> None:

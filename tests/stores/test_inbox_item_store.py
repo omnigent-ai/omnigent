@@ -258,6 +258,7 @@ def test_list_keeps_an_item_once_when_its_status_moves_between_the_reads(
     newest, moving, oldest = sorted(items, key=lambda i: (i.created_at, i.id), reverse=True)
     store.update(moving.id, "alice", status="read", now=10)
     page = store._page
+    unread_ids: set[str] = set()
 
     def reread_after_the_status_moves(session: object, user_id: str, **kwargs: object) -> list:
         rows = page(session, user_id, **kwargs)  # type: ignore[arg-type]
@@ -266,13 +267,19 @@ def test_list_keeps_an_item_once_when_its_status_moves_between_the_reads(
             SqlAlchemyInboxItemStore(
                 store._engine.url.render_as_string(hide_password=False)
             ).update(moving.id, "alice", status="unread", now=20)
+        elif kwargs["status"] == "unread":
+            # A repeatable-read transaction may still see the previous status.
+            unread_ids.update(row.id for row in rows)
         return rows
 
     monkeypatch.setattr(store, "_page", reread_after_the_status_moves)
 
-    listed, end = store.list_for_user("alice", statuses=frozenset({"unread", "read"}), limit=3)
+    listed, end, unread_count = store.list_for_user_with_unread_count(
+        "alice", statuses=frozenset({"unread", "read"}), limit=3
+    )
     assert [item.id for item in listed] == [newest.id, moving.id, oldest.id]
     assert end is None
+    assert unread_count == len(unread_ids)
     reopened = store.get(moving.id, "alice")
     assert reopened is not None and reopened.status == "unread"
 

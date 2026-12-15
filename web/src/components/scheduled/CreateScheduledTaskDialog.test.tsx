@@ -7,6 +7,7 @@ import { testAgent } from "@/test/agentFixtures";
 // The agent/host hooks and the create mutation are mocked; WorkspacePicker is
 // stubbed (its filesystem browsing is out of scope here).
 
+import type * as AgentLabelsModule from "@/lib/agentLabels";
 import type * as ScheduledTasksApiModule from "@/lib/scheduledTasksApi";
 
 import React from "react";
@@ -73,6 +74,20 @@ vi.mock("@/hooks/useHostWorktrees", () => ({
   },
 }));
 vi.mock("@/hooks/useAvailableAgents", () => ({ useAvailableAgents: vi.fn() }));
+// The Policies row's picker lists this registry; a test may add entries with defaults.
+const ASK_GUARD = { handler: "h.ask", kind: "callable", name: "Ask Guard", description: "asks" };
+const policyRegistry = vi.hoisted(() => ({
+  current: [] as unknown[] | undefined,
+  failed: false,
+  refetch: vi.fn(),
+}));
+vi.mock("@/hooks/usePolicies", () => ({
+  usePolicyRegistry: () => ({
+    data: policyRegistry.current,
+    isError: policyRegistry.failed,
+    refetch: policyRegistry.refetch,
+  }),
+}));
 vi.mock("@/lib/mcpRegistry", () => ({
   registryRequest: vi.fn(),
   authorizeRegistryService: vi.fn(),
@@ -107,7 +122,11 @@ const savedWorkflowsList = vi.hoisted(() => ({
 vi.mock("@/hooks/useSavedWorkflows", () => ({
   useSavedWorkflows: () => ({ workflows: savedWorkflowsList.current, refresh: () => {} }),
 }));
-vi.mock("@/lib/agentLabels", () => ({ useBrainHarnessLabels: () => ({}) }));
+// Partial: the policy picker's module graph reads the rest of this module.
+vi.mock("@/lib/agentLabels", async (original) => ({
+  ...(await original<typeof AgentLabelsModule>()),
+  useBrainHarnessLabels: () => ({}),
+}));
 // The project field (and the shared ProjectPicker inside it) lists projects
 // from this hook.
 const PROJECTS = [
@@ -335,6 +354,8 @@ const mutateAsync = vi.fn();
 const updateMutateAsync = vi.fn();
 
 beforeEach(() => {
+  policyRegistry.current = [ASK_GUARD];
+  policyRegistry.failed = false;
   // A new draft starts at a random minute; 0 keeps the 9:00 default these tests assume.
   vi.spyOn(Math, "random").mockReturnValue(0);
   gitWorkspace.available = true;
@@ -5294,6 +5315,37 @@ describe("CreateScheduledTaskDialog trigger template", () => {
     expect(prompt).toContain("call sys_session_create");
   });
 
+  it("lets the default Slack policy read the channels a new trigger watches", async () => {
+    policyRegistry.current = DEFAULT_POLICY_REGISTRY;
+    renderTrigger("slack", { scheduled_task_policies: true });
+    type("task-trigger-scope", "#eng-support");
+    type("task-trigger-instructions", "Reproduce it.");
+
+    await submittedPrompt();
+    expect(mutateAsync.mock.calls[0][0].policies).toEqual([
+      ALLOWED_TOOLS,
+      slackPolicy(["eng-support"]),
+    ]);
+  });
+
+  it("leaves the Slack channel policy off a trigger that watches direct messages", async () => {
+    policyRegistry.current = DEFAULT_POLICY_REGISTRY;
+    renderTrigger("slack", { scheduled_task_policies: true });
+    // Removing another default first doesn't keep the channel policy on.
+    fireEvent.click(screen.getByRole("button", { name: "Remove policy allowed_tools" }));
+    pick("task-trigger-event", "task-trigger-event-dm");
+    expect(screen.queryByTestId("task-policies-list")).toBeNull();
+    // Back on channels it applies again, and the removed default stays removed.
+    pick("task-trigger-event", "task-trigger-event-posted");
+    expect(screen.getByTestId("task-policies-list").textContent).toBe("slack_watched_channels");
+    pick("task-trigger-event", "task-trigger-event-dm");
+    type("task-trigger-scope", "alice");
+    type("task-trigger-instructions", "Answer it.");
+
+    await submittedPrompt();
+    expect(mutateAsync.mock.calls[0][0]).not.toHaveProperty("policies");
+  });
+
   it("watches Slack DMs from listed senders, or one group DM, with prefixed scopes", async () => {
     renderTrigger("slack");
     expect(screen.getByTestId("task-trigger-scope-prefix")).toHaveTextContent("#");
@@ -8571,6 +8623,24 @@ describe("CreateScheduledTaskDialog MCP services", () => {
     expect(mutateAsync.mock.calls[0][0].mcpServices).toEqual(["github"]);
   });
 
+  it("warns that a picked service is not on the default tool allowlist", async () => {
+    policyRegistry.current = DEFAULT_POLICY_REGISTRY;
+    render(
+      <CapabilitiesProvider info={{ ...registryInfo, scheduled_task_policies: true }}>
+        <CreateScheduledTaskDialog open onOpenChange={vi.fn()} />
+      </CapabilitiesProvider>,
+    );
+    fireEvent.click(await mcpSwitch("GitHub"));
+    const hint = () => screen.getByTestId("task-policies-hint").textContent;
+    await waitFor(() =>
+      expect(hint()).toContain("Selecting GitHub does not let sessions call its tools"),
+    );
+    // The owner replaces the allowlist to allow the service; nothing widens it for them.
+    expect(screen.getByTestId("task-policies-list").textContent).toContain("allowed_tools");
+    fireEvent.click(screen.getByRole("button", { name: "Remove policy allowed_tools" }));
+    expect(hint()).not.toContain("Selecting GitHub");
+  });
+
   it("starts a new automation with no services, whatever a new chat last picked", async () => {
     localStorage.setItem("omnigent:last-mcp-services", JSON.stringify(["github"]));
     renderWithRegistry(<CreateScheduledTaskDialog open onOpenChange={vi.fn()} />);
@@ -8799,6 +8869,380 @@ describe("CreateScheduledTaskDialog MCP services", () => {
     view.rerender(<CreateScheduledTaskDialog open onOpenChange={vi.fn()} />);
     expect(await screen.findByTestId("task-mcp-services-trigger")).toBeInTheDocument();
     expect(screen.queryByTestId("task-mcp-services-menu")).not.toBeInTheDocument();
+  });
+});
+
+/** Registry entries that declare the policies a new automation starts with. */
+const DEFAULT_POLICY_REGISTRY = [
+  ASK_GUARD,
+  {
+    handler: "omnigent.policies.builtins.tool_allowlist.allow_only_tools",
+    kind: "factory",
+    name: "Allowed Tools",
+    description: "tools",
+    automation_default: { name: "allowed_tools", factory_params: { groups: ["agent", "slack"] } },
+  },
+  {
+    handler: "omnigent.policies.builtins.slack.slack_policy",
+    kind: "factory",
+    name: "Slack Channel Access",
+    description: "slack",
+    automation_default: { name: "slack_watched_channels", factory_params: { read_channels: [] } },
+  },
+];
+const ALLOWED_TOOLS = {
+  name: "allowed_tools",
+  handler: "omnigent.policies.builtins.tool_allowlist.allow_only_tools",
+  factoryParams: { groups: ["agent", "slack"] },
+};
+const slackPolicy = (channels: string[]) => ({
+  name: "slack_watched_channels",
+  handler: "omnigent.policies.builtins.slack.slack_policy",
+  factoryParams: { read_channels: channels },
+});
+
+describe("CreateScheduledTaskDialog policies", () => {
+  const savedPolicies = [
+    { name: "ask_guard", handler: "h.ask" },
+    { name: "call_limit", handler: "h.limit", factoryParams: { limit: 5 } },
+  ];
+
+  it.each([false, true])(
+    "offers adding policies only on a server that has them=%s",
+    async (supported) => {
+      render(
+        <CreateScheduledTaskDialog
+          open
+          onOpenChange={vi.fn()}
+          editingTask={scheduledTask({ policies: savedPolicies })}
+        />,
+        { info: { scheduled_task_policies: supported } },
+      );
+      // Off, an automation that still has policies shows them, to be removed only.
+      expect(screen.getByTestId("task-policies-list").textContent).toContain("ask_guard");
+      expect(screen.queryByTestId("task-policies-add") !== null).toBe(supported);
+      expect(screen.queryByTestId("task-policies-clear") !== null).toBe(!supported);
+
+      // An unrelated edit leaves the saved policies alone, either way.
+      fireEvent.change(screen.getByTestId("task-name-input"), { target: { value: "Renamed" } });
+      fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+      await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
+      const input = updateMutateAsync.mock.calls[0][0].input;
+      expect(input).toMatchObject({ name: "Renamed" });
+      expect(input).not.toHaveProperty("policies");
+    },
+  );
+
+  it("removes every policy on a server that has them turned off", async () => {
+    render(
+      <CreateScheduledTaskDialog
+        open
+        onOpenChange={vi.fn()}
+        editingTask={scheduledTask({ policies: savedPolicies })}
+      />,
+      { info: { scheduled_task_policies: false } },
+    );
+
+    fireEvent.click(screen.getByTestId("task-policies-clear"));
+    expect(screen.queryByTestId("task-policies-list")).toBeNull();
+    expect(screen.getByTestId("task-policies-field").textContent).toContain(
+      "removed when you save",
+    );
+    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+
+    await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
+    expect(updateMutateAsync.mock.calls[0][0].input.policies).toEqual([]);
+  });
+
+  it("shows no policies row on such a server for an automation without policies", () => {
+    render(
+      <CreateScheduledTaskDialog open onOpenChange={vi.fn()} editingTask={scheduledTask()} />,
+      { info: { scheduled_task_policies: false } },
+    );
+
+    expect(screen.queryByTestId("task-policies-field")).toBeNull();
+  });
+
+  it("follows policies saved elsewhere while it is open, and does not write them back", async () => {
+    // Opened from a cached task whose refreshed copy has one policy more.
+    const view = render(
+      <CreateScheduledTaskDialog
+        open
+        onOpenChange={vi.fn()}
+        editingTask={scheduledTask({ policies: [savedPolicies[0]] })}
+      />,
+      { info: { scheduled_task_policies: true } },
+    );
+    view.rerender(
+      <CreateScheduledTaskDialog
+        open
+        onOpenChange={vi.fn()}
+        editingTask={scheduledTask({ policies: savedPolicies })}
+      />,
+    );
+    expect(within(screen.getByTestId("task-policies-list")).getAllByRole("listitem")).toHaveLength(
+      2,
+    );
+
+    fireEvent.change(screen.getByTestId("task-name-input"), { target: { value: "Renamed" } });
+    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+
+    await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
+    expect(updateMutateAsync.mock.calls[0][0].input).not.toHaveProperty("policies");
+  });
+
+  it("saves the policies left after one is removed", async () => {
+    render(
+      <CreateScheduledTaskDialog
+        open
+        onOpenChange={vi.fn()}
+        editingTask={scheduledTask({ policies: savedPolicies })}
+      />,
+      { info: { scheduled_task_policies: true } },
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Remove policy ask_guard" }));
+    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+
+    await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
+    expect(updateMutateAsync.mock.calls[0][0].input.policies).toEqual([savedPolicies[1]]);
+  });
+
+  it("clears the policies once the last one is removed", async () => {
+    render(
+      <CreateScheduledTaskDialog
+        open
+        onOpenChange={vi.fn()}
+        editingTask={scheduledTask({ policies: [savedPolicies[0]] })}
+      />,
+      { info: { scheduled_task_policies: true } },
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Remove policy ask_guard" }));
+    expect(screen.queryByTestId("task-policies-list")).toBeNull();
+    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+
+    await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
+    // An explicit empty list, which the server reads as "clear them".
+    expect(updateMutateAsync.mock.calls[0][0].input.policies).toEqual([]);
+  });
+
+  it("keeps a local change when the task is refreshed, and saves that change", async () => {
+    const view = render(
+      <CreateScheduledTaskDialog
+        open
+        onOpenChange={vi.fn()}
+        editingTask={scheduledTask({ policies: savedPolicies })}
+      />,
+      { info: { scheduled_task_policies: true } },
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Remove policy call_limit" }));
+    view.rerender(
+      <CreateScheduledTaskDialog
+        open
+        onOpenChange={vi.fn()}
+        editingTask={scheduledTask({ policies: savedPolicies })}
+      />,
+    );
+
+    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+
+    await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
+    expect(updateMutateAsync.mock.calls[0][0].input.policies).toEqual([savedPolicies[0]]);
+  });
+
+  it("leaves policies out of a create that adds none", async () => {
+    render(<CreateScheduledTaskDialog open onOpenChange={vi.fn()} />, {
+      info: { scheduled_task_policies: true },
+    });
+    fireEvent.change(screen.getByLabelText("Automation title"), { target: { value: "Review" } });
+    fireEvent.change(screen.getByRole("textbox", { name: "Instructions" }), {
+      target: { value: "Review new issues" },
+    });
+    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(1));
+    // A server from before policies would refuse the field.
+    expect(mutateAsync.mock.calls[0][0]).not.toHaveProperty("policies");
+  });
+
+  it("starts a new automation with the default policies, less the ones removed", async () => {
+    policyRegistry.current = DEFAULT_POLICY_REGISTRY;
+    render(<CreateScheduledTaskDialog open onOpenChange={vi.fn()} />, {
+      info: { scheduled_task_policies: true },
+    });
+    expect(screen.getByTestId("task-policies-list").textContent).toContain("allowed_tools");
+    expect(screen.getByTestId("task-policies-hint").textContent).toContain("starts with these");
+    // Not one of the Advanced settings rows: the defaults are meant to be reviewed.
+    expect(
+      screen.getByTestId("task-policies-field").closest('[data-testid="task-top-level-controls"]'),
+    ).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Remove policy slack_watched_channels" }));
+    fireEvent.change(screen.getByLabelText("Automation title"), { target: { value: "Review" } });
+    fireEvent.change(screen.getByRole("textbox", { name: "Instructions" }), {
+      target: { value: "Review new issues" },
+    });
+    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(1));
+    expect(mutateAsync.mock.calls[0][0].policies).toEqual([ALLOWED_TOOLS]);
+  });
+
+  it.each([false, true])(
+    "doesn't create an automation before its default policies are known (failed=%s)",
+    async (failed) => {
+      policyRegistry.current = undefined;
+      policyRegistry.failed = failed;
+      const view = render(<CreateScheduledTaskDialog open onOpenChange={vi.fn()} />, {
+        info: { scheduled_task_policies: true },
+      });
+      fireEvent.change(screen.getByLabelText("Automation title"), { target: { value: "Review" } });
+      fireEvent.change(screen.getByRole("textbox", { name: "Instructions" }), {
+        target: { value: "Review new issues" },
+      });
+      const submit = screen.getByTestId("create-scheduled-task-submit");
+      expect(submit).toBeDisabled();
+      expect(screen.queryByTestId("task-policies-load-error") !== null).toBe(failed);
+      if (failed) {
+        fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+        expect(policyRegistry.refetch).toHaveBeenCalledTimes(1);
+      }
+
+      // Once the registry answers, the automation is created with its defaults.
+      policyRegistry.current = DEFAULT_POLICY_REGISTRY;
+      policyRegistry.failed = false;
+      view.rerender(<CreateScheduledTaskDialog open onOpenChange={vi.fn()} />);
+      fireEvent.click(submit);
+      await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(1));
+      expect(mutateAsync.mock.calls[0][0].policies).toEqual([ALLOWED_TOOLS, slackPolicy([])]);
+    },
+  );
+
+  it.each([false, true])(
+    "adds no default policy to an automation being edited, or without the capability=%s",
+    async (editing) => {
+      policyRegistry.current = DEFAULT_POLICY_REGISTRY;
+      render(
+        <CreateScheduledTaskDialog
+          open
+          onOpenChange={vi.fn()}
+          editingTask={editing ? scheduledTask() : undefined}
+        />,
+        { info: { scheduled_task_policies: editing } },
+      );
+      expect(screen.queryByTestId("task-policies-list")).toBeNull();
+
+      fireEvent.change(screen.getByLabelText("Automation title"), { target: { value: "Review" } });
+      if (!editing) {
+        fireEvent.change(screen.getByRole("textbox", { name: "Instructions" }), {
+          target: { value: "Review new issues" },
+        });
+      }
+      fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+
+      const saved = editing ? updateMutateAsync : mutateAsync;
+      await waitFor(() => expect(saved).toHaveBeenCalledTimes(1));
+      const input = editing ? saved.mock.calls[0][0].input : saved.mock.calls[0][0];
+      expect(input).not.toHaveProperty("policies");
+    },
+  );
+
+  it("updates the Slack policy only when an edit changes the watched channels", async () => {
+    policyRegistry.current = DEFAULT_POLICY_REGISTRY;
+    const watching = (scope: string) =>
+      scheduledTask({
+        prompt: encodeTriggerPrompt(
+          {
+            source: "slack",
+            ...emptyTriggerFields("slack"),
+            scope,
+            instructions: "Answer the question.",
+            worker: {
+              placement: "same_host",
+              agentId: "ag_claude_native",
+              model: "opus",
+              effort: "",
+              permissionMode: "",
+            },
+          },
+          { sessionLink: "https://example.test/c/CONVERSATION_ID" },
+        ),
+        sessionMode: "continue",
+        sessionId: "poller",
+        rrule: "FREQ=MINUTELY;INTERVAL=30",
+        // Saved with a channel the owner added beside the watched one.
+        policies: [ALLOWED_TOOLS, slackPolicy(["support", "C0EXTRA0001"])],
+      });
+    const info = {
+      scheduled_task_policies: true,
+      scheduled_task_session_modes: true,
+      scheduled_task_subhour: true,
+      scheduled_task_trigger_headers: true,
+    };
+    const view = render(
+      <CreateScheduledTaskDialog open onOpenChange={vi.fn()} editingTask={watching("support")} />,
+      { info },
+    );
+
+    // An edit that keeps the channels leaves the saved policies alone.
+    fireEvent.change(screen.getByTestId("task-trigger-instructions"), {
+      target: { value: "Answer in English." },
+    });
+    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+    await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
+    expect(updateMutateAsync.mock.calls[0][0].input).not.toHaveProperty("policies");
+
+    view.unmount();
+    render(
+      <CreateScheduledTaskDialog open onOpenChange={vi.fn()} editingTask={watching("support")} />,
+      { info },
+    );
+    fireEvent.change(screen.getByTestId("task-trigger-scope"), {
+      target: { value: "eng-help" },
+    });
+    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+    await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(2));
+    expect(updateMutateAsync.mock.calls[1][0].input.policies).toEqual([
+      ALLOWED_TOOLS,
+      slackPolicy(["eng-help"]),
+    ]);
+
+    // Switching the trigger to direct messages keeps the saved restriction.
+    cleanup();
+    render(
+      <CreateScheduledTaskDialog open onOpenChange={vi.fn()} editingTask={watching("support")} />,
+      { info },
+    );
+    const event = screen.getByTestId("task-trigger-event");
+    fireEvent.pointerDown(event, new MouseEvent("pointerdown", { bubbles: true, button: 0 }));
+    fireEvent.click(event);
+    fireEvent.click(screen.getByTestId("task-trigger-event-dm"));
+    fireEvent.change(screen.getByTestId("task-trigger-scope"), { target: { value: "alice" } });
+    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+    await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(3));
+    expect(updateMutateAsync.mock.calls[2][0].input).not.toHaveProperty("policies");
+  });
+
+  it("creates an automation with the policy picked in the Add Policy dialog", async () => {
+    render(<CreateScheduledTaskDialog open onOpenChange={vi.fn()} />, {
+      info: { scheduled_task_policies: true },
+    });
+    closeTopLevelPopovers();
+    fireEvent.click(screen.getByTestId("task-policies-add"));
+    const picker = screen.getByRole("dialog", { name: "Add Policy" });
+    fireEvent.click(within(picker).getByText("Ask Guard"));
+    fireEvent.click(within(picker).getByRole("button", { name: "Add" }));
+    fireEvent.change(screen.getByLabelText("Automation title"), { target: { value: "Review" } });
+    fireEvent.change(screen.getByRole("textbox", { name: "Instructions" }), {
+      target: { value: "Review new issues" },
+    });
+    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(1));
+    expect(mutateAsync.mock.calls[0][0].policies).toEqual([
+      { name: "ask_guard", handler: "h.ask" },
+    ]);
   });
 });
 

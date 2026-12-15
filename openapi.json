@@ -2884,6 +2884,14 @@
             ],
             "title": "Permission Mode"
           },
+          "policies": {
+            "items": {
+              "$ref": "#/components/schemas/ScheduledTaskPolicyInput"
+            },
+            "maxItems": 16,
+            "title": "Policies",
+            "type": "array"
+          },
           "project_id": {
             "anyOf": [
               {
@@ -4631,8 +4639,24 @@
         "type": "object"
       },
       "ImportFailureRef": {
-        "description": "One session that could not be imported, with a user-facing reason.\n\n`external_session_id` / `source` name the source session when known (a\nhost that reports only a count leaves them `None`); `reason` explains the\nfailure so the UI can show it instead of an anonymous \"N failed\". Also the\nshape of each `{\"event\": \"failed\", ...}` line on the stream endpoint.",
+        "description": "One session that could not be imported, with a user-facing reason.\n\n`external_session_id` / `source` name the source session when known (a\nhost that reports only a count leaves them `None`); `reason` explains the\nfailure so the UI can show it instead of an anonymous \"N failed\". Also the\nshape of each `{\"event\": \"failed\", ...}` line on the stream endpoint, and of\neach skipped session (`{\"event\": \"skipped\", ...}`, code `session_empty`): one\nthat wasn't imported because it has no history.",
         "properties": {
+          "code": {
+            "default": "session_unreadable",
+            "title": "Code",
+            "type": "string"
+          },
+          "error_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Id"
+          },
           "external_session_id": {
             "anyOf": [
               {
@@ -4644,9 +4668,25 @@
             ],
             "title": "External Session Id"
           },
+          "read_failure": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Read Failure"
+          },
           "reason": {
             "title": "Reason",
             "type": "string"
+          },
+          "retryable": {
+            "default": false,
+            "title": "Retryable",
+            "type": "boolean"
           },
           "source": {
             "anyOf": [
@@ -5158,7 +5198,7 @@
             "title": "Scope"
           },
           "status": {
-            "description": "`\"connected\"`, `\"failed\"`, `\"needs-auth\"`, `\"pending\"`, or `\"disabled\"`; other harness values pass through.",
+            "description": "`\"connected\"`, `\"failed\"`, `\"needs-auth\"`, `\"pending\"`, `\"disabled\"`, or `\"enabled\"` (on, connection unknown); other harness values pass through.",
             "title": "Status",
             "type": "string"
           }
@@ -5257,6 +5297,19 @@
               "$ref": "#/components/schemas/ImportedSessionRef"
             },
             "title": "Sessions",
+            "type": "array"
+          },
+          "skipped": {
+            "default": 0,
+            "format": "int64",
+            "title": "Skipped",
+            "type": "integer"
+          },
+          "skipped_sessions": {
+            "items": {
+              "$ref": "#/components/schemas/ImportFailureRef"
+            },
+            "title": "Skipped Sessions",
             "type": "array"
           }
         },
@@ -5384,7 +5437,7 @@
         "type": "object"
       },
       "MCPServerSummary": {
-        "description": "Safe subset of an MCP server's configuration for API exposure.\n\nHeader values are redacted (`\"[REDACTED]\"`) so callers can see\nwhich headers are configured without leaking the actual secrets.\n`env` is still fully excluded.",
+        "description": "Safe subset of an MCP server's configuration for API exposure.\n\nHeader values are redacted (`\"[REDACTED]\"`) so callers can see\nwhich headers are configured without leaking the actual secrets.\n`env` is still fully excluded. Build it with `mcp_server_summary`,\nwhich also reduces `url` to its origin and empties `args` for callers\nwho can't edit the agent.",
         "properties": {
           "args": {
             "description": "Command-line arguments for `transport=\"stdio\"` servers, e.g. `[\"mcp-server-github\"]`. Empty list when unset.",
@@ -5454,6 +5507,21 @@
           "transport"
         ],
         "title": "MCPServerSummary",
+        "type": "object"
+      },
+      "ManagedMemorySettings": {
+        "additionalProperties": false,
+        "description": "The caller's workspace-wide choice, independent of service availability.",
+        "properties": {
+          "enabled": {
+            "title": "Enabled",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "enabled"
+        ],
+        "title": "ManagedMemorySettings",
         "type": "object"
       },
       "MarkAllReadRequest": {
@@ -5835,6 +5903,116 @@
         "title": "McpToolsResponse",
         "type": "object"
       },
+      "MemoryBatchDeleteByIdRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "entry_ids": {
+            "items": {
+              "maxLength": 255,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 100,
+            "minItems": 1,
+            "title": "Entry Ids",
+            "type": "array"
+          }
+        },
+        "required": [
+          "entry_ids"
+        ],
+        "title": "MemoryBatchDeleteByIdRequest",
+        "type": "object"
+      },
+      "MemoryBatchDeleteByIdResult": {
+        "properties": {
+          "entry_id": {
+            "title": "Entry Id",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "deleted",
+              "missing",
+              "failed"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "entry_id",
+          "status"
+        ],
+        "title": "MemoryBatchDeleteByIdResult",
+        "type": "object"
+      },
+      "MemoryBatchDeleteRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "paths": {
+            "items": {
+              "maxLength": 512,
+              "type": "string"
+            },
+            "maxItems": 100,
+            "minItems": 1,
+            "title": "Paths",
+            "type": "array"
+          }
+        },
+        "required": [
+          "paths"
+        ],
+        "title": "MemoryBatchDeleteRequest",
+        "type": "object"
+      },
+      "MemoryBatchDeleteResponse": {
+        "properties": {
+          "results": {
+            "items": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/MemoryBatchDeleteResult"
+                },
+                {
+                  "$ref": "#/components/schemas/MemoryBatchDeleteByIdResult"
+                }
+              ]
+            },
+            "title": "Results",
+            "type": "array"
+          }
+        },
+        "required": [
+          "results"
+        ],
+        "title": "MemoryBatchDeleteResponse",
+        "type": "object"
+      },
+      "MemoryBatchDeleteResult": {
+        "properties": {
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "deleted",
+              "missing",
+              "failed"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "status"
+        ],
+        "title": "MemoryBatchDeleteResult",
+        "type": "object"
+      },
       "MemoryDeleteResponse": {
         "description": "Response of `DELETE /v1/memory/entry`.",
         "properties": {
@@ -5854,7 +6032,7 @@
         "properties": {
           "entries": {
             "items": {
-              "$ref": "#/components/schemas/MemoryEntryResponse"
+              "$ref": "#/components/schemas/SelectableMemoryEntry"
             },
             "title": "Entries",
             "type": "array"
@@ -5924,7 +6102,7 @@
         "description": "One ranked search result.",
         "properties": {
           "entry": {
-            "$ref": "#/components/schemas/MemoryEntryResponse"
+            "$ref": "#/components/schemas/SelectableMemoryEntry"
           },
           "score": {
             "format": "double",
@@ -8590,6 +8768,42 @@
         "title": "ScheduledTaskPermissionObject",
         "type": "object"
       },
+      "ScheduledTaskPolicyInput": {
+        "additionalProperties": false,
+        "description": "One policy a task gives the sessions its runs start.",
+        "properties": {
+          "factory_params": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Factory Params"
+          },
+          "handler": {
+            "maxLength": 512,
+            "pattern": "^[a-zA-Z_]\\w*(\\.[a-zA-Z_]\\w*)+$",
+            "title": "Handler",
+            "type": "string"
+          },
+          "name": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "handler"
+        ],
+        "title": "ScheduledTaskPolicyInput",
+        "type": "object"
+      },
       "ScheduledTaskRunStats": {
         "description": "A scheduled task's runs per day over a range of days ending today.",
         "properties": {
@@ -8658,6 +8872,59 @@
           "in_progress"
         ],
         "title": "ScheduledTaskRunStatsDay",
+        "type": "object"
+      },
+      "SelectableMemoryEntry": {
+        "properties": {
+          "content": {
+            "title": "Content",
+            "type": "string"
+          },
+          "created_at": {
+            "format": "int64",
+            "title": "Created At",
+            "type": "integer"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description"
+          },
+          "entry_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Entry Id"
+          },
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "updated_at": {
+            "format": "int64",
+            "title": "Updated At",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "path",
+          "content",
+          "description",
+          "created_at",
+          "updated_at"
+        ],
+        "title": "SelectableMemoryEntry",
         "type": "object"
       },
       "SendCommentsRequest": {
@@ -8848,6 +9115,11 @@
             "title": "Memory",
             "type": "boolean"
           },
+          "memory_search": {
+            "default": false,
+            "title": "Memory Search",
+            "type": "boolean"
+          },
           "move_to_managed_sandbox": {
             "default": false,
             "title": "Move To Managed Sandbox",
@@ -8974,6 +9246,11 @@
             },
             "title": "Scheduled Task Overlap Modes",
             "type": "array"
+          },
+          "scheduled_task_policies": {
+            "default": false,
+            "title": "Scheduled Task Policies",
+            "type": "boolean"
           },
           "scheduled_task_projects": {
             "default": false,
@@ -12386,6 +12663,19 @@
             "description": "The *requesting user's* \"last seen\" wall-clock baseline in seconds for this session, or `None` when they have never seen it. Per-viewer (built from the server's in-memory per-user read-state, written by `PUT /v1/sessions/{id}/read-state`); the unread dot shows when `updated_at > viewer_last_seen` and the session is finished. In-memory only \u2014 resets on a server restart.",
             "title": "Viewer Last Seen"
           },
+          "viewer_read_state_revision": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Epoch-microsecond revision of the *requesting user's* latest read-state write for this session, or `None`. Increases with every write on the serving replica; in-memory only.",
+            "title": "Viewer Read State Revision"
+          },
           "viewer_unread": {
             "default": false,
             "description": "Whether the *requesting user* explicitly marked this session unread. Per-viewer; lifts the active-row dot suppression on the client. `False` by default.",
@@ -12418,6 +12708,12 @@
       "SessionLiveMCPServers": {
         "description": "The MCP connections a session's running harness reports.",
         "properties": {
+          "can_toggle": {
+            "default": false,
+            "description": "`True` when the harness can enable and disable servers in place.",
+            "title": "Can Toggle",
+            "type": "boolean"
+          },
           "detail": {
             "anyOf": [
               {
@@ -12433,6 +12729,12 @@
           "live": {
             "description": "`True` when the harness answered; `servers` is then current.",
             "title": "Live",
+            "type": "boolean"
+          },
+          "partial": {
+            "default": false,
+            "description": "`True` when `servers` lists only some servers, e.g. claude-native's disabled ones and those it has already seen enabled; an omitted server is then enabled with no known connection state, not unloaded.",
+            "title": "Partial",
             "type": "boolean"
           },
           "reason": {
@@ -13889,6 +14191,13 @@
             "title": "Created At",
             "type": "integer"
           },
+          "dropped_pending_inputs": {
+            "default": 0,
+            "description": "Waiting messages the in-memory index dropped past its per-session cap, as counted by the replica that served the read. `0` when none were dropped.",
+            "format": "int64",
+            "title": "Dropped Pending Inputs",
+            "type": "integer"
+          },
           "external_session_id": {
             "anyOf": [
               {
@@ -13965,7 +14274,7 @@
                 "type": "null"
               }
             ],
-            "description": "Whether the session's host tunnel is live (status online and fresh within the host liveness TTL). `None` when the session has no `host_id` (CLI/local). Used only to choose what the open view shows when `runner_online` is `False` \u2014 host alive \u21d2 \"send a message to wake the runner\"; host dead \u21d2 \"reconnect / fork\". Never participates in the reachability decision.",
+            "description": "Whether the session's host tunnel is live (status online and fresh within the host liveness TTL). `None` when the session has no `host_id` (CLI/local). Used to choose what the open view shows when `runner_online` is `False` \u2014 host alive \u21d2 \"send a message to wake the runner\"; host dead \u21d2 \"reconnect / fork\". The web client also uses it to time releasing sends held for an offline host. Never participates in the reachability decision.",
             "title": "Host Online"
           },
           "host_resumable": {
@@ -15721,6 +16030,29 @@
         "title": "SetDefaultTimezoneRequest",
         "type": "object"
       },
+      "SetLiveMCPServerEnabledRequest": {
+        "additionalProperties": false,
+        "description": "Body for enabling or disabling one MCP server in a session's running harness.",
+        "properties": {
+          "enabled": {
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "name": {
+            "maxLength": 256,
+            "minLength": 1,
+            "pattern": "\\S",
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "enabled"
+        ],
+        "title": "SetLiveMCPServerEnabledRequest",
+        "type": "object"
+      },
       "SetProactiveAgentPrompt": {
         "additionalProperties": false,
         "description": "Body of a prompt change; `null` restores the bundled prompt.",
@@ -17166,6 +17498,21 @@
               }
             ],
             "title": "Permission Mode"
+          },
+          "policies": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/ScheduledTaskPolicyInput"
+                },
+                "maxItems": 16,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policies"
           },
           "project_id": {
             "anyOf": [
@@ -21334,7 +21681,7 @@
     },
     "/v1/imports/local/stream": {
       "post": {
-        "description": "Stream local transcripts from a chosen host.\n\nSame import as the buffered `POST /v1/imports/local`, but responds with\nNDJSON: one `{\"event\": \"session\", ...}` line per newly imported session\nas its frame lands, so the caller lists sessions as they arrive rather\nthan waiting out the whole batch. Each session that could not be imported\nemits one `{\"event\": \"failed\", \"external_session_id\", \"source\", \"reason\"}` line (after the successes), and a terminal\n`{\"event\": \"done\", ...}` carries the tally plus the full `failures`\nlist. A mid-stream host read failure emits `{\"event\": \"error\", ...}`\nbefore `done` (the sessions read so far are already committed and a\nretry is idempotent). Request validation still fails ahead of the stream\nwith the usual HTTP error.",
+        "description": "Stream local transcripts from a chosen host.\n\nSame import as the buffered `POST /v1/imports/local`, but responds with\nNDJSON: one `{\"event\": \"session\", ...}` line per newly imported session\nas its save finishes (several may save at once, so not in the host's\norder), so the caller lists sessions as they arrive rather than waiting out\nthe whole batch. While `import_progress` is on, `{\"event\": \"progress\", \"done\", \"total\"}` lines report how far the host has got. Each session that\ncould not be imported emits one `{\"event\": \"failed\", \"external_session_id\", \"source\", \"reason\", \"code\", \"retryable\"}` line (after the successes), and a\nterminal `{\"event\": \"done\", ...}` carries the tally plus the full\n`failures` list. A mid-stream failure emits `{\"event\": \"error\", \"error_id\", \"message\", \"code\", \"retryable\"}` before `done` (the\nsessions read so far are already committed and a retry is idempotent). A\nstream that reaches its time limit ends this way with `code`\n`time_limit_reached`, and `done` carries `\"complete\": false`.\nRequest validation still fails ahead of the stream with the usual HTTP\nerror.",
         "operationId": "import_local_sessions_stream_v1_imports_local_stream_post",
         "requestBody": {
           "content": {
@@ -21789,6 +22136,55 @@
           }
         },
         "summary": "List Entries",
+        "tags": [
+          "memory"
+        ]
+      }
+    },
+    "/v1/memory/entries:batchDelete": {
+      "post": {
+        "operationId": "batch_delete_entries_v1_memory_entries_batchDelete_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/MemoryBatchDeleteRequest"
+                  },
+                  {
+                    "$ref": "#/components/schemas/MemoryBatchDeleteByIdRequest"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MemoryBatchDeleteResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Batch Delete Entries",
         "tags": [
           "memory"
         ]
@@ -23033,7 +23429,7 @@
     },
     "/v1/scheduled-tasks": {
       "get": {
-        "description": "List the caller's scheduled tasks.\n\nLists automations unless *kind* is `all`, so the reminders and timers agents\nset for their own sessions stay off the Automations page. The kind filter runs\nin the query, so listing automations never reads an agent's timers. There is no\nreminders-only view; a selective view needs an indexed, paginated query first.\n\nLazy-on-read stale backstop: before returning, force-fail any of this\nowner's runs still `running` past the 6h max age (`incomplete`), so\na future Tasks-list \"last-run status\" badge never shows a stale orphan\nas `running`. Pure age check \u2014 one indexed, owner-scoped query for the\nowner's running runs, then a conditional `update_run`; NO per-run\nconversation I/O. Young in-flight runs are untouched, and completion of\na normal run is handled event-driven (the `_publish_status` hook), not\nhere.",
+        "description": "List the caller's scheduled tasks, oldest first.\n\nLists automations unless *kind* is `all`, so the reminders and timers agents\nset for their own sessions stay off the Automations page. The kind filter runs\nin the query, so listing automations never reads an agent's timers. There is no\nreminders-only view; a selective view needs an indexed, paginated query first.\n\nWith *limit* or *after*, returns one page (default 50) and its `next_cursor`;\na page can be short, or empty while `next_cursor` is set. Without either it\nreturns every task, read in bounded batches, and `next_cursor` is `null`.\n\nLazy-on-read stale backstop: before returning, force-fail any of this\nowner's runs still `running` past the 6h max age (`incomplete`), so\na future Tasks-list \"last-run status\" badge never shows a stale orphan\nas `running`. Pure age check \u2014 one indexed, owner-scoped query for the\nowner's running runs, then a conditional `update_run`; NO per-run\nconversation I/O. Young in-flight runs are untouched, and completion of\na normal run is handled event-driven (the `_publish_status` hook), not\nhere.",
         "operationId": "list_scheduled_tasks_v1_scheduled_tasks_get",
         "parameters": [
           {
@@ -23049,6 +23445,43 @@
               "title": "Kind",
               "type": "string"
             }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maximum": 200,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Limit"
+            }
+          },
+          {
+            "description": "Cursor: a previous page's next_cursor",
+            "in": "query",
+            "name": "after",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 256,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Cursor: a previous page's next_cursor",
+              "title": "After"
+            }
           }
         ],
         "responses": {
@@ -23056,13 +23489,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "additionalProperties": {
-                    "items": {
-                      "additionalProperties": true,
-                      "type": "object"
-                    },
-                    "type": "array"
-                  },
+                  "additionalProperties": true,
                   "title": "Response List Scheduled Tasks V1 Scheduled Tasks Get",
                   "type": "object"
                 }
@@ -23240,7 +23667,7 @@
     },
     "/v1/scheduled-tasks/shared": {
       "get": {
-        "description": "List one page of the automations other users shared with the caller.\n\nA grant to the caller or to any of their groups counts, and each automation is\nlisted once, ordered by ID. Deleted automations, reminders and the caller's own\nautomations are left out, so a page can be short, or empty while\n`next_cursor` is set. Each item has the list's shape with `viewer_role`\n`\"viewer\"` and the owner's `owner_display_name`. Empty on a server that\ncannot share automations and for the local user. Unlike the owner's list, this\ndoesn't fail stale running runs, so it reads one run per automation.\n\n**Returns:** `{\"scheduled_tasks\": [...], \"next_cursor\": str|null}`.\n\n**Raises**\n\n- `OmnigentError` \u2014 403 for an agent's request; 422 for a malformed cursor.",
+        "description": "List one page of the automations other users shared with the caller.\n\nWith project_id, list the project's owner-filed automations using live project\nread access. Each page examines at most limit physical owner rows, including\ndeleted and unrelated rows; empty pages can have a continuation.\n\nA grant to the caller or to any of their groups counts, and each automation is\nlisted once, ordered by ID. Deleted automations, reminders and the caller's own\nautomations are left out, so a page can be short, or empty while\n`next_cursor` is set. Each item has the list's shape with `viewer_role`\n`\"viewer\"` and the owner's `owner_display_name`. Empty on a server that\ncannot share automations and for the local user. Unlike the owner's list, this\ndoesn't fail stale running runs, so it reads one run per automation.\n\n**Returns:** `{\"scheduled_tasks\": [...], \"next_cursor\": str|null}`.\n\n**Raises**\n\n- `OmnigentError` \u2014 403 for an agent's request; 422 for a malformed cursor.",
         "operationId": "list_shared_scheduled_tasks_v1_scheduled_tasks_shared_get",
         "parameters": [
           {
@@ -23257,6 +23684,23 @@
             }
           },
           {
+            "in": "query",
+            "name": "project_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 64,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Project Id"
+            }
+          },
+          {
             "description": "Cursor: a previous page's next_cursor",
             "in": "query",
             "name": "after",
@@ -23264,7 +23708,7 @@
             "schema": {
               "anyOf": [
                 {
-                  "maxLength": 64,
+                  "maxLength": 256,
                   "type": "string"
                 },
                 {
@@ -26550,6 +26994,59 @@
         ]
       }
     },
+    "/v1/sessions/{session_id}/live-mcp-servers/enabled": {
+      "post": {
+        "description": "Enable or disable one MCP server in the session's running harness.\n\nclaude-native runs Claude Code's own `/mcp enable|disable`, which saves\nthe choice for the session's project folder.",
+        "operationId": "set_live_mcp_server_enabled_v1_sessions__session_id__live_mcp_servers_enabled_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetLiveMCPServerEnabledRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionLiveMCPServers"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Set Live Mcp Server Enabled",
+        "tags": [
+          "session_mcp_servers"
+        ]
+      }
+    },
     "/v1/sessions/{session_id}/live-mcp-servers/reconnect": {
       "post": {
         "description": "Reconnect one MCP server in the session's running harness.\n\nA refused reconnect still answers 200, with the harness's reason in\n`reconnect_error` and the connections as they stand.",
@@ -27370,7 +27867,7 @@
     },
     "/v1/sessions/{session_id}/read-state": {
       "put": {
-        "description": "Set the calling user's read-state for one session.\n\nRequires `LEVEL_READ` on the session in multi-user mode \u2014 you can\nonly track read-state for sessions you can see. Stores the values\nverbatim (the client enforces the baseline's monotonicity and the\nunread semantics); the server does not interpret them against\nsession status. Returns `204` \u2014 the client already has the\noptimistic state and re-reads the authoritative value on the next\n`GET /v1/sessions` poll.\n\n**Parameters**\n\n- `body` \u2014 The validated `ReadStatePutRequest`.\n\n**Returns:** An empty `204 No Content` response.\n\n**Raises**\n\n- `OmnigentError` \u2014 403 if the caller lacks read access.",
+        "description": "Set the calling user's read-state for one session.\n\nRequires `LEVEL_READ` on the session in multi-user mode \u2014 you can\nonly track read-state for sessions you can see. Stores the values\nverbatim (the client enforces the baseline's monotonicity and the\nunread semantics); the server does not interpret them against\nsession status. The client already has the optimistic state; the\nrevision response header lets it ignore list values older than this write.\n\n**Parameters**\n\n- `body` \u2014 The validated `ReadStatePutRequest`.\n\n**Returns:** An empty 204 response with the write's revision in a CORS-exposed header.\n\n**Raises**\n\n- `OmnigentError` \u2014 403 if the caller lacks read access.",
         "operationId": "put_read_state_v1_sessions__session_id__read_state_put",
         "parameters": [
           {
@@ -27396,7 +27893,16 @@
         },
         "responses": {
           "204": {
-            "description": "Successful Response"
+            "description": "Successful Response",
+            "headers": {
+              "X-Omnigent-Read-State-Revision": {
+                "description": "Revision of this write, also reported as viewer_read_state_revision in session lists.",
+                "schema": {
+                  "format": "int64",
+                  "type": "integer"
+                }
+              }
+            }
           },
           "422": {
             "content": {
@@ -31026,6 +31532,66 @@
         "summary": "Fork Session",
         "tags": [
           "sessions"
+        ]
+      }
+    },
+    "/v1/settings/managed-memory": {
+      "get": {
+        "operationId": "get_managed_memory_v1_settings_managed_memory_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagedMemorySettings"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Managed Memory",
+        "tags": [
+          "settings"
+        ]
+      },
+      "put": {
+        "operationId": "save_managed_memory_v1_settings_managed_memory_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ManagedMemorySettings"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagedMemorySettings"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Save Managed Memory",
+        "tags": [
+          "settings"
         ]
       }
     },

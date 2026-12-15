@@ -14,7 +14,8 @@ import logging
 import signal
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, patch
@@ -30,6 +31,7 @@ from omnigent.entities import USER_SESSION_TITLE_MAX_CHARS, Conversation
 from omnigent.entities.pagination import PagedList
 from omnigent.harnesses.opencode_native.app_server import OpenCodeNativeServer
 from omnigent.runner import create_runner_app
+from omnigent.runtime import pending_inputs
 from omnigent.server.routes import sessions as sessions_module
 from omnigent.server.startup_inputs import SENT_AT_LABEL
 from omnigent.spec.types import AgentSpec
@@ -39,6 +41,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
 from omnigent.telemetry.surface import CLIENT_SURFACE_LABEL_KEY
+from tests._helpers.statements import recorded_statements
 from tests.runner.conftest import _FakeProcessManager, _ScriptedHarnessClient
 from tests.runner.helpers import NullServerClient
 from tests.server.helpers import create_test_agent, install_recording_runner
@@ -53,6 +56,20 @@ async def session_id(db_uri: str) -> str:
     agent_store.create(agent_id, name="test-agent", bundle_location="test:///bundle")
     conv = conv_store.create_conversation(agent_id=agent_id)
     return conv.id
+
+
+@contextmanager
+def _read_state_for_removal(session_id: str) -> Iterator[tuple[str, int]]:
+    """Keep lifecycle tests independent while exercising multiple viewers and sessions."""
+    other_id = f"{session_id}_other"
+    for viewer in (None, "viewer@example.test"):
+        sessions_module._set_read_state(viewer, session_id, 100, True)
+    other_revision = sessions_module._set_read_state(None, other_id, 200, False)
+    try:
+        yield other_id, other_revision
+    finally:
+        sessions_module._prune_session_read_state(session_id)
+        sessions_module._prune_session_read_state(other_id)
 
 
 # ── GET /v1/sessions (list) ─────────────────────────────────────────
@@ -310,6 +327,71 @@ async def test_list_sessions_pagination(
     assert len(body["data"]) == 1
 
 
+@pytest.mark.parametrize("count", [0, 30])
+@pytest.mark.usefixtures("distinct_store_clock")
+async def test_list_sessions_renders_json_ready_rows_without_reencoding(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    count: int,
+) -> None:
+    from fastapi import routing
+    from fastapi.responses import JSONResponse
+
+    agent_id = generate_agent_id()
+    SqlAlchemyAgentStore(db_uri).create(
+        agent_id, name="encoding-agent", bundle_location="test:///bundle"
+    )
+    store = SqlAlchemyConversationStore(db_uri)
+    labels = {
+        "note": 'caf\u00e9 \u2603 "quoted" \\ slash\nnew line',
+        "_sa_hidden": "omitted",
+        "_sample": "also omitted",
+        "_SA_visible": "kept",
+    }
+    created = [
+        store.create_conversation(
+            agent_id=agent_id, title=f"Review \u00e9quipe {index}", labels=labels
+        )
+        for index in range(count)
+    ]
+    encoded: list[object] = []
+    encode = routing.jsonable_encoder
+
+    def record_encoding(value: object, **kwargs: Any) -> Any:
+        encoded.append(value)
+        return encode(value, **kwargs)
+
+    # Spy on the real encoder: every extra traversal multiplies with page size.
+    monkeypatch.setattr(routing, "jsonable_encoder", record_encoding)
+    response = await client.get("/v1/sessions", params={"limit": 20})
+    assert response.status_code == 200, response.text
+    assert response.headers["content-type"] == "application/json"
+    page = response.json()
+    expected = list(reversed(created))[:20]
+    assert [row["id"] for row in page["data"]] == [conv.id for conv in expected]
+    assert page["object"] == "list"
+    assert page["first_id"] == (expected[0].id if expected else None)
+    assert page["last_id"] == (expected[-1].id if expected else None)
+    assert page["has_more"] is (count > 20)
+    assert page["page_boundary"] == (
+        {
+            "id": expected[-1].id,
+            "created_at": expected[-1].created_at,
+            "updated_at": expected[-1].updated_at,
+        }
+        if expected
+        else None
+    )
+    for row, conv in zip(page["data"], expected, strict=True):
+        assert row["title"] == conv.title
+        assert row["labels"] == {"note": labels["note"], "_SA_visible": "kept"}
+        assert "runner_id" not in row
+        assert "family" not in row
+    assert response.content == JSONResponse(page).body
+    assert encoded == []
+
+
 _SIDEBAR_LIST_PARAMS = {"order": "desc", "sort_by": "updated_at", "visibility": "mine"}
 
 
@@ -343,10 +425,11 @@ def _seed_sessions_behind_side_chats(
 
 
 @pytest.mark.parametrize(
-    ("project", "limit", "visible_count", "side_chat_count"),
+    ("project", "limit", "visible_count", "side_chat_count", "before"),
     [
-        pytest.param(None, 30, 14, 17, id="sidebar"),
-        pytest.param("X", 20, 2, 20, id="project-folder"),
+        pytest.param(None, 30, 14, 17, None, id="sidebar"),
+        pytest.param(None, 30, 14, 17, "", id="sidebar-empty-before"),
+        pytest.param("X", 20, 2, 20, None, id="project-folder"),
     ],
 )
 @pytest.mark.usefixtures("distinct_store_clock")
@@ -357,8 +440,13 @@ async def test_list_sessions_side_chats_do_not_take_page_slots(
     limit: int,
     visible_count: int,
     side_chat_count: int,
+    before: str | None,
 ) -> None:
-    """Newer hidden side chats leave a full page of visible sessions and accurate has_more."""
+    """Newer hidden side chats leave a full page of visible sessions and accurate has_more.
+
+    An empty ``before`` (``?before=``) behaves like omitting the cursor,
+    including the page refill that a real ``before`` cursor disables.
+    """
     visible = _seed_sessions_behind_side_chats(
         db_uri,
         visible_count=visible_count,
@@ -371,6 +459,8 @@ async def test_list_sessions_side_chats_do_not_take_page_slots(
     params: dict[str, str | int] = {**_SIDEBAR_LIST_PARAMS, "limit": limit}
     if project:
         params["project"] = project
+    if before is not None:
+        params["before"] = before
 
     resp = await client.get("/v1/sessions", params=params)
     assert resp.status_code == 200, resp.text
@@ -658,13 +748,15 @@ async def test_get_session_survives_agent_row_read_failure(
     # the failure aborts the shared transaction the way a real query failure would.
     read = make_managed_session_maker(get_or_create_engine(db_uri))
 
-    def failing_get(self: SqlAlchemyAgentStore, agent_id: str) -> None:
+    def failing_get(self: SqlAlchemyAgentStore, agent_id: str | list[str]) -> None:
         if failure == "decode":
             # What decode_agent_kind raises for an unknown stored kind code.
             raise ValueError("unknown agent kind code")
         with read() as session:
             session.execute(text("SELECT * FROM table_that_does_not_exist"))
 
+    # Fail both the metadata read and the snapshot builder's best-effort retry.
+    monkeypatch.setattr(SqlAlchemyAgentStore, "get_many", failing_get)
     monkeypatch.setattr(SqlAlchemyAgentStore, "get", failing_get)
     resp = await client.get(f"/v1/sessions/{session_id}")
     assert resp.status_code == 200, resp.text
@@ -673,6 +765,28 @@ async def test_get_session_survives_agent_row_read_failure(
     assert body["harness"] == "pi"
     assert body.get("agent_name") is None
     assert body.get("llm_model") is None
+
+
+async def test_get_session_reports_input_dropped_past_the_cap(
+    client: httpx.AsyncClient,
+    session_id: str,
+) -> None:
+    """Three messages past the cap are counted in the snapshot, and a drain clears the count."""
+    cap = pending_inputs._MAX_ENTRIES_PER_CONVERSATION
+    try:
+        for i in range(cap + 3):
+            pending_inputs.record(session_id, [{"type": "input_text", "text": f"m{i}"}])
+        resp = await client.get(f"/v1/sessions/{session_id}")
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["dropped_pending_inputs"] == 3
+        assert len(body["pending_inputs"]) == cap
+        # Draining the queue through a resolve path clears the count without another access.
+        while pending_inputs.resolve_oldest(session_id) is not None:
+            pass
+        assert pending_inputs.dropped_count(session_id) == 0
+    finally:
+        pending_inputs.reset_for_tests()
 
 
 _OWNER = {"X-Forwarded-Email": "owner@example.test"}
@@ -687,6 +801,21 @@ async def _create_owned_session(auth_client: httpx.AsyncClient) -> str:
     )
     assert response.status_code == 201, response.text
     return response.json()["session_id"]
+
+
+async def test_get_session_reads_bound_agent_without_reverse_lookup(
+    auth_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    session_id = await _create_owned_session(auth_client)
+    with recorded_statements(db_uri, own_work_only=True) as statements:
+        response = await auth_client.get(f"/v1/sessions/{session_id}", headers=_OWNER)
+
+    assert response.status_code == 200, response.text
+    snapshot = response.json()
+    assert snapshot["agent_name"] == "hello_world"
+    assert snapshot["side_chat_allowed"] is True
+    assert sum("FROM agents" in sql for sql in statements) == 1
+    assert not any("conversations.agent_id =" in sql for sql in statements)
 
 
 def _count_rollbacks(monkeypatch: pytest.MonkeyPatch, module: object) -> list[None]:
@@ -727,11 +856,12 @@ async def test_get_session_reads_owner_grant_after_agent_row_failure(
     """
     session_id = await _create_owned_session(auth_client)
 
-    def failing_get(self: SqlAlchemyAgentStore, agent_id: str) -> None:
+    def failing_get(self: SqlAlchemyAgentStore, agent_id: str | list[str]) -> None:
         _failing_statement(db_uri)
 
     from omnigent.server.routes._sessions import orchestration
 
+    monkeypatch.setattr(SqlAlchemyAgentStore, "get_many", failing_get)
     monkeypatch.setattr(SqlAlchemyAgentStore, "get", failing_get)
     rollbacks = _count_rollbacks(monkeypatch, orchestration)
     resp = await auth_client.get(f"/v1/sessions/{session_id}", headers=_OWNER)
@@ -793,11 +923,16 @@ async def test_delete_session(
     client: httpx.AsyncClient,
     session_id: str,
 ) -> None:
-    """Deleting a session returns 200 with deleted: true."""
-    resp = await client.delete(f"/v1/sessions/{session_id}")
-    assert resp.status_code == 200
-    body = resp.json()
-    assert body["deleted"] is True
+    """Deleting a session removes its viewers' read state without touching other sessions."""
+    with _read_state_for_removal(session_id) as (other_id, other_revision):
+        resp = await client.delete(f"/v1/sessions/{session_id}")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["deleted"] is True
+        assert sessions_module._read_state_revision.get(session_id) is None
+        for viewer in (None, "viewer@example.test"):
+            assert sessions_module._read_state_entry(viewer, session_id) == (None, False, None)
+        assert sessions_module._read_state_entry(None, other_id) == (200, False, other_revision)
 
 
 async def test_delete_session_survives_blob_delete_failure(
@@ -1604,16 +1739,21 @@ async def test_archiving_clears_the_callers_pin(
     assert conv is not None
     assert conv.labels.get(user_key) == "1721760000000"
 
-    resp = await client.patch(
-        f"/v1/sessions/{session_id}",
-        json={"archived": True},
-        headers={"Content-Type": "application/json"},
-    )
-    assert resp.status_code == 200
-    conv = conv_store.get_conversation(session_id)
-    assert conv is not None
-    assert conv.archived is True
-    assert user_key not in conv.labels
+    with _read_state_for_removal(session_id) as (other_id, other_revision):
+        resp = await client.patch(
+            f"/v1/sessions/{session_id}",
+            json={"archived": True},
+            headers={"Content-Type": "application/json"},
+        )
+        assert resp.status_code == 200
+        conv = conv_store.get_conversation(session_id)
+        assert conv is not None
+        assert conv.archived is True
+        assert user_key not in conv.labels
+        assert sessions_module._read_state_revision.get(session_id) is None
+        for viewer in (None, "viewer@example.test"):
+            assert sessions_module._read_state_entry(viewer, session_id) == (None, False, None)
+        assert sessions_module._read_state_entry(None, other_id) == (200, False, other_revision)
 
 
 async def test_archiving_wins_over_a_same_request_pin(

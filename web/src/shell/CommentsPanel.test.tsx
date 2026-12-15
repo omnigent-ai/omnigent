@@ -11,7 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Comment } from "@/hooks/useComments";
 import { getCurrentAuthorId } from "@/lib/identity";
 import type { ActiveSelection } from "./codeViewerHelpers";
-import { CommentsPanel } from "./CommentsPanel";
+import { CommentsPanel, type CommentsPanelProps } from "./CommentsPanel";
 import { stubMatchMedia } from "@/test-helpers/matchMedia";
 
 // CommentsPanel reads the current user's identity (getCurrentAuthorId) to
@@ -21,6 +21,7 @@ import { stubMatchMedia } from "@/test-helpers/matchMedia";
 // below rely on — under that default every comment is treated as own.
 vi.mock("@/lib/identity", () => ({
   getCurrentAuthorId: vi.fn<() => string | null>(() => null),
+  getCurrentUserId: () => null,
 }));
 const mockGetCurrentAuthorId = vi.mocked(getCurrentAuthorId);
 const originalMatchMedia = window.matchMedia;
@@ -554,9 +555,11 @@ function panelWithSelection(
   addressedComments: Comment[],
   activeSelection: ActiveSelection | null,
   onClickComment = vi.fn(),
+  projectOptions?: CommentsPanelProps["projectOptions"],
 ) {
   return (
     <CommentsPanel
+      projectOptions={projectOptions}
       comments={comments}
       addressedComments={addressedComments}
       activeSelection={activeSelection}
@@ -570,6 +573,34 @@ function panelWithSelection(
     />
   );
 }
+
+it("counts recovered edits immediately without replacing newer local typing", () => {
+  const pendingEdits = new Set<string>();
+  const comments = [makeComment("local"), makeComment("saved")];
+  const panel = (editDrafts: Record<string, string>) =>
+    panelWithSelection(comments, [], null, undefined, {
+      level: 2,
+      pendingEdits,
+      selectionTooLong: false,
+      selectionUnavailable: false,
+      unanchoredIds: new Set(),
+      draftBody: "",
+      editDrafts,
+      onEditDraftChange: vi.fn(),
+      onDraftChange: vi.fn(),
+      onStatus: vi.fn(),
+      onReply: vi.fn(),
+      onClearSelection: vi.fn(),
+    });
+  const { rerender } = render(panel({}));
+  fireEvent.click(screen.getAllByRole("button", { name: "Edit comment" })[0]);
+  const input = screen.getByLabelText("Edit file comment");
+  fireEvent.change(input, { target: { value: "Newer local text" } });
+  rerender(panel({ local: "Older saved text", saved: "Recovered edit" }));
+  expect(input).toHaveValue("Newer local text");
+  expect(screen.getByDisplayValue("Recovered edit")).toBeVisible();
+  expect(pendingEdits).toEqual(new Set(["local", "saved"]));
+});
 
 function renderWithSelection(
   comments: Comment[],

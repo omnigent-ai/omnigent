@@ -751,9 +751,11 @@ export function settleOpenSessionRow(
   fields: Omit<SessionListWireItem, "id">,
 ): void {
   const queryKey = ["conversation-backfill", id];
-  const query = queryClient.getQueryCache().find({ queryKey, exact: true });
+  // A snapshot visits every watched row. Even an exact find scans the entire cache.
+  const { queryHash } = queryClient.defaultQueryOptions({ queryKey });
+  const query = queryClient.getQueryCache().get(queryHash);
   if (!query) return;
-  const fetching = queryClient.isFetching({ queryKey, exact: true }) > 0;
+  const fetching = query.state.fetchStatus === "fetching";
   const validating = fetching && sessionReadPatches.get(query);
   if (fetching && !validating) void queryClient.cancelQueries({ queryKey, exact: true });
   const wire: SessionListWireItem = { ...fields, id };

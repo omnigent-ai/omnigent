@@ -113,16 +113,16 @@ a clean PR must pass every one.
 ### Maintainer override
 
 A maintainer can waive the scan on a specific PR with the **`skip-security-scan`**
-label. The waiver is only honored when it
-is *maintainer-effective*: the label is present **and** the PR author is a
-maintainer, or a maintainer's latest decisive review is `APPROVED`. The label
-alone does nothing — applying labels needs triage access, and the extra
-maintainer check is defence in depth — so a fork contributor cannot self-waive.
-The label and review state are read from the API, and the decision runs from
-`should-scan.sh` on `main`, so a PR cannot edit the waiver logic.
+label. The label alone is the waiver; no approval is needed. Applying a label
+needs triage access, which a fork contributor never has, so a contributor
+cannot self-waive. This repo grants triage only to collaborators who also have
+write access, so anyone who can apply the label can already push code. Nothing
+in code enforces that, so if triage is ever granted without write access,
+revisit the waiver (see `should-scan.sh`). The label is read from the API, and
+the decision runs from `should-scan.sh` on `main`, so a PR cannot edit the
+waiver logic.
 
-To use it: a maintainer reviews/approves the PR and applies `skip-security-scan`;
-the `Security Scan` check re-runs and passes, then the blocked CI workflows are
-re-run (or the contributor pushes) so their gate jobs see the now-green scan.
-The waiver stays effective across pushes while the maintainer approval stands —
-remove the label (or dismiss the approval) to re-enable scanning.
+To use it: a maintainer applies `skip-security-scan`. The `Security Scan` check
+re-runs and passes, and `rerun-security-gate.yml` then re-runs the CI workflows
+whose gate failed, so they pick up the passing scan. The waiver covers every
+later push while the label stays on the PR; remove the label to scan again.

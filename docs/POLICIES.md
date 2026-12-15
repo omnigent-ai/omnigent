@@ -556,6 +556,68 @@ Controls Google Calendar access. Defaults to read-only.
 | `allow_modify_events` | boolean | `false` | Allow updating/deleting events |
 | `tool_prefixes` | string[] | `["mcp__google__", "google__"]` | Tool-name prefixes |
 
+### Allowed tools
+
+#### `allow_only_tools`
+
+Denies every tool that is not listed, so an MCP server or a tool added later stays unusable until someone lists it. `groups` names sets of related tools, because each harness names its own shell, file and planning tools differently; `tools` lists names.
+
+| Group | Tools |
+|-------|-------|
+| `agent` | The agent's own planning, task-list, subagent, skill and tool-lookup tools, such as `TodoWrite`, `ToolSearch` and `load_skill`. Not a harness's tools for messaging other agents on the machine, such as `SendMessage`, or native Codex's tools for starting agents |
+| `files_and_shell` | Every harness's file, shell and terminal tools, such as `Bash`, `Read`, `exec_command`, `sys_os_shell` and `sys_terminal_send`. Not a harness's readers of MCP resources, which reach any configured server |
+| `web` | Web search and fetch |
+| `slack` | The Slack MCP tools `slack_policy` knows (the API-call tools, their batch forms and the two reference tools), bare or on a server named `slack`. No other name that starts with `slack_` |
+| `sessions` | `sys_session_create`, `sys_session_message`, `sys_session_get_info`, `sys_session_get_history` and `sys_session_list` |
+| `workflow` | The session's journal (`sys_journal_read` and the three `sys_journal_write_*` tools), `sys_workflow_load` and `sys_workflow_request_input`: what a session running a saved workflow calls to record its steps. Not saving or listing workflows |
+
+A name in `tools` is matched against the whole tool name as the harness reports it, with `*` and `?` as wildcards: `mcp__github__*` allows every tool of an MCP server named `github`, and `*__gmail_search` allows that tool on any server. Omnigent's own tools match with or without their `mcp__omnigent__` prefix. An unknown group is refused when the policy is saved.
+
+Listing a tool only lets it be called. Policies that look at a call's arguments still apply, so pair the `slack` group with `slack_policy` and the `sessions` group with `contain_session`. The policy limits tool calls: a session that may run a shell can still do there whatever its owner's credentials on that machine allow.
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `groups` | string[] | none | Tool groups to allow |
+| `tools` | string[] | none | Tool names to allow, with `*` and `?` as wildcards |
+
+```yaml
+only_these_tools:
+  type: function
+  handler: omnigent.policies.builtins.tool_allowlist.allow_only_tools
+  factory_params:
+    groups: [agent, files_and_shell]
+    tools: ["mcp__github__*"]
+```
+
+### Slack
+
+#### `slack_policy`
+
+Limits reading Slack messages to listed public channels, through a Slack MCP server whose tools take a Web API method and its parameters (`slack_read_api_call`, `slack_write_api_call` and their batch forms). It decides by the method, whichever tool carries it. History, thread, member, pin and reaction reads are allowed only in the listed channels, and only in public ones unless `allow_private` is on. Channel and people lookups are allowed. Posting, editing and reacting are allowed unless turned off. Every other method, such as `search.messages`, is denied because it is not limited to one channel, and so is any other tool whose name starts with `slack_`.
+
+A channel listed by name becomes readable once a `conversations.info`, `conversations.list` or `users.conversations` result has shown which ID has that name. Without `allow_private`, a channel listed by ID waits for such a result too, and the result must say the channel is public (`is_private: false`): private channels, direct messages and group direct messages stay unread, and so does a channel whose lookup result does not say. The session keeps each looked-up channel's name and ID with whether the result said it is public, so taking the channel off the list makes it unreadable again, and a later result showing it has turned private does the same. Every Slack policy on a session shares those entries, and one that reads only public channels trusts an entry only when it says public, so adding a policy with `allow_private` does not loosen another one. Like the Google policies, it enforces only at the MCP tool-call boundary: it does not cover a shell that calls the Slack API with a token.
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `read_channels` | string[] | none | Channels whose messages may be read, by ID or name. Empty allows none |
+| `allow_post` | boolean | `true` | Allow posting, editing and reacting |
+| `allow_private` | boolean | `false` | Allow reading listed private channels and direct messages |
+| `tool_prefixes` | string[] | `["mcp__slack__", "slack__"]` | Tool-name prefixes |
+
+### Containment
+
+#### `contain_session`
+
+Denies five groups of system tools, for a session whose prompt includes text its owner did not write. It denies changing scheduled tasks, reminders and timers (`sys_timer_set`) and a trigger's subscriptions (`sys_trigger_subscription_update`), adding policies, writing or deleting memory, messaging a session it did not create (`sys_session_message`) or reading its history or journal (`sys_session_get_history`, and `sys_journal_read` when it names a session), and starting a session on a host chosen by ID (`sys_session_create` with `placement: "host"`). It keeps messaging and reading the sessions it created with `sys_session_create`: the 200 it created most recently, so a session that starts a worker per item can no longer reach its oldest ones. It can always read its own history. Other reads, sub-agents, and sessions started beside it or in a sandbox are left alone, and other session tools such as sharing keep their own access checks: it is not an account-isolation boundary.
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `allow_scheduled_task_changes` | boolean | `false` | Allow creating, updating and deleting scheduled tasks, reminders and timers |
+| `allow_policy_changes` | boolean | `false` | Allow adding policies to the session |
+| `allow_memory_writes` | boolean | `false` | Allow writing and deleting long-term memory |
+| `allow_other_sessions` | boolean | `false` | Allow messaging sessions this session did not create and reading their history and journal |
+| `allow_host_placement` | boolean | `false` | Allow starting a session on a host chosen by ID |
+
 ### Working directory
 
 #### `block_working_dir_changes`
@@ -770,6 +832,14 @@ Then register the module in the server config:
 policy_modules:
   - myorg.policies
 ```
+
+An entry may also declare `automation_default`, with the `name` the policy gets on an automation and, for a factory, its `factory_params`:
+
+```python
+        "automation_default": {"name": "no_blocked_domains", "factory_params": {"blocked_domains": ["example.com"]}},
+```
+
+`GET /v1/policy-registry` returns it, and the New automation dialog starts a new automation with every entry that declares one (see [Automations](AUTOMATIONS.md)). The server adds no policy itself: an automation created through the API has only the policies its request lists. The built-in defaults are `allowed_tools` (`allow_only_tools` with every group and no other tool), `slack_watched_channels` (`slack_policy`) and `session_containment` (`contain_session`).
 
 ---
 

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
@@ -89,6 +89,7 @@ class ManagerPlacement:
     host_id: str | None = None
     execution_target: str = "connected_host"
     guard: Callable[[ScheduledTask | None], None] | None = None
+    configured_harnesses: Mapping[str, object] | None = None
 
 
 @dataclass(frozen=True)

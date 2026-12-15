@@ -214,8 +214,9 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   the reset keywords and Fusion pairings are left out — plus a **Default** row
   where the session can go back to the agent's model. The current model is
   checked (not while Smart Routing is on). Typing filters, with an exact id or
-  name first, then prefixes, then substrings. Nothing is highlighted until an
-  exact match or an arrow (or Ctrl-N/Ctrl-P) picks a row. Enter on a highlighted
+  name first, then prefixes, then substrings. A typed filter highlights the
+  first row; with no filter nothing is highlighted until an arrow (or
+  Ctrl-N/Ctrl-P) picks a row. Enter on a highlighted
   row runs `/model <id>` exactly as typing it would; with nothing highlighted it
   submits the typed text. Tab fills the draft without submitting, and Esc hides
   the list until the draft changes. There are three ways in: typing `/model `
@@ -322,7 +323,14 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   account needs no sign-in offers **Reconnect**, which shows reconnecting,
   then the refreshed state or the reconnect error. Before the first turn the
   panel says live status appears once the agent is running. Read-only viewers
-  see the state without Reconnect. **Go to Settings** keeps the session's host
+  see the state without Reconnect. A claude-native session with a live Claude
+  Code pane shows each server as enabled or disabled in this session (not
+  loaded when Omnigent's Settings turned it off); **Disable**/**Enable** and
+  **Reconnect** type Claude Code's own `/mcp disable|enable|reconnect <name>`
+  into the pane and show the result. Enable and Disable are saved for the
+  session's project folder, as in Claude Code. They refuse, typing nothing,
+  while a turn runs or a prompt waits, and never start a stopped pane.
+  **Go to Settings** keeps the session's host
   selected even when it is a sandbox host the host picker otherwise hides.
   While the host has an enterprise `managed-mcp.json`, Claude rows are only the
   servers that file pins (no user or plugin rows), and Claude sessions reach
@@ -459,6 +467,15 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   agent will read it after its current step. The note wraps on narrow chats
   without shifting the bubble on hover. On touch, these details stay visible
   until read. Reading the message restores full opacity and removes the note.
+- `interrupt-and-send`: while a turn runs, Mod+Alt+Enter (or the zap button on
+  a queued message) stops the turn and sends that message first; the rest of
+  the queue follows in order. This is the way to redirect harnesses, such as
+  Claude Code (SDK), whose steered messages only reach the agent after the turn
+  ends. A refused stop leaves the message at the head of the queue. While the
+  queue is held (waiting for a host or sandbox, a rate limit or the first message's
+  startup) or a stop is already pending, the message only queues and the turn
+  keeps running; a failed send goes again by its Retry. With no turn running,
+  Mod+Alt+Enter sends normally. Side chats do not offer it.
 - `saved-send-waiting`: a message the server accepted and saved but the agent
   hasn't taken yet stays in place after the agent's turn ends, marked "Will be
   delivered when the agent is ready". It shows the same way after a reload or on
@@ -467,6 +484,12 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
 - `host-offline-hold`: a message sent to a native session whose host is offline
   waits in the queue as "Waiting for host", ahead of other queued messages, and
   sends once the host reconnects; no failed turn is recorded.
+- `sandbox-start-hold`: a message sent while a managed session's sandbox is
+  still starting (at create, or waking a stopped sandbox) waits in the queue as
+  "Waiting for sandbox" and is sent again on its own until the sandbox is up,
+  even after switching to another session.
+  If the sandbox fails to launch, or is still starting after 20 minutes, the
+  message stays queued with an error and a Retry; no failed turn is recorded.
 - `rate-limited-send`: a message the server refuses with a rate limit (429)
   stays in the transcript as the user's own pending message, with a spinner and
   "Rate limited, retrying in N s", and sends again by itself after the server's
@@ -656,6 +679,9 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   that session. From the file viewer, **Attach to agent** adds a file token to
   the end of the draft.
 - Send while the agent is working to queue a message, then steer it.
+- While the agent is working, type a message and press ⌘⌥↵ (Ctrl+Alt+↵): the
+  turn stops and the message is answered next. Or click the zap button on a
+  queued message to do the same with it.
 - Hover one of your sent messages and click Edit and resend (pencil) to copy
   its text into the message box, revise, and send it as a new message.
   Attachments stay on the original message.
@@ -663,6 +689,8 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   (or the last queued message). While writing a draft, Up stops at the top.
 - With a native session's host offline, send a message; it waits in the queue
   as "Waiting for host" until the host reconnects.
+- While a managed session's sandbox is still starting, send a message; it waits
+  in the queue as "Waiting for sandbox" and is sent once the sandbox is up.
 - With an unreachable session, type a message: the box accepts it, Send
   stays disabled, Enter shows "The session is offline. Reconnect it to send."
   and the draft remains; once reconnected, Send delivers it.
@@ -717,6 +745,11 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
 
 **New-session composer** (landing page, or New session):
 
+- Open the full-page New session with no project: the brand logo sits above a
+  time-of-day greeting. With Factory available and `factory_home_ideas` on
+  (off by default), choose an idea card under **Build your Agent Factory**: it
+  replaces the draft and focuses the composer without sending
+  (`web/src/shell/NewChatDialog.linkedPrompt.test.tsx`).
 - **Add nested agent** opens this composer scoped to the source session, with
   that session's sandbox preselected. See [sibling entry points](sessions.md#how-to-get-to-it-user-pov).
   If creation is rejected, the same composer restores the prompt and attachments.
@@ -1368,6 +1401,11 @@ node --test e2e/desktop_dictation_availability.e2e.js`): no mic against a
   preview to close without moving focus or changing the draft. Repeat before
   launch; reload the session to check persistence. The fork dialog has no composer cycle shortcuts; mobile
   without a physical keyboard continues to use the pickers.
+- **`interrupt-and-send`:**
+  `tests/e2e_ui/chat/test_interrupt_and_send.py` drives a claude-sdk session
+  with the real `claude` CLI and the mock model; the store and strip rules have
+  component coverage in `web/src/store/chatStore.test.ts` and
+  `web/src/pages/QueuedMessagesStrip.test.tsx`.
 - **`queue-and-steer`:**
   `tests/e2e_ui/chat/test_queue_steer.py::test_steer_sends_queued_message_while_busy`,
   `tests/e2e_ui/chat/test_composer_bulk_steer.py::test_bulk_steer_retries_the_whole_queue`.
@@ -1386,6 +1424,14 @@ node --test e2e/desktop_dictation_availability.e2e.js`): no mic against a
   `web/src/hooks/useReleaseHostHeldSends.test.tsx`. Manually: stop a native
   session's host, send, and expect a "Waiting for host" queue row with no
   failed turn; restart the host and expect the message to be sent once.
+- **`sandbox-start-hold`:** no browser-level coverage.
+  `tests/server/integration/test_host_session_binding.py::test_message_that_outwaits_a_sandbox_launch_is_refused_without_being_recorded`
+  and `tests/server/integration/test_managed_wake_routing.py::test_message_that_outwaits_a_wake_is_refused_without_being_recorded`
+  (plain `uv run pytest`) check that a held send is refused as
+  `sandbox_starting` with nothing recorded; the hold, resend timer and failure
+  paths have component coverage in `web/src/store/chatStore.test.ts`. Manually:
+  send to a managed session while its sandbox provisions, switch to another
+  session, and expect the message to be sent once the sandbox is up.
 - **`browser-pointer-queue`, desktop:** manually hold an agent turn open, then
   send a normal composer follow-up and two pointer instructions (Send and Enter).
   With Always steer off, all three stay queued and the popup says "Queued for

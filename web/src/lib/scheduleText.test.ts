@@ -600,6 +600,9 @@ describe("describeRunFailure", () => {
       reason: "The host was offline.",
     });
     expect(describeRunFailure("session_create_failed", "failed").stage).toBe("Session");
+    expect(describeRunFailure("session_policies_failed", "failed").stage).toBe("Session");
+    expect(describeRunFailure("continued_session_policy_conflict", "failed").stage).toBe("Session");
+    expect(describeRunFailure("automation_policies_disabled", "failed").stage).toBe("Session");
     expect(describeRunFailure("sandbox_create_failed", "failed").stage).toBe("Sandbox");
     expect(describeRunFailure("sandbox_registration_timeout", "failed").stage).toBe("Sandbox");
     expect(describeRunFailure("runner_start_failed", "failed").stage).toBe("Runner");
@@ -625,6 +628,7 @@ describe("describeRunFailure", () => {
       stage: "Schedule",
       reason: "Another run was already queued behind the previous run.",
     });
+    expect(describeRunFailure("session_awaiting_answer", "skipped").reason).toContain("approval");
   });
 
   it("points settings failures at editing the automation", () => {

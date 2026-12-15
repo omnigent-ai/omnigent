@@ -39,9 +39,18 @@ import { registerFindSurface } from "@/lib/findRouting";
 import { unloadBlocked } from "@/test/unloadBlocked";
 
 const codeViewerRenders = vi.hoisted(() => vi.fn());
+const sandboxResume = vi.hoisted(() => ({
+  status: "none" as "none" | "asleep" | "resuming" | "failed",
+  failure: null as string | null,
+  availability: { available: false } as { available: boolean; reason?: string },
+  resume: vi.fn(),
+}));
 
 vi.mock("@/lib/clipboard", () => ({ copyText: vi.fn(() => Promise.resolve()) }));
 vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
+vi.mock("@/hooks/useSandboxResume", () => ({
+  useSandboxResume: () => sandboxResume,
+}));
 
 // ── Mock heavy child components ───────────────────────────────────────────────
 
@@ -421,6 +430,10 @@ function localDesktopContext() {
 beforeEach(() => {
   useCommentsMock.mockReset();
   useOptionalCommentSenderMock.mockReturnValue(null);
+  sandboxResume.status = "none";
+  sandboxResume.failure = null;
+  sandboxResume.availability = { available: false };
+  sandboxResume.resume.mockReset();
   // FileViewer persists global view preferences (diff/layout/preview) to
   // localStorage. Clear it between tests so a preference written by one test
   // can't leak into another that asserts the hardcoded defaults.
@@ -2328,13 +2341,16 @@ describe("FileViewer markdown preview/edit/source modes", () => {
     expect(viewModeOf()).toBe("editor");
   });
 
-  it("offers Preview, Edit, and Source options in the view-mode menu", () => {
-    renderViewer({ open: true, path: "notes.md" });
-    openModeMenu();
-    expect(screen.getByRole("menuitem", { name: "Preview" })).toBeInTheDocument();
-    expect(screen.getByRole("menuitem", { name: "Edit" })).toBeInTheDocument();
-    expect(screen.getByRole("menuitem", { name: "Source" })).toBeInTheDocument();
-  });
+  it.each(["notes.md", "page.mdx"])(
+    "offers Preview, Edit, and Source options in the view-mode menu for %s",
+    (path) => {
+      renderViewer({ open: true, path });
+      openModeMenu();
+      expect(screen.getByRole("menuitem", { name: "Preview" })).toBeInTheDocument();
+      expect(screen.getByRole("menuitem", { name: "Edit" })).toBeInTheDocument();
+      expect(screen.getByRole("menuitem", { name: "Source" })).toBeInTheDocument();
+    },
+  );
 
   it("switches markdown to the rich-text editor when Edit is chosen", () => {
     renderViewer({ open: true, path: "notes.md" });
@@ -3616,6 +3632,22 @@ describe("FileViewer video files", () => {
 
 describe("FileViewer content refresh", () => {
   afterEach(() => vi.mocked(useFileContent).mockReset());
+
+  it("shows resume progress and retry while the file read waits on its sandbox", () => {
+    useCommentsMock.mockReturnValue(makeCommentsQuery([]));
+    vi.mocked(useFileContent).mockReturnValue({ data: undefined } as never);
+    sandboxResume.status = "resuming";
+    const view = renderViewer({ open: true });
+    expect(screen.getByRole("status")).toHaveTextContent("Resuming sandbox…");
+
+    sandboxResume.status = "failed";
+    sandboxResume.failure = "The sandbox didn't come online.";
+    sandboxResume.availability = { available: true };
+    view.rerender(viewerTree({ open: true }));
+    expect(screen.getByRole("alert")).toHaveTextContent("The sandbox didn't come online.");
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(sandboxResume.resume).toHaveBeenCalledOnce();
+  });
 
   it.each([
     { name: "open in the active viewport", open: true, visible: true },

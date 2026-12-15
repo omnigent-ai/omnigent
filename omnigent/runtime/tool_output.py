@@ -15,16 +15,18 @@ def cap_tool_output(output: str, *, max_bytes: int | None = None) -> str:
     """Cap *output* to *max_bytes* UTF-8 on a char boundary (AP's mirror cap by default)."""
     if max_bytes is None:
         max_bytes = MAX_TOOL_OUTPUT_BYTES
-    encoded = output.encode("utf-8")
+    # ASCII character counts and slices are byte-accurate without an encoded copy.
+    encoded = output if output.isascii() else output.encode("utf-8")
     if len(encoded) <= max_bytes:
         return output
     output = _cap_image_envelope(output, max_bytes)
-    encoded = output.encode("utf-8")
+    encoded = output if output.isascii() else output.encode("utf-8")
     if len(encoded) <= max_bytes:
         return output
     omitted = len(encoded) - max_bytes
     # Drop a partial trailing multibyte char left by slicing on a byte boundary.
-    kept = encoded[:max_bytes].decode("utf-8", errors="ignore")
+    prefix = encoded[:max_bytes]
+    kept = prefix if isinstance(prefix, str) else prefix.decode("utf-8", errors="ignore")
     return f"{kept}\n\n[output truncated by omnigent: {omitted} of {len(encoded)} bytes omitted]"
 
 

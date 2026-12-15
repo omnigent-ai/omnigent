@@ -296,6 +296,21 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
         after: tuple[int, str] | None = None,
         limit: int = 50,
     ) -> tuple[list[InboxItem], tuple[int, str] | None]:
+        """See base class."""
+        items, cursor, _ = self.list_for_user_with_unread_count(
+            user_id, statuses=statuses, created_after=created_after, after=after, limit=limit
+        )
+        return items, cursor
+
+    def list_for_user_with_unread_count(
+        self,
+        user_id: str,
+        *,
+        statuses: frozenset[str] | None = None,
+        created_after: int | None = None,
+        after: tuple[int, str] | None = None,
+        limit: int = 50,
+    ) -> tuple[list[InboxItem], tuple[int, str] | None, int | None]:
         """See base class.
 
         Several statuses are read as one bounded page per status, then merged.
@@ -304,8 +319,8 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
         """
         page_statuses: list[str | None] = [*sorted(statuses)] if statuses else [None]
         with self._session("list_inbox_items") as session:
-            pages = [
-                self._page(
+            pages = {
+                status: self._page(
                     session,
                     user_id,
                     status=status,
@@ -314,8 +329,10 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
                     limit=limit + 1,
                 )
                 for status in page_statuses
-            ]
-            merged = heapq.merge(*pages, key=lambda row: (row.created_at, row.id), reverse=True)
+            }
+            merged = heapq.merge(
+                *pages.values(), key=lambda row: (row.created_at, row.id), reverse=True
+            )
             rows: list[SqlInboxItem] = []
             seen: set[str] = set()
             for row in merged:
@@ -329,7 +346,16 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
         next_cursor = None
         if len(rows) > limit and items:
             next_cursor = (items[-1].created_at, items[-1].id)
-        return items, next_cursor
+        unread_count = None
+        if after is None and created_after is None:
+            # Count the unread query's own rows: merging can drop older items or
+            # keep the earlier copy of one that changed status between reads.
+            unread_page = pages.get("unread")
+            if unread_page is not None and len(unread_page) <= limit:
+                unread_count = len(unread_page)
+            elif not statuses and len(rows) <= limit:
+                unread_count = sum(item.status == "unread" for item in items)
+        return items, next_cursor, unread_count
 
     def count_unread(self, user_id: str, *, limit: int) -> int:
         """See base class."""

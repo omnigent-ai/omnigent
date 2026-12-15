@@ -118,7 +118,8 @@ user-visible behavior. It then uses exactly these four H2 sections in order:
   filing and image/video context in descriptions and comments.
 
 - [Factory Rules navigation](./factory-rules.md) covers the Factory-only Rules shell,
-  stable views and existing dialog shortcuts.
+  stable views and existing dialog shortcuts. **Rules → Who approves what → Edit work rules**
+  is owner-only. Once saved, tighter rules cannot be undone.
 - [Factory project Summary](./factory-summary.md) covers KPI values, activity
   insights and recorded PR metrics under one project view.
 

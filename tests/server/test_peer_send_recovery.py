@@ -1,5 +1,6 @@
 """Peer-send route outcomes distinguish saved inputs from pre-save refusals."""
 
+import asyncio
 import json
 
 import httpx
@@ -14,6 +15,7 @@ from omnigent.server.routes.sessions.routes_events import register_events_routes
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from omnigent.tools.builtins.session_message import PEER_WAKE_RETRY_HEADER
 from omnigent.util import http_retry
 
 
@@ -87,7 +89,10 @@ async def test_persisted_peer_send_is_accepted_once(auth_app, db_uri):
     assert "Recover this task" in items[0].data.content[0]["text"]
 
 
-@pytest.mark.parametrize("code", ["host_offline", "runner_capability_mismatch"])
+@pytest.mark.parametrize(
+    "code",
+    ["host_offline", "runner_capability_mismatch", "sandbox_starting", "legacy_hold_full_wait"],
+)
 async def test_pre_save_route_refusals_store_no_input(
     auth_app, db_uri, tmp_path, monkeypatch, code
 ):
@@ -95,7 +100,11 @@ async def test_pre_save_route_refusals_store_no_input(
     from uuid import uuid4
 
     from omnigent._wrapper_labels import CODEX_NATIVE_WRAPPER_VALUE, WRAPPER_LABEL_KEY
+    from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+    from omnigent.server.managed_hosts import ManagedLaunch
     from omnigent.server.routes import sessions
+    from omnigent.server.routes._sessions.helpers import _await_settled_managed_launch
+    from omnigent.server.routes.sessions import routes_events
     from omnigent.stores.host_store import HostStore
     from tests.server.helpers import build_agent_bundle, register_test_runner
 
@@ -109,7 +118,7 @@ async def test_pre_save_route_refusals_store_no_input(
     previous = get_runner_client()
     set_runner_client(None)
     app = auth_app
-    if code == "host_offline":
+    if code in ("host_offline", "sandbox_starting", "legacy_hold_full_wait"):
         app = FastAPI(exception_handlers=auth_app.exception_handlers)
         app.state = auth_app.state
         router = APIRouter(prefix="/v1")
@@ -127,7 +136,7 @@ async def test_pre_save_route_refusals_store_no_input(
             base_url="http://server",
             headers={"X-Forwarded-Email": owner, RUNNER_TUNNEL_TOKEN_HEADER: token},
         ) as client:
-            if code == "host_offline":
+            if code in ("host_offline", "sandbox_starting", "legacy_hold_full_wait"):
                 host_id = uuid4().hex
                 hosts = HostStore(db_uri)
                 hosts.upsert_on_connect(host_id, "offline-peer-host", owner)
@@ -173,6 +182,46 @@ async def test_pre_save_route_refusals_store_no_input(
 
             client.event_hooks["response"] = [record]
             message = "Recover this task after the host reconnects"
+            if code in ("sandbox_starting", "legacy_hold_full_wait"):
+                # Only a sender with the retry header gets the short wait; a hold-only
+                # sender (older runner) keeps the full rendezvous wait.
+                upgraded = code == "sandbox_starting"
+                wait_windows = []
+
+                async def slow_wake(**kwargs):
+                    wait_windows.append(kwargs["launch_wait_s"])
+                    launch = ManagedLaunch(settled=asyncio.Event())
+                    if upgraded:
+                        assert kwargs["launch_wait_s"] == 0.05
+                    else:
+                        # Settle at once so the full wait returns without a real delay.
+                        launch.error = "boom"
+                        launch.settled.set()
+                    await _await_settled_managed_launch(launch, timeout_s=kwargs["launch_wait_s"])
+                    return True
+
+                monkeypatch.setattr(routes_events, "PEER_SEND_WAKE_WAIT_S", 0.05)
+                monkeypatch.setattr(
+                    routes_events, "_maybe_wake_stale_resumable_managed_sandbox", slow_wake
+                )
+                headers = {
+                    ORCHESTRATION_SOURCE_HEADER: source.id,
+                    "x-omnigent-hold-when-host-offline": "on",
+                }
+                if upgraded:
+                    headers[PEER_WAKE_RETRY_HEADER] = "on"
+                posted = await client.post(
+                    f"/v1/sessions/{target.id}/events",
+                    headers=headers,
+                    json={"type": "session_message", "data": {"message": message}},
+                )
+                assert posted.status_code == 503, posted.text
+                assert posted.json()["error"]["code"] == (
+                    "sandbox_starting" if upgraded else "runner_unavailable"
+                )
+                assert wait_windows == [0.05 if upgraded else None]
+                assert conversations.list_items(target.id).data == []
+                return
             if code == "runner_capability_mismatch":
                 result = json.loads(
                     await execute_message_tool(

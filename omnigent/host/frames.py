@@ -132,6 +132,9 @@ CAP_CHROME_COPY_SIGN_INS = "chrome_copy_sign_ins"
 # The host turns its host-owned Chrome on or off without a restart and saves it as
 # ``host.chrome_browser`` (``host.chrome_browser_config``):
 CAP_CHROME_BROWSER_CONFIG = "chrome_browser_config"
+# The host leaves unread the sessions a re-run lists in ``skip_external_session_ids``
+# (``host.import_local``), and counts them as skipped on its done frame:
+CAP_IMPORT_SKIP_KNOWN = "import_skip_known"
 
 # Every capability THIS build supports; reported verbatim in the hello frame.
 HOST_CAPABILITIES: list[str] = [
@@ -163,6 +166,7 @@ HOST_CAPABILITIES: list[str] = [
     CAP_CHROME_MANUAL_SIGN_IN,
     CAP_CHROME_PROFILE_SETUP_CONFIG,
     CAP_CHROME_BROWSER_CONFIG,
+    CAP_IMPORT_SKIP_KNOWN,
 ]
 # The copy reads Chrome's key from the macOS Keychain, so only Macs offer it.
 if sys.platform == "darwin":
@@ -347,6 +351,9 @@ class HostFrameKind(str, Enum):
     IMPORT_LOCAL_SESSION = "host.import_local_session"
     IMPORT_LOCAL_SESSION_CHUNK = "host.import_local_session_chunk"
     IMPORT_LOCAL_DONE = "host.import_local_done"
+    IMPORT_LOCAL_PROGRESS = "host.import_local_progress"
+    IMPORT_LOCAL_CANCEL = "host.import_local_cancel"
+    IMPORT_LOCAL_PROGRESS_STOP = "host.import_local_progress_stop"
     CHROME_PROFILE_SETUP_SETTINGS = "host.chrome_profile_setup_settings"
     CHROME_PROFILE_SETUP = "host.chrome_profile_setup"
     CHROME_PROFILE_SETUP_RESULT = "host.chrome_profile_setup_result"
@@ -1427,6 +1434,8 @@ class HostWorkspaceCallFrame:
         and did. The server asks only for the session's owner; an older one never asks.
     :param github_read_budget: The server's ``github_read_budget`` flag on a pull request
         call, or ``None`` from an older server, which counts as on.
+    :param github_etag_reads: The server's ``github_etag_reads`` flag on a pull request call,
+        or ``None`` from an older server, which counts as off.
     """
 
     request_id: str
@@ -1437,6 +1446,7 @@ class HostWorkspaceCallFrame:
     vouch: PullRequestVouch | None = None
     account_rights: bool = False
     github_read_budget: bool | None = None
+    github_etag_reads: bool | None = None
 
 
 @dataclass
@@ -1712,12 +1722,20 @@ class HostImportLocalFrame:
     :param allow_session_chunks: Whether the requesting server understands
         ``host.import_local_session_chunk``. Missing from older servers, so the
         safe default is legacy whole-session framing.
+    :param progress: Whether the requesting server understands
+        :class:`HostImportLocalProgressFrame`. A host sends heartbeats only when it is
+        set, so an older server never sees a frame it would log as malformed.
+    :param skip_external_session_ids: Sessions the server already has. A host that
+        advertises :data:`CAP_IMPORT_SKIP_KNOWN` leaves them unread and counts them as
+        skipped; capped at :data:`MAX_IMPORT_SKIP_IDS` on the wire.
     """
 
     request_id: str
     source: str
     limit: int = 10
     allow_session_chunks: bool = False
+    progress: bool = False
+    skip_external_session_ids: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -1729,12 +1747,14 @@ class HostImportLocalByIdFrame:
     :param session_id: Exact harness-native session id to load.
     :param allow_session_chunks: Whether the requesting server understands
         ``host.import_local_session_chunk``. Missing from older servers.
+    :param progress: As on :class:`HostImportLocalFrame`.
     """
 
     request_id: str
     source: str
     session_id: str
     allow_session_chunks: bool = False
+    progress: bool = False
 
 
 @dataclass
@@ -1792,6 +1812,11 @@ class HostImportLocalDoneFrame:
     :param failures: Per-session detail for the sessions counted in ``failed``,
         each ``{"external_session_id", "source", "reason"}``, so the UI can name
         each failed session and why. Empty from older hosts (only ``failed``).
+    :param import_code: The import code for the failure when the host classified
+        it (``host_read_failed``, ``host_python_missing_sqlite``). Only a classified
+        ``error`` text is shown to the user; without a code, the text is logged.
+    :param skipped: Sessions left unread because the request listed them in
+        ``skip_external_session_ids``. ``0`` from older hosts.
     """
 
     request_id: str
@@ -1799,6 +1824,56 @@ class HostImportLocalDoneFrame:
     error: str | None = None
     failed: int = 0
     failures: list[_JsonObject] = field(default_factory=list)
+    import_code: str | None = None
+    skipped: int = 0
+
+
+@dataclass
+class HostImportLocalProgressFrame:
+    """Host → server: how far a local import got, sent only when the request asked.
+
+    Sent every :data:`~omnigent.host.connect._IMPORT_PROGRESS_INTERVAL_S` seconds and
+    before each session, so a long enumeration or a slow read still shows the server
+    the host is working.
+
+    :param request_id: Correlates to the :class:`HostImportLocalFrame`.
+    :param done: Sessions finished so far (sent, failed, or skipped unread).
+    :param total: Sessions the host will process for this request, once it knows.
+    :param skipped: How many of ``done`` were skipped unread (see
+        :attr:`HostImportLocalFrame.skip_external_session_ids`).
+    """
+
+    request_id: str
+    done: int
+    total: int | None = None
+    skipped: int = 0
+
+
+@dataclass
+class HostImportLocalProgressStopFrame:
+    """Server → host: stop an import's progress frames; the import keeps reading.
+
+    Sent once, when the server's ``import_progress`` gate turns off during an import
+    that asked for progress. Hosts that predate it drop the unknown kind.
+
+    :param request_id: The import whose progress frames to stop.
+    """
+
+    request_id: str
+
+
+@dataclass
+class HostImportLocalCancelFrame:
+    """Server → host: stop an import the server no longer reads.
+
+    Sent when the server ends the stream before the host's done frame (the client went
+    away, or the time limit passed), so the host doesn't keep reading transcripts nobody
+    will persist. Hosts that predate it drop the unknown kind and finish the batch.
+
+    :param request_id: The import to stop.
+    """
+
+    request_id: str
 
 
 @dataclass
@@ -2114,6 +2189,9 @@ HostFrame = (
     | HostImportLocalSessionFrame
     | HostImportLocalSessionChunkFrame
     | HostImportLocalDoneFrame
+    | HostImportLocalProgressFrame
+    | HostImportLocalProgressStopFrame
+    | HostImportLocalCancelFrame
     | HostChromeProfileSetupSettingsFrame
     | HostChromeProfileSetupFrame
     | HostChromeProfileSetupResultFrame
@@ -2709,6 +2787,11 @@ def encode_host_frame(frame: HostFrame) -> str:
                     if frame.github_read_budget is not None
                     else {}
                 ),
+                **(
+                    {"github_etag_reads": frame.github_etag_reads}
+                    if frame.github_etag_reads is not None
+                    else {}
+                ),
             }
         )
     if isinstance(frame, HostWorkspaceCancelFrame):
@@ -2902,25 +2985,33 @@ def encode_host_frame(frame: HostFrame) -> str:
             }
         )
     if isinstance(frame, HostImportLocalFrame):
-        return _encode_payload(
-            {
-                "kind": HostFrameKind.IMPORT_LOCAL.value,
-                "request_id": frame.request_id,
-                "source": frame.source,
-                "limit": frame.limit,
-                "allow_session_chunks": frame.allow_session_chunks,
-            }
-        )
+        request: _JsonObject = {
+            "kind": HostFrameKind.IMPORT_LOCAL.value,
+            "request_id": frame.request_id,
+            "source": frame.source,
+            "limit": frame.limit,
+            "allow_session_chunks": frame.allow_session_chunks,
+        }
+        # Only the fields a request uses are sent, so a request without them is the same
+        # frame an older server sends.
+        if frame.progress:
+            request["progress"] = True
+        if frame.skip_external_session_ids:
+            request["skip_external_session_ids"] = list(
+                frame.skip_external_session_ids[:MAX_IMPORT_SKIP_IDS]
+            )
+        return _encode_payload(request)
     if isinstance(frame, HostImportLocalByIdFrame):
-        return _encode_payload(
-            {
-                "kind": HostFrameKind.IMPORT_LOCAL_BY_ID.value,
-                "request_id": frame.request_id,
-                "source": frame.source,
-                "session_id": frame.session_id,
-                "allow_session_chunks": frame.allow_session_chunks,
-            }
-        )
+        by_id: _JsonObject = {
+            "kind": HostFrameKind.IMPORT_LOCAL_BY_ID.value,
+            "request_id": frame.request_id,
+            "source": frame.source,
+            "session_id": frame.session_id,
+            "allow_session_chunks": frame.allow_session_chunks,
+        }
+        if frame.progress:
+            by_id["progress"] = True
+        return _encode_payload(by_id)
     if isinstance(frame, HostImportLocalSessionFrame):
         return _encode_payload(
             {
@@ -2942,14 +3033,37 @@ def encode_host_frame(frame: HostFrame) -> str:
             }
         )
     if isinstance(frame, HostImportLocalDoneFrame):
+        done_payload: _JsonObject = {
+            "kind": HostFrameKind.IMPORT_LOCAL_DONE.value,
+            "request_id": frame.request_id,
+            "status": frame.status,
+            "error": frame.error,
+            "failed": frame.failed,
+            "failures": frame.failures,
+            "import_code": frame.import_code,
+        }
+        if frame.skipped:
+            done_payload["skipped"] = frame.skipped
+        return _encode_payload(done_payload)
+    if isinstance(frame, HostImportLocalProgressFrame):
+        progress_payload: _JsonObject = {
+            "kind": HostFrameKind.IMPORT_LOCAL_PROGRESS.value,
+            "request_id": frame.request_id,
+            "done": frame.done,
+            "total": frame.total,
+        }
+        if frame.skipped:
+            progress_payload["skipped"] = frame.skipped
+        return _encode_payload(progress_payload)
+    if isinstance(frame, HostImportLocalCancelFrame):
+        return _encode_payload(
+            {"kind": HostFrameKind.IMPORT_LOCAL_CANCEL.value, "request_id": frame.request_id}
+        )
+    if isinstance(frame, HostImportLocalProgressStopFrame):
         return _encode_payload(
             {
-                "kind": HostFrameKind.IMPORT_LOCAL_DONE.value,
+                "kind": HostFrameKind.IMPORT_LOCAL_PROGRESS_STOP.value,
                 "request_id": frame.request_id,
-                "status": frame.status,
-                "error": frame.error,
-                "failed": frame.failed,
-                "failures": frame.failures,
             }
         )
     if isinstance(frame, HostChromeProfileSetupSettingsFrame):
@@ -3149,6 +3263,10 @@ IMPORT_SESSION_MAX_REASSEMBLED_CHARS = 512 * 1024 * 1024
 # aggregate memory bound.
 IMPORT_SESSION_MAX_CONNECTION_REASSEMBLED_CHARS = 512 * 1024 * 1024
 
+# The most external session ids a server sends a host to skip. A re-run remembers at
+# most this many, so the list stays a short frame.
+MAX_IMPORT_SKIP_IDS = 200
+
 
 class ImportSessionChunkingUnsupportedError(ValueError):
     """A legacy server cannot safely accept one oversized session frame."""
@@ -3260,6 +3378,21 @@ class ImportLocalSessionChunkAssembler:
             the slices do not reassemble into a valid session object. The
             caller counts one failed session and keeps the stream alive.
         """
+        text = self.add_text(frame, budget=budget)
+        return None if text is None else decode_imported_local_session_json(text)
+
+    def add_text(
+        self,
+        frame: HostImportLocalSessionChunkFrame,
+        *,
+        budget: int | None = None,
+    ) -> str | None:
+        """Like :meth:`add`, but return the reassembled session JSON undecoded.
+
+        For a caller that queues the session and decodes it later, so a large one
+        waits as text and decodes off the event loop (:func:`decode_imported_local_session_json`).
+        Raises like :meth:`add`, except that an invalid session object only decoding finds.
+        """
         if frame.seq == 0:
             self._reset()
         elif self._skipping:
@@ -3282,11 +3415,19 @@ class ImportLocalSessionChunkAssembler:
             return None
         parts = self._parts
         self._reset()
-        try:
-            raw = json.loads("".join(parts))
-        except (json.JSONDecodeError, RecursionError) as exc:
-            raise ValueError(f"chunked session is not valid JSON: {exc}") from exc
-        return _decode_imported_local_session(raw)
+        return "".join(parts)
+
+
+def decode_imported_local_session_json(text: str) -> HostImportedLocalSession:
+    """Decode a reassembled chunked session's JSON.
+
+    :raises ValueError: If it is not valid JSON or not a valid session object.
+    """
+    try:
+        raw = json.loads(text)
+    except (json.JSONDecodeError, RecursionError) as exc:
+        raise ValueError(f"chunked session is not valid JSON: {exc}") from exc
+    return _decode_imported_local_session(raw)
 
 
 def decode_host_frame(text: str) -> HostFrame:
@@ -3501,6 +3642,11 @@ def _decode_known_host_frame(
                     if msg.get("github_read_budget") is not None
                     else None
                 ),
+                github_etag_reads=(
+                    _optional_bool(msg, "github_etag_reads")
+                    if msg.get("github_etag_reads") is not None
+                    else None
+                ),
             )
         case HostFrameKind.WORKSPACE_CANCEL:
             return HostWorkspaceCancelFrame(request_id=_required_str(msg, "request_id"))
@@ -3617,6 +3763,12 @@ def _decode_known_host_frame(
             return _decode_import_local_session_chunk(msg)
         case HostFrameKind.IMPORT_LOCAL_DONE:
             return _decode_import_local_done(msg)
+        case HostFrameKind.IMPORT_LOCAL_PROGRESS:
+            return _decode_import_local_progress(msg)
+        case HostFrameKind.IMPORT_LOCAL_CANCEL:
+            return HostImportLocalCancelFrame(request_id=_required_str(msg, "request_id"))
+        case HostFrameKind.IMPORT_LOCAL_PROGRESS_STOP:
+            return HostImportLocalProgressStopFrame(request_id=_required_str(msg, "request_id"))
         case HostFrameKind.CHROME_PROFILE_SETUP_SETTINGS:
             profile_setup = msg.get("profile_setup")
             if not isinstance(profile_setup, dict):
@@ -4582,6 +4734,13 @@ def _decode_mcp_tools_result(msg: _JsonObject) -> HostMcpToolsResultFrame:
 
 def _decode_import_local(msg: _JsonObject) -> HostImportLocalFrame:
     """Decode a host.import_local frame."""
+    raw_skip = msg.get("skip_external_session_ids")
+    # Optional and advisory: a malformed list just means "skip nothing".
+    skip = (
+        [sid for sid in raw_skip if isinstance(sid, str) and sid][:MAX_IMPORT_SKIP_IDS]
+        if isinstance(raw_skip, list)
+        else []
+    )
     return HostImportLocalFrame(
         request_id=_required_str(msg, "request_id"),
         source=_required_str(msg, "source"),
@@ -4589,6 +4748,8 @@ def _decode_import_local(msg: _JsonObject) -> HostImportLocalFrame:
         allow_session_chunks=(
             _required_bool(msg, "allow_session_chunks") if "allow_session_chunks" in msg else False
         ),
+        progress=_required_bool(msg, "progress") if "progress" in msg else False,
+        skip_external_session_ids=skip,
     )
 
 
@@ -4601,6 +4762,20 @@ def _decode_import_local_by_id(msg: _JsonObject) -> HostImportLocalByIdFrame:
         allow_session_chunks=(
             _required_bool(msg, "allow_session_chunks") if "allow_session_chunks" in msg else False
         ),
+        progress=_required_bool(msg, "progress") if "progress" in msg else False,
+    )
+
+
+def _decode_import_local_progress(msg: _JsonObject) -> HostImportLocalProgressFrame:
+    """Decode a host.import_local_progress frame."""
+    total = msg.get("total")
+    return HostImportLocalProgressFrame(
+        request_id=_required_str(msg, "request_id"),
+        done=_required_int(msg, "done"),
+        total=total
+        if isinstance(total, int) and not isinstance(total, bool) and total >= 0
+        else None,
+        skipped=_optional_count(msg, "skipped"),
     )
 
 
@@ -4665,6 +4840,8 @@ def _decode_import_local_done(msg: _JsonObject) -> HostImportLocalDoneFrame:
         # Absent on older hosts; default to 0 so decode stays backward-compatible.
         failed=raw_failed if isinstance(raw_failed := msg.get("failed"), int) else 0,
         failures=failures,
+        import_code=_optional_nullable_str(msg, "import_code"),
+        skipped=_optional_count(msg, "skipped"),
     )
 
 
@@ -4707,6 +4884,12 @@ def _optional_nullable_int(msg: _JsonObject, key: str) -> int | None:
     if not isinstance(val, int) or isinstance(val, bool):
         raise ValueError(f"frame field must be an int or null: {key!r}")
     return val
+
+
+def _optional_count(msg: _JsonObject, key: str) -> int:
+    """A non-negative count that older peers omit; malformed values read as 0."""
+    value = msg.get(key)
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
 
 
 def _required_bool(msg: _JsonObject, key: str) -> bool:

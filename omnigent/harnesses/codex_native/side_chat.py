@@ -44,7 +44,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.runtime.prompt import SIDE_REFERENCE_ONLY_INSTRUCTIONS
+from omnigent.util.http_retry import wait_out_rate_limits
 
 if TYPE_CHECKING:  # runtime imports are lazy to avoid a forwarder<->side_chat cycle
     import httpx
@@ -111,10 +113,18 @@ async def resume_side_chat(bridge_dir: Path, child_session_id: str) -> None:
     """Restore a saved side chat on its parent's existing forwarder connection."""
     from omnigent.harnesses.claude_native.bridge import url_component
     from omnigent.harnesses.codex_native.app_server import (
+        _codex_effective_model_provider,
+        _restamp_codex_rollout_model_provider,
+        codex_resume_required_model_provider,
+        codex_resume_unconfigured_model_provider,
         is_missing_rollout_error,
         is_unreadable_thread_error,
     )
-    from omnigent.harnesses.codex_native.bridge import record_child_usage_baseline
+    from omnigent.harnesses.codex_native.bridge import (
+        codex_home_for_bridge_dir,
+        read_bridge_state,
+        record_child_usage_baseline,
+    )
 
     active = _side_chat_forwarders.get(bridge_dir)
     if active is None:
@@ -150,6 +160,54 @@ async def resume_side_chat(bridge_dir: Path, child_session_id: str) -> None:
             try:
                 await active.codex_client.request("thread/resume", params)
             except RuntimeError as exc:
+                required_provider = codex_resume_required_model_provider(exc)
+                unconfigured_provider = codex_resume_unconfigured_model_provider(exc)
+                provider_refusal = (
+                    required_provider is not None or unconfigured_provider is not None
+                )
+                if provider_refusal:
+                    from omnigent.harnesses.codex_native.main import (
+                        _find_codex_rollout,
+                        _is_resumable_codex_rollout,
+                    )
+
+                    local_path = _find_codex_rollout(
+                        codex_home_for_bridge_dir(bridge_dir), thread_id
+                    )
+                    if local_path is None or not _is_resumable_codex_rollout(
+                        local_path, external_session_id=thread_id
+                    ):
+                        raise
+                    model_provider = required_provider
+                    if unconfigured_provider is not None:
+                        parent_path = f"/v1/sessions/{url_component(child['parent_session_id'])}"
+                        parent_response = await wait_out_rate_limits(
+                            lambda: active.ap_client.get(
+                                parent_path, params={"include_usage": "false"}
+                            )
+                        )
+                        parent_response.raise_for_status()
+                        parent = parent_response.json()
+                        bridge_state = read_bridge_state(bridge_dir)
+                        workspace = Path(
+                            parent.get("workspace")
+                            or (bridge_state.cwd if bridge_state is not None else None)
+                            or os.environ.get("OMNIGENT_RUNNER_WORKSPACE")
+                            or Path.cwd()
+                        ).resolve()
+                        model_provider = await _codex_effective_model_provider(
+                            active.codex_client, workspace
+                        )
+                    if model_provider is None or model_provider == unconfigured_provider:
+                        raise
+                    await to_thread_joined(
+                        _restamp_codex_rollout_model_provider, local_path, model_provider
+                    )
+                    await active.codex_client.request(
+                        "thread/resume", {**params, "modelProvider": model_provider}
+                    )
+                    active.state.note_child_thread_subscribed(thread_id)
+                    return
                 if not (is_missing_rollout_error(exc) or is_unreadable_thread_error(exc)):
                     raise
                 path = await _rebuild_side_chat_rollout(bridge_dir, active, child, thread_id)

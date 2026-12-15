@@ -105,6 +105,81 @@ describe("usePaletteSessionSearch", () => {
   });
 
   it.each([false, true])(
+    "does not rescan the projects as the user types in the session switcher (matchLoaded=%s)",
+    (matchLoaded) => {
+      let projectIdReads = 0;
+      const projects = Array.from({ length: 100 }, (_, index) => ({
+        get id() {
+          projectIdReads++;
+          return `project-${index}`;
+        },
+        name: `Project ${index}`,
+      }));
+      const pages = Array.from({ length: 10 }, (_, page) => ({
+        data: Array.from({ length: 30 }, (_value, row) => {
+          const index = page * 30 + row;
+          return {
+            ...conv(`session-${index}`, `Planning ${index}`),
+            project_id: `project-${index % projects.length}`,
+          };
+        }),
+      }));
+      useProjects.mockReturnValue({ data: projects });
+      useConversations.mockReturnValue({ data: { pages } });
+      const props = { open: true, sessionsOnly: true, matchLoaded };
+      const { result, rerender } = renderSearch(props);
+      const openingReads = projectIdReads;
+      act(() => result.current.setQuery("p"));
+      act(() => result.current.setQuery("pl"));
+
+      expect(result.current.sessions).toHaveLength(300);
+      expect(result.current.visibleSessions).toHaveLength(50);
+      expect(result.current.visibleSessions[0].project).toBe("Project 0");
+      expect(projectIdReads).toBe(openingReads);
+
+      const moved = { ...pages[0].data[0], project_id: "project-99" };
+      useConversations.mockReturnValue({ data: { pages: [{ data: [moved] }] } });
+      rerender(props);
+      expect(result.current.visibleSessions[0].project).toBe("Project 99");
+      expect(projectIdReads).toBe(projects.length);
+    },
+  );
+
+  it("updates both search groups when only the project list changes", () => {
+    const filed = {
+      ...conv("title", "Planning"),
+      project_id: "p",
+      labels: { omni_project: "Old" },
+    };
+    const unfiled = { ...conv("unfiled", "Planning later"), project_id: null };
+    const message = { ...conv("message", "Notes"), project_id: "p", search_snippet: "Planning" };
+    const title = { data: { pages: [{ data: [filed, unfiled] }] } };
+    const content = { data: { pages: [{ data: [message] }] } };
+    useSessionSearch.mockImplementation((_query: string, scope: string) =>
+      scope === "title" ? title : content,
+    );
+    const props = { open: true, sessionsOnly: false };
+    const { result, rerender } = renderSearch(props);
+    act(() => result.current.setQuery("planning"));
+    act(() => {
+      vi.advanceTimersByTime(300);
+    });
+    const names = () =>
+      [...result.current.visibleSessions, ...result.current.contentSessions].map(
+        (row) => row.project,
+      );
+    expect(names()).toEqual(["Old", null, null]);
+    for (const name of ["Roadmap", "Release"]) {
+      useProjects.mockReturnValue({ data: [{ id: "p", name }] });
+      rerender(props);
+      expect(names()).toEqual([name, null, name]);
+    }
+    useProjects.mockReturnValue({ data: [{ id: null, name: "Legacy" }] });
+    rerender(props);
+    expect(names()).toEqual(["Old", null, null]);
+  });
+
+  it.each([false, true])(
     "remembers search rows, and recent rows only from ⌘K's own list (sessionsOnly=%s)",
     (sessionsOnly) => {
       useConversations.mockImplementation((_query: string, includeArchived: boolean) => ({

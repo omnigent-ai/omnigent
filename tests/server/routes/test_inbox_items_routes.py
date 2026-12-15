@@ -44,6 +44,7 @@ from omnigent.stores.inbox_item_store import InboxItemTooLargeError
 from omnigent.stores.inbox_item_store.sqlalchemy_store import SqlAlchemyInboxItemStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.proactive_agent_settings_store import ProactiveAgentSettingsStore
+from tests._helpers.statements import recorded_statements
 from tests.debug_log_helpers import capture_debug_rows
 
 _INBOX_AGENT = "1" * 32
@@ -662,6 +663,49 @@ async def test_feedback_the_store_refuses_names_the_stored_size_limit(
         "message": "feedback_text is too large to store "
         f"(at most {INBOX_MAX_STORED_BYTES:,} bytes after compression)",
     }
+
+
+async def test_inbox_poll_reuses_the_unread_page_before_merging_statuses(
+    client: httpx.AsyncClient,
+    stores: SimpleNamespace,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    url = "/v1/inbox/items"
+    filters = {"status": ["unread", "read"], "limit": 3}
+    with recorded_statements(db_uri) as statements:
+        empty = (await client.get(url, params=filters)).json()
+    assert (empty["data"], empty["unread_count"], empty["unread_count_capped"]) == ([], 0, False)
+    assert len([sql for sql in statements if "FROM inbox_items" in sql]) == 2, statements
+
+    headers = _from(_session(stores))
+    for n in range(4):
+        await client.post(url, json=_body(topic=f"t{n}"), headers=headers)
+    newest = (await client.get(url, params={"limit": 1})).json()["data"][0]
+    await client.patch(f"{url}/{newest['id']}", json={"status": "read"})
+
+    # The newest read item pushes one of the three unread items off the merged page.
+    with recorded_statements(db_uri) as statements:
+        first = (await client.get(url, params=filters)).json()
+    assert [item["status"] for item in first["data"]] == ["read", "unread", "unread"]
+    assert first["next_cursor"] is not None
+    assert (first["unread_count"], first["unread_count_capped"]) == (3, False)
+    assert len([sql for sql in statements if "FROM inbox_items" in sql]) == 2, statements
+
+    # A partial or filtered read must still report the owner's whole unread total.
+    for params in (
+        {**filters, "after": first["next_cursor"]},
+        {**filters, "created_after": newest["created_at"] + 1},
+        {**filters, "limit": 1},
+        {"status": "read"},
+    ):
+        assert (await client.get(url, params=params)).json()["unread_count"] == 3, params
+
+    monkeypatch.setattr("omnigent.server.routes.inbox_items.UNREAD_COUNT_LIMIT", 2)
+    with recorded_statements(db_uri) as statements:
+        all_items = (await client.get(url)).json()
+    assert (all_items["unread_count"], all_items["unread_count_capped"]) == (2, True)
+    assert len([sql for sql in statements if "FROM inbox_items" in sql]) == 1, statements
 
 
 async def test_list_and_resolve(client: httpx.AsyncClient, stores: SimpleNamespace) -> None:

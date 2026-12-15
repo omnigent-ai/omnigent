@@ -115,8 +115,11 @@ TOOLS: dict[str, BetaTool] = {
     ),
     "slack_thread_reply_record": BetaTool(
         "Record a reserved Slack post's outcome. Only the current router session may call. "
-        "Pass reservation, ok, and Slack's slack_ts when successful. "
-        "Never retry a failed or uncertain posting attempt.",
+        "Pass the returned reservation, ok, and Slack's slack_ts when successful. "
+        "Pass attempt back only if the slot returned one. "
+        "For a 429 after_waiting refusal before send, pass ok=false, "
+        "refused_before_send=true and retry_after seconds; reserve again after waiting. "
+        "Other failed or uncertain attempts are never retryable.",
         ReplyRecord.model_json_schema(),
         record_slack_reply,
         min_level=LEVEL_EDIT,
@@ -170,7 +173,7 @@ TOOLS: dict[str, BetaTool] = {
     ),
     "mandate_propose": BetaTool(
         "Propose a replacement project mandate for a person to review and accept. "
-        "Needs Editor access.",
+        "It replaces this session's earlier proposals that still wait. Needs Editor access.",
         {
             "type": "object",
             "properties": {"text": {"type": "string"}},

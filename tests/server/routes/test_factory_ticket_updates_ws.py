@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 import omnigent.factory.ticket_updates as ticket_updates
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.ticket_store import EventActor, SqlAlchemyProjectTicketStore, TicketChange
+from omnigent.planes.routes import iter_effective_routes
 from omnigent.server.auth import LEVEL_READ
 from tests._helpers.statements import recorded_statements
 from tests.server.routes.test_session_updates_ws import _recv_until
@@ -159,7 +160,7 @@ def test_off_and_no_ticket_watch_do_not_read_factory(
         client = TestClient(app)
         # A route inventory catches accidental mounting even when a handshake refuses access.
         assert (
-            any(getattr(route, "path", None) == "/v1/factory/updates" for route in app.routes)
+            any(route.path == "/v1/factory/updates" for route in iter_effective_routes(app.routes))
             is enabled
         )
         assert client.get("/v1/info").json()["ticket_activity_push"] is enabled
@@ -213,3 +214,90 @@ def test_watch_without_tickets_preserves_shared_viewer_subscription(
             == 200
         )
         assert _next_ticket(socket, deadline=deadline)["position"] == initial["position"] + 1
+
+
+def _remote_comment(db_uri: str, project: str, ticket: str) -> None:
+    # An independent store writes the shared DB without this runtime's wake.
+    SqlAlchemyProjectTicketStore(db_uri).edit_ticket(
+        project,
+        ticket,
+        actor=EventActor(user_id=ALICE),
+        edit=lambda _project, _ticket, _event: TicketChange(comment={"text": "Remote write"}),
+    )
+
+
+@pytest.mark.usefixtures("factory_fast_rescan")
+@pytest.mark.parametrize(
+    "hook, fast",
+    [
+        (lambda: 0.05, True),
+        (lambda: 60, False),
+        (lambda: 0, True),
+        (lambda: "0.05", True),
+        (lambda: 1 / 0, True),
+    ],
+    ids=["faster", "slower", "zero", "string", "raises"],
+)
+def test_deployment_rescan_interval_paces_remote_reads_but_not_heartbeats(
+    board: Any, db_uri: str, hook: Any, fast: bool
+) -> None:
+    # Only a positive finite number replaces the 0.05 s test default, and heartbeats keep
+    # their own 0.1 s cadence even when the rescan is slower than that.
+    app, client, project, ticket = board
+    _shares(db_uri, project, LEVEL_READ)
+    app.state.factory_updates_rescan_seconds = hook
+    watch = {
+        "type": "watch",
+        "session_ids": [],
+        "tickets": [{"project_id": project, "ticket_id": ticket}],
+    }
+    with client.websocket_connect("/v1/factory/updates", headers=AS_BOB) as socket:
+        socket.send_json(watch)
+        _recv_until(socket, {"snapshot"}, deadline=time.monotonic() + 15)
+        initial = _next_ticket(socket)
+        _remote_comment(db_uri, project, ticket)
+        if fast:
+            changed = _next_ticket(socket, deadline=time.monotonic() + 5)
+            assert changed == {**initial, "position": initial["position"] + 1}
+        else:
+            # Heartbeats keep coming while the slow rescan hasn't seen the write.
+            for _ in range(3):
+                frame = _recv_until(
+                    socket,
+                    {"heartbeat", "ticket_activity"},
+                    max_frames=30,
+                    deadline=time.monotonic() + 5,
+                )
+                assert frame["type"] == "heartbeat"
+
+
+@pytest.mark.usefixtures("factory_fast_rescan")
+def test_the_rescan_interval_is_reread_at_every_heartbeat(board: Any, db_uri: str) -> None:
+    # Each read is due one heartbeat after the previous read started, so a read that takes
+    # time must not push the next one past the following heartbeat.
+    app, client, project, ticket = board
+    _shares(db_uri, project, LEVEL_READ)
+    reads: list[float] = []
+
+    def read() -> float:
+        reads.append(time.monotonic())
+        time.sleep(0.02)
+        return 60.0
+
+    app.state.factory_updates_rescan_seconds = read
+    watch = {
+        "type": "watch",
+        "session_ids": [],
+        "tickets": [{"project_id": project, "ticket_id": ticket}],
+    }
+    with client.websocket_connect("/v1/factory/updates", headers=AS_BOB) as socket:
+        socket.send_json(watch)
+        _recv_until(socket, {"snapshot"}, deadline=time.monotonic() + 15)
+        _next_ticket(socket)
+        reads.clear()
+        heartbeats = 0
+        while heartbeats < 8:
+            _recv_until(socket, {"heartbeat"}, max_frames=30, deadline=time.monotonic() + 5)
+            heartbeats += 1
+    # Started at roughly every 0.1 s heartbeat, not every other one.
+    assert len(reads) >= heartbeats - 2, (len(reads), heartbeats)

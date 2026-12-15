@@ -9,7 +9,7 @@ import { APPEARANCE_SETTINGS } from "./appearance";
 import { ARCHIVED_SETTINGS } from "./archived";
 import { CLI_SETTINGS } from "./cli";
 import { CUSTOM_AGENTS_SETTINGS } from "./customAgents";
-import { GENERAL_SETTINGS } from "./general";
+import { GENERAL_SETTINGS, MANAGED_MEMORY_ENTRY } from "./general";
 import { GIT_SETTINGS } from "./git";
 import { HARNESS_SETTINGS } from "./harnesses";
 import { IMPORT_SETTINGS } from "./import";
@@ -35,6 +35,7 @@ export const SECTION_CATALOGS: Readonly<Record<SettingsSectionId, readonly Setti
   // Its other rows are generated from the shortcut registry; see shortcutEntries.ts.
   shortcuts: SHORTCUTS_SETTINGS,
   import: IMPORT_SETTINGS,
+  "managed-memory": [MANAGED_MEMORY_ENTRY],
   account: ACCOUNT_SETTINGS,
   admin: ADMIN_SETTINGS,
   members: MEMBERS_SETTINGS,

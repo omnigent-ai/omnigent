@@ -16,12 +16,18 @@ import pytest
 from omnigent.host.frames import CAP_LONG_SESSION_MESSAGES, HOST_CAPABILITIES
 from omnigent.runner import tool_dispatch
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
-from omnigent.runner.session_message import execute_message_tool
+from omnigent.runner.session_message import (
+    _MIN_ATTEMPT_S,
+    SESSION_MESSAGE_SEND_BUDGET_S,
+    execute_message_tool,
+)
 from omnigent.runner.tool_dispatch import build_native_relay_tool_schemas, execute_tool
 from omnigent.session_host import SessionRoutingTransport
 from omnigent.spec.types import AgentSpec
 from omnigent.tools.builtins.session_message import (
+    LAUNCH_FAILED_MESSAGE_PREFIX,
     LEGACY_SESSION_MESSAGE_MAX_CHARS,
+    PEER_SEND_WAKE_WAIT_S,
     SESSION_MESSAGE_MAX_CHARS,
 )
 from omnigent.util import http_retry
@@ -1703,6 +1709,14 @@ async def test_pr_link_uncertain_delivery_is_not_retried(failure):
         ("refused", True, None, "refused"),
         ("host_offline", True, None, "refused"),
         ("runner_capability_mismatch", False, None, "refused"),
+        # Refused before the server records the message, like host_offline.
+        ("sandbox_starting", False, None, "queued"),
+        ("sandbox_starting", True, None, "refused"),
+        # A cold wake (about 85 s) is held out by retries; a wake past the budget is refused.
+        ("cold_wake", False, None, "queued"),
+        ("stuck_wake", False, None, "refused"),
+        # A launch that failed before the server saved the message is refused, not unconfirmed.
+        ("launch_failed", False, None, "refused"),
         # A rate limiter refuses before the server takes the message.
         ("429", False, "2", "queued"),
         ("429", True, "2", "refused"),
@@ -1735,24 +1749,52 @@ async def test_peer_send_outage_grid(failure, persistent, hint, outcome, monkeyp
         if failure == "host_offline":
             assert all(state.hold_headers)
         assert state.delivered == (["Work"] if outcome in ("queued", "unconfirmed") else [])
-        retried = outcome == "queued" or persistent
+        retried = outcome == "queued" or persistent or failure in _WAKE_UNTIL_S
         assert bool(state.pauses) == retried
-        assert state.now < 60
+        assert state.now <= SESSION_MESSAGE_SEND_BUDGET_S
+        if failure in _WAKE_UNTIL_S:
+            # Every attempt after the first starts with room for a full short-wait answer.
+            assert all(
+                SESSION_MESSAGE_SEND_BUDGET_S - start >= _MIN_ATTEMPT_S
+                for start in state.request_starts[1:]
+            )
+        if failure in ("stuck_wake", "launch_failed"):
+            assert "safe to resend" in result["error"]
         if hint == "2" and state.pauses:
             assert 2 <= state.pauses[0] <= 2.5
-        if outcome == "unconfirmed" or failure == "403" or hint == "600":
+        if outcome == "unconfirmed" or failure in ("403", "launch_failed") or hint == "600":
             assert state.requests == 1
-        elif failure in ("host_offline", "runner_capability_mismatch", "429"):
-            assert state.requests == len(state.pauses) + 1
+        elif failure in (
+            "host_offline",
+            "sandbox_starting",
+            "runner_capability_mismatch",
+            "429",
+            *_WAKE_UNTIL_S,
+        ):
+            # A wait that runs out of budget can end without another attempt.
+            if outcome == "queued":
+                assert state.requests == len(state.pauses) + 1
+            else:
+                assert state.requests <= len(state.pauses) + 1
         elif failure == "unreachable":
             assert state.connect_failures == (len(state.pauses) + 1 if persistent else 1)
+
+
+# Virtual times at which a cold managed wake settles, so held sends are refused until then.
+_WAKE_UNTIL_S = {"cold_wake": 85.0, "stuck_wake": 200.0}
 
 
 @asynccontextmanager
 async def _outage_server(monkeypatch, failure, persistent, hint):
     """A minimal HTTP peer with a virtual retry clock and real socket failures."""
     state = SimpleNamespace(
-        now=0.0, pauses=[], requests=0, delivered=[], connect_failures=0, hold_headers=[]
+        now=0.0,
+        pauses=[],
+        requests=0,
+        delivered=[],
+        connect_failures=0,
+        hold_headers=[],
+        request_starts=[],
     )
     release = asyncio.Event()
     handlers = set()
@@ -1774,9 +1816,23 @@ async def _outage_server(monkeypatch, failure, persistent, hint):
             )
             body = await reader.readexactly(length)
             state.requests += 1
+            state.request_starts.append(state.now)
             fails = persistent or state.requests == 1
             fault = failure if fails else "ok"
-            if body and fault not in ("host_offline", "runner_capability_mismatch", "403", "429"):
+            if failure in _WAKE_UNTIL_S:
+                # A cold wake refuses each held attempt until it settles at the given time.
+                fault = "sandbox_starting" if state.now < _WAKE_UNTIL_S[failure] else "ok"
+                if fault == "sandbox_starting":
+                    # The server holds the short wait before it refuses, using sender time.
+                    state.now += PEER_SEND_WAKE_WAIT_S
+            if body and fault not in (
+                "host_offline",
+                "sandbox_starting",
+                "runner_capability_mismatch",
+                "launch_failed",
+                "403",
+                "429",
+            ):
                 state.delivered.append(json.loads(body)["data"]["message"])
             if fault == "timeout":
                 await release.wait()
@@ -1791,6 +1847,7 @@ async def _outage_server(monkeypatch, failure, persistent, hint):
             response_body = b'{"queued": true}'
             if fault in (
                 "host_offline",
+                "sandbox_starting",
                 "runner_capability_mismatch",
                 "storage_unavailable",
                 "runner_unavailable",
@@ -1798,6 +1855,17 @@ async def _outage_server(monkeypatch, failure, persistent, hint):
                 status = 503
                 response_body = json.dumps(
                     {"error": {"code": fault, "message": "Unavailable"}}
+                ).encode()
+            if fault == "launch_failed":
+                # A launch that failed before the server saved the message.
+                status = 503
+                response_body = json.dumps(
+                    {
+                        "error": {
+                            "code": "runner_unavailable",
+                            "message": f"{LAUNCH_FAILED_MESSAGE_PREFIX}: boom",
+                        }
+                    }
                 ).encode()
             if fault == "malformed_503":
                 status, response_body = 503, b'{"error": ["runner_unavailable"]}'

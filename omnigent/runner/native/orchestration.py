@@ -13,7 +13,6 @@ import contextlib
 import dataclasses
 import errno
 import functools
-import json
 import logging
 import math
 import os
@@ -25,7 +24,7 @@ import urllib.parse
 import uuid
 from collections.abc import Awaitable, Callable, Coroutine, Mapping, MutableMapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, TypeGuard
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol, TypeGuard
 
 from omnigent.util.claude_launch_args import (
     claude_legacy_launch_prompt,
@@ -84,6 +83,7 @@ from omnigent.host.harness_startup import (
     env_wrapper_environment,
 )
 from omnigent.inference_config import ModelNotAllowedError
+from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.inner.terminal import build_terminal_os_env_spec, terminal_pane_environment
 from omnigent.models.model_override import validate_model_override
 from omnigent.native.failure_telemetry import (
@@ -99,7 +99,10 @@ from omnigent.native.native_dispatch import resolve_hook
 from omnigent.native.permission_modes import without_codex_permission_args
 from omnigent.pi_prompt import pi_prompt_args
 from omnigent.process_logging import process_log_reference
-from omnigent.runner.identity import runner_mcp_disabled_servers_active_harnesses
+from omnigent.runner.identity import (
+    ORCHESTRATION_SOURCE_HEADER,
+    runner_mcp_disabled_servers_active_harnesses,
+)
 from omnigent.runner.memory_guidance import (
     claude_memory_import_note,
     codex_memory_import_note,
@@ -127,8 +130,11 @@ from omnigent.runner.session_init_protocol import (
     RunnerSessionInitEnvelope,
 )
 from omnigent.runner.session_instructions import (
+    advance_publication_barrier,
+    claim_instructions_publication,
     latest_session_instructions,
     latest_session_skills,
+    remember_given_instructions,
 )
 from omnigent.runner.transports.ws_tunnel.event_delivery import RunnerEventDispatcher
 from omnigent.spec.types import AgentSpec
@@ -161,6 +167,7 @@ class _EnsureCommentRelay(Protocol):
         explicit_bridge_dir: Path | None = None,
         await_notify: bool = False,
         session_labels: Mapping[str, str] | None = None,
+        memory_suppressed: bool | None = None,
     ) -> None:
         pass
 
@@ -1583,6 +1590,8 @@ async def _codex_native_launch_config(
     session_id: str,
     server_client: httpx.AsyncClient | None,
     session_init: RunnerSessionInitEnvelope | None = None,
+    auto_compact_window: int | None = None,
+    auto_compact_disabled: bool = False,
 ) -> _CodexNativeLaunchConfig:
     """
     Load and validate persisted Codex launch config for a session.
@@ -1640,7 +1649,12 @@ async def _codex_native_launch_config(
         not isinstance(external_session_id, str) or not external_session_id
     ):
         raise RuntimeError(f"Invalid external_session_id for Codex session {session_id!r}.")
+    from omnigent.harnesses.codex_native.app_server import (
+        _configured_app_server_command,
+        codex_auto_compact_launch_args,
+    )
     from omnigent.harnesses.codex_native.bridge import CODEX_NATIVE_BRIDGE_ID_LABEL_KEY
+    from omnigent.stores.conversation_store import auto_compact_window_for_launch
     from omnigent.util.reasoning_effort import CODEX_NATIVE_EFFORTS, validate_effort
 
     reasoning_effort = snapshot.get("reasoning_effort")
@@ -1711,10 +1725,22 @@ async def _codex_native_launch_config(
         harness_override=_harness_override if isinstance(_harness_override, str) else None,
         labels=labels if isinstance(labels, dict) else None,
     )
+    window = auto_compact_window_for_launch(
+        labels if isinstance(labels, dict) else None,
+        requested_window=auto_compact_window,
+        requested_off=auto_compact_disabled,
+    )
+    # The configured wrapper's args precede the generated overrides, so an explicit limit
+    # there wins.
+    configured_app_server_args = _configured_app_server_command()[1:] if window is not None else ()
     return _CodexNativeLaunchConfig(
         workspace=_codex_session_workspace(session_workspace),
         policy_server_url=_required_runner_env("RUNNER_SERVER_URL"),
-        terminal_launch_args=terminal_launch_args,
+        terminal_launch_args=codex_auto_compact_launch_args(
+            terminal_launch_args,
+            window,
+            configured_args=configured_app_server_args,
+        ),
         model_override=model_override,
         external_session_id=external_session_id,
         fork_source_id=fork_source_id,
@@ -2150,19 +2176,29 @@ async def _auto_create_opencode_terminal(
         from omnigent.harnesses.claude_native.bridge import _TOOL_RELAY_FILE
 
         policy_env["OMNIGENT_RELAY_FILE"] = str(bridge_dir / _TOOL_RELAY_FILE)
-        # Fallback routing headers for calls made before the relay starts.
+        # Fallback routing headers for calls made before the relay starts. The
+        # headers carry a bearer, so they go in a 0600 file and only its path is
+        # exported. Environment variables are inherited by the agent's shell and
+        # can be printed into transcripts.
+        from omnigent.harnesses.opencode_native.bridge import write_opencode_policy_headers
         from omnigent.runner._entry import _make_auth_token_factory
 
         _policy_factory = await asyncio.to_thread(_make_auth_token_factory)
         _policy_token = (
             await asyncio.to_thread(_policy_factory) if _policy_factory is not None else None
         )
+        _policy_headers: dict[str, str] | None = None
         if _policy_token:
             from omnigent.cli_auth import databricks_request_headers
 
-            policy_env["OMNIGENT_POLICY_HEADERS"] = json.dumps(
-                databricks_request_headers(runner_server_url, bearer_token=_policy_token)
+            _policy_headers = databricks_request_headers(
+                runner_server_url, bearer_token=_policy_token
             )
+        headers_file = write_opencode_policy_headers(bridge_dir, _policy_headers)
+        # Export the path only when headers exist: the plugin fails closed on a
+        # provisioned file it cannot read, so an unset path must mean "no credentials".
+        if _policy_headers:
+            policy_env["OMNIGENT_POLICY_HEADERS_FILE"] = str(headers_file)
 
     # opencode 2.0 ignores config ``instructions``; the per-session global AGENTS.md is read.
     agents_md = _opencode_session_instructions_from_spec(agent_spec)
@@ -3008,6 +3044,7 @@ async def _auto_create_pi_terminal(
         session_id=session_id,
         server_client=server_client,
     )
+    memory_preference = await _session_memory_opted_out(agent_spec, server_client, session_id)
     workspace = str(launch_config.workspace)
     bridge_dir = prepare_bridge_dir(session_id)
     # Drop stale payloads so a relaunched Pi process can't replay them.
@@ -3052,7 +3089,7 @@ async def _auto_create_pi_terminal(
         )
         from omnigent.tools.browser_agent_tools import filter_native_relay_browser_tools
 
-        spec_for_tools = _unwrap_resolved_spec(agent_spec)
+        spec_for_tools = _unwrap_resolved_spec(_memory_skill_spec(agent_spec, memory_preference))
         relay_tools = filter_workflow_tool_schemas(
             build_native_relay_tool_schemas(spec_for_tools),
             enabled=await server_workflows_enabled(server_client),
@@ -3122,7 +3159,11 @@ async def _auto_create_pi_terminal(
         if system_prompt_mode == "replace" and raw_author_instructions(pi_spec) is None:
             raise ValueError("system_prompt_mode='replace' requires non-empty instructions")
     startup_instructions = await _native_startup_instructions(
-        agent_spec, server_client, session_id, workspace=workspace
+        agent_spec,
+        server_client,
+        session_id,
+        workspace=workspace,
+        memory_suppressed=memory_preference is not False,
     )
     instructions_path = write_agent_instructions(bridge_dir, startup_instructions)
     provider_args: list[str] = []
@@ -3278,6 +3319,7 @@ async def _auto_create_pi_terminal(
             session_id,
             explicit_bridge_dir=bridge_dir,
             await_notify=False,
+            memory_suppressed=memory_preference is not False,
         )
         from omnigent.harnesses.claude_native.bridge import _TOOL_RELAY_FILE, _read_json_file
         from omnigent.harnesses.pi_native.bridge import inject_relay_into_config
@@ -3822,7 +3864,11 @@ async def _auto_create_goose_terminal(
     # re-creating, so old and new tasks can't both mirror (double-posting), and
     # drop the prior terminal's stale forward cursor.
     await _cancel_auto_forwarder_task(session_id)
-    from omnigent.harnesses.goose_native.bridge import bridge_dir_for_session_id, write_tmux_target
+    from omnigent.harnesses.goose_native.bridge import (
+        bridge_dir_for_session_id,
+        goose_status_hook_env,
+        write_tmux_target,
+    )
     from omnigent.harnesses.goose_native.forwarder import clear_goose_bridge_state
 
     bridge_dir = bridge_dir_for_session_id(session_id)
@@ -3846,6 +3892,9 @@ async def _auto_create_goose_terminal(
         "GOOSE_TELEMETRY_OFF": "1",
         "GOOSE_MODE": "smart_approve",
     }
+    # Goose runs GOOSE_STATUS_HOOK from its own env, and this terminal is the only
+    # process that runs Goose, so the web-message guard's status hook is set here.
+    goose_env.update(goose_status_hook_env(bridge_dir))
     # Launch-unique Goose session name. `goose session --name X` (without
     # --resume) creates a NEW sessions row each launch (verified, Goose 1.38),
     # so a per-launch-unique name lets the forwarder bind to EXACTLY this
@@ -5647,6 +5696,8 @@ async def _auto_create_codex_terminal(
     server_client: httpx.AsyncClient | None = None,
     session_init: RunnerSessionInitEnvelope | None = None,
     ensure_comment_relay: _EnsureCommentRelay | None = None,
+    auto_compact_window: int | None = None,
+    auto_compact_disabled: bool = False,
 ) -> SessionResourceView:
     """
     Auto-create a Codex terminal for a codex-native session.
@@ -5729,6 +5780,8 @@ async def _auto_create_codex_terminal(
         session_id=session_id,
         server_client=server_client,
         session_init=session_init,
+        auto_compact_window=auto_compact_window,
+        auto_compact_disabled=auto_compact_disabled,
     )
     original_external_session_id = launch_config.external_session_id
     workspace = str(launch_config.workspace)
@@ -5740,6 +5793,7 @@ async def _auto_create_codex_terminal(
     app_server = _AUTO_CODEX_APP_SERVERS.get(backend_key)
     forwarder = _AUTO_FORWARDER_TASKS.get(backend_key)
     process = getattr(app_server, "proc", None)
+    memory_preference = await _session_memory_opted_out(agent_spec, server_client, session_id)
     if (
         app_server is not None
         and process is not None
@@ -5757,11 +5811,18 @@ async def _auto_create_codex_terminal(
         await _link_codex_framework_skills(
             session_id,
             bundle_dir=bundle_dir,
-            agent_spec=agent_spec,
+            agent_spec=_memory_skill_spec(agent_spec, memory_preference),
             server_client=server_client,
             codex_home=codex_home,
             skills_filter=skills_filter,
         )
+        if ensure_comment_relay is not None:
+            await ensure_comment_relay(
+                session_id,
+                explicit_bridge_dir=bridge_dir,
+                await_notify=False,
+                memory_suppressed=memory_preference is not False,
+            )
         _logger.info(
             "Recreating Codex terminal on existing app-server for session=%s",
             session_id,
@@ -5835,6 +5896,7 @@ async def _auto_create_codex_terminal(
         from omnigent.models.codex_model_vocabulary import (
             codex_reachable_model_slug,
             codex_spawn_model,
+            qualified_codex_namesake,
         )
         from omnigent.models.model_catalog_store import default_row
 
@@ -5875,6 +5937,16 @@ async def _auto_create_codex_terminal(
                     pick,
                     session_id,
                     extra={"session_id": session_id},
+                )
+            elif reachable is None and (
+                namesake := qualified_codex_namesake(pick, _launch_models.rows)
+            ):
+                _logger.info("Mapping Codex pick %r to qualified namesake %r", pick, namesake)
+                _codex_launch = await asyncio.to_thread(
+                    resolve_native_codex_launch,
+                    model=namesake,
+                    spec=_launch_spec,
+                    terminal_launch_args=_codex_terminal_args,
                 )
             elif reachable is None:
                 # Re-resolve so provider overrides cannot retain the old model.
@@ -6160,7 +6232,7 @@ async def _auto_create_codex_terminal(
     await _link_codex_framework_skills(
         session_id,
         bundle_dir=bundle_dir,
-        agent_spec=agent_spec,
+        agent_spec=_memory_skill_spec(agent_spec, memory_preference),
         server_client=server_client,
         codex_home=codex_home,
         skills_filter=skills_filter,
@@ -6211,10 +6283,25 @@ async def _auto_create_codex_terminal(
         from omnigent.inner.hook_scripts.subagent_router import smart_routing_spawn_note
 
         _codex_routing_note = smart_routing_spawn_note("codex-native")
-    # Decided before the instructions are composed, since the offer goes into them.
-    _codex_memory_overrides, _codex_memory_import = await _codex_own_memory_launch(
-        agent_spec, server_client, offer=not launch_config.has_parent
+    _codex_memory_guidance_task = _start_memory_guidance_prefetch(
+        agent_spec,
+        server_client,
+        session_id,
+        workspace=workspace,
+        memory_suppressed=memory_preference is not False,
     )
+    # Decided before the instructions are composed, since the offer goes into them.
+    try:
+        _codex_memory_overrides, _codex_memory_import = await _codex_own_memory_launch(
+            agent_spec,
+            server_client,
+            session_id=session_id,
+            offer=not launch_config.has_parent,
+            preference=memory_preference,
+        )
+    except BaseException:
+        await _discard_memory_guidance_prefetch(_codex_memory_guidance_task)
+        raise
     _codex_developer_instructions = await _native_startup_instructions(
         agent_spec,
         server_client,
@@ -6222,6 +6309,8 @@ async def _auto_create_codex_terminal(
         _codex_routing_note,
         _codex_memory_import,
         workspace=workspace,
+        memory_suppressed=memory_preference is not False,
+        memory_guidance_task=_codex_memory_guidance_task,
     )
     # SDK initialization can block on DNS/auth before model discovery times out.
     # Keep it off the runner loop so heartbeats and other sessions can progress.
@@ -6300,7 +6389,12 @@ async def _auto_create_codex_terminal(
     # Codex can list tools during startup or resume, before the first turn.
     # Keep notification asynchronous: its lazy MCP server may not exist yet.
     if ensure_comment_relay is not None:
-        await ensure_comment_relay(session_id, explicit_bridge_dir=bridge_dir, await_notify=False)
+        await ensure_comment_relay(
+            session_id,
+            explicit_bridge_dir=bridge_dir,
+            await_notify=False,
+            memory_suppressed=memory_preference is not False,
+        )
 
     app_server.listen_url = codex_ws_url
     await app_server.start()
@@ -6525,37 +6619,43 @@ async def _auto_create_codex_terminal(
     )
     # Adopt the thread the fresh TUI creates and run the forwarder in the
     # background, so session creation never blocks on TUI startup.
+    forwarder = (
+        _codex_discover_thread_and_forward(
+            session_id=session_id,
+            bridge_dir=bridge_dir,
+            codex_ws_url=codex_ws_url,
+            codex_home=codex_home,
+            workspace=workspace,
+            event_client=event_client,
+            app_server=app_server,
+            terminal_instance=terminal_instance,
+            routing_summary=_codex_launch.summary,
+            login_required=_codex_launch.login_required,
+            thread_start_timeout_seconds=thread_start_timeout_seconds,
+            apply_plan_mode=apply_plan_mode,
+            subagent_router=_codex_router,
+            turn_router=_codex_turn_router,
+            relaunch_terminal=relaunch_terminal,
+        )
+        if launch_config.external_session_id is None
+        else _codex_forward_known_thread(
+            session_id=session_id,
+            bridge_dir=bridge_dir,
+            codex_ws_url=codex_ws_url,
+            thread_id=launch_config.external_session_id,
+            client=retained_resume_client,
+            app_server=app_server,
+            subagent_router=_codex_router,
+            turn_router=_codex_turn_router,
+            relaunch_terminal=relaunch_terminal,
+        )
+    )
     _forwarder_task = asyncio.create_task(
-        (
-            _codex_discover_thread_and_forward(
-                session_id=session_id,
-                bridge_dir=bridge_dir,
-                codex_ws_url=codex_ws_url,
-                codex_home=codex_home,
-                workspace=workspace,
-                event_client=event_client,
-                app_server=app_server,
-                terminal_instance=terminal_instance,
-                routing_summary=_codex_launch.summary,
-                login_required=_codex_launch.login_required,
-                thread_start_timeout_seconds=thread_start_timeout_seconds,
-                apply_plan_mode=apply_plan_mode,
-                subagent_router=_codex_router,
-                turn_router=_codex_turn_router,
-                relaunch_terminal=relaunch_terminal,
-            )
-            if launch_config.external_session_id is None
-            else _codex_forward_known_thread(
-                session_id=session_id,
-                bridge_dir=bridge_dir,
-                codex_ws_url=codex_ws_url,
-                thread_id=launch_config.external_session_id,
-                client=retained_resume_client,
-                app_server=app_server,
-                subagent_router=_codex_router,
-                turn_router=_codex_turn_router,
-                relaunch_terminal=relaunch_terminal,
-            )
+        _run_codex_forwarder_with_hook_review(
+            forwarder,
+            session_id=session_id,
+            server_client=server_client,
+            terminal_instance=terminal_instance,
         ),
         name=f"codex-forwarder-{session_id}",
     )
@@ -6820,6 +6920,35 @@ def _codex_forwarder_auth_headers(auth_token: str | None) -> dict[str, str]:
     if binding_token is not None:
         headers[RUNNER_TUNNEL_TOKEN_HEADER] = binding_token
     return headers
+
+
+async def _run_codex_forwarder_with_hook_review(
+    forwarder: Awaitable[None],
+    *,
+    session_id: str,
+    server_client: httpx.AsyncClient | None,
+    terminal_instance: TerminalInstance | None,
+) -> None:
+    """Keep startup hook approval mirrored for as long as the Codex forwarder runs."""
+    review_task: asyncio.Task[None] | None = None
+    if server_client is not None and terminal_instance is not None:
+        from omnigent.harnesses.codex_native.permissions import supervise_codex_hook_review_mirror
+
+        review_task = asyncio.create_task(
+            supervise_codex_hook_review_mirror(
+                client=server_client,
+                session_id=session_id,
+                terminal=terminal_instance,
+            ),
+            name=f"codex-hook-review-{session_id}",
+        )
+    try:
+        await forwarder
+    finally:
+        if review_task is not None:
+            review_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await review_task
 
 
 async def _codex_discover_thread_and_forward(
@@ -7462,7 +7591,10 @@ async def _auto_create_antigravity_terminal(
         write_mcp_config,
         write_tmux_target,
     )
-    from omnigent.harnesses.antigravity_native.launch import build_agy_launch
+    from omnigent.harnesses.antigravity_native.launch import (
+        build_agy_launch,
+        check_argv_token_exposure,
+    )
     from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec, TerminalEnvSpec
 
     if server_client is None:
@@ -7517,6 +7649,10 @@ async def _auto_create_antigravity_terminal(
         if isinstance(_bid, str) and _bid:
             bridge_id = _bid
 
+    # Refuse before the teardown below: a refused launch must leave the surviving
+    # reader and bridge state in place. The probe can block on another process's
+    # /proc entry, so it stays off the event loop.
+    await asyncio.to_thread(check_argv_token_exposure)
     # Cancel any surviving reader BEFORE clearing its conversation state, else it
     # keeps mirroring with stale state alongside the one spawned below (mirrors the
     # claude/codex auto-create teardown ordering).
@@ -7545,6 +7681,7 @@ async def _auto_create_antigravity_terminal(
         headless=False,
         extra_args=terminal_launch_args,
         log_dir=bridge_dir,
+        check_exposure=False,
     )
 
     # Wire the Omnigent MCP relay so the wrapped agy gets the sys_* tools
@@ -7567,8 +7704,13 @@ async def _auto_create_antigravity_terminal(
             bridge_dir,
         ),
     }
+    memory_preference = await _session_memory_opted_out(agent_spec, server_client, session_id)
     startup_instructions = await _native_startup_instructions(
-        agent_spec, server_client, session_id, workspace=workspace
+        agent_spec,
+        server_client,
+        session_id,
+        workspace=workspace,
+        memory_suppressed=memory_preference is not False,
     )
     try:
         await asyncio.to_thread(write_agent_instructions, bridge_dir, startup_instructions)
@@ -7612,6 +7754,7 @@ async def _auto_create_antigravity_terminal(
             explicit_bridge_dir=bridge_dir,
             await_notify=False,
             session_labels=relay_labels,
+            memory_suppressed=memory_preference is not False,
         )
 
     _logger.info(
@@ -8305,6 +8448,8 @@ async def _native_startup_instructions(
     session_id: str,
     *launch_notes: str | None,
     workspace: str | Path | None = None,
+    memory_suppressed: bool = False,
+    memory_guidance_task: asyncio.Task[str | None] | None = None,
 ) -> str:
     """
     Compose a native harness's startup instructions, including long-term memory.
@@ -8320,15 +8465,71 @@ async def _native_startup_instructions(
     :param launch_notes: Additional framework notes, in order; ``None`` skipped.
     :param workspace: The session's working directory, which names its project
         in the memory guidance.
+    :param memory_guidance_task: A task from :func:`_start_memory_guidance_prefetch`
+        for this launch, awaited instead of reading the memory index again.
     :returns: The joined text.
     """
+    if memory_suppressed:
+        memory_guidance = None
+    elif memory_guidance_task is not None:
+        memory_guidance = await memory_guidance_task
+    else:
+        memory_guidance = await memory_startup_guidance(
+            server_client,
+            session_id,
+            _memory_skill_spec(agent_spec, False),
+            workspace=workspace,
+        )
     parts = [
         _native_startup_instructions_from_spec(agent_spec),
         *launch_notes,
-        await memory_startup_guidance(server_client, session_id, agent_spec, workspace=workspace),
+        memory_guidance,
         latest_session_instructions(session_id),
     ]
     return "\n\n".join(part for part in parts if part)
+
+
+def _start_memory_guidance_prefetch(
+    agent_spec: AgentSpec | ResolvedSpec | None,
+    server_client: httpx.AsyncClient | None,
+    session_id: str,
+    *,
+    workspace: str | Path | None,
+    memory_suppressed: bool,
+) -> asyncio.Task[str | None] | None:
+    """
+    Start reading the memory index so it overlaps the launch's other server reads.
+
+    The index is a few sequential round trips to the server, and the launch's
+    feature, preference and import-offer checks do not depend on it. Pass the
+    task to :func:`_native_startup_instructions`. Never raises, like
+    :func:`memory_startup_guidance`, so an unawaited task ends on its own.
+
+    :param agent_spec: The session's agent spec, or ``None``.
+    :param server_client: The runner's client for the Omnigent server.
+    :param session_id: The session being launched.
+    :param workspace: The session's working directory.
+    :param memory_suppressed: Whether the launch leaves memory out.
+    :returns: The task, or ``None`` when the launch has no memory index.
+    """
+    if memory_suppressed or server_client is None:
+        return None
+    return asyncio.create_task(
+        memory_startup_guidance(
+            server_client,
+            session_id,
+            _memory_skill_spec(agent_spec, False),
+            workspace=workspace,
+        )
+    )
+
+
+async def _discard_memory_guidance_prefetch(task: asyncio.Task[str | None] | None) -> None:
+    """Stop an unconsumed prefetch and wait for it, so a failed launch leaves no task behind."""
+    if task is None or task.done():
+        return
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
 
 
 # Claude Code's own setting for its machine-local auto memory.
@@ -8345,8 +8546,8 @@ async def _session_has_omnigent_memory(
     """
     Whether the agent has the memory tools and the server confirms memory is on.
 
-    A harness's own memory is switched off only when both hold, so a session
-    never loses both. An unreachable server counts as no memory.
+    A missing backend leaves native memory available. An unreadable preference
+    is handled separately by the launch helpers.
 
     :param agent_spec: The session's agent spec, or ``None``.
     :param server_client: The runner's client for the Omnigent server.
@@ -8366,47 +8567,119 @@ async def _session_has_omnigent_memory(
 
 
 async def _claude_auto_memory_env(
-    agent_spec: AgentSpec | ResolvedSpec | None, server_client: httpx.AsyncClient | None
+    agent_spec: AgentSpec | ResolvedSpec | None,
+    server_client: httpx.AsyncClient | None,
+    *,
+    opted_out: bool | None,
 ) -> dict[str, str]:
     """
-    Turn Claude Code's own auto memory off when the session has Omnigent memory.
+    Disable native memory for managed-memory sessions or an unknown preference.
 
     Two memory systems would keep separate, possibly conflicting notes, and
     Claude Code's stays on the host, so a sandboxed session would lose it. A
-    value already set in the runner's environment is kept.
+    value already set in the runner's environment is kept unless the preference
+    could not be read.
 
     :param agent_spec: The session's agent spec, or ``None``.
     :param server_client: The runner's client for the Omnigent server.
+    :param opted_out: The session owner's refreshed choice, or ``None`` if unknown.
     :returns: ``{"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}`` when Omnigent memory
-        is on, otherwise ``{}``.
+        is on or the preference is unknown, otherwise ``{}``.
     """
+    if opted_out is None:
+        return {_CLAUDE_AUTO_MEMORY_OFF_ENV: "1"}
+    if opted_out:
+        return {}
     if _CLAUDE_AUTO_MEMORY_OFF_ENV in os.environ:
         return {}
-    has_memory = await _session_has_omnigent_memory(agent_spec, server_client)
+    has_memory = await _session_has_omnigent_memory(
+        _memory_skill_spec(agent_spec, opted_out), server_client
+    )
     return {_CLAUDE_AUTO_MEMORY_OFF_ENV: "1"} if has_memory else {}
+
+
+async def _session_memory_opted_out(
+    agent_spec: AgentSpec | ResolvedSpec | None,
+    client: httpx.AsyncClient | None,
+    session_id: str | None,
+) -> bool | None:
+    """Refresh the choice on launch; fail closed when an advertised setting is unavailable."""
+    spec = agent_spec.spec if isinstance(agent_spec, ResolvedSpec) else agent_spec
+    snapshot = spec is not None and spec.memory_opted_out
+    if spec is not None and spec.memory_preference_available:
+        if client is not None and session_id:
+            try:
+                # Launch fails closed on the first unavailable preference, including a 429.
+                resp = await client.get(  # custom-lint: disable=server-call-retry -- fail closed
+                    "/v1/settings/managed-memory",
+                    headers={ORCHESTRATION_SOURCE_HEADER: session_id},
+                    timeout=_OMNIGENT_MEMORY_CHECK_SECONDS,
+                )
+                if resp.status_code == 200:
+                    enabled = resp.json().get("enabled")
+                    if isinstance(enabled, bool):
+                        return not enabled
+            except Exception:
+                _logger.debug(
+                    "Memory preference unavailable; disabling native memory", exc_info=True
+                )
+        return None
+    return snapshot
+
+
+def _memory_skill_spec(
+    agent_spec: AgentSpec | ResolvedSpec | None, opted_out: bool | None
+) -> AgentSpec | ResolvedSpec | None:
+    """Suppress framework memory skills when the launch cannot use managed memory."""
+    spec = _unwrap_resolved_spec(agent_spec)
+    if spec is None:
+        return agent_spec
+    from omnigent.memory_availability import with_authored_memory_tools, without_memory_tools
+
+    if opted_out is False:
+        if spec.memory_opted_out and spec.memory_preference_available:
+            return with_authored_memory_tools(spec)
+        return agent_spec
+    return without_memory_tools(spec)
 
 
 async def _codex_own_memory_launch(
     agent_spec: AgentSpec | ResolvedSpec | None,
     server_client: httpx.AsyncClient | None,
     *,
+    session_id: str | None = None,
     offer: bool = True,
+    preference: bool | Literal["refresh"] | None = "refresh",
 ) -> tuple[list[str], str | None]:
     """
-    Turn Codex's own memory off when the session has Omnigent memory, and offer its notes.
+    Disable native memory for managed-memory sessions or an unknown preference.
 
     The same rule as :func:`_claude_auto_memory_env`. Codex's memory is off unless
     the user enabled it, so the override changes nothing for most launches.
+    Only managed-memory users who have not opted out receive an import offer.
 
     :param agent_spec: The session's agent spec, or ``None``.
     :param server_client: The runner's client for the Omnigent server.
+    :param session_id: Source session for a launch-time preference refresh.
     :param offer: Whether this launch may make the import offer; ``False`` for a
         child session, whose reply goes to its parent rather than the user.
+    :param preference: The refreshed opt-out choice, or ``"refresh"`` to read it.
     :returns: The launch's extra config overrides and the one-time import offer,
         e.g. ``(["features.memories=false"], None)``; ``([], None)`` without
         Omnigent memory.
     """
-    if not await _session_has_omnigent_memory(agent_spec, server_client):
+    opted_out = (
+        await _session_memory_opted_out(agent_spec, server_client, session_id)
+        if preference == "refresh"
+        else preference
+    )
+    if opted_out is None:
+        return [_CODEX_OWN_MEMORY_OFF_OVERRIDE], None
+    if opted_out:
+        return [], None
+    if not await _session_has_omnigent_memory(
+        _memory_skill_spec(agent_spec, opted_out), server_client
+    ):
         return [], None
     from omnigent.inner.codex_executor import _codex_home_config_source_from_env
 
@@ -9229,11 +9502,22 @@ def _native_terminal_start_error_payload(
             configuration_message,
             extra=extra,
         )
-        return {
+        payload = {
             "code": ErrorCode.HARNESS_NOT_CONFIGURED,
             "error_id": error_id,
             "message": f"{configuration_message} Error ID: {error_id}.",
         }
+        # The CLI keys on this title to tell the exposure refusal from other
+        # harness_not_configured failures on the same session. Kept local so the
+        # antigravity launch module loads only on this startup-failure path.
+        from omnigent.harnesses.antigravity_native.launch import (
+            ARGV_TOKEN_REFUSAL_TITLE,
+            ArgvTokenExposureRefused,
+        )
+
+        if isinstance(exc, ArgvTokenExposureRefused):
+            payload["title"] = ARGV_TOKEN_REFUSAL_TITLE
+        return payload
     if lifecycle_code is not None:
         # Expected session-lifecycle condition: a required session resource was
         # removed. Log it without a stack and surface a distinct code plus a
@@ -9297,6 +9581,7 @@ def _native_terminal_start_error_payload(
         output: str | None = None
         diagnosis = None
         with contextlib.suppress(Exception):
+            from omnigent.inner.terminal import process_start_refused_recently
             from omnigent.runner.launch_failure import classify_terminal_failure
 
             output = _startup_terminal_output(exc.instance)
@@ -9304,6 +9589,8 @@ def _native_terminal_start_error_payload(
                 command=exc.instance.command,
                 exit_status=exc.instance.last_exit_status(),
                 output=output,
+                exit_signal=exc.instance.last_exit_signal(),
+                process_start_refused=process_start_refused_recently(),
             )
         if diagnosis is not None:
             message = f"{diagnosis.title}: {diagnosis.cause}"
@@ -9640,6 +9927,8 @@ def _routed_spawn_launch_args(
 class _ClaudeSessionLaunchMetadata:
     """Persisted values consumed by Claude terminal launch."""
 
+    #: The session's labels, read on the no-envelope path, for the identity-gated window.
+    labels: dict[str, str] | None = None
     reasoning_effort: str | None = None
     model_override: str | None = None
     terminal_launch_args: list[str] | None = None
@@ -9751,6 +10040,7 @@ async def _load_legacy_claude_launch_metadata(
         labels={str(key): str(value) for key, value in labels.items()},
     )
     metadata = _ClaudeSessionLaunchMetadata(
+        labels={str(key): str(value) for key, value in labels.items()},
         routing_enabled=routing_class.routing_enabled,
         auto_harness=routing_class.auto_harness,
         turn_routing=routing_class.turn_routing,
@@ -9879,6 +10169,7 @@ async def _auto_create_claude_terminal(
     publish_event: Callable[[str, _JsonObject], None],
     *,
     server_client: httpx.AsyncClient,
+    ensure_comment_relay: _EnsureCommentRelay | None = None,
     event_dispatcher: RunnerEventDispatcher | None = None,
     bundle_dir: Path | None = None,
     agent_name: str | None = None,
@@ -9889,6 +10180,8 @@ async def _auto_create_claude_terminal(
     resolve_launch_config: Callable[[], Awaitable[ClaudeNativeUcodeConfig | None]] | None = None,
     record_launch_config: Callable[[str, ClaudeNativeUcodeConfig | None], None] | None = None,
     rebind_bridge: Callable[[str, str], Awaitable[None]] | None = None,
+    auto_compact_window: int | None = None,
+    auto_compact_disabled: bool = False,
 ) -> SessionResourceView:
     """
     Auto-create a Claude Code terminal for a claude-native session.
@@ -10040,6 +10333,12 @@ async def _auto_create_claude_terminal(
     # enforce_sandbox/force_sandbox policy verdict upstream; the terminal
     # process runs under it (env_spec below).
     agent_os_env = _agent_os_env_from_spec(agent_spec)
+    # Publications claimed before this reset must not land after it clears the update files.
+    await to_thread_joined(
+        advance_publication_barrier,
+        _bridge_dir_for_bridge_id(bridge_id),
+        publication=claim_instructions_publication(),
+    )
     bridge_dir = prepare_bridge_dir(
         session_id,
         bridge_id=bridge_id,
@@ -10087,6 +10386,7 @@ async def _auto_create_claude_terminal(
         resolve_claude_native_model_selection,
         resolve_native_claude_config,
     )
+    from omnigent.stores.conversation_store import auto_compact_window_for_launch
 
     launch_metadata = await _load_claude_launch_metadata(
         server_client=server_client,
@@ -10407,6 +10707,7 @@ async def _auto_create_claude_terminal(
             claude_launch_endpoint_label,
             claude_reprobed_launch_catalog,
         )
+        from omnigent.models.claude_model_vocabulary import qualified_claude_namesake
         from omnigent.models.model_catalog_store import default_row
 
         launch_catalog_was_stale = False
@@ -10453,7 +10754,18 @@ async def _auto_create_claude_terminal(
                     rows, pick
                 ) or claude_catalog_launch_spelling(rows, resolved_request)
 
+            def _namesake_pick(rows: list[dict[str, object]]) -> str | None:
+                """
+                The launch spelling of the rows' unique namesake of the pick, if any.
+                """
+                return qualified_claude_namesake(pick, rows) or qualified_claude_namesake(
+                    resolved_request, rows
+                )
+
             folded_spelling = _fold_pick(launch_catalog)
+            # A namesake is an inference across namespaces, not a mechanical
+            # fold, so it is consulted only on fresh rows (see below).
+            namesake_spelling: str | None = None
             # Only rows that are fresh may retire the pick: a stale entry may
             # predate a provider change, so it is re-probed first, and a
             # failed probe leaves no fresh rows at all. A foldable pin counts
@@ -10470,8 +10782,24 @@ async def _auto_create_claude_terminal(
                     launch_catalog = fresh_rows
                     launch_catalog_was_stale = False
                     folded_spelling = _fold_pick(launch_catalog)
+            if (
+                not _serves_pick(launch_catalog)
+                and folded_spelling is None
+                and not launch_catalog_was_stale
+            ):
+                namesake_spelling = _namesake_pick(launch_catalog)
             if not _serves_pick(launch_catalog):
-                if folded_spelling is not None:
+                if namesake_spelling is not None:
+                    _logger.info(
+                        "claude launch gate mapped the pinned model %r to the listed "
+                        "qualified namesake %r for session=%s",
+                        pick,
+                        namesake_spelling,
+                        session_id,
+                        extra={"session_id": session_id},
+                    )
+                    launch_model = namesake_spelling
+                elif folded_spelling is not None:
                     _logger.info(
                         "claude launch gate folded the pinned model %r onto the catalog "
                         "spelling %r for session=%s",
@@ -10658,98 +10986,147 @@ async def _auto_create_claude_terminal(
         # Its dead-owner cleanup also reclaims these generated skill links.
         bundle_dir = bridge_dir / "skill-bundle"
     spec = _unwrap_resolved_spec(agent_spec)
-    # Every fresh launch, a re-ensure after its pane exited included, links the
-    # framework skills the server enables now and removes the ones it turned off.
-    _ensure_orchestrator_skills_in_bundle(
-        bundle_dir,
+    memory_opted_out = await _session_memory_opted_out(agent_spec, server_client, session_id)
+    memory_guidance_task = _start_memory_guidance_prefetch(
         agent_spec,
-        workflows_enabled=(
-            isinstance(spec, AgentSpec)
-            and spec.tool_groups.journal
-            and await server_workflows_enabled(server_client)
-        ),
-        session_triggers_enabled=(
-            isinstance(spec, AgentSpec)
-            and spec.tool_groups.scheduled_tasks
-            and await server_session_triggers_enabled(server_client)
-        ),
-        session_skills=latest_session_skills(session_id),
+        server_client,
+        session_id,
+        workspace=workspace,
+        memory_suppressed=memory_opted_out is not False,
     )
-    claude_auto_memory_env = await _claude_auto_memory_env(agent_spec, server_client)
-
-    # Apply the per-harness startup command/args override from config
-    # (``harness.claude-native.{command,args}`` in ~/.omnigent/config.yaml) so a
-    # downstream integration can wrap this managed-host launch — e.g. a wrapper
-    # sets ``command: my-wrapper`` + ``args: ["--"]`` to run
-    # ``my-wrapper -- <augmented args>`` (the config args prepend, and augmentation
-    # appends below, so the ``--`` stays first). Identity by default. This is
-    # the same resolver the local-CLI native launch uses (see cli_native.py), so
-    # both terminal-creation paths honour one config surface.
-    from omnigent.config import load_effective_config  # noqa: FlagLocalImports
-    from omnigent.harness_startup_config import (  # noqa: FlagLocalImports
-        resolve_harness_args,
-        resolve_harness_command,
-    )
-
-    _harness_cfg = load_effective_config(workspace=workspace)
-    launch_command = resolve_harness_command("claude-native", default="claude", cfg=_harness_cfg)
-    claude_terminal_env_unset = _claude_terminal_env_unset(claude_config)
-
-    def claude_terminal_spec(
-        args: Sequence[str], env: dict[str, str], **extra: Any
-    ) -> TerminalEnvSpec:
-        # Inherit the agent's os_env so its sandbox (e.g. ``type: none``),
-        # egress_rules and env_passthrough are honoured. Without ``sandbox`` here
-        # and ``parent_os_env`` at launch, launch_terminal falls back to
-        # _default_sandbox_for_platform (linux_bwrap), overriding the YAML config.
-        return TerminalEnvSpec(
-            os_env=OSEnvSpec(
-                type="caller_process",
-                cwd=workspace,
-                sandbox=(agent_os_env.sandbox if agent_os_env is not None else None),
+    try:
+        # Every fresh launch, a re-ensure after its pane exited included, links the
+        # framework skills the server enables now and removes the ones it turned off.
+        _ensure_orchestrator_skills_in_bundle(
+            bundle_dir,
+            _memory_skill_spec(agent_spec, memory_opted_out),
+            workflows_enabled=(
+                isinstance(spec, AgentSpec)
+                and spec.tool_groups.journal
+                and await server_workflows_enabled(server_client)
             ),
-            command=launch_command,
-            args=list(args),
-            env=env,
-            # Names to strip (see ``_claude_terminal_env_unset``). Dropping
-            # ``DATABRICKS_CONFIG_PROFILE`` matters because Claude's MCP servers
-            # inherit this env and several build ``WorkspaceClient`` without pinning
-            # ``auth_type``: a set profile makes the SDK prefer that profile's cached
-            # OAuth token over the MCP's explicit token, 400ing against the wrong
-            # workspace. Claude itself ignores the var (routing is
-            # ``ANTHROPIC_BASE_URL`` / ``apiKeyHelper``), so this affects only MCPs;
-            # ones needing a specific profile must set it in their own per-MCP env.
-            env_unset=claude_terminal_env_unset,
-            **extra,
+            session_triggers_enabled=(
+                isinstance(spec, AgentSpec)
+                and spec.tool_groups.scheduled_tasks
+                and await server_session_triggers_enabled(server_client)
+            ),
+            session_skills=latest_session_skills(session_id),
+        )
+        claude_auto_memory_env = await _claude_auto_memory_env(
+            agent_spec, server_client, opted_out=memory_opted_out
+        )
+        if ensure_comment_relay is not None and (
+            memory_opted_out is not False
+            or (spec is not None and spec.memory_preference_available)
+        ):
+            await ensure_comment_relay(
+                session_id,
+                explicit_bridge_dir=bridge_dir,
+                memory_suppressed=memory_opted_out is not False,
+            )
+
+        # Apply the per-harness startup command/args override from config
+        # (``harness.claude-native.{command,args}`` in ~/.omnigent/config.yaml) so a
+        # downstream integration can wrap this managed-host launch — e.g. a wrapper
+        # sets ``command: my-wrapper`` + ``args: ["--"]`` to run
+        # ``my-wrapper -- <augmented args>`` (the config args prepend, and augmentation
+        # appends below, so the ``--`` stays first). Identity by default. This is
+        # the same resolver the local-CLI native launch uses (see cli_native.py), so
+        # both terminal-creation paths honour one config surface.
+        from omnigent.config import load_effective_config  # noqa: FlagLocalImports
+        from omnigent.harness_startup_config import (  # noqa: FlagLocalImports
+            resolve_harness_args,
+            resolve_harness_command,
         )
 
-    # Resolve the wrapped launch's env and cwd before composing the instructions,
-    # since the offer goes into them. Base args already give the wrapper's shape.
-    # Only a top-level session is offered: a child's reply goes to its parent.
-    claude_memory_import = None
-    offer_claim: tuple[Path, dict[str, str]] | None = None
-    if _CLAUDE_AUTO_MEMORY_OFF_ENV in claude_auto_memory_env and not launch_metadata.has_parent:
-        offer_spec = claude_terminal_spec(
-            resolve_harness_args("claude-native", tuple(base_claude_args), cfg=_harness_cfg),
-            dict(claude_auto_memory_env),
+        _harness_cfg = load_effective_config(workspace=workspace)
+        launch_command = resolve_harness_command(
+            "claude-native", default="claude", cfg=_harness_cfg
         )
-        offer_env = _claude_terminal_launch_env(offer_spec)
-        try:
-            offer_cwd = _claude_terminal_launch_cwd(offer_spec, agent_os_env)
-        except OmnigentError:
-            # The launch itself will refuse below; make no offer.
-            offer_cwd = None
-        # A wrapper can unset or change the variable, leaving auto memory on.
-        if offer_cwd is not None and offer_env.get(_CLAUDE_AUTO_MEMORY_OFF_ENV) == "1":
-            claude_memory_import = await claude_memory_import_note(offer_cwd, offer_env)
-            if claude_memory_import is not None:
-                offer_claim = (offer_cwd, offer_env)
+        claude_terminal_env_unset = _claude_terminal_env_unset(claude_config)
 
-    def release_offer() -> None:
-        # A launch that fails never shows the offer, so a later launch makes it.
-        if offer_claim is not None:
-            release_claude_memory_import_offer(*offer_claim)
+        def claude_terminal_spec(
+            args: Sequence[str], env: dict[str, str], **extra: Any
+        ) -> TerminalEnvSpec:
+            # Inherit the agent's os_env so its sandbox (e.g. ``type: none``),
+            # egress_rules and env_passthrough are honoured. Without ``sandbox`` here
+            # and ``parent_os_env`` at launch, launch_terminal falls back to
+            # _default_sandbox_for_platform (linux_bwrap), overriding the YAML config.
+            return TerminalEnvSpec(
+                os_env=OSEnvSpec(
+                    type="caller_process",
+                    cwd=workspace,
+                    sandbox=(agent_os_env.sandbox if agent_os_env is not None else None),
+                ),
+                command=launch_command,
+                args=list(args),
+                env=env,
+                # Names to strip (see ``_claude_terminal_env_unset``). Dropping
+                # ``DATABRICKS_CONFIG_PROFILE`` matters because Claude's MCP servers
+                # inherit this env and several build ``WorkspaceClient`` without pinning
+                # ``auth_type``: a set profile makes the SDK prefer that profile's cached
+                # OAuth token over the MCP's explicit token, 400ing against the wrong
+                # workspace. Claude itself ignores the var (routing is
+                # ``ANTHROPIC_BASE_URL`` / ``apiKeyHelper``), so this affects only MCPs;
+                # ones needing a specific profile must set it in their own per-MCP env.
+                env_unset=claude_terminal_env_unset,
+                **extra,
+            )
 
+        # Resolve the wrapped launch's env and cwd before composing the instructions,
+        # since the offer goes into them. Base args already give the wrapper's shape.
+        # Only a top-level session is offered: a child's reply goes to its parent.
+        claude_memory_import = None
+        offer_claim: tuple[Path, dict[str, str]] | None = None
+        if (
+            memory_opted_out is False
+            and _CLAUDE_AUTO_MEMORY_OFF_ENV in claude_auto_memory_env
+            and not launch_metadata.has_parent
+        ):
+            offer_spec = claude_terminal_spec(
+                resolve_harness_args("claude-native", tuple(base_claude_args), cfg=_harness_cfg),
+                dict(claude_auto_memory_env),
+            )
+            offer_env = _claude_terminal_launch_env(offer_spec)
+            try:
+                offer_cwd = _claude_terminal_launch_cwd(offer_spec, agent_os_env)
+            except OmnigentError:
+                # The launch itself will refuse below; make no offer.
+                offer_cwd = None
+            # A wrapper can unset or change the variable, leaving auto memory on.
+            if offer_cwd is not None and offer_env.get(_CLAUDE_AUTO_MEMORY_OFF_ENV) == "1":
+                claude_memory_import = await claude_memory_import_note(offer_cwd, offer_env)
+                if claude_memory_import is not None:
+                    offer_claim = (offer_cwd, offer_env)
+
+        def release_offer() -> None:
+            # A launch that fails never shows the offer, so a later launch makes it.
+            if offer_claim is not None:
+                release_claude_memory_import_offer(*offer_claim)
+
+        # The labels come from the init envelope, or from the launch metadata's own read.
+        claude_labels = (
+            session_init.snapshot.labels if session_init is not None else launch_metadata.labels
+        )
+        claude_window = auto_compact_window_for_launch(
+            claude_labels,
+            requested_window=auto_compact_window,
+            requested_off=auto_compact_disabled,
+        )
+    except BaseException:
+        await _discard_memory_guidance_prefetch(memory_guidance_task)
+        raise
+    startup_instructions = await _native_startup_instructions(
+        agent_spec,
+        server_client,
+        session_id,
+        routed_spawn_note,
+        claude_memory_import,
+        workspace=workspace,
+        memory_suppressed=memory_opted_out is not False,
+        memory_guidance_task=memory_guidance_task,
+    )
+    given_project_instructions = latest_session_instructions(session_id)
     claude_args = augment_claude_args(
         base_claude_args,
         active_harnesses=runner_mcp_disabled_servers_active_harnesses(),
@@ -10765,14 +11142,7 @@ async def _auto_create_claude_terminal(
         api_key_helper=claude_config.api_key_helper if claude_config is not None else None,
         model_overrides=claude_config.model_overrides if claude_config is not None else None,
         subagent_router_dir=subagent_router_dir,
-        append_system_prompt=await _native_startup_instructions(
-            agent_spec,
-            server_client,
-            session_id,
-            routed_spawn_note,
-            claude_memory_import,
-            workspace=workspace,
-        ),
+        append_system_prompt=startup_instructions,
         allowed_tools=routed_spawn_tools,
         # The route-turn hook is registered only when this session can
         # actually route; otherwise every submit would pay its round trip.
@@ -10804,6 +11174,7 @@ async def _auto_create_claude_terminal(
             **build_native_claude_terminal_env(
                 claude_config,
                 client_surface=resource_registry.client_surface(session_id),
+                auto_compact_window=claude_window,
             ),
             **claude_terminal_relay_env(bridge_dir),
             **claude_auto_memory_env,
@@ -10879,6 +11250,18 @@ async def _auto_create_claude_terminal(
         if cancelled is not None:
             raise cancelled from seed_error
         raise
+    try:
+        from omnigent.harnesses.claude_native.mcp_controls import record_mcp_launch_context
+
+        record_mcp_launch_context(bridge_dir, cwd=launch_cwd, env=launch_env)
+    except OSError:
+        # Only the /mcp panel's enable/disable state depends on it.
+        _logger.warning(
+            "Could not record Claude's MCP launch context: session=%s",
+            session_id,
+            exc_info=True,
+            extra={"session_id": session_id},
+        )
     _logger.info(
         "Claude terminal tmux launch requested: session=%s command=%s args_count=%d "
         "env_keys=%s cwd=%s scrollback=%d",
@@ -10941,6 +11324,14 @@ async def _auto_create_claude_terminal(
         with contextlib.suppress(Exception):
             await asyncio.to_thread(ClaudeDebugLogFollower(bridge_dir).close, session_id)
         raise
+    # Recorded before the barrier await, so a cancelled launch keeps its record.
+    remember_given_instructions(session_id, given_project_instructions)
+    # Older in-flight publications to this bridge are skipped, so none can land after the launch.
+    await to_thread_joined(
+        advance_publication_barrier,
+        bridge_dir,
+        publication=claim_instructions_publication(),
+    )
     timings.mark("tmux_launch")
     if reset_pick_after_launch:
         await _clear_session_model_override(session_id, server_client)
@@ -11533,6 +11924,10 @@ class NativeLaunchContext:
     resolve_launch_config: Callable[[], Awaitable[ClaudeNativeUcodeConfig | None]] | None = None
     record_launch_config: Callable[[str, ClaudeNativeUcodeConfig | None], None] | None = None
     rebind_bridge: Callable[[str, str], Awaitable[None]] | None = None
+    # The window the server resolved for an ensure, when it sent one.
+    auto_compact_window: int | None = None
+    # Set when the server says Factory's window is off, so no stored label applies.
+    auto_compact_disabled: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -11682,6 +12077,8 @@ async def _launch_codex(ctx: NativeLaunchContext) -> SessionResourceView:
             server_client=ctx.server_client,
             session_init=ctx.session_init,
             ensure_comment_relay=ctx.ensure_comment_relay,
+            auto_compact_window=ctx.auto_compact_window,
+            auto_compact_disabled=ctx.auto_compact_disabled,
         )
 
     try:
@@ -11722,12 +12119,15 @@ async def _launch_claude(ctx: NativeLaunchContext) -> SessionResourceView:
         ctx.resource_registry,
         ctx.publish_event,
         server_client=ctx.server_client,
+        ensure_comment_relay=ctx.ensure_comment_relay,
         event_dispatcher=ctx.event_dispatcher,
         bundle_dir=ctx.bundle_dir,
         agent_name=ctx.agent_name,
         agent_spec=ctx.agent_spec,
         skills_filter=ctx.skills_filter,
         session_init=ctx.session_init,
+        auto_compact_window=ctx.auto_compact_window,
+        auto_compact_disabled=ctx.auto_compact_disabled,
         auth_token_factory=ctx.auth_token_factory,
         resolve_launch_config=ctx.resolve_launch_config,
         record_launch_config=ctx.record_launch_config,

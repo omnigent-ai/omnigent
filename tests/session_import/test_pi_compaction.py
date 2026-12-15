@@ -85,8 +85,10 @@ def test_pi_compaction_lookup_does_not_rescan_prefix(
                 id_reads += 1
             return super().__getitem__(key)
 
-    def counted_branch(records: list[dict[str, object]]) -> list[dict[str, object]]:
-        return [CountedRecord(record) for record in active_branch(records)]
+    def counted_branch(
+        records: list[dict[str, object]], read: local_import.TranscriptRead, **kwargs: bool
+    ) -> list[dict[str, object]]:
+        return [CountedRecord(record) for record in active_branch(records, read, **kwargs)]
 
     # Count boundary probes after real parsing and branch selection, without timing.
     monkeypatch.setattr(local_import, "_pi_active_branch", counted_branch)

@@ -75,11 +75,18 @@ class _ServerFeatures:
 
 
 _server_features: WeakKeyDictionary[httpx.AsyncClient, _ServerFeatures] = WeakKeyDictionary()
+# Bumped on reconnect, so a read begun before it does not refill the feature cache.
+_info_epochs: WeakKeyDictionary[httpx.AsyncClient, int] = WeakKeyDictionary()
 
 
 def invalidate_server_features(server_client: httpx.AsyncClient | None) -> None:
     """Refresh lazily after reconnect, retaining the last success if the probe fails."""
-    if server_client is not None and (cached := _server_features.get(server_client)):
+    if server_client is None:
+        return
+    # A read already in flight may predate the reconnect; the next ask sends its own.
+    _server_info_reads.pop(server_client, None)
+    _info_epochs[server_client] = _info_epochs.get(server_client, 0) + 1
+    if cached := _server_features.get(server_client):
         cached.stale = True
         cached.failed_at = None
 
@@ -152,15 +159,13 @@ async def server_features_all_on(
             on and recheck_on_after_s is not None and now - cached.fetched_at >= recheck_on_after_s
         ):
             return on
+    epoch = _info_epochs.get(server_client, 0)
     try:
-        # Capability discovery must not inherit a streaming client's unlimited read timeout.
-        response = await server_client.get("/v1/info", timeout=5.0)
-        if response.status_code != 200:
-            return _read_failed(
-                server_client, cached, features, keep=keep, space=retry_failed_after_s
-            )
-        info = response.json()
+        response = await read_server_info_response(server_client)
+        info = response.json() if response.status_code == 200 else None
     except (httpx.HTTPError, ValueError):
+        return _read_failed(server_client, cached, features, keep=keep, space=retry_failed_after_s)
+    if response.status_code != 200:
         return _read_failed(server_client, cached, features, keep=keep, space=retry_failed_after_s)
     answered = info.get("features") if isinstance(info, dict) else None
     flags = (
@@ -168,8 +173,61 @@ async def server_features_all_on(
         if isinstance(answered, dict)
         else {}
     )
-    _server_features[server_client] = _ServerFeatures(flags)
+    if _info_epochs.get(server_client, 0) == epoch:
+        _server_features[server_client] = _ServerFeatures(flags)
     return all(flags.get(feature) is True for feature in features)
+
+
+# Reads of ``/v1/info`` in flight per client and timeout, so callers that ask at once with
+# the same timeout share one request and each keeps its own timeout behavior.
+_server_info_reads: WeakKeyDictionary[
+    httpx.AsyncClient, dict[float, asyncio.Future[httpx.Response]]
+] = WeakKeyDictionary()
+
+
+class _ReadAbandoned(Exception):
+    """The caller running a shared ``/v1/info`` read was cancelled; waiters read again."""
+
+
+async def read_server_info_response(
+    server_client: httpx.AsyncClient, *, timeout: float = 5.0
+) -> httpx.Response:
+    """
+    Read ``/v1/info``, sharing the request with any read in flight with the same timeout.
+
+    The first caller runs the request itself, so an unshared read schedules exactly as a
+    direct ``get`` does; later callers wait on its outcome.
+
+    :returns: The response, whatever its status.
+    :raises httpx.HTTPError: When the request fails.
+    """
+    while True:
+        slots = _server_info_reads.setdefault(server_client, {})
+        shared = slots.get(timeout)
+        if shared is None:
+            break
+        try:
+            # Shielded: a waiter's cancellation must not cancel the read the others share.
+            return await asyncio.shield(shared)
+        except _ReadAbandoned:
+            continue
+    outcome: asyncio.Future[httpx.Response] = asyncio.get_running_loop().create_future()
+    slots[timeout] = outcome
+    try:
+        # Capability discovery must not inherit a streaming client's unlimited read timeout.
+        response = await server_client.get("/v1/info", timeout=timeout)
+    except BaseException as exc:
+        outcome.set_exception(_ReadAbandoned() if isinstance(exc, asyncio.CancelledError) else exc)
+        raise
+    else:
+        outcome.set_result(response)
+        return response
+    finally:
+        # A reconnect may have replaced this slot; only remove our own.
+        if slots.get(timeout) is outcome:
+            del slots[timeout]
+        if not outcome.cancelled():
+            outcome.exception()
 
 
 def _read_failed(
@@ -202,6 +260,22 @@ _SESSION_TRIGGERS_RECHECK_S = 60.0
 # When each client last read /v1/info for this answer. Kept apart from the shared
 # cache's time, which partial feature stamps on messages also renew.
 _session_triggers_read_at: WeakKeyDictionary[httpx.AsyncClient, float] = WeakKeyDictionary()
+
+
+async def server_orchestrator_skills_enabled(
+    server_client: httpx.AsyncClient | None,
+) -> tuple[bool, bool]:
+    """
+    Whether the server enables workflows and event triggers, read together.
+
+    :returns: ``(workflows_enabled, session_triggers_enabled)``. A cold read asks the
+        server once instead of once per answer.
+    """
+    workflows, triggers = await asyncio.gather(
+        server_workflows_enabled(server_client),
+        server_session_triggers_enabled(server_client),
+    )
+    return workflows, triggers
 
 
 async def server_session_triggers_enabled(server_client: httpx.AsyncClient | None) -> bool:

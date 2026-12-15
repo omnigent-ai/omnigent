@@ -210,6 +210,46 @@ def test_typing_after_a_click_in_a_side_chat_goes_to_its_composer(
     expect(main_composer).to_have_value("")
 
 
+def test_side_chat_agent_sends_a_summary_to_the_main_chat(
+    page: Page,
+    seeded_session: tuple[str, str],
+    side_chat_forks: list[str],
+    mock_llm_server_url: str,
+) -> None:
+    """ "Send to main chat" asks the side chat's agent, which messages the main session."""
+    base_url, session_id = seeded_session
+    question = f"summary-side-{session_id}: answer in the side chat"
+    reply = "Option B keeps the migration reversible."
+    summary = f"summary-main-{session_id}: the side chat settled on option B"
+    done = "Sent the summary to the main chat."
+    call = {"session_id": session_id, "message": summary}
+    tool_call = {"call_id": "send", "name": "sys_session_message", "arguments": json.dumps(call)}
+    # The fork carries the first question, so one queue scripts all of the side chat's turns.
+    configure_mock_llm(
+        mock_llm_server_url,
+        [{"text": reply}, {"tool_calls": [tool_call]}, {"text": done}],
+        match=question,
+    )
+    configure_mock_llm(
+        mock_llm_server_url, [{"text": "Noted, continuing with option B."}], match=summary
+    )
+    page.goto(f"{base_url}/c/{session_id}")
+    expect(page.get_by_placeholder("Send a message…")).to_be_visible()
+    _start_side_chat(page, "panel", question)
+    pane = page.locator("[data-side-chat-pane]")
+    expect(pane.locator(_ASSISTANT).get_by_text(reply)).to_be_visible(timeout=30_000)
+    expect(pane.get_by_test_id("working-indicator")).to_have_count(0, timeout=30_000)
+
+    pane.get_by_test_id("side-chat-send-to-main").click()
+
+    # The request is an ordinary side-chat message, and the side chat's agent acts on it.
+    expect(pane.get_by_text(f"(session {session_id}) with sys_session_message.")).to_be_visible()
+    expect(pane.locator(_ASSISTANT).get_by_text(done)).to_be_visible(timeout=60_000)
+    main_items = json.dumps(_items(base_url, session_id))
+    assert summary in main_items
+    assert question not in main_items
+
+
 @pytest.mark.parametrize("entrypoint", ["slash", "panel"])
 def test_side_chat_sends_with_stale_branch_metadata(
     page: Page,

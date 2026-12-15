@@ -755,6 +755,7 @@ def test_agent_store_resolves_session_id_across_dbs(
         agent_bundle_location="112c4ebea353b873df12de9d02f539ab/bundle",
         agent_description=None,
         title="split session",
+        inference_snapshot={"runtime_config": {}},
     )
     # Agent row lands in the Omnigent DB; the binding on the AP DB's
     # conversations.agent_id column.
@@ -768,6 +769,10 @@ def test_agent_store_resolves_session_id_across_dbs(
     agent = agent_store.get("112c4ebea353b873df12de9d02f539ab")
     assert agent is not None
     assert agent.session_id == created.conversation.id
+
+    parent, bound_agent = store.get_parent_launch_context(created.conversation)
+    assert parent.inference_snapshot == {"runtime_config": {}}
+    assert bound_agent == agent
 
     updated = agent_store.update(
         "112c4ebea353b873df12de9d02f539ab", "112c4ebea353b873df12de9d02f539ab/bundle2"

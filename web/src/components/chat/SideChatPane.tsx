@@ -3,6 +3,7 @@ import { ChatPullRequestReferenceScope } from "@/shell/pullRequestReferences/Cha
 import { SelectionPopup } from "./SelectionPopup";
 import { EditSentMessageContext, useEditSentMessage } from "./editSentMessage";
 import { SideChatSettings } from "./SideChatSettings";
+import { SideChatSendToMain } from "./SideChatSendToMain";
 import {
   useCallback,
   useEffect,
@@ -95,6 +96,7 @@ import { type ComposerSendOptions, shouldQueueSend } from "@/lib/messageQueue";
 import { attachmentAccept, clipboardFiles, validateAttachments } from "@/lib/attachments";
 import { insertPastedText } from "@/lib/composerText";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { isFeatureEnabled } from "@/lib/capabilities";
 import { useConversationEntryState } from "@/hooks/useConversationEntryState";
 import { useAutoGrowTextarea } from "@/hooks/useAutoGrowTextarea";
 import { useDictationInsert } from "@/hooks/useDictationInsert";
@@ -121,6 +123,8 @@ import { isNativeTerminalSession } from "@/lib/nativeCodingAgents";
 import { isPermissionModeCycleKey } from "@/lib/permissionModeCycle";
 import {
   isSideChatCommand,
+  sideChatHasAnswer,
+  sideChatSendToMainPrompt,
   sideChatSettingsMutationKey,
   usesNativeSideChatFork,
 } from "@/lib/sideChat";
@@ -556,6 +560,12 @@ export function SideChatPane({
   ]);
 
   const lastAssistantIndex = liveCandidateAssistantIndex(bubbles);
+  const sourceChatId = session?.sideChatParentId ?? parentIdFromLabels(session?.labels);
+  // The side chat's agent delivers the summary with `sys_session_message`, which the server
+  // gates on this flag. The runner and admin switches that can also block it are not visible here.
+  const serverInfo = useServerInfo();
+  const queryClient = useQueryClient();
+  const sessionOrchestrationEnabled = isFeatureEnabled(serverInfo, "session_orchestration");
   const showsWorking =
     (!readOnly || fullSession) &&
     (starting || computeIsTurnActive(sessionStatus, state.status === "streaming"));
@@ -754,6 +764,29 @@ export function SideChatPane({
             fullSession={fullSession}
           />
         )}
+        {!fullSession &&
+          !pending &&
+          !readOnly &&
+          !starting &&
+          !showsWorking &&
+          sourceChatId !== null &&
+          boundAgentId !== null &&
+          sessionOrchestrationEnabled &&
+          sideChatHasAnswer(bubbles) && (
+            <SideChatSendToMain
+              onClick={() => {
+                followSentMessage();
+                void useChatStore
+                  .getState()
+                  .send(sideChatSendToMainPrompt(sourceChatId), boundAgentId, undefined, {
+                    pinnedConversationId: childId,
+                  })
+                  .finally(
+                    () => void queryClient.invalidateQueries({ queryKey: ["session", childId] }),
+                  );
+              }}
+            />
+          )}
         {(!fullSession || !readOnly) && (
           <div className={cn("shrink-0 px-3 pt-3", evenComposerPadding ? "pb-3" : "pb-5")}>
             {readOnly ? (

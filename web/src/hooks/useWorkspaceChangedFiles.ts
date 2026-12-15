@@ -1034,8 +1034,8 @@ export interface ChatFileResolution {
  * (``src/app.tsx``), absolute (``/home/u/ws/foo.md``), or home-relative
  * (``~/ws/foo.md``). This maps each onto what the filesystem API speaks:
  *
- *  - plain relative → returned unchanged (the caller's path-shape heuristic
- *    still gates it).
+ *  - plain relative → returned unchanged apart from any leading ``./`` (the
+ *    caller's path-shape heuristic still gates it).
  *  - ``~``-prefixed → expanded with ``home``, then resolved like an absolute.
  *  - absolute under ``root`` → stripped to workspace-relative, matching the
  *    changed-files list and relative filesystem routes.
@@ -1082,9 +1082,11 @@ export function resolveChatFilePath(
     p = home.replace(/\/+$/, "") + p.slice(1);
   }
   if (!p.startsWith("/")) {
+    // A leading "./" names the working folder itself, so it cannot traverse.
+    const rel = p.replace(/^(\.\/)+/, "");
     // A leftover "~" means home-relative with no home to expand → unresolvable.
-    if (p.startsWith("~")) return null;
-    return hasUnsafeSegments(p) ? null : { path: p, trusted: false };
+    if (rel.startsWith("~")) return null;
+    return hasUnsafeSegments(rel) ? null : { path: rel, trusted: false };
   }
   // Absolute: with the root unknown, inside and outside the workspace are
   // indistinguishable — resolve nothing rather than guess (re-resolved once

@@ -116,10 +116,15 @@ def agent_caller(
 
     identity_id = source.labels.get(PROJECT_IDENTITY_LABEL_KEY)
     if identity_id and require_current_role:
-        identity = factory.identities.get_identity(project.id, identity_id)
+        # The role is bound in the session's own project, which an edit of another board
+        # isn't; that board's grants still come from *project* below.
+        home = project
+        if source.project_id is not None and source.project_id != project.id:
+            home = factory.project(source.project_id, refresh_gate=False)
+        identity = factory.identities.get_identity(home.id, identity_id) if home else None
         live = (
-            factory.live_identity_session(project, identity, read_only=True, conversation=source)
-            if identity
+            factory.live_identity_session(home, identity, read_only=True, conversation=source)
+            if home is not None and identity
             else None
         )
         if live is None or live.id != source.id:

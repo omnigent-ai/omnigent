@@ -3879,3 +3879,66 @@ describe("side-chat composer engine", () => {
     expect(codeMirrorComposerLoad().status).toBe("idle");
   });
 });
+
+describe("Send to main chat", () => {
+  const answer = itemsToBlocks([
+    {
+      id: "answer",
+      response_id: "turn_answer",
+      type: "message",
+      role: "assistant",
+      status: "completed",
+      content: [{ type: "output_text", text: "Option B keeps the migration reversible." }],
+    },
+  ]);
+
+  function renderSideChat({ orchestration = true, answered = true, idle = true } = {}) {
+    mockSession.labels = { "omnigent.side_chat": "1" };
+    mockSession.snapshot = { sideChatParentId: "conv_main" };
+    conversationRegistry.acquire(childId).setState({
+      sessionStatus: idle ? "idle" : "running",
+      blocks: answered ? answer : [],
+    });
+    return renderPane(
+      <CapabilitiesProvider
+        info={{ ...FALLBACK_SERVER_INFO, features: { session_orchestration: orchestration } }}
+      >
+        <SideChatPane childId={childId} />
+      </CapabilitiesProvider>,
+    );
+  }
+
+  it("asks the side chat's agent to send a summary to the main session through the composer path", () => {
+    renderSideChat();
+    fireEvent.click(screen.getByTestId("side-chat-send-to-main"));
+    expect(send).toHaveBeenCalledExactlyOnceWith(
+      "Please write a short summary of this side chat and send it to the main chat " +
+        "(session conv_main) with sys_session_message.",
+      "agent_side",
+      undefined,
+      { pinnedConversationId: childId },
+    );
+  });
+
+  it.each([
+    ["session orchestration is off", { orchestration: false }],
+    ["the side chat has no answer yet", { answered: false }],
+    ["the side chat is mid-turn", { idle: false }],
+  ])("is hidden when %s", (_name, options) => {
+    renderSideChat(options);
+    expect(screen.queryByTestId("side-chat-send-to-main")).toBeNull();
+  });
+
+  it("is not offered on a full-session tab", () => {
+    renderSideChat();
+    cleanup();
+    renderPane(
+      <CapabilitiesProvider
+        info={{ ...FALLBACK_SERVER_INFO, features: { session_orchestration: true } }}
+      >
+        <SideChatPane childId={childId} fullSession />
+      </CapabilitiesProvider>,
+    );
+    expect(screen.queryByTestId("side-chat-send-to-main")).toBeNull();
+  });
+});

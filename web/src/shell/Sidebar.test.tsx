@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 
 vi.mock("@/hooks/useScopeCache", () => import("@/test/mockScopeCache"));
 import { SidebarDataProvider } from "@/hooks/useSidebarData";
 import { chooseSidebarOwners, conversationPage } from "@/test/sidebarMockHelpers";
+import { renderSidebar as renderSidebarAt } from "@/test/sidebarTestHelpers";
 import * as automationInboxHook from "@/hooks/useAutomationInbox";
 import * as proactiveInboxHook from "@/hooks/useProactiveInbox";
 import { rememberForkSource, takeListedForkSources } from "@/lib/forkSources";
@@ -19,8 +20,14 @@ import {
   markRecentlyCreated,
   PINNED_LABEL_KEY,
 } from "@/lib/sessionListCache";
+import {
+  beginSessionCreation,
+  noteSessionCreatedHere,
+  resetSessionCreations,
+} from "@/lib/sessionCreations";
 import { MUTED_LABEL_KEY } from "@/lib/sessionMute";
 import * as sessionsApi from "@/lib/sessionsApi";
+import { readSidebarOwnerFilter, writeSidebarOwnerFilter } from "@/lib/sessionFilterPreferences";
 import { sidebarConfig, type SidebarConfig } from "@/lib/sidebarConfig";
 import { CREATED_BY_SESSION_LABEL_KEY } from "./CreatedBySession";
 // Integration tests for the Sidebar's session list. The search box no
@@ -47,7 +54,7 @@ import { FileViewerContext } from "./FileViewerContext";
 import { GridSessionsProvider } from "@/grid/GridSessionsContext";
 import * as readStateHooks from "@/hooks/useUnseenConversations";
 import { getOmnigentServerIdentity } from "@/lib/host";
-import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
+import { MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { ARIA_MOD_KEY, MOD_KEY, SHIFT_KEY } from "@/components/KeyboardShortcut";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import type { Conversation } from "@/hooks/useConversations";
@@ -377,7 +384,6 @@ function OnScreenSession({
   return <FileViewerContext.Provider value={value}>{children}</FileViewerContext.Provider>;
 }
 
-// Owner and Archived live in the sidebar's filter menu; the default owner is Me.
 function selectSessionFilter(value: "all" | "mine" | "shared" | "archived") {
   fireEvent.pointerDown(screen.getByTestId("session-filter"), {
     button: 0,
@@ -646,10 +652,19 @@ describe("Sidebar session list", () => {
     const lead = conv("lead_session", "claude-native-ui", {
       project_id: projectId,
       labels: { "omnigent.project_identity_id": "00000000000000000000000000000001" },
+      family: { id: "team", representative_id: "lead_session", pinned: false },
     });
-    const ordinary = conv("ordinary_session", "codex-native-ui", { project_id: projectId });
+    const ordinary = conv("ordinary_session", "codex-native-ui", {
+      project_id: projectId,
+      family: { id: "ordinary", representative_id: "ordinary_session", pinned: false },
+    });
+    const child = (parent: Conversation) =>
+      conv(parent.id + "_child", "codex-native-ui", {
+        project_id: projectId,
+        family: parent.family,
+      });
     const personal = conv("personal_session", "codex-native-ui", { labels: roleLabels });
-    mockConversations([role, lead, ordinary, personal]);
+    mockConversations([role, lead, child(lead), ordinary, child(ordinary), personal]);
     let roleName = "Reviewer";
     let projectEnabled = true;
     let unavailable = false;
@@ -689,7 +704,18 @@ describe("Sidebar session list", () => {
     const row = (title: string) => screen.getByText(title).closest("li")!;
     const rowAvatar = () => within(row("Review work")).getByTestId("factory-avatar");
     await waitFor(() => expect(rowAvatar()).toHaveTextContent("R"));
-    expect(within(row(lead.id)).getByTestId("factory-avatar")).toHaveTextContent("L");
+    // The old reviewer session stays visible. Only the current Lead's family belongs in Team.
+    await waitFor(() => expect(screen.queryByText(lead.id)).toBeNull());
+    expect(screen.queryByText(child(lead).id)).toBeNull();
+    expect(screen.getByText(child(ordinary).id)).toBeVisible();
+    const newRole = conv("new_review_session", "codex-native-ui", {
+      project_id: projectId,
+      labels: roleLabels,
+    });
+    mockConversations([role, lead, ordinary, personal, newRole]);
+    sidebar.refresh();
+    expect(screen.queryByText(newRole.id)).toBeNull();
+    expect(rowAvatar()).toHaveTextContent("R");
     for (const session of [ordinary, personal]) {
       expect(within(row(session.id)).queryByTestId("factory-avatar")).not.toBeInTheDocument();
     }
@@ -872,6 +898,66 @@ describe("Sidebar session list", () => {
     await act(async () => {});
     expect(screen.queryAllByTestId("factory-avatar")).toHaveLength(0);
     expect(requests).toHaveLength(0);
+  });
+
+  it("checks missing heads once per known Factory project and remembers a refused roster", async () => {
+    const child = (projectId: string, id: string) =>
+      conv(id, "worker", {
+        project_id: projectId,
+        family: { id: projectId, representative_id: projectId + "-head", pinned: false },
+      });
+    const reads: string[] = [];
+    const original = identity.authenticatedFetch;
+    const fetch = vi
+      .spyOn(identity, "authenticatedFetch")
+      .mockImplementation(async (path, init) => {
+        if (path === "/v1/projects/order") return original(path, init);
+        reads.push(String(path));
+        if (String(path).includes("/refused/")) return new Response(null, { status: 403 });
+        return Response.json({
+          data: [{ id: "orchestrator", is_lead: true, active_session_id: "team-head" }],
+          next_cursor: null,
+        });
+      });
+    onTestFinished(() => fetch.mockRestore());
+    const rows = [
+      conv("grandchild", "worker", { project_id: "team", parent_session_id: "middle" }),
+      conv("middle", "worker", { project_id: "team", parent_session_id: "team-head" }),
+      child("team", "first"),
+      child("team", "second"),
+      child("refused", "visible"),
+      child("ordinary", "ordinary-child"),
+      child("complete", "complete-child"),
+      conv("complete-head", "agent", { project_id: "complete" }),
+    ];
+    const info = { ...FALLBACK_SERVER_INFO, factory_available: true };
+    mockConversations(rows);
+    const sidebar = renderSidebar(true, "/", undefined, info);
+    act(() => {
+      for (const id of ["team", "refused", "complete"]) {
+        sidebar.queryClient.setQueryData(factoryKeys.settings(id), { enabled: true });
+      }
+    });
+    await waitFor(() => expect(screen.queryByText("first")).toBeNull());
+    expect(screen.queryByText("second")).toBeNull();
+    expect(screen.queryByText("grandchild")).toBeNull();
+    expect(screen.getByText("ordinary-child")).toBeVisible();
+    expect(screen.getByText("visible")).toBeVisible();
+    await waitFor(() =>
+      expect(sidebar.queryClient.getQueryState(factoryKeys.identities("refused"))?.status).toBe(
+        "error",
+      ),
+    );
+    sidebar.unmount();
+    mockConversations([child("refused", "later")]);
+    const remounted = renderSidebar(true, "/", undefined, info);
+    remounted.queryClient.setQueryData(factoryKeys.settings("refused"), { enabled: true });
+    remounted.refresh();
+    expect(screen.getByText("later")).toBeVisible();
+    expect(reads.sort()).toEqual([
+      "/v1/projects/refused/identities?limit=100",
+      "/v1/projects/team/identities?limit=100",
+    ]);
   });
 
   it("does not mark sessions shared with the viewer, in the list or under Pinned", () => {
@@ -1271,7 +1357,7 @@ describe("Sidebar session list", () => {
   });
 
   it.each([false, true])(
-    "offers Owner checkboxes and defaults to Me (local frontend: %s)",
+    "offers three Owner choices and defaults to Mine (local frontend: %s)",
     (local) => {
       isServerLocalMock.mockReturnValue(local);
       mockConversations([
@@ -1283,10 +1369,9 @@ describe("Sidebar session list", () => {
       fireEvent.keyDown(screen.getByTestId("session-display-menu"), { key: "ArrowRight" });
       expect(screen.getByTestId("session-owner-mine")).toHaveAttribute("aria-checked", "true");
       expect(screen.getByTestId("session-owner-shared")).toHaveAttribute("aria-checked", "false");
-      // A local frontend can proxy a sharing backend; its normal menu must reach both owners.
-      fireEvent.click(screen.getByTestId("session-owner-shared"));
-      fireEvent.keyDown(document.activeElement!, { key: "Escape" });
-      fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+      const owners = screen.getAllByRole("menuitemradio").map((item) => item.textContent);
+      expect(owners).toEqual(["All", "Mine", "Others"]);
+      chooseSidebarOwners("all");
       expect(screen.getByText("conv_mine")).toBeInTheDocument();
       expect(screen.getByText("conv_shared")).toBeInTheDocument();
     },
@@ -1300,7 +1385,6 @@ describe("Sidebar session list", () => {
     ]);
     renderSidebar();
 
-    // Archiving from the default Me view preserves the owner scope after remount.
     fireEvent.pointerDown(screen.getByTestId("session-filter"), { button: 0, ctrlKey: false });
     fireEvent.click(screen.getByTestId("session-filter-archived"));
     cleanup();
@@ -1363,7 +1447,7 @@ describe("Sidebar session list", () => {
   });
 
   it("leaves Shared when runtime policy makes it unavailable", () => {
-    localStorage.setItem("omnigent:session-filter", "shared");
+    writeSidebarOwnerFilter("shared");
     mockConversations([
       conv("conv_mine", "Claude Code"),
       conv("conv_shared", "Claude Code", { owner: "other@example.com" }),
@@ -1389,7 +1473,7 @@ describe("Sidebar session list", () => {
 
     expect(screen.getByText("conv_mine")).toBeInTheDocument();
     expect(screen.queryByText("conv_shared")).toBeNull();
-    expect(localStorage.getItem("omnigent:session-filter")).toBe("mine");
+    expect(readSidebarOwnerFilter(true)).toBe("shared");
     fireEvent.pointerDown(screen.getByTestId("session-filter"), {
       button: 0,
       ctrlKey: false,
@@ -1402,7 +1486,7 @@ describe("Sidebar session list", () => {
 
   it("drops a persisted Shared filter on a single-user server", () => {
     // A backend without sharing drops a saved Others-only scope.
-    localStorage.setItem("omnigent:session-filter", "shared");
+    writeSidebarOwnerFilter("shared");
     isServerLocalMock.mockReturnValue(true);
     mockConversations([conv("conv_mine", "Claude Code")]);
     renderSidebar(true, "/", undefined, undefined, [], undefined, {
@@ -1471,7 +1555,7 @@ describe("Sidebar session list", () => {
       sharedArchived: false,
     });
 
-    for (const owner of ["all", "shared", "none", "mine"] as const) {
+    for (const owner of ["all", "shared", "mine"] as const) {
       fireEvent.pointerDown(screen.getByTestId("session-filter"), {
         button: 0,
         ctrlKey: false,
@@ -1489,13 +1573,9 @@ describe("Sidebar session list", () => {
         if ((archiveOption.getAttribute("aria-checked") === "true") !== archived)
           fireEvent.click(archiveOption);
         fireEvent.keyDown(screen.getByTestId("session-display-menu"), { key: "ArrowRight" });
-        expect(screen.getByTestId("session-owner-mine")).toHaveAttribute(
+        expect(screen.getByTestId(`session-owner-${owner}`)).toHaveAttribute(
           "aria-checked",
-          String(mine),
-        );
-        expect(screen.getByTestId("session-owner-shared")).toHaveAttribute(
-          "aria-checked",
-          String(shared),
+          "true",
         );
         fireEvent.keyDown(document.activeElement!, { key: "Escape" });
         fireEvent.keyDown(document.activeElement!, { key: "Escape" });
@@ -3482,11 +3562,7 @@ describe("Sidebar load-more vs collapsed Sessions", () => {
   });
 
   it("auto-fetches the next page when the sentinel scrolls into view (infinite scroll)", () => {
-    // Start on the "all" tab so the background all-sessions paginator doesn't
-    // fire on mount (it only runs on "mine"/"shared" tabs). The default tab is
-    // "mine" (DEFAULT_SESSION_FILTER), so force "all" via localStorage before
-    // rendering. This isolates the test to sentinel-triggered pagination only.
-    localStorage.setItem("omnigent:session-filter", "all");
+    writeSidebarOwnerFilter("all");
 
     // Capture the IntersectionObserver callback so the test can simulate the
     // sentinel entering the scroll viewport.
@@ -5304,22 +5380,11 @@ describe("Sidebar docked resize gutter", () => {
 });
 
 describe("Sidebar resize edge", () => {
-  it("draws a bar on its edge, and with floating panes only a cursor band across the gap from 48rem", () => {
+  it("draws a bar on its edge", () => {
     mockConversations(THREE_TYPE_CONVERSATIONS);
-    const view = renderSidebar(true);
-    const edge = () => screen.getByRole("separator", { name: "Resize sidebar" });
-    expect(edge()).toHaveClass("w-1", "hover:bg-primary/30");
-    view.unmount();
-
-    const floating = { ...FALLBACK_SERVER_INFO.features, floating_panes: true };
-    renderSidebar(true, "/", undefined, { ...FALLBACK_SERVER_INFO, features: floating });
-    // Below 48rem the panes don't float, so the edge keeps its bar there.
-    expect(edge()).toHaveClass("cursor-col-resize", "w-1", "hover:bg-primary/30");
-    expect(edge()).toHaveClass(
-      "min-[48rem]:w-[calc(var(--pane-gap)+5px)]",
-      "min-[48rem]:hover:bg-transparent",
-    );
-    expect(edge()).not.toHaveClass("w-[calc(var(--pane-gap)+5px)]");
+    renderSidebar(true);
+    const edge = screen.getByRole("separator", { name: "Resize sidebar" });
+    expect(edge).toHaveClass("cursor-col-resize", "w-1", "hover:bg-primary/30");
   });
 });
 
@@ -6946,6 +7011,73 @@ describe("sidebar_grouping_ui release flag", () => {
     // One bulk bar, under the Projects header, counting all three.
     expect(screen.getAllByRole("button", { name: "Exit selection mode" })).toHaveLength(1);
     expect(within(projects).getByText("3 selected")).toBeInTheDocument();
+  });
+
+  function renderNewSessionSidebar() {
+    onTestFinished(resetSessionCreations);
+    let navigate!: ReturnType<typeof useNavigate>;
+    function Navigation() {
+      navigate = useNavigate();
+      return null;
+    }
+    const view = renderSidebarAt({
+      route: "/c/conv_shared",
+      features: { sidebar_grouping_ui: true, sidebar_owner_filter_all_default: true },
+      children: <Navigation />,
+    });
+    return { navigate, refresh: () => view.setOpen(true) };
+  }
+
+  it.each(["all", "shared", "archived"])(
+    "shows Mine temporarily after New session from %s",
+    (start) => {
+      if (start === "shared") writeSidebarOwnerFilter("shared");
+      const archived = start === "archived";
+      if (archived) localStorage.setItem("omnigent:session-filter", "archived-auto");
+      const done = conv("conv_archived", "Claude Code", { archived: true });
+      const rows = [...SHARED_AND_OWNED, done];
+      mockConversations(rows);
+      const { navigate, refresh } = renderNewSessionSidebar();
+      const restoredRow = archived ? "conv_archived" : "conv_shared";
+      expect(screen.getByText(restoredRow)).toBeInTheDocument();
+      const button = start === "all" ? "sessions-new-session" : "new-chat-button";
+      fireEvent.click(screen.getByTestId(button));
+      expect(screen.queryByText(restoredRow)).toBeNull();
+      expect(readSidebarOwnerFilter(true)).toBe(start === "shared" ? "shared" : null);
+      const stored = localStorage.getItem("omnigent:session-filter");
+      expect(stored).toBe(archived ? "archived-auto" : null);
+      const attempt = beginSessionCreation();
+      const optimistic = start === "shared";
+      if (optimistic) {
+        act(() => {
+          useChatStore.setState({ conversationId: "temp:new" });
+          navigate("/c/temp:new");
+        });
+        expect(screen.queryByText(restoredRow)).toBeNull();
+      }
+      noteSessionCreatedHere("conv_new", "First message", attempt);
+      mockConversations([...rows, conv("conv_new", "Claude Code")]);
+      refresh();
+      act(() => navigate("/c/conv_new", { replace: optimistic }));
+      expect(screen.queryByText(restoredRow)).toBeNull();
+      expect(screen.getByText("conv_new")).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("link", { name: /conv_mine/ }));
+      expect(screen.getByText(restoredRow)).toBeInTheDocument();
+    },
+  );
+
+  it.each(["Back", "row click"])("restores Others on %s without sending", (action) => {
+    writeSidebarOwnerFilter("shared");
+    const earlier = beginSessionCreation();
+    mockConversations(SHARED_AND_OWNED);
+    const { navigate } = renderNewSessionSidebar();
+    fireEvent.click(screen.getByTestId("sessions-new-session"));
+    expect(screen.queryByText("conv_shared")).toBeNull();
+    noteSessionCreatedHere("conv_mine", "Earlier message", earlier);
+    if (action === "Back") act(() => navigate(-1));
+    else fireEvent.click(screen.getByRole("link", { name: /conv_mine/ }));
+    expect(screen.getByText("conv_shared")).toBeInTheDocument();
+    expect(screen.queryByText("conv_mine")).toBeNull();
   });
 
   it("lists other owners' sessions in a Shared section above Sessions", () => {

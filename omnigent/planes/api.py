@@ -172,11 +172,13 @@ class RoleSessionRequest(BaseModel):
     title: str
     fields: dict[str, Any] = Field(default_factory=dict)
     identity_source: str | None = None
+    stopped_session_id: str | None = None
     authority: RoleSessionAuthority | None = None
     client_surface: str | None = Field(
         default=None, pattern=r"^(web|desktop|ios|android|mobile|cli|unknown)$"
     )
     browser_agent_tools: str | None = Field(default=None, pattern=r"^(on|trusted)$")
+    caller_slice_keyed: bool = False
     started_by: str | None = None
     starter_authority: RoleSessionAuthority | None = None
 

@@ -175,8 +175,8 @@ def open_right_rail(page: Page) -> None:
     on the desktop viewport these tests run at, so the generous timeout covers
     the changed-files / terminals detection that gates the button.
 
-    With floating panes the header hides Collapse right panel while the rail is open, so the
-    rail's own Collapse right panel says it's open there.
+    With the tabs sidebar in a wide window the header hides Collapse right panel while the rail
+    is open, so the rail's own Collapse right panel says it's open there.
 
     :param page: Playwright page already navigated to a ``/c/{id}`` route.
     :returns: None. Leaves the Workspace rail open.

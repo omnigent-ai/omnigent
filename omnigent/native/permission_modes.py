@@ -2,6 +2,9 @@
 
 from collections.abc import Collection, Sequence
 
+# Any explicit agent choice, including yolo: false, suppresses automatic defaults.
+SPEC_PERMISSION_MODE_KEYS = ("permission_mode", "yolo", "exec_mode")
+
 # Keep these mappings aligned with the web permission constants in
 # claudePermissionMode.ts and nativeHarnessModes.ts.
 PERMISSION_LAUNCH_ARGS: dict[str, dict[str, list[str]]] = {

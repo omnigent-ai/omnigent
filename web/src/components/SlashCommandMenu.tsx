@@ -45,6 +45,21 @@ export const BUILTIN_SLASH_COMMANDS: Record<string, string> = {
   "/help": "Show available slash commands",
 };
 
+// Built-ins the composer answers in the browser (a readout, picker or dialog), so typing one
+// needn't wake an asleep sandbox. `false` marks those that reach the runner once given
+// arguments (`/model <name>`, `/effort <level>`, `/goal <text>`).
+const BROWSER_ONLY_SLASH_COMMANDS: Record<string, boolean> = {
+  "/help": true,
+  "/context": true,
+  "/mcp": true,
+  "/new": true,
+  "/rewind": true,
+  "/permissions": true,
+  "/goal": false,
+  "/model": false,
+  "/effort": false,
+};
+
 const DEFAULT_BUILTIN_NAMES = new Set(Object.keys(BUILTIN_SLASH_COMMANDS));
 const NO_SKILLS_WARNINGS: readonly string[] = [];
 // First token must read as a command name (`/cross-review`,
@@ -81,6 +96,28 @@ export function matchSlashCommandInvocation(
   }
   if (command === null) return null;
   return { command, args: trimmed.slice(command.length).trim() };
+}
+
+/**
+ * True when `text` invokes, or is still typing the name of, a browser-only built-in that
+ * `builtins` offers. `commands` holds every invocable name, so a multi-word skill that starts
+ * with a built-in's name still counts as the skill.
+ */
+export function slashCommandStaysInBrowser(
+  text: string,
+  commands: Iterable<string>,
+  builtins: Record<string, string>,
+): boolean {
+  const trimmed = text.trim();
+  // Sending lowercases the first word before matching a built-in, so `/Context` stays here too.
+  const lowered = trimmed.replace(/^\S+/, (name) => name.toLowerCase());
+  const offered = Object.keys(builtins).filter((name) => name in BROWSER_ONLY_SLASH_COMMANDS);
+  // A partly typed name ("/conte") may still become one; a later edit decides.
+  if (!/\s/.test(lowered) && offered.some((name) => name.startsWith(lowered))) return true;
+  const match =
+    matchSlashCommandInvocation(trimmed, commands) ?? matchSlashCommandInvocation(lowered, offered);
+  if (match === null || !offered.includes(match.command)) return false;
+  return BROWSER_ONLY_SLASH_COMMANDS[match.command] || match.args === "";
 }
 
 /**
@@ -203,6 +240,12 @@ export interface McpSignInError {
   message: string;
 }
 
+/** An enable or disable in flight, or one that failed, keyed by `liveName`. */
+export interface McpToggleTarget {
+  name: string;
+  enabled: boolean;
+}
+
 const MCP_CONNECTION_LABEL: Record<McpServerConnection, string> = {
   connected: "Connected",
   "sign-in-required": "Sign-in required",
@@ -216,6 +259,8 @@ const MCP_LIVE_LABEL = new Map<string, string>([
   ["needs-auth", "Needs sign-in"],
   ["pending", "Connecting…"],
   ["disabled", "Disabled"],
+  // Enabled, with a connection state the harness doesn't report.
+  ["enabled", "Enabled"],
   // The harness answered without this server: it is not loaded in the session.
   ["not-loaded", "Not loaded"],
 ]);
@@ -226,7 +271,9 @@ const MCP_LIVE_TONE = new Map<string, string>([
 ]);
 
 /** Live states a Reconnect can change, as in Claude Code's own `/mcp`. */
-const MCP_RECONNECTABLE = new Set(["failed", "needs-auth"]);
+const MCP_RECONNECTABLE = new Set(["failed", "needs-auth", "enabled"]);
+/** Live states the harness can switch with Enable and Disable. */
+const MCP_TOGGLEABLE = new Set(["enabled", "disabled"]);
 
 function mcpLiveLabel(live: McpLiveConnection): string {
   const label = MCP_LIVE_LABEL.get(live.status) ?? live.status;
@@ -277,6 +324,10 @@ interface SlashCommandMenuProps {
   mcpReconnectingName?: string | null;
   /** A reconnect that failed, keyed by `liveName`. */
   mcpReconnectError?: McpSignInError | null;
+  /** Enable or disable an `enabled` or `disabled` row in the session's harness. */
+  onMcpSetEnabled?: (liveName: string, enabled: boolean) => void;
+  mcpToggling?: McpToggleTarget | null;
+  mcpToggleError?: (McpToggleTarget & { message: string }) | null;
 }
 
 function McpConnectionIcon({
@@ -346,6 +397,41 @@ function McpReconnectAction({
   );
 }
 
+const MCP_DISABLE_LABELS = { idle: "Disable", pending: "Disabling…" };
+const MCP_ENABLE_LABELS = { idle: "Enable", pending: "Enabling…" };
+
+function McpToggleAction({
+  liveName,
+  name,
+  enabled,
+  toggling,
+  disabled,
+  onSetEnabled,
+}: {
+  liveName: string;
+  name: string;
+  /** The row's current state; the button offers the other one. */
+  enabled: boolean;
+  toggling: boolean;
+  disabled: boolean;
+  onSetEnabled: (liveName: string, enabled: boolean) => void;
+}) {
+  const labels = enabled ? MCP_DISABLE_LABELS : MCP_ENABLE_LABELS;
+  const label = toggling ? labels.pending : labels.idle;
+  return (
+    <button
+      type="button"
+      data-testid={`mcp-toggle-${name}`}
+      disabled={disabled}
+      className="flex shrink-0 items-center gap-1 rounded-md border border-border px-2 py-0.5 text-xs text-foreground hover:bg-muted disabled:opacity-60 dark:hover:bg-muted/50"
+      onClick={() => onSetEnabled(liveName, !enabled)}
+    >
+      {toggling && <LoaderCircleIcon aria-hidden="true" className="size-3 animate-spin" />}
+      {label}
+    </button>
+  );
+}
+
 function McpSignInAction({
   server,
   signingIn,
@@ -407,6 +493,9 @@ interface McpServerRowsProps {
   onReconnect?: (liveName: string) => void;
   reconnectingName?: string | null;
   reconnectError?: McpSignInError | null;
+  onSetEnabled?: (liveName: string, enabled: boolean) => void;
+  toggling?: McpToggleTarget | null;
+  toggleError?: (McpToggleTarget & { message: string }) | null;
 }
 
 function McpServerRows({
@@ -418,14 +507,19 @@ function McpServerRows({
   onReconnect,
   reconnectingName,
   reconnectError,
+  onSetEnabled,
+  toggling,
+  toggleError,
 }: McpServerRowsProps) {
+  // The harness takes one control command at a time.
+  const actionPending = Boolean(reconnectingName) || Boolean(toggling);
   // With live status unavailable no row carries the harness's name, so the
   // refusal shows for the panel rather than being lost.
-  const unmatchedReconnectError =
-    reconnectError && !servers?.some((server) => server.liveName === reconnectError.name)
-      ? reconnectError
-      : null;
-  if (!servers?.length && !status && !unmatchedReconnectError) {
+  const unmatched = <Failure extends { name: string }>(failure: Failure | null | undefined) =>
+    failure && !servers?.some((server) => server.liveName === failure.name) ? failure : null;
+  const unmatchedReconnectError = unmatched(reconnectError);
+  const unmatchedToggleError = unmatched(toggleError);
+  if (!servers?.length && !status && !unmatchedReconnectError && !unmatchedToggleError) {
     return (
       <div role="status" className="px-2 py-2 text-ui text-muted-foreground">
         No MCP servers enabled for this session.
@@ -442,6 +536,18 @@ function McpServerRows({
           // Once the row recovers, an old failure no longer describes it.
           liveTrouble && reconnectError && reconnectError.name === server.liveName
             ? reconnectError
+            : null;
+        const toggleable =
+          onSetEnabled !== undefined &&
+          server.liveName !== undefined &&
+          live !== undefined &&
+          MCP_TOGGLEABLE.has(live.status);
+        // A change that applied late leaves the row as asked, so its failure is stale.
+        const rowToggleError =
+          toggleError &&
+          toggleError.name === server.liveName &&
+          (live?.status === "enabled") !== toggleError.enabled
+            ? toggleError
             : null;
         return (
           <div
@@ -494,8 +600,18 @@ function McpServerRows({
                 <McpReconnectAction
                   server={server}
                   reconnecting={Boolean(reconnectingName) && reconnectingName === server.liveName}
-                  disabled={Boolean(reconnectingName)}
+                  disabled={actionPending}
                   onReconnect={onReconnect}
+                />
+              )}
+              {toggleable && (
+                <McpToggleAction
+                  liveName={server.liveName!}
+                  name={server.name}
+                  enabled={live!.status === "enabled"}
+                  toggling={toggling?.name === server.liveName}
+                  disabled={actionPending}
+                  onSetEnabled={onSetEnabled!}
                 />
               )}
             </div>
@@ -509,6 +625,11 @@ function McpServerRows({
                 Reconnect failed: {rowReconnectError.message}
               </div>
             )}
+            {rowToggleError && (
+              <div role="alert" className="mt-1 pl-5 text-xs leading-4 text-destructive">
+                {rowToggleError.enabled ? "Enable" : "Disable"} failed: {rowToggleError.message}
+              </div>
+            )}
           </div>
         );
       })}
@@ -519,6 +640,16 @@ function McpServerRows({
           className="break-words px-2 py-1 text-xs leading-4 text-destructive"
         >
           Reconnecting {unmatchedReconnectError.name} failed: {unmatchedReconnectError.message}
+        </div>
+      )}
+      {unmatchedToggleError && (
+        <div
+          role="alert"
+          data-testid="mcp-toggle-error"
+          className="break-words px-2 py-1 text-xs leading-4 text-destructive"
+        >
+          {unmatchedToggleError.enabled ? "Enabling" : "Disabling"} {unmatchedToggleError.name}{" "}
+          failed: {unmatchedToggleError.message}
         </div>
       )}
       {status && (
@@ -764,6 +895,9 @@ export function SlashCommandMenu({
   onMcpReconnect,
   mcpReconnectingName,
   mcpReconnectError,
+  onMcpSetEnabled,
+  mcpToggling,
+  mcpToggleError,
 }: SlashCommandMenuProps) {
   const matchedNames = rankedSlashCommandNames(commands, query, builtinNames, labels);
   const listRef = useRef<HTMLDivElement>(null);
@@ -792,6 +926,9 @@ export function SlashCommandMenu({
         onReconnect={onMcpReconnect}
         reconnectingName={mcpReconnectingName}
         reconnectError={mcpReconnectError}
+        onSetEnabled={onMcpSetEnabled}
+        toggling={mcpToggling}
+        toggleError={mcpToggleError}
       />
     );
   if (matchedNames.length === 0 && skillsStatus == null) return null;

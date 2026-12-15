@@ -36,10 +36,19 @@ from omnigent.mcp_selection import (
     MCP_SELECTION_PREFIX,
     selected_mcp_spec,
 )
-from omnigent.memory_availability import MEMORY_HEADER, MEMORY_SEARCH_HEADER
+from omnigent.memory_availability import (
+    MEMORY_HEADER,
+    MEMORY_OPT_OUT_HEADER,
+    MEMORY_PREFERENCE_HEADER,
+    MEMORY_SEARCH_HEADER,
+)
 from omnigent.native.native_coding_agents import native_coding_agent_for_agent_name
 from omnigent.policies.registry import LOCAL_SINGLE_USER_HEADER, POLICY_MODULES_HEADER
-from omnigent.runner.identity import OMNIGENT_INTERNAL_WS_ORIGIN, RUNNER_TUNNEL_TOKEN_HEADER
+from omnigent.runner.identity import (
+    AGENT_DOWNLOAD_TOOL_HEADER,
+    OMNIGENT_INTERNAL_WS_ORIGIN,
+    RUNNER_TUNNEL_TOKEN_HEADER,
+)
 from omnigent.runner.routing import RunnerRouter
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.runtime.policies.approval import _ELICITATION_MODE
@@ -67,7 +76,11 @@ from omnigent.server.bundles import (
 )
 from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.host_registry import HostRegistry
-from omnigent.server.permissions import check_session_access, session_owner_id
+from omnigent.server.permissions import (
+    check_session_access,
+    session_memory_owner_id,
+    session_owner_id,
+)
 from omnigent.server.routes._auth_helpers import (
     can_mutate_session_agent as _can_mutate_session_agent,
 )
@@ -116,10 +129,77 @@ from omnigent.server.schemas import (
 )
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
+from omnigent.stores.conversation_store import BoundedSessionOwner
 from omnigent.stores.permission_store import PermissionStore
 
 # User-Agent products of Omnigent clients that read bundles as written (see agent/contents).
 _SELF_NAMED_CLIENTS = ("omnigent-cli/", "omnigent-runner/", "omnigent-harness/")
+
+
+def _tool_download_reads_verbatim(
+    executing_id: str,
+    user_id: str | None,
+    session_id: str,
+    permission_store: PermissionStore,
+    conversation_store: ConversationStore,
+    target: Conversation,
+) -> bool:
+    """
+    Return whether a sys_agent_download may read the bundle verbatim.
+
+    The conversation named by the header must be reachable by the caller,
+    so the header cannot borrow another session's actor. The actor who started
+    that conversation's turn must be the caller or an owner of the requested
+    session. Turns without a recorded actor are the owner's own. An unknown
+    conversation is redacted.
+
+    :param executing_id: Conversation whose turn runs the download, from the header.
+    :param user_id: Authenticated caller.
+    :param session_id: Session whose bundle is requested.
+    :param permission_store: Permission store for access checks.
+    :param conversation_store: Conversation store for access checks.
+    :param target: The requested session's conversation.
+    :returns: ``True`` to serve the bundle unredacted.
+    """
+    if executing_id == session_id:
+        executing: Conversation | None = target
+    else:
+        try:
+            executing = conversation_store.get_conversation(executing_id) if executing_id else None
+        except Exception:
+            executing = None
+    if executing is None or not check_session_access(
+        user_id,
+        executing.id,
+        LEVEL_READ,
+        permission_store,
+        conversation_store,
+        conversation=executing,
+    ):
+        _logger.info(
+            "Redacting sys_agent_download of %s: its conversation %r is unknown or unreachable",
+            session_id,
+            executing_id,
+        )
+        return False
+    turn_actor = (executing.labels or {}).get(_TURN_ACTOR_LABEL)
+    if not isinstance(turn_actor, str) or not turn_actor or turn_actor == user_id:
+        return True
+    if check_session_access(
+        turn_actor,
+        session_id,
+        LEVEL_OWNER,
+        permission_store,
+        conversation_store,
+        conversation=target,
+    ):
+        return True
+    _logger.info(
+        "Redacting sys_agent_download of %s: the turn in %s was started by a non-owner",
+        session_id,
+        executing.id,
+    )
+    return False
 
 
 async def _factory_tools_on(
@@ -291,6 +371,18 @@ def register_agent_routes(
                         f"Session not found: {session_id!r}",
                         code=ErrorCode.NOT_FOUND,
                     )
+                # The runner authenticates as the session owner, so a collaborator's
+                # sys_agent_download must not get the owner's unredacted bundle.
+                executing_id = request.headers.get(AGENT_DOWNLOAD_TOOL_HEADER)
+                if not redacted and permission_store is not None and executing_id is not None:
+                    redacted = not _tool_download_reads_verbatim(
+                        executing_id,
+                        user_id,
+                        session_id,
+                        permission_store,
+                        conversation_store,
+                        conv,
+                    )
                 agent = agent_store.get(conv.agent_id) if conv.agent_id is not None else None
                 return conv, redacted, agent
 
@@ -369,16 +461,45 @@ def register_agent_routes(
             bundle_bytes = await asyncio.to_thread(
                 bundle_without_tool_groups, bundle_bytes, frozenset(unknown_groups)
             )
+        memory_available = getattr(request.app.state, "memory_available", None)
+        memory_on = memory_available is not None and memory_available()
+        memory_backend_on = memory_on
+        settings_store = getattr(request.app.state, "user_settings_store", None)
         owner_lookup: list[str | None] = []
+        memory_owner_lookup: list[BoundedSessionOwner] = []
 
         async def session_owner() -> str | None:
-            # One lookup shared by the per-user gates below.
             if not owner_lookup:
-                owner_lookup.append(
-                    await asyncio.to_thread(
+                bounded_owner = None
+                if memory_on and settings_store is not None and permission_store is not None:
+                    if not memory_owner_lookup:
+                        try:
+                            memory_owner_lookup.append(
+                                await asyncio.to_thread(
+                                    session_memory_owner_id, conversation_store, conv
+                                )
+                            )
+                        except Exception:
+                            _logger.warning(
+                                "Bounded memory owner lookup failed for session %s",
+                                session_id,
+                                exc_info=True,
+                            )
+                            memory_owner_lookup.append(
+                                BoundedSessionOwner(user_id=None, complete=False)
+                            )
+                    if memory_owner_lookup:
+                        bounded_owner = memory_owner_lookup[0]
+                owner = (
+                    bounded_owner.user_id
+                    if bounded_owner is not None
+                    and bounded_owner.complete
+                    and bounded_owner.user_id is not None
+                    else await asyncio.to_thread(
                         session_owner_id, conversation_store, permission_store, conv
                     )
                 )
+                owner_lookup.append(owner)
             return owner_lookup[0]
 
         selection_headers = {}
@@ -416,13 +537,49 @@ def register_agent_routes(
         selection_headers[SPACES_HEADER] = (
             "1" if spaces_available is not None and spaces_available() else "0"
         )
-        memory_available = getattr(request.app.state, "memory_available", None)
-        selection_headers[MEMORY_HEADER] = (
-            "1" if memory_available is not None and memory_available() else "0"
-        )
+        memory_opted_out = False
+        preference_on = False
+        if memory_on and settings_store is not None:
+            try:
+                preference_on = True
+                if permission_store is not None:
+                    if not memory_owner_lookup:
+                        memory_owner_lookup.append(
+                            await asyncio.to_thread(
+                                session_memory_owner_id, conversation_store, conv
+                            )
+                        )
+                    bounded_owner = memory_owner_lookup[0]
+                    if not bounded_owner.complete or bounded_owner.user_id is None:
+                        memory_opted_out = True
+                    else:
+                        memory_opted_out = not await asyncio.to_thread(
+                            settings_store.get_managed_memory_enabled,
+                            user_id=bounded_owner.user_id,
+                        )
+                else:
+                    memory_opted_out = not await asyncio.to_thread(
+                        settings_store.get_managed_memory_enabled, user_id=None
+                    )
+            except Exception:
+                _logger.warning(
+                    "Memory preference check failed for session %s; disabling memory",
+                    session_id,
+                    exc_info=True,
+                )
+                # Do not fall back to native memory when the user's choice is unknown.
+                memory_opted_out = True
+            memory_on = not memory_opted_out
+        selection_headers[MEMORY_OPT_OUT_HEADER] = "1" if memory_opted_out else "0"
+        selection_headers[MEMORY_PREFERENCE_HEADER] = "1" if preference_on else "0"
+        selection_headers[MEMORY_HEADER] = "1" if memory_on else "0"
         memory_search_available = getattr(request.app.state, "memory_search_available", None)
         selection_headers[MEMORY_SEARCH_HEADER] = (
-            "1" if memory_search_available is not None and memory_search_available() else "0"
+            "1"
+            if memory_backend_on
+            and memory_search_available is not None
+            and memory_search_available()
+            else "0"
         )
         return Response(
             content=bundle_bytes,
@@ -683,8 +840,14 @@ def register_agent_routes(
             )
 
         user_id = _require_user(request, auth_provider)
+        ancestry: dict[str, Conversation | None] = {}
         await _require_access(
-            user_id, session_id, LEVEL_EDIT, permission_store, conversation_store
+            user_id,
+            session_id,
+            LEVEL_EDIT,
+            permission_store,
+            conversation_store,
+            ancestry=ancestry,
         )
 
         # Parse JSON-RPC body. Return a parse-error response (not HTTP
@@ -786,6 +949,8 @@ def register_agent_routes(
                 actor=actor,
                 credential_user=user_id,
                 request=request,
+                ancestry=ancestry,
+                authorized_caller=user_id,
             )
 
         return _mcp_error_response(rpc_id, -32601, f"Method not found: {method!r}")

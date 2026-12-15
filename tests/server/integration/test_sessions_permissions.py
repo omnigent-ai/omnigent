@@ -795,6 +795,54 @@ async def test_context_breakdown_reads_one_item_past_the_scan_cap(
     assert (history["count"], history["detail"]) == (2, "At least 2 messages and tool calls")
 
 
+@pytest.mark.parametrize(
+    "event",
+    [
+        {
+            "type": "message",
+            "data": {"role": "user", "content": [{"type": "input_text", "text": "hello"}]},
+        },
+        {"type": "slash_command", "data": {"kind": "skill", "name": "review"}},
+    ],
+    ids=["message", "slash_command"],
+)
+async def test_only_the_owner_can_send_input_to_an_archived_session(
+    auth_client: httpx.AsyncClient, event: dict[str, Any]
+) -> None:
+    """Archiving keeps edit grants, so an editor's input is refused until a restore."""
+    agent = await create_test_agent(auth_client, user="bryan")
+    session = await _create_session_as(auth_client, agent["id"], "user-a")
+    session_id = session["id"]
+    granted = await _grant_permission(
+        auth_client, session_id, granter="user-a", target_user="user-b", level=LEVEL_EDIT
+    )
+    assert granted.status_code == 200
+
+    async def send(user: str) -> httpx.Response:
+        return await auth_client.post(
+            f"/v1/sessions/{session_id}/events",
+            json=event,
+            headers={"X-Forwarded-Email": user},
+        )
+
+    async def set_archived(archived: bool) -> None:
+        patched = await auth_client.patch(
+            f"/v1/sessions/{session_id}",
+            json={"archived": archived},
+            headers={"X-Forwarded-Email": "user-a"},
+        )
+        assert patched.status_code == 200, patched.text
+
+    await set_archived(True)
+    refused = await send("user-b")
+    assert refused.status_code == 403, refused.text
+    assert "archived" in refused.text
+    # Whatever the runner does with them, the archive refusal does not apply.
+    assert "archived" not in (await send("user-a")).text
+    await set_archived(False)
+    assert "archived" not in (await send("user-b")).text
+
+
 async def test_edit_grant_blocked_from_stop_session_requires_owner(
     auth_client: httpx.AsyncClient,
 ) -> None:
