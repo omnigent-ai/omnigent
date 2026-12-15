@@ -1,0 +1,284 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import type { ReactNode } from "react";
+import { MemoryRouter } from "react-router-dom";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ConversationScopeContext } from "@/components/chat/conversationScope";
+import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
+import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
+import { factoryKeys, type IdentityPage, type ProjectIdentity } from "@/lib/factoryApi";
+import { LEVEL_MANAGE, LEVEL_READ } from "@/lib/permissionsApi";
+import type { TeamFence } from "@/lib/factoryFences";
+import { BlockRenderer } from "./BlockRenderer";
+import { FactoryTeamCardView, type FactoryTeamCardProject } from "./FactoryTeamCard";
+
+const PROJECT_ID = "0123456789abcdef0123456789abcdef";
+const ENGINEER_ID = "a".repeat(32);
+const REVIEWER_ID = "b".repeat(32);
+
+function identity(overrides: Partial<ProjectIdentity> & Pick<ProjectIdentity, "id" | "name">) {
+  return {
+    is_lead: false,
+    instructions: "",
+    session_overrides: {},
+    active_session_id: null,
+    created_by_session_id: null,
+    router: false,
+    reviewer: false,
+    retired: null,
+    ...overrides,
+  } as ProjectIdentity;
+}
+
+const TEAM: ProjectIdentity[] = [
+  identity({ id: "orchestrator", name: "Otto", is_lead: true, active_session_id: "lead-1" }),
+  identity({ id: ENGINEER_ID, name: "Frontend Engineer", active_session_id: "engineer-1" }),
+  identity({ id: REVIEWER_ID, name: "QA Engineer" }),
+];
+const BLOCK: Omit<TeamFence, "kind"> = {
+  title: "Your feature team is ready",
+  roles: [
+    { id: "orchestrator", summary: "Coordinates the project" },
+    { id: ENGINEER_ID, summary: "Builds the interface" },
+    { id: REVIEWER_ID, summary: "Tests the feature" },
+  ],
+};
+const MANAGER: FactoryTeamCardProject = {
+  projectId: PROJECT_ID,
+  projectName: "Payments",
+  canManage: true,
+};
+
+let client: QueryClient;
+let requests: string[];
+
+beforeEach(() => {
+  requests = [];
+  vi.stubGlobal("fetch", async (input: string | Request) => {
+    requests.push(typeof input === "string" ? input : input.url);
+    return new Response("{}", { status: 503 });
+  });
+  // Seeded reads stay fresh, so a request in a test is one the card made on its own.
+  client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } });
+  client.setQueryData<IdentityPage>(factoryKeys.identities(PROJECT_ID), {
+    data: TEAM,
+    next_cursor: null,
+    router_identity_id: null,
+  } as IdentityPage);
+  client.setQueryData(["session", "lead-1"], { id: "lead-1", harness: "claude-native" });
+  client.setQueryData(["session", "engineer-1"], { id: "engineer-1", harness: "codex-native" });
+});
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
+
+function show(
+  project: FactoryTeamCardProject | null | "loading" = MANAGER,
+  block: Omit<TeamFence, "kind"> = BLOCK,
+): void {
+  const wrap = ({ children }: { children: ReactNode }) => (
+    <QueryClientProvider client={client}>
+      <MemoryRouter>{children}</MemoryRouter>
+    </QueryClientProvider>
+  );
+  render(
+    <FactoryTeamCardView fence={block} project={project} fallback={<pre>the block as code</pre>} />,
+    { wrapper: wrap },
+  );
+}
+
+describe("the team card", () => {
+  it("lists each role by its current name, with the block's summary and its chat", () => {
+    show();
+    const card = screen.getByRole("region", { name: "Your feature team is ready" });
+    expect(card).toHaveTextContent("· 3 roles");
+    const rows = within(card).getAllByTestId("factory-team-row");
+    expect(rows.map((row) => row.textContent)).toEqual([
+      expect.stringContaining("OttoCoordinates the project"),
+      expect.stringContaining("Frontend EngineerBuilds the interface"),
+      expect.stringContaining("QA EngineerTests the feature"),
+    ]);
+    // Each row opens the role's chat in the project's side panel.
+    const engineer = within(rows[1]!).getByRole("link", { name: "Frontend Engineer" });
+    const href = new URL(engineer.getAttribute("href")!, "http://localhost");
+    expect(href.pathname).toBe("/projects/Payments");
+    expect(Object.fromEntries(href.searchParams)).toEqual({
+      projectId: PROJECT_ID,
+      session: "engineer-1",
+    });
+    // A role with no session has nothing to open yet.
+    expect(within(rows[2]!).queryByRole("link", { name: "QA Engineer" })).toBeNull();
+    expect(rows[2]).toHaveTextContent("No session yet");
+    expect(requests).toEqual([]);
+  });
+
+  it("offers Edit to owners and Managers only, in the team editor", () => {
+    show();
+    const edit = screen.getByRole("link", { name: "Edit Frontend Engineer" });
+    const href = new URL(edit.getAttribute("href")!, "http://localhost");
+    expect(Object.fromEntries(href.searchParams)).toEqual({
+      projectId: PROJECT_ID,
+      tab: "rules",
+      rules_section: "team",
+      team_member: ENGINEER_ID,
+    });
+    cleanup();
+    show({ ...MANAGER, canManage: false });
+    expect(screen.queryByRole("link", { name: /^Edit / })).toBeNull();
+  });
+
+  it("shows a retired role as retired, with no chat to open", () => {
+    client.setQueryData<IdentityPage>(factoryKeys.identities(PROJECT_ID), {
+      data: TEAM.map((member) =>
+        member.id === ENGINEER_ID ? { ...member, retired: { retired_at: 1, reason: "" } } : member,
+      ),
+      next_cursor: null,
+      router_identity_id: null,
+    } as IdentityPage);
+    show();
+    const [, engineer] = screen.getAllByTestId("factory-team-row");
+    expect(engineer).toHaveTextContent("Retired");
+    expect(within(engineer!).queryByRole("link", { name: "Frontend Engineer" })).toBeNull();
+  });
+
+  it("uses the default title when the block has none", () => {
+    show(MANAGER, { roles: BLOCK.roles });
+    expect(screen.getByRole("region", { name: "Your team is ready" })).toBeVisible();
+  });
+
+  it("waits for the project in its own frame", () => {
+    show("loading");
+    const card = screen.getByRole("region", { name: "Your feature team is ready" });
+    expect(card).toHaveTextContent("· Loading…");
+    expect(card).toHaveAttribute("aria-busy", "true");
+    expect(requests).toEqual([]);
+  });
+
+  const stranger: Omit<TeamFence, "kind"> = { roles: [{ id: "c".repeat(32), summary: "x" }] };
+  it.each<[string, FactoryTeamCardProject | null, Omit<TeamFence, "kind">]>([
+    ["no project", null, BLOCK],
+    ["a role that isn't on this team", MANAGER, stranger],
+  ])("falls back to the code block for %s", (_name, project, block) => {
+    show(project, block);
+    expect(screen.queryByTestId("factory-team-card")).toBeNull();
+    expect(screen.getByText("the block as code")).toBeVisible();
+  });
+
+  it("falls back to the code block when the team can't be read", async () => {
+    client.removeQueries({ queryKey: factoryKeys.identities(PROJECT_ID) });
+    show();
+    expect(await screen.findByText("the block as code")).toBeVisible();
+    expect(requests).toEqual([expect.stringContaining(`/projects/${PROJECT_ID}/identities`)]);
+  });
+});
+
+// A Lead's reply ends setup with the block, against a fake server.
+describe("a factory-team block in a Lead's reply", () => {
+  const LEAD_SESSION = "lead-session-42";
+  const PROJECT = `/v1/projects/${PROJECT_ID}`;
+  const reply = (body: unknown) => ({
+    kind: "text" as const,
+    itemId: "t1",
+    text: `Here's your team:\n\n\`\`\`factory-team\n${JSON.stringify(body)}\n\`\`\``,
+    final: true,
+  });
+
+  function serve({ beta = true, level = LEVEL_MANAGE, teamFails = false } = {}) {
+    const paths: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = new URL(String(input), "http://localhost");
+        paths.push(url.pathname);
+        if (url.pathname === `${PROJECT}/factory`) {
+          return Response.json({
+            project_id: PROJECT_ID,
+            enabled: true,
+            beta_available: beta,
+            stages: { stages: [] },
+            permission_level: level,
+          });
+        }
+        if (url.pathname === "/v1/factory/shared-projects")
+          return Response.json({ data: [{ id: PROJECT_ID, name: "Payments" }], next_cursor: null });
+        if (url.pathname === `${PROJECT}/identities`) {
+          if (teamFails) return Response.json({ detail: "Unavailable" }, { status: 500 });
+          return Response.json({ data: TEAM, next_cursor: null, router_identity_id: null });
+        }
+        return Response.json({}, { status: 503 });
+      }),
+    );
+    return paths;
+  }
+
+  function renderReply(body: unknown, { factory = true, roleSession = true } = {}) {
+    const transcript = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    transcript.setQueryData(["session", LEAD_SESSION], {
+      projectId: PROJECT_ID,
+      labels: roleSession ? { "omnigent.project_identity_id": "orchestrator" } : {},
+    });
+    transcript.setQueryData(["projects"], []);
+    return render(
+      <QueryClientProvider client={transcript}>
+        <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, factory_available: factory }}>
+          <MemoryRouter>
+            <ConversationScopeContext.Provider value={LEAD_SESSION}>
+              <BlockRenderer items={[reply(body)]} sessionStatus="idle" />
+            </ConversationScopeContext.Provider>
+          </MemoryRouter>
+        </CapabilitiesProvider>
+      </QueryClientProvider>,
+    );
+  }
+
+  const codeBlocks = (container: HTMLElement) => container.querySelectorAll(".chat-code-block");
+
+  it("renders as the team card, named from the project's team", async () => {
+    serve({ level: LEVEL_READ });
+    renderReply({ title: BLOCK.title, roles: BLOCK.roles });
+    const card = await screen.findByRole("region", { name: "Your feature team is ready" });
+    expect(await within(card).findAllByTestId("factory-team-row")).toHaveLength(3);
+    // A viewer reading a shared project below Manager gets no Edit.
+    expect(within(card).queryByRole("link", { name: /^Edit / })).toBeNull();
+  });
+
+  it("offers Edit to a Manager", async () => {
+    serve({ level: LEVEL_MANAGE });
+    renderReply({ roles: [BLOCK.roles[1]] });
+    expect(await screen.findByRole("link", { name: "Edit Frontend Engineer" })).toBeVisible();
+  });
+
+  it("stays code for a role the project doesn't have", async () => {
+    const paths = serve();
+    const view = renderReply({ roles: [{ id: "c".repeat(32), summary: "Not on this team" }] });
+    await waitFor(() => expect(codeBlocks(view.container)).toHaveLength(1));
+    expect(paths).toContain(`${PROJECT}/identities`);
+  });
+
+  it("stays code when the team can't be read", async () => {
+    const paths = serve({ teamFails: true });
+    const view = renderReply({ roles: BLOCK.roles });
+    await waitFor(() => expect(codeBlocks(view.container)).toHaveLength(1));
+    expect(screen.queryByTestId("factory-team-card")).toBeNull();
+    expect(paths).toContain(`${PROJECT}/identities`);
+  });
+
+  it("stays code on a project without beta features", async () => {
+    serve({ beta: false });
+    const view = renderReply({ roles: BLOCK.roles });
+    await waitFor(() => expect(codeBlocks(view.container)).toHaveLength(1));
+    expect(screen.queryByTestId("factory-team-card")).toBeNull();
+  });
+
+  it.each([
+    ["with Factory off", { factory: false }],
+    ["outside a Factory role's session", { roleSession: false }],
+  ])("stays code %s, and reads nothing", async (_case, options) => {
+    const paths = serve();
+    const view = renderReply({ roles: BLOCK.roles }, options);
+    await waitFor(() => expect(codeBlocks(view.container)).toHaveLength(1));
+    expect(paths).toEqual([]);
+  });
+});
