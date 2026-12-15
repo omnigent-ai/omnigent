@@ -13,7 +13,9 @@ import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { SERVER_INFO_OFFLINE_FALLBACK } from "@/lib/bootCapabilities";
 import type { ServerInfo } from "@/lib/capabilities";
 import { resetUiFeatureOverridesForTests, writeUiFeatureOverride } from "@/lib/uiFeatureOverrides";
+import { writeNestedAgentsPlacement } from "@/lib/nestedAgentsPlacementPreferences";
 import { useFeatureFlagsPickerStore } from "@/store/featureFlagsPicker";
+import { wireListRow } from "@/test/sessionListWire";
 import { ChatHeader } from "./ChatHeader";
 import { claimChatPaneViewToggleHost, releaseChatPaneViewToggleHost } from "./chatPaneToolbarHost";
 import {
@@ -78,6 +80,7 @@ const mobileMenu = {
 
 function renderHeader(props: {
   sidebarOpen: boolean;
+  queryClient?: QueryClient;
   serverInfo?: ServerInfo;
   isChildSession?: boolean;
   subAgentName?: string | null;
@@ -86,6 +89,7 @@ function renderHeader(props: {
   actionConversation?: Conversation | null;
   conversationTitle?: string | null;
   projectName?: string | null;
+  showProjectName?: boolean;
   titleLinkTo?: string;
   boundAgent?: Agent;
   wrapperLabel?: string | null;
@@ -106,7 +110,8 @@ function renderHeader(props: {
   onFork?: () => void;
   settingsMode?: boolean;
 }) {
-  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const qc =
+    props.queryClient ?? new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <MemoryRouter initialEntries={["/"]}>
       <QueryClientProvider client={qc}>
@@ -125,6 +130,7 @@ function renderHeader(props: {
             actionConversation={props.actionConversation}
             conversationTitle={props.conversationTitle ?? null}
             projectName={props.projectName ?? null}
+            showProjectName={props.showProjectName}
             titleLinkTo={props.titleLinkTo}
             boundAgent={props.boundAgent}
             wrapperLabel={props.wrapperLabel ?? null}
@@ -404,6 +410,69 @@ describe("ChatHeader — open-sidebar toggle visibility", () => {
 });
 
 describe("ChatHeader — conversation breadcrumb", () => {
+  it("switches live between the rename title and a pinned family's navigation menu", () => {
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const family = { id: "family", representative_id: "parent", pinned: true };
+    const parent = wireListRow("parent", { title: "Parent session", family });
+    const nested = wireListRow("nested", { title: "Nested agent", family });
+    queryClient.setQueryData(["pinned-conversations"], {
+      conversations: [nested, parent],
+      filterHonored: true,
+    });
+    const view = renderHeader({
+      sidebarOpen: true,
+      queryClient,
+      conversationId: nested.id,
+      conversationTitle: nested.title,
+      actionConversation: nested,
+      serverInfo: { ...SERVER_INFO_OFFLINE_FALLBACK, sibling_sessions: true },
+    });
+    onTestFinished(() => {
+      view.unmount();
+      queryClient.clear();
+    });
+    expect(screen.getByRole("button", { name: "Nested agent" })).toBeInTheDocument();
+
+    act(() => writeNestedAgentsPlacement("title"));
+    fireEvent.pointerDown(
+      screen.getByRole("button", { name: "Nested agent, switch between nested sessions" }),
+      { button: 0 },
+    );
+    const parentItem = screen.getByRole("menuitem", { name: "Parent session" });
+    const nestedItem = screen.getByRole("menuitem", { name: "Nested agent" });
+    expect(parentItem).toHaveAttribute("href", "/c/parent");
+    expect(parentItem).not.toHaveAttribute("aria-current");
+    expect(nestedItem).toHaveAttribute("href", "/c/nested");
+    expect(nestedItem).toHaveAttribute("aria-current", "page");
+    expect(screen.getByRole("menuitem", { name: "New nested agent" })).toHaveAttribute(
+      "href",
+      "/?sibling=nested",
+    );
+
+    act(() => writeNestedAgentsPlacement("sidebar"));
+    expect(screen.queryByTestId("header-session-family-switcher")).toBeNull();
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(screen.getByRole("button", { name: "Nested agent" })).toBeInTheDocument();
+  });
+
+  it.each([false, true])(
+    "preserves compact phone headers for a named Factory (mobile=%s)",
+    (mobile) => {
+      isMobileMock.mockReturnValue(mobile);
+      renderHeader({
+        sidebarOpen: true,
+        conversationId: "lead-session",
+        conversationTitle: "Lead",
+        projectName: "Example Factory",
+        showProjectName: true,
+      });
+      if (mobile) expect(screen.queryByRole("navigation", { name: "Conversation" })).toBeNull();
+      else
+        expect(screen.getByRole("navigation", { name: "Conversation" })).toHaveTextContent(
+          "Example Factory/Lead",
+        );
+    },
+  );
   it("renders nothing in the breadcrumb without a resolved title", () => {
     // Landing composer (no conversationId) / snapshot still loading.
     renderHeader({ sidebarOpen: true });

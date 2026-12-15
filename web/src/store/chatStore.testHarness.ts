@@ -9,9 +9,10 @@ import type { ConversationItem } from "@/lib/conversationItems";
 import type { McpServerStartup } from "@/lib/events";
 import { getCurrentAuthorId } from "@/lib/identity";
 import { resetLocalElicitationResolutionsForTests } from "@/lib/localElicitationResolutions";
+import { resetRateLimitWindowForTests } from "@/lib/throttleWindow";
 import { QueryClient, type InfiniteData } from "@tanstack/react-query";
 import { afterEach, beforeEach, vi } from "vitest";
-import { initChatStore, useChatStore } from "./chatStore";
+import { initChatStore, resetPendingInterruptsForTests, useChatStore } from "./chatStore";
 import { conversationRegistry } from "./conversationRegistry";
 import {
   resetStreamSlotManager,
@@ -460,6 +461,7 @@ beforeEach(() => {
     blocks: [],
     pendingUserMessages: [],
     settledShellInputs: [],
+    settledCommandIds: [],
     queuedMessages: [],
     activeResponse: null,
     status: "idle",
@@ -493,6 +495,9 @@ afterEach(() => {
   closeOpenEmptyStreams();
   resetStreamSlotManager();
   resetLocalElicitationResolutionsForTests();
+  // A 429 one test answered must not hold back the next one's retries.
+  resetRateLimitWindowForTests();
+  resetPendingInterruptsForTests();
   vi.useRealTimers();
   vi.unstubAllGlobals();
   // Reset the stubbed viewer identity to the default (null) so a value set
@@ -526,7 +531,7 @@ function seedPendingElicitations(id: string, events: Record<string, unknown>[]):
 
 function seedPendingInputs(
   id: string,
-  inputs: { pending_id: string; content: unknown[]; created_by?: string }[],
+  inputs: { pending_id: string; content: unknown[]; created_by?: string; origin?: string }[],
 ): void {
   sessionPendingInputs.set(id, inputs);
 }

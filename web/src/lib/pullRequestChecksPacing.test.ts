@@ -1,3 +1,4 @@
+// @vitest-environment node
 // An open PR's checks poll: fast after a change, then slower, never stopping, and only a real
 // change of head or checks starts the fast phase again.
 

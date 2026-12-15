@@ -11,16 +11,25 @@ tests land in Phase 3+.
 
 from __future__ import annotations
 
+import functools
+import itertools
+from collections.abc import Callable
+from typing import Any
+
 import pytest
+from sqlalchemy import event
 
 from omnigent.entities import (
+    Conversation,
     MessageData,
     NewConversationItem,
+    PagedList,
 )
-from omnigent.stores.conversation_store import ARCHIVED_AT_LABEL_KEY
+from omnigent.stores.conversation_store import ARCHIVED_AT_LABEL_KEY, ConversationStore
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
+from tests._helpers.statements import is_write_statement, recorded_statements
 
 # ── Happy-path CRUD ────────────────────────────────────
 
@@ -438,6 +447,140 @@ def test_upsert_refreshes_timestamp_on_overwrite(
     assert stamp == second_stamp
 
 
+def _label_stamps(store: SqlAlchemyConversationStore, conversation_id: str) -> dict[str, int]:
+    from sqlalchemy import select
+
+    from omnigent.db.db_models import SqlConversationLabel
+
+    with store._session("test_setup") as session:
+        rows = session.execute(
+            select(SqlConversationLabel.key, SqlConversationLabel.updated_at).where(
+                SqlConversationLabel.conversation_id == conversation_id
+            )
+        ).all()
+    return dict(rows)
+
+
+@pytest.mark.parametrize("force_read_first", [False, True])
+def test_set_labels_skips_unchanged_values(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+    force_read_first: bool,
+) -> None:
+    """Unchanged keys are neither rewritten nor restamped, and changed keys land
+    in one UPSERT. SQLite and PostgreSQL filter inside that UPSERT; MySQL reads
+    the keys once first (forced here to cover it on any database) and skips
+    the write when nothing changed."""
+    from omnigent.stores.conversation_store import sqlalchemy_store
+
+    if force_read_first:
+        monkeypatch.setattr(
+            sqlalchemy_store, "_upsert_skips_unchanged_rows", lambda _dialect: False
+        )
+    conv = conversation_store.create_conversation()
+    conversation_store.set_labels(conv.id, {"a": "1", "b": "1"}, updated_at=100)
+    reads_first = not sqlalchemy_store._upsert_skips_unchanged_rows(
+        conversation_store._conv_engine.dialect.name
+    )
+
+    with recorded_statements(engines=[conversation_store._conv_engine]) as statements:
+        conversation_store.set_labels(conv.id, {"a": "1", "b": "1"}, updated_at=200)
+    label_statements = [sql for sql in statements if "conversation_labels" in sql]
+    assert len(label_statements) == 1
+    assert any(is_write_statement(sql) for sql in label_statements) is not reads_first
+    assert _label_stamps(conversation_store, conv.id) == {"a": 100, "b": 100}
+
+    with recorded_statements(engines=[conversation_store._conv_engine]) as statements:
+        conversation_store.set_labels(conv.id, {"a": "1", "b": "2", "c": "3"}, updated_at=300)
+    label_statements = [sql for sql in statements if "conversation_labels" in sql]
+    assert len(label_statements) == (2 if reads_first else 1)
+    assert sum(is_write_statement(sql) for sql in label_statements) == 1
+    assert _label_stamps(conversation_store, conv.id) == {"a": 100, "b": 300, "c": 300}
+    assert conversation_store.get_labels(conv.id, ("a", "b", "c")) == {
+        "a": "1",
+        "b": "2",
+        "c": "3",
+    }
+
+    # Case and trailing-space changes are changes, even under collations that ignore them.
+    conversation_store.set_labels(conv.id, {"case": "a", "pad": "a"}, updated_at=400)
+    conversation_store.set_labels(conv.id, {"case": "A", "pad": "a "}, updated_at=500)
+    conversation_store.set_labels(conv.id, {"case": "A", "pad": "a "}, updated_at=600)
+    stamps = _label_stamps(conversation_store, conv.id)
+    assert (stamps["case"], stamps["pad"]) == (500, 500)
+    assert conversation_store.get_labels(conv.id, ("case", "pad")) == {"case": "A", "pad": "a "}
+
+
+def test_set_labels_restamps_keys_read_as_event_times(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """Interruption time and pending scheduled-run staleness read the row
+    timestamp, so repeating those values must still refresh it."""
+    from omnigent.stores.conversation_store import SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX
+
+    pending_key = SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX + "run_1"
+    updates = {"omnigent.last_task_error_code": "runner_disconnected", pending_key: "[]"}
+    conv = conversation_store.create_conversation()
+    # The prefix match is case-sensitive, so a lookalike key is an ordinary label.
+    lookalike_key = SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX.upper() + "run_2"
+    updates[lookalike_key] = "[]"
+    conversation_store.set_labels(conv.id, updates, updated_at=100)
+    conversation_store.set_labels(conv.id, updates, updated_at=200)
+    assert _label_stamps(conversation_store, conv.id) == {
+        "omnigent.last_task_error_code": 200,
+        pending_key: 200,
+        lookalike_key: 100,
+    }
+    assert conversation_store.get_session_interruption_time(conv.id) == 200
+
+
+def test_label_upsert_statement_uses_mysql_duplicate_key_update() -> None:
+    """MySQL gets one multi-row ``INSERT ... ON DUPLICATE KEY UPDATE`` that
+    compares bytes at write time, keeping the stamp of rows whose value is unchanged."""
+    from sqlalchemy.dialects import mysql
+
+    from omnigent.stores.conversation_store.sqlalchemy_store import _label_upsert_statement
+
+    rows = [
+        {"workspace_id": 0, "conversation_id": "a" * 32, "key": key, "value": "v", "updated_at": 1}
+        for key in ("x", "y")
+    ]
+    sql = str(_label_upsert_statement("mysql", rows).compile(dialect=mysql.dialect()))
+    assert sql == (
+        "INSERT INTO conversation_labels (workspace_id, conversation_id, `key`, value, updated_at)"
+        " VALUES (%s, %s, %s, %s, %s), (%s, %s, %s, %s, %s)"
+        " ON DUPLICATE KEY UPDATE updated_at = CASE WHEN"
+        " (CAST(conversation_labels.value AS BINARY) = CAST(VALUES(value) AS BINARY)"
+        " AND NOT (CAST(conversation_labels.`key` AS BINARY) = CAST(%s AS BINARY)"
+        " OR CAST(substr(conversation_labels.`key`, %s, %s) AS BINARY) = CAST(%s AS BINARY)))"
+        " THEN conversation_labels.updated_at ELSE VALUES(updated_at) END,"
+        " value = VALUES(value)"
+    )
+
+
+def test_label_batch_is_not_split_by_a_write_after_its_read(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A batch whose read predates another writer's commit still writes every
+    key, so fields from two different batches never mix."""
+    from omnigent.stores.conversation_store import sqlalchemy_store
+
+    conv = conversation_store.create_conversation()
+    first = {"error.code": "A", "error.title": ""}
+    conversation_store.set_labels(conv.id, first, updated_at=100)
+    conversation_store.set_labels(conv.id, {"error.code": "C", "error.title": "C"}, updated_at=200)
+    # Replay the read taken before the other writer committed.
+    monkeypatch.setattr(sqlalchemy_store, "_upsert_skips_unchanged_rows", lambda _dialect: False)
+    monkeypatch.setattr(sqlalchemy_store, "_stored_label_values", lambda *_args: first)
+    conversation_store.set_labels(conv.id, {"error.code": "B", "error.title": ""}, updated_at=300)
+    assert conversation_store.get_labels(conv.id, ("error.code", "error.title")) == {
+        "error.code": "B",
+        "error.title": "",
+    }
+    assert _label_stamps(conversation_store, conv.id) == {"error.code": 300, "error.title": 300}
+
+
 def test_archive_stamps_archived_at_once_and_clears_on_unarchive(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
@@ -489,3 +632,252 @@ def test_fork_does_not_inherit_archived_at_label(
     forked = conversation_store.get_conversation(fork.id)
     assert forked is not None
     assert ARCHIVED_AT_LABEL_KEY not in forked.labels
+
+
+def test_label_reads_use_exact_projection(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    conv = conversation_store.create_conversation()
+    conversation_store.set_labels(
+        conv.id, {"slot.a": "a", "slot.b": "b", "slot.c": "c", "other": "x"}
+    )
+    assert conversation_store.get_conversation(conv.id, label_keys=("other",)).labels == {
+        "other": "x"
+    }
+    queries = []
+
+    def capture(_conn, _cursor, statement, parameters, _context, _executemany):
+        if statement.lstrip().upper().startswith("SELECT"):
+            queries.append((statement, parameters))
+
+    event.listen(conversation_store._conv_engine, "before_cursor_execute", capture)
+    try:
+        assert conversation_store.get_labels(conv.id, ("slot.a", "slot.c")) == {
+            "slot.a": "a",
+            "slot.c": "c",
+        }
+        assert conversation_store.get_labels(conv.id, ()) == {}
+    finally:
+        event.remove(conversation_store._conv_engine, "before_cursor_execute", capture)
+    assert len(queries) == 1
+
+
+# ── Sub-agent child lookup by label ────────────────────
+
+_WINDOW = "omnigent.stores.conversation_store.sqlalchemy_store._CHILD_LABEL_WINDOW"
+
+
+def _label_lookup_parent(
+    store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> tuple[str, dict[str, str]]:
+    """A parent whose three newest children are archived, and its child ids by name."""
+    # Distinct creation times, so the newest-first order does not rest on a tiebreaker.
+    clock = itertools.count(1_000)
+    monkeypatch.setattr(
+        "omnigent.stores.conversation_store.sqlalchemy_store.now_epoch", lambda: next(clock)
+    )
+    parent = store.create_conversation()
+    other_parent = store.create_conversation()
+    ids: dict[str, str] = {}
+
+    def add_child(name: str, labels: dict[str, str], parent_id: str = parent.id) -> None:
+        ids[name] = store.create_conversation(
+            kind="sub_agent", title=name, parent_conversation_id=parent_id, labels=labels
+        ).id
+
+    for i in range(4):
+        add_child(f"agent-{i}", {"native.id": f"agent-{i}", "native.call": f"call-{i}"})
+    add_child("older", {"native.id": "shared"})
+    add_child("newer", {"native.id": "shared"})
+    # Each exact match is older than a value that differs only by case or a trailing space.
+    add_child("exact-case", {"native.id": "AbC"})
+    add_child("other-case", {"native.id": "abc"})
+    add_child("exact-space", {"native.id": "trail"})
+    add_child("other-space", {"native.id": "trail "})
+    add_child("other-key-case", {"NATIVE.ID": "keyed"})
+    add_child("other-key-space", {"native.id ": "keyed"})
+    add_child("elsewhere", {"native.id": "shared", "native.call": "call-3"}, other_parent.id)
+    for name, value in (("archived-0", "shared"), ("archived-1", "only"), ("archived-2", "x")):
+        add_child(name, {"native.id": value})
+        store.update_conversation(ids[name], archived=True)
+    return parent.id, ids
+
+
+def _every_match(
+    find_page: Callable[..., PagedList[Conversation]],
+    parent_id: str,
+    label_values: dict[str, list[str]],
+) -> list[Conversation]:
+    matches: list[Conversation] = []
+    after = None
+    while True:
+        page = find_page(parent_id, label_values, after=after)
+        matches += page.data
+        if not page.has_more or page.last_id is None:
+            return matches
+        after = page.last_id
+
+
+@pytest.mark.parametrize(
+    ("label_values", "expected"),
+    [
+        ({"native.id": ["shared"]}, ["newer", "older"]),
+        (
+            {"native.id": ["agent-1", "agent-3"], "native.call": ["call-0", "call-1"]},
+            ["agent-3", "agent-1", "agent-0"],
+        ),
+        ({"native.id": ["AbC"]}, ["exact-case"]),
+        ({"native.id": ["trail"]}, ["exact-space"]),
+        ({"native.id": ["keyed"]}, []),
+    ],
+    ids=[
+        "duplicates",
+        "two-keys",
+        "case",
+        "trailing-space",
+        "key-case-and-space",
+    ],
+)
+def test_sub_agent_label_pages_match_the_child_listing(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+    label_values: dict[str, list[str]],
+    expected: list[str],
+) -> None:
+    """Paged to the end, the window read returns what listing every child does."""
+    parent_id, ids = _label_lookup_parent(conversation_store, monkeypatch)
+    # Three children a window: the first is all archived, and every match lies beyond it.
+    monkeypatch.setattr(_WINDOW, 3)
+
+    listed = _every_match(
+        functools.partial(
+            ConversationStore.find_sub_agent_children_by_label_page, conversation_store
+        ),
+        parent_id,
+        label_values,
+    )
+    direct = _every_match(
+        conversation_store.find_sub_agent_children_by_label_page, parent_id, label_values
+    )
+
+    assert direct == listed
+    assert [child.id for child in direct] == [ids[name] for name in expected]
+
+
+def test_sub_agent_label_page_examines_one_window_whatever_it_matches(
+    conversation_store: SqlAlchemyConversationStore,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A window of archived children is one statement: no match, and a cursor past it."""
+    if conversation_store._conv_engine.dialect.name == "sqlite":
+        pytest.skip("SQLite keeps the listing-based default, which has no windows")
+    parent_id, ids = _label_lookup_parent(conversation_store, monkeypatch)
+    monkeypatch.setattr(_WINDOW, 3)
+
+    with recorded_statements(db_uri) as statements:
+        first = conversation_store.find_sub_agent_children_by_label_page(
+            parent_id, {"native.id": ["shared"]}
+        )
+    second = conversation_store.find_sub_agent_children_by_label_page(
+        parent_id, {"native.id": ["shared"]}, after=first.last_id
+    )
+
+    assert (first.data, first.last_id, first.has_more) == ([], ids["archived-0"], True)
+    assert len([s for s in statements if s.startswith("SELECT")]) == 1
+    # The second window holds other-key-space, other-key-case and other-space: no match either.
+    assert (second.data, second.last_id, second.has_more) == ([], ids["other-space"], True)
+
+
+def test_sub_agent_label_page_reads_nothing_for_empty_input(
+    conversation_store: SqlAlchemyConversationStore, db_uri: str
+) -> None:
+    """No accepted values, or no keys, is an empty page without a query."""
+    with recorded_statements(db_uri) as statements:
+        pages = [
+            conversation_store.find_sub_agent_children_by_label_page("0" * 32, label_values)
+            for label_values in ({}, {"native.id": []})
+        ]
+
+    assert pages == [PagedList(), PagedList()]
+    assert not [s for s in statements if s.startswith("SELECT")]
+
+
+def test_sub_agent_label_page_keeps_a_subclass_on_its_own_listing(db_uri: str) -> None:
+    """A subclass whose listing hides rows keeps hiding them until its own class body opts in."""
+
+    class HidesChildren(SqlAlchemyConversationStore):
+        def list_conversations(self, *args: Any, **kwargs: Any) -> PagedList[Conversation]:
+            page = super().list_conversations(*args, **kwargs)
+            page.data = [child for child in page.data if child.title != "hidden"]
+            return page
+
+    class OptsIn(HidesChildren):
+        _CHILD_LABEL_WINDOW_READ = True
+
+    class InheritsTheOptIn(OptsIn):
+        pass
+
+    store = SqlAlchemyConversationStore(db_uri)
+    parent = store.create_conversation()
+    for title in ("hidden", "shown"):
+        store.create_conversation(
+            kind="sub_agent", title=title, parent_conversation_id=parent.id, labels={"id": "a"}
+        )
+
+    titles = {
+        cls: sorted(
+            child.title or ""
+            for child in cls(db_uri)
+            .find_sub_agent_children_by_label_page(parent.id, {"id": ["a"]})
+            .data
+        )
+        for cls in (HidesChildren, OptsIn, InheritsTheOptIn)
+    }
+
+    # SQLite keeps the listing-based default whatever the class says.
+    windowed = store._conv_engine.dialect.name != "sqlite"
+    assert titles == {
+        HidesChildren: ["shown"],
+        OptsIn: ["hidden", "shown"] if windowed else ["shown"],
+        InheritsTheOptIn: ["shown"],
+    }
+
+
+def test_sub_agent_label_pages_keep_listing_order_through_equal_creation_times(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Children created in one second keep the listing's order across windows."""
+    monkeypatch.setattr(
+        "omnigent.stores.conversation_store.sqlalchemy_store.now_epoch", lambda: 1_000
+    )
+    parent = conversation_store.create_conversation()
+    # The first and last children inserted share a label, and lie in different windows.
+    for i in range(20):
+        conversation_store.create_conversation(
+            kind="sub_agent",
+            title=f"c{i}",
+            parent_conversation_id=parent.id,
+            labels={"all": "x"} | ({"native.id": "shared"} if i in (0, 19) else {}),
+        )
+    monkeypatch.setattr(_WINDOW, 3)
+    # A window of three matches is hydrated in two batches.
+    monkeypatch.setattr(
+        "omnigent.stores.conversation_store.sqlalchemy_store._CHILD_LABEL_HYDRATE_BATCH_SIZE", 2
+    )
+
+    for label_values, count in (({"all": ["x"]}, 20), ({"native.id": ["shared"]}, 2)):
+        listed = _every_match(
+            functools.partial(
+                ConversationStore.find_sub_agent_children_by_label_page, conversation_store
+            ),
+            parent.id,
+            label_values,
+        )
+        direct = _every_match(
+            conversation_store.find_sub_agent_children_by_label_page, parent.id, label_values
+        )
+
+        assert len(listed) == count
+        assert [child.id for child in direct] == [child.id for child in listed]

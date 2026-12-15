@@ -3528,6 +3528,22 @@ def test_parse_tool_groups_rejects_unknown_group(tmp_path: Path) -> None:
     assert exc.value.code == ErrorCode.INVALID_INPUT
 
 
+def test_parse_tool_groups_ignores_retired_gadgets_group(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """
+    The removed ``gadgets`` group (renamed to ``spaces``) keeps an old spec
+    loading: it is ignored with a warning and never mapped to ``spaces``,
+    so a pre-rename opt-out no longer turns the space tools off.
+    """
+    config = {"spec_version": 1, "name": "old-opt-out", "tool_groups": {"gadgets": False}}
+    (tmp_path / "config.yaml").write_text(yaml.dump(config))
+    with caplog.at_level("WARNING", logger="omnigent.spec.parser"):
+        spec = parse(tmp_path)
+    assert spec.tool_groups.spaces is True
+    assert "tool_groups.gadgets has been retired; ignoring it" in caplog.text
+
+
 def test_parse_tool_groups_rejects_non_boolean_value(tmp_path: Path) -> None:
     """``browser: "no"`` is truthy under ``bool()`` — refuse it outright."""
     config = {"spec_version": 1, "name": "stringy", "tool_groups": {"browser": "no"}}

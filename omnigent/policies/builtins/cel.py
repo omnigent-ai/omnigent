@@ -71,11 +71,13 @@ CEL reference: https://cel.dev/overview/cel-overview
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import functools
 import logging
 import math
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import cast
@@ -111,6 +113,10 @@ _PROGRAM_CACHE_SIZE = 64
 _MAX_VALIDATION_SOURCE_LENGTH = 16_384
 _MAX_VALIDATION_STEPS = 50_000
 _MAX_VALIDATION_VALUE_WORK = 500_000
+# One uploaded agent bundle may hold many policies across child specs. They share this
+# many times the per-policy allowance, so total dry-run work (CPU) stays bounded while a
+# realistic bundle of simple policies, which uses a tiny fraction of one allowance, passes.
+_BUNDLE_VALIDATION_BUDGET_MULTIPLE = 4
 _DURATION_COMPONENT = re.compile(r"([0-9]+(?:\.[0-9]*)?|\.[0-9]+)([a-z]+)")
 
 
@@ -142,6 +148,31 @@ class _ValidationBudget:
         elif isinstance(value, list):
             for item in value:
                 self.check_value(item)
+
+
+_bundle_budget: contextvars.ContextVar[_ValidationBudget | None] = contextvars.ContextVar(
+    "cel_bundle_validation_budget", default=None
+)
+
+
+@contextlib.contextmanager
+def bundle_validation_budget() -> Iterator[None]:
+    """Make every :func:`validate_cel_policy_params` call in this block share one budget.
+
+    Single-policy callers (session and default policy creation) do not use this and keep
+    one fresh per-policy allowance. Inside the block each policy still gets at most the
+    per-policy allowance, and what it uses is charged against a bundle-wide allowance of
+    ``_BUNDLE_VALIDATION_BUDGET_MULTIPLE`` times that.
+    """
+    shared = _ValidationBudget(
+        _MAX_VALIDATION_STEPS * _BUNDLE_VALIDATION_BUDGET_MULTIPLE,
+        _MAX_VALIDATION_VALUE_WORK * _BUNDLE_VALIDATION_BUDGET_MULTIPLE,
+    )
+    token = _bundle_budget.set(shared)
+    try:
+        yield
+    finally:
+        _bundle_budget.reset(token)
 
 
 def _validation_modulo(left: Result, right: Result) -> Result:
@@ -422,7 +453,35 @@ def validate_cel_policy_params(factory_params: dict[str, object]) -> str | None:
     expression = cast(str, factory_params["expression"])
     if len(expression) > _MAX_VALIDATION_SOURCE_LENGTH:
         return f"CEL policy: expression exceeds {_MAX_VALIDATION_SOURCE_LENGTH} characters."
-    budget = _ValidationBudget(_MAX_VALIDATION_STEPS, _MAX_VALIDATION_VALUE_WORK)
+    shared = _bundle_budget.get()
+    if shared is None:
+        budget = _ValidationBudget(_MAX_VALIDATION_STEPS, _MAX_VALIDATION_VALUE_WORK)
+    else:
+        if shared.steps <= 0 or shared.value_work <= 0:
+            return _BUNDLE_BUDGET_EXHAUSTED
+        budget = _ValidationBudget(
+            min(_MAX_VALIDATION_STEPS, shared.steps),
+            min(_MAX_VALIDATION_VALUE_WORK, shared.value_work),
+        )
+    start_steps, start_work = budget.steps, budget.value_work
+    # Running out of a budget smaller than the per-policy allowance is the bundle's doing.
+    bundle_limited = start_steps < _MAX_VALIDATION_STEPS or start_work < _MAX_VALIDATION_VALUE_WORK
+    try:
+        return _dry_run(expression, budget, bundle_limited)
+    finally:
+        if shared is not None:
+            shared.steps -= start_steps - max(budget.steps, 0)
+            shared.value_work -= start_work - max(budget.value_work, 0)
+
+
+_BUNDLE_BUDGET_EXHAUSTED = (
+    "CEL policy: the bundle's total CEL validation budget was exceeded. "
+    "Simplify its CEL expressions or reduce how many it declares."
+)
+
+
+def _dry_run(expression: str, budget: _ValidationBudget, bundle_limited: bool) -> str | None:
+    """Compile *expression* and evaluate it on one neutral event per phase within *budget*."""
     # Environment() raises the recursion limit deep expressions need.
     Environment()
     try:
@@ -441,6 +500,8 @@ def validate_cel_policy_params(factory_params: dict[str, object]) -> str | None:
             evaluator = _ValidationEvaluator(program.ast, base_activation, budget)
             failed = _contains_eval_error(evaluator.evaluate(activation), budget)
         except _ValidationLimitExceeded:
+            if bundle_limited:
+                return _BUNDLE_BUDGET_EXHAUSTED
             return (
                 f"CEL policy: expression exceeds the validation work limit on a {phase.value} "
                 "event. Simplify the expression or reduce nested collection operations."

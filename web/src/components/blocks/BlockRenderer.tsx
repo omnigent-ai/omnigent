@@ -959,9 +959,13 @@ function renderItem(
             className="chat-markdown text-message"
             allowWorkspaceImages
             allowShellCommands
+            allowCharts
             mode={isTextStreaming || keepsStreamingMode(item) ? "streaming" : "static"}
             isStreaming={isTextStreaming}
             linkPullRequestRefs
+            // Harnesses like Claude Code emit terminal-style bullets (• lines)
+            // with single newlines; keep those lines from merging into a paragraph.
+            breaks
           >
             {item.text}
           </FilePathAwareMessageResponse>
@@ -1092,6 +1096,9 @@ function renderItem(
           attempt={item.attempt}
           maxAttempts={item.maxAttempts}
           delaySeconds={item.delaySeconds}
+          toolName={item.toolName}
+          errorCode={item.errorCode}
+          errorMessage={item.errorMessage}
         />
       );
     case "elicitation":

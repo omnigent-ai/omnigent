@@ -14,6 +14,8 @@ import {
 } from "@/hooks/useFileContent";
 import type { CodeMirrorFileEditor } from "@/shell/codeMirror/CodeMirrorFileEditor";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
+import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { readFileViewPreferences, writeStickyScroll } from "@/lib/fileViewPreferences";
 import type { FileViewer } from "@/shell/FileViewer";
 import { useFileFinderStore } from "@/store/fileFinder";
@@ -132,6 +134,35 @@ describe("showsInFileViewer", () => {
 });
 
 describe("FilesPageViewer", () => {
+  it.each(["charts/sales.vl.json", "charts/sales.vega-lite.json"])(
+    "routes %s to the chart-capable viewer only while charts are on",
+    (path) => {
+      const content = '{"mark":"bar","data":{"values":[]}}';
+      vi.mocked(useFileContent).mockReturnValue({
+        isFetching: false,
+        data: file(path, content),
+      } as FileResult);
+      const chartViewer = (enabled: boolean) => (
+        <CapabilitiesProvider
+          info={{ ...FALLBACK_SERVER_INFO, features: { vega_lite_charts: enabled } }}
+        >
+          <FilesPageViewer conversationId="conv_1" path={path} active onClose={() => {}} />
+        </CapabilitiesProvider>
+      );
+      const { rerender } = render(chartViewer(false), { wrapper: Providers });
+      expect(screen.getByTestId("editor")).toHaveTextContent(content);
+      expect(screen.queryByTestId("file-viewer")).toBeNull();
+
+      rerender(chartViewer(true));
+      expect(screen.getByTestId("file-viewer")).toHaveTextContent(path);
+      expect(screen.queryByTestId("editor")).toBeNull();
+
+      rerender(chartViewer(false));
+      expect(screen.getByTestId("editor")).toHaveTextContent(content);
+      expect(screen.queryByTestId("file-viewer")).toBeNull();
+    },
+  );
+
   it("gives the app's viewer the diff under the session's comparison, and leaves the text editor out of it", () => {
     const diff = { base: "comparison", changed: true, deleted: false, query: {} } as ReturnType<
       typeof useComparisonFileDiff
@@ -199,8 +230,8 @@ describe("FilesPageViewer", () => {
       "Copy link to file",
       "Download file",
       "Sticky scroll",
-      "Go to File in Workspace…",
-      "Search Text in Workspace…",
+      "Go to file in workspace…",
+      "Search text in workspace…",
     ]);
     expect(captured.editor!.searchOpen).toBe(false);
     await userEvent.click(within(menu).getByRole("menuitem", { name: "Find in file" }));
@@ -262,16 +293,16 @@ describe("FilesPageViewer", () => {
     renderViewer("src/a.ts", { data: file("src/a.ts", "x") });
     await userEvent.click(screen.getByRole("button", { name: "File actions" }));
     expect(screen.getByRole("menuitem", { name: "Find in file" })).toBeInTheDocument();
-    expect(screen.queryByRole("menuitem", { name: "Go to File in Workspace…" })).toBeNull();
-    expect(screen.queryByRole("menuitem", { name: "Search Text in Workspace…" })).toBeNull();
+    expect(screen.queryByRole("menuitem", { name: "Go to file in workspace…" })).toBeNull();
+    expect(screen.queryByRole("menuitem", { name: "Search text in workspace…" })).toBeNull();
   });
 
   it("offers Go to File but not Search Text where the session's files can't be searched for text", async () => {
     useFileFinderStore.getState().setAvailableSession("conv_1");
     renderViewer("src/a.ts", { data: file("src/a.ts", "x") });
     await userEvent.click(screen.getByRole("button", { name: "File actions" }));
-    expect(screen.getByRole("menuitem", { name: "Go to File in Workspace…" })).toBeInTheDocument();
-    expect(screen.queryByRole("menuitem", { name: "Search Text in Workspace…" })).toBeNull();
+    expect(screen.getByRole("menuitem", { name: "Go to file in workspace…" })).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: "Search text in workspace…" })).toBeNull();
   });
 
   it("opens a finder from File actions only once focus is back on ⋯", async () => {
@@ -290,8 +321,8 @@ describe("FilesPageViewer", () => {
       stop();
       expect(focusedOnRequest).toBe(trigger);
     };
-    await openFromMenu("Go to File in Workspace…", "files");
-    await openFromMenu("Search Text in Workspace…", "text");
+    await openFromMenu("Go to file in workspace…", "files");
+    await openFromMenu("Search text in workspace…", "text");
   });
 
   it("shows the editor's save status in the toolbar", () => {

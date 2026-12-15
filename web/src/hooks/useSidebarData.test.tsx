@@ -1,7 +1,11 @@
+// Guards shared sidebar requests, disconnected polling cadence and cached row projections.
 import { type InfiniteData, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { readSavedSessionList } from "@/lib/savedSessionList";
+import { seedSavedSessionList } from "@/test/savedSessionListSeed";
+import { WIRE_MINIMAL_ROW, WIRE_SESSION_PAGE, wireListRow } from "@/test/sessionListWire";
 import { sidebarConfig } from "@/lib/sidebarConfig";
 import { PINNED_LABEL_KEY } from "@/lib/sessionListCache";
 import { sessionRowsPage, type ScopeCacheData } from "@/lib/sidebarData";
@@ -20,22 +24,26 @@ import {
   useSidebarData,
 } from "./useSidebarData";
 import { useArchivedSessions } from "./useScopeCache";
+import { useAgentCatalog, useAvailableAgents, useSessionAgents } from "./useAvailableAgents";
+import { useDirectorySessions } from "./useDirectorySessions";
 
-vi.mock("./useViewerId", () => ({ useViewerId: () => null }));
-vi.mock("./useSessionUpdatesConnected", () => ({ useSessionUpdatesConnected: () => true }));
+const viewer = vi.hoisted(() => ({ id: null as string | null }));
+vi.mock("./useViewerId", () => ({ useViewerId: () => viewer.id }));
+const stream = vi.hoisted(() => ({ connected: true }));
+vi.mock("./useSessionUpdatesConnected", () => ({
+  useSessionUpdatesConnected: () => stream.connected,
+}));
 const fetchMock = vi.fn();
-const row = (id: string, permission_level = 4): Conversation => ({
-  id,
-  permission_level,
-  object: "conversation",
-  title: id,
-  labels: {},
-  created_at: 1,
-  updated_at: 1,
-  pending_elicitations_count: 1,
-});
+const row = (id: string, permission_level = 4): Conversation =>
+  wireListRow(id, {
+    permission_level,
+    created_at: 1,
+    updated_at: 1,
+    pending_elicitations_count: 1,
+  });
 let client: QueryClient;
 beforeEach(() => {
+  stream.connected = true;
   client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } });
   fetchMock.mockReset().mockImplementation((url: string) => {
     const params = new URL(url, "http://localhost").searchParams;
@@ -50,6 +58,8 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   client.clear();
+  viewer.id = null;
+  localStorage.clear();
   resetLocalElicitationResolutionsForTests();
   vi.useRealTimers();
   vi.unstubAllGlobals();
@@ -121,6 +131,7 @@ it("keeps the archived snapshot out of polling and invalidation refetches", asyn
 
 it("refreshes mine every 60 seconds and shared every 180 seconds", async () => {
   vi.useFakeTimers();
+  stream.connected = false;
   const { result } = renderHook(useSidebarData, { wrapper });
   await act(async () => {
     await vi.advanceTimersByTimeAsync(10);
@@ -304,4 +315,127 @@ it("re-renders a by-id reader only when its own row changes", async () => {
   expect(result.current).toBe(before.row);
   setStatus("open", "running");
   await waitFor(() => expect(result.current?.status).toBe("running"));
+});
+
+it("shows saved rows in the session list views only, while the viewer's list fails", async () => {
+  viewer.id = "alice";
+  seedSavedSessionList("alice", [
+    wireListRow("saved", { agent_id: "ag_saved", agent_name: "saved-agent" }),
+  ]);
+  fetchMock.mockImplementation((url: string) => {
+    const { pathname, searchParams } = new URL(url, "http://localhost");
+    const list = pathname === "/v1/sessions" && searchParams.get("pinned") !== "true";
+    if (list && searchParams.get("visibility") === "mine") {
+      return Promise.resolve(new Response("{}", { status: 503 }));
+    }
+    const rows = list && searchParams.get("visibility") === "shared" ? [row("shared", 1)] : [];
+    return Promise.resolve({ ok: true, json: async () => sessionRowsPage(rows) });
+  });
+  const { result } = renderHook(
+    () => ({
+      sidebar: useSidebarData(),
+      directories: useDirectorySessions(true),
+      agents: useSessionAgents(),
+    }),
+    { wrapper },
+  );
+  // Shown from the first failed attempt, while the list retries.
+  await waitFor(() => expect(result.current.sidebar.sessionList.mine.data).toBeDefined());
+  await waitFor(() => expect(result.current.sidebar.watchedIds).toEqual(["shared"]));
+  const { sidebar, directories, agents } = result.current;
+  const ids = (data: { pages: ConversationsPage[] } | undefined) =>
+    data?.pages.flatMap((page) => page.data.map((item) => item.id)).sort();
+  expect(ids(sidebar.sessionList.mine.data)).toEqual(["saved"]);
+  expect(ids(sidebar.sessionList.all.data)).toEqual(["saved", "shared"]);
+  // Every other reader sees fetched rows only, so saved rows start no discovery or probes.
+  expect(sidebar.mine.data).toBeUndefined();
+  expect(ids(sidebar.all.data)).toEqual(["shared"]);
+  expect(ids(sidebar.inbox.data)).toEqual(["shared"]);
+  expect(sidebar.loadedRows.map((item) => item.id)).toEqual(["shared"]);
+  expect(ids(sidebar.loadedData)).toEqual(["shared"]);
+  expect(sidebar.inboxCount).toBe(1);
+  expect(directories.data).toBeUndefined();
+  expect(agents.data).toBeUndefined();
+});
+
+it("starts no agent discovery from saved rows", async () => {
+  viewer.id = "alice";
+  seedSavedSessionList("alice", [
+    wireListRow("saved", { agent_id: "ag_saved", agent_name: "saved-agent" }),
+  ]);
+  const json = (body: unknown) => Promise.resolve(Response.json(body));
+  fetchMock.mockImplementation((url: string) => {
+    const { pathname, searchParams } = new URL(url, "http://localhost");
+    // A deployment that hides a built-in looks up agents found only in sessions.
+    if (pathname === "/v1/agents") {
+      return json({
+        data: [
+          { id: "ag_claude", name: "claude-native-ui", harness: "claude-native", builtin: true },
+        ],
+        has_more: false,
+        suppressed_agent_names: ["codex-native-ui"],
+      });
+    }
+    if (pathname === "/v1/harnesses") return json({ data: [] });
+    if (pathname.endsWith("/agent")) return json({ id: "ag_saved", harness: "codex-native" });
+    if (searchParams.get("visibility") === "mine" && searchParams.get("pinned") !== "true") {
+      return Promise.resolve(new Response("{}", { status: 503 }));
+    }
+    return json(sessionRowsPage([]));
+  });
+  const { result } = renderHook(
+    () => ({
+      sidebar: useSidebarData(),
+      catalog: useAgentCatalog(true, { sessionAgents: true }),
+      picker: useAvailableAgents(),
+    }),
+    { wrapper },
+  );
+  await waitFor(() => expect(result.current.sidebar.sessionList.mine.data).toBeDefined());
+  await waitFor(() => expect(result.current.catalog.data).toBeDefined());
+  await waitFor(() => expect(result.current.picker.data).toBeDefined());
+  await act(async () => {});
+  expect(fetchMock.mock.calls.filter(([url]) => String(url).endsWith("/agent"))).toEqual([]);
+  expect(result.current.picker.data?.map((agent) => agent.id)).not.toContain("ag_saved");
+});
+
+it("shows the server's own list rows, saved on one load, after the next load fails", async () => {
+  viewer.id = "alice";
+  // The page the list endpoint returns, plus a row with only the fields it always sends.
+  const page = { ...WIRE_SESSION_PAGE, data: [...WIRE_SESSION_PAGE.data, WIRE_MINIMAL_ROW] };
+  const listed = page.data.map((item) => item.id).sort();
+  let ownListUp = true;
+  fetchMock.mockImplementation((url: string) => {
+    const { pathname, searchParams } = new URL(url, "http://localhost");
+    const ownList =
+      pathname === "/v1/sessions" &&
+      searchParams.get("visibility") === "mine" &&
+      searchParams.get("pinned") !== "true";
+    if (ownList && !ownListUp) return Promise.resolve(new Response("{}", { status: 503 }));
+    return Promise.resolve(Response.json(ownList ? page : sessionRowsPage([])));
+  });
+  const ids = (data: { pages: ConversationsPage[] } | undefined) =>
+    data?.pages.flatMap((item) => item.data.map((conversation) => conversation.id)).sort();
+  const firstLoad = renderHook(useSidebarData, { wrapper });
+  await waitFor(() => expect(firstLoad.result.current.mine.isSuccess).toBe(true));
+  expect(ids(firstLoad.result.current.mine.data)).toEqual(listed);
+  window.dispatchEvent(new Event("pagehide"));
+  firstLoad.unmount();
+  expect(
+    readSavedSessionList("alice")
+      ?.map((item) => item.id)
+      .sort(),
+  ).toEqual(listed);
+
+  // A reload whose list request fails.
+  client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } });
+  ownListUp = false;
+  const reload = renderHook(useSidebarData, { wrapper });
+  await waitFor(() => expect(reload.result.current.sessionList.mine.data).toBeDefined());
+  expect(reload.result.current.mine.data).toBeUndefined();
+  expect(ids(reload.result.current.sessionList.mine.data)).toEqual(listed);
+  expect(
+    reload.result.current.mine.savedData?.pages[0]?.data.find((item) => item.id === "sess_titled")
+      ?.title,
+  ).toBe("Example title");
 });

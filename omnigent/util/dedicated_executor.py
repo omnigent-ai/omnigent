@@ -82,3 +82,14 @@ class DedicatedExecutor:
         """
         call: Callable[[], _T] = functools.partial(func, *args, **kwargs)
         return await submit_thread_call(call, executor=self._get_executor())
+
+    def close(self, *, wait: bool = False) -> None:
+        """Release this pool; a later run starts a fresh one.
+
+        Cancel queued calls, but let running calls finish. The default does not
+        wait: a worker may need the calling event loop to finish its cleanup.
+        """
+        with self._lock:
+            executor, self._executor = self._executor, None
+        if executor is not None:
+            executor.shutdown(wait=wait, cancel_futures=True)

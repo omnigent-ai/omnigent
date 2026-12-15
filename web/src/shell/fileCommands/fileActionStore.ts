@@ -1,6 +1,7 @@
 // Requests to carry out a file action, from any surface. The app-wide
 // FileActionHost resolves each one against the target's current facts.
 
+import { useEffect } from "react";
 import { create } from "zustand";
 import type { FileCommandId } from "./model";
 import type { FileCommandTarget } from "./target";
@@ -24,9 +25,24 @@ export interface FileActionRequest {
 interface FileActionState {
   /** Requests not yet taken, oldest first, so one made before the last runs still runs. */
   pending: readonly FileActionRequest[];
+  /** How many hosts are mounted to run them; a page without one can't run a request. */
+  hosts: number;
 }
 
-export const useFileActionStore = create<FileActionState>(() => ({ pending: [] }));
+export const useFileActionStore = create<FileActionState>(() => ({ pending: [], hosts: 0 }));
+
+/** Marks a host as running requests while it's mounted. */
+export function useRegisterFileActionHost(): void {
+  useEffect(() => {
+    useFileActionStore.setState(({ hosts }) => ({ hosts: hosts + 1 }));
+    return () => useFileActionStore.setState(({ hosts }) => ({ hosts: hosts - 1 }));
+  }, []);
+}
+
+/** Whether a host is mounted, so a request made now runs. */
+export function useFileActionHostMounted(): boolean {
+  return useFileActionStore((state) => state.hosts > 0);
+}
 
 /** The request to run next, if any. */
 export const nextFileActionRequest = (state: FileActionState): FileActionRequest | null =>

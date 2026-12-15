@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import logging
 import os
@@ -38,6 +39,7 @@ import shutil
 import sys
 import tempfile
 import time
+import uuid
 from collections.abc import (
     AsyncIterator,
     Awaitable,
@@ -79,6 +81,7 @@ from omnigent.models.claude_model_vocabulary import (
 from omnigent.models.model_metadata import concrete_reported_model
 from omnigent.models.model_override import is_databricks_model_id
 from omnigent.runtime.mcp_tool_result import decode_mcp_image_result
+from omnigent.server.schemas import ElicitationRequestParams, ElicitationResult
 from omnigent.spec.types import RetryPolicy
 from omnigent.telemetry.surface import harness_client_surface
 from omnigent.util.json_serialization import json_dumps_transport_safe
@@ -104,6 +107,8 @@ from .executor import (
     ExecutorConfig,
     ExecutorError,
     ExecutorEvent,
+    ExecutorRuntimeConnection,
+    ExecutorUsage,
     LiveMcpHarnessNotRunning,
     LiveMcpReconnectRefused,
     LiveMcpServerStatus,
@@ -122,7 +127,15 @@ from .executor import (
     is_interruption_marker,
     without_tool_history,
 )
-from .native_attachments import framework_notices, unresolved_attachment_marker
+from .native_attachments import (
+    TEXT_INLINE_BUDGET_BYTES,
+    WORKSPACE_ATTACHMENT_DIR,
+    framework_notices,
+    materialize_workspace_attachment,
+    unresolved_attachment_marker,
+    uses_filesystem_delivery,
+    workspace_attachment_reference_line,
+)
 from .sandbox import (
     HarnessSandboxValidationError,
     SandboxPolicy,
@@ -132,6 +145,7 @@ from .sandbox import (
     get_backend,
     harness_sandbox_preparation,
     resolve_sandbox,
+    sandbox_hides_workspace_entry,
     validate_harness_sandbox,
     with_additional_read_roots,
     with_additional_write_files,
@@ -158,6 +172,12 @@ _REPLAYED_HISTORY_WINDOW_SHARE = 0.5
 _REPLAYED_HISTORY_BYTES_PER_TOKEN = 3
 # An image's token cost does not follow its encoded size; this also floors a PDF's estimate.
 _REPLAYED_ATTACHMENT_TOKEN_ESTIMATE = 2_000
+# One text upload may fill at most this share of the context window before it
+# is delivered to the workspace instead of the prompt.
+_TEXT_UPLOAD_WINDOW_SHARE = 0.25
+# The Omnigent file tools a workspace upload is read with.
+_SYS_OS_READ_TOOL = "sys_os_read"
+_SYS_OS_SHELL_TOOL = "sys_os_shell"
 
 # Claude Code forwards the ANTHROPIC_CUSTOM_HEADERS value verbatim as
 # request headers. The Databricks Unity Gateway only serves Claude requests
@@ -168,6 +188,11 @@ _DATABRICKS_CODING_AGENT_HEADER = "x-databricks-use-coding-agent-mode: true"
 
 CLAUDE_AUTH_FAILED_CODE = "claude_sdk_auth_failed"
 CLAUDE_AUTH_FAILED_TITLE = "Claude Code could not authenticate"
+CLAUDE_SAFETY_CHECK_UNAVAILABLE_CODE = "claude_sdk_safety_check_unavailable"
+CLAUDE_SAFETY_CHECK_UNAVAILABLE_TITLE = "Claude Code's safety check is unavailable"
+# PermissionDenied ``reason`` prefixes for auto mode's safety classifier failing to
+# answer (rate limited, overloaded, network error) rather than judging the call.
+_TRANSIENT_CLASSIFIER_DENIAL_REASONS = ("Classifier unavailable", "Stage 2 classifier error")
 # Failed ResultMessages carry no structured auth signal (unlike api_retry's
 # status), so Claude Code's (2.1.x) failure wording is the only input. A bare
 # "Run /login" is insufficient: billing/device-enrollment errors suggest it too.
@@ -188,6 +213,8 @@ _CLAUDE_AUTH_FAILURE_MARKERS = (
     "credential is expired or revoked",
     "invalid api key",
     "disabled api key authentication",
+    # The refresh timed out on another process's refresh lock; signing in again clears it.
+    "another claude code process is refreshing it",
 )
 
 # Claude Code ends its failure lines with "." or a " \u00b7 Run /login" clause.
@@ -240,12 +267,19 @@ ElicitationHandler: TypeAlias = Callable[
     [str, ToolArgs],
     Awaitable[bool],
 ]
+FormElicitationHandler: TypeAlias = Callable[
+    [str, ElicitationRequestParams], Awaitable[ElicitationResult]
+]
 
 # Adapter bridge: shows AskUserQuestion as a form; returns input+``answers`` or a deny reason.
 AskQuestionHandler: TypeAlias = Callable[
     [ToolArgs],
     Awaitable[dict[str, Any] | str],
 ]
+
+# Adapter bridge: reports a scheduled tool retry as
+# ``(tool_name, attempt, max_attempts, delay_seconds, error_code, message)``.
+ToolRetryNotifier: TypeAlias = Callable[[str, int, int, float, str, str], None]
 
 # Opaque SDK artifacts whose concrete shape we don't touch directly:
 # - ``SdkMcpTool``: returned by ``sdk.tool(...)`` decorator and passed back
@@ -869,6 +903,185 @@ def _to_anthropic_content_blocks(
     return result
 
 
+def _is_text_upload(block: object) -> bool:
+    """
+    Whether *block* is an upload :func:`_to_anthropic_content_blocks` inlines as text.
+
+    Checks the prefix only, so scanning a long history copies no payloads.
+    Files the upload route delivers through the filesystem are excluded:
+    their bytes are not text even when they reach this harness.
+
+    :param block: A message content block.
+    :returns: True for an ``input_file`` data URI of any type but PDF.
+    """
+    if not isinstance(block, dict) or block.get("type") != "input_file":
+        return False
+    media_type = _upload_media_type(block.get("file_data"))
+    if media_type is None or media_type == "application/pdf":
+        return False
+    filename = block.get("filename")
+    return not uses_filesystem_delivery(filename if isinstance(filename, str) else None, block)
+
+
+def _upload_media_type(file_data: object) -> str | None:
+    """
+    Read a data URI's media type as :func:`_parse_data_uri` does, without copying the payload.
+
+    :param file_data: An ``input_file`` block's ``file_data``, e.g. ``"data:text/csv;base64,..."``.
+    :returns: The media type, e.g. ``"text/csv"``, or ``None`` when it is not a data URI.
+    """
+    if not isinstance(file_data, str) or not file_data.startswith("data:"):
+        return None
+    header_end = file_data.find(",", 0, 512)
+    if header_end < 0:
+        return None
+    return file_data[5:header_end].replace(";base64", "")
+
+
+def _base64_decoded_size(payload: str) -> int:
+    """Return the byte length *payload* decodes to, e.g. ``3`` for ``"YWJj"``."""
+    return len(payload) * 3 // 4 - payload[-2:].count("=")
+
+
+def _text_upload_budget_bytes(context_window: int) -> int:
+    """
+    Raw size of the text uploads one message may inline.
+
+    :param context_window: The turn model's context window in tokens, e.g. ``200000``.
+    :returns: The smaller of :data:`TEXT_INLINE_BUDGET_BYTES` and the bytes
+        filling :data:`_TEXT_UPLOAD_WINDOW_SHARE` of the window.
+    """
+    window_share = int(
+        context_window * _TEXT_UPLOAD_WINDOW_SHARE * _REPLAYED_HISTORY_BYTES_PER_TOKEN
+    )
+    return min(TEXT_INLINE_BUDGET_BYTES, window_share)
+
+
+@dataclass(frozen=True)
+class _UploadReaders:
+    """
+    The agent's file tools a workspace upload is read with.
+
+    :param workspace: Absolute session working directory the ``sys_os_*``
+        tools are rooted at.
+    :param has_shell: Whether ``sys_os_shell`` can read byte ranges of a
+        file whose lines are too long to page with ``sys_os_read``.
+    """
+
+    workspace: pathlib.Path
+    has_shell: bool
+
+
+def _deliver_text_upload(
+    block: _JsonObject, payload: str, budget_bytes: int, readers: _UploadReaders
+) -> object:
+    """
+    Swap a text upload for a reference to a copy in the workspace.
+
+    :param block: The upload's content block.
+    :param payload: Its base64 payload.
+    :param budget_bytes: Largest size one line may have without ``sys_os_shell``,
+        since ``sys_os_read`` returns whole lines.
+    :param readers: Where the agent reads the copy, and with which tools.
+    :returns: An ``input_text`` block holding the reference line, or *block*
+        unchanged when the copy could not be written or read.
+    """
+    try:
+        raw = base64.b64decode(payload)
+    except ValueError:
+        return block
+    # Write what the model would have read inline, so the text reader opens it.
+    text = raw.decode("utf-8", errors="replace")
+    if "\x00" in text:
+        # The file reader treats NUL bytes as binary and would show no text.
+        return block
+    lines = text.splitlines(keepends=True)
+    long_lines = any(len(line.encode("utf-8")) > budget_bytes for line in lines)
+    if long_lines and not readers.has_shell:
+        return block
+    contents = text.encode("utf-8")
+    filename = block.get("filename")
+    path = materialize_workspace_attachment(
+        filename if isinstance(filename, str) else None, contents, readers.workspace
+    )
+    if path is None:
+        logger.warning("ClaudeSDKExecutor: keeping a large text upload inline")
+        return block
+    media_type = (_upload_media_type(block.get("file_data")) or "").partition(";")[0]
+    reference = workspace_attachment_reference_line(
+        path,
+        filename=filename if isinstance(filename, str) and filename else path.name,
+        media_type=media_type or "text/plain",
+        size_bytes=len(contents),
+        line_count=len(lines),
+        long_lines=long_lines,
+    )
+    return {"type": "input_text", "text": reference}
+
+
+def _deliver_message_text_uploads(
+    content: list[object], budget_bytes: int, readers: _UploadReaders
+) -> list[object]:
+    """
+    Keep one message's text uploads within *budget_bytes*, delivering the rest.
+
+    Uploads are kept inline in order while their total fits, so a replay
+    makes the same choice as the first turn.
+
+    :param content: The message's content blocks.
+    :param budget_bytes: Total raw size of the uploads the message may inline.
+    :param readers: Where the agent reads delivered uploads.
+    :returns: The content with delivered uploads replaced by reference lines.
+    """
+    delivered: list[object] = []
+    inlined_bytes = 0
+    for block in content:
+        if not _is_text_upload(block):
+            delivered.append(block)
+            continue
+        upload = cast(_JsonObject, block)
+        payload = str(upload["file_data"]).partition(",")[2]
+        size = _base64_decoded_size(payload)
+        if inlined_bytes + size <= budget_bytes:
+            inlined_bytes += size
+            delivered.append(upload)
+            continue
+        replacement = _deliver_text_upload(upload, payload, budget_bytes, readers)
+        if replacement is upload:
+            inlined_bytes += size
+        delivered.append(replacement)
+    return delivered
+
+
+def _deliver_text_uploads(
+    messages: list[Message], budget_bytes: int, readers: _UploadReaders
+) -> list[Message]:
+    """
+    Deliver user messages' text uploads over *budget_bytes* to the workspace.
+
+    Applies to the latest message and to replayed history alike, so a reload
+    sends the same reference line as the first turn instead of the bytes.
+
+    :param messages: Conversation history as inner :class:`Message` dicts.
+    :param budget_bytes: Total raw size of the uploads one message may inline.
+    :param readers: Where the agent reads delivered uploads.
+    :returns: The messages, with changed ones copied.
+    """
+    delivered: list[Message] = []
+    for message in messages:
+        content = message.get("content")
+        if (
+            message.get("role") != "user"
+            or not isinstance(content, list)
+            or not any(map(_is_text_upload, content))
+        ):
+            delivered.append(message)
+            continue
+        swapped = _deliver_message_text_uploads(content, budget_bytes, readers)
+        delivered.append({**message, "content": swapped})
+    return delivered
+
+
 async def _multimodal_message_iter(
     content_blocks: list[_JsonObject],
     *,
@@ -906,19 +1119,59 @@ _NO_SANDBOX_ENV = "OMNIGENT_CLAUDE_SDK_NO_SANDBOX"
 _CLAUDE_PATH_ENV = "OMNIGENT_CLAUDE_PATH"
 
 
+def _call_context_tokens(call_usage: dict[str, Any]) -> int:  # type: ignore[explicit-any]
+    """Window fill after one model call: its prompt plus its reply.
+
+    :param call_usage: One API call's ``usage`` dict, e.g.
+        ``{"input_tokens": 500, "cache_read_input_tokens": 10300, "output_tokens": 40}``.
+    :returns: ``input + cache_creation + cache_read + output`` for that call.
+    """
+    return sum(
+        call_usage.get(key) or 0
+        for key in (
+            "input_tokens",
+            "cache_creation_input_tokens",
+            "cache_read_input_tokens",
+            "output_tokens",
+        )
+    )
+
+
+def _main_session_call_usage(
+    usage: object,
+    parent_tool_use_id: object,
+) -> dict[str, Any] | None:  # type: ignore[explicit-any]
+    """Return one main-session model call's usage, or ``None`` to ignore it.
+
+    Subagent (Task tool) traffic carries a ``parent_tool_use_id`` and never
+    measures the parent's window; an empty or all-zero usage (a synthetic
+    message) measures nothing.
+
+    :param usage: The call's ``usage`` payload as the SDK delivered it.
+    :param parent_tool_use_id: The message's ``parent_tool_use_id``; ``None``
+        for the main session.
+    :returns: A copy of ``usage``, or ``None``.
+    """
+    if parent_tool_use_id is not None or not isinstance(usage, dict):
+        return None
+    if not _call_context_tokens(usage):
+        return None
+    return dict(usage)
+
+
 def _usage_from_observed_call(
     last_call_usage: dict[str, Any] | None,  # type: ignore[explicit-any]
     model: str | None,
 ) -> dict[str, Any] | None:  # type: ignore[explicit-any]
-    """Synthesize turn usage from the last observed ``message_start`` call.
+    """Synthesize turn usage from the last observed main-session call.
 
     Used when a turn ends without ``ResultMessage`` usage (early stream
-    close, terminal error, executor exception): the per-call prompt size
-    from the most recent ``message_start`` is the best available window
-    fill, so the context-occupancy meter can still advance.
+    close, terminal error, executor exception): the most recent call's
+    usage is the best available window fill, so the context-occupancy
+    meter can still advance.
 
-    :param last_call_usage: The last ``message_start`` event's
-        ``message.usage`` dict, or ``None`` when no API call started.
+    :param last_call_usage: The last main-session call's usage dict, or
+        ``None`` when no API call started.
     :param model: Harness-reported model for cost pricing, e.g.
         ``"claude-sonnet-4-20250514"``.
     :returns: A usage dict shaped like ``TurnComplete.usage``
@@ -928,8 +1181,6 @@ def _usage_from_observed_call(
     if last_call_usage is None:
         return None
     ctx_in = last_call_usage.get("input_tokens") or 0
-    ctx_cc = last_call_usage.get("cache_creation_input_tokens") or 0
-    ctx_cr = last_call_usage.get("cache_read_input_tokens") or 0
     # ``total_tokens`` is billing-shaped (non-cache input only, no output on
     # an incomplete turn); ``context_tokens`` is window fill, so it includes
     # the cache buckets. The two intentionally differ.
@@ -937,7 +1188,7 @@ def _usage_from_observed_call(
         "input_tokens": ctx_in,
         "output_tokens": 0,
         "total_tokens": ctx_in,
-        "context_tokens": ctx_in + ctx_cc + ctx_cr,
+        "context_tokens": _call_context_tokens(last_call_usage),
         "model": model,
     }
 
@@ -1091,6 +1342,7 @@ class _ManagedMcpRelay:
 class _ClaudeClientState:
     client: _ClaudeClient
     model: str | None
+    runtime_connection: ExecutorRuntimeConnection | None = field(default=None, kw_only=True)
     static_key_file: PrivateStaticKeyFile | None = None
     settings_file: pathlib.Path | None = None
     loop: asyncio.AbstractEventLoop | None = None
@@ -1113,6 +1365,50 @@ class _ClaudeClientState:
     interrupted: bool = False
     # Whether the next query must carry the runner's interruption marker.
     interruption_marker_pending: bool = False
+    # Last measured window fill, reported again for a turn whose provider gives
+    # only a multi-call total, which is not a context measurement.
+    last_context_tokens: int | None = None
+    # Ends safety-check backoffs at once: set on interrupt or when retries run out.
+    interrupt_requested: asyncio.Event = field(default_factory=asyncio.Event)
+    # Retries granted this query while auto mode's safety check was unavailable.
+    safety_check_retries: int = 0
+    # The current retry round: the model step (message id) it began in and the loop
+    # time its backoff ends. Calls of that step, or denied before then, join it.
+    safety_check_round_step: str | None = None
+    # The call that opened the round, to learn its step if the hook ran first.
+    safety_check_round_call: str | None = None
+    safety_check_backoff_until: float = 0.0
+    # Model step (message id) of each tool call of this query still awaiting a result.
+    safety_check_calls: dict[str, str | None] = field(default_factory=dict)
+    # Keys of calls denied because the safety check was unavailable.
+    safety_check_denied_keys: set[str] = field(default_factory=set)
+    # Calls already granted a retry; a repeat denial of one never joins a round.
+    safety_check_retried_ids: set[str] = field(default_factory=set)
+    # Why the query was stopped after the safety-check retries ran out.
+    safety_check_failure: str | None = None
+
+
+def _safety_check_error(
+    failure: str,
+    usage: ExecutorUsage | None,
+    runtime_connection: ExecutorRuntimeConnection | None,
+) -> ExecutorError:
+    """The turn's error once safety-check retries ran out and its query was stopped."""
+    return ExecutorError(
+        message=failure,
+        usage=usage,
+        code=CLAUDE_SAFETY_CHECK_UNAVAILABLE_CODE,
+        title=CLAUDE_SAFETY_CHECK_UNAVAILABLE_TITLE,
+        remediation='Send another message, such as "continue", to retry the call.',
+        runtime_connection=runtime_connection,
+        preserve_session=True,
+    )
+
+
+def _tool_call_key(tool_name: str, tool_input: object) -> str:
+    """Identify a tool call by a digest of its name and input."""
+    encoded = json.dumps([tool_name, tool_input], sort_keys=True, default=str)
+    return hashlib.sha256(encoded.encode()).hexdigest()
 
 
 def _recording_consents(
@@ -2672,15 +2968,18 @@ class ClaudeSDKExecutor(Executor):
         # the Omnigent elicitation system rather than silently allowed.
         # ``None`` until the adapter installs it on first use.
         self._elicitation_handler: ElicitationHandler | None = None
+        self._form_elicitation_handler: FormElicitationHandler | None = None
         # AskUserQuestion bridge installed by ExecutorAdapter; None until wired.
         self._ask_question_handler: AskQuestionHandler | None = None
+        # Retry-status bridge installed by ExecutorAdapter; None until wired.
+        self._tool_retry_notifier: ToolRetryNotifier | None = None
         # Live Claude SDK clients keyed by Omnigent session id.
         self._clients: dict[str, _ClaudeClientState] = {}
         self._pending_framework_context: dict[str, str] = {}
         # Session keys whose Claude harness process crashed and must not be reused.
         self._crashed_sessions: dict[str, str] = {}
-        # Force-close tasks for clients evicted on turn cancellation, kept
-        # referenced so they are not GC'd mid-close.
+        # Force-close tasks for clients evicted on turn cancellation and
+        # safety-check interrupts, kept referenced so they are not GC'd mid-run.
         self._cancel_close_tasks: set[asyncio.Task[None]] = set()
 
         # True when the gateway transport was derived from a ~/.databrickscfg
@@ -2889,6 +3188,24 @@ class ClaudeSDKExecutor(Executor):
         model: str | None,
         static_api_key: str | None = None,
     ) -> _ClaudeClient:
+        state = await self._get_or_create_client_state(
+            sdk,
+            session_key=session_key,
+            options=options,
+            model=model,
+            static_api_key=static_api_key,
+        )
+        return state.client
+
+    async def _get_or_create_client_state(
+        self,
+        sdk: _ClaudeSDK,
+        *,
+        session_key: str,
+        options: SdkOptions,
+        model: str | None,
+        static_api_key: str | None = None,
+    ) -> _ClaudeClientState:
         state = self._clients.get(session_key)
         if state is None:
             mcp_auth = _claude_mcp_auth_statuses()
@@ -2931,7 +3248,10 @@ class ClaudeSDKExecutor(Executor):
                     settings["apiKeyHelper"] = helper
                     options.settings = json.dumps(settings, separators=(",", ":"))
                 client = sdk.ClaudeSDKClient(
-                    options, transport=compaction_transport(options, transcript)
+                    options,
+                    transport=compaction_transport(
+                        options, transcript, elicitation_handler=self._handle_mcp_elicitation
+                    ),
                 )
             except BaseException:
                 options.stderr = original_stderr
@@ -2982,6 +3302,9 @@ class ClaudeSDKExecutor(Executor):
                             _unset_env_var("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS")
                         )
                     await asyncio.wait_for(client.connect(), timeout=_CONNECT_TIMEOUT_SECONDS)
+                runtime_connection = ExecutorRuntimeConnection(
+                    id=uuid.uuid4().hex, harness="claude-sdk", session_key=session_key
+                )
                 connected = True
             except TimeoutError as exc:
                 tail = "\n".join(line.rstrip() for line in connect_stderr[-40:])
@@ -3032,6 +3355,7 @@ class ClaudeSDKExecutor(Executor):
             state = _ClaudeClientState(
                 client=client,
                 model=model,
+                runtime_connection=runtime_connection,
                 static_key_file=key_file,
                 settings_file=settings_file,
                 loop=asyncio.get_running_loop(),
@@ -3041,12 +3365,13 @@ class ClaudeSDKExecutor(Executor):
                 mcp_auth=mcp_auth,
             )
             self._clients[session_key] = state
-            return client
+            self._crashed_sessions.pop(session_key, None)
+            return state
 
         if state.model != model:
             await state.client.set_model(model)
             state.model = model
-        return state.client
+        return state
 
     def _consented_relay_executor(
         self, tool_executor: ToolExecutor, consents: _RelayConsents
@@ -3101,7 +3426,7 @@ class ClaudeSDKExecutor(Executor):
         )
 
     async def _prepare_managed_cli(
-        self, options: SdkOptions, relay_tools: list[ToolSpec] | None
+        self, options: SdkOptions, relay_tools: list[ToolSpec] | None, session_key: str
     ) -> tuple[_ManagedMcpRelay | None, str | None]:
         """Point a new CLI's managed relay entry at its own relay, or at nothing.
 
@@ -3115,11 +3440,12 @@ class ClaudeSDKExecutor(Executor):
         from omnigent.harnesses.claude_native.bridge import MANAGED_MCP_RELAY_ENV_NAMES
 
         relay = None
-        if relay_tools is not None and self._tool_executor is not None:
+        tool_executor = self._query_tool_executor(session_key, [options])
+        if relay_tools is not None and tool_executor is not None:
             consents = _RelayConsents()
             relay = _ManagedMcpRelay(
                 relay_tools,
-                self._consented_relay_executor(self._tool_executor, consents),
+                self._consented_relay_executor(tool_executor, consents),
                 asyncio.get_running_loop(),
             )
             options.env.update(relay.env)
@@ -3187,12 +3513,31 @@ class ClaudeSDKExecutor(Executor):
         state.mcp_auth = {name: status for name, status in current.items() if name not in retry}
         return True
 
-    async def close_session(self, session_key: str) -> None:
-        self._crashed_sessions.pop(session_key, None)
-        await self._close_live_client(session_key)
+    async def close_session(
+        self, session_key: str, *, expected_client: _ClaudeClient | None = None
+    ) -> None:
+        current = self._clients.get(session_key)
+        if expected_client is None or (current is not None and current.client is expected_client):
+            self._crashed_sessions.pop(session_key, None)
+        await self._close_live_client(session_key, expected_client=expected_client)
 
-    async def _close_live_client(self, session_key: str) -> None:
-        state = self._clients.pop(session_key, None)
+    def _detach_client_state(
+        self, session_key: str, expected_client: _ClaudeClient | None
+    ) -> _ClaudeClientState | None:
+        """Detach only the captured client when retiring a particular turn."""
+        state = self._clients.get(session_key)
+        if state is None or (expected_client is not None and state.client is not expected_client):
+            return None
+        return self._clients.pop(session_key)
+
+    def _has_replacement_client(self, session_key: str, client: _ClaudeClient) -> bool:
+        state = self._clients.get(session_key)
+        return state is not None and state.client is not client
+
+    async def _close_live_client(
+        self, session_key: str, *, expected_client: _ClaudeClient | None = None
+    ) -> None:
+        state = self._detach_client_state(session_key, expected_client)
         if state is None:
             return
         try:
@@ -3252,8 +3597,10 @@ class ClaudeSDKExecutor(Executor):
             return f"Check your selected ~/.databrickscfg profile; re-authenticate with `{login}`."
         return _claude_auth_remediation(databricks_profile=False, gateway=bool(self._gateway))
 
-    def _evict_client_on_cancel(self, session_key: str) -> None:
-        state = self._clients.pop(session_key, None)
+    def _evict_client_on_cancel(
+        self, session_key: str, *, expected_client: _ClaudeClient | None = None
+    ) -> None:
+        state = self._detach_client_state(session_key, expected_client)
         if state is None:
             return
         # Close in the background: an await here runs under an in-flight
@@ -3287,7 +3634,7 @@ class ClaudeSDKExecutor(Executor):
             session_key,
             returncode,
         )
-        await self._close_live_client(session_key)
+        await self._close_live_client(session_key, expected_client=state.client)
 
     async def close(self) -> None:
         async def release_owned_resources() -> None:
@@ -3333,11 +3680,14 @@ class ClaudeSDKExecutor(Executor):
         if state.interrupted:
             return True
         state.interrupted = True
+        state.interrupt_requested.set()
         try:
             await asyncio.wait_for(state.client.interrupt(), timeout=_INTERRUPT_TIMEOUT_SECONDS)
             return True
         except asyncio.CancelledError:
             state.interrupted = False
+            if state.safety_check_failure is None:
+                state.interrupt_requested.clear()
             raise
         except Exception as exc:  # noqa: BLE001 — interrupt is best-effort
             logger.warning(
@@ -3348,7 +3698,7 @@ class ClaudeSDKExecutor(Executor):
         # The turn may still be running, so drop the session; the next turn
         # replays history, including the interruption marker, in a fresh one.
         try:
-            await self.close_session(session_key)
+            await self.close_session(session_key, expected_client=state.client)
             return True
         except Exception as exc:  # noqa: BLE001 — close failures surface via False return
             logger.warning(
@@ -3383,6 +3733,9 @@ class ClaudeSDKExecutor(Executor):
 
         transport = getattr(client, "_transport", None)
         if transport is not None:
+            cancel_elicitations = getattr(transport, "cancel_pending_elicitations", None)
+            if cancel_elicitations is not None:
+                await cancel_elicitations()
             # The SDK's stderr reader changed shape across revs: current
             # claude-agent-sdk (>=0.2.x) exposes a single ``_stderr_task``
             # TaskHandle with ``cancel()``; older revs an anyio
@@ -3616,6 +3969,206 @@ class ClaudeSDKExecutor(Executor):
         hooks.setdefault("UserPromptSubmit", []).append(hook_matcher(hooks=[add_context]))
         options.hooks = hooks
 
+    def _install_safety_check_retry_hook(
+        self, sdk: _ClaudeSDK, options: SdkOptions, session_key: str
+    ) -> None:
+        """Retry a tool call auto mode denied only because its safety check was unavailable.
+
+        Claude Code runs the auto-mode classifier itself and denies the call when the
+        classifier cannot be reached. Its ``PermissionDenied`` hook may answer
+        ``retry``, which tells the model to call the tool again; the denied call never
+        ran, so a retry cannot run it twice. Each retry round waits out a backoff from
+        the session's retry policy; calls denied in the same model step share it. When
+        the rounds run out, the query is stopped so the model does not follow the
+        denial's advice to switch to read-only tools, which need the same check.
+        """
+        hook_matcher = getattr(sdk, "HookMatcher", None)
+        if hook_matcher is None or self._permission_mode != "auto":
+            return
+        policy = self._retry_policy
+        # The CLI abandons a hook after its timeout, so no backoff may outlast it.
+        hook_timeout = policy.backoff_max_s * 2 + 30.0
+        max_delay = hook_timeout - 30.0
+
+        async def retry_unavailable_check(
+            payload: object, tool_use_id: str | None, _context: object
+        ) -> _JsonObject:
+            if not isinstance(payload, dict):
+                return {}
+            reason = payload.get("reason")
+            if not isinstance(reason, str) or not reason.startswith(
+                _TRANSIENT_CLASSIFIER_DENIAL_REASONS
+            ):
+                # A classifier verdict is final.
+                return {}
+            state = self._clients.get(session_key)
+            if state is None or getattr(state.client, "options", options) is not options:
+                # A hook of a client this session has since replaced.
+                return {}
+            # An interrupt aborts the classifier too, which reads as unavailable.
+            if state.interrupted or state.safety_check_failure is not None:
+                return {}
+            tool_name = str(payload.get("tool_name") or "the tool")
+            state.safety_check_denied_keys.add(
+                _tool_call_key(tool_name, payload.get("tool_input"))
+            )
+            step = state.safety_check_calls.get(tool_use_id or "")
+            loop = asyncio.get_running_loop()
+            if tool_use_id not in state.safety_check_retried_ids and (
+                loop.time() < state.safety_check_backoff_until
+                or (step is not None and step == state.safety_check_round_step)
+            ):
+                # Calls denied together, or in the round's model step, share its backoff.
+                delay = max(0.0, state.safety_check_backoff_until - loop.time())
+            else:
+                if state.safety_check_retries >= policy.max_retries:
+                    self._stop_query_for_safety_check(session_key, state, tool_name)
+                    return {}
+                state.safety_check_retries += 1
+                attempt = state.safety_check_retries
+                delay = min(policy.compute_backoff_delay(retry_index=attempt), max_delay)
+                state.safety_check_backoff_until = loop.time() + delay
+                state.safety_check_round_step = step
+                state.safety_check_round_call = tool_use_id
+                logger.warning(
+                    "Auto-mode safety check unavailable for %s; retry %d/%d in %.1fs "
+                    "(session %s): %s",
+                    tool_name,
+                    attempt,
+                    policy.max_retries,
+                    delay,
+                    session_key,
+                    reason,
+                )
+                if self._tool_retry_notifier is not None:
+                    self._tool_retry_notifier(
+                        tool_name,
+                        attempt + 1,
+                        policy.max_retries + 1,
+                        round(delay, 2),
+                        "safety_check_unavailable",
+                        f"Waiting for Claude Code's auto-mode safety check to approve "
+                        f"{tool_name}; the check is temporarily unavailable "
+                        "(for example, rate limited).",
+                    )
+            with suppress(TimeoutError):
+                await asyncio.wait_for(state.interrupt_requested.wait(), timeout=delay)
+            if state.interrupted or state.safety_check_failure is not None:
+                return {}
+            if tool_use_id:
+                state.safety_check_retried_ids.add(tool_use_id)
+            return {"hookSpecificOutput": {"hookEventName": "PermissionDenied", "retry": True}}
+
+        async def refill_after_run(
+            payload: object, _tool_use_id: str | None, _context: object
+        ) -> _JsonObject:
+            # Post-tool hooks fire only for calls that ran, whatever their result.
+            if not isinstance(payload, dict):
+                return {}
+            state = self._clients.get(session_key)
+            if state is None or getattr(state.client, "options", options) is not options:
+                return {}
+            key = _tool_call_key(str(payload.get("tool_name") or ""), payload.get("tool_input"))
+            if key in state.safety_check_denied_keys:
+                # The check approved a call it could not judge before.
+                state.safety_check_denied_keys.discard(key)
+                state.safety_check_retries = 0
+            return {}
+
+        async def refuse_after_stop(
+            _payload: object, _tool_use_id: str | None, _context: object
+        ) -> _JsonObject:
+            # Stopping the query is asynchronous; no tool may start in the meantime.
+            state = self._clients.get(session_key)
+            if state is None or state.safety_check_failure is None:
+                return {}
+            return {
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": state.safety_check_failure,
+                }
+            }
+
+        hooks = dict(getattr(options, "hooks", None) or {})
+        hooks.setdefault("PermissionDenied", []).append(
+            hook_matcher(timeout=hook_timeout, hooks=[retry_unavailable_check])
+        )
+        hooks.setdefault("PreToolUse", []).append(hook_matcher(hooks=[refuse_after_stop]))
+        for event in ("PostToolUse", "PostToolUseFailure"):
+            hooks.setdefault(event, []).append(hook_matcher(hooks=[refill_after_run]))
+        options.hooks = hooks
+
+    def _stop_query_for_safety_check(
+        self, session_key: str, state: _ClaudeClientState, tool_name: str
+    ) -> None:
+        """Interrupt the query once safety-check retries run out; the turn reports why."""
+        if state.safety_check_failure is not None:
+            return
+        retries = self._retry_policy.max_retries
+        failure = (
+            f"Claude Code's auto-mode safety check was still unavailable after {retries} "
+            f"{'retry' if retries == 1 else 'retries'}, so {tool_name} did not run. "
+            "The check is temporarily unavailable (for example, rate limited); "
+            "read-only Omnigent tools need the same check."
+        )
+        state.safety_check_failure = failure
+        # Release sibling calls still waiting out a backoff.
+        state.interrupt_requested.set()
+
+        async def interrupt() -> None:
+            try:
+                await asyncio.wait_for(
+                    state.client.interrupt(), timeout=_INTERRUPT_TIMEOUT_SECONDS
+                )
+            except Exception as exc:  # noqa: BLE001 — fall back to closing the session
+                logger.warning(
+                    "Claude SDK interrupt after safety-check retries failed for session %s: %s",
+                    session_key,
+                    exc,
+                )
+                if state.safety_check_failure is not failure:
+                    # The stopped query already ended and a new one started.
+                    return
+                # As in ``interrupt_session``: a query that may still run is dropped,
+                # and the next turn replays history in a fresh client.
+                try:
+                    await self.close_session(session_key, expected_client=state.client)
+                except Exception as close_exc:  # noqa: BLE001 — best-effort cleanup
+                    logger.warning(
+                        "Claude SDK close after safety-check retries failed for session %s: %s",
+                        session_key,
+                        close_exc,
+                    )
+
+        task = asyncio.get_running_loop().create_task(interrupt())
+        self._cancel_close_tasks.add(task)
+        task.add_done_callback(self._cancel_close_tasks.discard)
+
+    def _query_tool_executor(
+        self, session_key: str, built_options: list[SdkOptions]
+    ) -> ToolExecutor | None:
+        """The tool executor for the CLI built with ``built_options[0]``, guarded.
+
+        Stopping a query after the safety-check retries run out is asynchronous, so a
+        call the CLI starts in the meantime, or after its session was closed, must
+        not run.
+        """
+        tool_executor = self._tool_executor
+        if tool_executor is None:
+            return None
+
+        async def run_tool(name: str, arguments: ToolArgs) -> ToolResult:
+            options = built_options[0]
+            state = self._clients.get(session_key)
+            if state is None or getattr(state.client, "options", options) is not options:
+                return {"error": "This Claude Code session has ended.", "blocked": True}
+            if state.safety_check_failure is not None:
+                return {"error": state.safety_check_failure, "blocked": True}
+            return await tool_executor(name, arguments)
+
+        return run_tool
+
     def _install_subagent_router_hook(
         self,
         sdk: _ClaudeSDK,
@@ -3707,6 +4260,26 @@ class ClaudeSDKExecutor(Executor):
     # The SDK awaits hook callbacks with no cap, so this is the human-answer
     # ceiling; it matches the native path's 24h permission-hook timeout.
     _ASK_QUESTION_HOOK_TIMEOUT_S: float = 86400.0
+
+    async def _handle_mcp_elicitation(self, payload: Message) -> Message:
+        """Forward CLI-owned MCP prompts through the active Omnigent turn."""
+        handler = self._form_elicitation_handler
+        if handler is None:
+            return {"action": "cancel"}
+        try:
+            params = ElicitationRequestParams(
+                mode=payload.get("mode", "form"),
+                message=payload["message"],
+                requestedSchema=payload.get("requested_schema"),
+                url=payload.get("url"),
+                policy_name="claude_sdk_mcp_elicitation" if payload.get("mode") == "url" else None,
+            )
+            async with asyncio.timeout(self._ASK_QUESTION_HOOK_TIMEOUT_S):
+                result = await handler(f"elicit_{uuid.uuid4().hex}", params)
+            return result.model_dump(exclude_none=True)
+        except Exception:
+            logger.exception("MCP elicitation failed; cancelling the request")
+            return {"action": "cancel"}
 
     def _install_ask_user_question_hook(
         self,
@@ -4078,6 +4651,10 @@ class ClaudeSDKExecutor(Executor):
             return
         await self._evict_terminated_client(session_key)
         resume_session = session_key in self._clients
+        # A live client already holds earlier turns, so only new input is delivered.
+        messages = await self._deliver_large_text_uploads(
+            messages, tools, cfg, latest_only=resume_session
+        )
         prompt = (
             self._build_prompt(
                 messages,
@@ -4107,11 +4684,12 @@ class ClaudeSDKExecutor(Executor):
                 try:
                     rebuild = not await self._reconnect_signed_in_mcp_servers(state)
                 except asyncio.CancelledError:
-                    self._evict_client_on_cancel(session_key)
+                    self._evict_client_on_cancel(session_key, expected_client=state.client)
                     raise
             if rebuild:
-                await self._close_live_client(session_key)
+                await self._close_live_client(session_key, expected_client=state.client)
                 resume_session = False
+                messages = await self._deliver_large_text_uploads(messages, tools, cfg)
                 prompt = await self._fresh_session_prompt(messages, cfg)
 
         from omnigent.harnesses.claude_native.bridge import (
@@ -4124,6 +4702,8 @@ class ClaudeSDKExecutor(Executor):
         # ``McpServerConfig`` union is opaque to us — we pass through
         # whatever ``create_sdk_mcp_server`` returns.
         mcp_servers: dict[str, Any] = {}  # type: ignore[explicit-any]
+        # Filled once the options exist; the tool guard reads it.
+        built_options: list[SdkOptions] = []
         # Tools a new client's CLI reaches through the managed relay entry instead.
         managed_relay_tools: list[ToolSpec] | None = None
         omnigent_tools_reachable = bool(tools)
@@ -4140,7 +4720,9 @@ class ClaudeSDKExecutor(Executor):
             mcp_servers[_OMNIGENT_MCP_SERVER_NAME] = sdk.create_sdk_mcp_server(
                 name=_OMNIGENT_MCP_SERVER_NAME,
                 version="1.0.0",
-                tools=_build_mcp_tools(tools, self._tool_executor),
+                tools=_build_mcp_tools(
+                    tools, self._query_tool_executor(session_key, built_options)
+                ),
             )
         if omnigent_tools_reachable:
             system_prompt = _augment_system_prompt_for_omnigent_mcp_tools(
@@ -4354,6 +4936,7 @@ class ClaudeSDKExecutor(Executor):
             # (their default is "omitted").
             options_kwargs["thinking"] = {"type": "adaptive", "display": "summarized"}
         options = sdk.ClaudeAgentOptions(**options_kwargs)
+        built_options.append(options)
         if self._cli_path:
             options.cli_path = self._cli_path
         if model:
@@ -4370,6 +4953,7 @@ class ClaudeSDKExecutor(Executor):
 
         self._install_subagent_router_hook(sdk, options, model)
         self._install_framework_context_hook(sdk, options, session_key)
+        self._install_safety_check_retry_hook(sdk, options, session_key)
         self._install_ask_user_question_hook(sdk, options)
         if "Bash" in base_tools:
             self._install_bash_policy_hook(sdk, options)
@@ -4415,19 +4999,18 @@ class ClaudeSDKExecutor(Executor):
         # the complete AssistantMessage for the same content).
         got_stream_events = False
 
-        # Per-API-call prompt usage from the most recent ``message_start``
-        # stream event. A single user turn can drive MANY internal API
-        # calls (the SDK's tool loop), and ``ResultMessage.usage`` reports
-        # the CUMULATIVE total across all of them — so summing its cache
-        # buckets over-counts context, because each iteration re-sends the
-        # whole (growing) conversation and those prompt tokens get tallied
-        # once per call. For context-window fill we want only the LAST
-        # call's prompt size: that single prompt already contains the full
-        # conversation that carries into the next turn. We capture each
-        # ``message_start``'s ``message.usage`` here and keep the latest,
-        # mirroring how the openai-agents executor uses ``raw_responses[-1]``
-        # for ``context_tokens``. ``None`` until the first call starts.
+        # Usage of the most recent main-session API call. One user turn can
+        # drive many calls (the SDK's tool loop), and ``ResultMessage.usage``
+        # sums them all, so it counts the resent history once per call. Window
+        # fill is the LAST call's prompt plus its reply. Streaming providers
+        # report a call via ``message_start`` (prompt) and ``message_delta``
+        # (final output); non-streaming ones via the completed
+        # ``AssistantMessage.usage``. Subagent calls never count. ``None``
+        # until the first call is observed.
         last_call_usage: dict[str, Any] | None = None  # type: ignore[explicit-any]
+        # The streamed main-session call that ``message_delta`` completes;
+        # ``None`` when its ``message_start`` carried no usage.
+        open_main_call: dict[str, Any] | None = None  # type: ignore[explicit-any]
 
         def _build_compaction_complete_event() -> ExecutorEvent | None:
             from omnigent.inner.executor import CompactionComplete
@@ -4455,10 +5038,10 @@ class ClaudeSDKExecutor(Executor):
         # Freeze the full turn environment before a new contained CLI starts.
         if (managed_mcp or brokered) and session_key not in self._clients:
             mcp_relay, cli_launcher = await self._prepare_managed_cli(
-                options, managed_relay_tools if managed_mcp else None
+                options, managed_relay_tools if managed_mcp else None, session_key
             )
         try:
-            client = await self._get_or_create_client(
+            client_state = await self._get_or_create_client_state(
                 sdk,
                 session_key=session_key,
                 options=options,
@@ -4468,9 +5051,10 @@ class ClaudeSDKExecutor(Executor):
         except BaseException:
             await asyncio.to_thread(_release_client_cli, mcp_relay, cli_launcher)
             raise
+        client = client_state.client
+        runtime_connection = client_state.runtime_connection
         if mcp_relay is not None or cli_launcher is not None:
-            state = self._clients[session_key]
-            state.mcp_relay, state.cli_launcher = mcp_relay, cli_launcher
+            client_state.mcp_relay, client_state.cli_launcher = mcp_relay, cli_launcher
 
         # ── LLM_REQUEST policy evaluation ────────────────────────
         # If the executor adapter installed a ``_policy_evaluator``
@@ -4499,30 +5083,28 @@ class ClaudeSDKExecutor(Executor):
             _req_verdict = await _policy_eval("PHASE_LLM_REQUEST", _req_data)
             if _req_verdict.action == "POLICY_ACTION_DENY":
                 _deny_reason = _req_verdict.reason or "no reason given"
-                yield ExecutorError(message=f"LLM call denied by policy: {_deny_reason}")
+                yield ExecutorError(
+                    message=f"LLM call denied by policy: {_deny_reason}",
+                    runtime_connection=runtime_connection,
+                    preserve_session=self._has_replacement_client(session_key, client),
+                )
                 return
 
-        transcript = self._clients[session_key].transcript
+        transcript = client_state.transcript
         compaction_generation = transcript.generation
 
-        notice_messages = messages
-        if resume_session:
-            notice_messages = []
-            for message in reversed(without_tool_history(messages)):
-                if message.get("role") != "user":
-                    break
-                notice_messages.insert(0, message)
-                if is_interruption_marker(message):
-                    break
-        self._pending_framework_context[session_key] = "\n\n".join(
-            notice
-            for message in notice_messages
-            if message.get("role") == "user"
-            for notice in framework_notices(message.get("content"))
-        )
-        client_state = self._clients.get(session_key)
+        self._pending_framework_context[session_key] = _current_turn_notices(messages)
         if client_state is not None:
             client_state.interrupted = False
+            client_state.interrupt_requested.clear()
+            client_state.safety_check_retries = 0
+            client_state.safety_check_round_step = None
+            client_state.safety_check_round_call = None
+            client_state.safety_check_backoff_until = 0.0
+            client_state.safety_check_calls.clear()
+            client_state.safety_check_denied_keys.clear()
+            client_state.safety_check_retried_ids.clear()
+            client_state.safety_check_failure = None
         try:
             try:
                 sdk_prompt: str | AsyncIterator[_JsonObject]
@@ -4578,17 +5160,35 @@ class ClaudeSDKExecutor(Executor):
 
                         if evt_type == "message_start":
                             # Each ``message_start`` opens one API call and
-                            # carries that call's prompt-side usage
-                            # (input + cache buckets). Keep the latest so
-                            # ``context_tokens`` reflects the final call's
-                            # prompt — the true context size — instead of
-                            # ``ResultMessage.usage``'s cumulative sum across
-                            # every tool-loop iteration.
+                            # carries its prompt-side usage.
                             msg_obj = evt.get("message")
-                            if isinstance(msg_obj, dict):
-                                call_usage = msg_obj.get("usage")
-                                if isinstance(call_usage, dict) and call_usage:
-                                    last_call_usage = call_usage
+                            parent_id = getattr(stream_evt, "parent_tool_use_id", None)
+                            call_usage = _main_session_call_usage(
+                                msg_obj.get("usage") if isinstance(msg_obj, dict) else None,
+                                parent_id,
+                            )
+                            if parent_id is None:
+                                open_main_call = call_usage
+                            if call_usage is not None:
+                                last_call_usage = call_usage
+                            continue
+
+                        if evt_type == "message_delta":
+                            # Completes the open call's usage with its final
+                            # ``output_tokens`` (the reply).
+                            delta_usage = evt.get("usage")
+                            if (
+                                open_main_call is not None
+                                and isinstance(delta_usage, dict)
+                                and getattr(stream_evt, "parent_tool_use_id", None) is None
+                            ):
+                                open_main_call.update(
+                                    {
+                                        key: value
+                                        for key, value in delta_usage.items()
+                                        if isinstance(value, int) and value > 0
+                                    }
+                                )
                             continue
 
                         if evt_type == "content_block_start":
@@ -4645,11 +5245,28 @@ class ClaudeSDKExecutor(Executor):
 
                     elif isinstance(message, sdk.AssistantMessage):
                         assistant_msg = cast(_AssistantMessageObj, message)
+                        if client_state is not None and self._permission_mode == "auto":
+                            step_id = getattr(assistant_msg, "message_id", None)
+                            for block in assistant_msg.content:
+                                if isinstance(block, sdk.ToolUseBlock):
+                                    tool_use = cast(_ToolUseBlockObj, block)
+                                    client_state.safety_check_calls[tool_use.id] = step_id
+                                    if tool_use.id == client_state.safety_check_round_call:
+                                        client_state.safety_check_round_step = step_id
                         # Capture the concrete model the SDK used (the resolved
                         # config ``model`` is None when the spec pins none).
                         _am_model = concrete_reported_model(getattr(assistant_msg, "model", None))
                         if _am_model is not None:
                             observed_model = _am_model
+                        if not got_stream_events and not getattr(assistant_msg, "error", None):
+                            # Without streaming, the completed message is the
+                            # only per-call usage (SDKs that expose it).
+                            call_usage = _main_session_call_usage(
+                                getattr(assistant_msg, "usage", None),
+                                getattr(assistant_msg, "parent_tool_use_id", None),
+                            )
+                            if call_usage is not None:
+                                last_call_usage = call_usage
                         if getattr(assistant_msg, "error", None):
                             # A failed API call (e.g. an apiKeyHelper that printed no
                             # token) arrives as a ``<synthetic>`` message whose text is
@@ -4730,6 +5347,10 @@ class ClaudeSDKExecutor(Executor):
                                         result_block.tool_use_id,
                                         ("unknown", time.monotonic()),
                                     )
+                                    if client_state is not None:
+                                        client_state.safety_check_calls.pop(
+                                            result_block.tool_use_id, None
+                                        )
                                     duration_ms = (time.monotonic() - start) * 1000
                                     classification = classify_tool_result(
                                         result_block.content,
@@ -4764,7 +5385,27 @@ class ClaudeSDKExecutor(Executor):
                         if getattr(result_msg, "is_error", None):
                             # Harness-level failure (e.g. expired login). Surface
                             # as an executor error rather than assistant content.
-                            failure_text = result_msg.result or "claude-sdk harness error"
+                            errors = getattr(result_msg, "errors", None)
+                            error_messages = (
+                                [
+                                    error.strip()
+                                    for error in errors
+                                    if isinstance(error, str) and error.strip()
+                                ]
+                                if isinstance(errors, list)
+                                else []
+                            )
+                            subtype = getattr(result_msg, "subtype", None)
+                            failure_text = (
+                                "; ".join(error_messages)
+                                or result_msg.result
+                                or (
+                                    subtype
+                                    if isinstance(subtype, str) and subtype != "success"
+                                    else None
+                                )
+                                or "claude-sdk harness error"
+                            )
                             logger.error(
                                 "claude-sdk ResultMessage is_error=True for agent %r: %s",
                                 self._agent_name,
@@ -4801,26 +5442,31 @@ class ClaudeSDKExecutor(Executor):
                             in_tok = raw_usage.get("input_tokens") or 0
                             out_tok = raw_usage.get("output_tokens") or 0
                             # ``context_tokens`` is window FILL, not a billing
-                            # sum: it must be a single prompt's size, not the
-                            # cumulative input across iterations (which re-sends
-                            # the conversation each tool-loop step and would
-                            # over-count K-fold on a K-call turn). Use the LAST
-                            # ``message_start`` call's prompt — input +
-                            # cache_creation + cache_read — which already holds
-                            # the full conversation carried into the next turn.
-                            # Mirrors openai-agents' ``raw_responses[-1]`` choice.
-                            # Fall back to the cumulative sum only when no
-                            # ``message_start`` was observed (e.g. non-streaming
-                            # paths), preserving a non-null value over None.
-                            ctx_src = last_call_usage if last_call_usage is not None else raw_usage
-                            ctx_in = ctx_src.get("input_tokens") or 0
-                            ctx_cc = ctx_src.get("cache_creation_input_tokens") or 0
-                            ctx_cr = ctx_src.get("cache_read_input_tokens") or 0
+                            # sum: the last main-session call's prompt and
+                            # reply. A turn total equals one call only when the
+                            # turn made one call (``num_turns`` counts the
+                            # tool loop's iterations).
+                            context_tokens: int | None = None
+                            if last_call_usage is not None:
+                                context_tokens = _call_context_tokens(last_call_usage)
+                            elif (
+                                getattr(result_msg, "num_turns", None) == 1
+                                and not compaction_occurred
+                            ):
+                                context_tokens = _call_context_tokens(raw_usage)
+                            elif client_state is not None and not compaction_occurred:
+                                # A multi-call total is not a measurement: keep
+                                # the previous reading rather than inflate it.
+                                context_tokens = client_state.last_context_tokens
                             turn_usage = {
                                 "input_tokens": in_tok,
                                 "output_tokens": out_tok,
                                 "total_tokens": in_tok + out_tok,
-                                "context_tokens": ctx_in + ctx_cc + ctx_cr,
+                                **(
+                                    {"context_tokens": context_tokens}
+                                    if context_tokens is not None
+                                    else {}
+                                ),
                                 **{
                                     k: v
                                     for k, v in raw_usage.items()
@@ -4896,6 +5542,9 @@ class ClaudeSDKExecutor(Executor):
                             or subtype == "compact_boundary"
                             or data.get("compact_result") == "success"
                         ):
+                            # A call from before compaction no longer measures the window.
+                            last_call_usage = None
+                            open_main_call = None
                             if not compaction_occurred:
                                 compaction_occurred = True
                                 from omnigent.inner.executor import CompactionStarted
@@ -4916,12 +5565,28 @@ class ClaudeSDKExecutor(Executor):
             # skips the boundary below. Evict the wedged client (no crash
             # mark) so the next turn rebuilds a fresh one and replays history
             # instead of reusing it and re-tripping the watchdog (#2109).
-            self._evict_client_on_cancel(session_key)
+            self._evict_client_on_cancel(session_key, expected_client=client)
             raise
         except Exception as exc:  # noqa: BLE001 — top-level executor error boundary; records crash and surfaces to caller
             self._pending_framework_context.pop(session_key, None)
-            self._crashed_sessions[session_key] = str(exc)
-            await self._close_live_client(session_key)
+            if (
+                client_state is not None
+                and client_state.safety_check_failure is not None
+                and self._clients.get(session_key) is not client_state
+            ):
+                # The stream broke because the stopped query's session was closed.
+                logger.warning("Claude SDK stream ended after a safety-check stop: %s", exc)
+                yield _safety_check_error(
+                    client_state.safety_check_failure,
+                    turn_usage
+                    if turn_usage is not None
+                    else _usage_from_observed_call(last_call_usage, observed_model or model),
+                    runtime_connection,
+                )
+                return
+            if client_state is not None and self._clients.get(session_key) is client_state:
+                self._crashed_sessions[session_key] = str(exc)
+            await self._close_live_client(session_key, expected_client=client)
             stderr_text = "\n".join(stderr_lines) if stderr_lines else "(no stderr captured)"
             diagnostics_text = (
                 "\n".join(system_diagnostics)
@@ -4947,6 +5612,8 @@ class ClaudeSDKExecutor(Executor):
                 usage=turn_usage
                 if turn_usage is not None
                 else _usage_from_observed_call(last_call_usage, observed_model or model),
+                runtime_connection=runtime_connection,
+                preserve_session=self._has_replacement_client(session_key, client),
             )
             return
         finally:
@@ -4956,22 +5623,39 @@ class ClaudeSDKExecutor(Executor):
         # or be cut short before its final usage is reported. In all of those
         # cases ``turn_usage`` is None and the context-occupancy meter would
         # freeze at the previous successful turn's value, hiding real window
-        # fill exactly when a session is in trouble. The latest prompt size
-        # was already observed from ``message_start`` (``last_call_usage``),
-        # so synthesize a usage dict from it — for the failure return below
-        # AND the completion path — and let the terminal event carry it.
-        # ``output_tokens`` is unknown on an incomplete turn, so it reports 0
-        # rather than guess. The full ``ResultMessage`` path above still wins
-        # whenever it runs.
+        # fill exactly when a session is in trouble. The latest call's usage
+        # was already observed (``last_call_usage``), so synthesize a usage
+        # dict from it — for the failure return below AND the completion
+        # path — and let the terminal event carry it. Billing
+        # ``output_tokens`` reports 0 on an incomplete turn rather than
+        # guess. The full ``ResultMessage`` path above still wins whenever
+        # it runs.
         if turn_usage is None:
             turn_usage = _usage_from_observed_call(last_call_usage, observed_model or model)
+        if client_state is not None and (turn_usage is not None or compaction_occurred):
+            # Compaction makes an older reading stale.
+            client_state.last_context_tokens = (
+                turn_usage.get("context_tokens") if turn_usage is not None else None
+            )
 
         if client_state is not None and client_state.interrupted:
             # The CLI's result for an interrupted query is not a turn outcome. Its compaction
             # never reaches the server, so drop the compacted client and replay history next turn.
             if compaction_occurred:
-                self._evict_client_on_cancel(session_key)
-            yield TurnCancelled(usage=turn_usage)
+                self._evict_client_on_cancel(session_key, expected_client=client)
+            yield TurnCancelled(usage=turn_usage, runtime_connection=runtime_connection)
+            return
+
+        if (
+            client_state is not None
+            and client_state.safety_check_failure is not None
+            and not terminal_auth_failure
+        ):
+            if compaction_occurred:
+                self._evict_client_on_cancel(session_key, expected_client=client)
+            yield _safety_check_error(
+                client_state.safety_check_failure, turn_usage, runtime_connection
+            )
             return
 
         if terminal_error:
@@ -4986,9 +5670,16 @@ class ClaudeSDKExecutor(Executor):
                     code=CLAUDE_AUTH_FAILED_CODE,
                     title=CLAUDE_AUTH_FAILED_TITLE,
                     remediation=auth_remediation,
+                    runtime_connection=runtime_connection,
+                    preserve_session=self._has_replacement_client(session_key, client),
                 )
             else:
-                yield ExecutorError(message=terminal_error, usage=turn_usage)
+                yield ExecutorError(
+                    message=terminal_error,
+                    usage=turn_usage,
+                    runtime_connection=runtime_connection,
+                    preserve_session=self._has_replacement_client(session_key, client),
+                )
             return
 
         # ── LLM_RESPONSE policy evaluation ───────────────────────
@@ -5009,7 +5700,12 @@ class ClaudeSDKExecutor(Executor):
                     compaction_event = _build_compaction_complete_event()
                     if compaction_event is not None:
                         yield compaction_event
-                yield ExecutorError(message=(f"LLM response denied by policy: {_deny_reason}"))
+                yield ExecutorError(
+                    message=f"LLM response denied by policy: {_deny_reason}",
+                    usage=turn_usage,
+                    runtime_connection=runtime_connection,
+                    preserve_session=self._has_replacement_client(session_key, client),
+                )
                 return
 
         _notify_usage_from_dict(model=model, usage=turn_usage)
@@ -5020,7 +5716,9 @@ class ClaudeSDKExecutor(Executor):
                 yield compaction_event
 
         logger.info("ClaudeSDKExecutor: turn complete")
-        yield TurnComplete(response=response_text, usage=turn_usage)
+        yield TurnComplete(
+            response=response_text, usage=turn_usage, runtime_connection=runtime_connection
+        )
 
     async def _spec_or_default_model(self) -> str | None:
         """
@@ -5052,16 +5750,102 @@ class ClaudeSDKExecutor(Executor):
         """
         budget = None
         if _has_replayable_history(messages):
-            base_model = self._model_override if cfg.model else await self._spec_or_default_model()
-            # Off-loop: the window lookup may fetch the model catalog.
-            window = await run_sync_on_thread(
-                _resolve_replay_context_window,
-                self._context_window,
-                base_model,
-                cfg.model,
-            )
+            window = await self._turn_context_window(cfg)
             budget = int(window * _REPLAYED_HISTORY_WINDOW_SHARE)
         return self._build_prompt(messages, resume_session=False, history_token_budget=budget)
+
+    async def _turn_context_window(self, cfg: ExecutorConfig) -> int:
+        """
+        Resolve the context window of the model this turn runs on.
+
+        :param cfg: The turn's executor config, carrying any model override.
+        :returns: The window in tokens.
+        """
+        base_model = self._model_override if cfg.model else await self._spec_or_default_model()
+        # Off-loop: the window lookup may fetch the model catalog.
+        return await run_sync_on_thread(
+            _resolve_replay_context_window,
+            self._context_window,
+            base_model,
+            cfg.model,
+        )
+
+    async def _deliver_large_text_uploads(
+        self,
+        messages: list[Message],
+        tools: list[ToolSpec],
+        cfg: ExecutorConfig,
+        *,
+        latest_only: bool = False,
+    ) -> list[Message]:
+        """
+        Move text uploads too large to inline into the session workspace.
+
+        The agent reads them with ``sys_os_read``, rooted at this executor's
+        working directory. Uploads stay inline when the agent lacks that tool,
+        when there is no absolute working directory it is sure to reach, in a
+        copy-on-write workspace, whose overlay hides later host writes, and
+        when the sandbox masks the hidden uploads folder.
+
+        :param messages: Conversation history as inner :class:`Message` dicts.
+        :param tools: The turn's Omnigent tool schemas, e.g. ``[{"name": "sys_os_read"}]``.
+        :param cfg: The turn's executor config, carrying any model override.
+        :param latest_only: Deliver only the trailing user messages, which are
+            all a resumed client is sent.
+        :returns: The messages with oversized text uploads replaced by
+            reference lines.
+        """
+        tool_names = {tool.get("name") for tool in tools}
+        workspace = pathlib.Path(self._cwd) if self._cwd else None
+        sandbox = self._os_env_spec.sandbox if self._os_env_spec is not None else None
+        if (
+            _SYS_OS_READ_TOOL not in tool_names
+            or workspace is None
+            or not workspace.is_absolute()
+            or (sandbox is not None and any(p.copy_on_write for p in sandbox.write_path_specs))
+            or sandbox_hides_workspace_entry(self._os_env_spec, WORKSPACE_ATTACHMENT_DIR.parts[0])
+        ):
+            return messages
+        start = 0
+        if latest_only:
+            # The trailing user run a resumed client is sent; tool items don't end it.
+            start = next(
+                (
+                    len(messages) - index
+                    for index, msg in enumerate(reversed(messages))
+                    if msg.get("role") not in ("user", "tool_call", "tool_result")
+                ),
+                0,
+            )
+        pending = messages[start:]
+        if not any(
+            _is_text_upload(block)
+            for message in pending
+            if message.get("role") == "user" and isinstance(message.get("content"), list)
+            for block in message["content"]
+        ) or not self._omnigent_tools_reachable(tools):
+            return messages
+        budget = _text_upload_budget_bytes(await self._turn_context_window(cfg))
+        readers = _UploadReaders(workspace, has_shell=_SYS_OS_SHELL_TOOL in tool_names)
+        delivered = await run_sync_on_thread(_deliver_text_uploads, pending, budget, readers)
+        return [*messages[:start], *delivered]
+
+    def _omnigent_tools_reachable(self, tools: list[ToolSpec]) -> bool:
+        """
+        Whether a new client's CLI can call the turn's Omnigent tools.
+
+        :param tools: The turn's Omnigent tool schemas.
+        :returns: False when there are none, or when an enterprise MCP config
+            blocks them and no managed relay entry stands in.
+        """
+        from omnigent.harnesses.claude_native.bridge import managed_mcp_relay_configured
+        from omnigent.onboarding.ambient import claude_code_managed_mcp_present
+
+        if not tools:
+            return False
+        if claude_code_managed_mcp_present():
+            return managed_mcp_relay_configured() and self._tool_executor is not None
+        return True
 
     @staticmethod
     def _build_prompt(
@@ -5223,14 +6007,7 @@ class ClaudeSDKExecutor(Executor):
         trailing: list[Message] = []
         for msg in reversed(messages):
             if msg.get("role") == "user":
-                content = msg.get("content")
-                if content == "/compact" or (
-                    isinstance(content, list)
-                    and len(content) == 1
-                    and isinstance(content[0], dict)
-                    and content[0].get("type") in {"text", "input_text"}
-                    and content[0].get("text") == "/compact"
-                ):
+                if _is_compact_message(msg):
                     # The runner dispatches earlier input before a compact control.
                     # Compaction may emit no assistant text; keep it out of later prompts.
                     if not trailing:
@@ -5282,3 +6059,34 @@ class ClaudeSDKExecutor(Executor):
                 if block.get("type") == "text" and isinstance(text, str) and text:
                     texts.append(text)
         return "\n\n".join(texts)
+
+
+def _current_turn_notices(messages: list[dict[str, Any]]) -> str:
+    """Framework context for this turn: only the trailing user messages' notices.
+
+    Earlier turns' notices, such as who sent them, would misattribute this turn,
+    so a fresh session replaying history uses the same window as a resumed one.
+    """
+    turn: list[dict[str, Any]] = []
+    for message in reversed(without_tool_history(messages)):
+        # The prompt stops at a /compact control too, so its notices stay with it.
+        if message.get("role") != "user" or _is_compact_message(message):
+            break
+        turn.insert(0, message)
+        if is_interruption_marker(message):
+            break
+    return "\n\n".join(
+        notice for message in turn for notice in framework_notices(message.get("content"))
+    )
+
+
+def _is_compact_message(message: Message) -> bool:
+    """Whether a user message is the bare ``/compact`` control, which ends a prompt window."""
+    content = message.get("content")
+    return content == "/compact" or (
+        isinstance(content, list)
+        and len(content) == 1
+        and isinstance(content[0], dict)
+        and content[0].get("type") in {"text", "input_text"}
+        and content[0].get("text") == "/compact"
+    )

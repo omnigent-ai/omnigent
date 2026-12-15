@@ -1,3 +1,4 @@
+// @vitest-environment node
 // A comment's reactions as the page reads, shows and changes them: only well-formed reads show
 // any, a pending click applies once whichever way it goes, and a tooltip names who reacted.
 

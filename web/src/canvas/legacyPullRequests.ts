@@ -5,6 +5,7 @@ import { useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import type { Conversation } from "@/hooks/useConversations";
 import { fetchPullRequestInfo } from "@/hooks/usePullRequests";
+import { getOmnigentPollIntervals } from "@/lib/host";
 import type { CanvasPullRequest, CanvasPullRequests } from "./pullRequests";
 
 export const PULL_REQUEST_REFRESH_MS = 300_000;
@@ -87,6 +88,17 @@ export function useLivePullRequests(
   enabled = true,
 ): CanvasPullRequests {
   const queryClient = useQueryClient();
+  const pollIntervals = getOmnigentPollIntervals();
+  const canvasPullRequestsPollSeconds = pollIntervals?.canvasPullRequests;
+  const refreshMs =
+    canvasPullRequestsPollSeconds && canvasPullRequestsPollSeconds > 0
+      ? canvasPullRequestsPollSeconds * 1000
+      : PULL_REQUEST_REFRESH_MS;
+  const canvasPullRequestRetrySeconds = pollIntervals?.canvasPullRequestRetry;
+  const retryMs =
+    canvasPullRequestRetrySeconds && canvasPullRequestRetrySeconds > 0
+      ? canvasPullRequestRetrySeconds * 1000
+      : PULL_REQUEST_RETRY_MS;
   const [pullRequests, setPullRequests] = useState<CanvasPullRequests>({});
   // Bumped on a timer so lookups fall due even while the session list is unchanged.
   const [tick, setTick] = useState(0);
@@ -105,9 +117,10 @@ export function useLivePullRequests(
 
   useEffect(() => {
     if (!enabled) return;
-    const timer = setInterval(() => setTick((value) => value + 1), PULL_REQUEST_RETRY_MS);
+    // The shorter cadence, so neither a refresh nor a retry waits for the other's tick.
+    const timer = setInterval(() => setTick((value) => value + 1), Math.min(refreshMs, retryMs));
     return () => clearInterval(timer);
-  }, [enabled]);
+  }, [enabled, refreshMs, retryMs]);
 
   useEffect(() => {
     const queue = queueRef.current;
@@ -116,7 +129,7 @@ export function useLivePullRequests(
     const due = sessions.filter(
       (session) =>
         Boolean(session.git_branch?.trim()) &&
-        now - (checkedAtRef.current[session.id] ?? 0) >= PULL_REQUEST_REFRESH_MS,
+        now - (checkedAtRef.current[session.id] ?? 0) >= refreshMs,
     );
     queue.replace(
       due.map((session) => ({
@@ -130,11 +143,12 @@ export function useLivePullRequests(
             info = await queryClient.fetchQuery({
               queryKey: ["github-info", session.id],
               queryFn: () => fetchPullRequestInfo(session.id),
-              staleTime: GITHUB_INFO_STALE_MS,
+              // Under half a refresh, so a due refresh asks the runner instead of
+              // reusing the previous refresh's answer when the interval is short.
+              staleTime: Math.min(GITHUB_INFO_STALE_MS, refreshMs / 2),
             });
           } catch (error) {
-            checkedAtRef.current[session.id] =
-              Date.now() - PULL_REQUEST_REFRESH_MS + PULL_REQUEST_RETRY_MS;
+            checkedAtRef.current[session.id] = Date.now() - refreshMs + retryMs;
             throw error;
           }
           if (!aliveRef.current) return;
@@ -160,7 +174,7 @@ export function useLivePullRequests(
       })),
     );
     return () => queue.clear();
-  }, [enabled, queryClient, sessions, tick]);
+  }, [enabled, queryClient, refreshMs, retryMs, sessions, tick]);
 
   return pullRequests;
 }

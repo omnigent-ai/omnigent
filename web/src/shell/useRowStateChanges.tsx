@@ -1,4 +1,4 @@
-// Close Pull Request and Reopen Pull Request on a list row's menus and ⌘K: the same definition,
+// Close pull request and Reopen pull request on a list row's menus and ⌘K: the same definition,
 // write route, holds and outcomes as the comment box's, run from the shared chain store so they
 // finish even once the menu or the row is gone. Each runs at once, as the user asked for it;
 // what it came to is said in a toast, with Undo once made, Try Again for a refusal and Check
@@ -273,13 +273,13 @@ export function useRowStateChanges({
       }
       const message = `${pullRequestToastName(url)}: ${stateChainMessage(notice)}`;
       if (notice.outcome.kind === "refused") {
-        // It stays until Try Again succeeds or the user closes it, so a refusal can't go unseen.
+        // It stays until Try again succeeds or the user closes it, so a refusal can't go unseen.
         toast.error(message, {
           id: toastId,
           duration: Number.POSITIVE_INFINITY,
           closeButton: true,
           action: {
-            label: "Try Again",
+            label: "Try again",
             onClick: (event) => {
               holdToast(
                 event,
@@ -301,7 +301,7 @@ export function useRowStateChanges({
           id: toastId,
           duration: Infinity,
           action: {
-            label: "Check Again",
+            label: "Check again",
             onClick: (event) => {
               holdToast(event, toastIdOf(key), `Checking ${pullRequestToastName(url)}…`);
               checkAgain(url);
@@ -331,7 +331,7 @@ export function useRowStateChanges({
           },
         );
       // Confirmed, nothing to check, or the account changed while it read (stale): the hold
-      // stays where it wasn't confirmed, and the row offers Check Again.
+      // stays where it wasn't confirmed, and the row offers Check again.
       else toast.dismiss(toastIdOf(key));
     });
   }
@@ -351,8 +351,8 @@ export function useRowStateChanges({
           section: "lifecycle",
           icon: RefreshCwIcon,
           keywords: [...STATE_CHANGES[chain.notice.operation].keywords, "check", "unknown"],
-          label: "Check Again",
-          paletteLabel: `Check ${name} Again`,
+          label: "Check again",
+          paletteLabel: `Check ${name} again`,
           run: () => latest.current.checkAgain(url),
         };
       }

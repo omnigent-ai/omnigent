@@ -15,9 +15,11 @@ resume the original's current transcript instead of the snapshot.
 
 from __future__ import annotations
 
+from contextvars import ContextVar
 from typing import Any
 
 from omnigent.entities import NON_CONTENT_ITEM_TYPES, Agent, Conversation, ScheduledTask
+from omnigent.factory.slack_trigger import MANAGER_SENDER_FACTS_NOTE, factory_target
 from omnigent.stores.conversation_store import (
     FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY,
     FORK_SOURCE_LABEL_KEY,
@@ -50,17 +52,46 @@ class SourceCopyIncompleteError(RuntimeError):
         self.copy = copy
 
 
+# The replaced-manager checkpoint a manager run's prompt names; set per run by the fire path.
+MANAGER_CHECKPOINT: ContextVar[str | None] = ContextVar("manager_checkpoint", default=None)
+# The (target, task id) whose checkpoint this run named; cleared once its prompt is accepted.
+MANAGER_CHECKPOINT_CLAIM: ContextVar[tuple[tuple[str, str], str] | None] = ContextVar(
+    "manager_checkpoint_claim", default=None
+)
+# A replaced sandbox manager's saved record, already fenced; set per run by the fire path.
+MANAGER_RECOVERY: ContextVar[str | None] = ContextVar("manager_recovery", default=None)
+
+
 def run_prompt_text(task: ScheduledTask) -> str:
     """The message a run sends, before the unattended-run note.
 
     :param task: The task being fired.
     :returns: The task's prompt. A task with a source session sends its
         instructions as typed, e.g. ``"Do it"``, or :data:`SOURCE_RUN_OPENER`
-        when it has none.
+        when it has none. A Factory Slack manager's run also carries the sender
+        facts note, which its saved prompt doesn't hold.
     """
-    if task.source_session_id is None:
-        return task.prompt
-    return task.prompt.strip() or SOURCE_RUN_OPENER
+    text = task.prompt
+    if task.source_session_id is not None:
+        text = task.prompt.strip() or SOURCE_RUN_OPENER
+    if factory_target(task.prompt) is None:
+        return text
+    checkpoint = MANAGER_CHECKPOINT.get()
+    if checkpoint is not None:
+        text = f"{text.rstrip()}\n\n{_checkpoint_note(checkpoint)}"
+    recovery = MANAGER_RECOVERY.get()
+    if recovery is not None:
+        text = f"{text.rstrip()}\n\n{recovery}"
+    return f"{text.rstrip()}\n\n{MANAGER_SENDER_FACTS_NOTE}"
+
+
+def _checkpoint_note(checkpoint: str) -> str:
+    return (
+        "<omnigent-slack-checkpoint>\n"
+        f"The manager this one replaces checked Slack through CHECKED_THROUGH: {checkpoint}. "
+        "Do not forward messages at or before it, unless your own record is later.\n"
+        "</omnigent-slack-checkpoint>"
+    )
 
 
 def source_copy_title(source_title: str | None, name: str) -> str:

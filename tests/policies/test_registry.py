@@ -414,7 +414,7 @@ def test_is_registered_handler_true_for_builtin() -> None:
     assert is_registered_handler("omnigent.policies.builtins.safety.ask_on_os_tools") is True
 
 
-def test_is_registered_handler_false_for_injection_gadget() -> None:
+def test_is_registered_handler_false_for_injection_space() -> None:
     """An arbitrary importable callable is NOT registered.
 
     This is the core guard: ``subprocess.Popen`` is a real,

@@ -14,6 +14,7 @@ the registry so tests exercise the same code path as real tool calls.
 import asyncio
 import logging
 import os
+import shutil
 import subprocess
 import threading
 from contextlib import nullcontext
@@ -35,6 +36,7 @@ from omnigent.runtime.filesystem_registry import (
     _parse_git_porcelain_line,
     _unquote_git_path,
     create_filesystem_registry,
+    detect_git_root,
 )
 
 
@@ -1093,31 +1095,33 @@ def test_git_list_changed_files_shows_workspace_side_of_cross_boundary_renames(
     assert records == {"arrived.py": ("created", 3, 0), "leaving.py": ("deleted", 0, 2)}, records
 
 
-def test_untracked_cache_enable_helper_sets_repo_config(tmp_path: Path) -> None:
-    """The background helper enables ``core.untrackedCache`` when supported.
+def test_untracked_cache_enable_helper_sets_repo_config(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The background helper enables ``core.untrackedCache`` when the probe passes.
 
-    This is the large-repo ``git status`` speedup (upstream git ≥ 2.8); the
-    The runner invokes it asynchronously after constructing the registry.
+    This is the large-repo ``git status`` speedup (upstream git ≥ 2.8). The
+    runner invokes it asynchronously after constructing the registry. The test
+    answers the probe itself, because git's real probe can fail on a busy machine.
     """
+    from omnigent.runtime import filesystem_registry as fsr
+
     env = _git_env()
     subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True, env=env)
+    real_run = subprocess.run
+
+    def _probe_passes_run(args, *a, **kw):
+        if "--test-untracked-cache" in args:
+            return subprocess.CompletedProcess(args=args, returncode=0, stdout=b"", stderr=b"")
+        return real_run(args, *a, **kw)
+
+    monkeypatch.setattr(fsr.subprocess, "run", _probe_passes_run)
 
     registry = GitFilesystemRegistry(watch_path=tmp_path, git_root=tmp_path)
-    # The probe runs git in this process; a repository's fsmonitor hook (which
-    # an agent can configure) must not run with it.
-    marker = tmp_path / "hook_ran"
-    hook = tmp_path / "hook.sh"
-    hook.write_text(f"#!/bin/sh\ntouch {marker}\n")
-    hook.chmod(0o755)
-    subprocess.run(
-        ["git", "config", "core.fsmonitor", str(hook)], cwd=tmp_path, check=True, env=_git_env()
-    )
-
     registry._enable_untracked_cache()
 
-    assert not marker.exists(), "the untracked-cache probe ran the repository's fsmonitor hook"
-
-    result = subprocess.run(
+    result = real_run(
         ["git", "config", "--get", "core.untrackedCache"],
         cwd=tmp_path,
         capture_output=True,
@@ -1126,6 +1130,66 @@ def test_untracked_cache_enable_helper_sets_repo_config(tmp_path: Path) -> None:
     )
     assert result.stdout.strip() == "true", (
         f"Expected core.untrackedCache=true after init, got {result.stdout.strip()!r}."
+    )
+
+
+def test_untracked_cache_follows_the_real_probe(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The helper runs git's real probe without the fsmonitor hook and follows its answer.
+
+    Git compares directory times in whole seconds, so on a busy machine its
+    probe can report no support on a filesystem that works. This test accepts
+    either answer and checks that the repository config matches it.
+    """
+    from omnigent.runtime import filesystem_registry as fsr
+
+    env = _git_env()
+    subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True, env=env)
+    # The probe runs git in this process; a repository's fsmonitor hook (which
+    # an agent can configure) must not run with it.
+    marker = tmp_path / "hook_ran"
+    hook = tmp_path / "hook.sh"
+    hook.write_text(f"#!/bin/sh\ntouch {marker}\n")
+    hook.chmod(0o755)
+    subprocess.run(
+        ["git", "config", "core.fsmonitor", str(hook)], cwd=tmp_path, check=True, env=env
+    )
+
+    # Each probe run's exit code, or None if it timed out.
+    probe_answers: list[int | None] = []
+    real_run = subprocess.run
+
+    def _recording_run(args, *a, **kw):
+        if "--test-untracked-cache" not in args:
+            return real_run(args, *a, **kw)
+        try:
+            probe = real_run(args, *a, **kw)
+        except subprocess.TimeoutExpired:
+            probe_answers.append(None)
+            raise
+        probe_answers.append(probe.returncode)
+        return probe
+
+    monkeypatch.setattr(fsr.subprocess, "run", _recording_run)
+
+    registry = GitFilesystemRegistry(watch_path=tmp_path, git_root=tmp_path)
+    registry._enable_untracked_cache()
+
+    assert not marker.exists(), "the untracked-cache probe ran the repository's fsmonitor hook"
+    assert len(probe_answers) == 1, f"Expected one probe run, got {probe_answers}."
+    expected = "true" if probe_answers[0] == 0 else ""
+    result = real_run(
+        ["git", "config", "--get", "core.untrackedCache"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert result.stdout.strip() == expected, (
+        f"Expected core.untrackedCache={expected!r} after the probe answered "
+        f"{probe_answers[0]}, got {result.stdout.strip()!r}."
     )
 
 
@@ -1166,6 +1230,9 @@ def test_untracked_cache_config_written_once_per_root(tmp_path: Path, monkeypatc
     real_run = subprocess.run
 
     def _counting_run(args, *a, **kw):
+        # The probe passes here, so the test checks only the once-per-root guard.
+        if "--test-untracked-cache" in args:
+            return subprocess.CompletedProcess(args=args, returncode=0, stdout=b"", stderr=b"")
         if args[:3] == ["git", "config", "core.untrackedCache"]:
             config_calls.append(tuple(args))
             return subprocess.CompletedProcess(args=args, returncode=0, stdout=b"", stderr=b"")
@@ -1298,12 +1365,17 @@ def test_untracked_cache_logs_probe_and_config_timings(
     ]
 
 
-def test_untracked_cache_not_enabled_when_probe_fails(tmp_path: Path, monkeypatch) -> None:
+def test_untracked_cache_not_enabled_when_probe_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     """When ``--test-untracked-cache`` fails, the cache config is not written.
 
     On mtime-unreliable filesystems git's probe exits non-zero; enabling the
     cache there risks a newly-untracked file missing from the panel, so the
-    registry must leave ``core.untrackedCache`` unset.
+    registry must leave ``core.untrackedCache`` unset. The log says which of
+    git's checks failed.
     """
     from omnigent.runtime import filesystem_registry as fsr
 
@@ -1318,7 +1390,11 @@ def test_untracked_cache_not_enabled_when_probe_fails(tmp_path: Path, monkeypatc
     def _probe_fails_run(args, *a, **kw):
         if "update-index" in args:
             return subprocess.CompletedProcess(
-                args=args, returncode=1, stdout=b"", stderr=b"mtime unreliable"
+                args=args,
+                returncode=1,
+                stdout=b"",
+                stderr=b"Testing mtime in '/repo' ..\n"
+                b"directory stat info does not change after adding a new directory\n",
             )
         if args[:3] == ["git", "config", "core.untrackedCache"]:
             config_calls.append(tuple(args))
@@ -1326,9 +1402,14 @@ def test_untracked_cache_not_enabled_when_probe_fails(tmp_path: Path, monkeypatc
 
     monkeypatch.setattr(fsr.subprocess, "run", _probe_fails_run)
 
-    registry = GitFilesystemRegistry(watch_path=tmp_path, git_root=tmp_path)
-    registry._enable_untracked_cache()
+    with caplog.at_level(logging.INFO, logger=fsr.__name__):
+        registry = GitFilesystemRegistry(watch_path=tmp_path, git_root=tmp_path)
+        registry._enable_untracked_cache()
 
+    assert (
+        f"git untracked-cache probe reported no support: git_root={tmp_path} "
+        "reason=directory stat info does not change after adding a new directory"
+    ) in caplog.messages, caplog.messages
     assert config_calls == [], (
         f"Expected no config write when the probe fails, got {config_calls}."
     )
@@ -1867,7 +1948,7 @@ def test_multi_repo_discovery_bounds_fail_without_partial_results(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, boundary: str
 ) -> None:
     for index in range(33):
-        (tmp_path / str(index) / ".git").mkdir(parents=True)
+        _init_fake_git_repo(tmp_path / str(index))
     reader = MultiRepositoryFilesystemRegistry(tmp_path).with_git_runner(
         lambda *_args: pytest.fail("discovery must finish before running Git")
     )
@@ -1935,13 +2016,229 @@ def test_multi_repo_baseline_failures_are_not_missing_originals(
         reader.get_baseline("repo/file.txt")
 
 
+def _corrupt_repository(repo: Path) -> None:
+    """Create a committed repository at *repo* whose index git can no longer read."""
+    repo.mkdir(parents=True)
+    _init_git_with_commit(repo, "file.txt", "original")
+    (repo / ".git" / "index").write_bytes(b"not an index")
+
+
 def test_multi_repo_requires_runner_and_surfaces_failed_repository(tmp_path: Path) -> None:
-    (tmp_path / "broken" / ".git").mkdir(parents=True)
+    _corrupt_repository(tmp_path / "broken")
     registry = MultiRepositoryFilesystemRegistry(tmp_path)
     with pytest.raises(GitStatusUnavailable, match="session runner"):
         registry.list_changed_files("session", limit=100)
     with pytest.raises(GitStatusUnavailable, match="Repository 'broken': git status exited"):
         registry.with_git_runner(_trusted_test_git).list_changed_files("session", limit=100)
+
+
+@pytest.mark.parametrize(
+    "entry_kind",
+    [
+        "stray_git_directory",
+        "orphaned_worktree",
+        pytest.param("unreadable", marks=pytest.mark.posix_only),
+        pytest.param("fifo_link", marks=pytest.mark.posix_only),
+    ],
+)
+def test_multi_repo_entries_git_cannot_read_are_plain_folders(
+    tmp_path: Path, entry_kind: str
+) -> None:
+    """A sibling git cannot read as a repository must not fail every repository's listing."""
+    if entry_kind == "unreadable" and os.geteuid() == 0:
+        pytest.skip("root enters every directory")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_git_with_commit(repo, "file.txt", "original")
+    (repo / "file.txt").write_text("changed")
+    entry = tmp_path / "tooling"
+    if entry_kind == "stray_git_directory":
+        (entry / ".git").mkdir(parents=True)
+    elif entry_kind == "orphaned_worktree":
+        entry.mkdir()
+        (entry / ".git").write_text(
+            f"gitdir: {tmp_path / 'deleted' / '.git' / 'worktrees' / 'x'}\n"
+        )
+    elif entry_kind == "fifo_link":
+        entry.mkdir()
+        os.mkfifo(entry / ".git")
+    else:
+        entry.mkdir()
+        entry.chmod(0)
+    try:
+        reader = MultiRepositoryFilesystemRegistry(tmp_path).with_git_runner(_trusted_test_git)
+        reader.record_change("tooling/notes.txt", "modified", "session")
+        rows = {
+            r["path"]: r.get("repository_root")
+            for r in reader.list_changed_files("session", limit=100)
+        }
+        assert rows == {"repo/file.txt": "repo", "tooling/notes.txt": None}
+        record = reader.get_changed_file("session", "repo/file.txt")
+        assert record is not None and record["repository_root"] == "repo"
+        assert reader.get_baseline("repo/file.txt") == "original"
+    finally:
+        entry.chmod(0o755)
+
+
+@pytest.mark.posix_only
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize(
+    "marker", ["fifo_commondir", "device_commondir", "oversized_commondir", "oversized_link"]
+)
+def test_multi_repo_discovery_reads_git_markers_without_blocking(
+    tmp_path: Path, marker: str
+) -> None:
+    """A sibling's git metadata can't stall or exhaust discovery or routing."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_git_with_commit(repo, "file.txt", "original")
+    (repo / "file.txt").write_text("changed")
+    entry = tmp_path / "tooling"
+    entry.mkdir()
+    # Otherwise a complete git directory, so only the odd marker keeps the entry from passing.
+    linked_git_dir = tmp_path / "linked-git-dir"
+    (linked_git_dir / "objects").mkdir(parents=True)
+    (linked_git_dir / "refs").mkdir()
+    (linked_git_dir / "HEAD").write_text("ref: refs/heads/main\n")
+    if marker == "oversized_link":
+        # A valid link once stripped, so only the size cap keeps it from reading as a repository.
+        (entry / ".git").write_text(f"gitdir: {linked_git_dir}\n" + " " * (1 << 20))
+    else:
+        (entry / ".git").write_text(f"gitdir: {linked_git_dir}\n")
+    if marker == "fifo_commondir":
+        os.mkfifo(linked_git_dir / "commondir")
+    elif marker == "device_commondir":
+        (linked_git_dir / "commondir").symlink_to("/dev/zero")
+    elif marker == "oversized_commondir":
+        (linked_git_dir / "commondir").write_text(f"{linked_git_dir}\n" + " " * (1 << 20))
+    reader = MultiRepositoryFilesystemRegistry(tmp_path).with_git_runner(_trusted_test_git)
+    rows = reader.list_changed_files("session", limit=100)
+    assert [row["path"] for row in rows] == ["repo/file.txt"]
+    assert reader.needs_snapshot("tooling/notes.txt")  # routed as an ordinary folder
+
+
+@pytest.mark.parametrize(
+    "commondir", [b"a\x00b\n", b"  \n", b"../loop\n"], ids=["nul", "blank", "symlink_loop"]
+)
+def test_workspace_registry_survives_a_commondir_git_cannot_use(
+    tmp_path: Path, commondir: bytes
+) -> None:
+    """A ``commondir`` git can't use makes no repository, and never stops discovery."""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    _init_git_with_commit(workspace, "file.txt", "original")
+    (workspace / "loop").symlink_to("loop")  # resolving through it never ends
+    (workspace / ".git" / "commondir").write_bytes(commondir)
+
+    assert detect_git_root(workspace) is None
+    registry = create_filesystem_registry(workspace)
+    assert isinstance(registry, MultiRepositoryFilesystemRegistry)
+    # The registry it falls back to reads the workspace as ordinary files too.
+    reader = registry.with_git_runner(_trusted_test_git)
+    assert reader.list_changed_files("session", limit=100) == []
+    assert reader.needs_snapshot("file.txt")
+    assert reader.get_baseline("file.txt") is None
+
+
+@pytest.mark.parametrize("target", ["absolute", "relative"])
+def test_multi_repo_lists_a_repository_whose_git_directory_names_a_common_dir(
+    tmp_path: Path, target: str
+) -> None:
+    """A ``.git`` directory may point at the object and ref store it shares by ``commondir``."""
+    clone = tmp_path / "clone"
+    clone.mkdir()
+    _init_git_with_commit(clone, "file.txt", "original")
+    linked = tmp_path / "linked"
+    subprocess.run(
+        ["git", "worktree", "add", "-q", str(linked)],
+        cwd=clone,
+        check=True,
+        capture_output=True,
+        env=_git_env(),
+    )
+    # The worktree's own git directory, moved in place of its link: HEAD, index, commondir.
+    own_git_dir = Path((linked / ".git").read_text().removeprefix("gitdir:").strip())
+    (linked / ".git").unlink()
+    shutil.copytree(own_git_dir, linked / ".git")
+    store = clone / ".git"
+    named = store if target == "absolute" else Path(os.path.relpath(store, linked / ".git"))
+    (linked / ".git" / "commondir").write_text(f"{named}\n")
+    (linked / "file.txt").write_text("changed")
+
+    reader = MultiRepositoryFilesystemRegistry(tmp_path).with_git_runner(_trusted_test_git)
+    rows = {
+        row["path"]: row.get("repository_root")
+        for row in reader.list_changed_files("session", limit=100)
+    }
+    assert rows == {"linked/file.txt": "linked"}
+    assert reader.get_baseline("linked/file.txt") == "original"
+    assert not reader.needs_snapshot("linked/file.txt")  # git tracks the folder's files
+
+
+@pytest.mark.posix_only
+def test_multi_repo_lists_a_worktree_whose_git_dir_name_is_not_utf8(tmp_path: Path) -> None:
+    """A linked worktree whose git directory has a non-UTF-8 name is still a repository."""
+    clone = tmp_path / "clone"
+    clone.mkdir()
+    _init_git_with_commit(clone, "file.txt", "original")
+    added = os.fsencode(tmp_path) + b"/wt\xff"
+    try:
+        subprocess.run(
+            ["git", "worktree", "add", "-q", os.fsdecode(added)],
+            cwd=clone,
+            check=True,
+            capture_output=True,
+            env=_git_env(),
+        )
+    except subprocess.CalledProcessError as exc:  # a filesystem that takes only UTF-8 names
+        pytest.skip(f"git can't add a worktree with a non-UTF-8 name here: {exc.stderr!r}")
+    os.rename(added, tmp_path / "worktree")  # its .git link still names the non-UTF-8 git dir
+    (tmp_path / "worktree" / "file.txt").write_text("changed")
+
+    reader = MultiRepositoryFilesystemRegistry(tmp_path).with_git_runner(_trusted_test_git)
+    rows = {
+        row["path"]: row.get("repository_root")
+        for row in reader.list_changed_files("session", limit=100)
+    }
+    assert rows == {"worktree/file.txt": "worktree"}
+    assert reader.get_baseline("worktree/file.txt") == "original"
+    assert not reader.needs_snapshot("worktree/file.txt")  # git tracks the worktree's files
+
+
+def test_multi_repo_routing_follows_what_the_latest_listing_found(tmp_path: Path) -> None:
+    """Routing keeps each verdict until a listing or a changed ``.git`` entry renews it."""
+    clone = tmp_path / "clone"
+    clone.mkdir()
+    _init_git_with_commit(clone, "file.txt", "original")
+    linked = tmp_path / "linked"
+    subprocess.run(
+        ["git", "worktree", "add", "-q", str(linked)],
+        cwd=clone,
+        check=True,
+        capture_output=True,
+        env=_git_env(),
+    )
+    registry = MultiRepositoryFilesystemRegistry(tmp_path)
+    assert not registry.needs_snapshot("linked/file.txt")  # git tracks the worktree's files
+
+    # The worktree stops being a repository while its `.git` link file stays the same.
+    worktree_head = clone / ".git" / "worktrees" / "linked" / "HEAD"
+    head = worktree_head.read_bytes()
+    worktree_head.unlink()
+    reader = registry.with_git_runner(_trusted_test_git)
+    reader.record_change("linked/notes.txt", "modified", "session")
+    rows = {
+        r["path"]: r.get("repository_root")
+        for r in reader.list_changed_files("session", limit=100)
+    }
+    assert rows == {"linked/notes.txt": None}  # the listing treats it as an ordinary folder
+    assert registry.needs_snapshot("linked/file.txt")  # and routing now agrees with it
+
+    # Repaired, with a changed `.git` link: routing checks again without waiting for a listing.
+    worktree_head.write_bytes(head)
+    git_link = linked / ".git"
+    git_link.write_text(git_link.read_text() + "\n")
+    assert not registry.needs_snapshot("linked/file.txt")
 
 
 def test_git_line_counts_modified(tmp_path: Path) -> None:

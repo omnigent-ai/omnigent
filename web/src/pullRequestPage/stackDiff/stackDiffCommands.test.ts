@@ -59,7 +59,7 @@ describe("stackDiffReviewBase", () => {
     expect(base).not.toHaveProperty("actions");
   });
 
-  it("offers Try Again after a failed comparison, and Reload once the stack changed", () => {
+  it("offers Try again after a failed comparison, and Reload once the stack changed", () => {
     const failed = diffOf({ kind: "all", fallback: "failed" }, "this-pr");
     const retry = stackDiffReviewBase(failed).actions!;
     expect(retry.map((action) => action.label)).toEqual(["Compare with #100 again"]);

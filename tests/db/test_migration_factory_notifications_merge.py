@@ -17,7 +17,13 @@ from alembic import command
 from alembic.config import Config
 from alembic.script import ScriptDirectory
 
-from omnigent.db.utils import _build_alembic_config, clear_engine_cache
+from omnigent.db.utils import (
+    _build_alembic_config,
+    _get_current_db_revision,
+    _get_head_db_revision,
+    _initialize_or_verify_schema,
+    clear_engine_cache,
+)
 
 _COMMON = "47d3e8fc3e25"
 _FACTORY = "086cb9e32408"
@@ -51,7 +57,12 @@ def database(tmp_path: Path) -> Iterator[tuple[str, sa.Engine]]:
 def test_the_migrations_have_one_head() -> None:
     config = Config()
     config.set_main_option("script_location", os.path.join("omnigent", "db", "migrations"))
-    assert ScriptDirectory.from_config(config).get_heads() == [_MERGE_REVISION]
+    script = ScriptDirectory.from_config(config)
+    heads = script.get_heads()
+    assert len(heads) == 1
+    # Later migrations build on the merge, not on one of the branches it joined.
+    lineage = {revision.revision for revision in script.iterate_revisions(heads[0], "base")}
+    assert _MERGE_REVISION in lineage
 
 
 @pytest.mark.parametrize("starting_revision", ["base", _COMMON, _FACTORY, _NOTIFICATIONS])
@@ -73,6 +84,8 @@ def test_merge_reconciles_both_schema_branches(
     # Downgrading the merge keeps both schemas and restores both parent markers.
     _migrate(uri, engine, "downgrade", _FACTORY)
     assert _versions(engine) == {_FACTORY, _NOTIFICATIONS}
+    assert _get_current_db_revision(engine) == tuple(sorted((_FACTORY, _NOTIFICATIONS)))
     assert "project_tickets" in set(sa.inspect(engine).get_table_names())
-    _migrate(uri, engine, "upgrade", _MERGE_REVISION)
-    assert _versions(engine) == {_MERGE_REVISION}
+    _initialize_or_verify_schema(engine, uri)
+    assert _versions(engine) == {_get_head_db_revision(uri)}
+    assert {"project_tickets", "beta_factory_docs"} <= set(sa.inspect(engine).get_table_names())

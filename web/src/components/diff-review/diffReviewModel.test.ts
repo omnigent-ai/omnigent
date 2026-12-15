@@ -177,6 +177,27 @@ describe("filters", () => {
     expect(paths(visibleReviewFiles(files, filters))).not.toContain("web/pnpm-lock.yaml");
   });
 
+  it("hides the files marked viewed, and only those, until shown again", () => {
+    const viewed = new Set(["web/pnpm-lock.yaml"]);
+    expect(
+      paths(visibleReviewFiles(files, DEFAULT_DIFF_REVIEW_FILTERS, undefined, viewed)),
+    ).toEqual(paths(files));
+    const hidden = applyFilterAction(
+      DEFAULT_DIFF_REVIEW_FILTERS,
+      { type: "setShowViewedFiles", value: false },
+      files,
+    );
+    expect(hasActiveFilters(hidden)).toBe(true);
+    const listed = paths(visibleReviewFiles(files, hidden, undefined, viewed));
+    expect(listed).not.toContain("web/pnpm-lock.yaml");
+    expect(listed).toHaveLength(files.length - 1);
+    // A link to a viewed file still lands on it.
+    expect(paths(visibleReviewFiles(files, hidden, "web/pnpm-lock.yaml", viewed))).toContain(
+      "web/pnpm-lock.yaml",
+    );
+    expect(applyFilterAction(hidden, { type: "clearFilters" }, files).showViewedFiles).toBe(true);
+  });
+
   it("toggles languages and clears the filter once every language is back", () => {
     let filters = applyFilterAction(
       DEFAULT_DIFF_REVIEW_FILTERS,

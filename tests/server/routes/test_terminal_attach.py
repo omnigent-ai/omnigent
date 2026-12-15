@@ -52,6 +52,7 @@ from omnigent.server.host_registry import HostRegistry
 from omnigent.server.routes.terminal_attach import create_terminal_attach_router
 from omnigent.terminals import TerminalRegistry
 from omnigent.terminals.ws_common import WS_CLOSE_INTERNAL_ERROR, WS_CLOSE_WRONG_REPLICA
+from tests.budgets import budget
 from tests.debug_log_helpers import capture_debug_rows
 from tests.runner.helpers import make_test_terminal_instance
 
@@ -817,36 +818,6 @@ async def test_attach_terminal_proxy_forwards_browser_bytes_to_runner(
     )
 
 
-async def test_attach_terminal_runner_close_propagates_close_code(
-    app: FastAPI,
-) -> None:
-    """
-    A runner-side WS close with code 4404 (terminal not found) is
-    mirrored on the browser side so the UI can show "no such
-    terminal" instead of a generic disconnect.
-
-    :param app: The FastAPI app fixture.
-    """
-    from websockets.exceptions import ConnectionClosedError
-    from websockets.frames import Close
-
-    class _ImmediateCloseConn(_FakeRunnerWSConn):
-        async def recv(self) -> bytes | str:
-            close = Close(4404, "terminal not found or not running")
-            raise ConnectionClosedError(close, None, None)
-
-    factory = _FakeRunnerWSFactory(_ImmediateCloseConn())
-    set_runner_ws_factory(factory)
-
-    with TestClient(app).websocket_connect(
-        "/v1/sessions/conv_ws/resources/terminals/terminal_bash_missing/attach"
-    ) as ws:
-        with pytest.raises(WebSocketDisconnect) as exc_info:
-            ws.receive_bytes()
-
-    assert exc_info.value.code == 4404
-
-
 # ── WS attach: local fallback when no ws factory ─────────
 
 
@@ -949,3 +920,55 @@ async def test_attach_terminal_local_fallback_await_launch_waits_for_registratio
 
     assert calls == [str(tmp_path / "zsh-u1.sock")]
     assert len(lookups) == 2
+
+
+@contextlib.contextmanager
+def _served_on_loopback(app: FastAPI) -> Iterator[int]:
+    """Serve *app* through real uvicorn on a free loopback port; yield the port."""
+    import threading
+    import time
+
+    import uvicorn
+
+    server = uvicorn.Server(
+        uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning", lifespan="off")
+    )
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + budget(15.0)
+    while not server.started:
+        if not thread.is_alive() or time.monotonic() > deadline:
+            raise RuntimeError("uvicorn did not start")
+        time.sleep(0.05)
+    try:
+        yield server.servers[0].sockets[0].getsockname()[1]
+    finally:
+        server.should_exit = True
+        thread.join(timeout=10)
+
+
+@pytest.mark.parametrize(
+    ("runner_code", "browser_code"),
+    [(1006, 1011), (1005, 1011), (4404, 4404)],
+)
+async def test_a_runner_close_ends_the_live_attach_with_a_code_it_can_send(
+    app: FastAPI, runner_code: int, browser_code: int
+) -> None:
+    """A runner close ends the live attach with a close frame a client can receive."""
+    from websockets.asyncio.client import connect
+    from websockets.exceptions import ConnectionClosed
+
+    conn = _FakeRunnerWSConn(
+        close_code=runner_code, close_reason="tunnel aborted", wait_close_after=1
+    )
+    set_runner_ws_factory(_FakeRunnerWSFactory(conn))
+
+    with _served_on_loopback(app) as port:
+        url = f"ws://127.0.0.1:{port}/v1/sessions/conv_ws/resources/terminals/terminal_bash_s1/attach"
+        async with connect(url) as ws:
+            await ws.send(b"whoami\n")
+            with pytest.raises(ConnectionClosed) as closed:
+                await asyncio.wait_for(ws.recv(), timeout=budget(5.0))
+
+    assert closed.value.rcvd is not None, "the attach ended without a close frame"
+    assert closed.value.rcvd.code == browser_code

@@ -255,9 +255,9 @@ def test_a_host_never_set_up_but_recognized_by_its_url_is_refused_before_gh(
     monkeypatch.setattr(github, "_known_github_host", lambda host: host == "github.com")
     monkeypatch.setenv("GH_HOST", GHES)
 
-    with pytest.raises(PullRequestError, match="Sign in to this GitHub host"):
+    with pytest.raises(PullRequestError, match="isn't set up for GitHub"):
         github_lookup.lookup_pull_request(str(tmp_path), pr_url=_url(7, host=GHES))
-    with pytest.raises(PullRequestError, match="Sign in to this GitHub host"):
+    with pytest.raises(PullRequestError, match="isn't set up for GitHub"):
         github_lookup.pull_request_list_stats(str(tmp_path), pr_urls=[_url(7, host=GHES)])
 
     assert fake.calls == []
