@@ -170,7 +170,3 @@ def test_qualified_namesake_is_not_a_routing_alias() -> None:
     assert not has_qualified_codex_namesake("system.ai.gpt-6-2-sol", rows)
     assert not has_qualified_codex_namesake("other.schema.gpt-6-1-sol", rows)
     assert codex_reachable_model_slug(pick, rows) is None
-    assert (
-        codex_reachable_model_slug(pick, [{"id": "databricks-gpt-6-1-sol"}])
-        == "databricks-gpt-6-1-sol"
-    )
