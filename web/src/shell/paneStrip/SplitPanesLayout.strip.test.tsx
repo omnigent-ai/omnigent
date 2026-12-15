@@ -10,7 +10,7 @@ import {
   waitFor,
   within as inside,
 } from "@testing-library/react";
-import { useEffect, useRef, version } from "react";
+import { useEffect, useRef, version, type RefCallback } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -57,7 +57,7 @@ function setup({
   withStrip = true,
   paneOf = null as PaneStripSource["paneOf"] | null,
   bodyPaneKey = null as string | null,
-  bodyRef = undefined as ((element: HTMLElement | null) => void) | undefined,
+  bodyRef = undefined as RefCallback<HTMLElement> | undefined,
   cards = false,
 } = {}) {
   const commands = new Map<string, PaneStripCommands>();

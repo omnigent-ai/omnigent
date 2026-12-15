@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type Ref } from "react";
-import { composeRefs } from "radix-ui/internal";
 
 import { HoverCard, HoverCardContent, HoverCardTrigger } from "@/components/ui/hover-card";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useFlyoutBoundary } from "@/hooks/useFlyoutBoundary";
+import { composeRefs } from "@/lib/composeRefs";
 import { formatTokenCount } from "@/lib/formatCost";
 import { cn } from "@/lib/utils";
 

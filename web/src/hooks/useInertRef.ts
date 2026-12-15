@@ -9,7 +9,7 @@ import {
   useMemo,
   useRef,
 } from "react";
-import { composeRefs } from "radix-ui/internal";
+import { composeRefs } from "@/lib/composeRefs";
 
 /**
  * Build a ref callback that toggles the element's `inert` attribute.

@@ -1,6 +1,6 @@
-import { act, render, screen } from "@testing-library/react";
+import { act, render, renderHook, screen } from "@testing-library/react";
 import { type RefObject, useRef, version } from "react";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { useInertRef } from "./useInertRef";
 
 function Panel({
@@ -111,6 +111,26 @@ describe("useInertRef", () => {
 
     rerender(<Panel inert forward={forward} mounted={false} />);
     expect(panel).not.toHaveAttribute("inert");
+  });
+
+  it("clears its element when the composed cleanup runs", () => {
+    const onDetach = vi.fn();
+    const forward = vi.fn((element: HTMLElement | null) => (element ? onDetach : undefined));
+    const { result, rerender } = renderHook(({ inert }) => useInertRef(inert, forward), {
+      initialProps: { inert: false },
+    });
+    const element = document.createElement("aside");
+    const cleanup = result.current(element);
+    rerender({ inert: true });
+    expect(element).toHaveAttribute("inert");
+    expect(cleanup).toBeTypeOf("function");
+    if (typeof cleanup !== "function") throw new Error("Expected a cleanup");
+    cleanup();
+    expect(onDetach).toHaveBeenCalledOnce();
+    expect(forward).toHaveBeenCalledExactlyOnceWith(element);
+
+    rerender({ inert: false });
+    expect(element).toHaveAttribute("inert");
   });
 
   it("assigns a forwarded object ref", () => {

@@ -13,11 +13,11 @@ import {
   type ReactNode,
   type RefObject,
 } from "react";
-import { composeRefs } from "radix-ui/internal";
 import { ArrowUpIcon, Loader2Icon, SquareIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { OmniGlassSurface } from "@/components/OmniGlassSurface";
 import { cn } from "@/lib/utils";
+import { composeRefs } from "@/lib/composeRefs";
 import { insertComposerText } from "@/lib/composerText";
 import {
   COMPOSER_INPUT_ID_ATTRIBUTE,

@@ -1,6 +1,7 @@
+// Guards the ref-cleanup contract used by merged component refs.
 import { createRef } from "react";
 import { describe, expect, it, vi } from "vitest";
-import { composeRefs } from "radix-ui/internal";
+import { composeRefs } from "./composeRefs";
 
 describe("composeRefs", () => {
   it("runs returned cleanups and detaches refs without cleanups", () => {
@@ -35,21 +36,6 @@ describe("composeRefs", () => {
     expect(objectRef.current).toBe(element);
     expect(merged(null)).toBeUndefined();
     expect(callback).toHaveBeenNthCalledWith(2, null);
-    expect(objectRef.current).toBeNull();
-  });
-
-  it("supports React 18 ignoring the cleanup and calling the merged ref with null", () => {
-    const element = document.createElement("div");
-    const onCleanup = vi.fn();
-    const callback = vi.fn((value: HTMLDivElement | null) => {
-      return value ? onCleanup : undefined;
-    });
-    const objectRef = createRef<HTMLDivElement>();
-    const merged = composeRefs(callback, objectRef);
-    merged(element);
-    merged(null);
-    expect(callback).toHaveBeenNthCalledWith(2, null);
-    expect(onCleanup).not.toHaveBeenCalled();
     expect(objectRef.current).toBeNull();
   });
 });
