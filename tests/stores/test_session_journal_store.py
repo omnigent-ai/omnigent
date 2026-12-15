@@ -13,7 +13,7 @@ import sqlalchemy as sa
 
 from omnigent.db import current_query_name
 from omnigent.db.compression import EncryptedTextPayload, decode, encode_encrypted
-from omnigent.db.db_models import MAX_STORED_VALUE_BYTES, SqlSessionJournalEntry
+from omnigent.db.db_models import MAX_STORED_VALUE_BYTES, SqlSessionJournalEntry, workspace_scope
 from omnigent.db.utils import get_or_create_engine, shared_read_scope
 from omnigent.entities import MessageData, NewConversationItem
 from omnigent.entities.session_journal import (
@@ -38,6 +38,7 @@ from omnigent.stores.session_journal_store import (
     copy_journal_for_fork,
     reserve_fork_journal,
 )
+from tests._helpers.statements import recorded_statements
 
 SESSION = "4e92b5a0c0ee6db3f874f9c4a3f855a5"
 OTHER = "5d29bee4350489d66feafecfebd94a97"
@@ -939,6 +940,125 @@ def test_plan_step_statuses_reads_each_steps_newest_status(
         {},
         original_statuses,
     ]
+
+
+@pytest.mark.parametrize("batch_size", [1, 2, 50])
+@pytest.mark.parametrize("encrypted", [False, True])
+def test_plan_step_statuses_batches_single_row_probes(
+    journal: SessionJournalStore,
+    monkeypatch: pytest.MonkeyPatch,
+    batch_size: int,
+    encrypted: bool,
+) -> None:
+    monkeypatch.setattr(session_journal_store, "JOURNAL_READ_BATCH", batch_size)
+    if encrypted:
+        journal = _SealedJournal(journal.storage_location)
+    plan = journal.append(
+        SESSION, "plan", _plan("c", "a", "missing"), idempotency_key="plan"
+    ).entry
+    a = journal.append(
+        SESSION, "status", {"status": "started"}, step="a", idempotency_key="a"
+    ).entry
+    c = journal.append(
+        SESSION, "status", {"status": "done", "text": "Finished c"}, step="c", idempotency_key="c"
+    ).entry
+    other = journal.append(OTHER, "plan", _plan("a"), idempotency_key="plan").entry
+    other_a = journal.append(
+        OTHER, "status", {"status": "failed", "text": "Stopped a"}, step="a", idempotency_key="a"
+    ).entry
+    if isinstance(journal, _SealedJournal):
+        journal.calls.clear()
+    with recorded_statements(journal.storage_location) as empty_statements:
+        assert journal.plan_step_statuses([]) == []
+    assert empty_statements == []
+
+    with recorded_statements(journal.storage_location) as statements:
+        statuses = journal.plan_step_statuses([other, plan, plan])
+
+    assert statuses == [{"a": other_a}, {"c": c, "a": a}, {"c": c, "a": a}]
+    assert [list(status) for status in statuses] == [["a"], ["c", "a"], ["c", "a"]]
+    reads = [statement for statement in statements if "session_journal_entries" in statement]
+    # Three boundary pairs and seven step probes, including absent statuses.
+    assert len(reads) == (3 + batch_size - 1) // batch_size + (7 + batch_size - 1) // batch_size
+    assert all(statement.count("UNION ALL") < batch_size for statement in reads)
+    if journal._dialect == "mysql":
+        assert all("FORCE INDEX" in statement for statement in reads)
+    if isinstance(journal, _SealedJournal):
+        assert journal.calls == [("decrypt", 5)]
+
+
+def test_plan_step_statuses_full_batches_fit_sqlites_legacy_bind_limit(
+    journal: SessionJournalStore,
+) -> None:
+    if journal._dialect != "sqlite":
+        pytest.skip("SQLite positional bind limit")
+    plan = journal.append(SESSION, "plan", _plan("a"), idempotency_key="plan").entry
+    status = journal.append(
+        SESSION, "status", {"status": "started"}, idempotency_key="status"
+    ).entry
+    parameter_counts = []
+
+    def capture(_connection, _cursor, statement, parameters, _context, _executemany):
+        if "session_journal_entries" in statement:
+            parameter_counts.append(len(parameters))
+
+    engine = get_or_create_engine(journal.storage_location)
+    sa.event.listen(engine, "before_cursor_execute", capture)
+    try:
+        assert journal.plan_step_statuses([plan] * 51) == [{"a": status}] * 51
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", capture)
+    assert len(parameter_counts) == 4
+    assert max(parameter_counts) <= 999
+
+
+def test_plan_step_statuses_is_workspace_scoped(
+    journal: SessionJournalStore, conversations: SqlAlchemyConversationStore
+) -> None:
+    plan = journal.append(SESSION, "plan", _plan("a"), idempotency_key="plan").entry
+    status = journal.append(
+        SESSION, "status", {"status": "done", "text": "Finished"}, idempotency_key="done"
+    ).entry
+    with workspace_scope(7):
+        conversations.create_conversation(conversation_id=SESSION)
+        other_plan = journal.append(
+            SESSION, "plan", _plan("a"), idempotency_key="plan", workflow_id=WORKFLOW
+        ).entry
+        other_status = journal.append(
+            SESSION, "status", {"status": "started"}, idempotency_key="started"
+        ).entry
+        assert journal.plan_step_statuses([other_plan]) == [{"a": other_status}]
+
+    assert journal.plan_step_statuses([plan]) == [{"a": status}]
+
+
+def test_plan_step_statuses_batches_fit_d1_bind_limit(
+    journal: SessionJournalStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if journal._dialect != "sqlite":
+        pytest.skip("SQLite positional binding capture")
+    plan = journal.append(
+        SESSION, "plan", _plan("a"), idempotency_key="plan", workflow_id=WORKFLOW
+    ).entry
+    status = journal.append(
+        SESSION, "status", {"status": "started"}, idempotency_key="status"
+    ).entry
+    journal.append(SESSION, "plan", _plan("a"), idempotency_key="next", workflow_id=WORKFLOW)
+    monkeypatch.setattr(journal, "_dialect", "cloudflare_d1")
+    parameter_counts: list[int] = []
+
+    def capture(_connection, _cursor, statement, parameters, _context, _executemany):
+        if "session_journal_entries" in statement:
+            parameter_counts.append(len(parameters))
+
+    engine = get_or_create_engine(journal.storage_location)
+    sa.event.listen(engine, "before_cursor_execute", capture)
+    try:
+        assert journal.plan_step_statuses([plan] * 8) == [{"a": status}] * 8
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", capture)
+    assert max(parameter_counts) <= 100
+    assert len(parameter_counts) == 4
 
 
 @pytest.mark.parametrize("continuation_kind", ["plan", "status", "note"])

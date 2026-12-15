@@ -20,11 +20,11 @@ from __future__ import annotations
 
 import json
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from itertools import batched
 from typing import Any, TypeVar
 
-from sqlalchemy import Row, Select, delete, func, select, tuple_, update
+from sqlalchemy import Row, Select, delete, func, literal, select, tuple_, union_all, update
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -77,6 +77,10 @@ _KINDS_A_FORK_LEAVES = frozenset(
 JOURNAL_DELETE_BATCH = 200
 # Journal copies read and write at most this many entries per transaction.
 JOURNAL_COPY_BATCH = 200
+# Bound compound reads below SQLite's bind-parameter and UNION limits.
+JOURNAL_READ_BATCH = 50
+# D1 permits 100 bindings; each paired boundary probe can use 13.
+JOURNAL_D1_READ_BATCH = 7
 
 _Statement = TypeVar("_Statement", bound=Select[Any])
 
@@ -100,6 +104,44 @@ def _page_index(*, kind: bool, step: bool) -> str:
     if step:
         return "ix_session_journal_entries_step"
     return "PRIMARY"
+
+
+def _read_journal_probes(
+    session: Session, probes: Iterable[Select[Any]], *, dialect_name: str
+) -> list[Row[Any]]:
+    """Batch single-row index probes without widening their scanned ranges."""
+    batch_size = JOURNAL_READ_BATCH
+    if dialect_name == "cloudflare_d1":
+        batch_size = min(batch_size, JOURNAL_D1_READ_BATCH)
+    return [
+        row
+        for batch in batched(probes, batch_size)
+        for row in session.execute(union_all(*(select(probe.subquery()) for probe in batch)))
+    ]
+
+
+def _newest_status_statement(
+    conversation_id: str,
+    step: str,
+    *,
+    start_position: int | None = None,
+    end_position: int | None = None,
+) -> Select[Any]:
+    entries = SqlSessionJournalEntry
+    statement = select(entries).where(
+        entries.workspace_id == current_workspace_id(),
+        entries.conversation_id == conversation_id,
+        entries.kind == _STATUS_KIND,
+        entries.step == step,
+    )
+    if start_position is not None:
+        statement = statement.where(entries.position >= start_position)
+    if end_position is not None:
+        statement = statement.where(entries.position < end_position)
+    return _using(
+        statement.order_by(entries.position.desc()).limit(1),
+        "ix_session_journal_entries_kind_step",
+    )
 
 
 class JournalSessionNotFoundError(Exception):
@@ -383,21 +425,12 @@ class SessionJournalStore:
         end_position: int | None = None,
     ) -> SqlSessionJournalEntry | None:
         """The step's newest status, optionally within ``[start_position, end_position)``."""
-        entries = SqlSessionJournalEntry
-        statement = select(entries).where(
-            entries.workspace_id == current_workspace_id(),
-            entries.conversation_id == conversation_id,
-            entries.kind == _STATUS_KIND,
-            entries.step == step,
-        )
-        if start_position is not None:
-            statement = statement.where(entries.position >= start_position)
-        if end_position is not None:
-            statement = statement.where(entries.position < end_position)
         return session.execute(
-            _using(
-                statement.order_by(entries.position.desc()).limit(1),
-                "ix_session_journal_entries_kind_step",
+            _newest_status_statement(
+                conversation_id,
+                step,
+                start_position=start_position,
+                end_position=end_position,
             )
         ).scalar_one_or_none()
 
@@ -1028,49 +1061,69 @@ class SessionJournalStore:
     def plan_step_statuses(self, plans: Sequence[JournalEntry]) -> list[dict[str, JournalEntry]]:
         """For each plan, its steps' newest statuses before the next run starts.
 
-        Two kind lookups per plan and one kind-and-step lookup per step keep
-        runs with reused step IDs separate while retaining progress through replans.
+        Batched single-row kind and kind-and-step probes keep runs with reused
+        step IDs separate while retaining progress through replans.
 
         :param plans: Plan entries, e.g. a page of a workflow's runs.
         :returns: One ``{step: entry}`` per plan, in order, e.g. the ``done``
             status of ``"tests"``; a step with no status yet is left out.
         """
-        found: list[tuple[int, str, SqlSessionJournalEntry]] = []
+        if not plans:
+            return []
         entries = SqlSessionJournalEntry
         with self._session("read_plan_step_statuses") as session:
+            probes = []
             for index, plan in enumerate(plans):
-                boundary = self._newest_kind_row(
-                    session, plan.conversation_id, _PLAN_STATUS_KIND, before_position=plan.position
+                boundary = _using(
+                    select(entries.position).where(
+                        entries.workspace_id == current_workspace_id(),
+                        entries.conversation_id == plan.conversation_id,
+                        entries.kind == _PLAN_STATUS_KIND,
+                    ),
+                    "ix_session_journal_entries_kind",
                 )
-                next_position = session.execute(
-                    _using(
-                        select(entries.position)
-                        .where(
-                            entries.workspace_id == current_workspace_id(),
-                            entries.conversation_id == plan.conversation_id,
-                            entries.kind == _PLAN_STATUS_KIND,
-                            entries.position > plan.position,
-                        )
+                probes.append(
+                    select(
+                        literal(index).label("plan_index"),
+                        boundary.where(entries.position < plan.position)
+                        .order_by(entries.position.desc())
+                        .limit(1)
+                        .scalar_subquery()
+                        .label("start_position"),
+                        boundary.where(entries.position > plan.position)
                         .order_by(entries.position)
-                        .limit(1),
-                        "ix_session_journal_entries_kind",
+                        .limit(1)
+                        .scalar_subquery()
+                        .label("end_position"),
                     )
-                ).scalar_one_or_none()
-                for step in plan.content.get("steps", []):
-                    row = self._newest_status_row(
-                        session,
-                        plan.conversation_id,
+                )
+            boundaries = _read_journal_probes(session, probes, dialect_name=self._dialect)
+            rows = _read_journal_probes(
+                session,
+                (
+                    _newest_status_statement(
+                        plans[boundary.plan_index].conversation_id,
                         step["id"],
-                        start_position=boundary.position if boundary is not None else None,
-                        end_position=next_position,
-                    )
-                    if row is not None:
-                        found.append((index, step["id"], row))
-            decoded = self._entries([row for _, _, row in found])
-        statuses: list[dict[str, JournalEntry]] = [{} for _ in plans]
-        for (index, step_id, _), entry in zip(found, decoded, strict=True):
-            statuses[index][step_id] = entry
-        return statuses
+                        start_position=boundary.start_position,
+                        end_position=boundary.end_position,
+                    ).add_columns(literal(boundary.plan_index).label("plan_index"))
+                    for boundary in boundaries
+                    for step in plans[boundary.plan_index].content.get("steps", [])
+                ),
+                dialect_name=self._dialect,
+            )
+            found = {
+                (row.plan_index, row.step): entry
+                for row, entry in zip(rows, self._entries(rows), strict=True)
+            }
+        return [
+            {
+                step["id"]: found[index, step["id"]]
+                for step in plan.content.get("steps", [])
+                if (index, step["id"]) in found
+            }
+            for index, plan in enumerate(plans)
+        ]
 
 
 # ── Deletion with the session ─────────────────────────
