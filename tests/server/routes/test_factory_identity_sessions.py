@@ -387,6 +387,54 @@ async def test_launch_window_statement_budget(
     assert len(statements) == expected, statements
 
 
+async def test_a_role_start_posts_the_current_window_to_its_runner(
+    client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The real start route's runner init carries the role's override set before the start.
+
+    The start stores no window label, as a session from before the label existed has none,
+    so the window must come from the current override.
+    """
+    from omnigent.server.routes.sessions import routes_core
+
+    monkeypatch.setattr("omnigent.factory.runtime.identity_launch_labels", lambda _settings: {})
+    client = client_for("factory")
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    SqlAlchemyProjectIdentityStore(db_uri).update_identity(
+        project_id,
+        identity_id,
+        actor_user_id=ALICE,
+        session_overrides={"workspace": "/work/reviewer", "auto_compact_window": 120_000},
+    )
+    posts: list[dict[str, Any]] = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path == "/v1/sessions":
+            posts.append(json.loads(request.content))
+        return httpx.Response(201, json={})
+
+    runner = httpx.AsyncClient(transport=httpx.MockTransport(respond), base_url="http://runner")
+
+    async def runner_client(*_args: object, **_kwargs: object) -> httpx.AsyncClient:
+        return runner
+
+    monkeypatch.setattr(routes_core, "_get_runner_client", runner_client)
+    # The server's lifespan registers the provider; this client doesn't run it.
+    unregister = register_session_instructions_provider(
+        FactoryInstructionsProvider(client._transport.app.state.factory)
+    )
+    try:
+        started = await _start(client, project_id, identity_id)
+    finally:
+        unregister()
+    assert started.status_code == 200, started.text
+    inits = [body for body in posts if "session_init" in body]
+    assert inits, posts
+    for body in inits:
+        labels = body["session_init"]["snapshot"]["labels"]
+        assert labels[AUTO_COMPACT_WINDOW_LABEL_KEY] == "120000"
+
+
 @pytest.mark.parametrize(
     ("case", "expected"),
     [
