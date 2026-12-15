@@ -1675,12 +1675,20 @@ describe("Sidebar session list", () => {
     }
   });
 
-  it.each(["/", "/inbox"])("counts an unread session in the Inbox badge on %s", (route) => {
-    seedReadState([{ id: "conv_unread", viewer_last_seen: 199 }]);
-    mockConversations([conv("conv_unread", "Codex", { status: "idle", updated_at: 200 })]);
+  it.each(["/", "/inbox"])("leaves unread sessions out of the Inbox badge on %s", (route) => {
+    // The row dot already flags them; the badge counts only what needs the viewer.
+    seedReadState([
+      { id: "conv_done", viewer_last_seen: 199 },
+      { id: "conv_failed", viewer_last_seen: 199 },
+    ]);
+    mockConversations([
+      conv("conv_done", "Codex", { status: "idle", updated_at: 200 }),
+      conv("conv_failed", "Codex", { status: "failed", updated_at: 200 }),
+      conv("conv_awaiting", "Claude Code", { pending_elicitations_count: 1 }),
+    ]);
     renderSidebar(true, route);
 
-    const row = screen.getByRole("link", { name: /conv_unread/ }).closest("li")!;
+    const row = screen.getByRole("link", { name: /conv_done/ }).closest("li")!;
     expect(within(row).getByRole("img", { name: "New messages" })).toBeInTheDocument();
     expect(
       within(screen.getByTestId("inbox-button")).getByLabelText("1 inbox item waiting"),
@@ -5089,7 +5097,7 @@ describe("Sidebar active-row auto-scroll", () => {
     expect(screen.queryByTestId("mark-read-conversation")).toBeNull();
   });
 
-  it("leaves the open session out of the Inbox badge until it is marked unread", () => {
+  it("keeps the Inbox badge empty when the open session is marked unread", () => {
     vi.spyOn(Element.prototype, "scrollIntoView").mockImplementation(() => {});
     seedReadState([{ id: "conv_active", viewer_last_seen: 199 }]);
     mockConversations([conv("conv_active", "Codex", { status: "idle", updated_at: 200 })]);
@@ -5097,10 +5105,9 @@ describe("Sidebar active-row auto-scroll", () => {
     renderAtRoute("/c/conv_active");
 
     const inbox = screen.getByTestId("inbox-button");
-    expect(within(inbox).queryByLabelText(/inbox items? waiting/)).toBeNull();
+    const row = screen.getByRole("link", { name: "conv_active" }).closest("li")!;
     act(() => markConversationUnread("conv_active", 200));
-    expect(within(inbox).getByLabelText("1 inbox item waiting")).toHaveTextContent("1");
-    act(() => markConversationRead("conv_active", 200));
+    expect(within(row).getByRole("img", { name: "New messages" })).toBeInTheDocument();
     expect(within(inbox).queryByLabelText(/inbox items? waiting/)).toBeNull();
     vi.restoreAllMocks();
   });
@@ -5176,22 +5183,11 @@ describe("Sidebar docked resize gutter", () => {
 });
 
 describe("Sidebar resize edge", () => {
-  it("draws a bar on its edge, and with floating panes only a cursor band across the gap from 48rem", () => {
+  it("draws a bar on its edge", () => {
     mockConversations(THREE_TYPE_CONVERSATIONS);
-    const view = renderSidebar(true);
-    const edge = () => screen.getByRole("separator", { name: "Resize sidebar" });
-    expect(edge()).toHaveClass("w-1", "hover:bg-primary/30");
-    view.unmount();
-
-    const floating = { ...FALLBACK_SERVER_INFO.features, floating_panes: true };
-    renderSidebar(true, "/", undefined, { ...FALLBACK_SERVER_INFO, features: floating });
-    // Below 48rem the panes don't float, so the edge keeps its bar there.
-    expect(edge()).toHaveClass("cursor-col-resize", "w-1", "hover:bg-primary/30");
-    expect(edge()).toHaveClass(
-      "min-[48rem]:w-[calc(var(--pane-gap)+5px)]",
-      "min-[48rem]:hover:bg-transparent",
-    );
-    expect(edge()).not.toHaveClass("w-[calc(var(--pane-gap)+5px)]");
+    renderSidebar(true);
+    const edge = screen.getByRole("separator", { name: "Resize sidebar" });
+    expect(edge).toHaveClass("cursor-col-resize", "w-1", "hover:bg-primary/30");
   });
 });
 

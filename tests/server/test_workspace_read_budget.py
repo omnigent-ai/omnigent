@@ -45,8 +45,8 @@ async def _forwarded(session_id: str | None) -> dict[str, Any]:
 
 @pytest.mark.parametrize(
     ("features", "stamp"),
-    [("", True), ("-github_read_budget", False)],
-    ids=["on", "off"],
+    [("", True), ("-github_read_budget", False), ("github_etag_reads", True)],
+    ids=["on", "off", "etag-reads-on"],
 )
 async def test_a_pull_request_call_carries_the_servers_read_budget(
     monkeypatch: pytest.MonkeyPatch, features: str, stamp: bool
@@ -54,6 +54,9 @@ async def test_a_pull_request_call_carries_the_servers_read_budget(
     flags = feature_flags.resolve_feature_flags({feature_flags.FEATURES_ENV_VAR: features})
     monkeypatch.setattr(feature_flags, "_serving_feature_flags", lambda: flags)
 
-    assert (await _forwarded("conv_1"))["github_read_budget"] is stamp
-    # Only pull request calls, which name the session, carry it.
-    assert "github_read_budget" not in await _forwarded(None)
+    forwarded = await _forwarded("conv_1")
+    assert forwarded["github_read_budget"] is stamp
+    assert forwarded["github_etag_reads"] is (features == "github_etag_reads")
+    # Only pull request calls, which name the session, carry them.
+    unnamed = await _forwarded(None)
+    assert "github_read_budget" not in unnamed and "github_etag_reads" not in unnamed

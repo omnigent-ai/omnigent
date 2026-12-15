@@ -8425,3 +8425,161 @@ async def test_auto_create_claude_terminal_default_pin_requires_a_fresh_catalog(
         assert model_catalog_store.read_catalog("claude-native", fingerprint) == refreshed
 
     await fake_client.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("identity", [True, False])
+async def test_a_request_window_reaches_claude_only_for_an_identity_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, identity: bool
+) -> None:
+    """An older server forwards a window unchecked; only a trusted identity session takes it."""
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+
+    monkeypatch.setattr(claude_native_bridge, "_TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr(claude_native_bridge, "_BRIDGE_ROOT", tmp_path / "root")
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:8000")
+    monkeypatch.delenv("CLAUDE_CODE_AUTO_COMPACT_WINDOW", raising=False)
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.forwarder.supervise_forwarder", _no_op_forwarder
+    )
+    labels = {PROJECT_IDENTITY_LABEL_KEY: "role-id"} if identity else {}
+    captured: dict[str, Any] = {}
+    fake_client = httpx.AsyncClient(
+        base_url="http://test-server",
+        transport=httpx.MockTransport(
+            lambda _request: httpx.Response(200, json={"labels": labels})
+        ),
+    )
+    await _auto_create_claude_terminal(
+        "13efa494411f3ae60211e6be5635062a",
+        _RecordingClaudeRegistry(captured),
+        lambda _sid, _evt: None,
+        server_client=fake_client,
+        auto_compact_window=120_000,
+        record_launch_config=lambda *_args: None,
+    )
+    await fake_client.aclose()
+    expected = "120000" if identity else None
+    assert captured["spec"].env.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW") == expected
+
+
+async def _claude_launch_with_request(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    labels: dict[str, str],
+    status: int = 200,
+    **request: Any,
+) -> tuple[dict[str, Any], int]:
+    """Recreate a Claude pane without an envelope; return its spec env and session reads.
+
+    The transport answers the session's own GET with *labels* and *status*, and counts it.
+    """
+    monkeypatch.setattr(claude_native_bridge, "_TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr(claude_native_bridge, "_BRIDGE_ROOT", tmp_path / "root")
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:8000")
+    monkeypatch.delenv("CLAUDE_CODE_AUTO_COMPACT_WINDOW", raising=False)
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.forwarder.supervise_forwarder", _no_op_forwarder
+    )
+    session_path = "/v1/sessions/13efa494411f3ae60211e6be5635062a"
+    reads = 0
+
+    def answer(request_: httpx.Request) -> httpx.Response:
+        nonlocal reads
+        if request_.method == "GET" and request_.url.path == session_path:
+            reads += 1
+            return httpx.Response(status, json={"labels": labels})
+        return httpx.Response(200, json={"labels": labels})
+
+    captured: dict[str, Any] = {}
+    fake_client = httpx.AsyncClient(
+        base_url="http://test-server", transport=httpx.MockTransport(answer)
+    )
+    await _auto_create_claude_terminal(
+        "13efa494411f3ae60211e6be5635062a",
+        _RecordingClaudeRegistry(captured),
+        lambda _sid, _evt: None,
+        server_client=fake_client,
+        record_launch_config=lambda *_args: None,
+        **request,
+    )
+    await fake_client.aclose()
+    return captured["spec"].env, reads
+
+
+@pytest.mark.asyncio
+async def test_a_recreated_pane_applies_the_stored_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Recreating a pane with no handshake keeps the role's stored window, from one read."""
+    from omnigent.stores.conversation_store import (
+        AUTO_COMPACT_WINDOW_LABEL_KEY,
+        PROJECT_IDENTITY_LABEL_KEY,
+    )
+
+    env, reads = await _claude_launch_with_request(
+        tmp_path,
+        monkeypatch,
+        labels={PROJECT_IDENTITY_LABEL_KEY: "role-id", AUTO_COMPACT_WINDOW_LABEL_KEY: "120000"},
+    )
+    assert env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == "120000"
+    assert reads == 1
+
+
+@pytest.mark.asyncio
+async def test_an_off_directive_recreates_the_pane_without_a_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An explicit off recreates the pane without the stored window, from the same read."""
+    from omnigent.stores.conversation_store import (
+        AUTO_COMPACT_WINDOW_LABEL_KEY,
+        PROJECT_IDENTITY_LABEL_KEY,
+    )
+
+    env, reads = await _claude_launch_with_request(
+        tmp_path,
+        monkeypatch,
+        labels={PROJECT_IDENTITY_LABEL_KEY: "role-id", AUTO_COMPACT_WINDOW_LABEL_KEY: "120000"},
+        auto_compact_disabled=True,
+    )
+    assert "CLAUDE_CODE_AUTO_COMPACT_WINDOW" not in env
+    assert reads == 1
+
+
+@pytest.mark.asyncio
+async def test_a_window_request_wins_over_the_stored_window_from_one_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A window request on an identity pane takes precedence, and reuses the launch read."""
+    from omnigent.stores.conversation_store import (
+        AUTO_COMPACT_WINDOW_LABEL_KEY,
+        PROJECT_IDENTITY_LABEL_KEY,
+    )
+
+    env, reads = await _claude_launch_with_request(
+        tmp_path,
+        monkeypatch,
+        labels={PROJECT_IDENTITY_LABEL_KEY: "role-id", AUTO_COMPACT_WINDOW_LABEL_KEY: "90000"},
+        auto_compact_window=120_000,
+    )
+    assert env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == "120000"
+    assert reads == 1
+
+
+@pytest.mark.asyncio
+async def test_a_failed_session_read_launches_without_a_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When the session can't be read, the pane still launches, with no window."""
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+
+    env, reads = await _claude_launch_with_request(
+        tmp_path,
+        monkeypatch,
+        labels={PROJECT_IDENTITY_LABEL_KEY: "role-id"},
+        status=404,
+        auto_compact_window=120_000,
+    )
+    assert "CLAUDE_CODE_AUTO_COMPACT_WINDOW" not in env
+    assert reads == 1

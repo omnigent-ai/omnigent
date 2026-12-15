@@ -38,6 +38,8 @@ import { ReasoningView } from "./ReasoningView";
 import { OutboundSessionMessageCard } from "./SessionMessageCard";
 import { SlashCommandCard } from "./SlashCommandCard";
 import { SmartRoutingCard } from "./SmartRoutingCard";
+import { renderFactoryFenceCard } from "./factoryFenceCards";
+import { FenceCardContext } from "@/components/ai-elements/message";
 import { readTaskActivity, showsTaskActivity } from "@/lib/taskActivity";
 import { ActivityNotice } from "./TaskActivityMessage";
 import { TerminalCommandCard } from "./TerminalCommandCard";
@@ -955,20 +957,23 @@ function renderItem(
           data-testid="assistant-text-section"
           className={cn("min-w-0", followsText && "mt-2")}
         >
-          <FilePathAwareMessageResponse
-            className="chat-markdown text-message"
-            allowWorkspaceImages
-            allowShellCommands
-            allowCharts
-            mode={isTextStreaming || keepsStreamingMode(item) ? "streaming" : "static"}
-            isStreaming={isTextStreaming}
-            linkPullRequestRefs
-            // Harnesses like Claude Code emit terminal-style bullets (• lines)
-            // with single newlines; keep those lines from merging into a paragraph.
-            breaks
-          >
-            {item.text}
-          </FilePathAwareMessageResponse>
+          {/* A Factory role's reply can show a card through a fenced block. */}
+          <FenceCardContext.Provider value={renderFactoryFenceCard}>
+            <FilePathAwareMessageResponse
+              className="chat-markdown text-message"
+              allowWorkspaceImages
+              allowShellCommands
+              allowCharts
+              mode={isTextStreaming || keepsStreamingMode(item) ? "streaming" : "static"}
+              isStreaming={isTextStreaming}
+              linkPullRequestRefs
+              // Harnesses like Claude Code emit terminal-style bullets (• lines)
+              // with single newlines; keep those lines from merging into a paragraph.
+              breaks
+            >
+              {item.text}
+            </FilePathAwareMessageResponse>
+          </FenceCardContext.Provider>
           {item.previewInterrupted && item.itemId?.startsWith("live:") && (
             <div
               role="status"

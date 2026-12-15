@@ -1293,6 +1293,31 @@ async def test_session_app_server_launches_through_the_configured_wrapper(
         "--listen",
         "unix:///tmp/codex.sock",
     )
+
+    # An explicit limit in the configured wrapper stays effective, whatever its spelling:
+    # the Factory default is withheld, so no generated -c can replace it.
+    for configured in (
+        ("-c", "model_auto_compact_token_limit=90000"),
+        ("-cmodel_auto_compact_token_limit=90000",),
+        ("-c", "model_auto_compact_token_limit = 90000"),
+        # The complete wrapper tail, with its separator, as the launch passes it.
+        ("--", "-cmodel_auto_compact_token_limit=90000"),
+    ):
+        session_args = codex_native_app_server.codex_auto_compact_launch_args(
+            [], 250_000, configured_args=configured
+        )
+        spawned.clear()
+        server.app_server_command = ("env", "MODE=omni", "wrapper", "codex", *configured)
+        server.config_overrides = [
+            'model_provider="p"',
+            *codex_native_app_server.codex_model_window_overrides(session_args),
+        ]
+        await server._spawn_app_server_process("unix:///tmp/codex.sock")
+        if server.stderr_task is not None:
+            await server.stderr_task
+        argv = list(spawned["argv"])  # type: ignore[arg-type]
+        assert any("model_auto_compact_token_limit" in arg and "90000" in arg for arg in argv)
+        assert not any("250000" in arg for arg in argv), (configured, argv)
     # The terminal keeps attaching through Codex itself, not the wrapper.
     assert server.codex_path == sys.executable
 

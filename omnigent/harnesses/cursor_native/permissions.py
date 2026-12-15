@@ -55,6 +55,7 @@ from omnigent.harnesses.cursor_native.bridge import capture_cursor_pane, send_cu
 # (one chat per workspace) and reads the live ``-wal`` state correctly.
 from omnigent.harnesses.cursor_native.forwarder import (
     _discover_store,
+    _persisted_store_for_workspace,
     _query_store,
     _read_state,
 )
@@ -854,9 +855,9 @@ def _resolve_elicitation_store(
     launch-recency filter never matches it; the bridge state's pre-seeded (or
     forwarder-bound) store path does.
     """
-    persisted = _read_state(bridge_dir).store_path
-    if persisted and Path(persisted).exists():
-        return Path(persisted)
+    persisted = _persisted_store_for_workspace(_read_state(bridge_dir).store_path, workspace)
+    if persisted is not None:
+        return persisted
     return _discover_store(workspace, launch_epoch_ms)
 
 

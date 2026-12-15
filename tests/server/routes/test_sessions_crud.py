@@ -30,6 +30,7 @@ from omnigent.entities import USER_SESSION_TITLE_MAX_CHARS, Conversation
 from omnigent.entities.pagination import PagedList
 from omnigent.harnesses.opencode_native.app_server import OpenCodeNativeServer
 from omnigent.runner import create_runner_app
+from omnigent.runtime import pending_inputs
 from omnigent.server.routes import sessions as sessions_module
 from omnigent.server.startup_inputs import SENT_AT_LABEL
 from omnigent.spec.types import AgentSpec
@@ -673,6 +674,28 @@ async def test_get_session_survives_agent_row_read_failure(
     assert body["harness"] == "pi"
     assert body.get("agent_name") is None
     assert body.get("llm_model") is None
+
+
+async def test_get_session_reports_input_dropped_past_the_cap(
+    client: httpx.AsyncClient,
+    session_id: str,
+) -> None:
+    """Three messages past the cap are counted in the snapshot, and a drain clears the count."""
+    cap = pending_inputs._MAX_ENTRIES_PER_CONVERSATION
+    try:
+        for i in range(cap + 3):
+            pending_inputs.record(session_id, [{"type": "input_text", "text": f"m{i}"}])
+        resp = await client.get(f"/v1/sessions/{session_id}")
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["dropped_pending_inputs"] == 3
+        assert len(body["pending_inputs"]) == cap
+        # Draining the queue through a resolve path clears the count without another access.
+        while pending_inputs.resolve_oldest(session_id) is not None:
+            pass
+        assert pending_inputs.dropped_count(session_id) == 0
+    finally:
+        pending_inputs.reset_for_tests()
 
 
 _OWNER = {"X-Forwarded-Email": "owner@example.test"}
