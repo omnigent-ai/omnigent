@@ -1384,20 +1384,38 @@ def test_list_hosts_returns_every_live_row_as_get_host_does(
     """``list_hosts`` returns each non-deleted row of the owner, newest first.
 
     Every entity equals what :meth:`HostStore.get_host` builds for the same
-    row, and hosts reporting the same readiness map each get their own copy.
+    row: managed-host columns included, and readiness that is absent, empty,
+    shared by several hosts, or malformed on several hosts. Hosts reporting
+    the same readiness map each get their own copy.
     """
     owner = "alice@example.com"
     harnesses = {"claude-sdk": True, "codex": False}
-    ids = {name: uuid.uuid4().hex for name in ("newest", "offline", "oldest", "deleted")}
-    for name, host_id in ids.items():
-        host_store.upsert_on_connect(host_id, name, owner, configured_harnesses=harnesses)
+    names = ["newest", "shared", "empty", "absent", "bad-1", "bad-2", "deleted"]
+    ids = {name: uuid.uuid4().hex for name in names}
+    for name in ("newest", "shared", "bad-1", "bad-2", "deleted"):
+        host_store.upsert_on_connect(ids[name], name, owner, configured_harnesses=harnesses)
+    host_store.upsert_on_connect(ids["empty"], "empty", owner, configured_harnesses={})
+    host_store.register_managed_host(
+        host_id=ids["absent"],
+        name="absent",
+        user_id=owner,
+        token="launch-token",
+        provider="modal",
+        sandbox_id="sb-1",
+        token_expires_at=now_epoch() + 3600,
+    )
     host_store.upsert_on_connect(uuid.uuid4().hex, "bob-laptop", "bob@example.com")
     now = now_epoch()
-    _set_updated_at(db_uri, ids["newest"], now)
-    host_store.set_offline(ids["offline"])
-    _set_updated_at(db_uri, ids["offline"], now - 1)
-    _set_updated_at(db_uri, ids["oldest"], now - 2)
+    for offset, name in enumerate(names):
+        _set_updated_at(db_uri, ids[name], now - offset)
+    host_store.set_offline(ids["shared"])
+    _set_updated_at(db_uri, ids["shared"], now - 1)
     with Session(get_or_create_engine(db_uri)) as session:
+        session.execute(
+            update(SqlHost)
+            .where(SqlHost.host_id.in_([ids["bad-1"], ids["bad-2"]]))
+            .values(configured_harnesses="{not json")
+        )
         session.execute(
             update(SqlHost).where(SqlHost.host_id == ids["deleted"]).values(deleted_at=now)
         )
@@ -1405,10 +1423,17 @@ def test_list_hosts_returns_every_live_row_as_get_host_does(
 
     every = host_store.list_hosts(owner)
 
-    assert [h.name for h in every] == ["newest", "offline", "oldest"]
+    assert [h.name for h in every] == names[:-1]
     assert every == [host_store.get_host(h.host_id) for h in every]
-    assert every[0].configured_harnesses == harnesses
-    assert every[0].configured_harnesses is not every[1].configured_harnesses
+    by_name = {h.name: h for h in every}
+    assert by_name["absent"].sandbox_provider == "modal"
+    assert by_name["absent"].sandbox_id == "sb-1"
+    assert by_name["absent"].configured_harnesses is None
+    assert by_name["empty"].configured_harnesses == {}
+    assert by_name["bad-1"].configured_harnesses is None
+    assert by_name["bad-2"].configured_harnesses is None
+    assert by_name["newest"].configured_harnesses == harnesses
+    assert by_name["newest"].configured_harnesses is not by_name["shared"].configured_harnesses
 
 
 def test_get_host_returns_none_for_unknown(
