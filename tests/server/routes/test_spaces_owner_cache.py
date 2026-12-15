@@ -2758,28 +2758,61 @@ def test_a_deeply_nested_frame_is_ignored_or_refused_never_raised(
     assert closed.value.code == 1008
 
 
+@pytest.mark.parametrize("phase", ["streaming", "held-snapshot", "before-subscribe"])
 def test_losing_the_space_closes_its_socket_and_refuses_the_next_with_the_routing_key(
-    stores: SimpleNamespace, tmp_path: Path
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: str
 ) -> None:
-    # A live socket is closed when this process loses the space, and a handshake once it is
-    # lost is refused: both with 4409 and the routing key to reconnect with.
+    # This process loses the space while a socket streams, while its first snapshot is held at
+    # the filesystem, or once it is registered but before it subscribes. The socket is closed,
+    # and a handshake once the space is lost is refused: both with 4409 and the routing key.
     owner = _Ownership(True)
+    reached = threading.Event()  # the socket is in the phase the loss lands in
+    release = threading.Event()
+    armed = {"on": False}
+    if phase == "held-snapshot":
+        real_open = io.open
+
+        def held_open(file: Any, *args: Any, **kwargs: Any) -> Any:
+            if armed["on"] and "/.order/cards" in _posix(file) and not reached.is_set():
+                reached.set()  # the snapshot's first read of the collection
+                release.wait(10)
+            return real_open(file, *args, **kwargs)
+
+        monkeypatch.setattr(io, "open", held_open)
+    elif phase == "before-subscribe":
+        original_subscribe = SpaceUpdateHub.subscribe
+
+        def observed(self: SpaceUpdateHub, *args: Any, **keywords: Any) -> Any:
+            subscriber = original_subscribe(self, *args, **keywords)
+            if subscriber is not None:
+                reached.set()  # authenticated and registered; the client holds its subscribe
+            return subscriber
+
+        monkeypatch.setattr(SpaceUpdateHub, "subscribe", observed)
     with _one_loop_client(
         stores, tmp_path, features="spaces,space_owner_cache", ownership=owner
     ) as client:
         space = _published_sync(client)
-        with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
-            socket.send_json(_subscribe(space))
-            assert socket.receive_json()["type"] == "snapshot"
-            owner.answer = False
-            owner.notify_lost(space["id"])
-            with pytest.raises(WebSocketDisconnect) as closed_mid_stream:
-                socket.receive_json()
+        armed["on"] = True  # setup's own reads are done
+        try:
+            with pytest.raises(WebSocketDisconnect) as closed_live:
+                with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
+                    if phase != "before-subscribe":
+                        socket.send_json(_subscribe(space))
+                    if phase == "streaming":
+                        assert socket.receive_json()["type"] == "snapshot"
+                    else:
+                        assert reached.wait(10)
+                    owner.answer = False
+                    owner.notify_lost(space["id"])
+                    socket.receive_json()
+        finally:
+            release.set()
         with pytest.raises(WebSocketDisconnect) as refused:
             with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
                 socket.receive_json()
 
-    for closed in (closed_mid_stream, refused):
+    for closed in (closed_live, refused):
         assert closed.value.code == 4409
         assert _ROUTING_KEY.fullmatch(closed.value.reason or "")
 
@@ -3003,7 +3036,9 @@ def test_a_socket_s_snapshot_waits_only_for_a_write_that_cannot_push_its_change(
         ]
 
 
-@pytest.mark.parametrize("admitted", ["with-the-feature-off", "with-the-feature-on"])
+@pytest.mark.parametrize(
+    "admitted", ["with-the-feature-off", "with-the-feature-on", "with-the-feature-on-left-off"]
+)
 def test_a_commit_made_while_the_flag_flickers_off_reaches_a_live_socket_by_a_reconnect(
     stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, admitted: str
 ) -> None:
@@ -3011,7 +3046,8 @@ def test_a_commit_made_while_the_flag_flickers_off_reaches_a_live_socket_by_a_re
     # never pushed: the socket is closed instead (4409, or 4404 if it wakes while the flag is
     # still off), and its next snapshot lists the change. Also for a write admitted with the
     # flag on whose commit lands while it is off. Without the close it would wait for its
-    # heartbeat and never see the change.
+    # heartbeat and never see the change. Left off, the close is 4409 at once, a new socket is
+    # refused with 4404, and the record is stored.
     on = resolve_feature_flags({"OMNIGENT_FEATURES": "spaces,space_owner_cache"})
     off = resolve_feature_flags({"OMNIGENT_FEATURES": "spaces"})
     real_link = os.link
@@ -3050,9 +3086,27 @@ def test_a_commit_made_while_the_flag_flickers_off_reaches_a_live_socket_by_a_re
                     resume.set()
                     writer.join(10)
                 record = answers[0]
-            client.app.state.feature_flags = on  # back before the socket's heartbeat
+            left_off = admitted.endswith("left-off")
+            if not left_off:
+                client.app.state.feature_flags = on  # back before the socket's heartbeat
+            frames: list[dict] = []
+            deadline = time.monotonic() + 10
             with pytest.raises(WebSocketDisconnect) as closed:
-                receive_json_before(socket, time.monotonic() + 10)
+                while True:
+                    frames.append(receive_json_before(socket, deadline))
+        assert [frame for frame in frames if frame["type"] == "changed"] == []
+        if left_off:
+            assert closed.value.code == 4409
+            with pytest.raises(WebSocketDisconnect) as refused:
+                with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as again:
+                    again.send_json(_subscribe(space))
+                    again.receive_json()
+            assert refused.value.code == 4404
+            listed = client.post(
+                f"/v1/spaces/{space['id']}/rpc", json=_rpc(space, "list"), headers=_as(ALICE)
+            )
+            assert [item["id"] for item in listed.json()["result"]["items"]] == [record["id"]]
+            return
         assert closed.value.code in {4404, 4409}
         with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as again:
             again.send_json(_subscribe(space))
@@ -3395,53 +3449,6 @@ def test_turning_the_feature_off_stops_a_snapshot_between_its_collections(
     assert not any("/notes" in path for path in opened)
 
 
-def test_a_write_that_outlives_the_feature_turning_off_pushes_nothing(
-    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # The write is accepted while the feature is on and the feature goes off as the write
-    # commits: the record is stored and the watching socket receives no change for it. Its
-    # push is dropped, so the socket is closed with 4409 at once rather than left to notice the
-    # flag, and a socket opened while the flag is off is refused with 4404.
-    off = resolve_feature_flags({"OMNIGENT_FEATURES": "spaces"})
-    apps: dict[str, TestClient] = {}
-    armed = {"on": False}
-    real_link = os.link
-
-    def flipping_link(source: Any, target: Any, *args: Any, **kwargs: Any) -> None:
-        if armed["on"] and "/data/cards/" in os.fspath(target):
-            armed["on"] = False
-            apps["client"].app.state.feature_flags = off
-        real_link(source, target, *args, **kwargs)
-
-    monkeypatch.setattr(os, "link", flipping_link)
-    with _one_loop_client(
-        stores, tmp_path, features="spaces,space_owner_cache", ownership=_Ownership(True)
-    ) as client:
-        apps["client"] = client
-        space = _published_sync(client)
-        frames: list[dict] = []
-        with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
-            socket.send_json(_subscribe(space))
-            assert socket.receive_json()["type"] == "snapshot"
-            armed["on"] = True
-            created = _create(client, space, "Committed", "c1")
-            with pytest.raises(WebSocketDisconnect) as closed:
-                while True:
-                    frames.append(socket.receive_json())
-        with pytest.raises(WebSocketDisconnect) as refused:
-            with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as again:
-                again.send_json(_subscribe(space))
-                again.receive_json()
-        listed = client.post(
-            f"/v1/spaces/{space['id']}/rpc", json=_rpc(space, "list"), headers=_as(ALICE)
-        )
-
-    assert closed.value.code == 4409
-    assert refused.value.code == 4404
-    assert [frame for frame in frames if frame["type"] == "changed"] == []
-    assert [item["id"] for item in listed.json()["result"]["items"]] == [created["id"]]
-
-
 def test_a_viewer_revoked_while_its_snapshot_load_is_held_is_closed_and_cannot_rejoin_it(
     stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -3491,6 +3498,32 @@ def test_a_viewer_revoked_while_its_snapshot_load_is_held_is_closed_and_cannot_r
     assert refused.value.code == 4404
 
 
+def test_a_viewers_http_read_refused_after_its_grant_left_storage_revokes_its_socket(
+    stores: SimpleNamespace, tmp_path: Path
+) -> None:
+    # The grant is removed in storage, not through a route, so nothing tells the open socket. The
+    # viewer's next HTTP read is refused, and that refusal ends the socket: revoked, then 4403.
+    grants = SpaceGrantStore(stores.db_uri)
+    grouped = SimpleNamespace(**{**vars(stores), "permissions": grants})
+    with _one_loop_client(grouped, tmp_path, features="spaces,space_owner_cache") as client:
+        space = _published_sync(client)
+        _grant_read(client, space, BOB)
+        with client.websocket_connect(_socket_path(space), headers=_as(BOB)) as member:
+            member.send_json(_subscribe(space))
+            assert member.receive_json()["type"] == "snapshot"
+            assert grants.revoke_for_space(BOB, space["id"])
+            read = client.post(
+                f"/v1/spaces/{space['id']}/rpc", json=_rpc(space, "list"), headers=_as(BOB)
+            )
+            revoked = receive_json_before(member, time.monotonic() + 10)
+            with pytest.raises(WebSocketDisconnect) as closed:
+                receive_json_before(member, time.monotonic() + 10)
+
+    assert read.status_code == 404, read.text
+    assert revoked["type"] == "revoked"
+    assert closed.value.code == 4403
+
+
 def test_a_snapshot_waits_out_the_flag_warm_up(
     stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -3510,72 +3543,6 @@ def test_a_snapshot_waits_out_the_flag_warm_up(
     # The subscribe was the first decision after the flip: the snapshot is at least the
     # whole warm-up later.
     assert time.monotonic() - started >= 0.9
-
-
-def test_losing_the_space_closes_a_socket_whose_snapshot_is_still_held(
-    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    real_open = io.open
-    armed = {"on": False}
-    listing = threading.Event()
-    release = threading.Event()
-
-    def held_open(file: Any, *args: Any, **kwargs: Any) -> Any:
-        if armed["on"] and "/.order/cards" in str(file) and not listing.is_set():
-            # The snapshot's first storage read of the collection is held at the filesystem.
-            listing.set()
-            release.wait(10)
-        return real_open(file, *args, **kwargs)
-
-    monkeypatch.setattr(io, "open", held_open)
-    owner = _Ownership(True)
-    with _one_loop_client(
-        stores, tmp_path, features="spaces,space_owner_cache", ownership=owner
-    ) as client:
-        space = _published_sync(client)
-        armed["on"] = True  # setup's own reads are done
-        try:
-            with pytest.raises(WebSocketDisconnect) as closed:
-                with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
-                    socket.send_json(_subscribe(space))
-                    assert listing.wait(10)
-                    owner.notify_lost(space["id"])
-                    socket.receive_json()
-        finally:
-            release.set()
-
-    assert closed.value.code == 4409
-
-
-def test_losing_the_space_while_the_viewer_is_authenticated_closes_the_socket_with_4409(
-    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # The socket authenticates and registers, and the client holds its subscribe frame: the
-    # loss that lands then, before the socket has subscribed, closes it with the routing key.
-    owner = _Ownership(True)
-    registered = threading.Event()
-    original_subscribe = SpaceUpdateHub.subscribe
-
-    def observed(self: SpaceUpdateHub, *args: Any, **keywords: Any) -> Any:
-        subscriber = original_subscribe(self, *args, **keywords)
-        if subscriber is not None:
-            registered.set()
-        return subscriber
-
-    monkeypatch.setattr(SpaceUpdateHub, "subscribe", observed)
-    with _one_loop_client(
-        stores, tmp_path, features="spaces,space_owner_cache", ownership=owner
-    ) as client:
-        space = _published_sync(client)
-        with pytest.raises(WebSocketDisconnect) as closed:
-            with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
-                assert registered.wait(10)
-                owner.answer = False
-                owner.notify_lost(space["id"])
-                socket.receive_json()
-
-    assert closed.value.code == 4409
-    assert _ROUTING_KEY.fullmatch(closed.value.reason or "")
 
 
 def test_a_direct_revoke_reaches_only_the_affected_principal(
