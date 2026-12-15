@@ -1941,6 +1941,15 @@ describe("project comment draft lifetimes", () => {
     const storedRemoval = vi.spyOn(Storage.prototype, "removeItem");
     await act(async () => finish());
     await waitFor(() => expect(client.isMutating()).toBe(0));
+    if (lifetime === "new-body") {
+      expect(readProjectFileDraft("project", "file", OWNER)?.body).toBe("Newer");
+    }
+    if (lifetime === "new-range") {
+      expect(readProjectFileDraft("project", "file", OWNER)).toMatchObject({
+        body: "First",
+        selection: { start_index: 3, end_index: 6, anchor_content: "eas" },
+      });
+    }
     if (lifetime === "unreadable") {
       expect.soft(screen.getByLabelText("File comment")).toHaveValue("");
       readFailure?.mockRestore();
