@@ -294,12 +294,12 @@ function FactoryProjectHome({
     "stages" | "settings" | "mandate" | "share" | "connect-host" | null
   >(null);
   // The owner sets the Lead's host in Project settings, which lists online hosts only, so with
-  // none online the action shows how to connect one instead.
+  // none online the action shows how to connect one instead. A dialog opened meanwhile stays.
   const connectHost = useCallback(() => {
     void fetchHostsNow(queryClient)
       .then((hosts) => withoutSandboxHosts(hosts).some((host) => host.status === "online"))
       .catch(() => true)
-      .then((online) => setRulesDialog(online ? "settings" : "connect-host"));
+      .then((online) => setRulesDialog((open) => open ?? (online ? "settings" : "connect-host")));
   }, [queryClient]);
   const onConnectHost = owner && settings.data?.beta_available === true ? connectHost : undefined;
   useProjectLeadRequest(projectId, { onConnectHost, ownerPending });
@@ -841,11 +841,7 @@ function FactoryProjectHome({
               // With the Lead's chat open, the prompt moves into it, so one shows at a time.
               setupPrompt={
                 setupVisible && !sessionPanelIdentity?.is_lead ? (
-                  <FactorySetupProject
-                    projectId={projectId}
-                    placement="board"
-                    onConnectHost={onConnectHost}
-                  />
+                  <FactorySetupProject projectId={projectId} placement="board" />
                 ) : null
               }
               viewerId={viewerId}
@@ -953,7 +949,13 @@ function FactoryProjectHome({
         </CardStatusProvider>
         {composer}
       </div>
-      {setupEligible && <FactorySetupProjectSender projectId={projectId} />}
+      {setupEligible && (
+        <FactorySetupProjectSender
+          projectId={projectId}
+          onConnectHost={onConnectHost}
+          ownerPending={ownerPending}
+        />
+      )}
       {sessionPanelId !== null && sessionPanelIdentity !== null && (
         <aside
           id="project-session-panel"
@@ -978,11 +980,7 @@ function FactoryProjectHome({
             panelTitle={sessionPanelIdentity.name}
             notice={
               setupVisible && sessionPanelIdentity.is_lead && leadTranscriptEmpty ? (
-                <FactorySetupProject
-                  projectId={projectId}
-                  placement="chat"
-                  onConnectHost={onConnectHost}
-                />
+                <FactorySetupProject projectId={projectId} placement="chat" />
               ) : undefined
             }
             onClose={closeSessionPanel}

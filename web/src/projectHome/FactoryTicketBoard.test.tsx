@@ -6186,52 +6186,80 @@ describe("Set up my project", () => {
     expect(await screen.findByRole("button", { name: "Set up my project" })).toBeEnabled();
   });
 
-  it("says why the Lead didn't start even after the viewer opened another view", async () => {
-    const error = vi.spyOn(toast, "error");
-    let failStart: (() => void) | undefined;
-    serve({
-      owned: true,
-      level: LEVEL_EDIT,
-      betaAvailable: true,
-      override: (method, path) => {
-        if (
-          method === "POST" &&
-          path === `/v1/projects/${PROJECT_ID}/identities/orchestrator/session`
-        )
-          return new Promise<Reply>((resolve) => {
-            failStart = () =>
-              resolve([
-                409,
-                {
-                  error: {
-                    code: "factory_role_agent_required",
-                    message: "Connect a host to start the Lead",
+  it.each([
+    ["", false],
+    [", once a new project's ownership resolves", true],
+  ])(
+    "says why the Lead didn't start even after the viewer opened another view%s",
+    async (...cases) => {
+      const [, resolving] = cases;
+      const error = vi.spyOn(toast, "error");
+      let failStart: (() => void) | undefined;
+      let refreshProjects: (() => void) | undefined;
+      serve({
+        owned: true,
+        // Managing is enough to set up, before the projects list shows the owner's new project.
+        level: resolving ? LEVEL_MANAGE : LEVEL_EDIT,
+        betaAvailable: true,
+        override: (method, path) => {
+          if (resolving && path === "/v1/sessions/projects")
+            return new Promise<Reply>((resolve) => {
+              refreshProjects = () => resolve([200, [{ id: PROJECT_ID, name: "Payments" }]]);
+            });
+          if (
+            method === "POST" &&
+            path === `/v1/projects/${PROJECT_ID}/identities/orchestrator/session`
+          )
+            return new Promise<Reply>((resolve) => {
+              failStart = () =>
+                resolve([
+                  409,
+                  {
+                    error: {
+                      code: "factory_role_agent_required",
+                      message: "Connect a host to start the Lead",
+                    },
                   },
-                },
-              ]);
-          });
-        return serveLeadSession(null)(method, path);
-      },
-    });
-    renderHome(true);
+                ]);
+            });
+          return serveLeadSession(null)(method, path);
+        },
+      });
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      if (resolving) {
+        // The list cached before the project was made doesn't have it yet.
+        client.setQueryData(["projects"], []);
+        void client.invalidateQueries({ queryKey: ["projects"], refetchType: "none" });
+      }
+      renderHome(true, resolving ? `/projects/Payments?projectId=${PROJECT_ID}` : undefined, {
+        client,
+      });
 
-    fireEvent.click(await screen.findByRole("button", { name: "Set up my project" }));
-    await waitFor(() => expect(failStart).toBeTypeOf("function"));
-    fireEvent.click(screen.getByRole("link", { name: "Summary" }));
-    await act(async () => failStart!());
+      fireEvent.click(await screen.findByRole("button", { name: "Set up my project" }));
+      await waitFor(() => expect(failStart).toBeTypeOf("function"));
+      fireEvent.click(screen.getByRole("link", { name: "Summary" }));
+      await act(async () => failStart!());
+      if (resolving) {
+        // The failure waits for ownership, since the viewer moved on and no Lead request is left.
+        await waitFor(() => expect(client.isMutating()).toBe(0));
+        await act(async () => {});
+        expect(error).not.toHaveBeenCalled();
+        await act(async () => refreshProjects!());
+      }
 
-    await waitFor(() =>
-      expect(error).toHaveBeenCalledWith(
-        "The Lead needs a host to run on.",
-        expect.objectContaining({ action: expect.objectContaining({ label: "Connect a host" }) }),
-      ),
-    );
-    // The view the viewer chose stays; Team doesn't open over it.
-    expect(screen.getByTestId("location")).toHaveTextContent("tab=summary");
-    expect(screen.getByTestId("location")).not.toHaveTextContent("tool=team");
-    expect(send).not.toHaveBeenCalled();
-    expect(sendSlashCommand).not.toHaveBeenCalled();
-  });
+      await waitFor(() =>
+        expect(error).toHaveBeenCalledWith(
+          "The Lead needs a host to run on.",
+          expect.objectContaining({ action: expect.objectContaining({ label: "Connect a host" }) }),
+        ),
+      );
+      // The view the viewer chose stays; Team doesn't open over it.
+      expect(screen.getByTestId("location")).toHaveTextContent("tab=summary");
+      expect(screen.getByTestId("location")).not.toHaveTextContent("tool=team");
+      expect(send).not.toHaveBeenCalled();
+      expect(sendSlashCommand).not.toHaveBeenCalled();
+    },
+  );
 
   it("starts a Lead with no session first, then sends to it", async () => {
     let leadSession: string | null = null;
@@ -6542,11 +6570,10 @@ describe("Factory team session panel", () => {
       expect(recorded.some(({ path }) => path.includes(`${PROJECT_ID}/identities`))).toBe(true),
     );
     expect(refreshProjects).toBeTypeOf("function");
-    await act(async () => {
-      await new Promise<void>((resolve) => {
-        setTimeout(resolve, 50);
-      });
-    });
+    await waitFor(() =>
+      expect(client.isFetching({ queryKey: factoryKeys.identities(PROJECT_ID) })).toBe(0),
+    );
+    await act(async () => {});
     expect(error).not.toHaveBeenCalled();
     expect(screen.getByTestId("location")).toHaveTextContent("lead=open");
 
@@ -6556,6 +6583,68 @@ describe("Factory team session panel", () => {
       id: `project-lead-request-${PROJECT_ID}`,
       action: { label: "Connect a host", onClick: expect.any(Function) },
     });
+  });
+
+  it("keeps a dialog the owner opens while Connect a host reads the hosts", async () => {
+    const error = vi.spyOn(toast, "error");
+    let answerHosts: (() => void) | undefined;
+    serve({
+      owned: true,
+      level: LEVEL_MANAGE,
+      betaAvailable: true,
+      override: (method, path) => {
+        if (path === "/v1/hosts")
+          return new Promise<Reply>((resolve) => {
+            answerHosts = () => resolve([200, { hosts: [ONLINE_HOST] }]);
+          });
+        if (
+          method === "POST" &&
+          path === `/v1/projects/${PROJECT_ID}/identities/orchestrator/session`
+        )
+          return [
+            400,
+            {
+              error: {
+                code: "factory_role_agent_required",
+                message: "Connect a host to start the Lead",
+              },
+            },
+          ];
+        return serveLeadSession(null)(method, path);
+      },
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const start = renderHook(() => useStartFactoryLead(), {
+      wrapper: ({ children }) => (
+        <QueryClientProvider client={client}>{children}</QueryClientProvider>
+      ),
+    });
+    act(() => start.result.current.mutate(PROJECT_ID));
+    renderHome(true, "/projects/Payments?lead=open", { client, sidebar: true });
+    expect(await screen.findByRole("tabpanel", { name: "Team" })).toBeVisible();
+    const action = error.mock.lastCall?.[1]?.action as unknown as { onClick: () => void };
+    act(() => action.onClick());
+    await waitFor(() => expect(answerHosts).toBeTypeOf("function"));
+
+    // While the hosts read is out, the owner starts editing the mandate.
+    fireEvent.click(
+      within(screen.getByRole("navigation", { name: "Project views" })).getByRole("link", {
+        name: "Rules",
+      }),
+    );
+    const rules = await screen.findByTestId("factory-rules-content");
+    fireEvent.click(await within(rules).findByRole("button", { name: "Edit mandate" }));
+    const mandate = await screen.findByRole("dialog", { name: "Mandate" });
+    fireEvent.change(await within(mandate).findByRole("textbox", { name: "Mandate" }), {
+      target: { value: "Ship the onboarding flow" },
+    });
+    await act(async () => answerHosts!());
+
+    expect(screen.getByRole("dialog", { name: "Mandate" })).toBe(mandate);
+    expect(within(mandate).getByRole("textbox", { name: "Mandate" })).toHaveValue(
+      "Ship the onboarding flow",
+    );
+    expect(screen.queryByRole("dialog", { name: "Project settings" })).toBeNull();
   });
 
   it("keeps a panel the viewer opens while the Lead's session starts", async () => {
