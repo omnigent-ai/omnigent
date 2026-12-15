@@ -145,7 +145,9 @@ async def _auto_review_available(session: _CodexAppServerSession) -> bool:
         # Shielded: one waiter's cancellation leaves the check for the next thread.
         return await asyncio.shield(check)
     except asyncio.CancelledError:
-        if not check.cancelled():
+        current = asyncio.current_task()
+        # Only a check its app server cancelled means unavailable; a cancelled waiter unwinds.
+        if not check.cancelled() or (current is not None and current.cancelling()):
             raise
         return False
     except Exception:

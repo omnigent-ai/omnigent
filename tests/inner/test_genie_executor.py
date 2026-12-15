@@ -902,6 +902,32 @@ class TestAutoReviewCache:
         assert params["approvalsReviewer"] == "user"
         assert check.cancelled()
 
+    async def test_a_cancelled_waiter_unwinds_even_when_its_check_was_cancelled_too(
+        self,
+    ) -> None:
+        import contextlib
+
+        never_answers = asyncio.Event()
+
+        async def _never(*_args: Any) -> dict[str, Any]:
+            await never_answers.wait()
+            return {}
+
+        session = self._session_whose_check(_never)
+        ex = _genie_executor(permission_mode="approve-for-me")
+        ex._prepare_app_session(session)
+        waiter = asyncio.create_task(ex._thread_start_permissions(session))
+        await poll_until_async(lambda: session.auto_review_check is not None, timeout_s=5)
+        check = session.auto_review_check
+        assert check is not None
+
+        check.cancel()
+        waiter.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await waiter
+
+        assert waiter.cancelled()
+
     async def test_the_auto_review_check_runs_once_per_app_session(self) -> None:
         session = _CodexAppServerSession(
             codex_path="/bin/echo", cwd=".", env={}, tool_executor=None

@@ -12382,18 +12382,18 @@ def _session_live_permission_mode(conv: Conversation) -> tuple[str, str] | None:
     from omnigent.harnesses.claude_native.bridge import claude_launch_permission_mode
     from omnigent.native.permission_modes import genie_permission_mode_from_launch_args
 
-    # Only Genie sessions carry the Genie flag, so its presence names the harness.
-    genie_mode = genie_permission_mode_from_launch_args(list(conv.terminal_launch_args or []))
-    if genie_mode is not None:
-        return ("genie", genie_mode)
     mode = conv.labels.get(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY)
     if mode == "unknown":
         mode = "default"
     mode = mode or claude_launch_permission_mode(list(conv.terminal_launch_args or []))
-    if not mode:
+    genie_mode = genie_permission_mode_from_launch_args(conv.terminal_launch_args)
+    if not mode and genie_mode is None:
         return None
     native_agent = _native_coding_agent_for_session(conv)
-    if native_agent is None or native_agent.harness != _CLAUDE_NATIVE_HARNESS:
+    if native_agent is None:
+        # Genie isn't a native CLI; its flag names the harness, as only Genie reads it.
+        return ("genie", genie_mode) if genie_mode is not None else None
+    if native_agent.harness != _CLAUDE_NATIVE_HARNESS or not mode:
         return None
     return _CLAUDE_NATIVE_HARNESS, mode
 
