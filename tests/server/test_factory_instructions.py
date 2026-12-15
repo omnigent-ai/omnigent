@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -401,3 +402,43 @@ async def test_a_terminal_ensure_resolves_the_window_after_an_override_change(
     app = _app(db_uri, tmp_path, "factory")
     async with app.router.lifespan_context(app):
         assert await session_instructions.session_init_launch_window(conversation) == 120_000
+
+
+@pytest.mark.asyncio
+async def test_a_failed_late_read_keeps_the_stored_window(
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A database error after the window resolves leaves the stored window in place."""
+    from sqlalchemy.exc import OperationalError
+
+    from omnigent.server.session_instructions import session_init_payload_with_window
+
+    conversation = _reviewer_session(db_uri)
+    identity_id = conversation.labels[PROJECT_IDENTITY_LABEL_KEY]
+    SqlAlchemyProjectIdentityStore(db_uri).update_identity(
+        conversation.project_id,
+        identity_id,
+        actor_user_id=None,
+        session_overrides={"auto_compact_window": 120_000},
+    )
+    conversation = replace(
+        conversation, labels={**conversation.labels, AUTO_COMPACT_WINDOW_LABEL_KEY: "90000"}
+    )
+    app = _app(db_uri, tmp_path, "factory")
+
+    def database_gone(*_args: object) -> None:
+        raise OperationalError("SELECT 1", {}, Exception("database is gone"))
+
+    async with app.router.lifespan_context(app):
+        # The read after the window resolves: a non-Lead role's router lookup.
+        monkeypatch.setattr("omnigent.factory.identities.router_identity", database_gone)
+        caplog.set_level(logging.WARNING)
+        payload = build_runner_session_init_payload(conversation, server_version="test")
+        body = await session_init_payload_with_window(payload, conversation)
+    labels = body[SESSION_INIT_PAYLOAD_KEY]["snapshot"]["labels"]
+    assert labels[AUTO_COMPACT_WINDOW_LABEL_KEY] == "90000"
+    assert any("failed" in record.getMessage() for record in caplog.records)

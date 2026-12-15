@@ -37,7 +37,7 @@ from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
 from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.session_overlay import identity_session_launch_window
 from omnigent.factory.work_rules import WORK_RULES_SETTING, project_work_rules
-from omnigent.server.session_instructions import SessionInitLaunch, session_init_launch
+from omnigent.server.session_instructions import session_init_launch
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 
 if TYPE_CHECKING:
@@ -244,24 +244,25 @@ class FactoryInstructionsProvider:
         project_id = conversation.project_id
         if not project_id or not self.applies(conversation):
             return None, None
-        launch = session_init_launch()
-        if launch is None:
-            launch = SessionInitLaunch()
         # Session-init reads run with no principal, so the sealed settings need the scope.
         with background_scope(current_workspace_id()):
-            text = self._instructions_in_scope(conversation, project_id, launch)
-        return text, launch.auto_compact_window
+            text, window = self._instructions_in_scope(conversation, project_id)
+        # Published only after the whole read, so a failed read leaves the stored window.
+        launch = session_init_launch()
+        if launch is not None:
+            launch.auto_compact_window = window
+        return text, window
 
     def launch_window(self, conversation: Conversation) -> int | None:
         """The window a launch of *conversation* uses, read with its instructions."""
         return self.current_launch(conversation)[1]
 
     def _instructions_in_scope(
-        self, conversation: Conversation, project_id: str, launch: SessionInitLaunch
-    ) -> str | None:
+        self, conversation: Conversation, project_id: str
+    ) -> tuple[str | None, int | None]:
         project = self._runtime.project(project_id)
         if project is None or not self._runtime.project_active(project):
-            return None
+            return None, None
         blocks = []
         settings = factory_settings(project.config)
         mandate = settings.get("mandate")
@@ -271,7 +272,7 @@ class FactoryInstructionsProvider:
         identity = (
             self._runtime.identities.get_identity(project.id, identity_id) if identity_id else None
         )
-        launch.auto_compact_window = _launch_window(
+        window = _launch_window(
             conversation, project, identity.session_overrides if identity is not None else {}
         )
         if identity is not None:
@@ -320,4 +321,4 @@ class FactoryInstructionsProvider:
                 project_shared=project_shared,
             )
         )
-        return "\n\n".join((UNTRUSTED_INPUT_NOTICE, *blocks))
+        return "\n\n".join((UNTRUSTED_INPUT_NOTICE, *blocks)), window
