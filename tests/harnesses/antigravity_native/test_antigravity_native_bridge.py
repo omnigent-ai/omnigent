@@ -23,6 +23,7 @@ from omnigent.harnesses.antigravity_native.bridge import (
     ANTIGRAVITY_NATIVE_REQUEST_SESSION_ID_ENV_VAR,
     AgyMessageNotSentError,
     AntigravityNativeBridgeState,
+    agy_composer_idle,
     agy_gemini_dir,
     agy_home_dir,
     build_antigravity_native_spawn_env,
@@ -4398,6 +4399,35 @@ def test_send_interaction_keys_via_tui_rejects_empty_keys(tmp_path: Path) -> Non
     """No keys is a programming error, not an empty send-keys call."""
     with pytest.raises(RuntimeError, match="at least one key"):
         send_interaction_keys_via_tui(tmp_path / "bridge")
+
+
+@pytest.mark.parametrize(
+    ("screen", "capture_fault", "idle"),
+    [
+        (_AGY_IDLE_COMPOSER_PANE, None, True),
+        (_AGY_RUNNING_PANE, None, False),
+        (_AGY_TOOL_APPROVAL_PANE, None, False),
+        (_AGY_TRUST_MENU_PANE, None, False),
+        (_AGY_IDLE_COMPOSER_PANE, "exit_status", False),
+    ],
+    ids=["idle-composer", "running", "approval-menu", "trust-menu", "unreadable"],
+)
+def test_agy_composer_idle_needs_agys_input_box_with_no_turn_running(
+    tmp_path: Path,
+    agy_pane: _FakeAgyPane,
+    screen: str,
+    capture_fault: str | None,
+    idle: bool,
+) -> None:
+    """Only agy's own input box with no running turn reads as idle; nothing is typed."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    agy_pane.screen = screen
+    agy_pane.capture_fault = capture_fault
+
+    assert agy_composer_idle(bridge_dir) is idle
+    assert agy_composer_idle(tmp_path / "no-terminal") is False
+    assert agy_pane.typed == []
 
 
 def _agy_settings_path(home: Path) -> Path:
