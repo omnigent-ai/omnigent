@@ -491,11 +491,8 @@ import {
   sessionNumberShortcutKeys,
 } from "@/components/KeyboardShortcut";
 
-// Positioning for a row's trailing session-state badge. Anchored at the row's
-// trailing icon edge in every viewport: on desktop it fades on hover so the pin
-// + kebab take their place (wide rows only — narrow rows keep no hover buttons);
-// on mobile those controls are gone, so the badge holds that edge. A held
-// pinned-row shortcut hint fades it the same way.
+// Positioning for a row's trailing session-state badge, at the row's trailing
+// icon edge. Wide rows fade it on hover so the pin + kebab take its place.
 const SESSION_STATE_SLOT_CLASS =
   "-translate-y-1/2 pointer-events-none absolute flex h-5 items-center transition-opacity md:group-has-[:focus-visible]:opacity-0 md:group-has-[[data-testid=conversation-actions][aria-expanded=true]]:opacity-0 group-has-[[data-session-shortcut-hint]]:opacity-0";
 const SESSION_STATE_SLOT_WIDE_CLASS = "md:group-hover:opacity-0";
@@ -7177,7 +7174,8 @@ const DOUBLE_CLICK_PAIR_WINDOW_MS = 750;
 
 // Closes the session flyout that is open now. While one is open, hovering another
 // row swaps to it without the hover delay, like Radix tooltips' skip delay.
-let closeOpenSessionFlyout: (() => void) | null = null;
+// The close returns false when the owning row's open menu holds the flyout.
+let closeOpenSessionFlyout: (() => boolean) | null = null;
 // Whether the flyout now registered in `closeOpenSessionFlyout` shows its details.
 let openSessionFlyoutExpanded = false;
 
@@ -7304,13 +7302,14 @@ function ConversationRowImpl({
   const [pointerFlyout, setPointerFlyout] = useState(false);
   const [flyoutExpanded, setFlyoutExpanded] = useState(false);
   const inlineMenuOpen = menuOpen && !(narrowActions && pointerFlyout);
-  const previousNarrowActions = useRef(narrowActions);
+  const previousRowMode = useRef("");
   const pointerOnRow = useRef(false);
   const pointerOnPanel = useRef(false);
   const flyoutId = useId();
   const hoverOpenTimer = useRef<number | null>(null);
   const pointerDown = useRef(false);
   const contextMenuOpen = useRef(false);
+  const menuOpenRef = useRef(false);
   const restoringMenuFocus = useRef(false);
   const cancelHoverOpen = useCallback(() => {
     if (hoverOpenTimer.current !== null) window.clearTimeout(hoverOpenTimer.current);
@@ -7321,6 +7320,11 @@ function ConversationRowImpl({
     setFlyoutOpen(false);
     setPointerFlyout(false);
     setFlyoutExpanded(false);
+    // Any teardown also closes the panel's menus, so they never reopen inline.
+    if (menuOpenRef.current) {
+      menuOpenRef.current = false;
+      setMenuOpen(false);
+    }
   }, [cancelHoverOpen]);
   // Holds: the pointer over the row or panel, or an open panel menu. The menus
   // are non-modal, so pointer enter/leave keep firing while they're open.
@@ -7329,6 +7333,7 @@ function ConversationRowImpl({
     hideFlyout();
   };
   const setActionsMenuOpen = (open: boolean) => {
+    menuOpenRef.current = open;
     setMenuOpen(open);
     if (!open && narrowActions && pointerFlyout) closePointerFlyout();
   };
@@ -7338,17 +7343,20 @@ function ConversationRowImpl({
     document.removeEventListener("pointercancel", endPointerPress);
   }, []);
   // Leaving the hoverable state — mobile, an inline rename, or a live width
-  // change that re-bands the row — drops the flyout and its panel mode.
+  // change that re-bands the row — drops the flyout and its panel mode, menus
+  // included, so nothing reopens on the inline kebab.
   useEffect(() => {
-    if (previousNarrowActions.current !== narrowActions) {
-      previousNarrowActions.current = narrowActions;
-    } else if (!isMobile && !isEditing) {
-      return;
-    }
+    const mode = `${isMobile}:${isEditing}:${narrowActions}`;
+    if (previousRowMode.current === mode) return;
+    previousRowMode.current = mode;
     cancelHoverOpen();
     if (flyoutOpen) setFlyoutOpen(false);
     if (pointerFlyout) setPointerFlyout(false);
     if (flyoutExpanded) setFlyoutExpanded(false);
+    if (menuOpen) {
+      menuOpenRef.current = false;
+      setMenuOpen(false);
+    }
   }, [
     isMobile,
     isEditing,
@@ -7356,15 +7364,23 @@ function ConversationRowImpl({
     flyoutOpen,
     pointerFlyout,
     flyoutExpanded,
+    menuOpen,
     cancelHoverOpen,
   ]);
   useEffect(() => {
     if (!flyoutOpen) return;
     closeOpenSessionFlyout?.();
-    closeOpenSessionFlyout = hideFlyout;
+    // The shared skim handoff refuses while this row's menu is open, so a
+    // pointer moving to another row cannot close a flyout under its menu.
+    const close = (): boolean => {
+      if (menuOpenRef.current || contextMenuOpen.current) return false;
+      hideFlyout();
+      return true;
+    };
+    closeOpenSessionFlyout = close;
     openSessionFlyoutExpanded = !pointerFlyout || flyoutExpanded;
     return () => {
-      if (closeOpenSessionFlyout === hideFlyout) {
+      if (closeOpenSessionFlyout === close) {
         closeOpenSessionFlyout = null;
         openSessionFlyoutExpanded = false;
       }
@@ -8000,6 +8016,7 @@ function ConversationRowImpl({
     if (!open && narrowActions && pointerFlyout) closePointerFlyout();
   };
   // Classes for one copy of the actions: the panel's, or the inline one.
+  // `md:inline-flex` (not `md:block`) keeps the Button's flex icon centering.
   const rowActionVisibility = (inPanel: boolean) => {
     if (inPanel) return "inline-flex";
     if (!narrowActions)
@@ -8056,9 +8073,6 @@ function ConversationRowImpl({
                     data-testid="quick-pin-conversation"
                     aria-disabled={pinSaving || (!isPinned && atPinCap)}
                     className={cn(
-                      // `md:inline-flex` (not `md:block`): the Button base is
-                      // `inline-flex` and relies on it for `items-center
-                      // justify-center` to center the icon.
                       "text-muted-foreground transition-opacity",
                       rowActionVisibility(inPanel),
                     )}
@@ -8200,8 +8214,10 @@ function ConversationRowImpl({
           if (narrowActions) {
             // The panel opens at once; the shared skim swap carries over the
             // previous flyout's expansion, else the details follow the delay.
+            // A previous row's open menu refuses the swap, keeping its panel.
             const expanded = closeOpenSessionFlyout !== null && openSessionFlyoutExpanded;
-            closeOpenSessionFlyout?.();
+            // A previous row's open menu refuses the swap, keeping its panel.
+            if (closeOpenSessionFlyout?.() === false) return;
             setPointerFlyout(true);
             setFlyoutExpanded(expanded);
             setFlyoutOpen(true);
@@ -8444,27 +8460,8 @@ function ConversationRowImpl({
             {renderRowActions(true)}
             {flyoutExpanded && flyoutDetails}
           </HoverCardContent>
-        ) : projectFlyoutName ? (
-          <PinnedProjectFlyoutContent
-            id={flyoutId}
-            title={conversation.title ?? conversation.id}
-            projectName={projectFlyoutName}
-            projectIcon={projectFlyoutIcon}
-            gitBranch={gitBranch}
-            hasError={sessionState?.kind === "error"}
-            shared={sharing}
-            familyDetail={familyDetail}
-          />
         ) : (
-          <SessionTooltipContent
-            id={flyoutId}
-            conversation={conversation}
-            hostsById={hostsById}
-            hasError={sessionState?.kind === "error"}
-            shared={sharing}
-            familyDetail={familyDetail}
-            familyParentId={familyParentId}
-          />
+          flyoutDetails
         )}
       </HoverCard>
       {actionDialogs}

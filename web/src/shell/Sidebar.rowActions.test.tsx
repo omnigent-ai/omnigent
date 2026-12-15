@@ -1559,6 +1559,7 @@ describe("narrow session action panel", () => {
     expect(link).not.toHaveClass("md:pr-20");
     act(() => vi.advanceTimersByTime(1100));
     expect(screen.getByTestId("session-actions-panel")).toBe(panel);
+    expect(within(panel).getByTestId("session-tooltip-content")).toBeInTheDocument();
     expect(screen.getByTestId("rename-conversation")).toBeInTheDocument();
     fireEvent.keyDown(menu, { key: "Escape" });
     expect(screen.queryByTestId("session-actions-panel")).toBeNull();
@@ -1580,6 +1581,59 @@ describe("narrow session action panel", () => {
     expect(screen.queryByTestId("session-actions-panel")).toBeNull();
   });
 
+  it.each(["More", "context menu"] as const)(
+    "keeps a skimmed-from panel under its open %s",
+    (kind) => {
+      mockConversations([CONV, { ...CONV, id: "conv_2", title: "Other Session" }]);
+      renderSidebar();
+      const first = screen.getByRole("link", { name: "My Session" });
+      const second = screen.getByRole("link", { name: "Other Session" });
+      vi.useFakeTimers();
+      const panel = hoverIntoActionsPanel(first);
+      let menu: HTMLElement;
+      if (kind === "More") {
+        menu = openActionsPanelMore(panel);
+      } else {
+        fireEvent.pointerLeave(panel, { pointerType: "mouse", relatedTarget: document.body });
+        fireEvent.contextMenu(within(panel).getByTestId("conversation-actions"));
+        menu = screen.getByRole("menu");
+      }
+      // The pointer moves to the other row; the held panel stays under its
+      // menu, and no second panel opens for the row now under the pointer.
+      fireEvent.pointerEnter(second, { pointerType: "mouse" });
+      expect(screen.getAllByTestId("session-actions-panel")).toHaveLength(1);
+      expect(screen.getByRole("menu")).toBe(menu);
+      expect(first).not.toHaveClass("md:pr-20");
+      // Dismissing the menu closes the held panel away from the pointer.
+      fireEvent.keyDown(menu, { key: "Escape" });
+      act(() => vi.advanceTimersByTime(150));
+      expect(screen.queryByTestId("session-actions-panel")).toBeNull();
+      // The next hover transfers normally and expansion still carries over.
+      fireEvent.pointerEnter(first, { pointerType: "mouse" });
+      const held = screen.getByTestId("session-actions-panel");
+      act(() => vi.advanceTimersByTime(1000));
+      expect(within(held).getByTestId("session-tooltip-content")).toBeInTheDocument();
+      fireEvent.pointerLeave(first, { pointerType: "mouse", relatedTarget: second });
+      fireEvent.pointerEnter(second, { pointerType: "mouse", relatedTarget: first });
+      const transferred = screen.getByTestId("session-actions-panel");
+      expect(transferred).not.toBe(held);
+      expect(within(transferred).getByTestId("session-tooltip-content")).toBeInTheDocument();
+    },
+  );
+
+  it("leaves no inline menu open when a band change re-bands a held panel", () => {
+    renderSidebar();
+    const link = screen.getByRole("link", { name: "My Session" });
+    const row = within(link.closest("li")!);
+    vi.useFakeTimers();
+    const panel = hoverIntoActionsPanel(link);
+    openActionsPanelMore(panel);
+    setSidebarWidth(400);
+    expect(screen.queryByTestId("session-actions-panel")).toBeNull();
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(row.getByTestId("conversation-actions")).toHaveAttribute("aria-expanded", "false");
+    expect(link).not.toHaveClass("md:pr-20");
+  });
   it("releases the panel after Mark unread closes More away from the row", async () => {
     renderSidebar();
     const link = screen.getByRole("link", { name: "My Session" });
@@ -1766,6 +1820,8 @@ describe("narrow session action panel", () => {
 });
 
 describe("pinned row project flyout", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
   // Pinning lifts a session out of its project folder into the flat "Pinned"
   // section, so the folder no longer conveys which project it came from. The
   // hover flyout restores that cue: title + project icon (the project's chosen
