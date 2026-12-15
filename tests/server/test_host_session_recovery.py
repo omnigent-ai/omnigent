@@ -1291,7 +1291,7 @@ async def test_queued_sessions_resume_up_to_the_host_cap_and_are_each_sent_once(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stop", ["retire", "teardown", "successor", "flag_off"])
+@pytest.mark.parametrize("stop", ["retire", "teardown", "successor", "overlap", "flag_off"])
 async def test_input_waiting_for_a_slot_stays_queued_when_the_host_stops_taking_it(
     recovery: Any, stop: str
 ) -> None:
@@ -1323,6 +1323,16 @@ async def test_input_waiting_for_a_slot_stays_queued_when_the_host_stops_taking_
             await restarted.service.wait_for_deliveries()
             # Only the four launched before the swap were sent; the waiters saw a successor.
             assert len(restarted.submitted) == 4
+        elif stop == "overlap":
+            # Old launches are mid-dispatch when a successor's pass runs; then the old tears down.
+            successor = copy.copy(recovery.connection)
+            restarted.service.hosts.get = lambda _host_id: successor
+            await asyncio.wait_for(restarted.service.recover(successor, []), timeout=5)
+            await restarted.service.stop_connection_deliveries(recovery.connection)
+            steps.set()
+            await restarted.service.wait_for_deliveries()
+            # Each input goes out once, from the successor; the old teardown finds nothing left.
+            assert restarted.submitted == [QUEUED_TEXT] * len(session_ids)
         else:
             gate_on[0] = False
             steps.step()
@@ -1333,7 +1343,7 @@ async def test_input_waiting_for_a_slot_stays_queued_when_the_host_stops_taking_
         recovery.connection.hello.recover_interrupted_sessions = True
         steps.set()
         await recover_and_settle(
-            restarted, successor if stop == "successor" else recovery.connection
+            restarted, successor if stop in ("successor", "overlap") else recovery.connection
         )
         assert restarted.submitted == [QUEUED_TEXT] * len(session_ids)
         assert all(recovery.store.list_pending_inputs(sid) == [] for sid in session_ids)

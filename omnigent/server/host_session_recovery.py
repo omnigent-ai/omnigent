@@ -364,6 +364,16 @@ class HostSessionRecoverer:
         ):
             await self.retire_disabled(connection)
             return
+        # A successor takes over queued inputs, so each predecessor's deliveries stop first.
+        predecessors = [
+            state.connection
+            for state in list(self._deliveries.values())
+            if state.connection is not connection
+            and state.connection.host_id == connection.host_id
+            and state.connection.workspace_id == connection.workspace_id
+        ]
+        for predecessor in predecessors:
+            await self.stop_connection_deliveries(predecessor)
         after = None
         while self.hosts.get(connection.host_id) is connection:
             ids = await asyncio.to_thread(
