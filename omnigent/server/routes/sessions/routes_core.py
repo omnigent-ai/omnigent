@@ -2798,6 +2798,11 @@ def register_core_routes(
         )
         _reject_reserved_cost_control_label_seed(parsed_metadata.labels)
         _reject_server_reserved_label_seed(parsed_metadata.labels, at_creation=True)
+        if project_resolution.launch_labels:
+            parsed_metadata.labels = {
+                **(parsed_metadata.labels or {}),
+                **project_resolution.launch_labels,
+            }
         _scope_muted_label_seed(parsed_metadata.labels, user_id)
         from omnigent.tools.browser_agent_tools import apply_browser_agent_tools_creation_labels
 

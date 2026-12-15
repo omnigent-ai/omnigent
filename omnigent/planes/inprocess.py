@@ -507,8 +507,6 @@ class InProcessRoleSessions:
                         for key, value in request.fields.items()
                         if key in _ROLE_CREATE_FIELDS
                     },
-                    # Only the launch window label may come from a role's fields.
-                    "labels": identity_launch_label_updates(request.fields.get("labels")),
                     "project_id": request.project_id,
                     "title": request.title,
                 }
@@ -527,6 +525,10 @@ class InProcessRoleSessions:
             )
         context = Request({"type": "http", "app": self._app, "headers": headers})
         context.state.role_project = project
+        # Set after the create's reserved-label check, as the identity's own labels are.
+        context.state.role_launch_labels = identity_launch_label_updates(
+            request.fields.get("labels")
+        )
         session = await self._app.state.session_create(
             context,
             request.user_id,

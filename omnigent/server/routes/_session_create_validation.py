@@ -12,6 +12,7 @@ import asyncio
 import logging
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from typing import TYPE_CHECKING, Any
 
 from pydantic import ValidationError
@@ -50,6 +51,8 @@ class ProjectCreateResolution:
     project_identity_active_session_id: str | None = None
     project: Project | None = None
     factory_active: bool | None = None
+    # Server-set labels, applied after the create's reserved-label check.
+    launch_labels: dict[str, str] = dataclass_field(default_factory=dict)
 
 
 class IdentitySessionTaken(OmnigentError):
@@ -178,12 +181,8 @@ async def resolve_project_session_create(
         and saved_provider in launchable_sandbox_providers
     ):
         updates["sandbox_provider"] = saved_provider
-    if "labels" in updates:
-        # Only the launch window label is added to the request's own labels, never replacing them.
-        updates["labels"] = {
-            **(getattr(body, "labels", None) or {}),
-            **identity_launch_label_updates(updates["labels"]),
-        }
+    # Kept out of the request's labels, which the create's reserved-label check reads.
+    launch_labels = identity_launch_label_updates(updates.pop("labels", None))
     resolved_data = body.model_dump()
     resolved_data.update(updates)
     # Re-validate project hints because config is intentionally stored as
@@ -217,6 +216,7 @@ async def resolve_project_session_create(
         project_identity_active_session_id=identity_active,
         project=project,
         factory_active=factory_active,
+        launch_labels=launch_labels,
     )
 
 

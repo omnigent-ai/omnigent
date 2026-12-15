@@ -12614,6 +12614,7 @@ def _reject_server_reserved_label_seed(
     if any(key.startswith(FAMILY_PIN_LABEL_PREFIX) for key in labels):
         raise OmnigentError("Family pins are server-owned", code=ErrorCode.INVALID_INPUT)
     from omnigent.stores.conversation_store import (
+        AUTO_COMPACT_WINDOW_LABEL_KEY,
         FACTORY_STARTED_BY_LABEL_KEY,
         FACTORY_STOPPED_BY_LABEL_KEY,
         PROJECT_IDENTITY_LABEL_KEY,
@@ -12640,6 +12641,13 @@ def _reject_server_reserved_label_seed(
         raise OmnigentError(
             "The project identity label is server-owned", code=ErrorCode.INVALID_INPUT
         )
+    if AUTO_COMPACT_WINDOW_LABEL_KEY in labels:
+        if not at_creation:
+            raise OmnigentError(
+                "The auto-compaction window is server-owned", code=ErrorCode.INVALID_INPUT
+            )
+        # Clients copy a snapshot's labels on /clear; the server sets the window itself.
+        del labels[AUTO_COMPACT_WINDOW_LABEL_KEY]
     for key in list(labels):
         if key.startswith(LOOP_TIMER_LABEL_PREFIX):
             if not at_creation:

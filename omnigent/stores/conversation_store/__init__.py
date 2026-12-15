@@ -323,12 +323,18 @@ def family_pinned_label_key(user_id: str | None) -> str:
     return _scoped_pin_key(FAMILY_PIN_LABEL_PREFIX, user_id)
 
 
+# Smallest and largest auto-compaction token counts a session may carry.
+AUTO_COMPACT_WINDOW_MIN = 1_000
+AUTO_COMPACT_WINDOW_MAX = 1_000_000
+
+
 def auto_compact_window_from_labels(labels: Mapping[str, Any] | None) -> int | None:
-    """The session's auto-compaction token count, or ``None`` when unset or invalid."""
+    """The session's auto-compaction token count, or ``None`` when unset or out of range."""
     raw = labels.get(AUTO_COMPACT_WINDOW_LABEL_KEY) if labels is not None else None
-    if not isinstance(raw, str) or not raw.isdecimal() or int(raw) <= 0:
+    if not isinstance(raw, str) or not raw.isdecimal():
         return None
-    return int(raw)
+    value = int(raw)
+    return value if AUTO_COMPACT_WINDOW_MIN <= value <= AUTO_COMPACT_WINDOW_MAX else None
 
 
 # Labels that must NOT cross into a new session context — deliberately

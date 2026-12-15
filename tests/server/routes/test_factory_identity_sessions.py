@@ -70,6 +70,7 @@ from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
     ROLE_APPROVAL_REQUIRED_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
+    auto_compact_window_from_labels,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
@@ -540,6 +541,7 @@ async def test_a_project_without_factory_refuses_an_identity_session_without_a_f
         ROLE_APPROVAL_REQUIRED_LABEL_KEY,
         FACTORY_STARTED_BY_LABEL_KEY,
         FACTORY_STOPPED_BY_LABEL_KEY,
+        AUTO_COMPACT_WINDOW_LABEL_KEY,
     ],
 )
 async def test_clients_cant_set_the_identity_label(
@@ -547,7 +549,12 @@ async def test_clients_cant_set_the_identity_label(
 ) -> None:
     client = client_for("factory")
     project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
-    attribution = label in (FACTORY_STARTED_BY_LABEL_KEY, FACTORY_STOPPED_BY_LABEL_KEY)
+    # Creation drops these copied labels, and an edit refuses them.
+    attribution = label in (
+        FACTORY_STARTED_BY_LABEL_KEY,
+        FACTORY_STOPPED_BY_LABEL_KEY,
+        AUTO_COMPACT_WINDOW_LABEL_KEY,
+    )
     for value in (identity_id, "") if attribution else (identity_id,):
         seeded = await client.post(
             "/v1/sessions",
@@ -634,6 +641,15 @@ async def test_identity_sessions_launch_at_role_over_project_over_default(
     if stored_window is not None:
         labels[AUTO_COMPACT_WINDOW_LABEL_KEY] = stored_window
     assert identity_session_launch_window(labels, project_config, role_overrides) == expected
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"), [("250000", 250_000), ("999", None), ("1000001", None)]
+)
+def test_a_launch_window_label_outside_the_allowed_range_is_ignored(
+    raw: str, expected: int | None
+) -> None:
+    assert auto_compact_window_from_labels({AUTO_COMPACT_WINDOW_LABEL_KEY: raw}) == expected
 
 
 async def test_a_role_launch_label_update_keeps_only_the_window_label() -> None:
