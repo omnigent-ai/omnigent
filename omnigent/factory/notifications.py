@@ -290,28 +290,11 @@ def _routine_stage(settings: Mapping[str, Any], stage_id: object) -> bool:
     return order.index(stage.id) <= order.index(review.id)
 
 
-def _routine_agent_event(settings: Mapping[str, Any], ticket: Ticket, event: TicketEvent) -> bool:
-    """Whether an agent's *event* is routine, so the router isn't woken for it.
-
-    Needs-human changes, final updates and moves to a human review or an end stage still
-    wake the router, as does anything this doesn't recognize.
-    """
-    if not _agent_authored(event):
-        return False
-    payload = event.payload
-    if event.kind == "comment":
-        escalates = payload.get("final") is True or payload.get("ask")
-        return not (escalates or payload.get("cleared_needs_human"))
-    changes = payload.get("changes")
-    if event.kind != "updated" or not isinstance(changes, dict):
-        return False
-    if "labels" in changes and (
-        needs_human(changes["labels"] or ()) is not None or needs_human(ticket.labels) is not None
-    ):
-        return False
-    if "stage_id" in changes:
-        return _routine_stage(settings, changes["stage_id"])
-    return True
+def _assignee_value(labels: Iterable[Mapping[str, Any]]) -> object:
+    """The assignee label's value in *labels*, or ``None`` without one."""
+    return next(
+        (label.get("value") for label in labels if label.get("key") == ASSIGNEE_LABEL), None
+    )
 
 
 class FactoryNotifications:
@@ -1239,10 +1222,60 @@ class FactoryNotifications:
         if (
             isinstance(plan, int)
             and plan == NOTIFICATION_DIGEST_PENDING
-            and _routine_agent_event(factory_settings(project.config), ticket, event)
+            and self._routine_agent_event(project, ticket, event)
         ):
             return NOTIFICATION_SKIPPED
         return plan
+
+    def _routine_agent_event(self, project: Project, ticket: Ticket, event: TicketEvent) -> bool:
+        """Whether an agent's *event* is routine, so the router isn't woken for it.
+
+        Needs-human changes, final updates, mentions of the router, assignee changes and
+        moves to a human review or an end stage still wake the router, as does anything
+        this doesn't recognize.
+        """
+        if not _agent_authored(event):
+            return False
+        payload = event.payload
+        if event.kind == "comment":
+            escalates = payload.get("final") is True or payload.get("ask")
+            if escalates or payload.get("cleared_needs_human"):
+                return False
+            return not self._mentions_router(project, event)
+        changes = payload.get("changes")
+        if event.kind != "updated" or not isinstance(changes, dict):
+            return False
+        if "labels" in changes:
+            labels = changes["labels"] or ()
+            if needs_human(labels) is not None or needs_human(ticket.labels) is not None:
+                return False
+            if self._assignee_changed(project, ticket, event):
+                return False
+        if "stage_id" in changes:
+            return _routine_stage(factory_settings(project.config), changes["stage_id"])
+        return True
+
+    def _mentions_router(self, project: Project, event: TicketEvent) -> bool:
+        text = str(event.payload.get("text") or "")
+        if "@" not in text:
+            return False
+        roles = self._roles(project)
+        router_id = effective_router(factory_settings(project.config), list(roles))
+        return router_id in mentioned_roles(text, {role.id: role.name for role in roles.values()})
+
+    def _assignee_changed(self, project: Project, ticket: Ticket, event: TicketEvent) -> bool:
+        """Whether *event* changed the assignee, against the last labels recorded before it.
+
+        With no earlier labels on record, a change is assumed.
+        """
+        current = _assignee_value(event.payload["changes"]["labels"] or ())
+        for earlier in self._runtime.tickets.recent_events(
+            project.id, ticket.id, "updated", before=event.position
+        ):
+            changes = earlier.payload.get("changes")
+            if isinstance(changes, dict) and "labels" in changes:
+                return _assignee_value(changes["labels"] or ()) != current
+        return True
 
     def _roles(self, project: Project) -> dict[str, ProjectIdentity]:
         retired = retired_identities(factory_settings(project.config))

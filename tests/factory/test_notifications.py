@@ -2851,6 +2851,8 @@ _WOKEN = {"now": (True, True, True), "window": (False, False, True), "never": (F
         ("person comment", "now"),
         ("needs-human change", "window"),
         ("scanner stall reminder", "window"),
+        ("agent mentions the router", "window"),
+        ("agent assignee change", "window"),
     ],
 )
 async def test_only_people_needs_human_and_escalations_wake_the_router(
@@ -2875,6 +2877,8 @@ async def test_only_people_needs_human_and_escalations_wake_the_router(
         "agent move to done": lambda: update(stage_id="done"),
         "person comment": lambda: person(text="Check?"),
         "needs-human change": lambda: update(add_labels=[{"key": "needs-human", "value": "Why?"}]),
+        "agent mentions the router": lambda: comment(text="@Lead please look."),
+        "agent assignee change": lambda: update(add_labels=[{"key": "assignee", "value": "Lead"}]),
         "scanner stall reminder": lambda: factory.tickets.append_scan_reminder(
             factory.tickets.get_ticket(project.id, ticket),
             event_id=uuid.uuid4().hex,
