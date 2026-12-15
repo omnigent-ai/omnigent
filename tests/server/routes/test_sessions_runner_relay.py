@@ -2857,6 +2857,9 @@ async def test_disconnect_uses_status_arriving_during_lookup(
 
         decision = next(row for row in rows if row["event_name"] == "runner_disconnect_decision")
         assert decision["level"] == "WARNING"
+        # The sweep's status read is its page's prefetch, before the decision; the
+        # status that arrived meanwhile is cached, so the decision needs no read.
+        observed_lookup = lookup_result if failure_path == "relay" else "not_needed"
         assert (
             decision["attributes"].items()
             >= {
@@ -2864,10 +2867,10 @@ async def test_disconnect_uses_status_arriving_during_lookup(
                 "decision": "failed_mid_turn" if expect_failed else "idle_no_failure",
                 "status_source": "cache",
                 "cached_session_status": arriving_status,
-                "status_lookup": lookup_result,
+                "status_lookup": observed_lookup,
             }.items()
         )
-        if lookup_result == "found":
+        if observed_lookup == "found":
             assert decision["attributes"]["persisted_session_status"] == persisted_status
             # A shared status read carries no kind or parent; the sweep's snapshot does.
             if failure_path == "sweep" or decision["attributes"]["status_read"] == "full":

@@ -11097,9 +11097,12 @@ async def _runner_disconnect_requires_failure(
     status_read: str | None = None
     statuses: _SharedStatuses | None = None
     row: SessionActivity | None = None
-    from_prefetch = prefetched is not None and session_id in prefetched.requested
+    # The sweep read this session's status, uncached then, for its page. A status
+    # cached since is authoritative, with its prior ownership source, as before.
+    from_prefetch = (
+        cached is None and prefetched is not None and session_id in prefetched.requested
+    )
     if from_prefetch:
-        # The sweep read this session's status, uncached then, for its page.
         statuses = prefetched
     elif cached is None and not fail_idle_top_level:
         statuses = await _shared_session_statuses(conversation_store, [session_id])

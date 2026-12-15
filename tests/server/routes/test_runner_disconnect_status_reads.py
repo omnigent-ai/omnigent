@@ -32,6 +32,7 @@ from omnigent.server.routes._sessions.common import (
 from omnigent.server.schemas import ErrorDetail
 from omnigent.stores.conversation_store import ConversationStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from tests.debug_log_helpers import capture_debug_rows
 
 _RELAY = "runner_disconnected_mid_turn"
 
@@ -410,22 +411,56 @@ async def test_the_sweep_prefetches_only_sessions_it_decides_and_rereads_mid_tur
             fail_idle_top_level=False,
             swept_at=int(time.time()),
         )
+        assert retry == []
+        assert [sorted(call) for call in activity.calls] == [sorted([*idle, *running])]
+        # The interrupted turns are failed from a status read after their ownership checks.
+        assert set(running) <= set(full.calls)
+        assert not set(full.calls) & {*idle, stopped, relayed}
+        for sid in running:
+            assert _session_status_cache.get(sid) == "failed"
+        for sid in [*idle, relayed]:
+            conv = store.get_conversation(sid)
+            assert conv is not None and conv.live_status == "idle"
     finally:
         _intentional_stop_sessions.pop(stopped, None)
         _runner_relay_tasks.pop(relayed, None)
+        for sid in [*idle, *running, stopped, relayed]:
+            _session_status_cache.pop(sid, None)
         gate.set()
         await relay
 
-    assert retry == []
-    assert [sorted(call) for call in activity.calls] == [sorted([*idle, *running])]
-    # The interrupted turns are failed from a status read after their ownership checks.
-    assert set(running) <= set(full.calls)
-    assert not set(full.calls) & {*idle, stopped, relayed}
-    for sid in running:
-        assert _session_status_cache.get(sid) == "failed"
-    for sid in [*idle, relayed]:
-        conv = store.get_conversation(sid)
-        assert conv is not None and conv.live_status == "idle"
+
+@pytest.mark.asyncio
+async def test_a_status_cached_after_the_prefetch_keeps_its_ownership_source(
+    store: SqlAlchemyConversationStore,
+) -> None:
+    """Once the cache holds a status, the decision ignores the page's prefetched row."""
+    (sid,) = _sessions(store, "idle", 1)
+    snapshot = store.get_conversation(sid)
+    assert snapshot is not None
+    # The page prefetch saw the session rebound; a local status arrives before its decision.
+    store.replace_runner_id(sid, "runner_b")
+    prefetched = await orchestration._shared_session_statuses(store, [sid])
+    assert prefetched.found[sid].runner_id == "runner_b"
+    _session_status_cache[sid] = "idle"
+    try:
+        with capture_debug_rows("server") as rows:
+            assert not await orchestration._runner_disconnect_requires_failure(
+                sid,
+                store,
+                origin="runner_offline_sweep",
+                snapshot=snapshot,
+                prefetched=prefetched,
+            )
+    finally:
+        _session_status_cache.pop(sid, None)
+
+    decision = next(row for row in rows if row["event_name"] == "runner_disconnect_decision")
+    attributes = cast(dict[str, Any], decision["attributes"])
+    assert attributes["status_source"] == "cache"
+    assert attributes["status_lookup"] == "not_needed"
+    # Ownership comes from the sweep's snapshot, as for any cached status.
+    assert attributes["runner_id"] == "runner_a"
 
 
 @pytest.mark.asyncio
