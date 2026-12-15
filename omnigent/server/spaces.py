@@ -661,7 +661,6 @@ def create_spaces_router(
             else owner_cache_max_age_seconds
         )
     )
-    # Spaces acquired recently, with when; and those whose grace ended and are catching up.
     # When this process first saw the feature on (None while it is off).
     flag_on_since: list[float | None] = [None]
     # When the drain that follows turning the cache off ends (None when not draining).

@@ -701,7 +701,12 @@ class CachedSpaceFiles(SpaceFiles):
         path = _checked(path)
         directory, name = _split(path)
         try:
-            self._cache.commit.run(lambda: self._inner.create_json(path, value))
+            if self._inner.batches_reads:
+                # A store whose calls are remote shares them in batches.
+                self._cache.commit.run(lambda: self._inner.create_json(path, value))
+            else:
+                # A local write is cheap: joining a batch would only add its linger.
+                self._inner.create_json(path, value)
         finally:
             # Drop what this path cached for the file (an absent answer, say) and for its listing,
             # even if the commit raised after it took effect. Nothing is filled: a fill would need

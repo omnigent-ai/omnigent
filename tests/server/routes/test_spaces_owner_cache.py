@@ -29,6 +29,7 @@ from omnigent.server.auth import LEVEL_OWNER
 from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.spaces.ownership import SpaceOwnership
 from omnigent.stores.space_store.cache import SpaceCache
+from tests._helpers.file_access import record_file_access
 from tests._helpers.polling import poll_until_async
 from tests._helpers.statements import is_write_statement, recorded_statements
 from tests.server.routes import test_spaces_routes as spaces_routes_tests
@@ -53,30 +54,6 @@ _ROUTING_KEY = re.compile(r"[0-9a-f]{32}")
 
 
 _TOKEN = "runner-binding-token"
-
-
-def _record_store_access(
-    monkeypatch: pytest.MonkeyPatch, root: Path
-) -> tuple[list[str], list[str]]:
-    """Record the files opened for reading and the directories scanned under *root*."""
-    opened: list[str] = []
-    scanned: list[str] = []
-    real_open = io.open
-    real_scandir = os.scandir
-
-    def recording_open(file, mode="r", *args, **kwargs):  # type: ignore[no-untyped-def]
-        if "r" in mode and "b" in mode and str(file).startswith(str(root)):
-            opened.append(str(file))
-        return real_open(file, mode, *args, **kwargs)
-
-    def recording_scandir(path="."):  # type: ignore[no-untyped-def]
-        if str(path).startswith(str(root)):
-            scanned.append(str(path))
-        return real_scandir(path)
-
-    monkeypatch.setattr(io, "open", recording_open)
-    monkeypatch.setattr(os, "scandir", recording_scandir)
-    return opened, scanned
 
 
 def _shifted_clock(monkeypatch: pytest.MonkeyPatch, *, process_wide: bool = False) -> list[float]:
@@ -387,7 +364,7 @@ async def test_the_off_path_makes_no_ownership_call(
     monkeypatch.setattr(spaces_routes, "SPACE_WRITE_DEADLINE_SECONDS", 0.0)
     owner = _Ownership(True)
     app = _app(stores, tmp_path, features="spaces", ownership=owner)
-    opened, scanned = _record_store_access(monkeypatch, tmp_path)
+    opened, scanned = record_file_access(monkeypatch, tmp_path, binary_reads_only=True)
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
@@ -1211,7 +1188,7 @@ async def test_a_warm_list_and_get_read_no_setup_or_data_files(
     transport = httpx.ASGITransport(
         app=_app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
     )
-    opened, scanned = _record_store_access(monkeypatch, tmp_path)
+    opened, scanned = record_file_access(monkeypatch, tmp_path, binary_reads_only=True)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         space = await _published(client)
         created = await client.post(

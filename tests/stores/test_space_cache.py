@@ -24,6 +24,7 @@ from omnigent.stores.space_store import (
 from omnigent.stores.space_store.cache import _MISS, SpaceCache
 from omnigent.stores.space_store.group_commit import GroupCommit
 from omnigent.stores.space_store.local import LocalSpaceFiles
+from tests._helpers.file_access import record_file_access
 
 SPACE = "a" * 32
 SHARED = "shared"
@@ -636,6 +637,52 @@ def test_a_whole_space_drop_of_a_large_space_never_serves_an_entry_it_has_not_ye
     assert not cache._space_drops  # the drop's marker is gone once its entries are
 
 
+@pytest.mark.parametrize("store", ["local", "batching"])
+def test_only_a_store_that_batches_its_calls_writes_through_a_batch(
+    scope: LocalSpaceFiles, monkeypatch: pytest.MonkeyPatch, store: str
+) -> None:
+    # While a flush is held, a write over a store that batches its calls (a remote one) joins
+    # the next batch and waits with it; a write over the local store, whose calls are cheap,
+    # never joins one, so it does not wait out a linger.
+    class _Batching(LocalSpaceFiles):
+        batches_reads = True
+
+    inner = scope if store == "local" else _Batching(scope._root, scope._tmp_dir)
+    inner.mkdirs("data/cards")
+    commit = GroupCommit(linger_seconds=2.0)
+    linger_over = _held_linger(monkeypatch)
+    started, release = threading.Event(), threading.Event()
+
+    def holds_the_flush() -> None:
+        started.set()
+        release.wait(10)
+
+    holder = threading.Thread(target=commit.run, args=(holds_the_flush,))
+    holder.start()
+    assert started.wait(10)
+    files = _cache(commit=commit).files(inner, SPACE, SHARED)
+    writer = threading.Thread(
+        target=files.create_json, args=("data/cards/one.json", {"title": "Ship"})
+    )
+    try:
+        writer.start()
+        if store == "local":
+            writer.join(10)
+            assert not writer.is_alive() and _batch_size(commit) == 0
+        else:
+            deadline = time.monotonic() + 10
+            while _batch_size(commit) < 1 and time.monotonic() < deadline:
+                time.sleep(0.001)
+            assert _batch_size(commit) == 1 and writer.is_alive()  # waiting in the batch
+    finally:
+        linger_over.set()
+        release.set()
+        writer.join(10)
+        holder.join(10)
+
+    assert scope.read_json("data/cards/one.json") == {"title": "Ship"}
+
+
 def test_a_batch_fails_only_the_callers_whose_own_write_fails_under_their_own_deadline(
     scope: LocalSpaceFiles, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -785,28 +832,6 @@ def test_an_insert_that_evicts_a_spaces_only_entry_stays_reachable(
     assert cache.cached_bytes() == 0
 
 
-def _record_reads(monkeypatch: pytest.MonkeyPatch, root: Path) -> tuple[list[str], list[str]]:
-    """The files opened and the directories listed under *root*, relative to it, from here on:
-    what reached the store's filesystem."""
-    opened: list[str] = []
-    listed: list[str] = []
-    real_open, real_scandir = io.open, os.scandir
-
-    def recording_open(file: Any, *args: Any, **keywords: Any) -> Any:
-        if str(file).startswith(str(root)):
-            opened.append(str(Path(file).relative_to(root)))
-        return real_open(file, *args, **keywords)
-
-    def recording_scandir(path: Any = ".") -> Any:
-        if str(path).startswith(str(root)):
-            listed.append(str(Path(path).relative_to(root)))
-        return real_scandir(path)
-
-    monkeypatch.setattr(io, "open", recording_open)
-    monkeypatch.setattr(os, "scandir", recording_scandir)
-    return opened, listed
-
-
 def test_a_batched_read_answers_hits_from_memory_and_sends_only_misses_to_the_store(
     scope: LocalSpaceFiles, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -822,7 +847,7 @@ def test_a_batched_read_answers_hits_from_memory_and_sends_only_misses_to_the_st
     _write_behind_the_cache(scope, "data/cards/a.json", {"name": "A"})
     _write_behind_the_cache(scope, "data/cards/b.json", {"name": "B"})
     _write_behind_the_cache(scope, "data/cards/broken.json", "{not json")
-    opened, listed = _record_reads(monkeypatch, scope._root)
+    opened, listed = record_file_access(monkeypatch, scope._root, relative=True)
 
     paths = ["data/cards/a.json", "data/cards/b.json", "data/cards/gone.json"]
     results = files.read_json_batch([*paths, "data/cards/broken.json"])
