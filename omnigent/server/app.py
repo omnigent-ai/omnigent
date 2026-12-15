@@ -11,6 +11,7 @@ import mimetypes
 import os
 import posixpath
 import re
+import sys
 import tarfile
 import time
 from collections.abc import AsyncIterator, Callable, Mapping
@@ -2400,6 +2401,46 @@ def _freeze_startup_heap() -> bool:
     return True
 
 
+_SERVER_GIL_SWITCH_INTERVAL_ENV = "OMNIGENT_SERVER_GIL_SWITCH_INTERVAL_MS"
+
+
+def _apply_gil_switch_interval() -> float | None:
+    """Shorten the interpreter's thread switch interval for this process, when configured.
+
+    A thread that wants the interpreter lock waits one switch interval, 5 ms by default,
+    before the holder is asked to give it up. The event loop needs the lock back after
+    every wait on a socket, so while a worker thread is busy in Python each step of the
+    loop can cost a full interval. A shorter interval keeps the loop responsive, at a
+    small cost in throughput for threads that are busy in Python.
+
+    ``OMNIGENT_SERVER_GIL_SWITCH_INTERVAL_MS`` sets the interval in milliseconds, e.g.
+    ``1``. Unset or blank leaves Python's default alone.
+
+    :returns: The interval to restore at shutdown, in seconds, or ``None`` when unchanged.
+    :raises RuntimeError: If the setting is not a positive number.
+    """
+    raw = os.environ.get(_SERVER_GIL_SWITCH_INTERVAL_ENV, "").strip()
+    if not raw:
+        return None
+    try:
+        milliseconds = float(raw)
+    except ValueError as exc:
+        raise RuntimeError(
+            f"{_SERVER_GIL_SWITCH_INTERVAL_ENV} must be a number of milliseconds, got {raw!r}."
+        ) from exc
+    if not (math.isfinite(milliseconds) and milliseconds > 0):
+        raise RuntimeError(
+            f"{_SERVER_GIL_SWITCH_INTERVAL_ENV} must be a positive number of milliseconds, "
+            f"got {raw!r}."
+        )
+    previous = sys.getswitchinterval()
+    sys.setswitchinterval(milliseconds / 1000)
+    _logger.info(
+        "Interpreter switch interval set to %g ms (was %g ms)", milliseconds, previous * 1000
+    )
+    return previous
+
+
 def _ensure_default_genie_agent(
     agent_store: AgentStore,
     artifact_store: ArtifactStore,
@@ -3370,10 +3411,15 @@ def create_app(
             stuck_tool_calls.start()
         # Startup is done; uvicorn starts serving once this lifespan yields.
         froze_startup_heap = _freeze_startup_heap()
+        previous_switch_interval: float | None = None
         try:
+            previous_switch_interval = _apply_gil_switch_interval()
             with monitor_event_loop():
                 yield
         finally:
+            if previous_switch_interval is not None:
+                # Process-wide, like the freeze: restore it for whatever outlives this server.
+                sys.setswitchinterval(previous_switch_interval)
             if froze_startup_heap:
                 # Lets a process that outlives this server (tests, embedders) collect it.
                 gc.unfreeze()

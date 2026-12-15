@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import sys
 import threading
 from pathlib import Path
 from unittest.mock import Mock
@@ -214,6 +215,49 @@ async def test_lifespan_freezes_startup_heap_until_shutdown(
         # little; an unfreeze would empty it.
         assert running <= before, "the lifespan froze despite the opt-out"
         assert after > before // 2, "shutdown unfroze the deployment's own freeze"
+
+
+@pytest.mark.parametrize(
+    ("setting", "running_ms"), [(None, None), (" ", None), ("1", 1.0), ("0.5", 0.5)]
+)
+async def test_lifespan_applies_the_configured_switch_interval_until_shutdown(
+    app: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
+    setting: str | None,
+    running_ms: float | None,
+) -> None:
+    """The interpreter's thread switch interval follows the setting while the server runs.
+
+    Unset or blank leaves the interval alone; shutdown restores the one startup found.
+    """
+    if setting is None:
+        monkeypatch.delenv("OMNIGENT_SERVER_GIL_SWITCH_INTERVAL_MS", raising=False)
+    else:
+        monkeypatch.setenv("OMNIGENT_SERVER_GIL_SWITCH_INTERVAL_MS", setting)
+    before = sys.getswitchinterval()
+
+    async with app.router.lifespan_context(app):
+        running = sys.getswitchinterval()
+
+    assert running == pytest.approx(before if running_ms is None else running_ms / 1000)
+    assert sys.getswitchinterval() == pytest.approx(before)
+
+
+@pytest.mark.parametrize("setting", ["fast", "0", "-1", "nan", "inf"])
+async def test_lifespan_refuses_a_switch_interval_that_is_not_a_positive_number(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch, setting: str
+) -> None:
+    """A bad setting stops startup with its name in the error and changes nothing."""
+    monkeypatch.setenv("OMNIGENT_SERVER_GIL_SWITCH_INTERVAL_MS", setting)
+    before = sys.getswitchinterval()
+    frozen_before = gc.get_freeze_count()
+
+    with pytest.raises(RuntimeError, match="OMNIGENT_SERVER_GIL_SWITCH_INTERVAL_MS"):
+        async with app.router.lifespan_context(app):
+            pytest.fail("the server started with a bad switch interval")
+
+    assert sys.getswitchinterval() == pytest.approx(before)
+    assert gc.get_freeze_count() <= frozen_before, "the failed startup left the heap frozen"
 
 
 @pytest.mark.parametrize("failure", ["serving", "shutdown"])
