@@ -8958,8 +8958,8 @@ def _pin_sandboxed_claude_transcript_root(
     if not launch_env_resolved:
         # An unmodeled wrapper may change Claude's cwd or config dir out of sight.
         raise OmnigentError(
-            "A sandboxed Claude terminal must launch Claude directly or through a "
-            "supported env wrapper.",
+            "Cannot resolve this sandboxed Claude terminal's launch command to Claude. "
+            "Use a command that resolves to claude, or use the default launch.",
             code=ErrorCode.INVALID_INPUT,
         )
     effective = build_terminal_os_env_spec(spec, parent_os_env_spec=parent_os_env)
@@ -9010,6 +9010,7 @@ def _claude_launch_project_dir(cwd: Path, env: Mapping[str, str]) -> Path:
         ``CLAUDE_CONFIG_DIR`` (relative to *cwd*) or ``$HOME/.claude``.
     """
     import re
+    import unicodedata
 
     from omnigent.claude_paths import (
         claude_account_home_dir,
@@ -9031,7 +9032,7 @@ def _claude_launch_project_dir(cwd: Path, env: Mapping[str, str]) -> Path:
             )
     if config_dir is None:
         config_dir = os.path.join(env.get("HOME") or str(claude_account_home_dir()), ".claude")
-    projects = claude_joined_path(cwd, config_dir, "projects")
+    projects = claude_joined_path(cwd, unicodedata.normalize("NFC", config_dir), "projects")
     return projects / (
         project_name if project_name is not None else claude_project_folder_name(str(cwd))
     )

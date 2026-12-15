@@ -87,8 +87,8 @@ _CALLER_SETTINGS_MESSAGES = {
         "update them or check their startup and sandbox configuration, then retry."
     ),
     CallerSettingsErrorReason.SANDBOX_REQUIRED: (
-        "Caller settings validation requires an active sandbox for this wrapper. "
-        "Use the plain Claude CLI or a supported env wrapper, or configure a sandbox."
+        "Cannot validate caller settings through this opaque wrapper. "
+        "Use a command that resolves to claude, or use the default launch."
     ),
     CallerSettingsErrorReason.INVALID_HOOKS: (
         "Caller hooks must be an object whose event values are lists. Check --settings, "

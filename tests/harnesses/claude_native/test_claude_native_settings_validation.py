@@ -519,7 +519,10 @@ async def test_validator_refuses_unavailable_launch_context_without_starting_it(
         "selected-opaque-wrapper",
         "selected-shell",
     }:
-        assert "requires an active sandbox" in error.value.client_message
+        assert error.value.client_message == (
+            "Cannot validate caller settings through this opaque wrapper. "
+            "Use a command that resolves to claude, or use the default launch."
+        )
     doctor.assert_not_awaited()
 
 

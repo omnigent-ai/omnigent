@@ -2439,16 +2439,45 @@ async def test_sandboxed_auto_launch_resumes_a_local_transcript_in_its_launch_pr
 
 @pytest.mark.parametrize("wrapped", [False, True], ids=["direct", "env-wrapper"])
 @pytest.mark.parametrize(
-    "name", ["shared-project_1", "", "../other", "a/b", "a\\b", ".", "..", "a" * 65, "CON", "lpt0"]
+    "name,config_home,expected_config_home",
+    [
+        *[
+            (name, "config", "config")
+            for name in [
+                "shared-project_1",
+                "",
+                "../other",
+                "a/b",
+                "a\\b",
+                ".",
+                "..",
+                "a" * 65,
+                "CON",
+                "lpt0",
+            ]
+        ],
+        pytest.param(None, "relcfg/cafe\u0301", "relcfg/caf\u00e9", id="nfc-explicit-config-home"),
+        pytest.param(None, None, "home/caf\u00e9/.claude", id="nfc-default-config-home"),
+    ],
 )
 def test_sandboxed_launch_project_folder_override(
-    tmp_path: Path, wrapped: bool, name: str
+    tmp_path: Path,
+    wrapped: bool,
+    name: str | None,
+    config_home: str | None,
+    expected_config_home: str,
 ) -> None:
+    from claude_agent_sdk._internal.sessions import _sanitize_path
+
     from omnigent.errors import OmnigentError
     from omnigent.inner.datamodel import TerminalEnvSpec
     from omnigent.runner.native import orchestration
 
-    assignments = {"CLAUDE_CONFIG_DIR": "config", "CLAUDE_CODE_PROJECT_DIR_NAME": name}
+    assignments = {"HOME": "home/cafe\u0301"}
+    if config_home is not None:
+        assignments["CLAUDE_CONFIG_DIR"] = config_home
+    if name is not None:
+        assignments["CLAUDE_CODE_PROJECT_DIR_NAME"] = name
     spec = TerminalEnvSpec(
         command="env" if wrapped else "claude",
         inherit_env=False,
@@ -2459,11 +2488,10 @@ def test_sandboxed_launch_project_folder_override(
     )
     env, resolved = orchestration._resolve_claude_terminal_launch_env(spec)
     assert resolved
-    if name == "shared-project_1":
-        assert (
-            orchestration._claude_launch_project_dir(tmp_path, env)
-            == tmp_path / "config/projects" / name
-        )
+    if name in {None, "shared-project_1"}:
+        assert orchestration._claude_launch_project_dir(
+            tmp_path, env
+        ) == tmp_path / expected_config_home / "projects" / (name or _sanitize_path(str(tmp_path)))
     else:
         with pytest.raises(OmnigentError, match="CLAUDE_CODE_PROJECT_DIR_NAME"):
             orchestration._claude_launch_project_dir(tmp_path, env)
@@ -2592,6 +2620,11 @@ async def test_sandboxed_launch_refuses_when_its_transcript_folder_cannot_be_tru
         )
 
     assert refused.value.code == ErrorCode.INVALID_INPUT
+    if hazard == "opaque-wrapper":
+        assert str(refused.value) == (
+            "Cannot resolve this sandboxed Claude terminal's launch command to Claude. "
+            "Use a command that resolves to claude, or use the default launch."
+        )
     session_bridge = claude_native_bridge.bridge_dir_for_bridge_id("conv_sandboxed_refused")
     root = claude_native_bridge.sandboxed_transcript_root(session_bridge)
     assert root is not None

@@ -68,8 +68,11 @@ implements them separately, so a fix for one harness does not reach the others.
   File paths resolve in the terminal workspace; later caller values win, then
   Omnigent's bridge values win conflicts. Caller hooks precede bridge hooks and a
   caller status line follows bridge context capture. The selected CLI must support
-  the read-only `--bare doctor` check. Unsandboxed validation supports plain Claude
-  and parsed `env` wrappers; opaque wrappers require a sandbox. CLI composition
+  the read-only `--bare doctor` check. Unsandboxed validation supports commands
+  named `claude`, directly or through parsed `env` wrappers. Sandboxed automatic
+  launches also require a command that resolves to `claude`; opaque wrappers are
+  refused because they can hide Claude's working directory or config home. Use a
+  supported command or the default launch. CLI composition
   requires an upgraded runner. Invalid merged settings refuse startup with a
   configuration error. Unreadable or malformed inputs keep their original argument
   and emit a warning without settings contents.
