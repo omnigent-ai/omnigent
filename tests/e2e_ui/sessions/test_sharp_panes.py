@@ -42,11 +42,6 @@ def _settle(page: Page) -> None:
     page.evaluate(_SETTLE_JS)
 
 
-def _settle(page: Page) -> None:
-    """Wait for the transitions under way to end, so the pixels read are the ones the user sees."""
-    page.evaluate(_SETTLE_JS)
-
-
 def _set_features(page: Page, *, tabs_sidebar: bool = True) -> None:
     """Answer ``/v1/info`` with the tabs sidebar on, unless ``tabs_sidebar`` turns it off."""
 
