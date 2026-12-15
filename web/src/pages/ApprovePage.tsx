@@ -31,7 +31,7 @@ import { authenticatedFetch } from "@/lib/identity";
 import { rateLimitRefusalCount, registerRateLimitRecovery } from "@/lib/throttleWindow";
 import { formatPreview } from "@/lib/previewFormat";
 import { fileEditRequestFromWire } from "@/lib/toolEditDiff";
-import { shellCommandApprovalFromWire } from "@/lib/approvalSubject";
+import { nativeBashApprovalFromWire, shellCommandApprovalFromWire } from "@/lib/approvalSubject";
 
 interface ElicitationData {
   status: "pending" | "resolved";
@@ -44,6 +44,9 @@ interface ElicitationData {
   permission_directories?: string[];
   file_edit?: unknown;
   shell_command?: unknown;
+  tool_name?: unknown;
+  tool_input?: unknown;
+  cwd?: unknown;
 }
 
 type PageState =
@@ -200,7 +203,10 @@ export function ApprovePage() {
 
   const fileEdit = state.kind === "pending" ? fileEditRequestFromWire(state.data.file_edit) : null;
   const shellCommand =
-    state.kind === "pending" ? shellCommandApprovalFromWire(state.data.shell_command) : null;
+    state.kind === "pending"
+      ? (shellCommandApprovalFromWire(state.data.shell_command) ??
+        nativeBashApprovalFromWire(state.data.tool_name, state.data.tool_input, state.data.cwd))
+      : null;
   const usesApprovalCard =
     state.kind === "pending" &&
     (Boolean(state.data.native_delivery) ||

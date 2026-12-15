@@ -1,7 +1,7 @@
 // Claude previews may end mid-JSON; recover only received command text and report truncation.
 
 import type { ElicitationRequest } from "./events";
-import type { ShellCommandApproval } from "./types";
+import type { ShellCommandApproval, ShellDeleteTarget } from "./types";
 
 export interface BashRequestField {
   name: string;
@@ -94,8 +94,9 @@ function firstLine(command: string): string {
 /** One-line label for a collapsed row, e.g. `Bash · git push origin release`. */
 export function approvalActionSummary(elicitation: ElicitationRequest): string | null {
   if (elicitation.shellCommand) {
+    const label = elicitation.shellCommand.source === "native" ? "Bash" : "Shell";
     const summary = firstLine(elicitation.shellCommand.command);
-    return summary ? `Shell · ${summary}` : "Shell";
+    return summary ? `${label} · ${summary}` : label;
   }
   const shell = bashCommandOf(elicitation.contentPreview);
   if (shell === null) return null;
@@ -147,27 +148,80 @@ export function sanitizeAgentText(value: unknown): string | null {
   return text || null;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function argumentFields(other: Record<string, unknown>): BashRequestField[] {
+  return Object.entries(other).map(([name, value]) => ({ name, value: fieldValue(value) }));
+}
+
+/** Well-formed delete targets, each listed once. */
+function deleteTargetsFromWire(raw: unknown): ShellDeleteTarget[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  return raw.flatMap((entry) => {
+    if (!isRecord(entry) || typeof entry.path !== "string" || !entry.path) return [];
+    const target = { path: entry.path, resolved: entry.resolved === true };
+    const key = `${target.resolved}:${target.path}`;
+    if (seen.has(key)) return [];
+    seen.add(key);
+    return [target];
+  });
+}
+
+/** The trigger span when it lies inside the command (offsets count code points). */
+function triggerFromWire(raw: unknown, command: string): { start: number; end: number } | null {
+  if (!isRecord(raw)) return null;
+  const { start, end } = raw;
+  if (!Number.isInteger(start) || !Number.isInteger(end)) return null;
+  const length = Array.from(command).length;
+  const span = { start: start as number, end: end as number };
+  return span.start >= 0 && span.start < span.end && span.end <= length ? span : null;
+}
+
 /** The `shell_command` extra of a policy approval prompt, or null when absent or malformed. */
 export function shellCommandApprovalFromWire(raw: unknown): ShellCommandApproval | null {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
-  const record = raw as Record<string, unknown>;
-  const { command, cwd } = record;
+  if (!isRecord(raw)) return null;
+  const { command, cwd } = raw;
   if (typeof command !== "string" || !command) return null;
-  const other = record.other_arguments;
-  const otherArguments =
-    other && typeof other === "object" && !Array.isArray(other)
-      ? (other as Record<string, unknown>)
-      : {};
+  const otherArguments = isRecord(raw.other_arguments) ? raw.other_arguments : {};
+  const omitted = raw.targets_omitted;
   return {
+    source: "policy",
     command,
-    commandTruncated: record.command_truncated === true,
-    purpose: sanitizeAgentText(record.purpose),
+    purpose: sanitizeAgentText(raw.purpose),
     cwd: typeof cwd === "string" && cwd ? cwd : null,
-    fields: Object.entries(otherArguments).map(([name, value]) => ({
-      name,
-      value: fieldValue(value),
-    })),
+    fields: argumentFields(otherArguments),
     sandboxDisabled: otherArguments.dangerouslyDisableSandbox === true,
+    targets: deleteTargetsFromWire(raw.targets),
+    targetsOmitted: Number.isInteger(omitted) && (omitted as number) > 0 ? (omitted as number) : 0,
+    trigger: triggerFromWire(raw.trigger, command),
+  };
+}
+
+/**
+ * A native Claude `Bash` permission prompt, from the whole call it carries as `tool_input`, or
+ * null for any other prompt. Claude's own `description` is the agent's unverified purpose.
+ */
+export function nativeBashApprovalFromWire(
+  toolName: unknown,
+  toolInput: unknown,
+  cwd: unknown,
+): ShellCommandApproval | null {
+  if (toolName !== "Bash" || !isRecord(toolInput)) return null;
+  const { command, description, ...otherArguments } = toolInput;
+  if (typeof command !== "string" || !command) return null;
+  return {
+    source: "native",
+    command,
+    purpose: sanitizeAgentText(description),
+    cwd: typeof cwd === "string" && cwd ? cwd : null,
+    fields: argumentFields(otherArguments),
+    sandboxDisabled: otherArguments.dangerouslyDisableSandbox === true,
+    targets: [],
+    targetsOmitted: 0,
+    trigger: null,
   };
 }
 

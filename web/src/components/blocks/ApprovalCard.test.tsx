@@ -3340,6 +3340,53 @@ describe("ApprovalCard — shell command and working directory", () => {
     expect(screen.queryByText(/"command"/)).toBeNull();
   });
 
+  it("shows a native Bash prompt's whole call from tool_input in the command layout", () => {
+    const longCommand = `printf start && ${"echo x; ".repeat(400)}git push`;
+    const events = parseEventLines([
+      JSON.stringify({
+        event: "response.elicitation_request",
+        data: {
+          type: "response.elicitation_request",
+          elicitation_id: "elic_native_bash",
+          params: {
+            mode: "form",
+            message: props.message,
+            phase: props.phase,
+            policy_name: props.policyName,
+            // The preview stops at 1,024 characters; tool_input carries the whole call.
+            content_preview: `Bash(${JSON.stringify({ command: longCommand }).slice(0, 1024)}`,
+            requestedSchema: {},
+            tool_name: "Bash",
+            cwd: "/work/repo",
+            tool_input: { command: longCommand, description: "Push\nthe fix", timeout: 60 },
+          },
+        },
+      }),
+    ]);
+    const bubble = buildBubbles(new BlockStream().reduceSync([...events]), null)[0];
+    if (bubble.kind !== "assistant") throw new Error("Expected an assistant bubble");
+    const item = bubble.items[0];
+    if (item.kind !== "elicitation") throw new Error("Expected an elicitation card");
+
+    render(
+      <TooltipProvider>
+        <ElicitationCard item={item} />
+      </TooltipProvider>,
+    );
+
+    expect(screen.getByText("Command approval")).toBeInTheDocument();
+    expect(screen.getByText(/Claude wants to call/)).toBeInTheDocument();
+    // Claude's own prompt: no line labelled as a policy's reason.
+    expect(screen.queryByTestId("approval-card-reason")).toBeNull();
+    expect(screen.getByTestId("approval-card-command").textContent).toBe(longCommand);
+    expect(screen.queryByTestId("approval-card-command-truncated")).toBeNull();
+    expect(screen.queryByTestId("approval-card-request-truncated")).toBeNull();
+    expect(screen.getByTestId("approval-card-cwd")).toHaveTextContent("cwd: /work/repo");
+    expect(screen.getByTestId("approval-card-agent-purpose")).toHaveTextContent("Push the fix");
+    expect(screen.getByText("timeout")).toBeInTheDocument();
+    expect(screen.getByText("60")).toBeInTheDocument();
+  });
+
   it("says the command was cut short when its preview ends early", () => {
     const contentPreview = 'Bash({"command": "echo one\\ntwo and more';
     render(<ApprovalCard {...props} contentPreview={contentPreview} />);
@@ -3452,12 +3499,15 @@ describe("ApprovalCard — policy prompt on a shell command", () => {
     response: null,
   };
   const shellCommand = (overrides: Partial<ShellCommandApproval>): ShellCommandApproval => ({
+    source: "policy",
     command,
-    commandTruncated: false,
     purpose: "Publish the reviewed fix",
     cwd: "/work/repo",
     fields: [],
     sandboxDisabled: false,
+    targets: [],
+    targetsOmitted: 0,
+    trigger: null,
     ...overrides,
   });
 
@@ -3612,10 +3662,70 @@ describe("ApprovalCard — policy prompt on a shell command", () => {
     expect(screen.queryByTestId("approval-card-command-hidden-characters")).toBeNull();
   });
 
-  it("says when a very long command was cut", () => {
-    render(<ApprovalCard {...props} shellCommand={shellCommand({ commandTruncated: true })} />);
+  it("highlights the statement that needs approval inside the whole command", () => {
+    render(
+      <ApprovalCard {...props} shellCommand={shellCommand({ trigger: { start: 23, end: 43 } })} />,
+    );
 
-    expect(screen.getByTestId("approval-card-command-truncated")).toBeInTheDocument();
+    expect(screen.getByTestId("approval-card-command").textContent).toBe(command);
+    const marked = screen.getByTestId("approval-card-command-trigger");
+    expect(marked.tagName).toBe("MARK");
+    expect(marked.textContent).toBe("git push origin main");
+  });
+
+  it("counts the highlight in code points and keeps hidden characters revealed", () => {
+    // An astral character before the statement shifts UTF-16 indices but not code points.
+    const astral = "echo 🚀 && rm -rf build​";
+    render(
+      <ApprovalCard
+        {...props}
+        shellCommand={shellCommand({ command: astral, trigger: { start: 10, end: 23 } })}
+      />,
+    );
+
+    expect(screen.getByTestId("approval-card-command-trigger").textContent).toBe(
+      "rm -rf build⟨U+200B⟩",
+    );
+    expect(screen.getByTestId("approval-card-command").textContent).toBe(
+      "echo 🚀 && rm -rf build⟨U+200B⟩",
+    );
+    expect(screen.getByTestId("approval-card-command-hidden-characters")).toBeInTheDocument();
+  });
+
+  it("marks nothing when the server sent no trigger", () => {
+    render(<ApprovalCard {...props} shellCommand={shellCommand({})} />);
+
+    expect(screen.queryByTestId("approval-card-command-trigger")).toBeNull();
+  });
+
+  it("lists the paths the command deletes, flagging the unresolved ones", () => {
+    render(
+      <ApprovalCard
+        {...props}
+        shellCommand={shellCommand({
+          command: "cd tmp && rm -rf out $OUT",
+          targets: [
+            { path: "/work/repo/tmp/out", resolved: true },
+            { path: "$OUT", resolved: false },
+          ],
+          targetsOmitted: 3,
+        })}
+      />,
+    );
+
+    const targets = screen.getByTestId("approval-card-delete-targets");
+    const items = within(targets).getAllByRole("listitem");
+    expect(items.map((item) => item.textContent)).toEqual([
+      "/work/repo/tmp/out",
+      "$OUT (unresolved: depends on the shell)",
+    ]);
+    expect(targets).toHaveTextContent("…and 3 more");
+  });
+
+  it("omits the delete list when the command deletes nothing", () => {
+    render(<ApprovalCard {...props} shellCommand={shellCommand({})} />);
+
+    expect(screen.queryByTestId("approval-card-delete-targets")).toBeNull();
   });
 
   it("keeps the command and reason after the prompt is answered", () => {

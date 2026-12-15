@@ -5,6 +5,7 @@ import {
   AGENT_PURPOSE_MAX_CHARS,
   approvalActionSummary,
   bashCommandOf,
+  nativeBashApprovalFromWire,
   revealHiddenCharacters,
   sanitizeAgentText,
   shellCommandApprovalFromWire,
@@ -158,15 +159,22 @@ describe("approvalActionSummary for a policy shell prompt", () => {
     const elicitation = {
       ...elicitationWithPreview('{"command": "ignored"}'),
       shellCommand: {
+        source: "policy" as const,
         command: "cd repo\ngit push origin main",
-        commandTruncated: false,
         purpose: null,
         cwd: null,
         fields: [],
         sandboxDisabled: false,
+        targets: [],
+        targetsOmitted: 0,
+        trigger: null,
       },
     };
     expect(approvalActionSummary(elicitation)).toBe("Shell · cd repo …");
+    const native = { ...elicitation.shellCommand, source: "native" as const };
+    expect(approvalActionSummary({ ...elicitation, shellCommand: native })).toBe(
+      "Bash · cd repo …",
+    );
   });
 });
 
@@ -202,14 +210,22 @@ describe("shellCommandApprovalFromWire", () => {
     expect(
       shellCommandApprovalFromWire({
         command,
-        command_truncated: true,
         purpose: "Ship\nit",
         cwd: "/repo",
         other_arguments: { timeout: 30, dangerouslyDisableSandbox: true, workdir: "/repo" },
+        targets: [
+          { path: "/repo/out", resolved: true },
+          { path: "$X" },
+          { path: "/repo/out", resolved: true },
+          { path: "" },
+          "bad",
+        ],
+        targets_omitted: 2,
+        trigger: { start: 8, end: 16 },
       }),
     ).toEqual({
+      source: "policy",
       command,
-      commandTruncated: true,
       purpose: "Ship it",
       cwd: "/repo",
       fields: [
@@ -218,7 +234,29 @@ describe("shellCommandApprovalFromWire", () => {
         { name: "workdir", value: "/repo" },
       ],
       sandboxDisabled: true,
+      targets: [
+        { path: "/repo/out", resolved: true },
+        { path: "$X", resolved: false },
+      ],
+      targetsOmitted: 2,
+      trigger: { start: 8, end: 16 },
     });
+  });
+
+  it.each([
+    [{ start: 0, end: 0 }],
+    [{ start: 3, end: 2 }],
+    [{ start: -1, end: 2 }],
+    [{ start: 0, end: 3 }],
+    [{ start: 0.5, end: 2 }],
+    [{ start: "0", end: 2 }],
+    [[0, 2]],
+  ])("drops a trigger outside the command: %j", (trigger) => {
+    // "a🚀" is two code points, so end 2 fits and end 3 doesn't.
+    expect(shellCommandApprovalFromWire({ command: "a🚀", trigger })?.trigger).toBeNull();
+    expect(
+      shellCommandApprovalFromWire({ command: "a🚀", trigger: { start: 1, end: 2 } })?.trigger,
+    ).toEqual({ start: 1, end: 2 });
   });
 
   it.each([null, "git push", ["git push"], {}, { command: "" }, { command: 7 }])(
@@ -232,13 +270,49 @@ describe("shellCommandApprovalFromWire", () => {
     expect(
       shellCommandApprovalFromWire({ command: "ls", cwd: "", purpose: 3, other_arguments: [1] }),
     ).toEqual({
+      source: "policy",
       command: "ls",
-      commandTruncated: false,
       purpose: null,
       cwd: null,
       fields: [],
       sandboxDisabled: false,
+      targets: [],
+      targetsOmitted: 0,
+      trigger: null,
     });
+  });
+});
+
+describe("nativeBashApprovalFromWire", () => {
+  it("reads a native Bash prompt's whole call, its description as the agent's purpose", () => {
+    expect(
+      nativeBashApprovalFromWire(
+        "Bash",
+        { command: "rm -rf out", description: "Clean\nup", timeout: 60 },
+        "/repo",
+      ),
+    ).toEqual({
+      source: "native",
+      command: "rm -rf out",
+      purpose: "Clean up",
+      cwd: "/repo",
+      fields: [{ name: "timeout", value: "60" }],
+      sandboxDisabled: false,
+      targets: [],
+      targetsOmitted: 0,
+      trigger: null,
+    });
+  });
+
+  it.each([
+    ["Edit", { command: "ls" }],
+    ["Bash", null],
+    ["Bash", ["ls"]],
+    ["Bash", { command: "" }],
+    ["Bash", { description: "no command" }],
+    [undefined, { command: "ls" }],
+  ])("ignores %j %j", (toolName, toolInput) => {
+    expect(nativeBashApprovalFromWire(toolName, toolInput, "/repo")).toBeNull();
   });
 });
 

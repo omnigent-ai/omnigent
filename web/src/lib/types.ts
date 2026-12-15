@@ -56,21 +56,34 @@ export interface AgyPermission {
   alwaysAllowPattern: string | null;
 }
 
+/** A path a shell command's `rm` deletes, as the server resolved it for display. */
+export interface ShellDeleteTarget {
+  /** The absolute path when `resolved`; otherwise the best known form, e.g. `$OUT/build`. */
+  path: string;
+  resolved: boolean;
+}
+
 /**
- * A policy approval prompt for a shell command (the `shell_command` extra).
- * `command` is exactly what runs; `purpose` is the agent's own unverified
- * statement of intent, already reduced to one bounded line of plain text.
+ * A shell command awaiting approval: a policy prompt's `shell_command` extra, or a native
+ * Claude `Bash` prompt's `tool_input`. `command` is exactly what runs; `purpose` is the agent's
+ * own unverified statement of intent, already reduced to one bounded line of plain text.
  */
 export interface ShellCommandApproval {
+  /** Who asked: an Omnigent policy, or the coding agent's own permission prompt. */
+  source: "policy" | "native";
   command: string;
-  /** True when the server cut a very long command, so its end isn't shown. */
-  commandTruncated: boolean;
   purpose: string | null;
   cwd: string | null;
   /** The call's other arguments (e.g. a timeout or workdir), each shown as text. */
   fields: { name: string; value: string }[];
   /** True when the call turns the sandbox off for this command. */
   sandboxDisabled: boolean;
+  /** Paths the command's `rm` statements delete; empty when none or unknown. */
+  targets: ShellDeleteTarget[];
+  /** Further delete targets the server left off `targets`. */
+  targetsOmitted: number;
+  /** The risky statement's code-point offsets in `command`, or null when not certain. */
+  trigger: { start: number; end: number } | null;
 }
 
 /**

@@ -34,11 +34,7 @@ import pytest_asyncio
 from fastapi import FastAPI
 
 from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
-from omnigent.policies.shell_approval import (
-    SHELL_CALL_TOO_LONG_TO_REVIEW_MESSAGE,
-    SHELL_COMMAND_MAX_CHARS,
-)
-from omnigent.runtime import get_caps, pending_elicitations, session_stream
+from omnigent.runtime import get_caps, session_stream
 from omnigent.runtime.caps import RuntimeCaps
 from omnigent.server.routes import sessions as sessions_routes
 from omnigent.spec.types import FunctionPolicySpec, FunctionRef
@@ -1048,10 +1044,13 @@ async def test_tool_call_ask_holds_gate_and_returns_allow_on_accept(
     # on the live event and on the standalone approval page alike.
     shell_command = {
         "command": command,
-        "command_truncated": False,
         "purpose": "Publish the fix",
         "cwd": "/work/repo",
         "other_arguments": {"timeout": 60},
+        "targets": [],
+        "targets_omitted": 0,
+        # This policy's reason names no statement, so nothing is highlighted.
+        "trigger": None,
     }
     assert event["params"]["message"].endswith("Approve running Bash?")
     assert event["params"]["shell_command"] == shell_command
@@ -1103,30 +1102,36 @@ async def test_tool_call_ask_returns_deny_on_decline(
     assert resp.json()["result"] == "POLICY_ACTION_DENY"
 
 
-async def test_tool_call_ask_refuses_a_command_too_long_to_show(
+async def test_tool_call_ask_shows_a_long_command_whole(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A native shell ASK the card can't show in full is denied, never parked unseen."""
+    """A long native shell command reaches its card whole, as native permission prompts do."""
     _patch_default_policies(monkeypatch, f"{__name__}._ask_for_bash")
     agent = await create_test_agent(client)
     session_id = await _create_session(client, agent["id"])
-    command = "git push origin main && echo " + "x" * SHELL_COMMAND_MAX_CHARS
+    command = "git push origin main && echo " + "x" * 20_000
 
-    resp = await asyncio.wait_for(
+    drain = asyncio.create_task(_drain_elicitation_event(session_id))
+    # Lets the stream subscribe before the POST.
+    await asyncio.sleep(0.05)  # custom-lint: disable=sleep-then-assert -- subscribe window
+    evaluate = asyncio.create_task(
         client.post(
             f"/v1/sessions/{session_id}/policies/evaluate",
             json=_tool_call_request("Bash", {"command": command}),
-        ),
-        timeout=10,
+        )
     )
 
+    event = await drain
+    assert event["params"]["shell_command"]["command"] == command
+    verdict = await client.post(
+        f"/v1/sessions/{session_id}/elicitations/{event['elicitation_id']}/resolve",
+        json={"action": "accept"},
+    )
+    assert verdict.status_code == 202, verdict.text
+    resp = await evaluate
     assert resp.status_code == 200, resp.text
-    assert resp.json() == {
-        "result": "POLICY_ACTION_DENY",
-        "reason": SHELL_CALL_TOO_LONG_TO_REVIEW_MESSAGE,
-    }
-    assert pending_elicitations.snapshot_for(session_id) == []
+    assert resp.json()["result"] == "POLICY_ACTION_ALLOW"
 
 
 async def test_tool_call_ask_forwards_popup_event_to_runner(

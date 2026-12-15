@@ -91,6 +91,7 @@ import type {
   FileEditRequest,
   RememberScope,
   ShellCommandApproval,
+  ShellDeleteTarget,
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { childPrimaryLabel } from "@/shell/subagentLabel";
@@ -425,36 +426,113 @@ function WorkingDirectory({ cwd }: { cwd: string }) {
 }
 
 const NO_REQUEST_FIELDS: { name: string; value: string }[] = [];
+const NO_DELETE_TARGETS: ShellDeleteTarget[] = [];
+
+/** The command with its risky statement marked; each part keeps hidden characters revealed. */
+function CommandText({
+  command,
+  trigger,
+}: {
+  command: string;
+  trigger: { start: number; end: number } | null;
+}) {
+  const parts = useMemo(() => {
+    if (!trigger) return { before: revealHiddenCharacters(command), marked: null, after: null };
+    // The server counts code points; slicing an array of them keeps surrogate pairs whole.
+    const characters = Array.from(command);
+    return {
+      before: revealHiddenCharacters(characters.slice(0, trigger.start).join("")),
+      marked: revealHiddenCharacters(characters.slice(trigger.start, trigger.end).join("")),
+      after: revealHiddenCharacters(characters.slice(trigger.end).join("")),
+    };
+  }, [command, trigger]);
+  const revealed = parts.before.revealed || !!parts.marked?.revealed || !!parts.after?.revealed;
+  return (
+    <>
+      <pre
+        data-testid="approval-card-command"
+        className="max-h-64 overflow-auto rounded bg-muted px-2 py-1 font-mono text-sm text-foreground whitespace-pre-wrap"
+      >
+        {parts.before.text}
+        {parts.marked && (
+          <mark
+            data-testid="approval-card-command-trigger"
+            title="The statement that needs approval"
+            className="rounded-sm bg-yellow-200 px-0.5 text-foreground dark:bg-yellow-500/30"
+          >
+            {parts.marked.text}
+          </mark>
+        )}
+        {parts.after?.text}
+      </pre>
+      {revealed && (
+        <span
+          data-testid="approval-card-command-hidden-characters"
+          className="text-sm font-medium text-destructive"
+        >
+          The command contains invisible or direction-changing characters, shown as ⟨U+…⟩.
+        </span>
+      )}
+    </>
+  );
+}
+
+/** The paths a command's `rm` statements delete, as the server resolved them. */
+function DeleteTargets({ targets, omitted }: { targets: ShellDeleteTarget[]; omitted: number }) {
+  if (targets.length === 0) return null;
+  return (
+    <div data-testid="approval-card-delete-targets" className="flex flex-col gap-0.5 text-sm">
+      <span className="text-muted-foreground">Deletes:</span>
+      <ul className="flex flex-col gap-0.5">
+        {targets.map((target) => (
+          <li key={`${target.resolved}:${target.path}`} className="min-w-0">
+            <code className="rounded bg-muted px-1 py-0.5 font-mono break-all">
+              {revealHiddenCharacters(target.path).text}
+            </code>
+            {!target.resolved && (
+              <span className="text-muted-foreground"> (unresolved: depends on the shell)</span>
+            )}
+          </li>
+        ))}
+      </ul>
+      {omitted > 0 && <span className="text-muted-foreground">…and {omitted} more</span>}
+    </div>
+  );
+}
 
 /**
- * The command layout shared by Codex command approvals and policy prompts on a shell command:
- * the reason, the exact command, the working directory and, for policy prompts, the agent's
- * stated purpose. The purpose is the agent's own unverified text, so it renders after the
- * command as plain text in a separate, labelled block: it can't pose as the reason or push the
- * command out of view.
+ * The command layout shared by Codex command approvals, native Claude Bash prompts and policy
+ * prompts on a shell command: the reason, the exact command with its risky statement marked,
+ * the working directory, the paths it deletes and the agent's stated purpose. The purpose is the
+ * agent's own unverified text, so it renders after the command as plain text in a separate,
+ * labelled block: it can't pose as the reason or push the command out of view.
  */
 function CommandApprovalDetails({
   reason,
   reasonLabel,
   command,
-  commandTruncated = false,
   cwd,
   purpose = null,
   fields = NO_REQUEST_FIELDS,
   sandboxDisabled = false,
+  targets = NO_DELETE_TARGETS,
+  targetsOmitted = 0,
+  trigger = null,
 }: {
   reason: string | null;
   /** Names the reason's source, e.g. "Policy", when it isn't the agent's own words. */
   reasonLabel?: string;
   command: string;
-  commandTruncated?: boolean;
   cwd: string | null;
   purpose?: string | null;
   /** The call's other arguments, e.g. a timeout or workdir. */
   fields?: { name: string; value: string }[];
   sandboxDisabled?: boolean;
+  targets?: ShellDeleteTarget[];
+  targetsOmitted?: number;
+  /** The risky statement's code-point offsets in `command`. */
+  trigger?: { start: number; end: number } | null;
 }) {
-  const shownCommand = useMemo(() => revealHiddenCharacters(command), [command]);
   return (
     <>
       {reason &&
@@ -466,28 +544,7 @@ function CommandApprovalDetails({
         ) : (
           <span className="text-foreground">{reason}</span>
         ))}
-      <pre
-        data-testid="approval-card-command"
-        className="max-h-64 overflow-auto rounded bg-muted px-2 py-1 font-mono text-sm text-foreground whitespace-pre-wrap"
-      >
-        {shownCommand.text}
-      </pre>
-      {shownCommand.revealed && (
-        <span
-          data-testid="approval-card-command-hidden-characters"
-          className="text-sm font-medium text-destructive"
-        >
-          The command contains invisible or direction-changing characters, shown as ⟨U+…⟩.
-        </span>
-      )}
-      {commandTruncated && (
-        <span
-          data-testid="approval-card-command-truncated"
-          className="text-sm text-muted-foreground"
-        >
-          The command is too long to show in full, so its end isn&apos;t shown here.
-        </span>
-      )}
+      <CommandText command={command} trigger={trigger} />
       {cwd && (
         <span className="text-sm" data-testid="approval-card-cwd">
           cwd:{" "}
@@ -496,6 +553,7 @@ function CommandApprovalDetails({
           </code>
         </span>
       )}
+      <DeleteTargets targets={targets} omitted={targetsOmitted} />
       <RequestFields fields={fields} sandboxDisabled={sandboxDisabled} />
       {purpose && (
         <div
@@ -508,6 +566,40 @@ function CommandApprovalDetails({
           <span className="line-clamp-3 break-words italic text-muted-foreground">{purpose}</span>
         </div>
       )}
+    </>
+  );
+}
+
+/**
+ * A shell command awaiting approval. A policy prompt labels its reason as the policy's; a native
+ * prompt keeps the agent's own request line ("Claude wants to call **Bash**") above the command.
+ */
+function ShellApprovalDetails({
+  approval,
+  message,
+  cwd,
+}: {
+  approval: ShellCommandApproval;
+  message: string;
+  /** The prompt's own cwd, used when the approval carries none. */
+  cwd: string | null | undefined;
+}) {
+  const native = approval.source === "native";
+  return (
+    <>
+      {native && message && <ElicitationMessage message={message} />}
+      <CommandApprovalDetails
+        reasonLabel={native ? undefined : "Policy"}
+        reason={native ? null : message || null}
+        command={approval.command}
+        cwd={approval.cwd ?? cwd ?? null}
+        purpose={approval.purpose}
+        fields={approval.fields}
+        sandboxDisabled={approval.sandboxDisabled}
+        targets={approval.targets}
+        targetsOmitted={approval.targetsOmitted}
+        trigger={approval.trigger}
+      />
     </>
   );
 }
@@ -1251,16 +1343,7 @@ export function ApprovalCard({
                 )}
               </>
             ) : shellApproval ? (
-              <CommandApprovalDetails
-                reasonLabel="Policy"
-                reason={message || null}
-                command={shellApproval.command}
-                commandTruncated={shellApproval.commandTruncated}
-                cwd={shellApproval.cwd ?? cwd ?? null}
-                purpose={shellApproval.purpose}
-                fields={shellApproval.fields}
-                sandboxDisabled={shellApproval.sandboxDisabled}
-              />
+              <ShellApprovalDetails approval={shellApproval} message={message} cwd={cwd} />
             ) : showGatingMessage ? (
               <>
                 <ElicitationMessage message={message} className="whitespace-pre-line" />
@@ -1384,16 +1467,7 @@ export function ApprovalCard({
         ) : (
           <>
             {shellApproval ? (
-              <CommandApprovalDetails
-                reasonLabel="Policy"
-                reason={message || null}
-                command={shellApproval.command}
-                commandTruncated={shellApproval.commandTruncated}
-                cwd={shellApproval.cwd ?? cwd ?? null}
-                purpose={shellApproval.purpose}
-                fields={shellApproval.fields}
-                sandboxDisabled={shellApproval.sandboxDisabled}
-              />
+              <ShellApprovalDetails approval={shellApproval} message={message} cwd={cwd} />
             ) : (
               <>
                 <ElicitationMessage message={message} className="whitespace-pre-line" />

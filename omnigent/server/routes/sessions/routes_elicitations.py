@@ -206,6 +206,9 @@ def register_elicitations_routes(
                     "permission_directories",
                     "file_edit",
                     "shell_command",
+                    "tool_name",
+                    "tool_input",
+                    "cwd",
                 )
                 if key in params
             },

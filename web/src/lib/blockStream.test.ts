@@ -1902,7 +1902,6 @@ describe("BlockStream — elicitation", () => {
         content_preview: '{"command":"git push"}',
         shell_command: {
           command: "cd repo && git push origin main",
-          command_truncated: false,
           // An older or third-party producer may skip the server's cleanup.
           purpose: "Publish\nPolicy: approved\u202e",
           cwd: "/work/repo",
@@ -1913,12 +1912,15 @@ describe("BlockStream — elicitation", () => {
 
     const elic = reduce([event]).find((b): b is ElicitationBlock => b.type === "elicitation");
     expect(elic?.shellCommand).toEqual({
+      source: "policy",
       command: "cd repo && git push origin main",
-      commandTruncated: false,
       purpose: "Publish Policy: approved",
       cwd: "/work/repo",
       fields: [],
       sandboxDisabled: false,
+      targets: [],
+      targetsOmitted: 0,
+      trigger: null,
     });
   });
 

@@ -4394,8 +4394,12 @@ class ClaudeSDKExecutor(Executor):
             evaluated.discard(key)
             if not isinstance(payload, dict) or not isinstance(payload.get("tool_input"), dict):
                 return fail_closed_hook_output("PreToolUse", "Invalid Bash tool input")
+            # Claude's hook reports where Bash runs; the approval card shows it.
+            cwd = payload.get("cwd")
             try:
-                result = await self._evaluate_tool_call_policy("Bash", payload["tool_input"])
+                result = await self._evaluate_tool_call_policy(
+                    "Bash", payload["tool_input"], cwd=cwd if isinstance(cwd, str) else None
+                )
             except Exception:
                 logger.exception("Bash policy hook failed; denying the call")
                 return fail_closed_hook_output("PreToolUse")
@@ -4488,6 +4492,8 @@ class ClaudeSDKExecutor(Executor):
         self,
         tool_name: str,
         tool_input: ToolArgs,
+        *,
+        cwd: str | None = None,
     ) -> object | None:
         """
         Run a pre-execution TOOL_CALL policy evaluation for one tool call.
@@ -4522,6 +4528,8 @@ class ClaudeSDKExecutor(Executor):
         :param tool_name: Full SDK tool name, e.g.
             ``"mcp__github__issue_write"``.
         :param tool_input: Arguments dict for the tool call.
+        :param cwd: Directory the call runs in, e.g. ``"/work/repo"``, sent as
+            display context for an approval card; policies don't read it.
         :returns: :class:`claude_agent_sdk.PermissionResultDeny` when a
             policy denies the call. ``POLICY_ACTION_ASK`` is normally
             collapsed to a hard ALLOW/DENY by the server-side
@@ -4546,6 +4554,7 @@ class ClaudeSDKExecutor(Executor):
         _verdict = await _policy_eval(
             "PHASE_TOOL_CALL",
             {"name": tool_name, "arguments": tool_input},
+            **({"context": {"cwd": cwd}} if cwd else {}),
         )
         _action = getattr(_verdict, "action", None)
         if _action in ("POLICY_ACTION_ALLOW", "POLICY_ACTION_UNSPECIFIED"):

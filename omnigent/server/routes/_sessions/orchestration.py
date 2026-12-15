@@ -113,10 +113,11 @@ from omnigent.native.permission_modes import (
 from omnigent.planes.api import RoleSessionRequest
 from omnigent.policies.shell_approval import (
     SHELL_APPROVAL_PARAM,
-    SHELL_CALL_TOO_LONG_TO_REVIEW_MESSAGE,
     is_shell_tool,
     shell_approval_details,
-    shell_call_too_long_to_review,
+)
+from omnigent.policies.shell_approval import (
+    shell_command as shell_call_command,
 )
 from omnigent.policies.types import (
     ElicitationRequest,
@@ -126,6 +127,7 @@ from omnigent.policies.types import (
 from omnigent.runner.launch_failure import RUNNER_PROCESS_CRASH
 from omnigent.runner.mcp_execution_registry import (
     MCP_OPERATION_ID_PARAM,
+    MCP_TOOL_CWD_PARAM,
     RUNNER_MCP_EXECUTION_DETACHED_CODE,
     RUNNER_MCP_EXECUTION_DETACHED_MESSAGE,
 )
@@ -3481,7 +3483,10 @@ async def _hold_native_ask_gate_impl(
     tool_name = data.get("name")
     tool_input = data.get("arguments")
     # The native gate runs the arguments it was asked about, so the card shows those.
-    shell_details = shell_approval_details(tool_name, tool_input, cwd=cwd)
+    # Off the loop: a long command takes a while to read for its delete targets.
+    shell_details = await asyncio.to_thread(
+        shell_approval_details, tool_name, tool_input, cwd=cwd, reason=result.reason
+    )
     # Stamped only for shell calls so every other card serializes unchanged.
     shell_extras: dict[str, Any] = {SHELL_APPROVAL_PARAM: shell_details} if shell_details else {}
     params = ElicitationRequestParams(
@@ -12750,6 +12755,7 @@ async def _register_policy_elicitation(
     tool_name: str | None = None,
     tool_arguments: object = None,
     agent_arguments: object = None,
+    cwd: str | None = None,
 ) -> str:
     """
     Publish an elicitation request event on the session stream.
@@ -12775,6 +12781,8 @@ async def _register_policy_elicitation(
         ``{"command": "git push", "description": "Publish the fix"}``.
     :param agent_arguments: The arguments the agent sent, when a policy
         rewrote them into *tool_arguments*; the card reads the purpose here.
+    :param cwd: Directory a shell call starts in, as its trusted caller
+        reported it, e.g. ``"/work/repo"``; shown on the card.
     :returns: The generated elicitation id,
         e.g. ``"elicit_a1b2c3..."``.
     """
@@ -12795,8 +12803,14 @@ async def _register_policy_elicitation(
     _elicit_event = build_elicitation_request_event(
         elicitation_id, elicitation, session_id=session_id
     )
-    shell_details = shell_approval_details(
-        tool_name, tool_arguments, agent_arguments=agent_arguments
+    # Off the loop: a long command takes a while to read for its delete targets.
+    shell_details = await asyncio.to_thread(
+        shell_approval_details,
+        tool_name,
+        tool_arguments,
+        cwd=cwd,
+        agent_arguments=agent_arguments,
+        reason=result.reason,
     )
     if shell_details is not None:
         _elicit_event["params"][SHELL_APPROVAL_PARAM] = shell_details
@@ -12936,10 +12950,6 @@ async def _evaluate_tool_call_policy(
             "verdict": "deny",
             "reason": result.denial_reason,
         }
-
-    # The runner runs the arguments it sent, so the card must show all of them.
-    if shell_call_too_long_to_review(tool_name, args_payload):
-        return {"verdict": "deny", "reason": SHELL_CALL_TOO_LONG_TO_REVIEW_MESSAGE}
 
     # ASK — publish elicitation event. Approval state lives
     # on the runner (_pending_approvals dict).
@@ -16311,6 +16321,9 @@ async def _handle_mcp_tools_call(
     ):
         return _mcp_error_response(rpc_id, -32000, "Invalid runner MCP operation id")
     operation_id = cast("str | None", operation_id_value)
+    # Where the runner starts a shell call; display-only, so a bad value is dropped.
+    cwd_value = params.get(MCP_TOOL_CWD_PARAM)
+    call_cwd = cwd_value if isinstance(cwd_value, str) and 0 < len(cwd_value) <= 4096 else None
     is_retry = request_state_str is not None
 
     def _runner_execute_body(
@@ -16481,11 +16494,10 @@ async def _handle_mcp_tools_call(
             transformed_arguments = copy.deepcopy(call_result.data)
             # The card shows, and the approval covers, the call exactly as it will run.
             reviewed_call = _effective_tool_arguments(transformed_arguments, arguments)
-            if shell_call_too_long_to_review(namespaced_name, reviewed_call):
-                return _mcp_error_response(rpc_id, -32000, SHELL_CALL_TOO_LONG_TO_REVIEW_MESSAGE)
             # A shell call the card can't show as a command would be approved unseen.
-            if is_shell_tool(namespaced_name) and (
-                shell_approval_details(namespaced_name, reviewed_call) is None
+            if (
+                is_shell_tool(namespaced_name)
+                and shell_call_command(namespaced_name, reviewed_call) is None
             ):
                 return _mcp_error_response(rpc_id, -32000, MCP_SHELL_CALL_WITHOUT_COMMAND_MESSAGE)
             elicitation_id = await _register_policy_elicitation(
@@ -16496,6 +16508,7 @@ async def _handle_mcp_tools_call(
                 tool_name=namespaced_name,
                 tool_arguments=reviewed_call,
                 agent_arguments=arguments,
+                cwd=call_cwd,
             )
             # Keep the reviewed call and deferred writes together until approval.
             _pending_policy_ask_writes[elicitation_id] = _PendingPolicyAskWrites(

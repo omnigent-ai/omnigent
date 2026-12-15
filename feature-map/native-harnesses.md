@@ -156,8 +156,11 @@ implements them separately, so a fix for one harness does not reach the others.
   `docs/AUTOMATIONS.md`).
   A policy prompt on a shell command (for example `blast_radius` on
   `git push`, from an SDK or native harness) shows the policy's reason naming
-  the operation and the statement that triggered it, the exact command, and,
-  when the agent gave one, its stated purpose marked as unverified agent text.
+  the operation and the statement that triggered it, the whole command with
+  that statement highlighted, the directory it starts in, the paths its `rm`
+  statements delete (unresolved ones marked), and, when the agent gave one, its
+  stated purpose marked as unverified agent text. Claude's own Bash permission
+  prompts use the same command layout.
 - `questions`: Claude's questions show an answer form in chat. An answer
   submitted during a brief Omnigent outage still reaches Claude. If the web
   question can't be shown or its wait expires, Claude receives a request to

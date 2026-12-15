@@ -37,6 +37,7 @@ from omnigent.mcp_selection import mcp_service_path
 from omnigent.runner import pending_approvals
 from omnigent.runner.mcp_execution_registry import (
     MCP_OPERATION_ID_PARAM,
+    MCP_TOOL_CWD_PARAM,
     RUNNER_MCP_EXECUTION_DETACHED_CODE,
     McpExecutionRegistry,
 )
@@ -338,6 +339,8 @@ class ProxyMcpManager:
         spec: AgentSpec | None,
         tool_name: str,
         arguments: _JsonObject,
+        *,
+        cwd: str | None = None,
     ) -> str:
         """Dispatch a tool call via the Omnigent server MCP proxy (``tools/call``).
 
@@ -355,6 +358,8 @@ class ProxyMcpManager:
         :param tool_name: Tool name as seen by the LLM, e.g.
             ``"github__search"`` or ``"sys_os_read"``.
         :param arguments: Decoded tool arguments dict.
+        :param cwd: Directory a runner-local shell call starts in, e.g.
+            ``"/work/repo"``; sent so an approval card can show it.
         :returns: Tool output string.  On denial the Omnigent server returns an
             MCP error response which is converted here to a JSON error string
             so the harness can feed it to the LLM as a tool result.
@@ -384,7 +389,9 @@ class ProxyMcpManager:
                 else None,
             )
         try:
-            return await self._call_tool_with_operation(tool_name, arguments, operation_id)
+            return await self._call_tool_with_operation(
+                tool_name, arguments, operation_id, cwd=cwd
+            )
         finally:
             if registry is not None:
                 registry.release_operation(self._session_id, operation_id)
@@ -394,6 +401,8 @@ class ProxyMcpManager:
         tool_name: str,
         arguments: _JsonObject,
         operation_id: str,
+        *,
+        cwd: str | None = None,
     ) -> str:
         """Run one proxy call under an already-retained operation id."""
         request_id = 1
@@ -445,6 +454,9 @@ class ProxyMcpManager:
                     ),
                 )
 
+        # Shown on the approval card only; the runner's execution picks its own directory.
+        cwd_param: _JsonObject = {MCP_TOOL_CWD_PARAM: cwd} if cwd and not managed else {}
+
         def _initial_payload() -> _JsonObject:
             return {
                 "jsonrpc": "2.0",
@@ -454,6 +466,7 @@ class ProxyMcpManager:
                     "name": wire_name,
                     "arguments": arguments,
                     MCP_OPERATION_ID_PARAM: operation_id,
+                    **cwd_param,
                 },
             }
 
@@ -663,6 +676,7 @@ class ProxyMcpManager:
                         "name": wire_name,
                         "arguments": arguments,
                         MCP_OPERATION_ID_PARAM: operation_id,
+                        **cwd_param,
                         "requestState": request_state,
                         "inputResponses": {
                             elicitation_id: _input_response(

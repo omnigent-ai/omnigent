@@ -8991,7 +8991,9 @@ async def execute_tool(
             # /mcp/execute. No runner-side policy gate needed.
             if agent_spec is None:
                 return "Error: agent_spec not available for MCP dispatch"
-            output = await mcp_manager.call_tool(agent_spec, tool_name, args)
+            output = await _call_mcp_tool(
+                mcp_manager, agent_spec, tool_name, args, conversation_id, runner_workspace
+            )
         elif tool_name in _OS_ENV_TOOLS:
             output = await _execute_os_env_tool(
                 tool_name,
@@ -9570,6 +9572,36 @@ def _runner_default_os_env_cwd(conversation_id: str | None) -> str:
     cwd = root / safe_conv / "workspace"
     cwd.mkdir(parents=True, exist_ok=True)
     return str(cwd)
+
+
+async def _call_mcp_tool(
+    mcp_manager: RunnerMcpManager,
+    agent_spec: AgentSpec,
+    tool_name: str,
+    args: _JsonObject,
+    conversation_id: str | None,
+    runner_workspace: Path | None,
+) -> str:
+    """
+    Dispatch an MCP-owned tool, telling the server proxy where a shell call starts.
+
+    :param mcp_manager: The session's MCP manager, e.g. a ``ProxyMcpManager``.
+    :param agent_spec: The turn's resolved spec.
+    :param tool_name: e.g. ``"sys_os_shell"``.
+    :param args: The decoded arguments, e.g. ``{"command": "rm -rf build"}``.
+    :param conversation_id: e.g. ``"conv_123"``.
+    :param runner_workspace: The runner workspace the call executes against.
+    :returns: The tool output string.
+    """
+    from omnigent.runner.proxy_mcp_manager import ProxyMcpManager
+
+    if tool_name == SysOsShellTool.name() and isinstance(mcp_manager, ProxyMcpManager):
+        # The same directory the runner's /mcp/execute starts the shell in; a
+        # scratch start has no directory known before the helper exists.
+        os_env = _effective_runner_os_env_spec(agent_spec, conversation_id, runner_workspace)
+        cwd = None if os_env.start_in_scratch else os_env.cwd
+        return await mcp_manager.call_tool(agent_spec, tool_name, args, cwd=cwd or None)
+    return await mcp_manager.call_tool(agent_spec, tool_name, args)
 
 
 def _effective_runner_os_env_spec(

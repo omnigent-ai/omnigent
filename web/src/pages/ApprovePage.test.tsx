@@ -187,7 +187,6 @@ describe("ApprovePage states", () => {
         content_preview: '{"command": "git push"}',
         shell_command: {
           command: "git push",
-          command_truncated: false,
           purpose: "Publish the fix",
           cwd: null,
         },
@@ -201,6 +200,27 @@ describe("ApprovePage states", () => {
     );
     expect(screen.getByTestId("approval-card-agent-purpose")).toHaveTextContent("Publish the fix");
     expect(screen.getByRole("button", { name: "Approve" })).toBeInTheDocument();
+  });
+
+  it("shows a native Bash prompt's whole call from tool_input", async () => {
+    vi.mocked(identity.authenticatedFetch).mockResolvedValueOnce(
+      jsonResponse({
+        status: "pending",
+        message: "Claude wants to call **Bash**",
+        phase: "pre_tool_use",
+        policy_name: "claude_native_permission",
+        content_preview: 'Bash({"command": "rm -rf out"})',
+        tool_name: "Bash",
+        tool_input: { command: "rm -rf out", description: "Clean up" },
+        cwd: "/work/repo",
+      }),
+    );
+    renderPage();
+
+    expect(await screen.findByTestId("approval-card-command")).toHaveTextContent("rm -rf out");
+    expect(screen.getByTestId("approval-card-cwd")).toHaveTextContent("/work/repo");
+    expect(screen.getByTestId("approval-card-agent-purpose")).toHaveTextContent("Clean up");
+    expect(screen.queryByTestId("approval-card-reason")).toBeNull();
   });
 
   it("shows the resolved state when the elicitation is no longer pending", async () => {

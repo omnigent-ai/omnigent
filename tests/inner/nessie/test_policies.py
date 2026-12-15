@@ -437,6 +437,33 @@ def test_blast_radius_decisions_unchanged_and_ignore_description(
             "High-blast-radius command needs approval. Operation: kubectl apply can "
             "change deployed infrastructure. Command: 'kubectl get pods && echo apply'.",
         ),
+        # An rm after a cd names the path it deletes from where the command starts.
+        (
+            "cd tmp_sparse_test && rm -rf portfolio-analytics-projects",
+            "High-blast-radius command needs approval. Operation: recursive rm deletes "
+            "a directory tree. Triggered by statement 2 of 2: "
+            "'rm -rf portfolio-analytics-projects', which deletes "
+            "'tmp_sparse_test/portfolio-analytics-projects' (relative to where the command "
+            "starts).",
+        ),
+        (
+            "cd /srv/app && ls && rm -rf cache logs",
+            "High-blast-radius command needs approval. Operation: recursive rm deletes "
+            "a directory tree. Triggered by statement 3 of 3: 'rm -rf cache logs', which "
+            "deletes '/srv/app/cache', '/srv/app/logs'.",
+        ),
+        (
+            "builtin cd /srv && rm -rf cache",
+            "High-blast-radius command needs approval. Operation: recursive rm deletes "
+            "a directory tree. Triggered by statement 2 of 2: 'rm -rf cache', which deletes "
+            "'/srv/cache'.",
+        ),
+        (
+            "cd $WORK && rm -rf build",
+            "High-blast-radius command needs approval. Operation: recursive rm deletes "
+            "a directory tree. Triggered by statement 2 of 2: 'rm -rf build', after "
+            "'cd $WORK'.",
+        ),
         # A quoted separator would skew the count, so no position is claimed.
         (
             "echo 'a;b' && git push",

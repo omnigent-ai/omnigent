@@ -8228,6 +8228,7 @@ def create_runner_app(
                                     _eval_id = event.get("evaluation_id", "")
                                     _eval_phase = event.get("phase", "")
                                     _eval_data = event.get("data") or {}
+                                    _eval_context = event.get("context")
                                     _dispatch_tasks.append(
                                         _asyncio.create_task(
                                             _evaluate_policy_via_omnigent(
@@ -8237,6 +8238,11 @@ def create_runner_app(
                                                 evaluation_id=_eval_id,
                                                 phase=_eval_phase,
                                                 data=_eval_data,
+                                                context=(
+                                                    _eval_context
+                                                    if isinstance(_eval_context, dict)
+                                                    else None
+                                                ),
                                                 # A dead verdict-delivery channel
                                                 # parks the harness turn forever;
                                                 # route it to the recovery entry,

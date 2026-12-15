@@ -79,7 +79,7 @@ import type {
 } from "./events";
 import { NATIVE_TOOL_TYPES } from "./events";
 import { fileEditRequestFromWire } from "./toolEditDiff";
-import { shellCommandApprovalFromWire } from "./approvalSubject";
+import { nativeBashApprovalFromWire, shellCommandApprovalFromWire } from "./approvalSubject";
 import { routingExtrasFromWire } from "./routingDecision";
 import type {
   AgyPermission,
@@ -1189,7 +1189,9 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
           ? (exitPlanModeRaw as Record<string, unknown>)
           : null,
       fileEdit: fileEditRequestFromWire(p.file_edit),
-      shellCommand: shellCommandApprovalFromWire(p.shell_command),
+      shellCommand:
+        shellCommandApprovalFromWire(p.shell_command) ??
+        nativeBashApprovalFromWire(p.tool_name, p.tool_input, cwd),
       ...(typeof cwd === "string" && cwd ? { cwd } : {}),
       codexCommand:
         phase === "codex_command_approval" && typeof command === "string" && command
