@@ -292,6 +292,8 @@ async function fetchHostModelOptions(
   if (rateLimitWaitMs() > 0) await waitOutRateLimitWindow();
   const res = await authenticatedFetch(
     `/v1/hosts/${encodeURIComponent(hostId)}/harnesses/${encodeURIComponent(harness)}/model-options${refresh ? "?refresh=true" : ""}`,
+    // This hook re-asks after "still checking"; without the header the server waits.
+    { headers: { "X-Omnigent-Accepts-Pending": "1" } },
   );
   if (!res.ok) {
     let detail = `${res.status} ${res.statusText}`;

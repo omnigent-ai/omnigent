@@ -193,6 +193,9 @@ async def fs_setup(
                 continue
             if isinstance(frame, HostModelOptionsFrame):
                 reply = replies.get(f"model:{frame.harness}", {})
+                if frame.accepts_pending and "pending" in reply:
+                    # A check still running at the host's pending budget.
+                    reply = reply["pending"]
                 replies.setdefault(f"model-refresh:{frame.harness}", {}).setdefault(
                     "seen", []
                 ).append(frame.refresh)
@@ -592,11 +595,52 @@ async def test_only_the_picker_route_takes_still_checking_answers(
     monkeypatch.setattr(helpers, "get_server_host_registry", lambda: reg)
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        picker = await client.get(f"/v1/hosts/{_HOST_ID}/harnesses/claude-native/model-options")
+        picker = await client.get(
+            f"/v1/hosts/{_HOST_ID}/harnesses/claude-native/model-options",
+            headers={"X-Omnigent-Accepts-Pending": "1"},
+        )
     session_rows = await helpers._host_model_options_via_registry(_HOST_ID, "claude-native")
 
     assert picker.json()["models"] == session_rows == [{"id": "sonnet"}]
     assert replies["model-accepts-pending:claude-native"]["seen"] == [True, False]
+
+
+async def test_only_a_client_that_re_asks_hears_still_checking(
+    fs_setup: tuple[
+        FastAPI,
+        HostRegistry,
+        ApplicationCommunicator,
+        dict[str, dict[str, Any]],
+        asyncio.Task[None],
+    ],
+) -> None:
+    """An older web bundle waits for a check that outlasts the host's pending budget.
+
+    The check is still running when the host's pending budget ends and finishes
+    before the server's deadline. An older bundle can't re-ask after "still
+    checking", so its request (no opt-in) gets the catalog; a client that opts
+    in hears ``pending``.
+    """
+    app, _reg, _comm, replies, _drain = fs_setup
+    replies["model:claude-native"] = {
+        "models": [{"id": "sonnet"}],
+        "pending": {
+            "status": "failed",
+            "error": "Loading models…",
+            "reason": "probe_pending",
+            "retry_after_s": 5.0,
+        },
+    }
+    url = f"/v1/hosts/{_HOST_ID}/harnesses/claude-native/model-options"
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        older = await client.get(url)
+        opted_in = await client.get(url, headers={"X-Omnigent-Accepts-Pending": "1"})
+
+    assert (older.status_code, opted_in.status_code) == (200, 200)
+    assert (older.json()["status"], older.json()["models"]) == ("ready", [{"id": "sonnet"}])
+    assert (opted_in.json()["status"], opted_in.json()["reason"]) == ("pending", "probe_pending")
+    assert replies["model-accepts-pending:claude-native"]["seen"] == [False, True]
 
 
 async def test_host_model_options_reports_probe_error_without_500(

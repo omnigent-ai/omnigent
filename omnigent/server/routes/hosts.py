@@ -26,7 +26,7 @@ from dataclasses import replace
 from typing import Any, Literal, cast
 from urllib.parse import urlparse
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from packaging.version import InvalidVersion, Version
 from pydantic import BaseModel, ConfigDict, Field
@@ -1269,6 +1269,7 @@ def create_hosts_router(
         host_id: str,
         harness: str,
         refresh: bool = Query(default=False),
+        accepts_pending: bool = Header(default=False, alias="X-Omnigent-Accepts-Pending"),
     ) -> HostModelOptionsResponse:
         """Return pre-launch model choices resolved by the selected host.
 
@@ -1277,6 +1278,9 @@ def create_hosts_router(
         in-session picker reflects that launch snapshot once the runner is up.
         A host that answers without a catalog gets a 200 whose ``status`` and
         ``error`` say why; ``refresh`` asks the host to run its check again now.
+        A client that sends ``X-Omnigent-Accepts-Pending: 1`` re-asks after a
+        ``pending`` answer; without it the request waits for the check's outcome,
+        as older web bundles expect.
 
         :raises HTTPException: 404 when the host is unknown, 403 when not the
             owner, 409 when offline or the host daemon is too old to list model
@@ -1300,8 +1304,8 @@ def create_hosts_router(
             host_conn=conn,
             harness=canonical_harness,
             refresh=refresh,
-            # The picker asks again after "still checking"; other callers wait.
-            accepts_pending=True,
+            # Only a client that re-asks after "still checking" may hear it.
+            accepts_pending=accepts_pending,
         )
         if result.get("status") == "failed":
             return _model_options_without_catalog(result, host.host_id, canonical_harness)

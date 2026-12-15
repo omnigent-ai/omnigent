@@ -785,6 +785,10 @@ describe("useHostModelOptions", () => {
     expect(fetchMock.mock.calls[0][0]).toBe(
       "/v1/hosts/host_1/harnesses/claude-native/model-options",
     );
+    // It re-asks after "still checking", so it says it can take that answer.
+    expect(new Headers(fetchMock.mock.calls[0][1]?.headers).get("X-Omnigent-Accepts-Pending")).toBe(
+      "1",
+    );
     expect(result.current.data?.map((model) => model.displayName)).toEqual(["Sonnet 4.6"]);
   });
 
