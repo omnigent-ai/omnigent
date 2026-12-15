@@ -923,6 +923,11 @@ def _make_untracked_layout(repo: Path) -> None:
     deep.mkdir(parents=True)
     (deep / "f g.txt").write_text("deep\n")
     (repo / "new dir" / "second.txt").write_text("second\n")
+    # Names that are pathspec magic unless passed literally.
+    (repo / ":(glob)x").mkdir()
+    (repo / ":(glob)x" / "magic.txt").write_text("magic\n")
+    (repo / "star*").mkdir()
+    (repo / "star*" / "wild.txt").write_text("wild\n")
     (repo / "node_modules" / "pkg").mkdir(parents=True)
     (repo / "node_modules" / "pkg" / "index.js").write_text("x")
     (repo / "src" / "node_modules").mkdir(parents=True)
@@ -938,6 +943,8 @@ _EXPECTED_UNTRACKED_LAYOUT_RECORDS = {
     "top.txt": "created",
     "new dir/ünï/x/f g.txt": "created",
     "new dir/second.txt": "created",
+    ":(glob)x/magic.txt": "created",
+    "star*/wild.txt": "created",
     "src/node_modules/keep.js": "created",
     # A nested repository stays one entry, as git reports it under ``-uall``.
     "nested": "created",
@@ -967,8 +974,10 @@ def test_git_list_changed_files_reads_whole_tree_in_the_cached_untracked_mode(
     assert len(expansions) == 1, calls
     assert "--untracked-files=all" in expansions[0]
     assert set(expansions[0][expansions[0].index("--") + 1 :]) == {
+        ":(literal):(glob)x/",
         ":(literal)nested/",
         ":(literal)new dir/",
+        ":(literal)star*/",
         ":(literal)src/",
     }, expansions[0]
 
@@ -1035,7 +1044,32 @@ def test_git_list_changed_files_expands_new_dirs_in_subdir_workspace(
     assert len(calls) == 2, calls
     assert all(any(arg.startswith(":(literal)sub/ws") for arg in argv) for argv in calls), calls
     if expansion_cap == 1:
-        assert calls[1][-2:] == ["--untracked-files=all", ":(literal)sub/ws"], calls[1]
+        fallback = calls[1][calls[1].index("--untracked-files=all") + 1 :]
+        assert fallback[0] == ":(literal)sub/ws", calls[1]
+        # The walk still skips the workspace's own root skip dirs, as before.
+        assert ":(exclude)sub/ws/node_modules" in fallback, calls[1]
+        assert ":(exclude)node_modules" not in fallback, calls[1]
+
+
+@pytest.mark.parametrize("workspace_name", ["newproj", "newa/newb"])
+def test_git_list_changed_files_lists_a_workspace_that_is_itself_untracked(
+    tmp_path: Path, workspace_name: str
+) -> None:
+    """A workspace git hasn't seen yet lists every file in it.
+
+    git reports such a workspace as one ``?? <workspace>/`` line, which is the
+    workspace itself rather than a directory inside it.
+    """
+    _init_git_with_commit(tmp_path, "tracked.txt", "a\n")
+    workspace = tmp_path / workspace_name
+    (workspace / "d").mkdir(parents=True)
+    (workspace / "a.txt").write_text("a\n")
+    (workspace / "d" / "b.txt").write_text("b\n")
+
+    reg = GitFilesystemRegistry(watch_path=workspace, git_root=tmp_path)
+    records = {r["path"]: r["status"] for r in reg.list_changed_files("any-conv", limit=100)}
+
+    assert records == {"a.txt": "created", "d/b.txt": "created"}
 
 
 # ── git-status performance tuning (timeout / pathspec / untracked cache) ──────

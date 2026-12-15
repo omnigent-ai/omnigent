@@ -1579,8 +1579,9 @@ class GitFilesystemRegistry(FilesystemRegistry):
         """Replace each collapsed ``?? dir/`` line with the files beneath it.
 
         Directories under :data:`_SKIP_DIRS` at the workspace root are dropped
-        unread, since the listing filters them anyway. A nested repository
-        stays a single ``?? dir/`` line, as under ``--untracked-files=all``.
+        unread, since the listing filters them anyway. A workspace git hasn't
+        seen yet is itself one such line, and is expanded too. A nested
+        repository stays a single ``?? dir/`` line, as under ``--untracked-files=all``.
 
         :param lines: ``git status --porcelain`` lines in the normal untracked mode.
         :returns: The lines with every new directory expanded to its files.
@@ -1594,18 +1595,38 @@ class GitFilesystemRegistry(FilesystemRegistry):
                 kept.append(line)
                 continue
             rel_path = self._git_to_rel(parsed[0])
-            parts = Path(rel_path).parts if rel_path is not None else ()
-            if parts and parts[0] not in _SKIP_DIRS:
+            if rel_path is None:
+                continue
+            # An empty ``parts`` is the workspace itself.
+            parts = Path(rel_path).parts
+            if not parts or parts[0] not in _SKIP_DIRS:
                 directories.append(parsed[0])
         if not directories:
             return kept
         argv = ["git", "status", "--porcelain", "--untracked-files=all"]
         if len(directories) > _MAXIMUM_EXPANDED_DIRECTORIES:
             # Too many to name on one command line: walk the workspace instead.
-            return self._status_lines(argv + self._workspace_pathspecs(), "list_changed_files")
+            argv += self._workspace_pathspecs() + self._skip_dir_pathspecs()
+            return self._status_lines(argv, "list_changed_files")
         argv.append("--")
         argv.extend(f":(literal){directory}" for directory in directories)
         return kept + self._status_lines(argv, "list_changed_files")
+
+    def _skip_dir_pathspecs(self) -> list[str]:
+        """Return ``:(exclude)`` pathspecs pruning :data:`_SKIP_DIRS` from a walk.
+
+        Anchored to the workspace's location within the git root, to match the
+        first-component filter in :meth:`list_changed_files`: a workspace at
+        ``repo/sub`` yields ``:(exclude)sub/node_modules``, leaving a
+        ``node_modules/`` elsewhere untouched. ``[]`` when the workspace
+        escapes the git root.
+        """
+        try:
+            prefix = self._cwd.relative_to(self._git_root).as_posix()
+        except ValueError:
+            return []
+        base = "" if prefix == "." else f"{prefix}/"
+        return [f":(exclude){base}{name}" for name in sorted(_SKIP_DIRS)]
 
     def _workspace_pathspecs(self) -> list[str]:
         """Return a pathspec limiting a git read to the workspace's subtree.
