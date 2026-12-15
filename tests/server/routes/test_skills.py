@@ -18,6 +18,7 @@ from omnigent.errors import OmnigentError
 from omnigent.host.frames import (
     CAP_MEMORY_IMPORT_SKILL,
     CAP_ORCHESTRATOR_SKILL,
+    CAP_SESSION_SKILLS,
     CAP_WORKFLOWS,
     HostHelloFrame,
     HostSkillsFrame,
@@ -28,6 +29,7 @@ from omnigent.host.identity import MANAGED_HOST_TOKEN_HEADER
 from omnigent.host.skills import HostSkillDiscovery
 from omnigent.memory_availability import without_memory_tools
 from omnigent.runtime.agent_cache import AgentCache
+from omnigent.server import session_instructions
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ
 from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.host_registry import HostRegistry
@@ -517,3 +519,43 @@ async def test_the_orchestrator_skill_is_listed_only_for_a_host_that_ships_it(
     assert response.status_code == 200
     names = {skill["name"] for skill in response.json()["skills"]}
     assert ("orchestrator" in names) is want
+
+
+class _OffersSetupProject:
+    """A feature that offers its own skill to one session, as Factory does its Lead."""
+
+    def __init__(self, session_id: str) -> None:
+        self.session_id = session_id
+
+    def current_instructions(self, _conversation: object) -> None:
+        return None
+
+    def current_skills(self, conversation: SimpleNamespace) -> frozenset[str]:
+        return frozenset({"setup-project"}) if conversation.id == self.session_id else frozenset()
+
+
+@pytest.mark.parametrize("host_keeps_session_skills", [True, False], ids=["host", "older-host"])
+async def test_a_session_s_offered_skills_go_only_to_a_host_whose_runners_keep_them(
+    skills_app, monkeypatch: pytest.MonkeyPatch, host_keeps_session_skills: bool
+) -> None:
+    app, _, conn, conv, _, _ = skills_app
+    # An older host's runner never kept the skill, so it couldn't load it.
+    conn.hello.capabilities = [CAP_SESSION_SKILLS] if host_keeps_session_skills else []
+    monkeypatch.setattr(session_instructions, "_providers", [_OffersSetupProject(conv.id)])
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        task = asyncio.create_task(
+            client.get(
+                "/v1/skills", params={"session_id": conv.id}, headers={"x-test-user": "owner"}
+            )
+        )
+        frame = decode_host_frame(
+            (await asyncio.wait_for(conn.outbound_queue.get(), budget(2))).data
+        )
+        assert isinstance(frame, HostSkillsFrame)
+        assert frame.session_skills == (["setup-project"] if host_keeps_session_skills else [])
+        conn.pending_skills[frame.request_id].set_result(
+            HostSkillsResultFrame(frame.request_id, "ok", session_id=conv.id)
+        )
+        assert (await task).status_code == 200

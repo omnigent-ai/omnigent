@@ -2063,6 +2063,27 @@ def test_orchestrator_framework_skill_requires_flag_and_scheduled_tasks_group(
             assert tool_name in skill.content
 
 
+@pytest.mark.parametrize("offered", [False, True])
+def test_setup_project_is_only_for_a_session_its_init_offers_it_to(offered: bool) -> None:
+    """``setup-project`` follows no tool group; only the session's own init offers it."""
+    spec = AgentSpec(spec_version=1, tool_groups=ToolGroupsConfig(memory=False, spaces=False))
+
+    skills = framework_skills(
+        spec, session_skills=frozenset({"setup-project"}) if offered else frozenset()
+    )
+
+    assert {s.name for s in skills} == ({"setup-project"} if offered else set())
+    if offered:
+        [skill] = skills
+        assert skill.user_invocable is True
+        for tool_name in (
+            "omnigent_factory__project_get",
+            "omnigent_factory__identity_list",
+            "omnigent_factory__mandate_propose",
+        ):
+            assert tool_name in skill.content
+
+
 def test_claude_commands_follow_symlinks_and_load_each_file_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
