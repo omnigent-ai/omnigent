@@ -109,8 +109,8 @@ Once the owner agrees:
 If a team tool is missing or refuses, for example because it needs Manager
 access, don't try another way. Note which changes you made and which you
 couldn't, for the summary. If a role's session doesn't start, for example
-because the project has no host or agent set, keep going; note that role for
-the summary.
+because the project has no host or agent set, keep going; note that role and
+the reason the tool gave, for the summary.
 
 ## 6. End with the summary
 
@@ -152,9 +152,10 @@ string on its opening line, and one JSON object inside.
      mandate**;
    - that they can open any role's chat, or edit it, from the team card or the
      Team panel, and choose the reviewer there if the team has none yet;
-   - which roles' sessions didn't start, if any: their rows say "No session
-     yet", and the owner can start each from the Team panel, or ask you to try
-     again;
+   - which roles' sessions didn't start, if any, each with the reason the tool
+     gave and what fixes it, for example "Connect a host to start the
+     Engineer". Their rows say "No session yet"; once it's fixed, the owner can
+     start each from the Team panel, or ask you to try again;
    - the first step, after a bold **First step:**, such as the first piece of
      work to file.
 
