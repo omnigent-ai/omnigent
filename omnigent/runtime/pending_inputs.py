@@ -356,7 +356,11 @@ class _Entry:
 # relies on to drain the oldest matching message first. Empty inner
 # dicts are popped eagerly so the index doesn't accrete stale keys.
 _pending: WorkspaceScopedCache[str, dict[str, _Entry]] = WorkspaceScopedCache()
+# Per conversation, entries the cap has dropped while its queue is non-empty.
+# Cleared with the queue by :func:`_evict_stale_locked`.
+_cap_drops: WorkspaceScopedCache[str, int] = WorkspaceScopedCache()
 _lock = threading.Lock()
+_logger = logging.getLogger(__name__)
 
 
 def _awaits_shell_mirror(entry: _Entry) -> bool:
@@ -399,6 +403,7 @@ def _evict_stale_locked(conversation_id: str, now: float) -> None:
     """
     entries = _pending.get(conversation_id)
     if entries is None:
+        _cap_drops.pop(conversation_id, None)
         return
     stale = [
         pid
@@ -409,6 +414,7 @@ def _evict_stale_locked(conversation_id: str, now: float) -> None:
         entries.pop(pid, None)
     if not entries:
         _pending.pop(conversation_id, None)
+        _cap_drops.pop(conversation_id, None)
 
 
 def make_pending_id(conversation_id: str, stable_id: str | None = None) -> str:
@@ -483,11 +489,11 @@ def record(
         )
         entries = _pending.setdefault(conversation_id, {})
         entries[pending_id] = entry
-        _evict_beyond_cap(entries)
+        _evict_beyond_cap(entries, conversation_id)
     return pending_id
 
 
-def _evict_beyond_cap(entries: dict[str, _Entry]) -> None:
+def _evict_beyond_cap(entries: dict[str, _Entry], conversation_id: str) -> None:
     """
     Drop the oldest unheld entries until at most the cap remain unheld.
 
@@ -496,9 +502,11 @@ def _evict_beyond_cap(entries: dict[str, _Entry]) -> None:
     victim, even when every other entry is held. Held entries belong to a
     persist in progress and keep their slot: discarding one would break the
     rollback that puts it back. They are a transient overlay of at most one
-    persist's drain, so the queue never exceeds twice the cap.
+    persist's drain, so the queue never exceeds twice the cap. Each drop is
+    logged by pending id (never its content) and counted for the session.
 
     :param entries: One conversation's ``{pending_id: entry}`` map.
+    :param conversation_id: The conversation the entries belong to.
     """
     unheld = [pid for pid, entry in entries.items() if not entry.held]
     excess = len(unheld) - _MAX_ENTRIES_PER_CONVERSATION
@@ -506,6 +514,27 @@ def _evict_beyond_cap(entries: dict[str, _Entry]) -> None:
         return
     for pending_id in unheld[:excess]:
         entries.pop(pending_id, None)
+        _logger.warning(
+            "Dropped pending input %s for session %s: over the cap of %d waiting messages",
+            pending_id,
+            conversation_id,
+            _MAX_ENTRIES_PER_CONVERSATION,
+        )
+    _cap_drops[conversation_id] = _cap_drops.get(conversation_id, 0) + excess
+
+
+def dropped_count(conversation_id: str) -> int:
+    """
+    Return how many of the session's waiting messages the cap has dropped.
+
+    Counts from this process only. The count is cleared once the session's
+    queue empties, so it describes the messages still waiting alongside it.
+
+    :param conversation_id: Conversation/session id, e.g. ``"conv_abc123"``.
+    """
+    with _lock:
+        _evict_stale_locked(conversation_id, _now())
+        return _cap_drops.get(conversation_id, 0)
 
 
 def pending_id_for_stable_id(conversation_id: str, stable_id: str) -> str | None:
@@ -1373,3 +1402,4 @@ def reset_for_tests() -> None:
     """
     with _lock:
         _pending.clear()
+        _cap_drops.clear()

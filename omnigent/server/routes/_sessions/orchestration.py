@@ -1976,6 +1976,7 @@ def _build_session_response(
         # hydrates the optimistic bubble. Empty for non-native sessions
         # (their message is already persisted into ``items``).
         pending_inputs=pending_inputs.snapshot_for(conv.id),
+        dropped_pending_inputs=pending_inputs.dropped_count(conv.id),
         workspace=conv.workspace,
         git_branch=conv.git_branch,
         archived=conv.archived,

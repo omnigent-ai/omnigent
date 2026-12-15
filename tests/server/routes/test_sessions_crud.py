@@ -30,6 +30,7 @@ from omnigent.entities import USER_SESSION_TITLE_MAX_CHARS, Conversation
 from omnigent.entities.pagination import PagedList
 from omnigent.harnesses.opencode_native.app_server import OpenCodeNativeServer
 from omnigent.runner import create_runner_app
+from omnigent.runtime import pending_inputs
 from omnigent.server.routes import sessions as sessions_module
 from omnigent.server.startup_inputs import SENT_AT_LABEL
 from omnigent.spec.types import AgentSpec
@@ -673,6 +674,33 @@ async def test_get_session_survives_agent_row_read_failure(
     assert body["harness"] == "pi"
     assert body.get("agent_name") is None
     assert body.get("llm_model") is None
+
+
+async def test_get_session_reports_and_logs_input_dropped_past_the_cap(
+    client: httpx.AsyncClient,
+    session_id: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """One message past the cap is counted in the snapshot and logged without its content."""
+    cap = pending_inputs._MAX_ENTRIES_PER_CONVERSATION
+    caplog.set_level(logging.WARNING, logger=pending_inputs.__name__)
+    try:
+        pending_ids = [
+            pending_inputs.record(session_id, [{"type": "input_text", "text": f"secret {i}"}])
+            for i in range(cap + 1)
+        ]
+        resp = await client.get(f"/v1/sessions/{session_id}")
+    finally:
+        pending_inputs.reset_for_tests()
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["dropped_pending_inputs"] == 1
+    assert len(body["pending_inputs"]) == cap
+    warnings = [record for record in caplog.records if record.levelno == logging.WARNING]
+    assert len(warnings) == 1, caplog.text
+    assert pending_ids[0] in warnings[0].getMessage()
+    assert session_id in warnings[0].getMessage()
+    assert "secret" not in caplog.text
 
 
 _OWNER = {"X-Forwarded-Email": "owner@example.test"}
