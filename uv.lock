@@ -3473,6 +3473,7 @@ dev = [
     { name = "pytest-shard" },
     { name = "pytest-timeout" },
     { name = "pytest-xdist" },
+    { name = "responses" },
     { name = "respx" },
     { name = "ruff" },
     { name = "sqlalchemy-cloudflare-d1" },
@@ -3501,6 +3502,7 @@ test = [
     { name = "pytest-shard" },
     { name = "pytest-timeout" },
     { name = "pytest-xdist" },
+    { name = "responses" },
     { name = "respx" },
     { name = "sqlalchemy-cloudflare-d1" },
 ]
@@ -3629,6 +3631,7 @@ dev = [
     { name = "pytest-shard", specifier = "==0.1.2" },
     { name = "pytest-timeout", specifier = "==2.4.0" },
     { name = "pytest-xdist", specifier = ">=3.6" },
+    { name = "responses", specifier = ">=0.26.1,<1" },
     { name = "respx", specifier = ">=0.21,<1" },
     { name = "ruff", specifier = ">=0.6" },
     { name = "sqlalchemy-cloudflare-d1", specifier = "==0.3.10" },
@@ -3657,6 +3660,7 @@ test = [
     { name = "pytest-shard", specifier = "==0.1.2" },
     { name = "pytest-timeout", specifier = "==2.4.0" },
     { name = "pytest-xdist", specifier = ">=3.6" },
+    { name = "responses", specifier = ">=0.26.1,<1" },
     { name = "respx", specifier = ">=0.21,<1" },
     { name = "sqlalchemy-cloudflare-d1", specifier = "==0.3.10" },
 ]
