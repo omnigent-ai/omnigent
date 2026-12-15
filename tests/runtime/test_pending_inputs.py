@@ -25,9 +25,7 @@ route tests; this file tests the module in isolation.
 
 from __future__ import annotations
 
-import asyncio
 import logging
-import threading
 from collections.abc import Iterator
 from types import SimpleNamespace
 
@@ -1418,18 +1416,3 @@ def test_queued_plain_prompt_recorded_after_a_later_one_is_still_lost(
     [skipped] = match.skipped
     assert skipped.content == [_text_block(older)]
     assert match.uncertain == []
-
-
-async def test_cap_drop_warning_is_written_inline_when_the_loop_refuses_work(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """With the default executor shut down, a record past the cap logs on the loop thread."""
-    await asyncio.get_running_loop().shutdown_default_executor()
-    caplog.set_level(logging.WARNING, logger=pending_inputs.__name__)
-    loop_thread = threading.get_ident()
-
-    for i in range(pending_inputs._MAX_ENTRIES_PER_CONVERSATION + 1):
-        pending_inputs.record("conv_a", [_text_block(f"m{i}")])
-
-    warnings = [record for record in caplog.records if record.levelno == logging.WARNING]
-    assert warnings and all(record.thread == loop_thread for record in warnings)

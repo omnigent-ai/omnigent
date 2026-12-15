@@ -107,7 +107,6 @@ lease still expires. Failure, rejection, or cancellation retires its shell input
 
 from __future__ import annotations
 
-import asyncio
 import copy
 import logging
 import re
@@ -361,7 +360,6 @@ _pending: WorkspaceScopedCache[str, dict[str, _Entry]] = WorkspaceScopedCache()
 # Cleared with the queue by :func:`_evict_stale_locked`.
 _cap_drops: WorkspaceScopedCache[str, int] = WorkspaceScopedCache()
 _lock = threading.Lock()
-_logger = logging.getLogger(__name__)
 
 
 def _awaits_shell_mirror(entry: _Entry) -> bool:
@@ -501,47 +499,11 @@ def record(
         )
         entries = _pending.setdefault(conversation_id, {})
         entries[pending_id] = entry
-        logged_drops = _evict_beyond_cap(entries, conversation_id)
-    _report_cap_drops(conversation_id, logged_drops)
+        _evict_beyond_cap(entries, conversation_id)
     return pending_id
 
 
-def _report_cap_drops(conversation_id: str, drops: list[tuple[str, int]]) -> None:
-    """
-    Log cap drops, off the event loop when the caller runs on one.
-
-    The process log file blocks on each write, so a :func:`record` made from
-    async code hands the writes to the loop's default executor without awaiting
-    them. Other callers, and a loop that refuses work, log inline: record() never
-    raises because of logging.
-    """
-    if not drops:
-        return
-    try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:
-        _write_cap_drop_logs(conversation_id, drops)
-        return
-    try:
-        loop.run_in_executor(None, _write_cap_drop_logs, conversation_id, drops)
-    except RuntimeError:
-        _write_cap_drop_logs(conversation_id, drops)
-
-
-def _write_cap_drop_logs(conversation_id: str, drops: list[tuple[str, int]]) -> None:
-    """Write one warning per logged drop. Names the pending id and count, never content."""
-    for dropped_id, running_count in drops:
-        _logger.warning(
-            "Dropped pending input %s for session %s: over the cap of %d waiting messages"
-            " (%d dropped for this session so far)",
-            dropped_id,
-            conversation_id,
-            _MAX_ENTRIES_PER_CONVERSATION,
-            running_count,
-        )
-
-
-def _evict_beyond_cap(entries: dict[str, _Entry], conversation_id: str) -> list[tuple[str, int]]:
+def _evict_beyond_cap(entries: dict[str, _Entry], conversation_id: str) -> None:
     """
     Drop the oldest unheld entries until at most the cap remain unheld.
 
@@ -555,23 +517,14 @@ def _evict_beyond_cap(entries: dict[str, _Entry], conversation_id: str) -> list[
 
     :param entries: One conversation's ``{pending_id: entry}`` map.
     :param conversation_id: The conversation the entries belong to.
-    :returns: ``(pending_id, running_count)`` for each drop to log: the first
-        and every one whose running count is a power of two. The caller logs
-        them after releasing the lock, so no I/O runs under it.
     """
     unheld = [pid for pid, entry in entries.items() if not entry.held]
     excess = len(unheld) - _MAX_ENTRIES_PER_CONVERSATION
-    logged_drops: list[tuple[str, int]] = []
     if excess <= 0:
-        return logged_drops
+        return
     for pending_id in unheld[:excess]:
         entries.pop(pending_id, None)
-        running_count = _cap_drops.get(conversation_id, 0) + 1
-        _cap_drops[conversation_id] = running_count
-        # Powers of two only: the first drop, then 2, 4, 8, ...
-        if running_count & (running_count - 1) == 0:
-            logged_drops.append((pending_id, running_count))
-    return logged_drops
+    _cap_drops[conversation_id] = _cap_drops.get(conversation_id, 0) + excess
 
 
 def dropped_count(conversation_id: str) -> int:

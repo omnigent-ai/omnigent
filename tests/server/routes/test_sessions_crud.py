@@ -13,7 +13,6 @@ import itertools
 import logging
 import signal
 import sys
-import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -41,7 +40,6 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
 from omnigent.telemetry.surface import CLIENT_SURFACE_LABEL_KEY
-from tests._helpers.polling import poll_until_async
 from tests.runner.conftest import _FakeProcessManager, _ScriptedHarnessClient
 from tests.runner.helpers import NullServerClient
 from tests.server.helpers import create_test_agent, install_recording_runner
@@ -678,41 +676,20 @@ async def test_get_session_survives_agent_row_read_failure(
     assert body.get("llm_model") is None
 
 
-async def test_get_session_reports_and_logs_input_dropped_past_the_cap(
+async def test_get_session_reports_input_dropped_past_the_cap(
     client: httpx.AsyncClient,
     session_id: str,
-    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Three messages past the cap are counted in the snapshot; the log names two of them."""
+    """Three messages past the cap are counted in the snapshot, and a drain clears the count."""
     cap = pending_inputs._MAX_ENTRIES_PER_CONVERSATION
-    caplog.set_level(logging.WARNING, logger=pending_inputs.__name__)
-    loop_thread = threading.get_ident()
-
-    def drop_warnings() -> list[logging.LogRecord]:
-        return [record for record in caplog.records if record.levelno == logging.WARNING]
-
     try:
-        pending_ids = [
-            pending_inputs.record(session_id, [{"type": "input_text", "text": f"secret {i}"}])
-            for i in range(cap + 3)
-        ]
+        for i in range(cap + 3):
+            pending_inputs.record(session_id, [{"type": "input_text", "text": f"m{i}"}])
         resp = await client.get(f"/v1/sessions/{session_id}")
         assert resp.status_code == 200, resp.text
         body = resp.json()
         assert body["dropped_pending_inputs"] == 3
         assert len(body["pending_inputs"]) == cap
-        # Warnings may be written off the event loop, so wait for them before checking.
-        await poll_until_async(lambda: len(drop_warnings()) >= 2)
-        warnings = drop_warnings()
-        # The drops came from record() on this event-loop thread; their log writes must not.
-        assert all(record.thread != loop_thread for record in warnings), caplog.text
-        # Logged at the first drop and at counts 2, not at 3.
-        assert len(warnings) == 2, caplog.text
-        first, second = (record.getMessage() for record in warnings)
-        assert pending_ids[0] in first and "1 dropped" in first
-        assert pending_ids[1] in second and "2 dropped" in second
-        assert session_id in warnings[0].getMessage()
-        assert "secret" not in caplog.text
         # Draining the queue through a resolve path clears the count without another access.
         while pending_inputs.resolve_oldest(session_id) is not None:
             pass
