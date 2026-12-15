@@ -505,6 +505,28 @@ describe("mandate proposals", () => {
     ]);
   });
 
+  it("offers only Dismiss for a proposal its session replaced, as the chat card does", async () => {
+    const server = serve({
+      mandate: "Keep payments safe.",
+      level: LEVEL_MANAGE,
+      betaAvailable: true,
+    });
+    await propose("Keep payments fast.");
+    await propose("Keep payments fast and safe.");
+    server.proposals[1]!.updated_at = 2;
+    renderHeader();
+    const { dialog } = await openMandateEditor();
+    const [earlier, newer] = await within(dialog).findAllByRole("group", {
+      name: "Proposed mandate",
+    });
+    expect(earlier).toHaveTextContent(
+      "Replaced by a newer proposal from the same session, so only the newer one can be accepted.",
+    );
+    expect(within(earlier!).queryByRole("button", { name: "Accept" })).toBeNull();
+    expect(within(earlier!).getByRole("button", { name: "Dismiss" })).toBeEnabled();
+    expect(within(newer!).getByRole("button", { name: "Accept" })).toBeEnabled();
+  });
+
   it("waits for unsaved edits before accepting a replacement", async () => {
     serve({ mandate: "Keep payments safe.", level: LEVEL_MANAGE, betaAvailable: true });
     await propose("Keep payments fast.");
