@@ -11,6 +11,7 @@ from omnigent.models.claude_model_vocabulary import (
     picker_command_values,
     picker_value_for_model,
     prefix_folded_model_id,
+    qualified_claude_namesake,
     served_alias_pins,
     served_canonical_overrides,
 )
@@ -458,3 +459,57 @@ def test_command_arg_prefers_the_picker_over_an_unrelated_pin() -> None:
 def test_command_arg_keeps_failing_loud_when_the_picker_is_unknown() -> None:
     """No picker rows recorded yet leaves today's pinning-only answer."""
     assert claude_model_command_arg("system.ai.glm-5-3", _PINNED_ENV, picker_values=()) is None
+
+
+def test_qualified_claude_namesake_maps_between_namespaces_in_both_directions() -> None:
+    pick = "my_catalog.my_schema.claude-haiku-5-5"
+    system_rows = [{"id": "haiku", "model": "system.ai.claude-haiku-5-5"}]
+    other_rows = [{"id": "haiku", "model": "other_catalog.other_schema.claude-haiku-5-5"}]
+    assert qualified_claude_namesake(pick, system_rows) == "system.ai.claude-haiku-5-5"
+    assert qualified_claude_namesake(pick, other_rows) == (
+        "other_catalog.other_schema.claude-haiku-5-5"
+    )
+    assert qualified_claude_namesake(pick, [*system_rows, *other_rows]) is None
+
+
+def test_qualified_claude_namesake_launches_on_the_wire_model_not_the_picker_id() -> None:
+    rows = [{"id": "haiku", "model": "system.ai.claude-haiku-5-5"}]
+    assert qualified_claude_namesake("my_catalog.my_schema.claude-haiku-5-5", rows) == (
+        "system.ai.claude-haiku-5-5"
+    )
+    id_only = [{"id": "system.ai.claude-haiku-5-5"}]
+    assert qualified_claude_namesake("my_catalog.my_schema.claude-haiku-5-5", id_only) == (
+        "system.ai.claude-haiku-5-5"
+    )
+
+
+def test_qualified_claude_namesake_keeps_the_1m_marker_and_model_variants_apart() -> None:
+    bare_pick = "system.ai.claude-haiku-5-5"
+    one_m_rows = [{"id": "haiku", "model": "my_catalog.my_schema.claude-haiku-5-5[1m]"}]
+    assert qualified_claude_namesake(bare_pick, one_m_rows) is None
+    assert qualified_claude_namesake(bare_pick + "[1m]", one_m_rows) == (
+        "my_catalog.my_schema.claude-haiku-5-5[1m]"
+    )
+    guardrail = "my_catalog.my_schema.claude-haiku-5-5-with-guardrails"
+    guardrail_rows = [{"id": "g", "model": guardrail}]
+    assert qualified_claude_namesake(bare_pick, guardrail_rows) is None
+    assert (
+        qualified_claude_namesake(
+            "my_catalog.my_schema.claude-haiku-5-5-with-guardrails",
+            [{"id": "h", "model": bare_pick}],
+        )
+        is None
+    )
+
+
+def test_qualified_claude_namesake_declines_listed_bare_and_non_three_part_picks() -> None:
+    pick = "system.ai.claude-haiku-5-5"
+    rows = [
+        {"id": "haiku", "model": pick},
+        {"id": "x", "model": "my_catalog.my_schema.claude-haiku-5-5"},
+    ]
+    assert qualified_claude_namesake(pick, rows) is None
+    assert qualified_claude_namesake("claude-haiku-5-5", rows) is None
+    assert qualified_claude_namesake("databricks-claude-haiku-5-5", rows) is None
+    assert qualified_claude_namesake("my_catalog..claude-haiku-5-5", rows) is None
+    assert qualified_claude_namesake(pick, [None, "not-a-row"]) is None  # type: ignore[list-item]

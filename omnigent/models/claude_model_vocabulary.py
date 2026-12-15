@@ -112,6 +112,52 @@ def prefix_folded_model_id(model: str) -> str:
     return bare
 
 
+def qualified_claude_namesake(model: str, rows: Iterable[Mapping[str, Any]]) -> str | None:
+    """The launch spelling of the one listed entry that is *model* in another namespace.
+
+    A three-part name (``catalog.schema.model``) is the same model as any other
+    three-part name with the same last segment, so a saved pick can name a model
+    the catalog lists under a different namespace. Returns the launch spelling
+    of the unique such row, its wire ``model`` when it carries one and its
+    ``id`` otherwise (the spelling :func:`claude_catalog_launch_spelling` uses).
+
+    ``[1m]`` and suffixes such as ``-with-guardrails`` are part of the last
+    segment, so they never match a different variant. ``None`` when the pick
+    is not three-part, is itself listed, or matches zero or several rows.
+
+    :param model: A saved pick, e.g. ``"system.ai.claude-haiku-5-5"``.
+    :param rows: Catalog rows, e.g. ``[{"id": "haiku", "model": "cat.sch.claude-haiku-5-5"}]``.
+    :returns: The namesake's launch spelling, or ``None``.
+    """
+    pick_parts = model.split(".")
+    if len(pick_parts) != 3 or not all(part.strip() for part in pick_parts):
+        return None
+    match: str | None = None
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        values = (row.get("id"), row.get("model"))
+        if model in values:
+            return None
+        if not any(_is_qualified_namesake(value, pick_parts[2]) for value in values):
+            continue
+        if match is not None:
+            return None
+        launch = row.get("model") or row.get("id")
+        if not isinstance(launch, str) or not launch.strip():
+            return None
+        match = launch.strip()
+    return match
+
+
+def _is_qualified_namesake(value: object, last_segment: str) -> bool:
+    """Whether *value* is a three-part name whose last segment is *last_segment*."""
+    if not isinstance(value, str):
+        return False
+    parts = value.split(".")
+    return len(parts) == 3 and all(part.strip() for part in parts) and parts[2] == last_segment
+
+
 def normalized_model_id(model: str) -> str:
     """Lower-case a model id, dropping catalog prefix and ``[1m]`` suffix.
 

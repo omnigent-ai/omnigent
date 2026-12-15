@@ -8329,6 +8329,145 @@ async def test_auto_create_claude_terminal_validates_managed_gateway_pick(
     await fake_client.aclose()
 
 
+_DEFAULT_OPUS_ROW = {"id": "opus", "model": "system.ai.claude-opus-5-5[1m]", "isDefault": True}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("pick", "listed", "expected_model", "reset_pick"),
+    [
+        # A saved system.ai pick maps onto the catalog's only namesake.
+        (
+            "system.ai.claude-haiku-5-5",
+            [{"id": "haiku", "model": "my_catalog.my_schema.claude-haiku-5-5"}],
+            "my_catalog.my_schema.claude-haiku-5-5",
+            False,
+        ),
+        # The reverse direction.
+        (
+            "my_catalog.my_schema.claude-haiku-5-5",
+            [{"id": "haiku", "model": "system.ai.claude-haiku-5-5"}],
+            "system.ai.claude-haiku-5-5",
+            False,
+        ),
+        # Two namesakes: no unique mapping, so the pick resets as before.
+        (
+            "system.ai.claude-haiku-5-5",
+            [
+                {"id": "haiku", "model": "my_catalog.my_schema.claude-haiku-5-5"},
+                {"id": "other", "model": "other_catalog.other_schema.claude-haiku-5-5"},
+            ],
+            "system.ai.claude-opus-5-5[1m]",
+            True,
+        ),
+        # [1m] is part of the model name: a bare pick never maps onto a 1M entry.
+        (
+            "system.ai.claude-haiku-5-5",
+            [{"id": "haiku", "model": "my_catalog.my_schema.claude-haiku-5-5[1m]"}],
+            "system.ai.claude-opus-5-5[1m]",
+            True,
+        ),
+        # ...and a 1M pick never maps onto a bare entry.
+        (
+            "system.ai.claude-haiku-5-5[1m]",
+            [{"id": "haiku", "model": "my_catalog.my_schema.claude-haiku-5-5"}],
+            "system.ai.claude-opus-5-5[1m]",
+            True,
+        ),
+        # A different model that shares a prefix is not the namesake.
+        (
+            "system.ai.claude-haiku-5-5",
+            [
+                {
+                    "id": "haiku",
+                    "model": "my_catalog.my_schema.claude-haiku-5-5-with-guardrails",
+                }
+            ],
+            "system.ai.claude-opus-5-5[1m]",
+            True,
+        ),
+        # A pick the catalog lists exactly is launched as picked, not mapped.
+        (
+            "system.ai.claude-haiku-5-5",
+            [
+                {"id": "haiku", "model": "system.ai.claude-haiku-5-5"},
+                {"id": "other", "model": "my_catalog.my_schema.claude-haiku-5-5"},
+            ],
+            "system.ai.claude-haiku-5-5",
+            False,
+        ),
+    ],
+)
+async def test_auto_create_claude_terminal_maps_pick_to_listed_namesake(
+    pick: str,
+    listed: list[dict[str, str]],
+    expected_model: str,
+    reset_pick: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A pick the catalog lists only under another namespace launches on that entry.
+
+    The saved pick is kept (no reset) when the namesake is unique; an ambiguous
+    or ``[1m]``/guardrail-different match keeps the existing reset to Default.
+    """
+    monkeypatch.setattr(claude_native_bridge, "_TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr(claude_native_bridge, "_BRIDGE_ROOT", tmp_path / "root")
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:8000")
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.forwarder.supervise_forwarder", _no_op_forwarder
+    )
+    managed_settings = tmp_path / "managed-settings.json"
+    managed_settings.write_text(
+        json.dumps({"env": {"ANTHROPIC_BASE_URL": "https://gateway.example/anthropic"}})
+    )
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.main._CLAUDE_CODE_MANAGED_SETTINGS_PATHS",
+        (managed_settings,),
+    )
+    catalog = [*listed, _DEFAULT_OPUS_ROW]
+
+    async def _catalog(config: object) -> list[dict[str, object]]:
+        assert config is None
+        return catalog
+
+    monkeypatch.setattr("omnigent.harnesses.claude_native.main.claude_launch_catalog", _catalog)
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.main.claude_launch_catalog_is_stale",
+        lambda config: False,
+    )
+    captured: dict[str, Any] = {}
+    patches: list[dict[str, Any]] = []
+
+    def _handle_request(request: httpx.Request) -> httpx.Response:
+        if request.method == "PATCH":
+            patches.append(json.loads(request.content))
+        return httpx.Response(200, json={"model_override": pick, "labels": {}})
+
+    fake_client = httpx.AsyncClient(
+        base_url="http://test-server", transport=httpx.MockTransport(_handle_request)
+    )
+
+    async def _resolve() -> None:
+        return None
+
+    await _auto_create_claude_terminal(
+        "1a2b3c4d5e6f47899a0b1c2d3e4f5061",
+        _RecordingClaudeRegistry(captured),
+        lambda _sid, _evt: None,
+        server_client=fake_client,
+        resolve_launch_config=_resolve,
+    )
+    args = captured["spec"].args
+    assert args[args.index("--model") + 1] == expected_model
+    assert [body for body in patches if "model_override" in body] == (
+        [{"model_override": "default"}] if reset_pick else []
+    )
+    await fake_client.aclose()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("freshness", ["fresh", "stale"])
 async def test_auto_create_claude_terminal_default_pin_requires_a_fresh_catalog(
