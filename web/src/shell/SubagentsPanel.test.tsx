@@ -887,8 +887,7 @@ describe("SubagentsPanel", () => {
   const C1_LIST = "/v1/sessions/c1/child_sessions";
 
   it("draws nested sub-agents from one tree listing, without asking the rows that have none", async () => {
-    // A request per row made a parent of thousands of sub-agents send thousands
-    // of requests on open, nearly all for rows with none.
+    // Only the rows the tree listing shows with sub-agents request their own list.
     try {
       const { container, requested } = await renderOnServer(
         { conv_root: ["c1", "c2"], c2: ["g1"] },

@@ -177,18 +177,17 @@ describe("SubagentsGraphView node clicks", () => {
     expect([costOf("conv_root"), costOf("conv_child")]).toEqual(["$2.00", null]);
   });
 
-  /** The graph on the real child hook: `lists` is each session's children on the fake server. */
-  function renderOnServer(lists: Record<string, string[]>, incomplete: boolean) {
+  it("settles on a node whose list was never requested, and asks it once the listing is incomplete", async () => {
     childSessions.real = true;
     const client = new QueryClient();
     client.setQueryData(childSessionsQueryKey("conv_root"), [{ ...child, id: "c1" }]);
     const requested: string[] = [];
     vi.stubGlobal("fetch", async (url: string) => {
       requested.push(url);
-      const data = (lists[url.split("/")[3]] ?? []).map((id) => ({ id, busy: false }));
+      const data = url.split("/")[3] === "c1" ? [{ id: "g1", busy: false }] : [];
       return new Response(JSON.stringify({ object: "list", data }));
     });
-    render(
+    const graph = (incomplete: boolean) => (
       <QueryClientProvider client={client}>
         <MemoryRouter>
           <SubagentsGraphView
@@ -197,40 +196,28 @@ describe("SubagentsGraphView node clicks", () => {
             subAgentParents={{ ids: new Set(), incomplete }}
           />
         </MemoryRouter>
-      </QueryClientProvider>,
+      </QueryClientProvider>
     );
-    return requested;
-  }
-
-  it("settles on a node whose child list was never requested", async () => {
-    // A list without rows must keep one identity, or the collectors re-render without end.
     const errors = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
-      const requested = renderOnServer({ c1: ["g1"] }, false);
+      // A list without rows must keep one identity, or the collectors re-render without end.
+      const { rerender } = render(graph(false));
       await screen.findByRole("button", { name: "c1" });
       await act(async () => {
         await new Promise((resolve) => {
           setTimeout(resolve, 50);
         });
       });
-
       expect(errors.mock.calls.flat().join(" ")).not.toContain("Maximum update depth");
       expect(requested).toEqual([]);
       expect(screen.queryByRole("button", { name: "g1" })).toBeNull();
-    } finally {
-      errors.mockRestore();
-      vi.unstubAllGlobals();
-    }
-  });
 
-  it("asks every node for its sub-agents when the tree listing is incomplete", async () => {
-    // A failed or capped listing can't say which nodes have sub-agents, and the
-    // graph has no viewport to follow, so it must not draw them as missing.
-    try {
-      renderOnServer({ c1: ["g1"] }, true);
-
+      // A failed or capped listing can't say which nodes have sub-agents, and the
+      // graph has no viewport to follow, so every node asks.
+      rerender(graph(true));
       expect(await screen.findByRole("button", { name: "g1" })).toBeTruthy();
     } finally {
+      errors.mockRestore();
       vi.unstubAllGlobals();
     }
   });
