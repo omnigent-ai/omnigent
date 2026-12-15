@@ -38,6 +38,8 @@ const start = vi.fn();
 const refreshRouting = vi.fn();
 const subscribe = vi.fn((_fn: () => void) => () => {});
 const subscribeStatus = vi.fn((_fn: () => void) => () => {});
+// What the mocked socket reports from isConnected(); tests flip it and notify.
+let socketConnected = false;
 vi.mock("@/lib/sessionUpdatesSocket", () => ({
   sessionUpdatesSocket: {
     start: (...args: unknown[]) => start(...args),
@@ -46,14 +48,18 @@ vi.mock("@/lib/sessionUpdatesSocket", () => ({
     setWatched: (...args: unknown[]) => setWatched(...args),
     subscribe: (fn: () => void) => subscribe(fn),
     subscribeStatus: (fn: () => void) => subscribeStatus(fn),
-    isConnected: () => false,
+    isConnected: () => socketConnected,
   },
 }));
 
 import { SidebarDataContext, SidebarDataProvider, useSidebarView } from "./useSidebarData";
 import { useCanEdit } from "./usePermissions";
 import { sidebarConfig } from "@/lib/sidebarConfig";
-import { CHILD_ROW_RECHECK_MS, SessionUpdatesProvider } from "./SessionUpdatesProvider";
+import {
+  CHILD_ROW_RECHECK_MS,
+  RECONNECT_RECONCILE_JITTER_MS,
+  SessionUpdatesProvider,
+} from "./SessionUpdatesProvider";
 import { useSaveProjectOrder } from "./useProjectOrder";
 import * as projectsApi from "@/lib/projectsApi";
 import { modalHostId } from "@/lib/sessionHost";
@@ -181,6 +187,8 @@ beforeEach(() => {
   refreshRouting.mockClear();
   subscribe.mockClear();
   subscribeStatus.mockClear();
+  refreshRouting.mockReset();
+  socketConnected = false;
 });
 
 afterEach(() => {
@@ -2298,5 +2306,85 @@ describe("SessionUpdatesProvider sub-agent list refetches that must keep working
     }
     // Two windows: one re-read at 5 min, one at 10 min, not one per snapshot.
     expect(fetchChildren.mock.calls.length - before).toBe(2);
+  });
+});
+
+describe("SessionUpdatesProvider list reconcile after a reconnect", () => {
+  // Flip the mocked socket's state and tell the provider, as the socket does.
+  function setSocketConnected(value: boolean): void {
+    socketConnected = value;
+    for (const [onStatus] of subscribeStatus.mock.calls) act(() => onStatus());
+  }
+
+  // Past the random delay and the scheduler's debounce.
+  // Async, so a finished round releases the scheduler for the next one.
+  const pastReconcileDelay = () =>
+    act(() => vi.advanceTimersByTimeAsync(RECONNECT_RECONCILE_JITTER_MS + 1_000));
+
+  it("refetches the lists once after a reconnect that followed a drop", async () => {
+    // A session created while the socket was down is in no watch-set, so only a list fetch finds it.
+    vi.useFakeTimers();
+    try {
+      const client = new QueryClient();
+      seedConversations(client, ["conv_a"]);
+      renderProvider(client, ["/"]);
+      const invalidate = vi.spyOn(client, "invalidateQueries");
+
+      setSocketConnected(true);
+      await pastReconcileDelay();
+      expect(listInvalidations(invalidate)).toHaveLength(0);
+
+      setSocketConnected(false);
+      await pastReconcileDelay();
+      expect(listInvalidations(invalidate)).toHaveLength(0);
+      setSocketConnected(true);
+      await pastReconcileDelay();
+      expect(invalidate).toHaveBeenCalledWith(
+        expect.objectContaining({ queryKey: ["conversations"] }),
+      );
+      const afterFirst = listInvalidations(invalidate).length;
+
+      // One round per reconnect, not per frame.
+      act(() => frameHandler()({ type: "snapshot", items: [conv("conv_a")] }));
+      await pastReconcileDelay();
+      expect(listInvalidations(invalidate)).toHaveLength(afterFirst);
+
+      setSocketConnected(false);
+      setSocketConnected(true);
+      await pastReconcileDelay();
+      expect(listInvalidations(invalidate).length).toBeGreaterThan(afterFirst);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not refetch the lists when it re-keys its own socket", async () => {
+    vi.useFakeTimers();
+    try {
+      const client = new QueryClient();
+      const tree = (
+        <QueryClientProvider client={client}>
+          <MemoryRouter>
+            <SidebarDataContext.Provider value={identityReadySidebarData}>
+              <SessionUpdatesProvider>{null}</SessionUpdatesProvider>
+            </SidebarDataContext.Provider>
+          </MemoryRouter>
+        </QueryClientProvider>
+      );
+      const { rerender } = render(tree);
+      setSocketConnected(true);
+      // The re-key closes the socket and opens a new one.
+      refreshRouting.mockImplementation(() => setSocketConnected(false));
+      const invalidate = vi.spyOn(client, "invalidateQueries");
+
+      seedConversations(client, ["conv_a"]);
+      rerender(tree);
+      expect(refreshRouting).toHaveBeenCalledOnce();
+      setSocketConnected(true);
+      await pastReconcileDelay();
+      expect(listInvalidations(invalidate)).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
