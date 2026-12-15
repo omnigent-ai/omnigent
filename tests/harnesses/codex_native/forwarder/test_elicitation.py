@@ -225,6 +225,59 @@ async def test_elicitation_post_retries_gateway_5xx(
 
 
 @pytest.mark.asyncio
+async def test_elicitation_post_waits_out_a_5xx_retry_after(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A 503's ``Retry-After`` is a floor on the re-POST's wait, as a 429's is."""
+    sleeps: list[float] = []
+
+    async def _record_sleep(seconds: float) -> None:
+        """
+        Record the wait instead of sleeping.
+
+        :param seconds: Wait the loop asked for.
+        :returns: None.
+        """
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(fwd, "_elicitation_retry_sleep", _record_sleep)
+
+    class _UnavailableOnceClient:
+        """Stub client that answers 503 with ``Retry-After: 5``, then 200."""
+
+        def __init__(self) -> None:
+            self.posts = 0
+
+        async def post(self, url: str, *, json: dict, timeout: httpx.Timeout) -> httpx.Response:
+            """
+            Refuse the first POST with a hinted 503, accept the next.
+
+            :param url: Request URL.
+            :param json: Codex JSON-RPC request envelope (ignored).
+            :param timeout: Per-attempt budget (ignored).
+            :returns: The scripted response.
+            """
+            del json, timeout
+            self.posts += 1
+            request = httpx.Request("POST", url)
+            if self.posts == 1:
+                return httpx.Response(503, headers={"Retry-After": "5"}, request=request)
+            return httpx.Response(200, json={"action": "accept"}, request=request)
+
+    client = _UnavailableOnceClient()
+
+    response = await fwd._post_codex_elicitation_request(
+        client,  # type: ignore[arg-type]  # stub implements the one used method
+        "conv_x",
+        event=_ELICITATION_EVENT,
+    )
+
+    assert response is not None and response.status_code == 200
+    assert client.posts == 2
+    assert len(sleeps) == 1 and 5.0 <= sleeps[0] <= 6.0, sleeps
+
+
+@pytest.mark.asyncio
 async def test_elicitation_post_4xx_is_final(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -6573,7 +6573,8 @@ async def _post_codex_elicitation_request(
     server-side (keeping the approval card alive) and can collect a
     verdict that landed between attempts via the server's pre-resolved
     tombstone. Retries transport errors and 5xx responses within the
-    ``_CODEX_ELICITATION_REQUEST_TIMEOUT_SECONDS`` budget. A 429 means a
+    ``_CODEX_ELICITATION_REQUEST_TIMEOUT_SECONDS`` budget, a 5xx's
+    ``Retry-After`` as a floor on the wait. A 429 means a
     rate limiter refused the request before the server took it, so it is
     waited out inside the same budget (``Retry-After`` as a floor, then a
     jittered backoff that grows) and sent again. Other 2xx and 4xx
@@ -6629,13 +6630,15 @@ async def _post_codex_elicitation_request(
                 response.status_code,
                 event.get("method"),
             )
-        if loop.time() + backoff_s >= deadline:
+        # A 5xx's Retry-After is a floor, as on a 429; one past the budget ends the wait.
+        delay_s = max(backoff_s, retry_wait_seconds(response, backoff=backoff_s, max_hint=60.0))
+        if loop.time() + delay_s >= deadline:
             _logger.warning(
                 "Codex elicitation hook retry budget exhausted: method=%s",
                 event.get("method"),
             )
             return None
-        await _elicitation_retry_sleep(backoff_s)
+        await _elicitation_retry_sleep(delay_s)
         if held_s >= _CODEX_ELICITATION_HELD_POLL_FLOOR_SECONDS:
             # The gateway severed a held poll rather than a sick server refusing
             # it: re-POST inside the server's re-park grace so the approval card

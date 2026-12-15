@@ -696,6 +696,26 @@ def test_post_evaluate_with_retry_bounds_retry_after(
     assert sleeps == [10.0]
 
 
+def test_post_evaluate_with_retry_honors_retry_after_on_503(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A 503's ``Retry-After`` paces the retry, as a 429's does."""
+    request = httpx.Request("POST", "https://ap/x")
+    responses = [
+        httpx.Response(503, headers={"Retry-After": "5"}, request=request),
+        httpx.Response(200, json={"result": "POLICY_ACTION_ALLOW"}, request=request),
+    ]
+    sleeps: list[float] = []
+    monkeypatch.setattr(native_policy_hook.httpx, "Client", _make_sequence_client(responses, []))
+    monkeypatch.setattr(native_policy_hook.time, "sleep", sleeps.append)
+
+    resp, error = post_evaluate_with_retry("https://ap/x", {}, {"event": {}}, 5.0, "hook")
+
+    assert resp is responses[1]
+    assert error is None
+    assert sleeps == [5.0]
+
+
 def test_post_evaluate_with_retry_fails_closed_after_repeated_429(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

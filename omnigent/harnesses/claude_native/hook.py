@@ -753,8 +753,8 @@ def _post_hook_with_reattach(
     tombstone. Retries transport errors, 429 and 5xx; any other 4xx is final.
 
     Transient transport errors, 429 and 5xx responses back off within the
-    request's day-long human-answer window; a 429 waits at least its
-    ``Retry-After``, and one that outlasts the time left ends the wait. A
+    request's day-long human-answer window; a 429 or fast 5xx waits at least
+    its ``Retry-After``, and one that outlasts the time left ends the wait. A
     connection held for at least the healthy
     poll floor and then severed re-POSTs immediately, resetting the backoff.
     Every retry carries the same elicitation id. A hard 4xx is final.
@@ -843,7 +843,7 @@ def _post_hook_with_reattach(
                 read=min(_PERMISSION_POLL_READ_TIMEOUT_S, remaining_s),
             )
             never_connected = False
-            rate_limited: httpx.Response | None = None
+            refused: httpx.Response | None = None
             try:
                 with httpx.Client(
                     headers=headers,
@@ -901,7 +901,7 @@ def _post_hook_with_reattach(
                 if exc.response.status_code == 429:
                     # A rate limiter turned the request away before the server took it:
                     # re-POST the same elicitation once its Retry-After allows.
-                    rate_limited = exc.response
+                    refused = exc.response
                     is_hard_failure = True
                 elif exc.response.status_code < 500:
                     print(
@@ -916,6 +916,9 @@ def _post_hook_with_reattach(
                     held_s = time.monotonic() - attempt_started
                     is_hard_failure = held_s < _PERMISSION_HELD_POLL_FLOOR_S
                     kind = "sick" if is_hard_failure else "held-poll severed by gateway"
+                    if is_hard_failure and "retry-after" in exc.response.headers:
+                        # A sick server's Retry-After is a floor, as on a 429.
+                        refused = exc.response
                     print(
                         f"omnigent {hook_label} hook: Omnigent request failed "
                         f"({kind}); retrying: {exc}",
@@ -964,27 +967,26 @@ def _post_hook_with_reattach(
                 )
                 return None
             retry_delay_s = backoff_s
-            if rate_limited is not None:
-                # Never re-POST before the limit's Retry-After. One that outlasts the
+            if refused is not None:
+                # Never re-POST before the refusal's Retry-After. One that outlasts the
                 # time left to answer ends the wait, as an exhausted retry budget does.
                 time_left_s = retry_by - time.monotonic()
-                if (
-                    parse_retry_after(rate_limited.headers.get("retry-after")) or 0.0
-                ) > time_left_s:
+                if (parse_retry_after(refused.headers.get("retry-after")) or 0.0) > time_left_s:
                     print(
-                        f"omnigent {hook_label} hook: Omnigent rate limit outlasts the time "
-                        "left to answer — failing ask",
+                        f"omnigent {hook_label} hook: Omnigent Retry-After "
+                        f"({refused.status_code}) outlasts the time left to answer — failing ask",
                         file=sys.stderr,
                     )
                     return None
                 retry_delay_s = retry_wait_seconds(
-                    rate_limited, backoff=backoff_s, max_hint=time_left_s
+                    refused, backoff=backoff_s, max_hint=time_left_s
                 )
-                print(
-                    f"omnigent {hook_label} hook: Omnigent rate limited the request; "
-                    f"retrying in {retry_delay_s:.0f}s",
-                    file=sys.stderr,
-                )
+                if refused.status_code == 429:
+                    print(
+                        f"omnigent {hook_label} hook: Omnigent rate limited the request; "
+                        f"retrying in {retry_delay_s:.0f}s",
+                        file=sys.stderr,
+                    )
             # Two-line backoff; not worth a retry lib in this dependency-light hook.
             _sleep_before_retry(retry_delay_s, retry_by)
             backoff_s = min(backoff_s * 2, _PERMISSION_RETRY_MAX_BACKOFF_S)
