@@ -67,6 +67,8 @@ _RUN_SETTINGS_REVISION = "130b0e8d0e13"
 _TIMER_KIND_MIGRATION = "omnigent.db.migrations.versions.bf30d7cbda61_allow_scheduled_task_timers"
 _WORKFLOW_ID_REVISION = "47d3e8fc3e25"
 _NOTIFICATIONS_REVISION = "8e1a06fad781"
+_GITHUB_ISSUE_POLL_PREVIOUS = "2f989bb985f7"
+_GITHUB_ISSUE_POLL_REVISION = "32f4857f0291"
 _SCHEMA_PATHS = [
     "migration",
     "metadata",
@@ -127,7 +129,7 @@ def test_scheduled_tasks_columns(db_engine: Engine) -> None:
     assert columns["notifications"]["nullable"] is False
     for name in ("max_retries", "overlap_mode"):
         assert columns[name]["nullable"] is False
-    cols = set(columns)
+    cols = set(columns) - {"github_poll_cursor"}
     assert cols == {
         "workspace_id",
         "id",
@@ -178,7 +180,7 @@ def test_scheduled_task_runs_columns(db_engine: Engine) -> None:
         assert columns[name]["nullable"] is (name != "scheduled_at")
     for name in ("trigger_kind", "prompt_dispatch"):
         assert columns[name]["nullable"] is True
-    cols = set(columns)
+    cols = set(columns) - {"github_issue"}
     assert cols == {
         "workspace_id",
         "id",
@@ -1699,6 +1701,48 @@ def _migrate_on_one_connection(engine: Engine, revision: str, *, downgrade: bool
         config.attributes["connection"] = connection
         (command.downgrade if downgrade else command.upgrade)(config, revision)
         connection.commit()
+
+
+@pytest.mark.parametrize("dispatch_migration_engine", [_GITHUB_ISSUE_POLL_PREVIOUS], indirect=True)
+def test_github_issue_poll_migration_preserves_existing_runs_and_progress(
+    dispatch_migration_engine: Engine,
+) -> None:
+    engine = dispatch_migration_engine
+    with engine.begin() as connection:
+        connection.execute(
+            sa.text(
+                "INSERT INTO scheduled_tasks"
+                " (id, name, prompt, rrule, agent_id, timezone, created_at)"
+                " VALUES (:id, 'daily', :prompt, 'FREQ=DAILY', :agent_id, 'UTC', 1)"
+            ),
+            {"id": b"a" * 16, "agent_id": b"g" * 16, "prompt": b"p"},
+        )
+        connection.execute(
+            sa.text(
+                "INSERT INTO scheduled_task_runs (id, scheduled_task_id, status, scheduled_at)"
+                " VALUES (:id, :task, 3, 60)"
+            ),
+            {"id": b"1" * 16, "task": b"a" * 16},
+        )
+    _migrate_on_one_connection(engine, _GITHUB_ISSUE_POLL_REVISION)
+    with engine.begin() as connection:
+        assert connection.execute(
+            sa.text("SELECT created_at, github_poll_cursor FROM scheduled_tasks")
+        ).one() == (1, None)
+        assert connection.execute(
+            sa.text("SELECT scheduled_at, github_issue FROM scheduled_task_runs")
+        ).one() == (60, None)
+        connection.execute(sa.text("UPDATE scheduled_tasks SET github_poll_cursor = 120"))
+
+    _migrate_on_one_connection(engine, _GITHUB_ISSUE_POLL_PREVIOUS, downgrade=True)
+    _migrate_on_one_connection(engine, _GITHUB_ISSUE_POLL_REVISION)
+    with engine.connect() as connection:
+        assert (
+            connection.execute(
+                sa.text("SELECT github_poll_cursor FROM scheduled_tasks")
+            ).scalar_one()
+            == 120
+        )
 
 
 @pytest.mark.parametrize("dispatch_migration_engine", [_SMART_ROUTING_REVISION], indirect=True)
