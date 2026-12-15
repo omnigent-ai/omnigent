@@ -6518,6 +6518,57 @@ def test_fork_batches_item_inserts(
         assert conversation_store.list_items(fork.id).data == []
 
 
+@pytest.mark.parametrize("driver", ["pymysql", "mysqldb", "pysqlite"])
+def test_fork_streams_history_read_only_under_mysqlclient(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+    driver: str,
+) -> None:
+    """Only mysqlclient's fork history read opts into a streaming cursor."""
+    from omnigent.db.db_models import workspace_scope
+
+    @contextmanager
+    def recorded_history_reads() -> Iterator[list[bool]]:
+        stream_flags: list[bool] = []
+
+        def record_read(conn, cursor, statement, parameters, hook_ctx, executemany):
+            if (
+                statement.lstrip().upper().startswith("SELECT")
+                and "ORDER BY conversation_items.position" in statement
+            ):
+                stream_flags.append(bool(hook_ctx.execution_options.get("stream_results")))
+
+        event.listen(conversation_store._conv_engine, "before_cursor_execute", record_read)
+        try:
+            yield stream_flags
+        finally:
+            event.remove(conversation_store._conv_engine, "before_cursor_execute", record_read)
+
+    monkeypatch.setattr(conversation_store._conv_engine.dialect, "driver", driver)
+    with workspace_scope(42):
+        source = conversation_store.create_conversation()
+        source_items = conversation_store.append(
+            source.id,
+            [
+                NewConversationItem(
+                    type="message",
+                    response_id=f"response-{index}",
+                    data=MessageData(
+                        role="user", content=[{"type": "input_text", "text": f"item {index}"}]
+                    ),
+                )
+                for index in range(2)
+            ],
+        )
+        with recorded_history_reads() as stream_flags:
+            fork = conversation_store.fork_conversation(source.id)
+
+        assert stream_flags == [driver == "mysqldb"]
+        copied = conversation_store.list_items(fork.id, limit=1000).data
+        assert [item.data for item in copied] == [item.data for item in source_items]
+        assert [item.response_id for item in copied] == [item.response_id for item in source_items]
+
+
 def test_bulk_insert_bind_budget_per_dialect() -> None:
     """The bind budget tracks the dialect's per-query ceiling."""
     import omnigent.stores.conversation_store.sqlalchemy_store as store_mod
