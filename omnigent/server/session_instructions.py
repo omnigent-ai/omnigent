@@ -216,31 +216,25 @@ def _read_providers(
     *,
     retry_transient: bool = False,
     cancelled: threading.Event | None = None,
-) -> tuple[str | None, bool, frozenset[str]]:
-    """*providers*' joined text, or ``None``, whether any provider failed, and their skills."""
+) -> tuple[str | None, bool, frozenset[str] | None]:
+    """*providers*' joined text, or ``None``, whether any provider failed, and their skills.
+
+    The skills are ``None`` when a provider couldn't list them; its text still counts.
+    """
     texts: list[str] = []
-    skills: set[str] = set()
+    skills: set[str] | None = set()
     failed = False
     deadline = _clock() + 5.0
     cancelled = cancelled or threading.Event()
     for provider in providers:
         if cancelled.is_set():
-            return None, True, frozenset()
-        offered = getattr(provider, "current_skills", None)
+            return None, True, None
         try:
             text = (
                 _read_provider(provider.current_instructions, conversation, deadline, cancelled)
                 if retry_transient
                 else provider.current_instructions(conversation)
             )
-            if offered is not None:
-                skills.update(
-                    _skill_names(
-                        _read_provider(offered, conversation, deadline, cancelled)
-                        if retry_transient
-                        else offered(conversation)
-                    )
-                )
         except Exception:
             _logger.warning(
                 "Session instructions provider %s failed; "
@@ -253,7 +247,27 @@ def _read_providers(
             continue
         if text and text.strip():
             texts.append(text.strip())
-    return "\n\n".join(texts) or None, failed, frozenset(skills)
+        offered = getattr(provider, "current_skills", None)
+        if offered is None or skills is None:
+            continue
+        try:
+            skills.update(
+                _skill_names(
+                    _read_provider(offered, conversation, deadline, cancelled)
+                    if retry_transient
+                    else offered(conversation)
+                )
+            )
+        except Exception:
+            _logger.warning(
+                "Session instructions provider %s couldn't list its skills; "
+                "the session keeps the skills it was offered, if any",
+                type(provider).__name__,
+                exc_info=True,
+                extra={"session_id": conversation.id},
+            )
+            skills = None
+    return "\n\n".join(texts) or None, failed, None if skills is None else frozenset(skills)
 
 
 async def with_session_instructions(
@@ -286,7 +300,7 @@ async def with_session_instructions(
         return payload
     applying = _applying(conversation)
     text: str | None = None
-    skills: frozenset[str] = frozenset()
+    skills: frozenset[str] | None = frozenset()
     if applying:
         async with store_slots or nullcontext():
             cancelled = threading.Event()
@@ -303,11 +317,9 @@ async def with_session_instructions(
         if failed:
             return payload
     instructions = text or ""
+    # A failed skills read leaves only that field out, so the runner keeps its skills.
+    offered = {} if skills is None else {"session_skills": sorted(skills)}
     return {
         **payload,
-        SESSION_INIT_PAYLOAD_KEY: {
-            **envelope,
-            "session_instructions": instructions,
-            "session_skills": sorted(skills),
-        },
+        SESSION_INIT_PAYLOAD_KEY: {**envelope, "session_instructions": instructions, **offered},
     }

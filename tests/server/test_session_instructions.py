@@ -161,6 +161,30 @@ async def test_reconnect_init_clears_only_on_a_successful_read(
     assert kept_skills == (earlier_skills if sent is None else frozenset())
 
 
+class _SkillsDown(_Provider):
+    """Has text, but can't list the skills it offers."""
+
+    def current_skills(self, _conversation: Conversation) -> frozenset[str]:
+        raise RuntimeError("skills down")
+
+
+async def test_a_failed_skills_read_keeps_the_text_and_only_the_runner_s_skills(
+    register: _Register, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A Lead's first launch still gets its text when only the skills read fails."""
+    register_session_instructions_provider(_SkillsDown(lambda: "Project guidance."))
+    payload = build_runner_session_init_payload(_conversation(), server_version="1.0")
+
+    sent = await with_session_instructions(payload, _conversation())
+
+    envelope = sent[SESSION_INIT_PAYLOAD_KEY]
+    assert isinstance(envelope, dict)
+    assert envelope["session_instructions"] == "Project guidance."
+    # Left out, so the runner keeps the skills it was offered before.
+    assert "session_skills" not in envelope
+    assert "couldn't list its skills" in caplog.text
+
+
 def test_old_and_new_runners_parse_either_envelope() -> None:
     payload = build_runner_session_init_payload(_conversation(), server_version="1.0")
     envelope: Any = payload[SESSION_INIT_PAYLOAD_KEY]

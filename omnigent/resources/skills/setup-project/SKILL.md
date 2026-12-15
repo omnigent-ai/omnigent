@@ -65,8 +65,8 @@ limit; a page or two is usually enough.
 
 Call `omnigent_factory__mandate_propose` with the full text. If the owner asks
 for changes, propose a revised mandate. Each proposal replaces the whole
-mandate, so tell them to accept the newest one (marked "Proposed just now")
-and dismiss the earlier one.
+mandate, so tell them to accept the newest one, the one with the most recent
+"Proposed …" time, and dismiss the earlier one.
 
 ## 4. Tell the owner
 
