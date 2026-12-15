@@ -19856,8 +19856,31 @@ def test_sandboxed_bridge_refuses_a_bridge_folder_inside_its_workspace(tmp_path:
         )
 
 
-def test_sandboxed_bridge_reads_through_a_symlinked_config_folder(tmp_path: Path) -> None:
-    real_config = tmp_path / "real-config"
+@pytest.mark.parametrize(
+    "target_folder,hidden_exceptions,allowed",
+    [
+        pytest.param("real-config", None, True, id="visible"),
+        pytest.param(".venv/claude-config", None, True, id="default-hidden-exception"),
+        pytest.param(".secrets/claude-config", None, False, id="hidden-refused"),
+        pytest.param(".custom/claude-config", [".custom"], True, id="configured-exception"),
+        pytest.param(".venv/claude-config", [], False, id="defaults-replaced"),
+        pytest.param(".secrets/claude-config", ["*"], True, id="wildcard-exception"),
+    ],
+)
+def test_sandboxed_bridge_reads_through_a_symlinked_config_folder(
+    tmp_path: Path, target_folder: str, hidden_exceptions: list[str] | None, allowed: bool
+) -> None:
+    from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
+    from omnigent.inner.sandbox import resolve_sandbox
+
+    policy = resolve_sandbox(
+        OSEnvSpec(
+            type="caller_process",
+            sandbox=OSEnvSandboxSpec(type="linux_bwrap", cwd_allow_hidden=hidden_exceptions),
+        ),
+        tmp_path,
+    )
+    real_config = tmp_path / target_folder
     (real_config / "projects" / "-workspace").mkdir(parents=True)
     config = tmp_path / ".claude"
     config.symlink_to(real_config, target_is_directory=True)
@@ -19870,7 +19893,18 @@ def test_sandboxed_bridge_reads_through_a_symlinked_config_folder(tmp_path: Path
     bridge_dir = claude_native_bridge.prepare_bridge_dir(
         "conv_linked_config", workspace=tmp_path / "workspace"
     )
-    claude_native_bridge.set_sandboxed_transcript_root(bridge_dir, root, write_roots=[real_config])
+    if not allowed:
+        with pytest.raises(RuntimeError, match="unhidden folder"):
+            claude_native_bridge.set_sandboxed_transcript_root(
+                bridge_dir,
+                root,
+                write_roots=[tmp_path],
+                allow_hidden=policy.cwd_allow_hidden or [],
+            )
+        return
+    claude_native_bridge.set_sandboxed_transcript_root(
+        bridge_dir, root, write_roots=[tmp_path], allow_hidden=policy.cwd_allow_hidden or []
+    )
     transcript = root / "session-1.jsonl"
     transcript.write_text(_ASSISTANT_LINE, encoding="utf-8")
     pinned = claude_native_bridge.sandboxed_transcript_root(bridge_dir)
@@ -19886,22 +19920,26 @@ def test_sandboxed_bridge_reads_through_a_symlinked_config_folder(tmp_path: Path
 def test_sandboxed_bridge_refuses_a_symlink_into_a_hidden_or_masked_folder(
     tmp_path: Path, hazard: str
 ) -> None:
-    # The sandbox hides dot-folders and its masks, so a grant does not make them readable.
+    # Explicit masks take precedence even when the hidden-folder policy allows everything.
     workspace = tmp_path / "workspace"
-    target_folder = ".secrets" if hazard == "hidden-folder" else "masked"
+    target_folder = ".secrets" if hazard == "hidden-folder" else ".venv"
     target = workspace / target_folder / "projects" / "-workspace"
     target.mkdir(parents=True)
     root = workspace / "relcfg" / "projects" / "-workspace"
     root.parent.mkdir(parents=True)
     root.symlink_to(target, target_is_directory=True)
-    masks = [] if hazard == "hidden-folder" else [workspace / "masked"]
+    masks = [] if hazard == "hidden-folder" else [workspace / target_folder]
     bridge_dir = claude_native_bridge.prepare_bridge_dir(
         "conv_hidden_target", workspace=tmp_path / "bridge-workspace"
     )
 
     with pytest.raises(RuntimeError, match="unhidden folder"):
         claude_native_bridge.set_sandboxed_transcript_root(
-            bridge_dir, root, write_roots=[workspace], masked_roots=masks
+            bridge_dir,
+            root,
+            write_roots=[workspace],
+            masked_roots=masks,
+            allow_hidden=[] if hazard == "hidden-folder" else ["*"],
         )
 
 

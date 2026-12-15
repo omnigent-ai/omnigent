@@ -99,6 +99,7 @@ from omnigent.harnesses.diagnostics import (
 )
 from omnigent.harnesses.kiro_native import bridge as kiro_bridge
 from omnigent.host.identity_env import in_managed_sandbox
+from omnigent.inner._cwd_scan import is_hidden_entry
 from omnigent.memory_availability import MEMORY_READ_TOOL_NAMES
 from omnigent.models.claude_model_vocabulary import MODEL_VOCABULARY_ENV_VARS
 from omnigent.models.model_metadata import concrete_reported_model
@@ -3849,29 +3850,37 @@ def _open_directory_chain(path: Path) -> int:
     return descriptor
 
 
-def _symlink_target_authorized(target: str, grants: Sequence[str], masks: Sequence[str]) -> bool:
+def _symlink_target_authorized(
+    target: str, grants: Sequence[str], masks: Sequence[str], allow_hidden: Collection[str]
+) -> bool:
     """
     Whether a real path reached through a symlink may hold a sandboxed session's transcripts.
 
     It must lie under a write grant and outside every explicit mask. Dot-prefixed folders
-    below the grant are refused too, since the sandbox hides them by default.
+    below the grant must pass the backend's effective hidden-directory policy.
 
     :param target: The resolved real path, e.g. ``"/home/user/repo/relcfg/projects/-x"``.
     :param grants: The sandbox's resolved write grants.
     :param masks: The sandbox's resolved explicit masks.
+    :param allow_hidden: The backend's resolved dotpath exceptions, including defaults.
     :returns: ``True`` when some grant covers *target* without a mask or hidden folder.
     """
     if any(target == mask or _under(target, mask) for mask in masks):
         return False
     return any(
         (target == grant or _under(target, grant))
-        and not any(part.startswith(".") for part in Path(target).relative_to(grant).parts)
+        and not any(
+            is_hidden_entry(part, allow_hidden) for part in Path(target).relative_to(grant).parts
+        )
         for grant in grants
     )
 
 
 def _pin_transcript_root(
-    root: Path, write_roots: Sequence[Path], masked_roots: Sequence[Path]
+    root: Path,
+    write_roots: Sequence[Path],
+    masked_roots: Sequence[Path],
+    allow_hidden: Collection[str],
 ) -> tuple[str, str, int, int]:
     """
     Create *root* if needed and pin it, reaching it only through authorized folders.
@@ -3884,6 +3893,7 @@ def _pin_transcript_root(
     :param root: The session's own transcript folder, absolute.
     :param write_roots: The sandbox's directory write grants, e.g. the workspace folder.
     :param masked_roots: The sandbox's explicit masks, which hide paths beneath them.
+    :param allow_hidden: The backend's resolved dotpath exceptions, including defaults.
     :returns: Its trusted path, real path, ``st_dev`` and ``st_ino``.
     :raises RuntimeError: When *root* is reached through a symlink that is not authorized,
         or a symlink or non-directory appears while it is opened.
@@ -3892,7 +3902,9 @@ def _pin_transcript_root(
     resolved = os.path.realpath(trusted)
     grants = [os.path.realpath(grant) for grant in write_roots]
     masks = [os.path.realpath(mask) for mask in masked_roots]
-    if resolved != trusted and not _symlink_target_authorized(resolved, grants, masks):
+    if resolved != trusted and not _symlink_target_authorized(
+        resolved, grants, masks, allow_hidden
+    ):
         raise RuntimeError(
             "the sandboxed transcript root must be a real directory, or be reached "
             "through a symlink to an unhidden folder inside the sandbox's write grants"
@@ -3934,6 +3946,7 @@ def set_sandboxed_transcript_root(
     *,
     write_roots: Sequence[Path] = (),
     masked_roots: Sequence[Path] = (),
+    allow_hidden: Collection[str] = (),
 ) -> None:
     """
     Record, or clear, the transcript root a sandboxed session's reads must stay under.
@@ -3945,6 +3958,7 @@ def set_sandboxed_transcript_root(
     :param write_roots: The sandbox's directory write grants; a root reached through a
         symlink is accepted only inside one of them.
     :param masked_roots: The sandbox's explicit masks, which such a symlink may not reach.
+    :param allow_hidden: The backend's resolved dotpath exceptions, including defaults.
     :raises ValueError: When *root* is not an absolute path.
     :raises RuntimeError: When *root* is reached through a symlink outside *write_roots*,
         or is not a real directory.
@@ -3961,7 +3975,9 @@ def set_sandboxed_transcript_root(
         # A record without a root reads as one that refuses every read.
         _write_json_file(record, {})
     else:
-        path, resolved, device, inode = _pin_transcript_root(root, write_roots, masked_roots)
+        path, resolved, device, inode = _pin_transcript_root(
+            root, write_roots, masked_roots, allow_hidden
+        )
         trusted = PinnedTranscriptRoot(path, resolved=resolved, device=device, inode=inode)
         _ensure_secure_dir(record.parent)
         _write_json_file(

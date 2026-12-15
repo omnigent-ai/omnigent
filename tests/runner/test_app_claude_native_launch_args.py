@@ -2497,11 +2497,22 @@ def test_sandboxed_launch_project_folder_override(
             orchestration._claude_launch_project_dir(tmp_path, env)
 
 
-async def test_sandboxed_launch_refuses_a_transcript_folder_reached_through_an_escaping_symlink(
-    bridge_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    "target_folder,hidden_exceptions",
+    [
+        pytest.param(None, None, id="escaping-refused"),
+        pytest.param(".venv", None, id="default-hidden-exception"),
+        pytest.param(".custom", [".custom"], id="configured-hidden-exception"),
+    ],
+)
+async def test_sandboxed_launch_authorizes_a_symlinked_transcript_folder(
+    bridge_dir: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    target_folder: str | None,
+    hidden_exceptions: list[str] | None,
 ) -> None:
-    # A sandboxed agent planted a link from its config's projects folder to the host's
-    # folder; the launch must refuse before creating or pinning anything there.
+    # A config alias may reach an allowed hidden folder, but not escape its write grant.
     from unittest.mock import Mock
 
     from claude_agent_sdk._internal.sessions import _sanitize_path
@@ -2514,7 +2525,11 @@ async def test_sandboxed_launch_refuses_a_transcript_folder_reached_through_an_e
 
     workspace = tmp_path / "workspace"
     (workspace / "relcfg").mkdir(parents=True)
-    host_projects = tmp_path / "host-home" / ".claude" / "projects"
+    host_projects = (
+        tmp_path / "host-home" / ".claude" / "projects"
+        if target_folder is None
+        else workspace / target_folder / "claude-config" / "projects"
+    )
     host_projects.mkdir(parents=True)
     (workspace / "relcfg" / "projects").symlink_to(host_projects, target_is_directory=True)
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
@@ -2537,11 +2552,15 @@ async def test_sandboxed_launch_refuses_a_transcript_folder_reached_through_an_e
     sandboxed = AgentSpec(
         spec_version=1,
         name="sandboxed",
-        os_env=OSEnvSpec(type="caller_process", sandbox=OSEnvSandboxSpec(type="linux_bwrap")),
+        os_env=OSEnvSpec(
+            type="caller_process",
+            sandbox=OSEnvSandboxSpec(
+                type="linux_bwrap", write_paths=["."], cwd_allow_hidden=hidden_exceptions
+            ),
+        ),
     )
 
-    # A started launch would raise the registry's "launched" error instead.
-    with pytest.raises(OmnigentError) as refused:
+    with pytest.raises(OmnigentError if target_folder is None else RuntimeError) as result:
         await _auto_create_claude_terminal_for_test(
             monkeypatch,
             session_id="conv_sandboxed_escape",
@@ -2550,14 +2569,19 @@ async def test_sandboxed_launch_refuses_a_transcript_folder_reached_through_an_e
             agent_spec=sandboxed,
         )
 
-    assert refused.value.code == ErrorCode.INVALID_INPUT
     host_project = host_projects / _sanitize_path(str(workspace.resolve()))
-    assert not host_project.exists()
     session_bridge = claude_native_bridge.bridge_dir_for_bridge_id("conv_sandboxed_escape")
-    assert (
-        claude_native_bridge.sandboxed_transcript_root(session_bridge)
-        == claude_native_bridge.REFUSE_TRANSCRIPT_READS
-    )
+    root = claude_native_bridge.sandboxed_transcript_root(session_bridge)
+    if target_folder is None:
+        assert isinstance(result.value, OmnigentError)
+        assert result.value.code == ErrorCode.INVALID_INPUT
+        assert not host_project.exists()
+        assert root == claude_native_bridge.REFUSE_TRANSCRIPT_READS
+    else:
+        assert str(result.value) == "launched"
+        registry.launch_required_terminal.assert_called_once()
+        assert isinstance(root, claude_native_bridge.PinnedTranscriptRoot)
+        assert root.resolved == str(host_project)
 
 
 @pytest.mark.parametrize("hazard", ["opaque-wrapper", "grant-over-records"])

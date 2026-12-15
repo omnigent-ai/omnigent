@@ -8994,6 +8994,9 @@ def _pin_sandboxed_claude_transcript_root(
             project_dir,
             write_roots=directory_grants,
             masked_roots=masked_roots,
+            allow_hidden=(sandbox_policy.cwd_allow_hidden or [])
+            if sandbox_policy is not None
+            else [],
         )
     except RuntimeError as refusal:
         raise OmnigentError(str(refusal), code=ErrorCode.INVALID_INPUT) from refusal
