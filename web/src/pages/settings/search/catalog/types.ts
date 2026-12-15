@@ -168,6 +168,8 @@ export interface SettingsRowOverlay {
  * Settings page already reads for its own rows, so search and the page agree.
  */
 export interface SettingsAvailability {
+  /** The desktop shell returned notification settings. */
+  notificationSettings: boolean;
   /** The desktop shell offers ⇧⌘Space for New Agent from anywhere. */
   globalShortcut: boolean;
   /** `floating_composer` is on and the shell can change the New Agent panel's shortcut. */

@@ -16,6 +16,18 @@ export function usePendingMandateProposals(
   canAccept: boolean,
   betaAvailable: boolean,
 ): number {
+  return usePendingMandateProposalsState(projectId, canAccept, betaAvailable).count;
+}
+
+/**
+ * The waiting count, and whether it's known yet: a first read still on its way, or failing for
+ * now, leaves it unknown. A lasting refusal, such as a server without the routes, counts none.
+ */
+export function usePendingMandateProposalsState(
+  projectId: string | null,
+  canAccept: boolean,
+  betaAvailable: boolean,
+): { count: number; known: boolean } {
   const enabled = projectId !== null && canAccept && betaAvailable;
   const proposals = useQuery({
     queryKey: factoryKeys.mandateProposals(projectId ?? ""),
@@ -28,8 +40,11 @@ export function usePendingMandateProposals(
     refetchInterval: (query) => (isLastingRefusal(query.state.error) ? false : REFRESH_MS),
   });
   // A lasting refusal leaves nothing to count, even proposals read before it.
-  if (!enabled || isLastingRefusal(proposals.error)) return 0;
-  return proposals.data?.items.length ?? 0;
+  if (!enabled || isLastingRefusal(proposals.error)) return { count: 0, known: true };
+  return {
+    count: proposals.data?.items.length ?? 0,
+    known: proposals.data !== undefined,
+  };
 }
 
 /** How a waiting count reads to assistive tech, after the entry point's own name. */

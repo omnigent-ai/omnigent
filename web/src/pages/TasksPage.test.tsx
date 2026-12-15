@@ -16,7 +16,7 @@ import { showToast } from "@/components/ui/toast";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import type * as AutomationListPaletteCommandsModule from "@/components/scheduled/automationListPaletteCommands";
 import { usePaletteCommandsStore } from "@/store/paletteCommands";
-import { registeredPaletteCommands } from "@/test/paletteCommands";
+import { markupWithoutReactIds as markup, registeredPaletteCommands } from "@/test/paletteCommands";
 
 // Counts renders of the list's ⌘K commands, which render nothing themselves.
 const listPaletteCommands = vi.hoisted(() => ({ renders: 0 }));
@@ -1188,8 +1188,6 @@ describe("the list's actions in ⌘K", () => {
     ...TRIGGER_INFO,
     features: { ...TRIGGER_INFO.features, quick_pick_palette: on },
   });
-  /** Markup without React's generated ids, which count every `useId` call in the tree. */
-  const markup = (element: HTMLElement) => element.innerHTML.replace(/:r[0-9a-z]+:/g, ":id:");
   const command = (label: string) =>
     registeredPaletteCommands().find((candidate) => candidate.label === label);
 

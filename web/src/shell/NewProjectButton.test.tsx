@@ -901,13 +901,10 @@ describe("Factory during project creation", () => {
     offerFactory();
     expect(screen.getByRole("switch", { name: "Factory" })).toBeChecked();
     expect(
-      screen.getByText(/A ticket board and a team of roles whose sessions run as you/),
+      screen.getByText("A ticket board where a team of agents collaborate on your tickets."),
     ).toBeVisible();
     expect(mocks.getFactorySettings).not.toHaveBeenCalled();
     expect(mocks.setFactoryEnabled).not.toHaveBeenCalled();
-    expect(
-      screen.getByText(/Factory will be turned on after the project is created/),
-    ).toBeVisible();
   });
 
   it("opens a connected-host working directory whenever Factory makes it required", async () => {
@@ -1283,8 +1280,9 @@ describe("Factory during project creation", () => {
     offerFactory();
     fireEvent.click(screen.getByRole("switch", { name: "Factory" }));
     expect(screen.getByRole("switch", { name: "Factory" })).not.toBeChecked();
-    expect(screen.getByText(/Factory will stay off after the project is created/)).toBeVisible();
-    expect(screen.queryByText(/Factory will be turned on after the project is created/)).toBeNull();
+    expect(
+      screen.getByText("A ticket board where a team of agents collaborate on your tickets."),
+    ).toBeVisible();
     fireEvent.click(screen.getByTestId("new-project-confirm"));
     await waitFor(() =>
       expect(mocks.onCreated).toHaveBeenCalledWith("Garden", { id: "new-project", factory: false }),

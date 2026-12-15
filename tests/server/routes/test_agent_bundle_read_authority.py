@@ -4,6 +4,7 @@ import asyncio
 import io
 import json
 import tarfile
+import uuid
 from pathlib import Path
 
 import httpx
@@ -14,6 +15,7 @@ from fastapi.testclient import TestClient
 
 from omnigent.db.utils import clear_engine_cache, get_or_create_engine
 from omnigent.errors import OmnigentError
+from omnigent.runner._entry import _AgentSpecCache, _resolve_agent_spec_from_server
 from omnigent.runner.tool_dispatch import _execute_agent_tool
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ, UnifiedAuthProvider
 from omnigent.server.bundles import copy_agent_bundle, redacted_agent_bundle, validate_agent_bundle
@@ -28,7 +30,11 @@ from tests.server.test_session_read_checkout_budget import _assert_one_checkout,
 
 
 def _source_bundle(
-    agent_name: str, secret: str, *, executor: dict[str, object] | None = None
+    agent_name: str,
+    secret: str,
+    *,
+    executor: dict[str, object] | None = None,
+    proxy_environment: str | None = None,
 ) -> bytes:
     if executor is None:
         executor = {
@@ -36,18 +42,46 @@ def _source_bundle(
             "model": "databricks-claude-opus-4-6",
             "config": {"harness": "cursor", "profile": secret},
         }
-    config = json.dumps(
-        {
-            "spec_version": 1,
-            "name": agent_name,
-            "description": secret,
-            "instructions": secret,
-            "executor": executor,
+    config: dict[str, object] = {
+        "spec_version": 1,
+        "name": agent_name,
+        "description": secret,
+        "instructions": secret,
+        "executor": executor,
+    }
+    files = {"private.txt": secret.encode()}
+    if proxy_environment is not None:
+        os_env = {
+            "type": "caller_process",
+            "sandbox": {
+                "type": "linux_bwrap",
+                "egress_rules": ["GET example.test/**"],
+                "credential_proxy": [
+                    {
+                        "type": "https_bearer",
+                        "target": "example.test",
+                        "source": {"env": "TEST_CREDENTIAL"},
+                    }
+                ],
+            },
         }
-    ).encode()
+        if proxy_environment == "terminal":
+            config["terminals"] = {"shell": {"command": "sh", "os_env": os_env}}
+        elif proxy_environment == "subagent":
+            config["tools"] = {"agents": ["child"]}
+            child = {
+                "spec_version": 1,
+                "name": "child",
+                "executor": {"type": "claude_sdk"},
+                "os_env": os_env,
+            }
+            files["agents/child/config.yaml"] = json.dumps(child).encode()
+        else:
+            config["os_env"] = os_env
+    files["config.yaml"] = json.dumps(config).encode()
     source = io.BytesIO()
     with tarfile.open(fileobj=source, mode="w:gz") as archive:
-        for name, content in (("config.yaml", config), ("private.txt", secret.encode())):
+        for name, content in files.items():
             member = tarfile.TarInfo(name)
             member.size = len(content)
             archive.addfile(member, io.BytesIO(content))
@@ -123,6 +157,45 @@ def test_read_only_agent_bundle_is_redacted(
             assert response.headers["x-agent-bundle-redacted"] == "false"
             assert response.content == bundle
 
+        async def check_spellings() -> None:
+            dashed = str(uuid.UUID(conversation.id))
+            spellings = (
+                conversation.id,
+                conversation.id.upper(),
+                dashed,
+                dashed.upper(),
+                f"conv_{conversation.id}",
+            )
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://testserver",
+                headers={"X-Forwarded-Email": "collaborator@example.com"},
+            ) as client:
+                for spelling in spellings:
+                    fetched = await client.get(f"/v1/sessions/{spelling}/agent/contents")
+                    assert fetched.status_code == 200
+                    assert fetched.headers["x-agent-bundle-redacted"] == (
+                        "true" if level == LEVEL_READ else "false"
+                    )
+                    cache = _AgentSpecCache(tmp_path / "spelling-cache")
+                    if level == LEVEL_READ:
+                        with pytest.raises(RuntimeError, match="redacted agent bundle"):
+                            await _resolve_agent_spec_from_server(
+                                client, cache, agent.id, spelling
+                            )
+                    else:
+                        assert fetched.content == bundle
+                        resolved = await _resolve_agent_spec_from_server(
+                            client, cache, agent.id, spelling
+                        )
+                        assert resolved is not None and resolved.spec.name == agent.name
+                other = uuid.uuid4().hex
+                for spelling in (other, other.upper(), f"conv_{other}"):
+                    fetched = await client.get(f"/v1/sessions/{spelling}/agent/contents")
+                    assert fetched.status_code == 404
+
+        asyncio.run(check_spellings())
+
         workspace = tmp_path / "runner"
 
         async def download_via_tool() -> dict[str, object]:
@@ -144,6 +217,96 @@ def test_read_only_agent_bundle_is_redacted(
         tool_result = asyncio.run(download_via_tool())
         assert Path(str(tool_result["path"])).read_bytes() == response.content
         assert tool_result["redacted"] is (level == LEVEL_READ)
+    finally:
+        clear_engine_cache()
+
+
+@pytest.mark.parametrize(
+    "flow,level,proxy_environment,expected_status",
+    [
+        ("new", LEVEL_OWNER, "root", 201),
+        ("fork", LEVEL_OWNER, "root", 201),
+        ("new", LEVEL_EDIT, "root", 403),
+        ("new", LEVEL_EDIT, "terminal", 403),
+        ("new", LEVEL_EDIT, "subagent", 403),
+        ("fork", LEVEL_EDIT, "root", 403),
+        ("fork", LEVEL_EDIT, "terminal", 403),
+        ("fork", LEVEL_EDIT, "subagent", 403),
+        ("fork_select", LEVEL_EDIT, "root", 403),
+        ("new", LEVEL_EDIT, None, 201),
+        ("fork", LEVEL_EDIT, None, 201),
+        ("fork", LEVEL_READ, "root", 201),
+    ],
+)
+def test_session_agent_credential_proxy_adoption(
+    tmp_path: Path,
+    flow: str,
+    level: int,
+    proxy_environment: str | None,
+    expected_status: int,
+) -> None:
+    uri = f"sqlite:///{tmp_path / 'credential-proxy.db'}"
+    conversations = SqlAlchemyConversationStore(uri)
+    permissions = SqlAlchemyPermissionStore(uri)
+    agents = SqlAlchemyAgentStore(uri)
+    artifacts_dir = tmp_path / "artifacts"
+    artifacts = LocalArtifactStore(str(artifacts_dir))
+    owner = "owner@example.com"
+    user = owner if level == LEVEL_OWNER else "collaborator@example.com"
+    agent = agents.create_user_agent("d" * 32, "stored-agent", "agents/stored.tar.gz", owner)
+    bundle = _source_bundle(agent.name, "fixture", proxy_environment=proxy_environment)
+    assert validate_agent_bundle(bundle).name == agent.name
+    artifacts.put(agent.bundle_location, bundle)
+    source = conversations.create_conversation(agent_id=agent.id)
+    permissions.grant(user, source.id, level)
+    if flow == "fork_select":
+        default = agents.create("e" * 32, "default-agent", "agents/default.tar.gz")
+        artifacts.put(default.bundle_location, _source_bundle(default.name, "fixture"))
+        source = conversations.create_conversation(agent_id=default.id)
+        permissions.grant(user, source.id, LEVEL_OWNER)
+    existing_files = {path for path in artifacts_dir.rglob("*") if path.is_file()}
+
+    router = APIRouter()
+    register_core_routes(
+        router,
+        conversation_store=conversations,
+        agent_store=agents,
+        artifact_store=artifacts,
+        auth_provider=UnifiedAuthProvider(source="header", local_single_user=False),
+        permission_store=permissions,
+    )
+    app = FastAPI()
+
+    @app.exception_handler(OmnigentError)
+    async def handle_error(request: Request, error: OmnigentError) -> JSONResponse:
+        return JSONResponse(status_code=error.http_status, content={"error": str(error)})
+
+    app.include_router(router, prefix="/v1")
+    path = "/v1/sessions" if flow == "new" else f"/v1/sessions/{source.id}/fork"
+    body = {"agent_id": agent.id} if flow in ("new", "fork_select") else {}
+    try:
+        with TestClient(app, headers={"X-Forwarded-Email": user}) as client:
+            response = client.post(path, json=body)
+        assert response.status_code == expected_status, response.text
+        if expected_status == 403:
+            assert "Select a different agent" in response.json()["error"]
+            assert {path for path in artifacts_dir.rglob("*") if path.is_file()} == existing_files
+            return
+
+        session = conversations.get_conversation(response.json()["id"])
+        assert session is not None and session.agent_id is not None
+        if user == owner:
+            assert session.agent_id == agent.id
+        else:
+            assert session.agent_id != agent.id
+            copied = agents.get(session.agent_id)
+            assert copied is not None and copied.created_by == user
+            copied_bundle = artifacts.get(copied.bundle_location)
+            if level == LEVEL_READ:
+                spec = validate_agent_bundle(copied_bundle)
+                assert spec.os_env is None or spec.os_env.sandbox is None
+            else:
+                assert copied_bundle == bundle
     finally:
         clear_engine_cache()
 
