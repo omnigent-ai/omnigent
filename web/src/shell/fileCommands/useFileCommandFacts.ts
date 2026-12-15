@@ -6,6 +6,7 @@
 import { QueryClient, QueryClientContext, useQuery } from "@tanstack/react-query";
 import { useContext, useMemo } from "react";
 import { useHostSshTarget } from "@/hooks/useHostSshTarget";
+import { sessionQueryOptions } from "@/hooks/useSession";
 import { isSingleUserMode } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { CODE_EDITORS, editorLink, type CodeEditor } from "@/lib/editorLinks";
@@ -127,7 +128,8 @@ const NO_QUERY_CLIENT = new QueryClient();
 function useFileShareAvailability(conversationId: string | null): CommandAvailability {
   const client = useContext(QueryClientContext);
   const { data: session } = useQuery<Session>(
-    { queryKey: ["session", client ? conversationId : null], enabled: false },
+    // useSession's options with fetching off, so a refetch that picks up these options still fetches.
+    { ...sessionQueryOptions(client ? conversationId : null), enabled: false },
     client ?? NO_QUERY_CLIENT,
   );
   const serverInfo = useServerInfo();

@@ -563,6 +563,81 @@ async def test_create_failure_rolls_back_omnigent_created_worktree(
     assert [store.get_conversation(session_id) for session_id in stored] == [None] * len(stored)
 
 
+async def test_cancelled_child_create_whose_insert_fails_removes_its_worktree(
+    register_worktree_host: RegisterHost,
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A child create cancelled while its insert runs, which then fails, removes its worktree.
+
+    The insert finishes in its thread after the cancellation, so its name clash never
+    reaches the create's own error handling. The request's undo removes the worktree
+    instead, and a second cancellation while it does so doesn't cut that short.
+    """
+    import threading
+
+    from omnigent.server.routes._sessions import orchestration
+
+    cap = register_worktree_host()
+    agent = await create_test_agent(client, name="wt-cancelled-clash-agent")
+    parent = await client.post("/v1/sessions", json={"agent_id": agent["id"]})
+    assert parent.status_code == 201, parent.text
+    parent_id = parent.json()["id"]
+    child = {"agent_id": agent["id"], "parent_session_id": parent_id, "title": "reviewer"}
+    sibling = await client.post("/v1/sessions", json=child)
+    assert sibling.status_code == 201, sibling.text
+    inserting, inserted = threading.Event(), threading.Event()
+    removing, removed = asyncio.Event(), asyncio.Event()
+    create = SqlAlchemyConversationStore.create_conversation
+    remove = orchestration._remove_session_worktree_best_effort
+
+    def held_create(self: SqlAlchemyConversationStore, *args: Any, **kwargs: Any) -> Any:
+        if kwargs.get("git_branch") == "feature/clash":
+            inserting.set()
+            assert inserted.wait(5)
+        # The sibling holds the title, so the real insert fails with a name clash.
+        return create(self, *args, **kwargs)
+
+    async def held_remove(**kwargs: Any) -> None:
+        removing.set()
+        await removed.wait()
+        await remove(**kwargs)
+
+    monkeypatch.setattr(SqlAlchemyConversationStore, "create_conversation", held_create)
+    monkeypatch.setattr(orchestration, "_remove_session_worktree_best_effort", held_remove)
+    body = {
+        **child,
+        "host_id": _HOST_ID,
+        "workspace": _SOURCE_REPO,
+        "git": {"branch_name": "feature/clash"},
+    }
+    request = asyncio.create_task(client.post("/v1/sessions", json=body))
+    try:
+        assert await asyncio.to_thread(inserting.wait, 5)
+        request.cancel()
+        inserted.set()
+        await asyncio.wait_for(removing.wait(), timeout=5)
+        request.cancel()
+        await asyncio.sleep(0.2)
+        assert not request.done()
+        removed.set()
+        with pytest.raises(asyncio.CancelledError):
+            await request
+    finally:
+        inserted.set()
+        removed.set()
+        request.cancel()
+        await asyncio.gather(request, return_exceptions=True)
+
+    assert len(cap.create) == 1, cap.create
+    assert [frame.branch for frame in cap.remove] == ["feature/clash"]
+    children = SqlAlchemyConversationStore(db_uri).list_child_conversation_ids_by_parent(
+        [parent_id]
+    )
+    assert children.get(parent_id) == [sibling.json()["id"]]
+
+
 async def test_create_rollback_survives_a_file_cleanup_failure(
     register_worktree_host: RegisterHost,
     client: httpx.AsyncClient,

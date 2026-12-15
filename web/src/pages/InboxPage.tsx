@@ -59,7 +59,9 @@ import {
   InboxIcon,
   LightbulbIcon,
   Loader2Icon,
+  PlayIcon,
   SquarePenIcon,
+  UnplugIcon,
   ChevronDownIcon,
   type LucideIcon,
 } from "lucide-react";
@@ -79,6 +81,7 @@ import { useProactiveInbox } from "@/hooks/useProactiveInbox";
 import { useProactiveAgentSettings } from "@/hooks/useProactiveAgentSettings";
 import { FilePathAwareMessageResponse } from "@/components/blocks/ChatMarkdown";
 import { ElicitationMessage } from "@/components/blocks/ElicitationMessage";
+import { approvalActionSummary } from "@/lib/approvalSubject";
 import { PageScroll } from "@/components/PageScroll";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
@@ -98,8 +101,11 @@ import {
 import {
   collectUnreadInboxItems,
   groupInboxEntries,
+  RESUME_INTERRUPTED_RUN_PROMPT,
   type CommentInboxItem,
   type InboxItem,
+  interruptedRunKey,
+  type InterruptedRunItem,
   type UnreadInboxItem,
 } from "@/lib/inbox";
 import { useMutedProjects } from "@/lib/sessionMute";
@@ -126,6 +132,7 @@ import {
   listSuggestions,
   OPEN_SUGGESTION_STATUSES,
   PROACTIVE_AGENT_DISPLAY_NAME,
+  PROACTIVE_INBOX_QUERY_ROOT,
   suggestionKindLabel,
   suggestionLinkTarget,
   suggestionPreview,
@@ -161,6 +168,17 @@ const SAME_SECOND_RECHECK_MS = 2000;
 // The server's hold message promises a resend the Inbox doesn't do.
 const HOST_OFFLINE_REPLY_MESSAGE =
   "The host for this session is offline, so the reply wasn’t sent. Try again once it reconnects.";
+const HOST_OFFLINE_RESUME_MESSAGE =
+  "The host for this session is still offline, so the run can’t resume yet. Try again once it reconnects.";
+const INTERRUPTED_RUN_PREVIEW = "The host disconnected before the agent finished.";
+const INTERRUPTED_RUN_DETAIL =
+  "The host disconnected while the agent was working, so the run stopped before it finished. Resume asks the agent to continue from where it left off.";
+const INTERRUPTED_RUN_HOST_OFFLINE_DETAIL =
+  "The host disconnected while the agent was working, so the run stopped before it finished. The host is still offline; resume once it reconnects.";
+
+/** Per-interruption Resume state; absent means idle. `retryStableId` lets a retry dedupe. */
+type ResumeStatus =
+  { state: "sending" } | { state: "failed"; message: string; retryStableId: string };
 
 const INBOX_TABS: { value: InboxFilter; label: string }[] = [
   { value: "all", label: "All" },
@@ -205,6 +223,7 @@ export type InboxEntry =
   | { kind: "comment"; key: string; at: number; item: CommentInboxItem }
   | { kind: "unread"; key: string; at: number; item: UnreadInboxItem }
   | { kind: "automation"; key: string; at: number; item: AutomationFailure }
+  | { kind: "interrupted"; key: string; at: number; item: InterruptedRunItem }
   | { kind: "suggestion"; key: string; at: number; item: Suggestion };
 
 const TILE_TONES = {
@@ -224,6 +243,7 @@ export function InboxPage() {
   const { trackClick } = useOmnigentAnalytics();
   useEffect(() => {
     void queryClient.invalidateQueries({ queryKey: ["automation-inbox"] });
+    void queryClient.invalidateQueries({ queryKey: [PROACTIVE_INBOX_QUERY_ROOT] });
   }, [queryClient]);
   const {
     inbox: conversationsQuery,
@@ -232,6 +252,7 @@ export function InboxPage() {
     serverInboxRows: allRows,
     comments: commentInbox,
     automationInbox,
+    interruptedRuns,
     identityReady,
   } = useSidebarData();
   const navigate = useNavigate();
@@ -284,6 +305,7 @@ export function InboxPage() {
   // and the draft must survive the toggle.
   const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
   const [replyStatuses, setReplyStatuses] = useState<Record<string, ReplyStatus>>({});
+  const [resumeStatuses, setResumeStatuses] = useState<Record<string, ResumeStatus>>({});
   // ⌘K's Reply asks this session's reply field for focus once its card is expanded.
   const [replyFocus, setReplyFocus] = useState<{ sessionId: string; request: number } | null>(null);
   const [submitWithModEnter] = useState(readSubmitWithModEnter);
@@ -299,9 +321,14 @@ export function InboxPage() {
   // sidebar) drops the row immediately instead of on the next list poll.
   useUnseenTick();
   useMutedProjects();
-  const unreadItems = collectUnreadInboxItems(allRows, isConversationUnseen);
+  // An interrupted run's card replaces its unread card.
+  const unreadItems = collectUnreadInboxItems(
+    allRows,
+    isConversationUnseen,
+    interruptedRuns.sessionIds,
+  );
   const showApprovals = filter === "all" || filter === "awaiting";
-  // Unread sessions, file comments, and automation results.
+  // Unread sessions, file comments, automation results, and interrupted runs.
   const showUnread = filter === "all" || filter === "unread";
   const showSuggestions = filter !== "awaiting";
 
@@ -355,6 +382,7 @@ export function InboxPage() {
   const visibleComments = showUnread ? commentInbox.items : [];
   const visibleUnread = showUnread ? unreadItems : [];
   const visibleAutomations = showUnread ? automationInbox.items : [];
+  const visibleInterrupted = showUnread ? interruptedRuns.items : [];
   const listedSuggestionIds = new Set(proactiveInbox.items.map((item) => item.id));
   // Only the Unread list drops a suggestion once it is read; elsewhere a
   // dismissal or action hides the card at once.
@@ -374,12 +402,14 @@ export function InboxPage() {
     visibleComments.length +
     visibleUnread.length +
     visibleAutomations.length +
+    visibleInterrupted.length +
     visibleSuggestions.length;
   const totalCount =
     items.length +
     commentInbox.items.length +
     unreadItems.length +
     automationInbox.items.length +
+    interruptedRuns.items.length +
     proactiveInbox.items.length;
   const summary = [
     items.length > 0 && (items.length === 1 ? "1 approval" : `${items.length} approvals`),
@@ -390,6 +420,10 @@ export function InboxPage() {
       (automationInbox.items.length === 1
         ? "1 failed automation"
         : `${automationInbox.items.length} failed automations`),
+    interruptedRuns.items.length > 0 &&
+      (interruptedRuns.items.length === 1
+        ? "1 interrupted run"
+        : `${interruptedRuns.items.length} interrupted runs`),
     // Count what is listed, like the other entries; the unread total is the
     // server's and can reach past the loaded pages.
     proactiveInbox.items.length > 0 &&
@@ -410,6 +444,10 @@ export function InboxPage() {
   const unreadSessionsToClear = visibleUnread.filter(
     ({ row }) => replyStatuses[row.id]?.state !== "sending",
   );
+  // A run whose Resume is sending stays: a failed send hands it back.
+  const interruptedToDismiss = visibleInterrupted.filter(
+    (item) => resumeStatuses[interruptedRunKey(item)]?.state !== "sending",
+  );
   // Outside the advisor tab the server's unread total covers what the tab
   // lists, so it also counts unread suggestions past the loaded pages.
   const unloadedUnreadSuggestions =
@@ -420,6 +458,7 @@ export function InboxPage() {
     visibleComments.length +
     unreadSessionsToClear.length +
     visibleAutomations.length +
+    interruptedToDismiss.length +
     unreadSuggestions.length +
     unloadedUnreadSuggestions;
   // Tabs stay switchable while a click is still marking, but Awaiting response
@@ -487,6 +526,7 @@ export function InboxPage() {
     for (const { row } of unreadSessionsToClear) markConversationRead(row.id, row.updated_at);
     markCommentsSeen(visibleComments.map(({ comment }) => comment.id));
     for (const item of visibleAutomations) automationInbox.markRead(item.runId);
+    for (const item of interruptedToDismiss) dismissInterruptedRun(item);
     if (unreadSuggestions.length > 0 || (showSuggestions && proactiveInbox.hasNextPage)) {
       setMarkingAll(true);
       void markSuggestionsRead().finally(() => setMarkingAll(false));
@@ -504,6 +544,12 @@ export function InboxPage() {
       kind: "automation" as const,
       key: `automation:${item.runId}`,
       at: item.finishedAt ?? item.scheduledAt,
+      item,
+    })),
+    ...visibleInterrupted.map((item) => ({
+      kind: "interrupted" as const,
+      key: `interrupted:${interruptedRunKey(item)}`,
+      at: item.interruptedAt,
       item,
     })),
     ...visibleApprovals.map((item) => ({
@@ -525,10 +571,14 @@ export function InboxPage() {
       item,
     })),
   ]);
-  const defaultExpandedKey = items[0] && `approval:${items[0].elicitation.elicitationId}`;
+  // The newest approval starts expanded, else the newest interrupted run, so its
+  // Resume is one click away.
+  const defaultExpandedKey = visibleApprovals[0]
+    ? `approval:${visibleApprovals[0].elicitation.elicitationId}`
+    : visibleInterrupted[0] && `interrupted:${interruptedRunKey(visibleInterrupted[0])}`;
 
   const snapshotVersionKey = snapshotQueries.map((q) => q.dataUpdatedAt ?? 0).join(",");
-  const { verdictFor, makeSubmit } = useApprovalVerdicts(items, snapshotVersionKey);
+  const { verdictFor, failureFor, makeSubmit } = useApprovalVerdicts(items, snapshotVersionKey);
 
   // "Settled" gating for the empty state: while the session list is
   // still paging or ANY snapshot is in flight, an empty `items` only
@@ -562,6 +612,65 @@ export function InboxPage() {
     setReplyDrafts(({ [sessionId]: _draft, ...rest }) => rest);
     setReplyStatuses(({ [sessionId]: _status, ...rest }) => rest);
     markConversationRead(sessionId, entry.item.row.updated_at);
+  };
+  /** Hide this interruption; a later one shows again. The session counts as read. */
+  const dismissInterruptedRun = (item: InterruptedRunItem) => {
+    setResumeStatuses(({ [interruptedRunKey(item)]: _status, ...rest }) => rest);
+    interruptedRuns.dismiss(item);
+    markConversationRead(item.row.id, item.row.updated_at);
+  };
+  const resumeInterruptedRun = (item: InterruptedRunItem) => {
+    const sessionId = item.row.id;
+    const statusKey = interruptedRunKey(item);
+    const previous = resumeStatuses[statusKey];
+    if (previous?.state === "sending") return;
+    // An untouched retry reuses the failed id, so a send that did land runs once.
+    const stableId =
+      previous?.state === "failed" ? previous.retryStableId : randomUUID().replace(/-/g, "");
+    const title = conversationDisplayLabel(item.row);
+    setResumeStatuses((prev) => ({ ...prev, [statusKey]: { state: "sending" } }));
+    void postEvent(
+      sessionId,
+      {
+        type: "message",
+        data: {
+          role: "user",
+          content: [{ type: "input_text", text: RESUME_INTERRUPTED_RUN_PROMPT }],
+          stable_id: stableId,
+        },
+      },
+      // An offline host would otherwise record a failed turn while the POST answers `queued`.
+      { holdWhenHostOffline: true },
+    ).then(
+      (result) => {
+        if (result.denied) {
+          setResumeStatuses((prev) => ({
+            ...prev,
+            [statusKey]: {
+              state: "failed",
+              message: "A policy blocked this message.",
+              retryStableId: stableId,
+            },
+          }));
+          return;
+        }
+        dismissInterruptedRun(item);
+        // Resuming is reading: undo only an explicit "Mark as unread".
+        clearUnreadOverride(sessionId);
+        void queryClient.invalidateQueries({ queryKey: ["conversations"] });
+        showToast(`Resumed ${title}`);
+      },
+      (error: unknown) => {
+        const message =
+          error instanceof ApiError && error.code === HOST_OFFLINE_CODE
+            ? HOST_OFFLINE_RESUME_MESSAGE
+            : describeSendFailure(error).message;
+        setResumeStatuses((prev) => ({
+          ...prev,
+          [statusKey]: { state: "failed", message, retryStableId: stableId },
+        }));
+      },
+    );
   };
   const replyTo = (entry: Extract<InboxEntry, { kind: "unread" }>) => {
     setExpandedOverrides((prev) => ({ ...prev, [entry.key]: true }));
@@ -730,6 +839,82 @@ export function InboxPage() {
     }
     const title = conversationDisplayLabel(entry.item.row);
 
+    if (entry.kind === "interrupted") {
+      const { item } = entry;
+      const sessionId = item.row.id;
+      const resumeStatus = resumeStatuses[interruptedRunKey(item)];
+      const resuming = resumeStatus?.state === "sending";
+      // The server refuses user messages below edit access.
+      const canResume = isEditorLevel(item.row.permission_level);
+      return (
+        <InboxCard
+          key={entry.key}
+          testId="inbox-interrupted"
+          tile={<KindTile icon={UnplugIcon} tone="red" />}
+          kindLabel="Run interrupted"
+          title={title}
+          preview={INTERRUPTED_RUN_PREVIEW}
+          at={entry.at}
+          unread
+          expanded={expanded}
+          onToggle={onToggle}
+        >
+          <div>
+            <SessionLine title={title} />
+            <p className="mt-2 text-ui text-muted-foreground">
+              {item.row.host_online === false
+                ? INTERRUPTED_RUN_HOST_OFFLINE_DETAIL
+                : INTERRUPTED_RUN_DETAIL}
+            </p>
+          </div>
+          {resumeStatus?.state === "failed" && (
+            <p role="alert" className="text-sm text-status-red">
+              {resumeStatus.message}
+            </p>
+          )}
+          <InboxActions>
+            <Button
+              variant="outline"
+              size="xs"
+              className={OUTLINE_ACTION}
+              disabled={resuming}
+              onClick={() => dismissInterruptedRun(item)}
+              componentId="inbox.interrupted.dismiss"
+            >
+              <CheckIcon className="size-3.5" /> Dismiss
+            </Button>
+            <Button
+              asChild
+              variant={canResume ? "outline" : "default"}
+              size="xs"
+              className={canResume ? OUTLINE_ACTION : PRIMARY_ACTION}
+            >
+              <Link to={`/c/${sessionId}`} componentId="inbox.interrupted.open_session">
+                Open session
+                <ArrowRightIcon className="size-3.5" />
+              </Link>
+            </Button>
+            {canResume && (
+              <Button
+                size="xs"
+                className={PRIMARY_ACTION}
+                disabled={resuming}
+                onClick={() => resumeInterruptedRun(item)}
+                componentId="inbox.interrupted.resume"
+              >
+                {resuming ? (
+                  <Loader2Icon className="size-3.5 animate-spin" />
+                ) : (
+                  <PlayIcon className="size-3.5" />
+                )}
+                Resume
+              </Button>
+            )}
+          </InboxActions>
+        </InboxCard>
+      );
+    }
+
     if (entry.kind === "approval") {
       const { item } = entry;
       const verdict = verdictFor(item);
@@ -745,9 +930,10 @@ export function InboxPage() {
           kindLabel={item.elicitation.askUserQuestion ? "Question" : "Approval needed"}
           title={title}
           preview={
-            item.elicitation.message ? (
+            approvalActionSummary(item.elicitation) ??
+            (item.elicitation.message ? (
               <ElicitationMessage message={item.elicitation.message} />
-            ) : undefined
+            ) : undefined)
           }
           at={entry.at}
           unread={false}
@@ -758,6 +944,7 @@ export function InboxPage() {
           <PendingApprovalCard
             item={item}
             verdict={verdict}
+            sendFailure={failureFor(item)}
             onSubmit={makeSubmit(item)}
             className="border-0 bg-transparent p-0"
           />
@@ -1079,7 +1266,9 @@ export function InboxPage() {
               <TabsTrigger
                 key={value}
                 value={value}
-                className="h-7 mobile-touch-target mobile-app:h-auto flex-none mobile-app:whitespace-normal px-3"
+                // The list is not rendered as tab panels, so no panel id exists to point at.
+                aria-controls={undefined}
+                className="h-7 mobile-touch-target mobile-app:h-auto flex-none mobile-app:whitespace-normal px-3 text-foreground/70"
               >
                 {label}
               </TabsTrigger>
@@ -1236,11 +1425,13 @@ export function InboxPage() {
           taskDetailsEnabled={taskDetailsEnabled}
           replySending={(sessionId) => replyStatuses[sessionId]?.state === "sending"}
           canReply={canReplyTo}
+          resumeSending={(item) => resumeStatuses[interruptedRunKey(item)]?.state === "sending"}
           handlers={{
             chooseFilter,
             navigate,
             markUnreadRead,
             markAutomationRead: automationInbox.markRead,
+            dismissInterruptedRun,
             replyTo,
           }}
         />
@@ -1293,7 +1484,6 @@ function InboxCard({
       <button
         type="button"
         aria-expanded={expanded}
-        aria-label={`${kindLabel}: ${title}`}
         onClick={onToggle}
         className="flex w-full cursor-pointer items-center gap-3.5 p-2 text-left"
       >
@@ -1301,15 +1491,18 @@ function InboxCard({
         <span
           className={cn(
             // The tile already signals the kind, so narrow screens drop the
-            // label column to keep room for the title.
-            "hidden w-[140px] shrink-0 truncate text-ui sm:block",
+            // label column to keep room for the title; it stays in the name.
+            "w-[140px] shrink-0 truncate text-ui max-sm:sr-only sm:block",
             expanded ? "text-foreground" : "text-muted-foreground",
           )}
         >
           {kindLabel}
         </span>
         {expanded ? (
-          <span className="flex-1" />
+          // The expanded row drops its inline title; the name still needs it to identify the row.
+          <span className="flex-1">
+            <span className="sr-only">{title}</span>
+          </span>
         ) : (
           <span className="min-w-0 flex-1 truncate text-ui">
             <span className="font-medium">{title}</span>

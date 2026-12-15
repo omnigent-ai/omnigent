@@ -63,7 +63,7 @@ export function PullRequestListDisplayMenu({
         <button
           type="button"
           className={`pr-list-display-trigger${modified ? " modified" : ""}`}
-          aria-label="Display Options"
+          aria-label="Display options"
         >
           <SlidersHorizontalIcon aria-hidden />
           <span>Display</span>
@@ -140,7 +140,7 @@ export function PullRequestListDisplayMenu({
         )}
         {modified && (
           <button type="button" className="pr-list-reset" onClick={onReset}>
-            Reset to Default
+            Reset to default
           </button>
         )}
       </PopoverContent>

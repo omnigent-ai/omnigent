@@ -13,6 +13,7 @@ import { Link } from "@/lib/routing";
 import { cn } from "@/lib/utils";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
+import { ComposerFloatingTray } from "./ComposerFloatingTray";
 import { MobileMenuGlassSurface } from "./MobileMenuGlassSurface";
 
 /**
@@ -817,16 +818,14 @@ export function SlashCommandMenu({
   // detail card — each row is self-describing.
   return (
     <TooltipProvider>
-      <div
+      <ComposerFloatingTray
         data-testid="slash-command-menu"
-        className={cn(
-          "menu-surface mobile-menu-glass absolute right-0 left-0 z-30 w-full rounded-[16px] border border-border bg-popover p-2 shadow-menu",
+        className={
           placement === "above"
             ? "bottom-full mb-2 overflow-hidden"
-            : "top-11 flex max-h-[calc(100%-2.75rem)] flex-col overflow-hidden",
-        )}
+            : "top-11 flex max-h-[calc(100%-2.75rem)] flex-col overflow-hidden"
+        }
       >
-        <MobileMenuGlassSurface />
         {/* The list is the only scroller, also when the menu is capped below the prompt. */}
         <div ref={listRef} className="max-h-[22rem] min-h-0 overflow-y-auto">
           {builtinRows.length > 0 && sectionHeader("Commands")}
@@ -891,7 +890,7 @@ export function SlashCommandMenu({
             />
           ))}
         </div>
-      </div>
+      </ComposerFloatingTray>
     </TooltipProvider>
   );
 }

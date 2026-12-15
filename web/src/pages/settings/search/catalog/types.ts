@@ -176,6 +176,8 @@ export interface SettingsAvailability {
   widenWindowForRightSidebar: boolean;
   /** The shell has an in-app browser for chat links. */
   inAppBrowser: boolean;
+  /** The server offers the Chrome browser tab (`chrome_browser`). */
+  chromeBrowser: boolean;
   /** An ordinary desktop browser, which can hand a conversation to the desktop app. */
   desktopAppHandoff: boolean;
   /** Settings shows the Admin view switch: to an admin-eligible viewer, where the server offers it. */
@@ -196,6 +198,8 @@ export interface SettingsAvailability {
   floatingPanes: boolean;
   /** The server offers the proactive agent. */
   proactiveAgent: boolean;
+  /** Pull Requests v2 shows here: the tabs sidebar with `pull_requests_v2` on. */
+  pullRequestsV2: boolean;
 }
 
 export interface SettingsEntry {
@@ -253,6 +257,11 @@ export interface SettingsEntry {
   revealedBy?: string | SettingsRevealedByChoice;
   /** The harness details page the row lives on: /settings/harnesses/<harness>. */
   harness?: string;
+  /**
+   * The page of its section the row lives on, by that page's title, where the section has more
+   * than one; a search result says it, so rows alike on different pages tell apart.
+   */
+  page?: string;
   /** For a keyboard shortcut row, the registry binding it lists. */
   shortcutId?: ShortcutId;
   /** Whether the row shows on this build, server and account; a row without it always shows. */

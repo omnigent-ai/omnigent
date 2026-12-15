@@ -36,7 +36,8 @@ _PROXY_ENV: Final = {
 
 @pytest.mark.parametrize("server_url", [None, _REMOTE_SERVER_URL])
 @pytest.mark.parametrize(
-    "path_env", ["OMNIGENT_CLAUDE_PATH", "OMNIGENT_CODEX_PATH", "OMNIGENT_PI_PATH"]
+    "path_env",
+    ["OMNIGENT_CLAUDE_PATH", "OMNIGENT_CODEX_PATH", "OMNIGENT_GENIE_PATH", "OMNIGENT_PI_PATH"],
 )
 @pytest.mark.parametrize("executable_path", [None, "/selected install/bin/harness"])
 def test_executable_selection_survives_daemon_and_runner_boundaries(
@@ -530,6 +531,25 @@ def test_runner_env_preserves_idle_timeout_knobs() -> None:
     # Then
     assert env.get("OMNIGENT_LOG_LEVEL") == "INFO"
     assert {name: env.get(name) for name in _IDLE_TIMEOUT_KNOBS} == _IDLE_TIMEOUT_KNOBS
+
+
+def test_runner_env_preserves_policy_unavailable_action() -> None:
+    """The policy-server outage fallback set on the host reaches the runner."""
+    # Given
+    base_env = {"PATH": "/usr/bin", "OMNIGENT_POLICY_UNAVAILABLE_ACTION": "deny"}
+
+    # When
+    env = _build_runner_env(
+        base_env,
+        server_url=_REMOTE_SERVER_URL,
+        runner_id="runner_policy",
+        binding_token="binding-policy",
+        workspace="/tmp/workspace",
+        parent_pid=12345,
+    )
+
+    # Then
+    assert env.get("OMNIGENT_POLICY_UNAVAILABLE_ACTION") == "deny"
 
 
 _TELEMETRY_OPTOUTS = [

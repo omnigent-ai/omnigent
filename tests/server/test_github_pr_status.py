@@ -10,6 +10,7 @@ from typing import Any
 import httpx
 import pytest
 
+from omnigent.db.db_models import workspace_scope
 from omnigent.server import github_pr_status
 
 pytestmark = pytest.mark.asyncio
@@ -123,23 +124,30 @@ async def test_unreadable_ci_is_reported_as_unsupported() -> None:
     assert status["checks"]["partial"] is True
 
 
-async def test_unreachable_github_gives_no_status_and_is_cached() -> None:
-    calls, fetch = _reader({})
+async def test_inaccessible_github_is_cached_until_each_scopes_ttl() -> None:
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(handler)
     clock = [100.0]
-    assert await _one(fetch=fetch, now=lambda: clock[0]) is None
-    assert await _one(fetch=fetch, now=lambda: clock[0]) is None
-    assert calls == [PR_PATH]
+    unavailable = {"url": URL, "availability": "unavailable", "reason": "inaccessible"}
+    assert await _one(transport=transport, now=lambda: clock[0]) == unavailable
+    assert await _one(transport=transport, now=lambda: clock[0]) == unavailable
+    assert calls == [f"/{PR_PATH}"]
     # An account's reads go stale sooner than the shared ones made without credentials.
     clock[0] += github_pr_status.CACHE_TTL_S + 1
-    await _one(fetch=fetch, now=lambda: clock[0])
-    assert calls == [PR_PATH]
-    await _one(scope="user:alice", fetch=fetch, now=lambda: clock[0])
+    await _one(transport=transport, now=lambda: clock[0])
+    assert calls == [f"/{PR_PATH}"]
+    await _one(scope="user:alice", transport=transport, now=lambda: clock[0])
     clock[0] += github_pr_status.CACHE_TTL_S + 1
-    await _one(scope="user:alice", fetch=fetch, now=lambda: clock[0])
-    assert calls == [PR_PATH, PR_PATH, PR_PATH]
+    await _one(scope="user:alice", transport=transport, now=lambda: clock[0])
+    assert calls == [f"/{PR_PATH}"] * 3
     clock[0] += github_pr_status.PUBLIC_CACHE_TTL_S
-    await _one(fetch=fetch, now=lambda: clock[0])
-    assert calls == [PR_PATH, PR_PATH, PR_PATH, PR_PATH]
+    await _one(transport=transport, now=lambda: clock[0])
+    assert calls == [f"/{PR_PATH}"] * 4
 
 
 async def test_only_github_pr_urls_are_read() -> None:
@@ -178,10 +186,14 @@ async def test_reads_past_the_deadline_stop_uncached_and_the_finished_ones_show(
     statuses = await github_pr_status.pull_request_statuses(
         [URL, slow_url], scope=PUBLIC, fetch=fetch, deadline_s=0.01
     )
-    # It has no status at all, as when GitHub can't be read, not a state without CI.
-    assert [status["url"] for status in statuses] == [URL]
+    assert [status["url"] for status in statuses] == [URL, slow_url]
+    assert statuses[1] == {
+        "url": slow_url,
+        "availability": "unavailable",
+        "reason": "timeout",
+    }
     assert stopped.is_set()
-    # Unlike a failed read, a stopped one isn't cached: the next view reads it again.
+    # A stopped read isn't cached: the next view reads it again.
     hang = False
     statuses = await github_pr_status.pull_request_statuses(
         [URL, slow_url], scope=PUBLIC, fetch=fetch
@@ -221,7 +233,9 @@ async def test_a_cached_status_shows_while_slow_reads_hold_every_slot() -> None:
     statuses = await github_pr_status.pull_request_statuses(
         [*slow_urls, URL], scope=PUBLIC, fetch=slow, deadline_s=0.01
     )
-    assert [status["url"] for status in statuses] == [URL]
+    assert [status["url"] for status in statuses] == [*slow_urls, URL]
+    assert all(status["reason"] == "timeout" for status in statuses[:-1])
+    assert statuses[-1]["state"] == "CLOSED"
 
 
 async def test_an_unexpected_read_error_stops_the_other_reads() -> None:
@@ -247,9 +261,118 @@ async def test_each_account_reads_and_caches_its_own_statuses() -> None:
     assert (await _one(scope="user:alice", fetch=alice) or {})["state"] == "CLOSED"
     public_calls, public = _reader({})
     # Neither a public read nor another account's sees what Alice's credentials read.
-    assert await _one(fetch=public) is None
-    assert await _one(scope="user:bob", fetch=public) is None
+    assert (await _one(fetch=public) or {})["availability"] == "unavailable"
+    assert (await _one(scope="user:bob", fetch=public) or {})["availability"] == "unavailable"
     assert public_calls == [PR_PATH, PR_PATH] and alice_calls == [PR_PATH]
+
+
+@pytest.mark.parametrize(
+    ("batch_count", "duplicate_count"), [(1, 3), (3, 1)], ids=["same-batch", "separate-batches"]
+)
+@pytest.mark.parametrize("expired", [False, True], ids=["cold", "expired"])
+async def test_concurrent_status_polls_share_one_github_read_set(
+    batch_count: int, duplicate_count: int, expired: bool
+) -> None:
+    calls, reader = _reader(
+        {
+            PR_PATH: _pr(),
+            RUNS_PATH: {"total_count": 0, "check_runs": []},
+            STATUS_PATH: {"statuses": []},
+        }
+    )
+    if expired:
+        await _one(fetch=reader, now=lambda: 0.0)
+        calls.clear()
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def fetch(path: str) -> Any:
+        if path == PR_PATH:
+            started.set()
+            await release.wait()
+        return await reader(path)
+
+    batches = [
+        asyncio.create_task(
+            github_pr_status.pull_request_statuses(
+                [URL] * duplicate_count,
+                scope=PUBLIC,
+                fetch=fetch,
+                now=lambda: github_pr_status.PUBLIC_CACHE_TTL_S + 1,
+            )
+        )
+        for _ in range(batch_count)
+    ]
+    await started.wait()
+    release.set()
+    statuses = await asyncio.gather(*batches)
+    expected = {
+        "url": URL,
+        "state": "OPEN",
+        "is_draft": False,
+        "merge_state_status": None,
+        "checks_supported": True,
+        "checks": {"failing": 0, "pending": 0, "total": 0, "partial": False},
+    }
+    assert statuses == [[expected] * duplicate_count] * batch_count
+    assert calls == [PR_PATH, RUNS_PATH, STATUS_PATH]
+
+
+@pytest.mark.parametrize(
+    ("other_workspace", "other_scope"),
+    [(2, "user:alice"), (1, "user:bob"), (1, PUBLIC)],
+    ids=["workspace", "account", "public"],
+)
+async def test_concurrent_status_polls_keep_viewer_scopes_independent(
+    other_workspace: int, other_scope: str
+) -> None:
+    both_started = asyncio.Barrier(2)
+
+    async def read(workspace_id: int, scope: str, merged: bool) -> dict[str, Any] | None:
+        async def fetch(path: str) -> Any:
+            assert path == PR_PATH
+            await both_started.wait()
+            return _pr(state="closed", merged_at="2026-01-01T00:00:00Z" if merged else None)
+
+        with workspace_scope(workspace_id):
+            return await _one(scope=scope, fetch=fetch, deadline_s=1.0)
+
+    try:
+        first, second = await asyncio.gather(
+            read(1, "user:alice", True), read(other_workspace, other_scope, False)
+        )
+        assert (first or {})["state"] == "MERGED"
+        assert (second or {})["state"] == "CLOSED"
+    finally:
+        for workspace_id in (1, 2):
+            with workspace_scope(workspace_id):
+                github_pr_status.clear_cache()
+
+
+@pytest.mark.parametrize("leader_expires", [True, False], ids=["leader", "follower"])
+async def test_a_status_poll_deadline_does_not_strand_other_readers(leader_expires: bool) -> None:
+    started = asyncio.Event()
+    release = asyncio.Event()
+    calls, reader = _reader({PR_PATH: _pr(state="closed")})
+
+    async def slow(path: str) -> Any:
+        started.set()
+        await release.wait()
+        return await reader(path)
+
+    leader = asyncio.create_task(_one(fetch=slow, deadline_s=0.01 if leader_expires else 1.0))
+    await started.wait()
+    follower = asyncio.create_task(_one(fetch=reader, deadline_s=1.0 if leader_expires else 0.01))
+    try:
+        expired = await (leader if leader_expires else follower)
+        assert expired == {"url": URL, "availability": "unavailable", "reason": "timeout"}
+        release.set()
+        completed = await (follower if leader_expires else leader)
+        assert (completed or {})["state"] == "CLOSED"
+        assert calls == [PR_PATH]
+    finally:
+        release.set()
+        await asyncio.gather(leader, follower, return_exceptions=True)
 
 
 async def test_unknown_conclusions_fail_and_draft_conflicts_show() -> None:
@@ -301,11 +424,15 @@ async def test_reads_go_as_the_viewer_then_publicly_only_when_the_token_cant_see
     assert forbidden is not None and seen[-1] == (f"/{PR_PATH}", None)
     # A GitHub error isn't retried without credentials, which would spend the shared allowance.
     seen.clear()
-    assert await _one(scope="user:b", token="broken", transport=_github(handler)) is None
+    assert (await _one(scope="user:b", token="broken", transport=_github(handler)) or {})[
+        "availability"
+    ] == "unavailable"
     assert seen == [(f"/{PR_PATH}", "Bearer broken")]
     # Nor is the account's own rate limit.
     seen.clear()
-    assert await _one(scope="user:d", token="limited", transport=_github(handler)) is None
+    assert (await _one(scope="user:d", token="limited", transport=_github(handler)) or {})[
+        "availability"
+    ] == "unavailable"
     assert seen == [(f"/{PR_PATH}", "Bearer limited")]
 
 
@@ -322,10 +449,12 @@ async def test_a_spent_public_allowance_pauses_public_reads_until_it_resets() ->
         urls, scope=PUBLIC, transport=_github(handler)
     )
     # Reads queued behind the refused ones don't go out, and later views send none.
-    assert statuses == [] and len(seen) <= github_pr_status._CONCURRENT_READS
+    assert [status["url"] for status in statuses] == urls
+    assert all(status["reason"] == "rate_limited" for status in statuses)
+    assert len(seen) <= github_pr_status._CONCURRENT_READS
     sent = len(seen)
     other = "https://github.com/example/other/pull/1"
-    assert await _one(other, transport=_github(handler)) is None
+    assert (await _one(other, transport=_github(handler)) or {})["reason"] == "rate_limited"
     assert len(seen) == sent
 
 
@@ -336,10 +465,10 @@ async def test_a_secondary_rate_limit_pauses_public_reads_for_its_retry_after() 
         seen.append(request.url.path)
         return httpx.Response(403, headers={"retry-after": "60"})
 
-    assert await _one(transport=_github(handler)) is None
+    assert (await _one(transport=_github(handler)) or {})["availability"] == "unavailable"
     assert (
-        await _one("https://github.com/example/other/pull/1", transport=_github(handler)) is None
-    )
+        await _one("https://github.com/example/other/pull/1", transport=_github(handler)) or {}
+    )["availability"] == "unavailable"
     assert seen == [f"/{PR_PATH}"]
 
 

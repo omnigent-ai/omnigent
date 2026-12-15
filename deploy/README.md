@@ -515,6 +515,8 @@ sandbox:
     env: [OPENAI_API_KEY, GIT_TOKEN]
 ```
 
+Daytona can also reference Daytona Secrets created in your Daytona organization: `sandbox.daytona.secrets` maps a sandbox env var name to a secret name, the sandbox sees only a placeholder, and Daytona substitutes the real value into HTTPS request headers sent to the secret's allowed hosts. See [`daytona/README.md`](daytona/README.md#server-managed-sandboxes).
+
 Using a **Claude subscription** instead of an API key? Run
 `claude setup-token` on your own machine and store the resulting long-lived
 token as `CLAUDE_CODE_OAUTH_TOKEN` in the secret. A **ChatGPT

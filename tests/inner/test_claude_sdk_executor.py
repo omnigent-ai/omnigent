@@ -175,11 +175,18 @@ class TestPromptExtraction(unittest.TestCase):
         self.assertNotIn("First question", prompt)
 
     def test_resumed_session_compact_is_a_separate_prompt(self):
+        from omnigent.server.message_sender import runner_message_content
+
         executor = self._make_executor()
         for compact_content in (
             "/compact",
             [{"type": "text", "text": "/compact"}],
             [{"type": "input_text", "text": "/compact"}],
+            # What a Factory session sends live and replays: the sender line must not
+            # turn the command into an ordinary prompt.
+            runner_message_content(
+                [{"type": "input_text", "text": "/compact"}], "bob@example.com", "claude-sdk"
+            ),
         ):
             with self.subTest(content=compact_content):
                 # The runner dispatches pending input before the compact control.
@@ -523,6 +530,393 @@ class TestPromptExtraction(unittest.TestCase):
         self.assertIn("[Earlier messages omitted to fit the model's context window: 1.]", prompt)
         self.assertNotIn("Read this report.", prompt)
         self.assertIn("assistant: Read.", prompt)
+
+
+# ---------------------------------------------------------------------------
+# Tests: Workspace delivery of large text uploads
+# ---------------------------------------------------------------------------
+
+# With this declared window a message's text uploads may inline 3,000 bytes.
+_SMALL_WINDOW = 4_000
+_SMALL_WINDOW_BUDGET = 3_000
+
+
+def _file_tool(name: str) -> dict:
+    return {"name": name, "description": name, "parameters": {"type": "object"}}
+
+
+_READ_TOOLS = [_file_tool("sys_os_read")]
+
+
+def _csv_bytes(size: int) -> bytes:
+    """16-byte CSV rows cut to exactly *size* bytes."""
+    rows = b"".join(b"row-%05d,value\n" % index for index in range(size // 16 + 1))
+    return rows[:size]
+
+
+def _text_upload(raw: bytes, filename: str = "export.csv") -> dict:
+    payload = base64.b64encode(raw).decode("ascii")
+    return {
+        "type": "input_file",
+        "file_data": f"data:text/plain;base64,{payload}",
+        "filename": filename,
+    }
+
+
+def _workspace_executor(workspace: Path | None, sandbox=None):
+    """An executor whose file tools run in *sandbox*, unsandboxed by default."""
+    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
+    from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
+
+    cwd = str(workspace) if workspace is not None else None
+    os_env = OSEnvSpec(type="caller_process", cwd=cwd, sandbox=OSEnvSandboxSpec(type="none"))
+    with patch("omnigent.inner.claude_sdk_executor._find_system_claude", return_value=None):
+        executor = ClaudeSDKExecutor(cwd=cwd, context_window=_SMALL_WINDOW, os_env=os_env)
+    if sandbox is not None:
+        # Delivery reads the policy only; this skips host-specific CLI confinement.
+        executor._os_env_spec = OSEnvSpec(type="caller_process", cwd=cwd, sandbox=sandbox)
+    return executor
+
+
+def _scripted_sdk(sent: list[dict]):
+    """An SDK stand-in recording every content block a turn sends."""
+
+    class _FakeSDK(_sdk_types(), _SDKTools):
+        class ClaudeSDKClient(_SDKClient):
+            async def query(self, prompt, session_id="default"):
+                if isinstance(prompt, str):
+                    sent.append({"type": "text", "text": prompt})
+                    return
+                async for message in prompt:
+                    sent.extend(message["message"]["content"])
+
+            async def receive_response(self):
+                result = _FakeSDK.ResultMessage()
+                result.session_id, result.result = "claude-session", "done"
+                yield result
+
+    return _FakeSDK
+
+
+async def _sent_prompt_blocks(executor, messages: list[dict], tools=_READ_TOOLS) -> list[dict]:
+    """Run one turn through a scripted SDK and return the content blocks it sent."""
+    sent: list[dict] = []
+    with patch("omnigent.inner.claude_sdk_executor._ensure_sdk", return_value=_scripted_sdk(sent)):
+        [event async for event in executor.run_turn(messages, tools, "")]
+    return sent
+
+
+def _prompt_text(blocks: list[dict]) -> str:
+    return "\n".join(block["text"] for block in blocks if block.get("type") == "text")
+
+
+def _user_turn(*content: dict, session_id: str = "conv_upload") -> dict:
+    return {"role": "user", "content": list(content), "session_id": session_id}
+
+
+async def test_large_text_upload_reaches_the_model_as_a_workspace_file(tmp_path: Path) -> None:
+    """The prompt carries a reference line, and sys_os_read pages through the file."""
+    from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
+    from omnigent.runner.tool_dispatch import _execute_os_env_tool
+    from omnigent.spec.types import AgentSpec
+
+    raw = _csv_bytes(_SMALL_WINDOW_BUDGET + 1)
+    messages = [_user_turn(_text_upload(raw), {"type": "input_text", "text": "Summarize it."})]
+
+    sent = await _sent_prompt_blocks(_workspace_executor(tmp_path), messages)
+
+    stored = tmp_path / ".omnigent" / "uploads" / "export.csv"
+    assert stored.read_bytes() == raw
+    assert [block["type"] for block in sent] == ["text", "text"]
+    text = _prompt_text(sent)
+    assert f"[Attached: {stored}]" in text
+    assert f"export.csv (text/plain, {len(raw):,} bytes, 188 lines)" in text
+    assert "using offset and limit" in text
+    assert "row-00001" not in text
+    assert "Summarize it." in text
+    # The unsandboxed environment still confines file tools to the workspace.
+    os_env = OSEnvSpec(type="caller_process", sandbox=OSEnvSandboxSpec(type="none"))
+    read = json.loads(
+        await _execute_os_env_tool(
+            "sys_os_read",
+            {"path": str(stored), "offset": 2, "limit": 1},
+            agent_spec=AgentSpec(spec_version=1, os_env=os_env),
+            conversation_id="conv_upload",
+            runner_workspace=tmp_path,
+        )
+    )
+    assert read["content"] == "row-00001,value\n"
+
+
+async def test_history_reload_replays_the_reference_line(tmp_path: Path) -> None:
+    """A restarted client replays the same workspace path, never the upload's bytes."""
+    raw = _csv_bytes(_SMALL_WINDOW_BUDGET * 2)
+    first_turn = _user_turn(_text_upload(raw), {"type": "input_text", "text": "Load this."})
+    first = _prompt_text(await _sent_prompt_blocks(_workspace_executor(tmp_path), [first_turn]))
+    history = [
+        first_turn,
+        {"role": "assistant", "content": "Loaded."},
+        _user_turn({"type": "input_text", "text": "Count the rows."}),
+    ]
+
+    replay = _prompt_text(await _sent_prompt_blocks(_workspace_executor(tmp_path), history))
+
+    reference = f"[Attached: {tmp_path / '.omnigent' / 'uploads' / 'export.csv'}]"
+    assert reference in first
+    assert reference in replay
+    assert "Conversation so far:" in replay
+    assert "row-00001" not in replay
+    assert sorted(path.name for path in (tmp_path / ".omnigent" / "uploads").iterdir()) == [
+        ".gitignore",
+        "export.csv",
+    ]
+
+
+async def test_resumed_client_delivers_only_the_new_upload(tmp_path: Path) -> None:
+    """A live client is sent only the latest upload, so history is not rewritten."""
+    executor = _workspace_executor(tmp_path)
+    first_turn = _user_turn(_text_upload(_csv_bytes(_SMALL_WINDOW_BUDGET + 1), "first.csv"))
+    history = [
+        first_turn,
+        {"role": "assistant", "content": "Read."},
+        _user_turn(_text_upload(_csv_bytes(_SMALL_WINDOW_BUDGET + 1), "second.csv")),
+    ]
+    sent: list[dict] = []
+    with patch("omnigent.inner.claude_sdk_executor._ensure_sdk", return_value=_scripted_sdk(sent)):
+        [event async for event in executor.run_turn([first_turn], _READ_TOOLS, "")]
+        (tmp_path / ".omnigent" / "uploads" / "first.csv").unlink()
+        sent.clear()
+        [event async for event in executor.run_turn(history, _READ_TOOLS, "")]
+
+    assert "second.csv" in _prompt_text(sent)
+    assert "first.csv" not in _prompt_text(sent)
+    assert sorted(path.name for path in (tmp_path / ".omnigent" / "uploads").iterdir()) == [
+        ".gitignore",
+        "second.csv",
+    ]
+
+
+async def test_resumed_client_delivers_an_upload_sent_after_tool_history(tmp_path: Path) -> None:
+    """Tool items left by a failed turn don't hide earlier new input from delivery."""
+    executor = _workspace_executor(tmp_path)
+    history = [
+        _user_turn({"type": "input_text", "text": "Start."}),
+        {"role": "assistant", "content": "Started."},
+        _user_turn(_text_upload(_csv_bytes(_SMALL_WINDOW_BUDGET + 1))),
+        {"role": "tool_call", "content": {"tool": "sys_os_shell", "args": {}}},
+        {"role": "tool_result", "content": "failed"},
+        _user_turn({"type": "input_text", "text": "Try again."}),
+    ]
+    sent: list[dict] = []
+    with patch("omnigent.inner.claude_sdk_executor._ensure_sdk", return_value=_scripted_sdk(sent)):
+        [event async for event in executor.run_turn(history[:2], _READ_TOOLS, "")]
+        sent.clear()
+        [event async for event in executor.run_turn(history, _READ_TOOLS, "")]
+
+    text = _prompt_text(sent)
+    assert [block["type"] for block in sent] == ["text"]
+    assert "[Attached: " in text
+    assert "Try again." in text
+    assert "row-00001" not in text
+
+
+async def test_uploads_within_budget_and_non_text_uploads_stay_inline(tmp_path: Path) -> None:
+    """Small text, images, PDFs and filesystem-delivered files keep their delivery."""
+    large = base64.b64encode(b"\0" * (_SMALL_WINDOW_BUDGET * 2)).decode("ascii")
+    messages = [
+        _user_turn(
+            _text_upload(_csv_bytes(_SMALL_WINDOW_BUDGET)),
+            {"type": "input_image", "image_url": f"data:image/png;base64,{large}"},
+            {"type": "input_file", "file_data": f"data:application/pdf;base64,{large}"},
+            _text_upload(_csv_bytes(_SMALL_WINDOW_BUDGET * 2), "report.docx"),
+        ),
+    ]
+
+    sent = await _sent_prompt_blocks(_workspace_executor(tmp_path), messages)
+
+    assert [block["type"] for block in sent] == ["document", "image", "document", "document"]
+    assert sent[0]["source"]["data"] == _csv_bytes(_SMALL_WINDOW_BUDGET).decode()
+    assert not (tmp_path / ".omnigent").exists()
+
+
+# Elsewhere the platform default sandbox doesn't mask workspace dot-entries.
+_POSIX_DEFAULT_SANDBOX = pytest.mark.skipif(os.name == "nt", reason="POSIX sandbox default")
+
+
+@pytest.mark.parametrize(
+    "unreachable",
+    [
+        "no-read-tool",
+        "no-workspace",
+        "copy-on-write",
+        "blocked-mcp",
+        "bwrap-hides-dot-dirs",
+        "seatbelt-hides-dot-dirs",
+        pytest.param("platform-default-sandbox", marks=_POSIX_DEFAULT_SANDBOX),
+        pytest.param("no-os-env", marks=_POSIX_DEFAULT_SANDBOX),
+        "foreign-gitignore",
+        "no-safe-writer",
+    ],
+)
+async def test_large_text_upload_stays_inline_when_the_agent_cannot_read_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unreachable: str
+) -> None:
+    """Without sys_os_read rooted at a workspace that sees the file, nothing is moved."""
+    from omnigent.inner.datamodel import OSEnvSandboxSpec, WritePathSpec
+
+    raw = _csv_bytes(_SMALL_WINDOW_BUDGET + 1)
+    sandbox = {
+        "copy-on-write": OSEnvSandboxSpec(
+            type="linux_bwrap",
+            write_paths=[WritePathSpec(".", copy_on_write=True)],
+            cwd_allow_hidden=["*"],
+        ),
+        # Default hidden-dir settings mask .omnigent from sandboxed file tools.
+        "bwrap-hides-dot-dirs": OSEnvSandboxSpec(type="linux_bwrap", write_paths=["."]),
+        "seatbelt-hides-dot-dirs": OSEnvSandboxSpec(
+            type="darwin_seatbelt", write_paths=["."], cwd_allow_hidden=[".venv", ".git"]
+        ),
+    }.get(unreachable)
+    executor = _workspace_executor(
+        None if unreachable == "no-workspace" else tmp_path, sandbox=sandbox
+    )
+    if unreachable == "platform-default-sandbox":
+        executor._os_env_spec.sandbox = None
+    elif unreachable == "no-os-env":
+        # The runner then dispatches file tools in the platform-default sandbox.
+        executor._os_env_spec = None
+    elif unreachable == "foreign-gitignore":
+        # Without our ignore rule the upload could be committed, so it isn't written.
+        (tmp_path / ".omnigent" / "uploads").mkdir(parents=True)
+        (tmp_path / ".omnigent" / "uploads" / ".gitignore").write_text("*.log\n")
+    elif unreachable == "no-safe-writer":
+        # Windows has no no-follow open flags to write the upload safely with.
+        monkeypatch.delattr(os, "O_NOFOLLOW", raising=False)
+        monkeypatch.delattr(os, "O_DIRECTORY", raising=False)
+    tools = [] if unreachable == "no-read-tool" else _READ_TOOLS
+
+    # An enterprise MCP config without the managed relay keeps Omnigent tools away.
+    with (
+        patch(
+            "omnigent.onboarding.ambient.claude_code_managed_mcp_present",
+            return_value=unreachable == "blocked-mcp",
+        ),
+        patch(
+            "omnigent.harnesses.claude_native.bridge.managed_mcp_relay_configured",
+            return_value=False,
+        ),
+    ):
+        sent = await _sent_prompt_blocks(executor, [_user_turn(_text_upload(raw))], tools)
+
+    assert [block["type"] for block in sent] == ["document"]
+    assert not (tmp_path / ".omnigent" / "uploads" / "export.csv").exists()
+    # Every other case is refused before any folder is created.
+    assert (tmp_path / ".omnigent").exists() == (unreachable == "foreign-gitignore")
+
+
+@pytest.mark.parametrize("allow_hidden", [[".venv", ".omnigent"], ["*"]])
+async def test_large_text_upload_reaches_a_sandbox_that_shows_the_uploads_folder(
+    tmp_path: Path, allow_hidden: list[str]
+) -> None:
+    """A sandbox allowing the uploads folder through gets the reference line."""
+    from omnigent.inner.datamodel import OSEnvSandboxSpec
+
+    sandbox = OSEnvSandboxSpec(
+        type="linux_bwrap", write_paths=["."], cwd_allow_hidden=allow_hidden
+    )
+    raw = _csv_bytes(_SMALL_WINDOW_BUDGET + 1)
+
+    sent = await _sent_prompt_blocks(
+        _workspace_executor(tmp_path, sandbox=sandbox), [_user_turn(_text_upload(raw))]
+    )
+
+    stored = tmp_path / ".omnigent" / "uploads" / "export.csv"
+    assert stored.read_bytes() == raw
+    assert f"[Attached: {stored}]" in _prompt_text(sent)
+
+
+@pytest.mark.parametrize(
+    ("context_window", "budget"),
+    [(_SMALL_WINDOW, _SMALL_WINDOW_BUDGET), (200_000, 150_000), (1_000_000, 512 * 1024)],
+)
+def test_text_upload_budget_follows_the_window_up_to_the_cap(
+    context_window: int, budget: int
+) -> None:
+    from omnigent.inner.claude_sdk_executor import _text_upload_budget_bytes
+
+    assert _text_upload_budget_bytes(context_window) == budget
+
+
+def _deliver(tmp_path: Path, content: list[dict], budget: int = 1_000, has_shell=False):
+    from omnigent.inner.claude_sdk_executor import _deliver_text_uploads, _UploadReaders
+
+    readers = _UploadReaders(tmp_path, has_shell=has_shell)
+    [message] = _deliver_text_uploads([{"role": "user", "content": content}], budget, readers)
+    return message["content"]
+
+
+@pytest.mark.parametrize(
+    ("sizes", "block_types"),
+    [
+        ((1_000,), ["input_file"]),
+        ((1_001,), ["input_text"]),
+        ((600, 400), ["input_file", "input_file"]),
+        ((600, 401), ["input_file", "input_text"]),
+    ],
+    ids=["at-budget", "over-budget", "together-at-budget", "together-over-budget"],
+)
+def test_text_upload_budget_boundary(
+    tmp_path: Path, sizes: tuple[int, ...], block_types: list[str]
+) -> None:
+    content = [_text_upload(_csv_bytes(size), f"part{i}.csv") for i, size in enumerate(sizes)]
+
+    delivered = _deliver(tmp_path, content)
+
+    assert [block["type"] for block in delivered] == block_types
+
+
+def test_non_utf8_text_upload_is_written_as_the_text_the_model_would_read(
+    tmp_path: Path,
+) -> None:
+    raw = b"caf\xe9,\n" * 300
+
+    _deliver(tmp_path, [_text_upload(raw)])
+
+    stored = (tmp_path / ".omnigent" / "uploads" / "export.csv").read_bytes()
+    assert stored == raw.decode("utf-8", errors="replace").encode("utf-8")
+
+
+@pytest.mark.parametrize(
+    ("has_shell", "block_type"), [(False, "input_file"), (True, "input_text")]
+)
+def test_single_line_upload_needs_a_shell_to_be_read_in_parts(
+    tmp_path: Path, has_shell: bool, block_type: str
+) -> None:
+    """sys_os_read returns whole lines, so one huge line is read through the shell."""
+    [block] = _deliver(tmp_path, [_text_upload(b"x" * 1_001)], has_shell=has_shell)
+
+    assert block["type"] == block_type
+    if has_shell:
+        assert "sys_os_shell" in block["text"]
+
+
+def test_upload_with_nul_bytes_stays_inline(tmp_path: Path) -> None:
+    """The file reader shows no text for a file holding NUL bytes."""
+    upload = _text_upload(_csv_bytes(1_001) + b"\0")
+
+    assert _deliver(tmp_path, [upload], has_shell=True) == [upload]
+
+
+@pytest.mark.parametrize("filename", ["../x\x00]" + "y" * 300, "x\ud800.csv"])
+def test_upload_with_unsafe_filename_is_delivered_under_a_safe_name(
+    tmp_path: Path, filename: str
+) -> None:
+    [block] = _deliver(tmp_path, [_text_upload(_csv_bytes(1_001), filename)])
+
+    [stored] = (tmp_path / ".omnigent" / "uploads").glob("x*")
+    assert len(stored.name.encode()) <= 200
+    assert f"[Attached: {stored}]" in block["text"]
+    assert "\x00" not in block["text"]
 
 
 # ---------------------------------------------------------------------------
@@ -6478,6 +6872,10 @@ def test_claude_auth_failure_text_matches_claude_code_wording(result_text: str) 
         "Credit balance too low · Run /login to switch accounts",
         "Run /login to enroll it as a trusted device",
         "Please run `/login` to enroll this device",
+        # Signing in again can't fix a full disk, so this must not point at /login.
+        "Failed to refresh OAuth token: the disk that holds the Claude Code config directory "
+        "(~/.claude by default), or your disk quota on it, is full. Delete files you no longer "
+        "need on that disk and retry; signing in again won't help",
     ],
 )
 def test_claude_auth_failure_text_ignores_other_failures(result_text: str) -> None:
@@ -6544,7 +6942,49 @@ async def _only_executor_error(executor, fake_sdk):
 
 
 @pytest.mark.asyncio
-async def test_result_message_auth_failure_names_the_fix() -> None:
+@pytest.mark.usefixtures("scripted_sdk_cli")
+@pytest.mark.parametrize(
+    ("result", "errors", "subtype", "expected"),
+    [
+        (
+            None,
+            ["Reached maximum number of turns (1)"],
+            "error_max_turns",
+            "Reached maximum number of turns (1)",
+        ),
+        (
+            "fallback",
+            ["First error", "Second error"],
+            "error_during_execution",
+            "First error; Second error",
+        ),
+        ("failure details", [], "error_during_execution", "failure details"),
+        (None, ["", "  "], "error_max_turns", "error_max_turns"),
+        (None, None, "success", "claude-sdk harness error"),
+    ],
+)
+async def test_result_error_preserves_cli_diagnostics(result, errors, subtype, expected):
+    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
+
+    fake_sdk = _failed_result_sdk(result)
+    fake_sdk.messages[0].errors = errors
+    fake_sdk.messages[0].subtype = subtype
+    error = await _only_executor_error(ClaudeSDKExecutor(), fake_sdk)
+    assert error.message == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "Failed to authenticate: OAuth session expired and could not be refreshed",
+        # An expired login whose refresh waited out another process's refresh lock.
+        "Failed to refresh OAuth token: another Claude Code process is refreshing it or exited "
+        "mid-refresh. This is usually transient; retry in a minute, and if it persists close "
+        "other Claude Code processes or sign in again",
+    ],
+)
+async def test_result_message_auth_failure_names_the_fix(failure: str) -> None:
     """Claude Code's own login failure surfaces with a headline and a next step.
 
     Without a gateway the harness runs on Claude Code's claude.ai login, so the
@@ -6556,7 +6996,6 @@ async def test_result_message_auth_failure_names_the_fix() -> None:
         ClaudeSDKExecutor,
     )
 
-    failure = "Failed to authenticate: OAuth session expired and could not be refreshed"
     error = await _only_executor_error(ClaudeSDKExecutor(), _failed_result_sdk(failure))
 
     assert error.code == CLAUDE_AUTH_FAILED_CODE
@@ -8679,6 +9118,58 @@ def test_tool_call_metadata_marks_only_omnigent_mcp_tools_as_dispatched() -> Non
         assert metadata == {"call_id": "toolu_1", "internally_executed": internal}, name
 
 
+@pytest.mark.parametrize("mode", ["form", "url"])
+@pytest.mark.parametrize("action", ["accept", "decline", "cancel"])
+async def test_inherited_mcp_elicitation_preserves_the_user_verdict(mode, action):
+    from omnigent.server.schemas import ElicitationRequestParams, ElicitationResult
+
+    schema = {
+        "type": "object",
+        "properties": {"answer": {"type": "string", "enum": ["dev", "prod"]}},
+    }
+    content = {"answer": "prod"} if action == "accept" and mode == "form" else None
+    executor = _default_executor()
+    handler = AsyncMock(return_value=ElicitationResult(action=action, content=content))
+    executor._form_elicitation_handler = handler
+    payload = {"mode": mode, "message": "Which environment?"}
+    if mode == "form":
+        payload["requested_schema"] = schema
+    else:
+        payload["url"] = "https://auth.example.com/confirm"
+
+    result = await executor._handle_mcp_elicitation(payload)
+
+    elicitation_id, params = handler.await_args.args
+    assert elicitation_id.startswith("elicit_")
+    assert params == ElicitationRequestParams(
+        mode=mode,
+        message=payload["message"],
+        requestedSchema=schema if mode == "form" else None,
+        url=payload.get("url"),
+        policy_name="claude_sdk_mcp_elicitation" if mode == "url" else None,
+    )
+    assert result == {"action": action, **({"content": content} if content is not None else {})}
+
+
+@pytest.mark.parametrize("failure", ["unwired", "invalid", "raised", "cancelled"])
+async def test_inherited_mcp_elicitation_never_fabricates_an_answer(failure):
+    executor = _default_executor()
+    handler = AsyncMock(
+        side_effect=asyncio.CancelledError() if failure == "cancelled" else RuntimeError()
+    )
+    if failure != "unwired":
+        executor._form_elicitation_handler = handler
+    payload = {} if failure == "invalid" else {"message": "Which environment?"}
+
+    if failure == "cancelled":
+        with pytest.raises(asyncio.CancelledError):
+            await executor._handle_mcp_elicitation(payload)
+    else:
+        assert await executor._handle_mcp_elicitation(payload) == {"action": "cancel"}
+    if failure in ("unwired", "invalid"):
+        handler.assert_not_awaited()
+
+
 class TestAskUserQuestionHook(unittest.TestCase):
     """The in-process PreToolUse hook that renders AskUserQuestion as a
     clickable form and feeds answers back via ``updatedInput``."""
@@ -8986,3 +9477,468 @@ async def test_disabled_mcp_sdk_init_reports_loaded_server(tmp_path, monkeypatch
         finally:
             await executor.close()
     assert ("mcp_disabled_server_not_applied server=fixture" in caplog.text) == bool(active)
+
+
+# ---------------------------------------------------------------------------
+# Auto mode's safety check: retry a call denied only because it was unavailable
+# ---------------------------------------------------------------------------
+
+_READ_TOOL = {
+    "name": "sys_os_read",
+    "description": "Read a file",
+    "parameters": {"type": "object", "properties": {"path": {"type": "string"}}},
+}
+
+
+_DENIAL_REASONS = {
+    "unavailable": "Classifier unavailable",
+    "stage2_error": "Stage 2 classifier error - blocking based on stage 1 assessment",
+    "blocked": "Reads secrets",
+}
+
+
+def _safety_check_sdk(
+    *queries: list[str],
+    hook_started: asyncio.Event | None = None,
+    interrupt: str = "stops",
+    hook_first: bool = False,
+):
+    """A scripted CLI that gates each ``sys_os_read`` call on the next verdict of its query.
+
+    ``"allow"`` runs the call through the Omnigent MCP tool and then the post-tool
+    hooks. A denial verdict (see ``_DENIAL_REASONS``) denies it as auto mode does,
+    running the ``PermissionDenied`` hooks; the model calls the tool again only when
+    one of them answers ``retry``. Unless *interrupt* ``"stops"`` the query, the model
+    keeps going after a final denial until its session is closed: ``"fails"`` raises,
+    ``"hangs"`` never answers, and ``"breaks"`` fails and the closed stream raises.
+    With *hook_first* a denial's hooks run before the turn loop sees the first call
+    of each step.
+    """
+    import claude_agent_sdk as real_sdk
+
+    class _ResultMessage:
+        def __init__(self, result):
+            self.session_id = "claude-session"
+            self.result = result
+            self.usage = None
+
+    class FakeSDK(_sdk_types(), _SDKTools):
+        AssistantMessage = real_sdk.AssistantMessage
+        UserMessage = real_sdk.UserMessage
+        ResultMessage = _ResultMessage
+        TextBlock = real_sdk.TextBlock
+        ThinkingBlock = real_sdk.ThinkingBlock
+        ToolUseBlock = real_sdk.ToolUseBlock
+        ToolResultBlock = real_sdk.ToolResultBlock
+        HookMatcher = real_sdk.HookMatcher
+        clients: list = []
+
+        class ClaudeSDKClient(_SDKClient):
+            def __init__(self, options, transport=None):
+                super().__init__(options, transport)
+                self.queries = 0
+                self.interrupt_calls = 0
+                self.interrupted = asyncio.Event()
+                self.disconnected = False
+                self.closed_mid_turn = False
+                self.refused_calls = 0
+                FakeSDK.clients.append(self)
+
+            async def query(self, prompt, session_id="default"):
+                self.queries += 1
+                self.interrupted.clear()
+
+            async def interrupt(self):
+                self.interrupt_calls += 1
+                if interrupt == "hangs":
+                    await asyncio.Event().wait()
+                if interrupt != "stops":
+                    raise RuntimeError("interrupt failed")
+                self.interrupted.set()
+
+            async def disconnect(self):
+                self.disconnected = True
+
+            async def _run_hooks(self, event, payload):
+                outputs = []
+                for matcher in self.options.hooks.get(event, []):
+                    for hook in matcher.hooks:
+                        if hook_started is not None and event == "PermissionDenied":
+                            hook_started.set()
+                        outputs.append(await hook(payload, payload["tool_use_id"], {}))
+                return outputs
+
+            async def _denied(self, call_id, arguments, reason):
+                outputs = await self._run_hooks(
+                    "PermissionDenied",
+                    {
+                        "hook_event_name": "PermissionDenied",
+                        "tool_name": "mcp__omnigent__sys_os_read",
+                        "tool_input": arguments,
+                        "tool_use_id": call_id,
+                        "reason": reason,
+                    },
+                )
+                return any(out.get("hookSpecificOutput", {}).get("retry") for out in outputs)
+
+            async def receive_response(self):
+                # The scripted ``sdk.tool`` stores the handler as a class attribute.
+                read = vars(type(self.options.mcp_servers["omnigent"]["tools"][0]))["handler"]
+                text = "Stopping here."
+                for step, verdicts in enumerate(queries[self.queries - 1]):
+                    # A tuple is one model step calling the tool several times; the CLI
+                    # sends each call as its own message and checks them in turn.
+                    verdicts = verdicts if isinstance(verdicts, tuple) else (verdicts,)
+                    retry = False
+                    for index, verdict in enumerate(verdicts):
+                        await asyncio.sleep(0.01)
+                        if self.disconnected:
+                            self.closed_mid_turn = True
+                            if interrupt == "breaks":
+                                raise ConnectionError("CLI process closed")
+                            return
+                        call_id = f"toolu_{self.queries}_{step}_{index}"
+                        path = "other.txt" if verdict == "allow_other" else "notes.txt"
+                        arguments = {"path": path}
+                        message = real_sdk.AssistantMessage(
+                            content=[
+                                real_sdk.ToolUseBlock(
+                                    call_id, "mcp__omnigent__sys_os_read", arguments
+                                )
+                            ],
+                            model="claude-test",
+                            message_id=f"msg_{self.queries}_{step}",
+                        )
+                        denied = not verdict.startswith("allow")
+                        first_hook = hook_first and index == 0
+                        if denied and first_hook:
+                            retry = (
+                                await self._denied(call_id, arguments, _DENIAL_REASONS[verdict])
+                                or retry
+                            )
+                        yield message
+                        if not denied:
+                            pre_tool = await self._run_hooks(
+                                "PreToolUse",
+                                {
+                                    "tool_name": "mcp__omnigent__sys_os_read",
+                                    "tool_input": arguments,
+                                    "tool_use_id": call_id,
+                                },
+                            )
+                            refusal = next(
+                                (
+                                    out["hookSpecificOutput"]["permissionDecisionReason"]
+                                    for out in pre_tool
+                                    if out.get("hookSpecificOutput", {}).get("permissionDecision")
+                                    == "deny"
+                                ),
+                                None,
+                            )
+                            if refusal is not None:
+                                self.refused_calls += 1
+                                yield real_sdk.UserMessage(
+                                    content=[real_sdk.ToolResultBlock(call_id, refusal, True)]
+                                )
+                                continue
+                            output = await read(arguments)
+                            failed = bool(output.get("is_error"))
+                            await self._run_hooks(
+                                "PostToolUseFailure" if failed else "PostToolUse",
+                                {
+                                    "tool_name": "mcp__omnigent__sys_os_read",
+                                    "tool_input": arguments,
+                                    "tool_use_id": call_id,
+                                },
+                            )
+                            yield real_sdk.UserMessage(
+                                content=[
+                                    real_sdk.ToolResultBlock(call_id, output["content"], failed)
+                                ]
+                            )
+                            text = "The file says hello."
+                            continue
+                        reason = _DENIAL_REASONS[verdict]
+                        if not first_hook:
+                            retry = await self._denied(call_id, arguments, reason) or retry
+                        yield real_sdk.UserMessage(
+                            content=[real_sdk.ToolResultBlock(call_id, f"Denied: {reason}", True)]
+                        )
+                        text = "Stopping here."
+                    stopped = text == "Stopping here." and not retry
+                    if self.interrupted.is_set() or (stopped and interrupt == "stops"):
+                        break
+                if self.disconnected:
+                    return
+                if not self.interrupted.is_set():
+                    yield real_sdk.AssistantMessage(
+                        content=[real_sdk.TextBlock(text)], model="claude-test"
+                    )
+                yield _ResultMessage(None)
+
+    return FakeSDK
+
+
+def _safety_check_executor(max_retries=2, backoff_base_s=0.001):
+    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
+    from omnigent.spec.types import RetryPolicy
+
+    executor = ClaudeSDKExecutor(
+        permission_mode="auto",
+        retry_policy=RetryPolicy(
+            max_retries=max_retries, backoff_base_s=backoff_base_s, jitter=False
+        ),
+    )
+    executor._tool_executor = AsyncMock(return_value={"content": "hello"})
+    executor._tool_retry_notifier = Mock()
+    return executor
+
+
+async def _safety_check_turns(executor, fake_sdk, turns=1):
+    """Run *turns* turns of one session, returning each turn's events."""
+    history = []
+    results = []
+    with patch("omnigent.inner.claude_sdk_executor._ensure_sdk", return_value=fake_sdk):
+        try:
+            for _ in range(turns):
+                history.append({"role": "user", "content": "Read notes.txt", "session_id": "s"})
+                results.append(
+                    [event async for event in executor.run_turn(list(history), [_READ_TOOL], "")]
+                )
+        finally:
+            await asyncio.gather(*executor._cancel_close_tasks)
+            await executor.close()
+    return results
+
+
+async def _safety_check_turn(executor, fake_sdk):
+    [events] = await _safety_check_turns(executor, fake_sdk)
+    return events
+
+
+@pytest.mark.usefixtures("scripted_sdk_cli")
+@pytest.mark.parametrize("denial", ["unavailable", "stage2_error"])
+async def test_unavailable_safety_check_is_retried_and_the_call_runs_once(denial) -> None:
+    executor = _safety_check_executor()
+    fake_sdk = _safety_check_sdk([denial, "allow"])
+
+    events = await _safety_check_turn(executor, fake_sdk)
+
+    executor._tool_executor.assert_awaited_once_with("sys_os_read", {"path": "notes.txt"})
+    executor._tool_retry_notifier.assert_called_once()
+    tool_name, attempt, max_attempts, _delay, code, message = (
+        executor._tool_retry_notifier.call_args.args
+    )
+    assert (tool_name, attempt, max_attempts, code) == (
+        "mcp__omnigent__sys_os_read",
+        2,
+        3,
+        "safety_check_unavailable",
+    )
+    assert "safety check" in message
+    assert isinstance(events[-1], TurnComplete)
+    assert events[-1].response == "The file says hello."
+    assert fake_sdk.clients[0].interrupt_calls == 0
+
+
+@pytest.mark.usefixtures("scripted_sdk_cli")
+async def test_safety_check_retries_reset_once_the_check_answers() -> None:
+    # Within a query: the denied tool running again restores the retry budget.
+    executor = _safety_check_executor(max_retries=1)
+    fake_sdk = _safety_check_sdk(["unavailable", "allow", "unavailable", "allow"])
+    events = await _safety_check_turn(executor, fake_sdk)
+    assert isinstance(events[-1], TurnComplete)
+    assert executor._tool_executor.await_count == 2
+    assert executor._tool_retry_notifier.call_count == 2
+
+    # A retried call that ran counts even when the tool itself reported an error.
+    executor = _safety_check_executor(max_retries=1)
+    executor._tool_executor.side_effect = [{"error": "disk busy"}, {"content": "hello"}]
+    fake_sdk = _safety_check_sdk(["unavailable", "allow", "unavailable", "allow"])
+    events = await _safety_check_turn(executor, fake_sdk)
+    assert isinstance(events[-1], TurnComplete)
+    assert executor._tool_executor.await_count == 2
+
+    # Another call running proves nothing about the denied one.
+    executor = _safety_check_executor(max_retries=1)
+    fake_sdk = _safety_check_sdk(["unavailable", "allow_other", "unavailable"])
+    events = await _safety_check_turn(executor, fake_sdk)
+    assert isinstance(events[-1], ExecutorError)
+    executor._tool_executor.assert_awaited_once_with("sys_os_read", {"path": "other.txt"})
+
+    # Across queries: the next turn starts with a fresh budget.
+    executor = _safety_check_executor(max_retries=1)
+    fake_sdk = _safety_check_sdk(["unavailable", "blocked"], ["unavailable", "allow"])
+    first, second = await _safety_check_turns(executor, fake_sdk, turns=2)
+    assert isinstance(first[-1], TurnComplete)
+    assert isinstance(second[-1], TurnComplete)
+    executor._tool_executor.assert_awaited_once()
+
+
+@pytest.mark.usefixtures("scripted_sdk_cli")
+@pytest.mark.parametrize("interrupt", ["stops", "fails", "hangs", "breaks"])
+async def test_exhausted_safety_check_retries_stop_the_turn_with_an_explanation(
+    interrupt, monkeypatch
+) -> None:
+    from omnigent.inner.claude_sdk_executor import CLAUDE_SAFETY_CHECK_UNAVAILABLE_CODE
+
+    monkeypatch.setattr("omnigent.inner.claude_sdk_executor._INTERRUPT_TIMEOUT_SECONDS", 0.05)
+    executor = _safety_check_executor(max_retries=2)
+    # Unless the interrupt stops it, the model keeps calling tools after the last denial.
+    fake_sdk = _safety_check_sdk(["unavailable"] * 3 + ["allow"] * 10, interrupt=interrupt)
+    # Closing a client from another task force-closes it.
+    executor._force_close_client = AsyncMock(
+        side_effect=lambda client: setattr(client, "disconnected", True)
+    )
+
+    events = await _safety_check_turn(executor, fake_sdk)
+
+    executor._tool_executor.assert_not_awaited()
+    assert executor._tool_retry_notifier.call_count == 2
+    client = fake_sdk.clients[0]
+    assert client.interrupt_calls == 1
+    # A query the interrupt could not stop is ended by closing its session, and
+    # no tool starts before that.
+    assert client.closed_mid_turn is (interrupt != "stops")
+    assert (client.refused_calls > 0) is (interrupt == "hangs")
+    error = events[-1]
+    assert isinstance(error, ExecutorError)
+    assert error.code == CLAUDE_SAFETY_CHECK_UNAVAILABLE_CODE
+    assert "after 2 retries" in error.message
+    assert "mcp__omnigent__sys_os_read did not run" in error.message
+    # The denial's advice to switch to read-only tools does not apply here.
+    assert "read-only Omnigent tools need the same check" in error.message
+    assert "retry" in error.remediation
+    assert error.preserve_session
+
+
+@pytest.mark.usefixtures("scripted_sdk_cli")
+async def test_safety_check_policy_denial_is_final() -> None:
+    executor = _safety_check_executor()
+    fake_sdk = _safety_check_sdk(["blocked", "allow"])
+
+    events = await _safety_check_turn(executor, fake_sdk)
+
+    executor._tool_executor.assert_not_awaited()
+    executor._tool_retry_notifier.assert_not_called()
+    assert fake_sdk.clients[0].interrupt_calls == 0
+    assert isinstance(events[-1], TurnComplete)
+    assert events[-1].response == "Stopping here."
+
+
+@pytest.mark.usefixtures("scripted_sdk_cli")
+async def test_interrupt_during_safety_check_backoff_cancels_the_retry() -> None:
+    executor = _safety_check_executor(max_retries=3, backoff_base_s=600.0)
+    hook_started = asyncio.Event()
+    fake_sdk = _safety_check_sdk(["unavailable", "allow"], hook_started=hook_started)
+
+    turn = asyncio.create_task(_safety_check_turn(executor, fake_sdk))
+    await asyncio.wait_for(hook_started.wait(), timeout=5)
+    await asyncio.sleep(0)
+    assert await executor.interrupt_session("s")
+    events = await asyncio.wait_for(turn, timeout=5)
+
+    executor._tool_executor.assert_not_awaited()
+    executor._tool_retry_notifier.assert_called_once()
+    assert isinstance(events[-1], TurnCancelled)
+
+
+async def test_parallel_safety_check_denials_share_one_retry_round() -> None:
+    import claude_agent_sdk as sdk
+
+    from omnigent.inner.claude_sdk_executor import _ClaudeClientState
+
+    executor = _safety_check_executor(max_retries=1, backoff_base_s=0.05)
+    options = sdk.ClaudeAgentOptions()
+    executor._clients["s"] = _ClaudeClientState(
+        client=SimpleNamespace(options=options, interrupt=AsyncMock()), model=None
+    )
+    executor._install_safety_check_retry_hook(sdk, options, "s")
+    hook = options.hooks["PermissionDenied"][0].hooks[0]
+
+    def denial(call_id):
+        payload = {"tool_name": "mcp__omnigent__sys_os_read", "reason": "Classifier unavailable"}
+        return hook(payload, call_id, {"signal": None})
+
+    outputs = await asyncio.gather(denial("toolu_a"), denial("toolu_b"))
+
+    retry = {"hookSpecificOutput": {"hookEventName": "PermissionDenied", "retry": True}}
+    assert outputs == [retry, retry]
+    executor._tool_retry_notifier.assert_called_once()
+    assert executor._clients["s"].safety_check_retries == 1
+    # A denial after the round's backoff, from a step the stream has not shown yet,
+    # starts a new round rather than joining the finished one for free.
+    assert await denial("toolu_c") == {}
+    assert executor._clients["s"].safety_check_failure is not None
+
+
+@pytest.mark.usefixtures("scripted_sdk_cli")
+@pytest.mark.parametrize("hook_first", [False, True])
+async def test_calls_denied_in_turn_within_one_step_share_one_retry_round(hook_first) -> None:
+    executor = _safety_check_executor(max_retries=1)
+    fake_sdk = _safety_check_sdk(
+        [("unavailable", "unavailable"), ("allow", "allow")], hook_first=hook_first
+    )
+
+    events = await _safety_check_turn(executor, fake_sdk)
+
+    executor._tool_retry_notifier.assert_called_once()
+    assert executor._tool_executor.await_count == 2
+    assert isinstance(events[-1], TurnComplete)
+
+
+async def test_tool_calls_are_refused_once_the_query_is_stopped() -> None:
+    from omnigent.inner.claude_sdk_executor import _ClaudeClientState
+
+    executor = _safety_check_executor()
+    options = object()
+    run_tool = executor._query_tool_executor("s", [options])
+    state = _ClaudeClientState(client=SimpleNamespace(options=options), model=None)
+    executor._clients["s"] = state
+
+    assert await run_tool("sys_os_read", {"path": "a"}) == {"content": "hello"}
+    state.safety_check_failure = "stopped"
+    assert await run_tool("sys_os_read", {"path": "a"}) == {"error": "stopped", "blocked": True}
+    # A closed session's CLI may not run tools either.
+    del executor._clients["s"]
+    assert (await run_tool("sys_os_read", {"path": "a"}))["blocked"]
+    executor._tool_executor.assert_awaited_once()
+
+
+async def test_safety_check_retry_hook_is_only_installed_in_auto_mode() -> None:
+    import claude_agent_sdk as sdk
+
+    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
+
+    for mode, installed in (("auto", True), ("default", False), ("bypassPermissions", False)):
+        options = sdk.ClaudeAgentOptions()
+        ClaudeSDKExecutor(permission_mode=mode)._install_safety_check_retry_hook(sdk, options, "s")
+        assert bool((options.hooks or {}).get("PermissionDenied")) is installed
+
+
+@pytest.mark.parametrize("action", ["accept", "decline", "cancel"])
+async def test_inherited_mcp_url_consent_reaches_turn_event_and_returns(action):
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+    from omnigent.runtime.harnesses._scaffold import TurnContext
+    from omnigent.server.schemas import ElicitationResult
+
+    executor = _default_executor()
+    adapter = ExecutorAdapter(executor_factory=lambda: executor)
+    queue = asyncio.Queue()
+    ctx = TurnContext("resp_url", queue, asyncio.Event())
+    adapter._current_ctx = ctx
+    executor._form_elicitation_handler = adapter._stable_form_elicitation_handler
+    task = asyncio.create_task(
+        executor._handle_mcp_elicitation(
+            {"mode": "url", "message": "Authorize", "url": "https://example.com/authorize"}
+        )
+    )
+    event = await asyncio.wait_for(queue.get(), 5)
+    assert event.params.policy_name == "claude_sdk_mcp_elicitation"
+    assert event.params.mode == "url"
+    assert event.params.url == "https://example.com/authorize"
+    ctx._pending_elicitations[event.elicitation_id].set_result(ElicitationResult(action=action))
+    assert await asyncio.wait_for(task, 5) == {"action": action}
+    resolved = await asyncio.wait_for(queue.get(), 5)
+    assert resolved.elicitation_id == event.elicitation_id
+    assert resolved.action == action

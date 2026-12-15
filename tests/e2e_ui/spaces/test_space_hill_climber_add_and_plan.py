@@ -25,6 +25,8 @@ from tests.e2e_ui.spaces.test_space_hill_climber_evaluation import (
 )
 
 _UI_MS = 20_000
+# An idle page sees an outside write on its change check, every 30 s (with jitter).
+_IDLE_UI_MS = 45_000
 _IDEA_PLACEHOLDER = "Your idea to try next"
 
 
@@ -32,7 +34,7 @@ def _now() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
 
 
-def _seed_climb(base: str, space_id: str, stage: str) -> None:
+def _seed_climb(base: str, space_id: str, stage: str, plan: dict | None = None) -> None:
     """Write the one climb the page shows, at the stage the agent would have left it."""
     _rpc(
         base,
@@ -57,7 +59,9 @@ def _seed_climb(base: str, space_id: str, stage: str) -> None:
                     "clear_metric": "yes",
                     "environment": "local",
                 },
-                "plan": {
+                "plan": plan
+                if plan is not None
+                else {
                     "revision": 1,
                     "summary": "Cache the job summaries and batch the run lookups.",
                     "markdown": "Measure five runs, changing one thing at a time.",
@@ -152,7 +156,9 @@ def test_ideas_are_added_by_click_in_the_plan_step_and_the_climbing_view(
 
     # Once the person says go, the climbing view has the same idea field, and Add saves by click.
     _set_stage(base, space_id, "climbing")
-    expect(frame.get_by_role("button", name="Go: start climbing")).to_have_count(0, timeout=_UI_MS)
+    expect(frame.get_by_role("button", name="Go: start climbing")).to_have_count(
+        0, timeout=_IDLE_UI_MS
+    )
     frame.get_by_placeholder(_IDEA_PLACEHOLDER).fill("Cache the ACL checks")
     frame.get_by_role("button", name="Add", exact=True).click()
     poll_until(

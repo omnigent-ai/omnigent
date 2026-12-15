@@ -58,10 +58,12 @@ export interface AppPaneTitle {
 
 interface SessionAppPanes {
   hosts: ReadonlyMap<TabId, HTMLElement>;
+  /** Tabs whose pane is off screen, as behind a maximized pane. */
+  hidden: ReadonlyMap<TabId, true>;
   titles: ReadonlyMap<TabId, AppPaneTitle>;
 }
 
-const EMPTY: SessionAppPanes = { hosts: new Map(), titles: new Map() };
+const EMPTY: SessionAppPanes = { hosts: new Map(), hidden: new Map(), titles: new Map() };
 const sessions = new Map<string, SessionAppPanes>();
 const listeners = new Set<() => void>();
 
@@ -108,6 +110,18 @@ export function setAppPaneHost(conversationId: string, tabId: TabId, element: HT
 /** The panes showing this session's workspace tabs, by tab: where the sidebar renders each. */
 export const useAppPaneHosts = (conversationId: string | null | undefined) =>
   useSyncExternalStore(subscribe, () => snapshotOf(conversationId).hosts);
+
+/** Mark the pane showing tab `tabId` as off screen, or on screen again. */
+export function setAppPaneHidden(conversationId: string, tabId: TabId, hidden: boolean) {
+  update(conversationId, (current) => {
+    const next = withEntry(current.hidden, tabId, hidden ? true : null);
+    return next === current.hidden ? current : { ...current, hidden: next };
+  });
+}
+
+/** This session's tabs whose pane is off screen, by tab. */
+export const useHiddenAppPanes = (conversationId: string | null | undefined) =>
+  useSyncExternalStore(subscribe, () => snapshotOf(conversationId).hidden);
 
 /** Publish the title of a tab shown as a pane, or clear it. */
 export function setAppPaneTitle(conversationId: string, tabId: TabId, title: AppPaneTitle | null) {

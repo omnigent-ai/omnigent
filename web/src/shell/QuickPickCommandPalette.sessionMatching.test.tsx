@@ -101,8 +101,15 @@ describe("QuickPickCommandPalette session matching", () => {
     expect([...marks].map((mark) => mark.textContent).join("")).toBe("Fxprs");
   });
 
-  it("puts loaded matches first, then the server's other title matches, each once", async () => {
-    listLoaded([{ id: "c1", title: "Kestrel notes", agent_name: null }]);
+  it("ranks the server's title matches with the loaded ones, listing each session once", async () => {
+    // A full group of loaded sessions that match only by their branches' scattered characters.
+    const branchMatches = Array.from({ length: 8 }, (_, index) => ({
+      id: `b${index}`,
+      title: `Review PROJ-7310${index}`,
+      agent_name: null,
+      git_branch: `proj-7310${index}-retry-2026-06-04-0`,
+    }));
+    listLoaded([...branchMatches, { id: "c1", title: "PROJ-72640 notes", agent_name: null }]);
     useSessionSearch.mockImplementation((_query: unknown, scope: unknown) =>
       scope === "content"
         ? { isFetching: false }
@@ -112,8 +119,8 @@ describe("QuickPickCommandPalette session matching", () => {
               pages: [
                 {
                   data: [
-                    { id: "k9", title: "Kestrel plan", agent_name: null },
-                    { id: "c1", title: "Kestrel notes", agent_name: null },
+                    { id: "k9", title: "Implement PROJ-72640 export", agent_name: null },
+                    { id: "c1", title: "PROJ-72640 notes", agent_name: null },
                   ],
                 },
               ],
@@ -121,10 +128,12 @@ describe("QuickPickCommandPalette session matching", () => {
           },
     );
     const { input } = renderPalette();
-    fireEvent.change(input, { target: { value: "kestrel" } });
-    await waitFor(() => expect(sessionNames()).toHaveLength(2));
-    expect(sessionNames()[0]).toContain("Kestrel notes");
-    expect(sessionNames()[1]).toContain("Kestrel plan");
+    fireEvent.change(input, { target: { value: "PROJ-72640" } });
+    await waitFor(() => expect(sessionNames()).toHaveLength(9));
+    expect(sessionNames()[0]).toContain("PROJ-72640 notes");
+    expect(sessionNames()[1]).toContain("Implement PROJ-72640 export");
+    const marks = screen.getByRole("option", { name: /Implement/ }).querySelectorAll("mark");
+    expect([...marks].map((mark) => mark.textContent)).toEqual(["PROJ-72640"]);
   });
 
   it("shows where a session's messages matched under a loose name match, the query marked", async () => {

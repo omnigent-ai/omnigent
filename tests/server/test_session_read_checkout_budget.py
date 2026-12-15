@@ -8,16 +8,22 @@ round trip. One request should hold one connection per engine.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Iterator
 from contextlib import contextmanager
+from typing import Any
 
 import httpx
 import pytest
 from sqlalchemy import Engine, event
 
+from omnigent._wrapper_labels import CODEX_NATIVE_WRAPPER_VALUE, WRAPPER_LABEL_KEY
 from omnigent.db.utils import get_or_create_engine
+from omnigent.server.auth import LEVEL_READ
 from omnigent.server.session_pull_requests import PullRequestRefresher
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from omnigent.stores.session_journal_store import SessionJournalStore
 from tests._helpers.session import post_session_bundle
 from tests.server.helpers import build_agent_bundle
 
@@ -57,6 +63,21 @@ def meter_engine(engine: Engine, monkeypatch: pytest.MonkeyPatch) -> Iterator[Ch
         yield meter
     finally:
         event.remove(engine, "checkout", _on_checkout)
+
+
+@contextmanager
+def thread_hops(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[str]]:
+    """Names of the functions sent to a worker thread with ``asyncio.to_thread``."""
+    hops: list[str] = []
+    to_thread = asyncio.to_thread
+
+    async def _to_thread(func: Any, /, *args: Any, **kwargs: Any) -> Any:
+        hops.append(getattr(func, "__qualname__", repr(func)))
+        return await to_thread(func, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(asyncio, "to_thread", _to_thread)
+        yield hops
 
 
 async def _create_session(client: httpx.AsyncClient, title: str | None = None) -> str:
@@ -125,6 +146,93 @@ async def test_session_snapshot_read_costs_one_checkout_for_admin(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("caller", [OWNER, ADMIN], ids=["owner", "admin"])
+async def test_session_items_read_costs_one_checkout(
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caller: dict[str, str],
+) -> None:
+    """The access check, the session row and the page share one worker hop."""
+    session_id = await _create_session(auth_client)
+    SqlAlchemyPermissionStore(db_uri).ensure_user(ADMIN["X-Forwarded-Email"], is_admin=True)
+    request = f"/v1/sessions/{session_id}/items?limit=100&order=desc"
+
+    with meter_engine(get_or_create_engine(db_uri), monkeypatch) as meter:
+        response = await auth_client.get(request, headers=caller)
+
+    assert response.status_code == 200, response.text
+    assert response.json()["object"] == "list"
+    _assert_one_checkout(meter, f"GET {request}")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("query", ["limit=20", "descendants=true"])
+async def test_child_sessions_read_costs_one_checkout(
+    auth_client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch, query: str
+) -> None:
+    """The access check, the parent row and the listing share one worker hop."""
+    session_id = await _create_session(auth_client)
+    request = f"/v1/sessions/{session_id}/child_sessions?{query}"
+
+    with meter_engine(get_or_create_engine(db_uri), monkeypatch) as meter:
+        response = await auth_client.get(request, headers=OWNER)
+
+    assert response.status_code == 200, response.text
+    assert response.json()["data"] == []
+    _assert_one_checkout(meter, f"GET {request}")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("caller", [OWNER, ADMIN], ids=["owner", "admin"])
+async def test_codex_goal_session_read_costs_one_checkout(
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caller: dict[str, str],
+) -> None:
+    """A goal read's live access check and its session row share one checkout."""
+    from omnigent.server.routes.codex.sessions import _read_codex_native_goal_session
+
+    session_id = await _create_session(auth_client)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    conversations.set_labels(session_id, {WRAPPER_LABEL_KEY: CODEX_NATIVE_WRAPPER_VALUE})
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user(ADMIN["X-Forwarded-Email"], is_admin=True)
+
+    with meter_engine(get_or_create_engine(db_uri), monkeypatch) as meter:
+        conv = _read_codex_native_goal_session(
+            caller["X-Forwarded-Email"], session_id, LEVEL_READ, permissions, conversations
+        )
+
+    assert conv.id == session_id
+    _assert_one_checkout(meter, "the access check and session read of GET codex_goal")
+
+
+@pytest.mark.asyncio
+async def test_session_journal_read_costs_one_checkout(
+    auth_client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The access check, the session row and the journal page share one worker hop."""
+    session_id = await _create_session(auth_client)
+    SessionJournalStore(db_uri).append(
+        session_id, "note", {"body": "profile first"}, idempotency_key="note:1"
+    )
+    request = f"/v1/sessions/{session_id}/journal"
+
+    with (
+        meter_engine(get_or_create_engine(db_uri), monkeypatch) as meter,
+        thread_hops(monkeypatch) as hops,
+    ):
+        response = await auth_client.get(request, headers=OWNER)
+
+    assert response.status_code == 200, response.text
+    assert [entry["content"] for entry in response.json()["data"]] == [{"body": "profile first"}]
+    _assert_one_checkout(meter, f"GET {request}")
+    assert len(hops) == 1, f"GET {request} hopped to a worker thread for each of {hops}"
+
+
+@pytest.mark.asyncio
 async def test_session_sidebar_list_costs_one_checkout(
     auth_client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -162,7 +270,7 @@ async def test_session_sidebar_search_costs_one_checkout(
 async def test_session_sidebar_list_costs_one_checkout_across_batches(
     auth_client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Every per-batch enrichment read shares the request's one checkout."""
+    """Every per-batch read shares the request's one checkout and one worker hop."""
     from omnigent.server.routes.sessions import routes_core
 
     first_id = await _create_session(auth_client)
@@ -171,9 +279,15 @@ async def test_session_sidebar_list_costs_one_checkout_across_batches(
     monkeypatch.setattr(routes_core, "_SESSION_LIST_BATCH_SIZE", 1)
     request = f"/v1/sessions?{SIDEBAR_QUERY}"
 
-    with meter_engine(get_or_create_engine(db_uri), monkeypatch) as meter:
+    with (
+        meter_engine(get_or_create_engine(db_uri), monkeypatch) as meter,
+        thread_hops(monkeypatch) as hops,
+    ):
         response = await auth_client.get(request, headers=OWNER)
 
     assert response.status_code == 200, response.text
-    assert {row["id"] for row in response.json()["data"]} == {first_id, second_id}
+    rows = {row["id"]: row for row in response.json()["data"]}
+    assert set(rows) == {first_id, second_id}
+    assert {row["agent_name"] for row in rows.values()} == {"hello_world"}
     _assert_one_checkout(meter, f"GET {request} in one-row batches")
+    assert len(hops) == 1, f"GET {request} hopped to a worker thread for each of {hops}"

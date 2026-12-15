@@ -24,6 +24,7 @@ from omnigent.factory import background
     ],
 )
 def test_background_provider_contains_only_entry_outages(phase: str) -> None:
+    """Provider entry outages are reclassified; body failures and workspace changes propagate."""
     failure = (
         LookupError("unrelated provider error")
         if phase.endswith("-other")

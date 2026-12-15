@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 from collections.abc import Iterable
 
+from omnigent.factory.board_scan import SYSTEM_ACTOR
 from omnigent.factory.instructions import fenced_data
 from omnigent.factory.ticket_store import (
     BATCH_TEXT_MAX_BYTES,
@@ -78,6 +79,7 @@ def _ticket_text(ticket: Ticket, text: str) -> str:
     return f"Ticket title: {ticket.title}\n\n{text}"
 
 
+# web/src/lib/ticketUpdateMessage.ts parses this text into chat ticket cards; change both together.
 def comment_turn(ticket: Ticket, author: str | None, text: str, why: str) -> str:
     """The turn a session gets for a person's comment."""
     person = author or "The project owner"
@@ -88,6 +90,7 @@ def comment_turn(ticket: Ticket, author: str | None, text: str, why: str) -> str
     )
 
 
+# web/src/lib/ticketUpdateMessage.ts parses this text into chat ticket cards; change both together.
 def review_turn(ticket: Ticket, stage_name: str) -> str:
     """The turn the Reviewer gets when a ticket moves into the review stage."""
     description = _ticket_text(ticket, ticket.description or "(no description)")
@@ -106,6 +109,7 @@ BATCH_SNAPSHOT_MIN_BYTES = 128
 _TRUNCATED_SNAPSHOT = "… [truncated]"
 
 
+# web/src/lib/ticketUpdateMessage.ts parses this text into chat ticket cards; change both together.
 def ticket_batch_turn(events: list[TicketEvent]) -> str:
     """Quote snapshots within 8 KiB, or require a split to keep useful content."""
     heading = (
@@ -114,12 +118,13 @@ def ticket_batch_turn(events: list[TicketEvent]) -> str:
     members: list[tuple[str, str, str]] = []
     closing = "\nTICKET_EVENT>>>"
     for event in events:
-        source = (
-            f"session {event.actor.session_id}"
-            if event.actor.session_id is not None
-            else event.actor.user_id or "the project owner"
-        )
-        source = f"Ticket activity from {source}"
+        if event.actor.agent_id == SYSTEM_ACTOR:
+            who = "System"
+        elif event.actor.session_id is not None:
+            who = f"session {event.actor.session_id}"
+        else:
+            who = event.actor.user_id or "the project owner"
+        source = f"Ticket activity from {who}"
         opening = fenced_data("TICKET_EVENT", source, "").removesuffix(closing)
         snapshot = json.dumps(public_event_payload(event), ensure_ascii=False, sort_keys=True)
         # Budget the defused text, since escaping delimiter runs can expand it.
@@ -155,6 +160,7 @@ def ticket_batch_turn(events: list[TicketEvent]) -> str:
     return "".join(parts)
 
 
+# web/src/lib/ticketUpdateMessage.ts parses this text into chat ticket cards; change both together.
 def relay_turn(ticket: Ticket, author_session_id: str, text: str, *, to_reviewer: bool) -> str:
     """The turn that passes an agent's comment on a ticket in review to the other side."""
     role = "the ticket's worker" if to_reviewer else "the Reviewer"
