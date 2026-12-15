@@ -10777,13 +10777,21 @@ async def _auto_create_claude_terminal(
             release_claude_memory_import_offer(*offer_claim)
 
     claude_labels = session_init.snapshot.labels if session_init is not None else None
-    if claude_labels is None and (auto_compact_window is not None or auto_compact_disabled):
-        fetched = await _fetch_native_launch_snapshot(
-            server_client=server_client,
-            session_id=session_id,
-            runtime_label="Claude",
-        )
-        claude_labels = fetched.get("labels")
+    # An off request needs no identity proof, since it can only remove a window.
+    if claude_labels is None and auto_compact_window is not None:
+        try:
+            fetched = await _fetch_native_launch_snapshot(
+                server_client=server_client,
+                session_id=session_id,
+                runtime_label="Claude",
+            )
+            claude_labels = fetched.get("labels")
+        except OmnigentError:
+            _logger.warning(
+                "Could not read session %s's labels; launching Claude without the window",
+                session_id,
+                exc_info=True,
+            )
     claude_window = auto_compact_window_for_launch(
         claude_labels,
         requested_window=auto_compact_window,

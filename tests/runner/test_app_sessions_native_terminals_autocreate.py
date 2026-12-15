@@ -8461,3 +8461,91 @@ async def test_a_request_window_reaches_claude_only_for_an_identity_session(
     await fake_client.aclose()
     expected = "120000" if identity else None
     assert captured["spec"].env.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW") == expected
+
+
+async def _claude_launch_with_request(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    labels: dict[str, str],
+    snapshot_failure: bool = False,
+    **request: Any,
+) -> tuple[dict[str, Any], list[str]]:
+    """Launch a Claude terminal for a session with *labels*; return its env and snapshot reads.
+
+    The snapshot read is the window's own ``_fetch_native_launch_snapshot`` call. The
+    transport answers every request with *labels*, and *snapshot_failure* makes that read
+    fail the way a refused server does.
+    """
+    from omnigent.errors import ErrorCode, OmnigentError
+    from omnigent.runner.native import orchestration
+
+    monkeypatch.setattr(claude_native_bridge, "_TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr(claude_native_bridge, "_BRIDGE_ROOT", tmp_path / "root")
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:8000")
+    monkeypatch.delenv("CLAUDE_CODE_AUTO_COMPACT_WINDOW", raising=False)
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.forwarder.supervise_forwarder", _no_op_forwarder
+    )
+    reads: list[str] = []
+    real_fetch = orchestration._fetch_native_launch_snapshot
+
+    async def counted_fetch(**kwargs: Any) -> dict[str, Any]:
+        reads.append(kwargs["session_id"])
+        if snapshot_failure:
+            raise OmnigentError("session refused", code=ErrorCode.INTERNAL_ERROR)
+        return await real_fetch(**kwargs)
+
+    monkeypatch.setattr(orchestration, "_fetch_native_launch_snapshot", counted_fetch)
+    captured: dict[str, Any] = {}
+    fake_client = httpx.AsyncClient(
+        base_url="http://test-server",
+        transport=httpx.MockTransport(
+            lambda _request: httpx.Response(200, json={"labels": labels})
+        ),
+    )
+    await _auto_create_claude_terminal(
+        "13efa494411f3ae60211e6be5635062a",
+        _RecordingClaudeRegistry(captured),
+        lambda _sid, _evt: None,
+        server_client=fake_client,
+        record_launch_config=lambda *_args: None,
+        **request,
+    )
+    await fake_client.aclose()
+    return captured["spec"].env, reads
+
+
+@pytest.mark.asyncio
+async def test_an_off_request_reads_no_session_for_an_identity_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Honoring "off" needs no identity proof, so an identity pane makes no snapshot read."""
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+
+    env, reads = await _claude_launch_with_request(
+        tmp_path,
+        monkeypatch,
+        labels={PROJECT_IDENTITY_LABEL_KEY: "role-id"},
+        auto_compact_disabled=True,
+    )
+    assert reads == []
+    assert "CLAUDE_CODE_AUTO_COMPACT_WINDOW" not in env
+
+
+@pytest.mark.asyncio
+async def test_a_failed_window_read_launches_without_a_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """When the labels for a window request can't be read, the pane still launches, unwindowed."""
+    caplog.set_level(logging.WARNING)
+    env, reads = await _claude_launch_with_request(
+        tmp_path,
+        monkeypatch,
+        labels={},
+        snapshot_failure=True,
+        auto_compact_window=120_000,
+    )
+    assert reads == ["13efa494411f3ae60211e6be5635062a"]
+    assert "CLAUDE_CODE_AUTO_COMPACT_WINDOW" not in env
+    assert any("launching Claude without the window" in r.getMessage() for r in caplog.records)
