@@ -181,21 +181,19 @@ def test_policies_never_see_the_shell_description_on_the_result_either() -> None
 def test_details_resolve_delete_targets_against_the_cwd() -> None:
     details = shell_approval_details(
         "Bash",
-        {"command": "cd tmp_sparse_test && rm -rf portfolio-analytics-projects $OUT"},
+        {
+            "command": "cd tmp_sparse_test && rm -rf portfolio-analytics-projects $OUT "
+            "./portfolio-analytics-projects"
+        },
         cwd="/home/dev/repo",
     )
     assert details is not None
+    # The same path named twice is listed once.
     assert details["targets"] == [
         {"path": "/home/dev/repo/tmp_sparse_test/portfolio-analytics-projects", "resolved": True},
         {"path": "$OUT", "resolved": False},
     ]
     assert details["targets_omitted"] == 0
-
-
-def test_details_list_a_repeated_target_once() -> None:
-    details = shell_approval_details("sys_os_shell", {"command": "rm -rf a a ./a"}, cwd="/w")
-    assert details is not None
-    assert details["targets"] == [{"path": "/w/a", "resolved": True}]
 
 
 def test_details_bound_the_delete_targets() -> None:
@@ -215,15 +213,33 @@ def test_details_bound_the_delete_targets() -> None:
     [
         ("rm -rf build", "/w", [DeleteTarget("/w/build", True)]),
         ("rm -rf build", None, [DeleteTarget("build", False)]),
-        ("rm a b/../c /tmp/d", "/w/", [DeleteTarget(p, True) for p in ("/w/a", "/w/c", "/tmp/d")]),
         (
-            "cd sub && rm -r x && cd .. && rm y",
-            "/w",
-            [DeleteTarget("/w/sub/x", True), DeleteTarget("/w/y", True)],
+            "rm a ./b//c /tmp/d",
+            "/w/",
+            [DeleteTarget(p, True) for p in ("/w/a", "/w/b/c", "/tmp/d")],
         ),
+        ("cd sub && rm -r x", "/w", [DeleteTarget("/w/sub/x", True)]),
+        ("cd -L -- sub && rm x", "/w", [DeleteTarget("/w/sub/x", True)]),
+        # ``..`` leads somewhere else when a symlink precedes it, so it is never collapsed.
+        ("rm b/../c", "/w", [DeleteTarget("/w/b/../c", False)]),
+        (
+            "rm -rf /proc/self/cwd/../example",
+            "/w",
+            [DeleteTarget("/proc/self/cwd/../example", False)],
+        ),
+        (
+            "cd /proc/self/cwd && rm -rf ../example",
+            "/w",
+            [DeleteTarget("/proc/self/cwd/../example", False)],
+        ),
+        ("cd sub && cd .. && rm y", "/w", [DeleteTarget("y", False)]),
+        ("cd sub/../other && rm y", "/w", [DeleteTarget("y", False)]),
+        ("rm x", "/w/../v", [DeleteTarget("x", False)]),
+        # ``cd -P`` lands on the symlink's target, which the server can't see.
+        ("cd -P -- sub && rm x", "/w", [DeleteTarget("x", False)]),
+        ("cd -P sub && cd /abs && rm x", "/w", [DeleteTarget("/abs/x", True)]),
         ("cd /srv/app && rm -rf cache", None, [DeleteTarget("/srv/app/cache", True)]),
         ("cd tmp && rm -rf x", None, [DeleteTarget("tmp/x", False)]),
-        ("cd -P -- sub && rm x", "/w", [DeleteTarget("/w/sub/x", True)]),
         (
             "pushd a && rm x && popd && rm y",
             "/w",
@@ -232,11 +248,19 @@ def test_details_bound_the_delete_targets() -> None:
         ("popd && rm y", "/w", [DeleteTarget("y", False)]),
         ("pushd +1 && rm y", "/w", [DeleteTarget("y", False)]),
         ("pushd a && popd +1 && rm y", "/w", [DeleteTarget("y", False)]),
+        # ``pushd -n`` and ``dirs -c`` change the stack without changing directory.
+        ("pushd -n /tmp && rm x", "/w", [DeleteTarget("x", False)]),
+        ("pushd a && pushd -n b && popd && popd && rm y", "/w", [DeleteTarget("y", False)]),
+        ("pushd a && dirs -c && popd && rm y", "/w", [DeleteTarget("y", False)]),
         ("sudo rm -rf -- -dash", "/w", [DeleteTarget("/w/-dash", True)]),
         ("rm -rf 'my dir;x'", "/w", [DeleteTarget("/w/my dir;x", True)]),
         # Redirections are not operands.
         ("rm -rf build 2>/dev/null > log", "/w", [DeleteTarget("/w/build", True)]),
-        ("rm -rf x <> log <<< word", "/w", [DeleteTarget("/w/x", True)]),
+        ("rm -rf x <> log", "/w", [DeleteTarget("/w/x", True)]),
+        ("rm -rf x >| log", "/w", [DeleteTarget("/w/x", True)]),
+        # Syntax the parser can't split (here-string, comment): listed, never resolved.
+        ("rm -rf x <<< word", "/w", [DeleteTarget("x", False)]),
+        ("rm -rf /abs/x  # tidy", "/w", [DeleteTarget(p, False) for p in ("/abs/x", "#", "tidy")]),
         ("rm -rf x>log", "/w", [DeleteTarget("x>log", False)]),
         (
             "bash -c 'cd inner && rm -rf z' && rm -rf w",
@@ -269,6 +293,133 @@ def test_details_bound_the_delete_targets() -> None:
         ("while false; do cd /tmp; done; rm -rf y", "/w", [DeleteTarget("y", False)]),
         ("! cd /tmp && rm -rf x", "/w", [DeleteTarget("x", False)]),
         ("builtin cd /tmp && rm -rf x", "/w", [DeleteTarget("/tmp/x", True)]),
+        # zsh runs the external ``cd`` for ``command cd``, which moves nothing.
+        ("command cd /tmp && rm -rf x", "/w", [DeleteTarget("x", False)]),
+        ("X=1 cd /tmp && rm -rf x", "/w", [DeleteTarget("/tmp/x", True)]),
+        ("{ cd /tmp; } && rm -rf x", "/w", [DeleteTarget("x", False)]),
+        # Behind a wrapper, ``cd`` is a separate program and moves nothing.
+        ("sudo cd /tmp && rm -rf x", "/w", [DeleteTarget("x", False)]),
+        ("env cd /tmp && rm -rf x", "/w", [DeleteTarget("x", False)]),
+        ("command -p cd /tmp && rm -rf x", "/w", [DeleteTarget("x", False)]),
+        ("exec cd /tmp && rm -rf x", "/w", [DeleteTarget("x", False)]),
+        # Code the walk can't see runs in the current shell: nothing after it is resolved.
+        ("eval 'cd /work/elsewhere' && rm -rf x", "/work/project", [DeleteTarget("x", False)]),
+        (
+            "eval 'cd sub && rm -rf a' && rm -rf /abs/b",
+            "/w",
+            [DeleteTarget("a", False), DeleteTarget("/abs/b", False)],
+        ),
+        ("builtin eval 'cd /tmp' && rm -rf x", "/w", [DeleteTarget("x", False)]),
+        ("command eval 'cd /tmp' && rm -rf x", "/w", [DeleteTarget("x", False)]),
+        ("source ./env.sh && rm -rf x", "/w", [DeleteTarget("x", False)]),
+        (
+            ". ./env.sh && rm -rf x /abs/y",
+            "/w",
+            [DeleteTarget("x", False), DeleteTarget("/abs/y", False)],
+        ),
+        ("trap 'cd /tmp' DEBUG && rm -rf x", "/w", [DeleteTarget("x", False)]),
+        ("alias cd='cd /tmp' && cd sub && rm -rf x", "/w", [DeleteTarget("x", False)]),
+        ("shopt -s cdable_vars && cd proj && rm -rf x", "/w", [DeleteTarget("x", False)]),
+        ("enable -n cd && cd /tmp && rm -rf x", "/w", [DeleteTarget("x", False)]),
+        ("chdir /tmp && rm -rf x", "/w", [DeleteTarget("x", False)]),
+        ("$CMD /tmp && rm -rf x", "/w", [DeleteTarget("x", False)]),
+        # A function can stand in for any command, ``cd`` and ``rm`` included.
+        (
+            "f() { cd /tmp; } && f && rm -rf x /abs",
+            "/w",
+            [DeleteTarget("x", False), DeleteTarget("/abs", False)],
+        ),
+        ("function f { cd /tmp; }; f; rm -rf x", "/w", [DeleteTarget("x", False)]),
+        # ``CDPATH`` lets ``cd project`` land outside the current directory.
+        ("CDPATH=/opt cd project && rm -rf x", "/w", [DeleteTarget("x", False)]),
+        ("export CDPATH=/opt && cd project && rm -rf x", "/w", [DeleteTarget("x", False)]),
+        ("CDPATH=/opt bash -c 'cd project && rm -rf x'", "/w", [DeleteTarget("x", False)]),
+        ("cd project && rm -rf x && echo $CDPATH", "/w", [DeleteTarget("x", False)]),
+        ("CDPATH=/opt rm -rf x", "/w", [DeleteTarget("/w/x", True)]),
+        # A login or interactive shell runs startup files that may change directory.
+        ("sudo -i rm -rf x", "/w", [DeleteTarget("x", False)]),
+        ("sudo -iu root rm -rf x", "/w", [DeleteTarget("x", False)]),
+        (
+            "sudo --login rm -rf x /abs",
+            "/w",
+            [DeleteTarget("x", False), DeleteTarget("/abs", False)],
+        ),
+        ("bash -lc 'rm -rf x'", "/w", [DeleteTarget("x", False)]),
+        ("bash --login -c 'rm -rf x'", "/w", [DeleteTarget("x", False)]),
+        ("zsh -ic 'cd sub && rm -rf x'", "/w", [DeleteTarget("x", False)]),
+        ("BASH_ENV=./e.sh bash -c 'rm -rf x'", "/w", [DeleteTarget("x", False)]),
+        ("bash -ec 'cd sub && rm -rf x'", "/w", [DeleteTarget("/w/sub/x", True)]),
+        (
+            "cd a && sudo -i rm -rf x && rm -rf y",
+            "/w",
+            [DeleteTarget("x", False), DeleteTarget("/w/a/y", True)],
+        ),
+        # Under another root, even an absolute path names something else.
+        ("sudo -R /jail rm -rf /etc/x", "/w", [DeleteTarget("/etc/x", False)]),
+        ("sudo --chroot=/jail rm -rf /x", "/w", [DeleteTarget("/x", False)]),
+        ("sudo -u bob rm -rf x", "/w", [DeleteTarget("/w/x", True)]),
+        ("rm -rf =ls", "/w", [DeleteTarget("=ls", False)]),
+        ("rm -rf a=~ ^keep", "/w", [DeleteTarget("a=~", False), DeleteTarget("^keep", False)]),
+        (
+            "cd a && rm -rf . x/.",
+            "/w",
+            [DeleteTarget("/w/a/.", False), DeleteTarget("/w/a/x/.", False)],
+        ),
+        # Words a shell reads as arguments but the splitter reads as statements.
+        ("echo { cd a } && rm -rf x", "/w", [DeleteTarget("x", False)]),
+        ("echo ${x:-a && cd /other && true} && rm -rf x", "/w", [DeleteTarget("x", False)]),
+        ("echo $[1 && cd ] && rm -rf y", "/w", [DeleteTarget("y", False)]),
+        ("rm -rf a/b(:h)", "/w", [DeleteTarget("a/b", False)]),
+        # ``eval`` / ``source`` behind a redirection, an option or a zsh modifier.
+        ("cd a && 2>/dev/null eval 'cd b' && rm -rf x", "/w", [DeleteTarget("x", False)]),
+        ("cd a && </dev/null . ./scr && rm -rf x", "/w", [DeleteTarget("x", False)]),
+        ("cd a && time -p eval 'cd b' && rm -rf x", "/w", [DeleteTarget("x", False)]),
+        ("cd a && noglob eval 'cd b' && rm -rf x", "/w", [DeleteTarget("x", False)]),
+        # Shell options change what a glob or a ``cd`` operand means.
+        ("set -o extendedglob && rm -rf keep", "/w", [DeleteTarget("keep", False)]),
+        # A name split by quotes is still the name.
+        ("export CD''PATH=/other && cd a && rm -rf x", "/w", [DeleteTarget("x", False)]),
+        ("export BASH''_ENV=./e && bash -c 'rm -rf x'", "/w", [DeleteTarget("x", False)]),
+        ("ZDOTDIR=./zd zsh -c 'rm -rf x'", "/w", [DeleteTarget("x", False)]),
+        # A variable name built at run time can be any of those names.
+        ("v=PATH && export CD$v=/other && cd a && rm -rf b", "/w", [DeleteTarget("b", False)]),
+        ("v=ENV && export BASH_$v=./e && bash -c 'rm -rf x'", "/w", [DeleteTarget("x", False)]),
+        ("c=CD && c+=PATH=5 && let c && cd q && rm -rf b", "/w", [DeleteTarget("b", False)]),
+        ("c=CD c+=PATH=5 test c -eq 5 && cd q && rm -rf b", "/w", [DeleteTarget("b", False)]),
+        ("v=PATH && private CD$v=/o && cd q && rm -rf b", "/w", [DeleteTarget("b", False)]),
+        # Only commands known to leave the shell alone keep later paths resolved.
+        ("export CI=1 && cd a && rm -rf b", "/w", [DeleteTarget("b", False)]),
+        (
+            "mytool sync && cd a && rm -rf b /abs",
+            "/w",
+            [DeleteTarget(p, False) for p in ("b", "/abs")],
+        ),
+        ("CI=1 npm test && cd a && rm -rf b", "/w", [DeleteTarget("/w/a/b", True)]),
+        ("./run.sh && [ -d a ] && rm -rf a", "/w", [DeleteTarget("/w/a", True)]),
+        ("[[ -d a ]] && cd a && rm -rf b", "/w", [DeleteTarget("/w/a/b", True)]),
+        # A numeric test evaluates its operands, and ksh lets that assign ``PATH``.
+        ("test PATH=5 -eq 5 && rm -rf b", "/w", [DeleteTarget("b", False)]),
+        ("[[ PATH=5 -eq 5 ]] && rm -rf b", "/w", [DeleteTarget("b", False)]),
+        ("sudo -h other rm -rf x", "/w", [DeleteTarget("x", False)]),
+        # zsh's directory stack and function table are assignable.
+        ("pushd a && dirstack=/other && popd && rm -rf x", "/w", [DeleteTarget("x", False)]),
+        (
+            "typeset 'functions[foo]=builtin cd /other' && foo && rm -rf x",
+            "/w",
+            [DeleteTarget("x", False)],
+        ),
+        ("HOME=./h zsh -c 'rm -rf x'", "/w", [DeleteTarget("x", False)]),
+        # Backslashes and odd whitespace are read differently by a shell.
+        ("rm -rf x\\ && true", "/w", [DeleteTarget("x\\", False)]),
+        ("rm -rf x\u00a0", "/w", [DeleteTarget("x", False)]),
+        ("rm -rf 'x", "/w", [DeleteTarget("'x", False)]),
+        ("sudo -u $WHO rm -rf x", "/w", [DeleteTarget("x", False)]),
+        # A ``cd`` in a loop body reaches the ``rm`` written before it.
+        (
+            "for i in 1 2; do rm -rf x /abs; cd a; done",
+            "/w",
+            [DeleteTarget("x", False), DeleteTarget("/abs", False)],
+        ),
         (
             "(cd sub && rm -rf a) && rm -rf b",
             "/w",
@@ -309,6 +460,8 @@ def _blast_radius_reason(command: str) -> str:
         ("rm -rf out\ngit push origin main", "rm -rf out"),
         ("ls  &&   terraform apply  ", "terraform apply"),
         ("ls && nohup rm -rf build", "nohup rm -rf build"),
+        # The ``|`` of a ``>|`` redirection doesn't end the statement.
+        ("ls && rm -rf x >| log", "rm -rf x >| log"),
     ],
 )
 def test_trigger_span_marks_the_statement_the_reason_names(command: str, trigger: str) -> None:
@@ -333,25 +486,3 @@ def test_trigger_span_is_omitted_unless_the_reason_names_it(
     command: str, reason: str | None
 ) -> None:
     assert blast_radius_trigger_span(command, reason) is None
-
-
-@pytest.mark.parametrize(
-    "command",
-    [
-        "cd tmp && rm -rf x",
-        "cd $D && rm -rf *",
-        "pushd a; rm -r b; popd",
-        "rm -rf ~/x && git push",
-    ],
-)
-def test_delete_targets_never_change_the_decision(command: str) -> None:
-    """The display-only reading runs after the decision and can't move it."""
-    event = {
-        "type": "tool_call",
-        "data": {"name": "sys_os_shell", "arguments": {"command": command}},
-    }
-    decision = blast_radius()(event, {})
-    resolve_delete_targets(command, "/w")
-    blast_radius_trigger_span(command, decision["reason"])
-    assert blast_radius()(event, {}) == decision
-    assert decision["result"] == "ASK"

@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import copy
+import functools
 import hashlib
 import json
 import math
@@ -18,8 +19,17 @@ import secrets
 import time
 import uuid
 from collections import deque
-from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Literal, cast
+from collections.abc import (
+    AsyncGenerator,
+    Awaitable,
+    Callable,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+    Sized,
+)
+from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
 
 import httpx
 from fastapi import (
@@ -12730,20 +12740,298 @@ def _effective_tool_arguments(data: object, arguments: object) -> Any:
     return arguments if data is None else data
 
 
-def _same_tool_arguments(left: object, right: object) -> bool:
-    """
-    Whether two argument payloads are the same call, by their canonical JSON.
+# Values an approval-binding walk visits on the event loop, about a millisecond
+# of work; a larger call is walked on a worker thread instead.
+_APPROVAL_WALK_LOOP_BUDGET = 1_000
+# Characters of string comparison that cost one unit of that budget, so a walk
+# on the loop compares at most ~4 MB of text.
+_APPROVAL_WALK_TEXT_UNIT = 4_096
+# Longest string slice a worker thread compares in one step; the GIL is free
+# for the event loop between steps.
+_APPROVAL_WALK_TEXT_STEP = 1 << 20
+# Leaf types a snapshot shares instead of copying.
+_IMMUTABLE_ARGUMENT_TYPES: tuple[type, ...] = (str, int, float, bool, bytes, type(None))
+# Nesting past which an approval preview stops descending.
+_PREVIEW_MAX_DEPTH = 64
+_WalkResult = TypeVar("_WalkResult")
 
-    JSON keeps apart values Python equates, e.g. ``True`` and ``1``.
+
+class _ApprovalWalkOverBudget(Exception):
+    """An approval-binding walk needs more work than the event loop may do."""
+
+
+async def _walk_tool_arguments(walk: Callable[..., _WalkResult], *values: object) -> _WalkResult:
+    """
+    Run an approval-binding walk, on the event loop only while it stays small.
+
+    A walk that exceeds :data:`_APPROVAL_WALK_LOOP_BUDGET` restarts on a worker
+    thread. The walks are pure Python and read-only, so the loop can take the
+    GIL back every switch interval and a cancelled caller just drops the
+    result; a call is never refused for its size, so that work has no cap.
+
+    :param walk: :func:`_same_tool_arguments` or :func:`_snapshot_tool_arguments`.
+    :param values: The argument payloads it reads, e.g. ``({"command": "ls"},)``.
+    :returns: What *walk* returns.
+    """
+    try:
+        return walk(*values, budget=_APPROVAL_WALK_LOOP_BUDGET)
+    except _ApprovalWalkOverBudget:
+        return await asyncio.to_thread(functools.partial(walk, *values, budget=None))
+
+
+def _argument_kind(value: object) -> str:
+    """
+    Name the JSON kind of *value*, keeping apart values Python equates.
+
+    :param value: e.g. ``True``, ``1``, ``1.0`` or ``("a",)``.
+    :returns: ``"bool"``, ``"int"``, ``"float"`` and ``"list"`` for those;
+        ``"other"`` for a value JSON has no type for.
+    """
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "bool"
+    if isinstance(value, int):
+        return "int"
+    if isinstance(value, float):
+        return "float"
+    if isinstance(value, str):
+        return "str"
+    if isinstance(value, (list, tuple)):
+        return "list"
+    if isinstance(value, dict):
+        return "dict"
+    return "other"
+
+
+def _json_object_keys(mapping: dict[Any, Any]) -> dict[str, Any] | None:
+    """
+    Re-key *mapping* the way JSON writes its keys, for comparing two mappings.
+
+    :param mapping: e.g. ``{"command": "ls"}`` or ``{1: "a"}``.
+    :returns: *mapping* itself when every key is a string; e.g. ``{"1": "a"}``
+        otherwise; ``None`` when a key has no JSON form or two keys collide.
+    """
+    if all(type(key) is str for key in mapping):
+        return mapping
+    keyed: dict[str, Any] = {}
+    for key, value in mapping.items():
+        kind = _argument_kind(key)
+        if kind == "str":
+            name = str(key)
+        elif kind in ("null", "bool", "int", "float"):
+            # JSON writes these keys as their own encoding, e.g. ``true`` or ``NaN``.
+            name = json.dumps(key)
+        else:
+            return None
+        keyed[name] = value
+    return keyed if len(keyed) == len(mapping) else None
+
+
+def _same_text(left: str, right: str, *, in_steps: bool) -> bool:
+    """
+    Whether two strings are equal, optionally comparing a slice at a time.
+
+    :param left: e.g. ``"rm -rf build"``.
+    :param right: e.g. ``"rm -rf build"``.
+    :param in_steps: Compare :data:`_APPROVAL_WALK_TEXT_STEP` characters per
+        step, so a worker thread never holds the GIL for a whole long string.
+    :returns: ``True`` for these two.
+    """
+    if len(left) != len(right):
+        return False
+    # ``str.__eq__``, so a subclass can't answer for itself.
+    if not in_steps or len(left) <= _APPROVAL_WALK_TEXT_STEP:
+        return str.__eq__(left, right) is True
+    return all(
+        str.__eq__(
+            left[start : start + _APPROVAL_WALK_TEXT_STEP],
+            right[start : start + _APPROVAL_WALK_TEXT_STEP],
+        )
+        is True
+        for start in range(0, len(left), _APPROVAL_WALK_TEXT_STEP)
+    )
+
+
+def _same_tool_arguments(left: object, right: object, *, budget: int | None = None) -> bool:
+    """
+    Whether two argument payloads are the same call, as their canonical JSON would be.
+
+    Compared in place, without encoding either side: mapping order is
+    ignored, and values Python equates but JSON keeps apart, e.g. ``True`` and
+    ``1`` or ``1`` and ``1.0``, differ.
 
     :param left: e.g. ``{"command": "ls", "timeout": 1}``.
     :param right: e.g. ``{"timeout": 1, "command": "ls"}``.
+    :param budget: Most values (plus one per :data:`_APPROVAL_WALK_TEXT_UNIT`
+        characters of string) to compare; ``None`` for no limit.
     :returns: ``True`` for these two; ``False`` for ``{"sandbox": True}``
         against ``{"sandbox": 1}``.
+    :raises _ApprovalWalkOverBudget: When the comparison would exceed *budget*.
     """
-    return json.dumps(left, sort_keys=True, default=repr) == json.dumps(
-        right, sort_keys=True, default=repr
-    )
+    remaining = budget
+    pending: list[tuple[object, object]] = [(left, right)]
+    # Container pairs already queued: shared or self-referencing values are compared once.
+    queued: set[tuple[int, int]] = set()
+    while pending:
+        ours, theirs = pending.pop()
+        kind = _argument_kind(ours)
+        if kind != _argument_kind(theirs):
+            return False
+        cost = 1
+        if kind == "str":
+            cost += len(cast("str", ours)) // _APPROVAL_WALK_TEXT_UNIT
+        elif kind in ("list", "dict"):
+            if len(cast("Sized", ours)) != len(cast("Sized", theirs)):
+                return False
+            cost += len(cast("Sized", ours))
+            if (id(ours), id(theirs)) in queued:
+                continue
+            queued.add((id(ours), id(theirs)))
+        elif kind == "other" and budget is not None:
+            # Its ``repr`` may be any size, so it is never taken on the loop.
+            raise _ApprovalWalkOverBudget
+        if remaining is not None:
+            remaining -= cost
+            if remaining < 0:
+                raise _ApprovalWalkOverBudget
+        if kind == "str":
+            same = _same_text(cast("str", ours), cast("str", theirs), in_steps=budget is None)
+        elif kind == "float":
+            # As JSON writes them: NaN equals NaN, and 0.0 differs from -0.0.
+            same = float.__repr__(cast("float", ours)) == float.__repr__(cast("float", theirs))
+        elif kind == "list":
+            pending.extend(
+                zip(cast("Sequence[object]", ours), cast("Sequence[object]", theirs), strict=True)
+            )
+            same = True
+        elif kind == "dict":
+            our_keys = _json_object_keys(cast("dict[Any, Any]", ours))
+            their_keys = _json_object_keys(cast("dict[Any, Any]", theirs))
+            same = (
+                our_keys is not None
+                and their_keys is not None
+                and all(key in their_keys for key in our_keys)
+            )
+            if same and our_keys is not None and their_keys is not None:
+                pending.extend((value, their_keys[key]) for key, value in our_keys.items())
+        elif kind == "other":
+            same = repr(ours) == repr(theirs)
+        else:
+            same = ours == theirs
+        if not same:
+            return False
+    return True
+
+
+def _snapshot_tool_arguments(value: object, *, budget: int | None = None) -> Any:
+    """
+    Copy an argument payload's containers, so changing the original later can't change the copy.
+
+    Strings and numbers are shared, not copied, so the cost follows the number
+    of values, not their size.
+
+    :param value: e.g. ``{"command": "git push --dry-run", "env": ["CI=1"]}``.
+    :param budget: Most values to copy; ``None`` for no limit.
+    :returns: An equal payload sharing no ``dict`` or ``list`` with *value*
+        (a ``tuple`` becomes a ``list``); a container *value* holds more than
+        once is copied once.
+    :raises _ApprovalWalkOverBudget: When the copy would exceed *budget*.
+    """
+    remaining = budget
+    root: list[Any] = [None]
+    pending: list[tuple[Any, Any, object]] = [(root, 0, value)]
+    copies: dict[int, Any] = {}
+    while pending:
+        holder, slot, source = pending.pop()
+        if id(source) in copies:
+            holder[slot] = copies[id(source)]
+            continue
+        copied: Any
+        children: Iterable[tuple[Any, object]]
+        if isinstance(source, dict):
+            copied = cast("dict[Any, Any]", dict.fromkeys(source))
+            children = source.items()
+        elif isinstance(source, (list, tuple)):
+            copied = cast("list[Any]", [None] * len(source))
+            children = enumerate(source)
+        elif type(source) in _IMMUTABLE_ARGUMENT_TYPES:
+            holder[slot] = source
+            continue
+        elif budget is not None:
+            # A value JSON has no type for may be any size; never copied on the loop.
+            raise _ApprovalWalkOverBudget
+        else:
+            holder[slot] = copy.deepcopy(source)
+            continue
+        if remaining is not None:
+            remaining -= 1 + len(copied)
+            if remaining < 0:
+                raise _ApprovalWalkOverBudget
+        holder[slot] = copies[id(source)] = copied
+        for key, child in children:
+            if type(child) in _IMMUTABLE_ARGUMENT_TYPES:
+                copied[key] = child
+            else:
+                pending.append((copied, key, child))
+    return root[0]
+
+
+def _preview_prefix(value: object, remaining: list[int], depth: int = 0) -> object:
+    """
+    Trim *value* to the part whose JSON fills an approval preview.
+
+    :param value: e.g. ``{"command": "x" * 1_000_000, "timeout": 5}``.
+    :param remaining: One-item list holding the preview characters still to
+        fill, e.g. ``[1024]``; reduced as values are kept.
+    :param depth: Nesting of *value* inside the payload.
+    :returns: e.g. ``{"command": "x" * 1022}``: everything past the preview's
+        length is dropped before anything is encoded.
+    """
+    if isinstance(value, str):
+        kept = value[: max(remaining[0], 0)]
+        remaining[0] -= len(kept) + 2
+        return kept
+    if depth >= _PREVIEW_MAX_DEPTH or not isinstance(value, (dict, list, tuple)):
+        remaining[0] -= 1
+        return value if not isinstance(value, (dict, list, tuple)) else "…"
+    # Only the opening bracket is certain to precede what follows.
+    remaining[0] -= 1
+    if isinstance(value, dict):
+        trimmed: dict[Any, object] = {}
+        for key, item in value.items():
+            if remaining[0] <= 0:
+                break
+            if isinstance(key, str):
+                key = key[: remaining[0]]
+                remaining[0] -= len(key) + 4
+                while key in trimmed:
+                    # A cut key must not replace an earlier one's value; the
+                    # added character falls past the preview's end.
+                    key += "…"
+            trimmed[key] = _preview_prefix(item, remaining, depth + 1)
+        return trimmed
+    items: list[object] = []
+    for item in value:
+        if remaining[0] <= 0:
+            break
+        items.append(_preview_prefix(item, remaining, depth + 1))
+    return items
+
+
+def _tool_arguments_preview(arguments: object, limit: int = 1024) -> str:
+    """
+    Return the first *limit* characters of *arguments* as JSON.
+
+    Only that much is encoded, however large the payload: the result equals
+    ``json.dumps(arguments, default=repr)[:limit]`` for payloads nested less
+    than :data:`_PREVIEW_MAX_DEPTH` deep.
+
+    :param arguments: e.g. ``{"command": "git push"}``.
+    :param limit: Preview length in characters, e.g. ``1024``.
+    :returns: e.g. ``'{"command": "git push"}'``.
+    """
+    return json.dumps(_preview_prefix(arguments, [limit]), default=repr)[:limit]
 
 
 async def _register_policy_elicitation(
@@ -16392,8 +16680,8 @@ async def _handle_mcp_tools_call(
         identity = (session_id, namespaced_name, (actor or {}).get("run_as"), credential_user)
         if not pending.from_mcp or pending.mcp_call_identity != identity:
             return _mcp_error_response(rpc_id, -32000, "Approval does not match this call")
-        if pending.reviewed_arguments is None or not _same_tool_arguments(
-            arguments, pending.reviewed_arguments
+        if pending.reviewed_arguments is None or not await _walk_tool_arguments(
+            _same_tool_arguments, arguments, pending.reviewed_arguments
         ):
             return _mcp_error_response(
                 rpc_id, -32000, "Retry arguments do not match the approved request"
@@ -16429,21 +16717,31 @@ async def _handle_mcp_tools_call(
                 retry_result.denial_message,
             )
 
-        # Recheck after policy evaluation yields: another retry may have consumed it.
-        if _pending_policy_ask_writes.pop(elicitation_id_from_state, None) is not pending:
-            return _mcp_error_response(rpc_id, -32000, "Elicitation not found or already resolved")
         # Approval never overrides transforms required by the current policy.
         current_arguments = _effective_tool_arguments(retry_result.data, arguments)
+        changed_after_approval = False
         if retry_result.action == PolicyAction.ASK:
+            if retry_result.data is not None:
+                # A private copy, so the rewrite that is checked is the one that runs.
+                current_arguments = await _walk_tool_arguments(
+                    _snapshot_tool_arguments, retry_result.data
+                )
             # The approval covers only the call its card showed; a policy that
             # now runs something else needs a fresh approval.
             reviewed = _effective_tool_arguments(
                 pending.transformed_arguments, pending.reviewed_arguments
             )
-            if not _same_tool_arguments(current_arguments, reviewed):
-                return _mcp_error_response(
-                    rpc_id, -32000, MCP_TOOL_CALL_CHANGED_AFTER_APPROVAL_MESSAGE
-                )
+            changed_after_approval = not await _walk_tool_arguments(
+                _same_tool_arguments, current_arguments, reviewed
+            )
+        # Recheck after the awaits above: another retry may have consumed it.
+        if _pending_policy_ask_writes.pop(elicitation_id_from_state, None) is not pending:
+            return _mcp_error_response(rpc_id, -32000, "Elicitation not found or already resolved")
+        if changed_after_approval:
+            return _mcp_error_response(
+                rpc_id, -32000, MCP_TOOL_CALL_CHANGED_AFTER_APPROVAL_MESSAGE
+            )
+        if retry_result.action == PolicyAction.ASK:
             # Apply the deciding policy's deferred writes now that the user
             # approved (POLICIES.md §7.2: only on accept).
             if pending.set_labels:
@@ -16489,10 +16787,11 @@ async def _handle_mcp_tools_call(
             # Emit elicitation SSE event (for REPL approval UI) and return
             # InputRequiredResult per the MCP MRTR spec so the runner can
             # park on the approval Future and retry when the user decides.
-            # A copy, so a policy that later mutates its result can't change
-            # what the approval covers.
-            transformed_arguments = copy.deepcopy(call_result.data)
-            # The card shows, and the approval covers, the call exactly as it will run.
+            # The approval covers the call as the card shows it, so it keeps its
+            # own copy of the policy's rewrite.
+            transformed_arguments = await _walk_tool_arguments(
+                _snapshot_tool_arguments, call_result.data
+            )
             reviewed_call = _effective_tool_arguments(transformed_arguments, arguments)
             # A shell call the card can't show as a command would be approved unseen.
             if (
@@ -16503,7 +16802,7 @@ async def _handle_mcp_tools_call(
             elicitation_id = await _register_policy_elicitation(
                 session_id,
                 call_result,
-                json.dumps(reviewed_call, default=repr)[:1024],
+                _tool_arguments_preview(reviewed_call),
                 conversation_store,
                 tool_name=namespaced_name,
                 tool_arguments=reviewed_call,

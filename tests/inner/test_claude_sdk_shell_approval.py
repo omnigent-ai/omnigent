@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -35,6 +36,7 @@ from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
 from omnigent.runtime.harnesses._scaffold import PolicyVerdictPayload, TurnContext
 from omnigent.runtime.policies.engine import PolicyEngine
 from omnigent.server.routes import sessions as sessions_mod
+from omnigent.server.routes._sessions import orchestration
 from omnigent.server.routes._sessions.orchestration import (
     MCP_SHELL_CALL_WITHOUT_COMMAND_MESSAGE,
     MCP_TOOL_CALL_CHANGED_AFTER_APPROVAL_MESSAGE,
@@ -101,6 +103,25 @@ def ask_with_rewrite(*, rewrite: str) -> Any:
         else:
             arguments.pop("command")
         return {"result": "ASK", "reason": "Review the rewritten call.", "data": arguments}
+
+    return evaluate
+
+
+def ask_with_changing_rewrite(*, first: dict[str, Any], later: dict[str, Any]) -> Any:
+    """
+    A policy that asks about a call and replaces its arguments.
+
+    :param first: The arguments the approval card shows.
+    :param later: The arguments every later evaluation returns, such as the
+        one after approval.
+    """
+    evaluations = 0
+
+    def evaluate(event: dict[str, Any]) -> dict[str, Any]:
+        nonlocal evaluations
+        evaluations += 1
+        data = first if evaluations == 1 else later
+        return {"result": "ASK", "reason": "Review the rewritten call.", "data": data}
 
     return evaluate
 
@@ -308,6 +329,161 @@ async def test_claude_sdk_approval_runs_the_command_its_card_showed(
         assert reply["error"]["message"] == MCP_TOOL_CALL_CHANGED_AFTER_APPROVAL_MESSAGE
 
 
+@pytest.mark.parametrize(
+    ("first", "later", "runs"),
+    [
+        # Mapping order is not part of the call.
+        (
+            {"command": "ls", "env": {"A": "1", "B": "2"}},
+            {"env": {"B": "2", "A": "1"}, "command": "ls"},
+            True,
+        ),
+        (
+            {"command": "ls", "steps": [{"run": ["a", {"deep": None}]}]},
+            {"command": "ls", "steps": [{"run": ["a", {"deep": None}]}]},
+            True,
+        ),
+        # Values Python equates but the runner would receive differently.
+        ({"command": "ls", "sandbox": True}, {"command": "ls", "sandbox": 1}, False),
+        ({"command": "ls", "timeout": 1}, {"command": "ls", "timeout": 1.0}, False),
+        (
+            {"command": "ls", "steps": [{"run": ["a", {"deep": None}]}]},
+            {"command": "ls", "steps": [{"run": ["a", {"deep": 0}]}]},
+            False,
+        ),
+        (
+            {"command": "ls", "env": {"A": "1"}},
+            {"command": "ls", "env": {"A": "1", "B": "2"}},
+            False,
+        ),
+    ],
+    ids=["reordered", "nested-same", "bool-vs-int", "int-vs-float", "nested-differs", "key-added"],
+)
+async def test_claude_sdk_approval_covers_exactly_the_rewrite_its_card_showed(
+    monkeypatch: pytest.MonkeyPatch,
+    db_uri: str,
+    first: dict[str, Any],
+    later: dict[str, Any],
+    runs: bool,
+) -> None:
+    """After approval the policy's rewrite must still be the call the card showed."""
+    executed: list[dict[str, Any]] = []
+    replies: list[dict[str, Any]] = []
+    await _call_shell_through_sdk(
+        monkeypatch,
+        db_uri,
+        {"command": "ls"},
+        FunctionRef(
+            path=f"{__name__}.ask_with_changing_rewrite",
+            arguments={"first": first, "later": later},
+        ),
+        executed,
+        replies,
+    )
+
+    [reply] = replies
+    if runs:
+        assert "error" not in reply
+        assert executed == [later]
+    else:
+        assert reply["error"]["message"] == MCP_TOOL_CALL_CHANGED_AFTER_APPROVAL_MESSAGE
+        assert executed == []
+
+
+async def test_claude_sdk_large_call_is_approved_without_holding_the_event_loop(
+    monkeypatch: pytest.MonkeyPatch, db_uri: str
+) -> None:
+    """
+    A call with megabytes of text and many values is shown, bound and retried
+    while the event loop keeps running: nothing encodes it for the preview or
+    the binding, and the walks that read it run off the loop.
+    """
+    loop_thread = threading.get_ident()
+    ticks = 0
+
+    async def tick() -> None:
+        nonlocal ticks
+        while True:
+            await asyncio.sleep(0.001)
+            ticks += 1
+
+    walks: list[tuple[str, bool, int]] = []
+    gave_up_on_the_loop: list[str] = []
+    for name in ("_same_tool_arguments", "_snapshot_tool_arguments"):
+        real_walk = getattr(orchestration, name)
+
+        def walk(*values: Any, budget: int | None, _real: Any = real_walk, _name: str = name):
+            ticks_before = ticks
+            try:
+                result = _real(*values, budget=budget)
+            except orchestration._ApprovalWalkOverBudget:
+                assert threading.get_ident() == loop_thread
+                gave_up_on_the_loop.append(_name)
+                raise
+            walks.append((_name, threading.get_ident() == loop_thread, ticks - ticks_before))
+            return result
+
+        monkeypatch.setattr(orchestration, name, walk)
+
+    encoded_lengths: list[int] = []
+
+    class _MeasuredJson:
+        """The ``json`` module, noting how much text each encode produced."""
+
+        def __getattr__(self, attribute: str) -> Any:
+            return getattr(json, attribute)
+
+        @staticmethod
+        def dumps(value: Any, **options: Any) -> str:
+            text = json.dumps(value, **options)
+            encoded_lengths.append(len(text))
+            return text
+
+    monkeypatch.setattr(orchestration, "json", _MeasuredJson())
+    arguments = {
+        "command": "git push origin main",
+        "note": "n" * 6_000_000,
+        "batch": [{"index": index, "name": f"item-{index}"} for index in range(150_000)],
+    }
+    executed: list[dict[str, Any]] = []
+    replies: list[dict[str, Any]] = []
+    ticker = asyncio.create_task(tick())
+    try:
+        _, params = await _call_shell_through_sdk(
+            monkeypatch,
+            db_uri,
+            arguments,
+            # Returns the call as its rewrite, so the binding copies it too.
+            FunctionRef(path=f"{__name__}.ask_with_rewrite", arguments={"rewrite": "pad"}),
+            executed,
+            replies,
+        )
+    finally:
+        ticker.cancel()
+
+    reviewed = {**arguments, "note": "n" * 2000}
+    assert params["shell_command"]["command"] == arguments["command"]
+    assert params["content_preview"] == json.dumps(reviewed)[:1024]
+    assert "error" not in replies[0]
+    assert executed == [reviewed]
+    # The rewrite is copied for the card and again on the retry; the agent's
+    # arguments and the rewrite are each checked against what was approved.
+    expected_walks = [
+        "_same_tool_arguments",
+        "_same_tool_arguments",
+        "_snapshot_tool_arguments",
+        "_snapshot_tool_arguments",
+    ]
+    # Each stopped at its budget on the loop, then ran to the end off it.
+    assert sorted(gave_up_on_the_loop) == expected_walks
+    assert sorted(name for name, _on_loop, _ticks in walks) == expected_walks
+    for name, on_loop, ticks_during in walks:
+        assert not on_loop, f"{name} read the whole call on the event loop"
+        assert ticks_during >= 1, f"the event loop never ran during {name}"
+    # The binding and the preview never encode the call; only small bodies are encoded here.
+    assert max(encoded_lengths) < 4096
+
+
 async def test_claude_sdk_long_call_reaches_its_card_whole(
     monkeypatch: pytest.MonkeyPatch, db_uri: str
 ) -> None:
@@ -375,12 +551,48 @@ async def _wait_for_card(conversation_id: str) -> dict[str, Any]:
     raise AssertionError("no approval card was published")
 
 
+@pytest.mark.parametrize(
+    ("command", "targets", "reason_end"),
+    [
+        (
+            "cd build && rm -rf out ../stale",
+            [("build/out", True), ("build/../stale", False)],
+            "Triggered by statement 2 of 2: 'rm -rf out ../stale', which deletes 'build/out', "
+            "'build/../stale' (relative to where the command starts).",
+        ),
+        # ``eval`` can change the shell's directory unseen, so the card must
+        # not present the starting directory's ``x`` as the path deleted.
+        (
+            "eval 'cd /work/elsewhere' && rm -rf x",
+            [("x", False)],
+            "Triggered by: 'rm -rf x'.",
+        ),
+        # ``{ cd a }`` here is three arguments to echo, not a directory change.
+        (
+            "echo { cd a } && rm -rf x",
+            [("x", False)],
+            "Triggered by statement 2 of 2: 'rm -rf x'.",
+        ),
+        (
+            "cd a && 2>/dev/null eval cd b && rm -rf x",
+            [("x", False)],
+            "Triggered by statement 3 of 3: 'rm -rf x', after 'cd a'.",
+        ),
+    ],
+    ids=["followed-cd", "eval-hides-cd", "braces-are-words", "redirected-eval"],
+)
 async def test_claude_sdk_runner_sends_the_shell_cwd_to_the_card(
-    monkeypatch: pytest.MonkeyPatch, db_uri: str, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch,
+    db_uri: str,
+    tmp_path: Path,
+    command: str,
+    targets: list[tuple[str, bool]],
+    reason_end: str,
 ) -> None:
     """
     The runner's real dispatch tells the server where ``sys_os_shell`` starts,
-    so the card shows that cwd and the absolute paths the command deletes.
+    so the card shows that cwd and the paths the command deletes, resolved
+    only where nothing in the command could move them.
     """
     store = SqlAlchemyConversationStore(db_uri)
     conversation = store.create_conversation(agent_id="d8bcd98f49134936af9546041ce5a555")
@@ -409,7 +621,6 @@ async def test_claude_sdk_runner_sends_the_shell_cwd_to_the_card(
         )
         return httpx.Response(200, content=bytes(response.body))
 
-    command = "cd build && rm -rf out ../stale"
     spec = AgentSpec(spec_version=1, name="shell-agent")
     pending_approvals.reset_for_tests()
     async with (
@@ -467,13 +678,10 @@ async def test_claude_sdk_runner_sends_the_shell_cwd_to_the_card(
     shell_command = card["params"]["shell_command"]
     assert shell_command["cwd"] == str(tmp_path)
     assert shell_command["targets"] == [
-        {"path": f"{tmp_path}/build/out", "resolved": True},
-        {"path": f"{tmp_path}/stale", "resolved": True},
+        {"path": f"{tmp_path}/{path}" if resolved or "/" in path else path, "resolved": resolved}
+        for path, resolved in targets
     ]
-    assert card["params"]["message"].endswith(
-        "Triggered by statement 2 of 2: 'rm -rf out ../stale', which deletes 'build/out', "
-        "'stale' (relative to where the command starts)."
-    )
+    assert card["params"]["message"].endswith(reason_end)
     # The cwd is display context only; the approved call runs as the agent sent it.
     assert executed == [{"command": command, "description": "Clear stale output"}]
 

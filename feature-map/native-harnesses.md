@@ -159,8 +159,12 @@ implements them separately, so a fix for one harness does not reach the others.
   the operation and the statement that triggered it, the whole command with
   that statement highlighted, the directory it starts in, the paths its `rm`
   statements delete (unresolved ones marked), and, when the agent gave one, its
-  stated purpose marked as unverified agent text. Claude's own Bash permission
-  prompts use the same command layout.
+  stated purpose marked as unverified agent text. A path is shown as resolved
+  only when nothing in the command could move it; one after `eval`, `source`,
+  a `CDPATH` lookup, a login shell or `..` is marked unresolved. Claude's own
+  Bash permission prompts (the native permission-request hook, which carries
+  the call as `tool_input`, with no policy involved) use the same command
+  layout, reading the command and the agent's `description` from `tool_input`.
 - `questions`: Claude's questions show an answer form in chat. An answer
   submitted during a brief Omnigent outage still reaches Claude. If the web
   question can't be shown or its wait expires, Claude receives a request to

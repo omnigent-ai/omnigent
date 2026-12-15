@@ -30,11 +30,14 @@ from typing import Any
 import httpx
 import pytest
 
-from omnigent.runner import policy_proxy
+from omnigent.runner import create_runner_app, policy_proxy
 from omnigent.runner.policy_proxy import (
     _evaluate_policy_via_omnigent,
 )
+from omnigent.spec.types import AgentSpec
 from omnigent.util import http_retry
+from tests.runner.conftest import _FakeProcessManager, _runner_client, _ScriptedHarnessClient, _sse
+from tests.runner.helpers import NullServerClient
 
 _RUNNER_LOGGER = "omnigent.runner.app"
 
@@ -348,3 +351,91 @@ async def test_unexpected_delivery_error_stays_error(
     assert len(errors) == 1, [r.getMessage() for r in errors]
     assert "delivery unacknowledged (unexpected)" in errors[0].getMessage()
     assert getattr(errors[0], "delivery_failure_reason", None) == "unexpected"
+
+
+class _EvaluatingServerClient(NullServerClient):
+    """Server client that allows every policy evaluation and records its body."""
+
+    def __init__(self) -> None:
+        self.evaluations: list[dict[str, Any]] = []
+
+    async def post(self, url: str, **kwargs: Any) -> Any:
+        if not url.endswith("/policies/evaluate"):
+            return await super().post(url, **kwargs)
+        self.evaluations.append(kwargs["json"])
+        return httpx.Response(200, json={"result": "POLICY_ACTION_ALLOW"})
+
+
+@pytest.mark.parametrize(
+    ("event_context", "forwarded"),
+    [
+        ({"context": {"cwd": "/work/repo"}}, {"context": {"cwd": "/work/repo"}}),
+        # Anything but an object is dropped rather than sent on.
+        ({"context": "/work/repo"}, {}),
+        ({}, {}),
+    ],
+    ids=["cwd", "not-an-object", "absent"],
+)
+async def test_runner_stream_forwards_a_policy_evaluations_context(
+    monkeypatch: pytest.MonkeyPatch,
+    event_context: dict[str, Any],
+    forwarded: dict[str, Any],
+) -> None:
+    """
+    A harness's ``policy_evaluation.requested`` event, read off the turn's
+    stream, reaches the server's evaluate endpoint with the ``context`` the
+    harness reported (Claude's Bash hook sends its cwd there).
+    """
+    monkeypatch.setattr(
+        "omnigent.runtime.workflow._build_openai_agents_sdk_spawn_env", lambda spec: {}
+    )
+    data = {"name": "Bash", "arguments": {"command": "rm -rf build"}}
+    response = {"id": "resp_1", "model": "plain-agent", "created_at": 1}
+    harness = _ScriptedHarnessClient(
+        [
+            _sse({"type": "response.created", "response": {**response, "status": "in_progress"}}),
+            _sse(
+                {
+                    "type": "policy_evaluation.requested",
+                    "evaluation_id": "poleval_1",
+                    "phase": "PHASE_TOOL_CALL",
+                    "data": data,
+                    **event_context,
+                }
+            ),
+            _sse({"type": "response.completed", "response": {**response, "status": "completed"}}),
+        ]
+    )
+    server = _EvaluatingServerClient()
+    spec = AgentSpec(spec_version=1, name="plain-agent")
+
+    async def resolve_spec(agent_id: str, session_id: str | None = None) -> AgentSpec:
+        return spec
+
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(harness),  # type: ignore[arg-type]
+        spec_resolver=resolve_spec,
+        server_client=server,  # type: ignore[arg-type]
+    )
+    async with _runner_client(app) as client:
+        async with client.stream(
+            "POST",
+            "/v1/sessions/ac1dbeef245985f541fd686eb2a32b73/events?stream=true",
+            json={
+                "type": "message",
+                "role": "user",
+                "agent_id": "965906f5d9fb596610dda599a80faaee",
+                "model": "plain-agent",
+                "content": [{"type": "input_text", "text": "hi"}],
+                "harness": "openai-agents",
+            },
+        ) as stream:
+            assert stream.status_code == 200
+            async for _chunk in stream.aiter_text():
+                pass
+
+    assert server.evaluations == [
+        {"event": {"type": "PHASE_TOOL_CALL", "data": data, **forwarded}}
+    ]
+    # The verdict went back to the harness that asked.
+    assert [body.get("evaluation_id") for body in harness.patched_events] == ["poleval_1"]
