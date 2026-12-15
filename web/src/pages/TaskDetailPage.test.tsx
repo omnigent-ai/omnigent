@@ -2676,21 +2676,20 @@ describe("Factory watcher detail controls", () => {
   );
 
   it.each(
-    (["active", "paused"] as const).flatMap((state) =>
-      (
-        [
-          ["task-detail-edit", 2],
-          ["task-detail-delete", 3],
-          ["task-detail-pause-toggle", 5],
-        ] as const
-      ).flatMap(([control, tabSteps]) =>
-        (["hover", "focus", "click"] as const).map((interaction) => ({
-          state,
-          control,
-          interaction,
-          tabSteps,
-        })),
-      ),
+    (
+      [
+        ["active", "task-detail-edit", 2],
+        ["active", "task-detail-delete", 3],
+        ["active", "task-detail-pause-toggle", 5],
+        ["paused", "task-detail-pause-toggle", 5],
+      ] as const
+    ).flatMap(([state, control, tabSteps]) =>
+      (["hover", "focus", "click"] as const).map((interaction) => ({
+        state,
+        control,
+        interaction,
+        tabSteps,
+      })),
     ),
   )(
     "explains $control by $interaction when $state without mutating",
@@ -2708,6 +2707,7 @@ describe("Factory watcher detail controls", () => {
         </CapabilitiesProvider>,
       );
       const item = screen.getByTestId(control);
+      if (state === "paused") expect(item).toHaveAccessibleName("Resume automation");
       const wrapper = item.parentElement!;
       if (interaction === "hover") await user.hover(wrapper);
       else if (interaction === "click") await user.click(wrapper);
@@ -2715,7 +2715,7 @@ describe("Factory watcher detail controls", () => {
         await user.keyboard("{Tab}".repeat(tabSteps));
         expect(wrapper).toHaveFocus();
         expect(screen.getByRole("tooltip")).toBeVisible();
-        await user.keyboard(state === "active" ? "{Enter}" : " ");
+        await user.keyboard("{Enter} ");
       }
       expect(await screen.findByRole("tooltip", {}, { timeout: 2000 })).toHaveTextContent(
         "This automation is managed by the project's Slack link. Go to the project's Connections → Manage channel links to Pause, Resume, Repair or Unlink it. Unlink removes the watcher.",

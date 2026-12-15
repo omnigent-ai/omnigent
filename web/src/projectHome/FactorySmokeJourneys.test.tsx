@@ -2342,9 +2342,13 @@ it.each([
       mode === "foreign"
     ) {
       fireEvent.pointerDown(screen.getByTestId("task-row-menu"), { button: 0 });
-      expect(screen.getByTestId("task-edit")).toHaveAttribute("aria-disabled", "true");
-      expect(screen.getByTestId("task-delete")).toHaveAttribute("aria-disabled", "true");
-      expect(screen.getByTestId("task-pause-toggle")).toHaveAttribute("aria-disabled", "true");
+      for (const control of ["task-edit", "task-delete", "task-pause-toggle"]) {
+        const item = screen.getByTestId(control);
+        expect(item).toHaveAttribute("aria-disabled", "true");
+        if (mode === "generated") fireEvent.click(item);
+      }
+      expect(screen.queryByTestId("task-name-input")).toBeNull();
+      expect(server.requests.some((request) => /^(PATCH|DELETE|POST) /.test(request))).toBe(false);
       if (mode === "pending") {
         expect(screen.getByTestId("task-run-now")).toHaveAttribute("aria-disabled", "true");
         fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });

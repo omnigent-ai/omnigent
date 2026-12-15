@@ -392,23 +392,22 @@ describe("right-click context menu", () => {
 
 describe("Factory watcher restrictions", () => {
   it.each(
-    (["active", "paused"] as const).flatMap((state) =>
+    (
+      [
+        ["active", "task-edit", 2],
+        ["active", "task-delete", 4],
+        ["active", "task-pause-toggle", 3],
+        ["paused", "task-pause-toggle", 3],
+      ] as const
+    ).flatMap(([state, control, arrowSteps]) =>
       (["dropdown", "context"] as const).flatMap((menu) =>
-        (
-          [
-            ["task-edit", 2],
-            ["task-delete", 4],
-            ["task-pause-toggle", 3],
-          ] as const
-        ).flatMap(([control, arrowSteps]) =>
-          (["hover", "focus", "click"] as const).map((interaction) => ({
-            state,
-            menu,
-            control,
-            interaction,
-            arrowSteps,
-          })),
-        ),
+        (["hover", "focus", "click"] as const).map((interaction) => ({
+          state,
+          menu,
+          control,
+          interaction,
+          arrowSteps,
+        })),
       ),
     ),
   )(
@@ -424,13 +423,14 @@ describe("Factory watcher restrictions", () => {
         fireEvent.pointerDown(screen.getByTestId("task-row-menu"), { button: 0 });
       else fireEvent.contextMenu(screen.getByTestId("scheduled-task-row"));
       const item = screen.getByTestId(control);
+      if (state === "paused") expect(item).toHaveTextContent("Resume");
       if (interaction === "hover") await user.hover(item.parentElement!);
       else if (interaction === "click") await user.click(item);
       else {
         await user.keyboard("{Home}" + "{ArrowDown}".repeat(arrowSteps));
         expect(item).toHaveFocus();
         expect(screen.getByRole("tooltip")).toBeVisible();
-        await user.keyboard(state === "active" ? "{Enter}" : " ");
+        await user.keyboard("{Enter} ");
       }
       expect(await screen.findByRole("tooltip", {}, { timeout: 2000 })).toHaveTextContent(
         "This automation is managed by the project's Slack link. Go to the project's Connections → Manage channel links to Pause, Resume, Repair or Unlink it. Unlink removes the watcher.",

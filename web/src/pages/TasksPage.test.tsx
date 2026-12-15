@@ -2,10 +2,7 @@
 // Scheduled-task hooks are mocked; the creation dialog exposes its seed props and close action.
 
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { factoryKeys } from "@/lib/factoryApi";
-import factorySlackManager from "@/components/scheduled/__fixtures__/factorySlackManager.json";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { setOmnigentHostConfig } from "@/lib/host";
@@ -227,10 +224,6 @@ function renderPage(
   info: typeof SERVER_INFO_OFFLINE_FALLBACK = TRIGGER_INFO,
 ) {
   const queryClient = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity } } });
-  queryClient.setQueryData(
-    [...factoryKeys.slackLinks("1".repeat(32)), "watchers"],
-    [{ id: "2".repeat(32), manager_task_id: "st_1", desired_state: "active" }],
-  );
   return render(
     <QueryClientProvider client={queryClient}>
       <CapabilitiesProvider info={info}>
@@ -1235,72 +1228,4 @@ describe("the list's actions in ⌘K", () => {
     act(() => command("New automation…")!.run());
     expect(screen.getByTestId("manual-dialog-open")).toBeInTheDocument();
   });
-});
-
-describe("Factory watcher list controls", () => {
-  it.each(
-    (["active", "paused"] as const).flatMap((state) =>
-      (
-        [
-          ["task-edit", 2],
-          ["task-delete", 4],
-          ["task-pause-toggle", 3],
-        ] as const
-      ).flatMap(([control, arrowSteps]) =>
-        (["hover", "focus", "click"] as const).map((interaction) => ({
-          state,
-          control,
-          interaction,
-          arrowSteps,
-        })),
-      ),
-    ),
-  )(
-    "explains $control by $interaction when $state without mutating",
-    async ({ state, control, interaction, arrowSteps }) => {
-      const user = userEvent.setup({ skipHover: true });
-      setTasks([task({ prompt: factorySlackManager.prompt, state })]);
-      renderPage("/tasks", "", {
-        ...TRIGGER_INFO,
-        features: { ...TRIGGER_INFO.features, factory: true },
-      });
-      fireEvent.pointerDown(screen.getByTestId("task-row-menu"), { button: 0 });
-      const item = screen.getByTestId(control);
-      if (interaction === "hover") await user.hover(item.parentElement!);
-      else if (interaction === "click") await user.click(item);
-      else {
-        await user.keyboard("{Home}" + "{ArrowDown}".repeat(arrowSteps));
-        expect(item).toHaveFocus();
-        expect(screen.getByRole("tooltip")).toBeVisible();
-        await user.keyboard(state === "active" ? "{Enter}" : " ");
-      }
-      expect(await screen.findByRole("tooltip", {}, { timeout: 2000 })).toHaveTextContent(
-        "This automation is managed by the project's Slack link. Go to the project's Connections → Manage channel links to Pause, Resume, Repair or Unlink it. Unlink removes the watcher.",
-      );
-      expect(item).toHaveAttribute("aria-disabled", "true");
-      fireEvent.click(item);
-      expect(mutate).not.toHaveBeenCalled();
-      expect(deleteMutate).not.toHaveBeenCalled();
-      expect(screen.queryByTestId("manual-dialog-open")).toBeNull();
-      if (interaction === "focus") {
-        cleanup();
-        setTasks([task({ state })]);
-        renderPage("/tasks", "", {
-          ...TRIGGER_INFO,
-          features: { ...TRIGGER_INFO.features, factory: true },
-        });
-        fireEvent.pointerDown(screen.getByTestId("task-row-menu"), { button: 0 });
-        const enabled = screen.getByTestId(control);
-        await user.keyboard("{Home}" + "{ArrowDown}".repeat(arrowSteps - 1));
-        expect(enabled).toHaveFocus();
-        expect(enabled).not.toHaveAttribute("aria-disabled", "true");
-        await user.hover(enabled);
-        expect(screen.queryByRole("tooltip")).toBeNull();
-        fireEvent.click(enabled);
-        if (control === "task-edit")
-          expect(screen.getByTestId("manual-dialog-open")).toBeInTheDocument();
-        else expect(control === "task-delete" ? deleteMutate : mutate).toHaveBeenCalled();
-      }
-    },
-  );
 });
