@@ -2503,10 +2503,9 @@ class _RunnerLogFiles:
 
 @dataclass(frozen=True)
 class _TestLogStart:
-    """Shared-server log sizes when a test began, so a failure copies only its own lines."""
+    """Log sizes when a test began, so a failure copies only the lines written after them."""
 
     offsets: dict[Path, int]
-    respawns_before: int
 
 
 _TEST_LOG_START_KEY = pytest.StashKey[_TestLogStart]()
@@ -2537,29 +2536,57 @@ def _shared_log_sources() -> list[tuple[str, Path]]:
     return sources
 
 
-@pytest.fixture(autouse=True)
-def _shared_server_log_start(request: pytest.FixtureRequest) -> None:
-    """Record shared-server log sizes and respawn count, so a failure copies this test's lines."""
-    request.node.stash[_TEST_LOG_START_KEY] = _TestLogStart(
-        offsets={path: _file_size(path) for _, path in _shared_log_sources()},
-        respawns_before=len(_respawn_runner_logs()),
+def _known_log_sources(respawns: list[_RunnerLogFiles]) -> list[tuple[str, Path]]:
+    """Name and path of every log the shared server and the given respawned runners write."""
+    sources = _shared_log_sources()
+    for number, respawn in enumerate(respawns, 1):
+        sources += [
+            (f"respawn-{number}-{path.name}", path)
+            for path in sorted(respawn.stdio_dir.glob("*.log"))
+        ]
+        sources.append((f"respawn-{number}-runner-process.log", respawn.process_log))
+    return sources
+
+
+def _record_test_log_start(stash: pytest.Stash) -> None:
+    """Record every known log's size now, so a failure copies only what is written later."""
+    stash[_TEST_LOG_START_KEY] = _TestLogStart(
+        offsets={path: _file_size(path) for _, path in _known_log_sources(_respawn_runner_logs())}
     )
 
 
-def _write_log_tail(target: Path, source: Path, start_offset: int = 0) -> None:
+@pytest.fixture(autouse=True)
+def _shared_server_log_start(request: pytest.FixtureRequest) -> None:
+    """Record log sizes at test start, so a failure copies this test's lines."""
+    _record_test_log_start(request.node.stash)
+
+
+def _write_log_tail(
+    target: Path,
+    source: Path,
+    start_offset: int = 0,
+    *,
+    after_measure: Callable[[], None] | None = None,
+) -> None:
     """Copy up to ``_FAILURE_LOG_TAIL_BYTES`` of ``source`` written after ``start_offset``.
 
-    A file shorter than ``start_offset`` was truncated, so its tail is copied instead.
-    A cut at the cap starts at a whole line."""
+    Only bytes before the measured end are copied, so appends made during the copy
+    cannot push the artifact past the cap. A file shorter than ``start_offset`` was
+    truncated, so its tail is copied instead. A cut at the cap starts at a whole line.
+    ``after_measure`` runs between measuring and reading; tests use it to append."""
     try:
         with source.open("rb") as handle:
-            size = handle.seek(0, os.SEEK_END)
-            begin = start_offset if start_offset <= size else 0
-            offset = max(begin, size - _FAILURE_LOG_TAIL_BYTES)
+            end = handle.seek(0, os.SEEK_END)
+            if after_measure is not None:
+                after_measure()
+            begin = start_offset if start_offset <= end else 0
+            offset = max(begin, end - _FAILURE_LOG_TAIL_BYTES)
             handle.seek(offset)
-            if offset > begin:
-                handle.readline()
-            target.write_bytes(handle.read())
+            data = handle.read(end - offset)
+        if offset > begin:
+            newline = data.find(b"\n")
+            data = data[newline + 1 :] if newline >= 0 else b""
+        target.write_bytes(data)
     except OSError as exc:
         target.write_text(f"could not read {source}: {exc}\n")
 
@@ -2603,15 +2630,8 @@ def _write_shared_server_failure_artifacts(item: pytest.Item) -> None:
         return
     output_dir = Path(output_path)
     output_dir.mkdir(parents=True, exist_ok=True)
-    sources = _shared_log_sources()
-    for number, respawn in enumerate(_respawn_runner_logs()[start.respawns_before :], 1):
-        sources += [
-            (f"respawn-{number}-{path.name}", path)
-            for path in sorted(respawn.stdio_dir.glob("*.log"))
-        ]
-        sources.append((f"respawn-{number}-runner-process.log", respawn.process_log))
     failures: list[str] = []
-    for name, source in sources:
+    for name, source in _known_log_sources(_respawn_runner_logs()):
         try:
             _write_log_tail(output_dir / name, source, start.offsets.get(source, 0))
         except OSError as exc:
