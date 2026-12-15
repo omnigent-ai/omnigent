@@ -17,6 +17,7 @@ import re
 import sys
 import tempfile
 import time
+from collections import Counter
 from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC
@@ -1246,21 +1247,149 @@ def _elicitation_resolve_session_id(sdk_event: object, fallback_session_id: str)
     return getattr(sdk_event, "target_session_id", None) or fallback_session_id
 
 
-def _stream_event_item_id(event: object) -> str | None:
-    """Return the id of the transcript item a stream event carries, if any.
+# Stored item types a stream catch-up renders: the ones it can match against what
+# the stream already showed.
+_CATCH_UP_ITEM_TYPES = frozenset({"message", "function_call", "function_call_output"})
+
+
+def _assistant_text(item: Mapping[str, object]) -> str:
+    """Join a message item's ``output_text`` blocks, as streamed deltas join.
+
+    :param item: A message item, e.g. ``{"content": [{"type": "output_text",
+        "text": "hi"}]}``.
+    :returns: The joined text, ``""`` when there is none.
+    """
+    content = item.get("content")
+    if not isinstance(content, list):
+        return ""
+    return "".join(
+        str(block.get("text", ""))
+        for block in content
+        if isinstance(block, dict) and block.get("type") == "output_text"
+    )
+
+
+def _item_keys(item: Mapping[str, object]) -> list[tuple[str, str]]:
+    """Keys that identify an item both live and once stored.
+
+    The server stores relayed tool and message items under its own ids, while
+    the live event keeps the runner's id, so the id alone can't match them.
+    A call id or the message text does.
+
+    :param item: A live or stored item dict.
+    :returns: ``("id", <id>)`` plus ``(<type>, <call id>)`` for tool items or
+        ``(<role>, <text>)`` for messages, where present.
+    """
+    keys: list[tuple[str, str]] = []
+    item_id = item.get("id")
+    if isinstance(item_id, str):
+        keys.append(("id", item_id))
+    item_type = item.get("type")
+    call_id = item.get("call_id")
+    if item_type in ("function_call", "function_call_output") and isinstance(call_id, str):
+        keys.append((item_type, call_id))
+    if item_type == "message":
+        text = _assistant_text(item) or _extract_message_text(item)
+        if text:
+            keys.append((str(item.get("role")), text))
+    return keys
+
+
+def _stream_event_item(event: object) -> dict[str, object] | None:
+    """Return the transcript item a stream event carries, if any.
 
     :param event: A parsed session stream event.
-    :returns: The item id for ``response.output_item.done`` and
-        ``session.input.consumed`` events, e.g. ``"msg_abc123"``; else ``None``.
+    :returns: The item for ``response.output_item.done``, a user message item
+        for ``session.input.consumed``, else ``None``.
     """
     from omnigent.server.schemas import OutputItemDoneEvent, SessionInputConsumedEvent
 
     if isinstance(event, OutputItemDoneEvent):
-        item_id = event.item.get("id")
-        return item_id if isinstance(item_id, str) else None
+        return event.item
     if isinstance(event, SessionInputConsumedEvent):
-        return event.data.item_id
+        return {**event.data.data, "id": event.data.item_id, "type": event.data.type}
     return None
+
+
+class _StreamGapTracker:
+    """Where the REPL's transcript stands, so a stream reopen can catch up.
+
+    Only ids known to be stored move the cursor: the resumed history, a
+    consumed input, and a catch-up page. Items shown live since then are
+    remembered by :func:`_item_keys`, so a catch-up skips them; items a
+    catch-up showed are remembered too, so their live copies are skipped.
+    """
+
+    def __init__(self) -> None:
+        # False until the transcript position is known (attach, or a new session).
+        self.known = False
+        # Newest stored item shown; None means the transcript start.
+        self.cursor: str | None = None
+        # A reopen hasn't caught up yet; live items must not move the cursor.
+        self.pending = False
+        self._seen_live: Counter[tuple[str, str]] = Counter()
+        self._caught_up: Counter[tuple[str, str]] = Counter()
+
+    def start_at(self, cursor: str | None) -> None:
+        """Mark the transcript position as known, at stored item *cursor*."""
+        self.known, self.cursor, self.pending = True, cursor, False
+        self._seen_live.clear()
+        self._caught_up.clear()
+
+    def forget(self) -> None:
+        """Drop the position, e.g. when the stream moves to another session."""
+        self.start_at(None)
+        self.known = False
+
+    def is_caught_up_copy(self, item: Mapping[str, object]) -> bool:
+        """Whether a live *item* was already shown by a catch-up (consumes the match)."""
+        return _consume_match(self._caught_up, item)
+
+    def note_live(self, item: Mapping[str, object], *, stored_id: bool) -> None:
+        """Record an item the stream showed.
+
+        :param item: The item.
+        :param stored_id: The item's id is a stored one (a consumed input).
+        """
+        if not self.known:
+            return
+        item_id = item.get("id")
+        if stored_id and not self.pending and isinstance(item_id, str):
+            # Everything shown before it is older than the new cursor.
+            self.start_at(item_id)
+        self._seen_live.update(_item_keys(item))
+
+    def missed(self, items: list[dict[str, object]], *, complete: bool) -> list[dict[str, object]]:
+        """Settle a catch-up page and return the items it should render.
+
+        :param items: The stored items after :attr:`cursor`, oldest first.
+        :param complete: The page holds every such item.
+        :returns: The renderable items the stream didn't show.
+        """
+        missed = [
+            item
+            for item in items
+            if item.get("type") in _CATCH_UP_ITEM_TYPES
+            and not _consume_match(self._seen_live, item)
+        ]
+        last_id = items[-1].get("id") if items else None
+        if isinstance(last_id, str):
+            self.cursor = last_id
+        self._seen_live.clear()
+        self._caught_up.clear()
+        for item in missed:
+            self._caught_up.update(_item_keys(item))
+        self.pending = not complete
+        return missed
+
+
+def _consume_match(seen: Counter[tuple[str, str]], item: Mapping[str, object]) -> bool:
+    """Consume one of *item*'s keys from *seen*; return whether one matched."""
+    for key in _item_keys(item):
+        if seen[key] > 0:
+            seen[key] -= 1
+            return True
+    return False
 
 
 def _missed_item_event(item: dict[str, object]) -> object:
@@ -1543,14 +1672,12 @@ class _SessionsChatReplAdapter:
         self._stream_task: asyncio.Task[None] | None = None
         # Set once the current stream subscription registers or its attempt ends.
         self._stream_ready = asyncio.Event()
-        # Newest transcript item this REPL has shown (from the stream or the
-        # resumed history). A reopened stream doesn't replay what it missed,
-        # so the pump reads the items after it once per reopen.
-        self._last_item_id: str | None = None
-        # Set by run_repl: commits in-flight streamed prose before caught-up
-        # items render, so a reply that finished in the gap isn't suppressed
-        # as already streamed.
-        self._on_stream_gap: Callable[[], object] | None = None
+        # A reopened stream doesn't replay what it missed, so each reopen reads
+        # the stored items after the last one shown, once.
+        self._gap = _StreamGapTracker()
+        # Set by run_repl: settles in-flight streamed prose before caught-up
+        # items render, returning the ids of items it finished rendering.
+        self._on_stream_gap: Callable[[list[dict[str, object]]], set[str]] | None = None
         self._recover_task: asyncio.Task[None] | None = None
         self._recover_lock = asyncio.Lock()
         self._bind_lock = asyncio.Lock()
@@ -1863,7 +1990,8 @@ class _SessionsChatReplAdapter:
         async with self._ensure_session_lock:
             if self._session_id is not None and self._stream_task is not None:
                 return self._session_id
-            if self._session_id is None:
+            created = self._session_id is None
+            if created:
                 if self._session_bundle is not None:
                     await self._create_session_from_bundle(pending_debug=_dbg)
                 else:
@@ -1880,6 +2008,8 @@ class _SessionsChatReplAdapter:
             await self._bind_runner_if_needed()
             if self._stream_task is None:
                 await self._start_stream_pump()
+                if created:
+                    self._gap.start_at(None)
             if self._runner_recover is not None and self._recover_task is None:
                 self._recover_task = asyncio.create_task(
                     self._runner_recover_watch(),
@@ -2395,7 +2525,7 @@ class _SessionsChatReplAdapter:
         lose e.g. the approval prompt for the message posted right after this.
         """
         self._stream_ready.clear()
-        self._last_item_id = None
+        self._gap.forget()
         # Its reconnects run in the background, so a rate limit on them is waited out silently.
         self._stream_task = asyncio.create_task(
             self._stream_pump(),
@@ -2430,10 +2560,11 @@ class _SessionsChatReplAdapter:
 
         The stream doesn't replay what was published while it was down, so
         each reopen reads the items after the last one shown, once, and
-        renders them before any live event (see :meth:`_read_missed_items`).
+        renders them before any live event (see :meth:`_catch_up`).
 
         Cancelled on REPL exit via ``_stream_task.cancel()``.
         """
+        from omnigent.server.schemas import OutputItemDoneEvent as _OIDE
         from omnigent.server.schemas import SessionStatusEvent as _StatusEv
 
         _dbg = bool(os.environ.get("OMNIGENT_SESSIONS_ADAPTER_DEBUG"))
@@ -2441,14 +2572,13 @@ class _SessionsChatReplAdapter:
         max_backoff = 5.0
         assert self._session_id is not None
         reopening = False
-        # Items the last catch-up rendered; their live copies are skipped.
-        caught_up: set[str] = set()
         while True:
-            catch_up: asyncio.Task[list[dict[str, object]] | None] | None = None
+            catch_up: asyncio.Task[None] | None = None
             opened: asyncio.Event | None = None
-            if reopening and self._on_event is not None and self._last_item_id is not None:
+            if reopening and self._on_event is not None and self._gap.known:
+                self._gap.pending = True
                 opened = asyncio.Event()
-                catch_up = asyncio.create_task(self._read_missed_items(self._last_item_id, opened))
+                catch_up = asyncio.create_task(self._catch_up(opened))
             reopening = True
             try:
                 if _dbg:
@@ -2464,14 +2594,15 @@ class _SessionsChatReplAdapter:
                 )
                 async for event in stream:
                     if catch_up is not None:
-                        caught_up = self._render_missed_items(await catch_up)
+                        # The gap renders before any live event.
+                        await catch_up
                         catch_up = None
                     self._stream_ready.set()
-                    item_id = _stream_event_item_id(event)
-                    if item_id is not None:
-                        if item_id in caught_up:
+                    item = _stream_event_item(event)
+                    if item is not None:
+                        if self._gap.is_caught_up_copy(item):
                             continue
-                        self._last_item_id = item_id
+                        self._gap.note_live(item, stored_id=not isinstance(event, _OIDE))
                     if isinstance(event, _StatusEv) and event.status in (
                         "idle",
                         "waiting",
@@ -2483,7 +2614,7 @@ class _SessionsChatReplAdapter:
                     if self._on_event is not None:
                         self._on_event(event)
                 if catch_up is not None and opened is not None and opened.is_set():
-                    caught_up = self._render_missed_items(await catch_up)
+                    await catch_up
                     catch_up = None
                 # Clean close (server sent [DONE]). Reopen.
                 self._stream_ready.set()
@@ -2494,7 +2625,7 @@ class _SessionsChatReplAdapter:
                     catch_up.cancel()
                 raise
             except Exception as exc:  # noqa: BLE001 — reconnect on any error
-                # The next reopen reads from the same item again.
+                # The next reopen reads from the same stored item again.
                 if catch_up is not None:
                     catch_up.cancel()
                 # A failed attempt will not register; don't hold up the post.
@@ -2542,53 +2673,37 @@ class _SessionsChatReplAdapter:
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2, max_backoff)
 
-    async def _read_missed_items(
-        self, after_item_id: str, opened: asyncio.Event
-    ) -> list[dict[str, object]] | None:
-        """Read the items saved after *after_item_id*, once the reopened stream is up.
+    async def _catch_up(self, opened: asyncio.Event) -> None:
+        """Render the stored items saved since the last one shown, once the stream reopens.
 
-        Waiting for the stream to open first means nothing saved after this
-        read can fall between it and the live tail. One bounded page per
-        reopen: a gap of seconds holds a few items, not a page.
+        Reading only after the new stream is accepted means anything saved
+        later arrives live. It renders as soon as the read returns, so a
+        stream that stays quiet after reopening still shows the gap. One
+        bounded page per reopen: a gap of seconds holds a few items.
 
-        :param after_item_id: Newest item already shown, e.g. ``"msg_abc123"``.
         :param opened: Set by the SDK once the server accepts the stream.
-        :returns: The missed items, oldest first, or ``None`` if the read
-            failed (the next reopen tries again from the same item).
         """
         await opened.wait()
         assert self._session_id is not None
         try:
             page = await self._client.sessions.list_items(
                 self._session_id,
-                after=after_item_id,
+                after=self._gap.cursor,
                 limit=_STREAM_CATCH_UP_LIMIT,
             )
-        except Exception as exc:  # noqa: BLE001 — best effort; the stream itself is up
+        except Exception as exc:  # noqa: BLE001 — best effort; the next reopen retries
             _log.info("Could not read items missed while the stream was down: %s", exc)
-            return None
+            return
         if page.has_more:
             _log.info("More than %d items landed while the stream was down", len(page.data))
-        return [item for item in page.data if isinstance(item, dict)]
-
-    def _render_missed_items(self, items: list[dict[str, object]] | None) -> set[str]:
-        """Render items the stream missed through the live event callback.
-
-        :param items: Result of :meth:`_read_missed_items`.
-        :returns: The ids rendered, so their live copies can be skipped.
-        """
-        if not items or self._on_event is None:
-            return set()
-        if self._on_stream_gap is not None:
-            self._on_stream_gap()
-        rendered: set[str] = set()
-        for item in items:
-            item_id = item.get("id")
-            if isinstance(item_id, str):
-                self._last_item_id = item_id
-                rendered.add(item_id)
-            self._on_event(_missed_item_event(item))
-        return rendered
+        items = [item for item in page.data if isinstance(item, dict)]
+        missed = self._gap.missed(items, complete=not page.has_more)
+        if not missed or self._on_event is None:
+            return
+        finished = self._on_stream_gap(missed) if self._on_stream_gap is not None else set()
+        for item in missed:
+            if item.get("id") not in finished:
+                self._on_event(_missed_item_event(item))
 
     async def _wait_for_turn_done(self, session_id: str) -> None:
         """Wait for the in-flight turn, checking the snapshot as a backstop.
@@ -3759,6 +3874,42 @@ async def run_repl(
         _saw_text_deltas = False
         return flush_items
 
+    def _settle_inflight_text_for_catch_up(missed: list[dict[str, object]]) -> set[str]:
+        """
+        Settle streamed prose cut off by a stream gap before missed items render.
+
+        When a missed assistant message continues the prose streamed before
+        the gap, stream just its missing tail into the same block, so the
+        prefix isn't printed twice. Otherwise commit the in-flight prose, so a
+        missed message renders rather than being taken as already streamed.
+
+        :param missed: Stored items the stream missed, oldest first.
+        :returns: Ids of the items finished here, which must not render again.
+        """
+        from omnigent_client import TextChunk
+
+        replies = [
+            item
+            for item in missed
+            if item.get("type") == "message" and item.get("role") == "assistant"
+        ]
+        if not _saw_text_deltas or not replies:
+            return set()
+        streamed = "".join(_prose_tracker.segment_parts)
+        for item in replies:
+            text = _assistant_text(item)
+            if streamed and text.startswith(streamed):
+                if tail := text[len(streamed) :]:
+                    _prose_tracker.on_delta(tail)
+                    for out in fmt.format_text_chunk(TextChunk(text=tail)):
+                        host.output(out)
+                _flush_inflight_assistant_text()
+                _prose_tracker.consume_match(item)
+                item_id = item.get("id")
+                return {item_id} if isinstance(item_id, str) else set()
+        _flush_inflight_assistant_text()
+        return set()
+
     def _spawn_metadata_refresh() -> None:
         """
         Fire a background re-sync of session metadata from a snapshot.
@@ -4344,7 +4495,7 @@ async def run_repl(
             return
 
     session._on_event = _render_session_event
-    session._on_stream_gap = _flush_inflight_assistant_text
+    session._on_stream_gap = _settle_inflight_text_for_catch_up
 
     def _maybe_log_tape_entry(entry: TapeEntry) -> None:
         """Write a tape entry to the JSONL log if the handle is open.
@@ -6045,12 +6196,10 @@ async def _attach_to_conversation(
         await session._ensure_session()
 
     items = await _list_all_conversation_items(client, conversation_id)
-    # Items from here on are caught up after a stream gap; ones the stream
-    # already showed since it opened are newer, so keep those.
-    if isinstance(session, _SessionsChatReplAdapter) and session._last_item_id is None and items:
-        newest_id = items[-1].get("id")
-        if isinstance(newest_id, str):
-            session._last_item_id = newest_id
+    # A stream gap from here on is caught up from the newest item shown.
+    if isinstance(session, _SessionsChatReplAdapter) and not session._gap.known:
+        newest_id = items[-1].get("id") if items else None
+        session._gap.start_at(newest_id if isinstance(newest_id, str) else None)
 
     last_response_id = None
     for item in reversed(items):

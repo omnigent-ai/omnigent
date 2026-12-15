@@ -1,24 +1,8 @@
-"""
-REPL stream-gap catch-up e2e test.
+"""A reply saved while the REPL's session stream is reconnecting is shown once after the reopen.
 
-User journey: attach the terminal REPL to a live session and send a message.
-While the agent is still working, the REPL's live event stream
-(``GET /v1/sessions/{id}/stream``) is cut and every reopen fails with
-``502 Bad Gateway`` for 15 s, as during a deploy or an ingress recycle. The
-reply lands on the server inside that window. Once the stream reopens, the
-reply must appear on screen, once.
-
-The stream has no replay, so without a catch-up read after the reopen the
-reply is stored on the server but never shown in the terminal.
-
-The fault is injected by an HTTP-aware TCP proxy between the REPL and the
-server. It follows each request on a keep-alive connection, so it can cut the
-connection carrying the live stream and answer new stream opens with 502
-while every other request passes through untouched.
-
-Usage::
-
-    python -m pytest tests/e2e/test_repl_stream_gap_catch_up_e2e.py -v --timeout=300
+The fault proxy follows each request on a keep-alive connection, so it can cut
+the connection carrying the live stream and answer stream reopens with 502
+while every other request passes through.
 """
 
 from __future__ import annotations
@@ -47,12 +31,8 @@ from tests.e2e.conftest import configure_mock_llm, find_free_port, reset_mock_ll
 pexpect = pytest.importorskip("pexpect")
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
-# The reply is held this long, so it lands while the stream is down.
-_REPLY_DELAY_S = 6.0
-# When the stream is cut after the message is sent.
+# How long after sending a held reply's stream is cut; the reply is held 6 s.
 _CUT_AFTER_S = 2.0
-# How long stream reopens fail.
-_OUTAGE_S = 15.0
 _BAD_GATEWAY = (
     b"HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\n"
     b"Content-Length: 11\r\nConnection: close\r\n\r\nBad Gateway"
@@ -76,19 +56,19 @@ class _StreamFaultProxy:
         self.cuts = 0
         self.rejected_opens = 0
         self.stream_opens = 0
-        self._fail_until = 0.0
+        self._failing = False
         self._live_streams: set[asyncio.StreamWriter] = set()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
         self._ready = threading.Event()
 
-    def cut_streams_and_fail_reopens(self, seconds: float) -> None:
-        """Cut every live stream connection; answer stream opens with 502 for *seconds*."""
+    def cut_streams_and_fail_reopens(self) -> None:
+        """Cut every live stream connection; answer stream opens with 502 until lifted."""
         assert self._loop is not None
         done = threading.Event()
 
         def _apply() -> None:
-            self._fail_until = time.monotonic() + seconds
+            self._failing = True
             for writer in list(self._live_streams):
                 self.cuts += 1
                 writer.transport.abort()
@@ -97,6 +77,10 @@ class _StreamFaultProxy:
 
         self._loop.call_soon_threadsafe(_apply)
         assert done.wait(timeout=10), "proxy loop did not apply the fault"
+
+    def allow_reopens(self) -> None:
+        """Let stream opens through again."""
+        self._failing = False
 
     async def _handle(self, creader: asyncio.StreamReader, cwriter: asyncio.StreamWriter) -> None:
         try:
@@ -133,7 +117,7 @@ class _StreamFaultProxy:
                         head = buf[: end + 4]
                         buf = buf[end + 4 :]
                         if _STREAM_REQUEST.match(head):
-                            if time.monotonic() < self._fail_until:
+                            if self._failing:
                                 self.rejected_opens += 1
                                 cwriter.write(_BAD_GATEWAY)
                                 with contextlib.suppress(ConnectionError, OSError):
@@ -375,57 +359,77 @@ def _clean_exit(child: Any) -> None:
         child.terminate(force=True)
 
 
+def _stored_reply(server_url: str, session_id: str, marker: str) -> bool:
+    """Whether the server has saved an item containing *marker* (read directly, not proxied)."""
+    with httpx.Client(base_url=server_url, timeout=30.0) as client:
+        resp = client.get(f"/v1/sessions/{session_id}/items", params={"limit": 100})
+    return marker in resp.text
+
+
+@pytest.mark.parametrize("cut", ["before_first_token", "mid_reply"])
 def test_repl_shows_reply_that_landed_while_stream_was_down(
     proxied_session: _ProxiedSession,
     tmp_path: Path,
+    cut: str,
 ) -> None:
-    """A reply saved while the stream reconnects is shown once after the reopen.
+    """Cut the stream mid-turn, keep reopens failing until the reply is saved, then lift.
 
-    Journey: attach → send a message whose reply takes 6 s → at +2 s the live
-    stream is cut and reopens get 502 for 15 s → the reply is saved at ~+6 s.
-    Expected: once the stream reopens, the reply is on screen exactly once.
+    ``before_first_token``: the reply is held 6 s and the cut comes at +2 s.
+    ``mid_reply``: the reply streams word by word and the cut comes once its
+    first words are on screen. Either way, the whole reply must end up on
+    screen exactly once.
     """
     sess = proxied_session
     token = uuid.uuid4().hex[:8]
-    reply = f"STREAM_GAP_REPLY_{token}"
-    configure_mock_llm(
-        sess.mock_url,
-        [{"text": f"{reply} alpha bravo", "delay": _REPLY_DELAY_S}],
-        key=sess.model,
-    )
+    first, last = f"GAP_START_{token}", f"GAP_END_{token}"
+    words = " ".join(f"w{i}" for i in range(30))
+    response: dict[str, object] = {"text": f"{first} {words} {last}"}
+    if cut == "mid_reply":
+        response.update(stream=True, chunk_delay=0.3)
+    else:
+        response["delay"] = 6.0
+    configure_mock_llm(sess.mock_url, [response], key=sess.model)
     env = _build_repl_env(tmp_path / "home")
     child = pexpect.spawn(
         sys.executable,
-        ["-m", "omnigent.cli", "attach", sess.session_id, "--server", sess.proxy_url],
+        # ``-m omnigent`` runs ``main()``, the installed ``omnigent`` entry point.
+        ["-m", "omnigent", "attach", sess.session_id, "--server", sess.proxy_url],
         env=env,
         cwd=str(_REPO_ROOT),
         encoding="utf-8",
         codec_errors="replace",
         timeout=120,
-        dimensions=(40, 120),
+        # Tall enough that reconnect logging can't scroll the reply away.
+        dimensions=(200, 120),
     )
     screen = TerminalScreen(child)
     try:
         screen.wait_for(lambda text: "❯" in text, timeout=90, what="the REPL prompt")
         child.send(f"please answer {token}\r")
-        _watch(screen, _CUT_AFTER_S)
-        sess.proxy.cut_streams_and_fail_reopens(_OUTAGE_S)
-        # The outage, the REPL's reopen backoff (up to 5 s), and slack.
-        text = _watch(screen, _OUTAGE_S + 15.0)
+        if cut == "mid_reply":
+            screen.wait_for(lambda text: first in text, timeout=60, what="the reply's first words")
+            assert last not in screen.text(), "the reply finished before the cut"
+        else:
+            _watch(screen, _CUT_AFTER_S)
+        sess.proxy.cut_streams_and_fail_reopens()
+        deadline = time.monotonic() + 60.0
+        while not _stored_reply(sess.server_url, sess.session_id, last):
+            assert time.monotonic() < deadline, "the reply was never saved on the server"
+            _watch(screen, 0.5)
+        assert last not in screen.text(), "the reply reached the screen while the stream was cut"
+        _watch(screen, 2.0)
+        sess.proxy.allow_reopens()
+        # The REPL's reopen backoff is up to 5 s.
+        with contextlib.suppress(TimeoutError):
+            screen.wait_for(lambda text: last in text, timeout=20, what="the whole reply")
+        text = _watch(screen, 3.0)
 
         assert sess.proxy.cuts >= 1, "no live stream was cut; the fault was not injected"
         assert sess.proxy.rejected_opens >= 1, "no stream reopen was rejected with 502"
-        with httpx.Client(base_url=sess.server_url, timeout=30.0) as client:
-            items = client.get(
-                f"/v1/sessions/{sess.session_id}/items", params={"limit": 100}
-            ).json()["data"]
-        assert any(reply in str(item) for item in items), (
-            "the reply was never saved on the server; the turn did not run"
-        )
-        shown = text.count(reply)
-        assert shown == 1, (
-            f"the reply saved on the server is on screen {shown} times, expected once.\n"
-            f"Screen:\n{text}"
+        counts = (text.count(first), text.count(last))
+        assert counts == (1, 1), (
+            f"the reply saved on the server is on screen as (start, end) = {counts}, "
+            f"expected exactly once.\nScreen:\n{text}"
         )
     finally:
         _clean_exit(child)
