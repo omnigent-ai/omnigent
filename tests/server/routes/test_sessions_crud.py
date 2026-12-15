@@ -681,22 +681,25 @@ async def test_get_session_reports_and_logs_input_dropped_past_the_cap(
     session_id: str,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """One message past the cap is counted in the snapshot and logged without its content."""
+    """Three messages past the cap are counted in the snapshot; the log names two of them."""
     cap = pending_inputs._MAX_ENTRIES_PER_CONVERSATION
     caplog.set_level(logging.WARNING, logger=pending_inputs.__name__)
     try:
         pending_ids = [
             pending_inputs.record(session_id, [{"type": "input_text", "text": f"secret {i}"}])
-            for i in range(cap + 1)
+            for i in range(cap + 3)
         ]
         resp = await client.get(f"/v1/sessions/{session_id}")
         assert resp.status_code == 200, resp.text
         body = resp.json()
-        assert body["dropped_pending_inputs"] == 1
+        assert body["dropped_pending_inputs"] == 3
         assert len(body["pending_inputs"]) == cap
         warnings = [record for record in caplog.records if record.levelno == logging.WARNING]
-        assert len(warnings) == 1, caplog.text
-        assert pending_ids[0] in warnings[0].getMessage()
+        # Logged at the first drop and at counts 2, not at 3.
+        assert len(warnings) == 2, caplog.text
+        first, second = (record.getMessage() for record in warnings)
+        assert pending_ids[0] in first and "1 dropped" in first
+        assert pending_ids[1] in second and "2 dropped" in second
         assert session_id in warnings[0].getMessage()
         assert "secret" not in caplog.text
         # Draining the queue through a resolve path clears the count without another access.

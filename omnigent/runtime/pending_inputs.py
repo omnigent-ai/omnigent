@@ -500,11 +500,20 @@ def record(
         )
         entries = _pending.setdefault(conversation_id, {})
         entries[pending_id] = entry
-        _evict_beyond_cap(entries, conversation_id)
+        logged_drops = _evict_beyond_cap(entries, conversation_id)
+    for dropped_id, running_count in logged_drops:
+        _logger.warning(
+            "Dropped pending input %s for session %s: over the cap of %d waiting messages"
+            " (%d dropped for this session so far)",
+            dropped_id,
+            conversation_id,
+            _MAX_ENTRIES_PER_CONVERSATION,
+            running_count,
+        )
     return pending_id
 
 
-def _evict_beyond_cap(entries: dict[str, _Entry], conversation_id: str) -> None:
+def _evict_beyond_cap(entries: dict[str, _Entry], conversation_id: str) -> list[tuple[str, int]]:
     """
     Drop the oldest unheld entries until at most the cap remain unheld.
 
@@ -514,24 +523,27 @@ def _evict_beyond_cap(entries: dict[str, _Entry], conversation_id: str) -> None:
     persist in progress and keep their slot: discarding one would break the
     rollback that puts it back. They are a transient overlay of at most one
     persist's drain, so the queue never exceeds twice the cap. Each drop is
-    logged by pending id (never its content) and counted for the session.
+    counted for the session.
 
     :param entries: One conversation's ``{pending_id: entry}`` map.
     :param conversation_id: The conversation the entries belong to.
+    :returns: ``(pending_id, running_count)`` for each drop to log: the first
+        and every one whose running count is a power of two. The caller logs
+        them after releasing the lock, so no I/O runs under it.
     """
     unheld = [pid for pid, entry in entries.items() if not entry.held]
     excess = len(unheld) - _MAX_ENTRIES_PER_CONVERSATION
+    logged_drops: list[tuple[str, int]] = []
     if excess <= 0:
-        return
+        return logged_drops
     for pending_id in unheld[:excess]:
         entries.pop(pending_id, None)
-        _logger.warning(
-            "Dropped pending input %s for session %s: over the cap of %d waiting messages",
-            pending_id,
-            conversation_id,
-            _MAX_ENTRIES_PER_CONVERSATION,
-        )
-    _cap_drops[conversation_id] = _cap_drops.get(conversation_id, 0) + excess
+        running_count = _cap_drops.get(conversation_id, 0) + 1
+        _cap_drops[conversation_id] = running_count
+        # Powers of two only: the first drop, then 2, 4, 8, ...
+        if running_count & (running_count - 1) == 0:
+            logged_drops.append((pending_id, running_count))
+    return logged_drops
 
 
 def dropped_count(conversation_id: str) -> int:
