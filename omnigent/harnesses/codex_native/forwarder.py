@@ -199,6 +199,8 @@ _CODEX_ELICITATION_CONNECT_TIMEOUT_SECONDS = 30.0
 # idle long-polls); later retries back off.
 _CODEX_ELICITATION_RETRY_INITIAL_BACKOFF_SECONDS = 1.0
 _CODEX_ELICITATION_RETRY_MAX_BACKOFF_SECONDS = 30.0
+# Longest 5xx Retry-After honored on an interactive ask (retry policy: 60 s cap).
+_CODEX_ELICITATION_MAX_RETRY_AFTER_SECONDS = 60.0
 # A POST held at least this long before failing was severed by the gateway at
 # its request cap, not refused by a sick server, so its retry must not back off
 # — see the backoff reset in :func:`_post_codex_elicitation_request`.
@@ -6655,7 +6657,12 @@ async def _post_codex_elicitation_request(
                 )
                 return None
             delay_s = max(
-                backoff_s, retry_wait_seconds(response, backoff=backoff_s, max_hint=remaining_s)
+                backoff_s,
+                retry_wait_seconds(
+                    response,
+                    backoff=backoff_s,
+                    max_hint=min(_CODEX_ELICITATION_MAX_RETRY_AFTER_SECONDS, remaining_s),
+                ),
             )
         if loop.time() + delay_s >= deadline:
             _logger.warning(

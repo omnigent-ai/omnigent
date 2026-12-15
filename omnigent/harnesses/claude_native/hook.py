@@ -64,6 +64,8 @@ _PERMISSION_TIMEOUT_S = 86400.0
 # back off.
 _PERMISSION_RETRY_INITIAL_BACKOFF_S = 1.0
 _PERMISSION_RETRY_MAX_BACKOFF_S = 30.0
+# Longest Retry-After honored on an interactive ask (retry policy: 60 s cap).
+_PERMISSION_MAX_RETRY_AFTER_S = 60.0
 # Fail unreachable-server connects fast into the backoff loop instead
 # of inheriting the day-long read budget.
 _PERMISSION_CONNECT_TIMEOUT_S = 30.0
@@ -979,8 +981,13 @@ def _post_hook_with_reattach(
                     )
                     return None
                 retry_delay_s = retry_wait_seconds(
-                    refused, backoff=backoff_s, max_hint=time_left_s
+                    refused,
+                    backoff=backoff_s,
+                    max_hint=min(_PERMISSION_MAX_RETRY_AFTER_S, time_left_s),
                 )
+                if refused.status_code != 429:
+                    # On a 5xx the hint is a floor: a short one can't undercut the backoff.
+                    retry_delay_s = max(retry_delay_s, backoff_s)
                 if refused.status_code == 429:
                     print(
                         f"omnigent {hook_label} hook: Omnigent rate limited the request; "

@@ -281,6 +281,60 @@ async def test_elicitation_post_waits_out_a_5xx_retry_after(
 
 
 @pytest.mark.asyncio
+async def test_elicitation_post_caps_a_huge_5xx_retry_after_at_the_interactive_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A 503's ``Retry-After: 3600`` waits at most the 60 s interactive cap, not an hour."""
+    sleeps: list[float] = []
+
+    async def _record_sleep(seconds: float) -> None:
+        """
+        Record the wait instead of sleeping.
+
+        :param seconds: Wait the loop asked for.
+        :returns: None.
+        """
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(fwd, "_elicitation_retry_sleep", _record_sleep)
+
+    class _UnavailableOnceClient:
+        """Stub client that answers 503 with ``Retry-After: 3600``, then 200."""
+
+        def __init__(self) -> None:
+            self.posts = 0
+
+        async def post(self, url: str, *, json: dict, timeout: httpx.Timeout) -> httpx.Response:
+            """
+            Refuse the first POST with a long-hinted 503, accept the next.
+
+            :param url: Request URL.
+            :param json: Codex JSON-RPC request envelope (ignored).
+            :param timeout: Per-attempt budget (ignored).
+            :returns: The scripted response.
+            """
+            del json, timeout
+            self.posts += 1
+            request = httpx.Request("POST", url)
+            if self.posts == 1:
+                return httpx.Response(503, headers={"Retry-After": "3600"}, request=request)
+            return httpx.Response(200, json={"action": "accept"}, request=request)
+
+    client = _UnavailableOnceClient()
+
+    response = await fwd._post_codex_elicitation_request(
+        client,  # type: ignore[arg-type]  # stub implements the one used method
+        "conv_x",
+        event=_ELICITATION_EVENT,
+    )
+
+    assert response is not None and response.status_code == 200
+    cap_s = fwd._CODEX_ELICITATION_MAX_RETRY_AFTER_SECONDS
+    assert cap_s == 60.0
+    assert len(sleeps) == 1 and cap_s <= sleeps[0] <= cap_s * 1.2, sleeps
+
+
+@pytest.mark.asyncio
 async def test_elicitation_post_gives_up_on_a_5xx_retry_after_past_the_budget(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
