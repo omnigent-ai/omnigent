@@ -41,50 +41,32 @@ export const setChatPaneBodyHost = (conversationId: string, element: HTMLElement
 export const useChatPaneBodyHost = (conversationId: string | null | undefined) =>
   useHost("body", conversationId);
 
-// The switch's spot, and the task preview's beside it, can be claimed by two strips at once, as
-// the view changes: the chat's own strip mounting while the Terminal view's lets go. Each releases
-// only its own claim, and the latest claim still held is the host. A fallback claim, such as the
-// floating chat card's own row, holds the spot only while no other claim does.
+// The switch's spot, and the task preview's beside it, can be claimed by two strips at once while
+// the pane views change. Each releases only its own claim, and the latest claim still held is the
+// host.
 type ClaimedSlot = "viewToggle" | "tasks";
 
-interface SlotClaim {
-  element: HTMLElement;
-  fallback: boolean;
-}
+const slotClaims = new Map<string, HTMLElement[]>();
 
-const slotClaims = new Map<string, SlotClaim[]>();
-
-function updateClaimedHost(kind: ClaimedSlot, conversationId: string): void {
-  const claims = slotClaims.get(slotKey(kind, conversationId)) ?? [];
-  const host = claims.findLast((claim) => !claim.fallback) ?? claims.at(-1);
-  setHost(kind, conversationId, host?.element ?? null);
-}
-
-function claimSlot(
-  kind: ClaimedSlot,
-  conversationId: string,
-  element: HTMLElement,
-  fallback: boolean,
-): void {
+function claimSlot(kind: ClaimedSlot, conversationId: string, element: HTMLElement): void {
   const key = slotKey(kind, conversationId);
-  const claims = (slotClaims.get(key) ?? []).filter((held) => held.element !== element);
-  slotClaims.set(key, [...claims, { element, fallback }]);
-  updateClaimedHost(kind, conversationId);
+  const claims = (slotClaims.get(key) ?? []).filter((held) => held !== element);
+  slotClaims.set(key, [...claims, element]);
+  setHost(kind, conversationId, element);
 }
 
 function releaseSlot(kind: ClaimedSlot, conversationId: string, element: HTMLElement): void {
   const key = slotKey(kind, conversationId);
-  const claims = (slotClaims.get(key) ?? []).filter((held) => held.element !== element);
+  const claims = (slotClaims.get(key) ?? []).filter((held) => held !== element);
   if (claims.length > 0) slotClaims.set(key, claims);
   else slotClaims.delete(key);
-  updateClaimedHost(kind, conversationId);
+  setHost(kind, conversationId, claims.at(-1) ?? null);
 }
 
 /** A ref callback that claims the element it's given and releases that one when it goes. */
 function useSlotRef(
   kind: ClaimedSlot,
   conversationId: string,
-  fallback: boolean,
 ): (element: HTMLElement | null) => void {
   const claimed = useRef<{ conversationId: string; element: HTMLElement } | null>(null);
   return useCallback(
@@ -95,43 +77,32 @@ function useSlotRef(
       }
       if (element) {
         claimed.current = { conversationId, element };
-        claimSlot(kind, conversationId, element, fallback);
+        claimSlot(kind, conversationId, element);
       }
     },
-    [kind, conversationId, fallback],
+    [kind, conversationId],
   );
 }
 
 /** Claim `element` as `conversationId`'s spot for the Chat/Terminal switch. */
-export const claimChatPaneViewToggleHost = (
-  conversationId: string,
-  element: HTMLElement,
-  { fallback = false }: { fallback?: boolean } = {},
-) => claimSlot("viewToggle", conversationId, element, fallback);
+export const claimChatPaneViewToggleHost = (conversationId: string, element: HTMLElement) =>
+  claimSlot("viewToggle", conversationId, element);
 
 /** Release `element`'s claim; an earlier claim still held becomes the host again. */
 export const releaseChatPaneViewToggleHost = (conversationId: string, element: HTMLElement) =>
   releaseSlot("viewToggle", conversationId, element);
 
-/**
- * A ref callback that claims the element it's given and releases that one when it goes. With
- * `fallback`, its claim never outranks another strip's.
- */
-export const useChatPaneViewToggleHostRef = (
-  conversationId: string,
-  { fallback = false }: { fallback?: boolean } = {},
-) => useSlotRef("viewToggle", conversationId, fallback);
+/** A ref callback that claims the element it's given and releases that one when it goes. */
+export const useChatPaneViewToggleHostRef = (conversationId: string) =>
+  useSlotRef("viewToggle", conversationId);
 
 /** Where the header's Chat/Terminal switch renders, in the chat pane's strip, or null. */
 export const useChatPaneViewToggleHost = (conversationId: string | null | undefined) =>
   useHost("viewToggle", conversationId);
 
 /** Claim `element`, in the strip that holds the switch, as the spot for the task preview. */
-export const claimChatPaneTasksHost = (
-  conversationId: string,
-  element: HTMLElement,
-  { fallback = false }: { fallback?: boolean } = {},
-) => claimSlot("tasks", conversationId, element, fallback);
+export const claimChatPaneTasksHost = (conversationId: string, element: HTMLElement) =>
+  claimSlot("tasks", conversationId, element);
 
 /** Release `element`'s claim on the task preview's spot; an earlier claim still held takes it. */
 export const releaseChatPaneTasksHost = (conversationId: string, element: HTMLElement) =>
@@ -139,7 +110,7 @@ export const releaseChatPaneTasksHost = (conversationId: string, element: HTMLEl
 
 /** A ref callback claiming the element it's given as the task preview's spot, as the switch's. */
 export const useChatPaneTasksHostRef = (conversationId: string) =>
-  useSlotRef("tasks", conversationId, false);
+  useSlotRef("tasks", conversationId);
 
 /** Where `conversationId`'s task preview renders in a chat strip, or null for the thread. */
 export const useChatPaneTasksHost = (conversationId: string | null | undefined) =>
@@ -173,22 +144,6 @@ export function setSplitBesideChat(conversationId: string, shown: boolean): void
 
 export const useSplitBesideChat = (conversationId: string | null | undefined) =>
   useSyncExternalStore(subscribe, () => !!conversationId && besideSplit.has(conversationId));
-
-const splitOnScreen = new Set<string>();
-
-/**
- * Whether `conversationId`'s split beside the chat is on screen now, its panes view showing. A
- * saved split stays beside the chat while that view hides, as when the agent's terminal goes.
- */
-export function setSplitOnScreen(conversationId: string, shown: boolean): void {
-  if (splitOnScreen.has(conversationId) === shown) return;
-  if (shown) splitOnScreen.add(conversationId);
-  else splitOnScreen.delete(conversationId);
-  for (const listener of listeners) listener();
-}
-
-export const useSplitOnScreen = (conversationId: string | null | undefined) =>
-  useSyncExternalStore(subscribe, () => !!conversationId && splitOnScreen.has(conversationId));
 
 const otherPaneMaximized = new Set<string>();
 
