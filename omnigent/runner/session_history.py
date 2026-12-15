@@ -100,7 +100,8 @@ def unseen_catch_up_items(
     fetched items. The runner records a turn's assistant text as one message,
     while the server stores the text before each tool call separately, so a
     fetched assistant message matches the unmatched part of a held one that
-    contains its text.
+    contains its text. A held message matched to a fetched one takes that
+    item's server ID, so the next scan treats it as already reconciled.
 
     Live items have no server ID to match by: the server stores the runner's
     tool calls, outputs and replies as it relays them and never returns their
@@ -116,16 +117,18 @@ def unseen_catch_up_items(
     for index, item in enumerate(history):
         if item.get("id") in held_ids and item["id"] not in fetched_ids:
             since_cursor = index + 1
-    held: dict[tuple[str, str, str], int] = {}
+    held: dict[tuple[str, str, str], list[_JsonObject]] = {}
+    held_assistant: list[_JsonObject] = []
     held_assistant_text: list[str] = []
     for item in history[since_cursor:]:
         key = None if item.get("id") in held_ids else _held_key(item)
         if key is None:
             continue
         if key[:2] == ("message", "assistant") and key[2]:
+            held_assistant.append(item)
             held_assistant_text.append(key[2])
         else:
-            held[key] = held.get(key, 0) + 1
+            held.setdefault(key, []).append(item)
     unseen: list[_JsonObject] = []
     for item in fetched:
         if item.get("type") == "message" and item.get("id") in held_ids:
@@ -138,12 +141,26 @@ def unseen_catch_up_items(
             )
             if index is not None:
                 held_assistant_text[index] = held_assistant_text[index].replace(text, "", 1)
+                if not held_assistant_text[index].strip():
+                    _adopt_server_id(held_assistant[index], item)
                 continue
-        elif key is not None and held.get(key, 0) > 0:
-            held[key] -= 1
+        elif key is not None and held.get(key):
+            _adopt_server_id(held[key].pop(), item)
             continue
         unseen.append(item)
     return unseen
+
+
+def _adopt_server_id(held_item: _JsonObject, fetched_item: _JsonObject) -> None:
+    """
+    Record the server ID of the fetched item that a held item was matched to.
+
+    Once a held message carries a server ID, a later scan starts its window
+    after it, so a reply with the same text stored during a later outage is
+    not matched to it.
+    """
+    if fetched_item.get("id"):
+        held_item["id"] = fetched_item["id"]
 
 
 def build_session_history(

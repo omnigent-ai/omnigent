@@ -98,3 +98,18 @@ def test_identical_missed_messages_are_not_collapsed() -> None:
     ]
 
     assert unseen_catch_up_items(history, fetched) == fetched[1:]
+
+
+def test_items_matched_by_an_earlier_scan_are_not_matched_again() -> None:
+    # Scan 1: the runner's live "yes" and "Done." are the server's first turn.
+    history = [_message("user", "yes"), _message("assistant", "Done.")]
+    first_scan = [_message("user", "yes", "item_1"), _message("assistant", "Done.", "item_2")]
+    assert unseen_catch_up_items(history, first_scan) == []
+
+    # Scan 2, after another outage: the same texts arrive again as new items.
+    second_scan = [
+        _message("user", "yes", "item_3"),
+        _message("user", "Continue", "item_4"),
+        _message("assistant", "Done.", "item_5"),
+    ]
+    assert unseen_catch_up_items(history, second_scan) == second_scan
