@@ -520,7 +520,7 @@ describe("mandate proposals", () => {
       name: "Proposed mandate",
     });
     expect(earlier).toHaveTextContent(
-      "Replaced by a newer proposal from the same session, so only the newer one can be accepted.",
+      "Replaced by a newer proposal, so only the newer one can be accepted.",
     );
     expect(within(earlier!).queryByRole("button", { name: "Accept" })).toBeNull();
     expect(within(earlier!).getByRole("button", { name: "Dismiss" })).toBeEnabled();

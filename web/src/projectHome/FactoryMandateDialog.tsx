@@ -314,8 +314,7 @@ function MandateForm({
                 </div>
                 {replaced && (
                   <p className="text-sm text-muted-foreground">
-                    Replaced by a newer proposal from the same session, so only the newer one can be
-                    accepted.
+                    Replaced by a newer proposal, so only the newer one can be accepted.
                   </p>
                 )}
                 {stale && (
