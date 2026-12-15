@@ -1730,8 +1730,8 @@ _SUBMIT_VERIFY_TIMEOUT_S = 5.0
 _MAX_SUBMIT_ATTEMPTS = 3
 # How long a mid-turn Alt+M is given to take the draft before falling back to Enter.
 _STEER_VERIFY_TIMEOUT_S = 2.0
-# How long agy is given to redraw its input box empty after the line clear.
-_COMPOSER_CLEAR_TIMEOUT_S = 1.0
+# How long a draft in agy's input box is re-read, in case agy is still redrawing it away.
+_DRAFT_RECHECK_TIMEOUT_S = 1.0
 # Named tmux buffer used to stream the paste (avoids the ~16KB send-keys argv cap).
 _PASTE_BUFFER = "omnigent-agy-paste"
 # agy TUI footer when idle (input box mounted, ready for a turn).
@@ -2006,10 +2006,6 @@ def _before_submit() -> Iterator[None]:
 # Why typing stopped on an unreadable pane, by what Omnigent had typed so far.
 _UNREADABLE_BEFORE_TYPING = (
     "could not read the agy terminal, so Omnigent typed nothing into it; try again"
-)
-_UNREADABLE_BEFORE_SUBMIT = (
-    "could not read the agy terminal after clearing its input box, so the message was "
-    "not sent; try again"
 )
 _UNREADABLE_AFTER_PASTE = (
     "could not read the agy terminal after pasting the message, so it was not sent; "
@@ -2740,7 +2736,7 @@ def _paste_and_submit(
     content: str,
 ) -> None:
     """
-    Clear the composer, paste *content* through a tmux buffer, and submit it.
+    Paste *content* into agy's empty input box through a tmux buffer, and submit it.
 
     One delivery attempt, factored out of :func:`inject_user_message_via_tui` so
     a turn agy rejected while verifying the account can be re-delivered verbatim.
@@ -2796,26 +2792,27 @@ def _agy_input_box_rows(pane: str) -> str | None:
     return "\n".join(rows)
 
 
-def _pane_after_line_clear(bridge_dir: Path, socket_path: str, tmux_target: str) -> str:
+def _pane_with_empty_input_box(
+    bridge_dir: Path, socket_path: str, tmux_target: str, pane: str
+) -> str:
     """
-    Return agy's pane once its input box shows no draft after the line clear.
+    Return agy's pane once its input box shows no draft, without typing anything.
 
-    The clear empties only the cursor's row, and agy would submit other rows with the
-    next message. agy may redraw a moment after the keys, so the box is read again for
-    up to :data:`_COMPOSER_CLEAR_TIMEOUT_S` before a draft still in it is refused.
+    A draft is never cleared: agy would submit it with the message, and the clearing
+    keys are bound to other actions, Ctrl+K to approving a waiting sub-agent's step.
+    agy may still be redrawing a box it just emptied, so the box is read again for up
+    to :data:`_DRAFT_RECHECK_TIMEOUT_S` before a draft still in it is refused.
 
     :param bridge_dir: Native Antigravity bridge directory.
     :param socket_path: tmux server socket path.
     :param tmux_target: tmux pane target.
+    :param pane: The pane just read, which shows agy's composer.
     :returns: The pane with an empty input box.
     :raises AgyMessageNotSentError: When a draft is still in agy's input box at the deadline.
     :raises RuntimeError: When the pane cannot be read or shows agy's trust menu.
     """
-    deadline = time.monotonic() + _COMPOSER_CLEAR_TIMEOUT_S
+    deadline = time.monotonic() + _DRAFT_RECHECK_TIMEOUT_S
     while True:
-        pane = _pane_before_typing(
-            bridge_dir, socket_path, tmux_target, unreadable=_UNREADABLE_BEFORE_SUBMIT
-        )
         box = _agy_input_box_rows(pane)
         if box is None or not _agy_draft_candidate_lines(box):
             return pane
@@ -2824,6 +2821,7 @@ def _pane_after_line_clear(bridge_dir: Path, socket_path: str, tmux_target: str)
                 "agy's input box still holds an earlier draft; clear it in the Terminal and resend"
             )
         time.sleep(_TMUX_POLL_INTERVAL_S)
+        pane = _pane_before_typing(bridge_dir, socket_path, tmux_target)
 
 
 def _paste_draft(
@@ -2834,7 +2832,7 @@ def _paste_draft(
     content: str,
 ) -> _PastedDraft:
     """
-    Clear the composer and paste *content* through a tmux buffer, without submitting it.
+    Paste *content* into agy's empty input box through a tmux buffer, without submitting it.
 
     :param bridge_dir: Native Antigravity bridge directory (holds the temp paste file).
     :param socket_path: tmux server socket path.
@@ -2845,12 +2843,10 @@ def _paste_draft(
     :raises RuntimeError: When the pane cannot be read, shows agy's workspace-trust
         menu or no composer, a tmux command fails, or the pasted draft never renders.
     """
-    _pane_before_typing(bridge_dir, socket_path, tmux_target)
-    # Clear any leftover draft before typing: Home (C-a) + kill-to-end (C-k).
-    _type_into_agy(bridge_dir, socket_path, "send-keys", "-t", tmux_target, "C-a")
-    _type_into_agy(bridge_dir, socket_path, "send-keys", "-t", tmux_target, "C-k")
-    cleared_pane = _pane_after_line_clear(bridge_dir, socket_path, tmux_target)
-    baseline_region = _agy_input_region(cleared_pane)
+    pane = _pane_before_typing(bridge_dir, socket_path, tmux_target)
+    # No clearing keys: agy's chat view binds Ctrl+K to approving a waiting sub-agent's step.
+    empty_pane = _pane_with_empty_input_box(bridge_dir, socket_path, tmux_target, pane)
+    baseline_region = _agy_input_region(empty_pane)
     # ``delete=False`` + name captured BEFORE the write, so a write failure still
     # leaves a path the finally can unlink (no leaked temp file in the bridge dir).
     paste_path: str | None = None
@@ -2937,9 +2933,9 @@ def inject_user_message_via_tui(
 
     Steps: wait for the advertised tmux target and the agy input box (idle OR a
     running turn — agy accepts a mid-turn paste), then deliver via
-    :func:`_paste_and_submit` (clear the draft, stream the content through a named
-    tmux buffer, wait for the draft to render, submit and verify it left the live
-    composer).
+    :func:`_paste_and_submit` (refuse a box that still holds a draft, stream the
+    content through a named tmux buffer, wait for the draft to render, submit and
+    verify it left the live composer).
 
     **Account-verification re-delivery.** A verified submit does not prove a turn
     started: agy also consumes a turn submitted before its startup eligibility
