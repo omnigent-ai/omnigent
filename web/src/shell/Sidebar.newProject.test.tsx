@@ -1,4 +1,4 @@
-// A created project opens its page from the sidebar, a Factory one asking for its Lead's chat.
+// A created Factory project opens its page from the sidebar, asking for its Lead's chat.
 import { cleanup, fireEvent, screen } from "@testing-library/react";
 import { useLocation } from "react-router-dom";
 import { afterEach, expect, it, vi } from "vitest";
@@ -44,12 +44,13 @@ afterEach(() => {
 
 it.each([
   [
-    "a Factory project, asking for its Lead's chat",
+    "opens a Factory project's page, asking for its Lead's chat,",
     "Create a Factory project",
     "/projects/Garden?projectId=p_garden&lead=open",
   ],
-  ["a project", "Create a project", "/projects/Garden"],
-])("opens the page of %s once it's created", (_case, button, page) => {
+  // Without Factory, creating a project only expands it, as before.
+  ["stays on the current page for a project without Factory", "Create a project", "/c/conv_a"],
+])("%s once it's created", (_case, button, page) => {
   vi.mocked(useConversations).mockImplementation(() => conversationPage([]));
   renderSidebar({ route: "/c/conv_a", features: { project_kanban: true }, children: <Location /> });
   fireEvent.click(screen.getByRole("button", { name: button }));

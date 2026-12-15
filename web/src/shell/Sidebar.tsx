@@ -3523,13 +3523,13 @@ function ConversationList({
       return next;
     });
   }, []);
-  // A new project also opens its page; a Factory one opens with its Lead's chat beside the board.
-  // Its id pins the Lead request to it while the project list catches up, so a shared namesake
-  // can't take the request.
+  // A new Factory project also opens its page, with its Lead's chat beside the board. Its id
+  // pins the Lead request to it while the project list catches up, so a shared namesake can't
+  // take the request.
   const openCreatedProject = useCallback(
     (projectName: string, { id, factory }: { id: string; factory: boolean }) => {
       expandProject(projectName);
-      onOpenProjectHome?.(projectName, factory ? id : undefined, { openLead: factory });
+      if (factory) onOpenProjectHome?.(projectName, id, { openLead: true });
     },
     [expandProject, onOpenProjectHome],
   );

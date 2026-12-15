@@ -491,8 +491,8 @@ the header menu), and each place is a separate entry point.
   for retry, including when the open dialog is reopened from ⌘K. Turning the switch
   off creates the project without a Factory request
   (`web/src/shell/NewProjectButton.test.tsx`). With project pages on, the sidebar
-  then opens the new project's page; a Factory project's page opens with its Lead's
-  chat beside the board (`web/src/shell/Sidebar.newProject.test.tsx`).
+  then opens a new Factory project's page with its Lead's chat beside the board;
+  other projects only expand (`web/src/shell/Sidebar.newProject.test.tsx`).
 - `project-rename`: the project menu opens a dialog with the name selected;
   typing replaces it without losing characters as the menu closes.
   Double-clicking the folder's name renames it inline instead, like a session
