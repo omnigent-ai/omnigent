@@ -7916,7 +7916,9 @@ function ConversationRowImpl({
         }}
         onClick={(e) => {
           cancelHoverOpen();
-          setFlyoutOpen(false);
+          if (narrowActions && pointerFlyout) {
+            if (flyoutExpanded) setFlyoutExpanded(false);
+          } else setFlyoutOpen(false);
           recentClickTimesRef.current = [
             ...recentClickTimesRef.current.slice(-1),
             performance.now(),
@@ -8018,6 +8020,8 @@ function ConversationRowImpl({
     );
   }
 
+  // The panel is mouse-only: closing its menus never moves focus into it.
+  const keepFocusOutOfPanel = (event: Event) => event.preventDefault();
   const handleMenuCloseAutoFocus = () => {
     restoringMenuFocus.current = true;
     // Radix restores focus synchronously, before the next keyboard event.
@@ -8194,7 +8198,7 @@ function ConversationRowImpl({
             <DropdownMenuContent
               align="end"
               className="min-w-44"
-              onCloseAutoFocus={inPanel ? undefined : handleMenuCloseAutoFocus}
+              onCloseAutoFocus={inPanel ? keepFocusOutOfPanel : handleMenuCloseAutoFocus}
             >
               <ConversationMenuItems
                 components={dropdownBundle}
@@ -8207,7 +8211,7 @@ function ConversationRowImpl({
       </ContextMenuTrigger>
       <ContextMenuContent
         className="min-w-44"
-        onCloseAutoFocus={inPanel ? undefined : handleMenuCloseAutoFocus}
+        onCloseAutoFocus={inPanel ? keepFocusOutOfPanel : handleMenuCloseAutoFocus}
       >
         <ConversationMenuItems
           components={contextBundle}
@@ -8274,7 +8278,11 @@ function ConversationRowImpl({
       onPointerDown={(event) => {
         if (event.currentTarget.contains(event.target as Node)) {
           cancelHoverOpen();
-          setFlyoutOpen(false);
+          // The pointer stays on a clicked narrow row, so its panel folds back
+          // to the actions instead of closing.
+          if (narrowActions && pointerFlyout) {
+            if (flyoutExpanded) setFlyoutExpanded(false);
+          } else setFlyoutOpen(false);
           pointerDown.current = true;
           document.addEventListener("pointerup", endPointerPress);
           document.addEventListener("pointercancel", endPointerPress);
@@ -8469,6 +8477,10 @@ function ConversationRowImpl({
             align="start"
             sideOffset={0}
             data-testid="session-actions-panel"
+            // A press or focus on its own row doesn't dismiss it; the row's handlers decide.
+            onInteractOutside={(event) => {
+              if (rowRef.current?.contains(event.target as Node)) event.preventDefault();
+            }}
             className={cn(
               "menu-surface w-fit p-1.5 ring-0 data-open:animate-none",
               flyoutExpanded && "w-72",

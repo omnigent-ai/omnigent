@@ -1732,20 +1732,43 @@ describe("narrow session action panel", () => {
     expect(screen.getByTestId("session-actions-panel")).toBe(panel);
   });
 
-  it("does not hold a panel open with mouse focus", () => {
+  it("keeps the panel on a clicked row without letting mouse focus hold it", () => {
     renderSidebar();
     const link = screen.getByRole("link", { name: "My Session" });
     vi.useFakeTimers();
+    fireEvent.pointerEnter(link, { pointerType: "mouse" });
+    const panel = screen.getByTestId("session-actions-panel");
+    act(() => vi.advanceTimersByTime(1000));
+    expect(within(panel).getByTestId("session-tooltip-content")).toBeInTheDocument();
+    // A click with the pointer still on the row folds the panel back to its actions.
     fireEvent.pointerDown(link, { button: 0, pointerType: "mouse" });
     act(() => link.focus());
     fireEvent.pointerUp(link, { button: 0, pointerType: "mouse" });
     fireEvent.click(link);
     expect(link).toHaveFocus();
-    fireEvent.pointerEnter(link, { pointerType: "mouse" });
-    expect(screen.getByTestId("session-actions-panel")).toBeInTheDocument();
+    expect(screen.getByTestId("session-actions-panel")).toBe(panel);
+    expect(within(panel).queryByTestId("session-tooltip-content")).toBeNull();
+    expect(within(panel).getByTestId("quick-archive-conversation")).toBeInTheDocument();
+    // Mouse focus doesn't hold it once the pointer leaves.
     fireEvent.pointerLeave(link, { pointerType: "mouse", relatedTarget: document.body });
     act(() => vi.advanceTimersByTime(150));
     expect(screen.queryByTestId("session-actions-panel")).toBeNull();
+  });
+
+  it("keeps focus out of the panel when its menu closes", async () => {
+    renderSidebar();
+    const link = screen.getByRole("link", { name: "My Session" });
+    vi.useFakeTimers();
+    const panel = hoverIntoActionsPanel(link);
+    fireEvent.pointerDown(within(panel).getByTestId("conversation-actions"), {
+      button: 0,
+      pointerType: "mouse",
+    });
+    fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(screen.getByTestId("session-actions-panel")).toBe(panel);
+    expect(panel).not.toContainElement(document.activeElement as HTMLElement);
   });
 
   it("keeps the keyboard details timer when focus follows a pointer exit", () => {
