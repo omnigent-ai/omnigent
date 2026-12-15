@@ -175,6 +175,7 @@ class _LegacySessionServerClient(_RecordingServerClient):
         (200, {}, "full-access"),
         # A failed read can't show the session is unflagged, so it asks.
         (500, {}, "ask-for-approval"),
+        (200, {"terminal_launch_args": ["--genie-permission-mode", None]}, "ask-for-approval"),
     ],
 )
 async def test_a_legacy_init_reads_the_mode_from_the_session_or_asks(

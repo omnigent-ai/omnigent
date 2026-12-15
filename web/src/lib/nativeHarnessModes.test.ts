@@ -6,6 +6,7 @@ import {
   harnessAccountKey,
   nativeDefaultPermissionMode,
   GENIE_PERMISSION_MODES,
+  genieLaunchArgs,
   NEW_AUTOMATION_PERMISSION_MODES,
   nativePermissionOptions,
   permissionModeConcept,
@@ -95,5 +96,13 @@ describe("NEW_AUTOMATION_PERMISSION_MODES", () => {
 
   it("names Full Access as Genie's default, the mode an unflagged session runs in", () => {
     expect(nativeDefaultPermissionMode("genie")).toBe("full-access");
+  });
+});
+
+describe("genieLaunchArgs", () => {
+  it("sends Ask for approval for a value that isn't a Genie row, since no flag is Full Access", () => {
+    expect(genieLaunchArgs("default")).toEqual(["--genie-permission-mode", "ask-for-approval"]);
+    expect(genieLaunchArgs("read-only")).toEqual(["--genie-permission-mode", "ask-for-approval"]);
+    expect(genieLaunchArgs("full-access")).toEqual(["--genie-permission-mode", "full-access"]);
   });
 });

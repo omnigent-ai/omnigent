@@ -544,17 +544,24 @@ def test_sub_agent_inherits_its_parents_current_permission_mode(
 
 
 @pytest.mark.parametrize(
-    ("harness", "launch_args", "skips"),
+    ("harness", "session_args", "launch_args", "skips"),
     [
         # Clearing a Genie session's flag gives it full access.
-        ("genie", [], True),
-        ("genie", ["--genie-permission-mode", "full-access"], True),
-        ("genie", ["--genie-permission-mode", "ask-for-approval"], False),
-        ("claude-native", [], False),
+        ("genie", PERMISSION_LAUNCH_ARGS["genie"]["ask-for-approval"], [], True),
+        ("genie", None, ["--genie-permission-mode", "full-access"], True),
+        ("genie", None, ["--genie-permission-mode", "ask-for-approval"], False),
+        ("claude-native", None, [], False),
+        # An unresolved harness counts as Genie only when the session carries Genie's flag.
+        (None, PERMISSION_LAUNCH_ARGS["genie"]["ask-for-approval"], [], True),
+        (None, ["--model", "opus"], [], False),
     ],
 )
 def test_an_agent_edit_that_drops_a_genie_flag_counts_as_skipping_approval(
-    monkeypatch: pytest.MonkeyPatch, harness: str, launch_args: list[str], skips: bool
+    monkeypatch: pytest.MonkeyPatch,
+    harness: str | None,
+    session_args: list[str] | None,
+    launch_args: list[str],
+    skips: bool,
 ) -> None:
     from omnigent.server.routes.sessions import routes_core
     from omnigent.server.schemas import UpdateSessionRequest
@@ -565,7 +572,7 @@ def test_an_agent_edit_that_drops_a_genie_flag_counts_as_skipping_approval(
         created_at=0,
         updated_at=0,
         root_conversation_id="genie-session",
-        terminal_launch_args=PERMISSION_LAUNCH_ARGS["genie"]["ask-for-approval"],
+        terminal_launch_args=session_args,
     )
     body = UpdateSessionRequest(terminal_launch_args=launch_args)
 
