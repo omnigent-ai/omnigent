@@ -184,10 +184,18 @@ def create_memory_router(
     """
     router = APIRouter(route_class=_MemoryRoute)
 
-    def resolve_actor(request: Request) -> MemoryActor:
+    async def resolve_actor(request: Request) -> MemoryActor:
+        agent_call = bool((request.headers.get(ORCHESTRATION_SOURCE_HEADER) or "").strip())
+        check_preference = (
+            agent_call
+            and user_settings_store is not None
+            and await memory_preference_enabled(request)
+        )
+        return await asyncio.to_thread(checked_actor, request, agent_call, check_preference)
+
+    def checked_actor(request: Request, agent_call: bool, check_preference: bool) -> MemoryActor:
         user_id = require_user(request, auth_provider)
-        source_id = (request.headers.get(ORCHESTRATION_SOURCE_HEADER) or "").strip()
-        if source_id and user_id is not None:
+        if agent_call and user_id is not None:
             # A tool call: the session must be the owner's and private, and the
             # caller must be its bound runner. Without sharing state that cannot
             # be checked, so the call is refused.
@@ -199,14 +207,7 @@ def create_memory_router(
             require_private_bound_source(
                 request, user_id, conversation_store, permission_store, owner_private=True
             )
-        if (
-            source_id
-            and user_settings_store is not None
-            and deployment_gate_enabled(
-                getattr(request.app.state, "managed_memory_opt_out", False),
-                "managed_memory_opt_out",
-            )
-        ):
+        if check_preference and user_settings_store is not None:
             if not user_settings_store.get_managed_memory_enabled(user_id=user_id):
                 raise OmnigentError(
                     "Managed memory use is disabled in your settings",
@@ -216,7 +217,7 @@ def create_memory_router(
 
     @router.put("/memory/entry", response_model=MemoryEntryResponse)
     async def write_entry(request: Request, body: MemoryWriteRequest) -> MemoryEntryResponse:
-        actor = await asyncio.to_thread(resolve_actor, request)
+        actor = await resolve_actor(request)
         entry = await asyncio.to_thread(
             memory_store.write, actor, body.path, body.content, body.description
         )
@@ -226,7 +227,7 @@ def create_memory_router(
     async def get_entry(
         request: Request, path: Annotated[str, Query(max_length=MAX_PATH_LENGTH)]
     ) -> MemoryEntryResponse:
-        actor = await asyncio.to_thread(resolve_actor, request)
+        actor = await resolve_actor(request)
         entry = await asyncio.to_thread(memory_store.get, actor, path)
         if entry is None:
             raise OmnigentError(f"No memory at {path!r}", code=ErrorCode.NOT_FOUND)
@@ -236,7 +237,7 @@ def create_memory_router(
     async def delete_entry(
         request: Request, path: Annotated[str, Query(max_length=MAX_PATH_LENGTH)]
     ) -> MemoryDeleteResponse:
-        actor = await asyncio.to_thread(resolve_actor, request)
+        actor = await resolve_actor(request)
         return MemoryDeleteResponse(
             deleted=await asyncio.to_thread(memory_store.delete, actor, path)
         )
@@ -248,7 +249,7 @@ def create_memory_router(
         page_token: Annotated[str | None, Query(max_length=MAX_PATH_LENGTH)] = None,
         page_size: Annotated[int, Query(ge=1, le=MAX_PAGE_SIZE)] = DEFAULT_PAGE_SIZE,
     ) -> MemoryEntryList:
-        actor = await asyncio.to_thread(resolve_actor, request)
+        actor = await resolve_actor(request)
         page = await asyncio.to_thread(memory_store.list, actor, prefix, page_token, page_size)
         return MemoryEntryList(
             entries=[_entry_response(entry) for entry in page.entries],
@@ -257,7 +258,7 @@ def create_memory_router(
 
     @router.post("/memory/search", response_model=MemorySearchResponse)
     async def search_entries(request: Request, body: MemorySearchRequest) -> MemorySearchResponse:
-        actor = await asyncio.to_thread(resolve_actor, request)
+        actor = await resolve_actor(request)
         if not memory_store.supports_search:
             raise OmnigentError(MEMORY_SEARCH_UNSUPPORTED, code=ErrorCode.NOT_FOUND)
         hits = await asyncio.to_thread(

@@ -34,8 +34,11 @@ from omnigent.runner.identity import (
     RUNNER_TUNNEL_TOKEN_HEADER,
     token_bound_runner_id,
 )
-from omnigent.runner.memory_guidance import memory_startup_guidance
-from omnigent.runner.native.orchestration import _claude_auto_memory_env, _codex_own_memory_launch
+from omnigent.runner.native.orchestration import (
+    _claude_auto_memory_env,
+    _codex_own_memory_launch,
+    _session_memory_opted_out,
+)
 from omnigent.server import app as upstream_app
 from omnigent.server.auth import LEVEL_OWNER, UnifiedAuthProvider
 from omnigent.server.feature_flags import Feature
@@ -104,7 +107,12 @@ def memory_settings_server(tmp_path):
             return await call_next(request)
 
     auth = UnifiedAuthProvider("header", header_name="x-test-user", local_single_user=False)
-    app.include_router(create_user_settings_router(settings, auth), prefix="/v1")
+    app.include_router(
+        create_user_settings_router(
+            settings, auth, conversation_store=conversations, permission_store=permissions
+        ),
+        prefix="/v1",
+    )
     app.include_router(
         create_memory_router(
             memory,
@@ -160,13 +168,10 @@ def test_memory_choice_defaults_on_persists_and_is_user_workspace_isolated(memor
     assert http.get(path).json() == {"enabled": True}
 
 
-@pytest.mark.parametrize("memory_enabled", [True, False])
-def test_standalone_cli_wires_memory_preference_only_when_memory_is_available(
-    tmp_path, monkeypatch, memory_enabled
-):
+def test_standalone_cli_wires_memory_preference(tmp_path, monkeypatch):
     monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "config"))
-    monkeypatch.setenv("OMNIGENT_FEATURES", "memory" if memory_enabled else "")
+    monkeypatch.setenv("OMNIGENT_FEATURES", "memory")
     monkeypatch.setenv("OMNIGENT_AUTH_PROVIDER", "header")
     monkeypatch.setenv("OMNIGENT_LOCAL_SINGLE_USER", "1")
     apps = []
@@ -202,18 +207,10 @@ def test_standalone_cli_wires_memory_preference_only_when_memory_is_available(
     client = TestClient(app, raise_server_exceptions=False)
     path = "/v1/settings/managed-memory"
 
-    if memory_enabled:
-        assert client.get(path).json() == {"enabled": True}
-        assert client.put(path, json={"enabled": False}).json() == {"enabled": False}
-        assert UserSettingsStore(db_uri).get_managed_memory_enabled(user_id="local") is False
-        assert client.get(path).json() == {"enabled": False}
-    else:
-        with patch.object(
-            settings, "get_managed_memory_enabled", side_effect=AssertionError("preference read")
-        ):
-            assert client.get(path).status_code == 404
-            assert client.put(path, json={"enabled": False}).status_code == 404
-            assert client.get("/v1/memory/entries").status_code == 404
+    assert client.get(path).json() == {"enabled": True}
+    assert client.put(path, json={"enabled": False}).json() == {"enabled": False}
+    assert UserSettingsStore(db_uri).get_managed_memory_enabled(user_id="local") is False
+    assert client.get(path).json() == {"enabled": False}
 
     # Other create_app callers remain opt-out-disabled unless they explicitly wire the gate.
     factory_kwargs.pop("managed_memory_opt_out")
@@ -228,12 +225,11 @@ def test_standalone_cli_wires_memory_preference_only_when_memory_is_available(
         assert unwired_client.put(path, json={"enabled": False}).status_code == 404
 
 
-def test_unexpected_saved_memory_choice_does_not_enable_memory(memory_settings_server):
+@pytest.mark.parametrize("value", ["invalid", "x" * 17])
+def test_unexpected_saved_memory_choice_does_not_enable_memory(memory_settings_server, value):
     server = memory_settings_server
     with workspace_scope(0), Session(get_or_create_engine(server.metadata)) as session:
-        upsert_preference_row(
-            session, user_id=_EMAIL, key="managed_memory_enabled", value="invalid"
-        )
+        upsert_preference_row(session, user_id=_EMAIL, key="managed_memory_enabled", value=value)
         session.commit()
     assert server.client.get("/v1/settings/managed-memory").json() == {"enabled": False}
 
@@ -264,18 +260,31 @@ def test_memory_choice_requires_auth_and_rejects_caller_supplied_identity(memory
         ("post", "/v1/memory/search", {"json": {"query": "note"}}),
     ],
 )
-def test_saved_opt_out_blocks_each_agent_operation_but_not_direct_management(
-    memory_settings_server, method, path, kwargs
-):
+def test_saved_opt_out_blocks_each_agent_operation(memory_settings_server, method, path, kwargs):
+    server = memory_settings_server
+    http = server.client
+
+    async def enabled():
+        return True
+
+    server.app.state.managed_memory_opt_out = False
+    server.app.state.managed_memory_opt_out_async = enabled
+    assert http.put("/v1/settings/managed-memory", json={"enabled": False}).status_code == 200
+    with pytest.raises(OmnigentError) as error:
+        getattr(http, method)(path, headers=server.runner_headers, **kwargs)
+    assert error.value.code == ErrorCode.FORBIDDEN
+    assert "disabled in your settings" in str(error.value)
+
+
+def test_opt_out_preserves_direct_management_and_live_reenable(memory_settings_server):
     server = memory_settings_server
     http = server.client
     http.put("/v1/memory/entry", json={"path": "/note", "content": "remembered"})
     assert http.get("/v1/memory/entries", headers=server.runner_headers).status_code == 200
     http.put("/v1/settings/managed-memory", json={"enabled": False})
     with pytest.raises(OmnigentError) as error:
-        getattr(http, method)(path, headers=server.runner_headers, **kwargs)
+        http.get("/v1/memory/entries", headers=server.runner_headers)
     assert error.value.code == ErrorCode.FORBIDDEN
-    assert "disabled in your settings" in str(error.value)
     assert http.get("/v1/memory/entries").json()["entries"][0]["path"] == "/note"
     assert http.get("/v1/memory/entry", params={"path": "/note"}).json()["content"] == "remembered"
     assert server.app.state.memory_available() is True
@@ -351,28 +360,72 @@ def test_native_launch_refreshes_preference_and_overrides_inherited_native_memor
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=server.app),
             base_url="http://test",
-            headers={"x-test-user": _EMAIL, **server.runner_headers},
+            headers={
+                RUNNER_TUNNEL_TOKEN_HEADER: server.runner_headers[RUNNER_TUNNEL_TOKEN_HEADER]
+            },
         ) as client:
             server.client.put("/v1/settings/managed-memory", json={"enabled": False})
-            assert await _claude_auto_memory_env(spec, client) == {
+            opted_out = await _session_memory_opted_out(spec, client, server.session_id)
+            assert await _claude_auto_memory_env(spec, client, opted_out=opted_out) == {
                 "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"
             }
-            assert await _codex_own_memory_launch(spec, client) == (
+            client.headers["x-test-user"] = _OTHER_EMAIL
+            assert await _codex_own_memory_launch(spec, client, session_id=server.session_id) == (
                 ["features.memories=false"],
                 None,
             )
-            assert await memory_startup_guidance(client, server.session_id, spec) is None
+            del client.headers["x-test-user"]
             server.client.put("/v1/settings/managed-memory", json={"enabled": True})
-            assert await _claude_auto_memory_env(spec, client) == {}
+            opted_out = await _session_memory_opted_out(spec, client, server.session_id)
+            assert await _claude_auto_memory_env(spec, client, opted_out=opted_out) == {}
+
+    with pytest.raises(OmnigentError) as error:
+        server.client.get(
+            "/v1/settings/managed-memory",
+            headers={**server.runner_headers, RUNNER_TUNNEL_TOKEN_HEADER: "unbound"},
+        )
+    assert error.value.code == ErrorCode.FORBIDDEN
 
     asyncio.run(run())
 
 
-def test_opt_out_rollout_off_skips_preference_queries(memory_settings_server):
+def test_bundle_only_advertises_usable_preferences_and_survives_errors(memory_settings_server):
+    server = memory_settings_server
+    path = f"/v1/sessions/{server.session_id}/agent/contents"
+    server.app.state.user_settings_store = None
+    headers = server.client.get(path).headers
+    assert headers[MEMORY_PREFERENCE_HEADER] == "0"
+    assert headers[MEMORY_HEADER] == "1"
+    server.app.state.user_settings_store = server.settings
+
+    async def unavailable():
+        raise RuntimeError("unavailable gate")
+
+    with patch.object(server.settings, "get_managed_memory_enabled", side_effect=RuntimeError):
+        response = server.client.get(path)
+        assert response.status_code == 200
+        assert response.headers[MEMORY_HEADER] == "0"
+        assert response.headers[MEMORY_OPT_OUT_HEADER] == "1"
+    server.app.state.managed_memory_opt_out_async = unavailable
+    response = server.client.get(path)
+    assert response.status_code == 200
+    assert response.headers[MEMORY_HEADER] == "0"
+    assert response.headers[MEMORY_OPT_OUT_HEADER] == "1"
+
+
+@pytest.mark.parametrize("async_gate", [False, True])
+def test_opt_out_rollout_off_skips_preference_queries(memory_settings_server, async_gate):
     server = memory_settings_server
     http = server.client
     assert http.put("/v1/settings/managed-memory", json={"enabled": False}).status_code == 200
-    server.app.state.managed_memory_opt_out = False
+
+    async def disabled():
+        return False
+
+    if async_gate:
+        server.app.state.managed_memory_opt_out_async = disabled
+    else:
+        server.app.state.managed_memory_opt_out = False
     with patch.object(
         server.settings, "get_managed_memory_enabled", side_effect=AssertionError("query")
     ):
@@ -399,25 +452,24 @@ def test_native_unavailable_is_not_opt_out_and_explicit_snapshot_survives_outage
         async with httpx.AsyncClient(
             transport=httpx.MockTransport(unavailable), base_url="http://test"
         ) as client:
-            assert await _claude_auto_memory_env(spec, client) == {}
+
+            async def claude_env(agent, http):
+                opted_out = await _session_memory_opted_out(agent, http, "session")
+                return await _claude_auto_memory_env(agent, http, opted_out=opted_out)
+
+            assert await claude_env(spec, client) == {}
             assert await _codex_own_memory_launch(spec, client) == ([], None)
-            assert await _claude_auto_memory_env(disabled, client) == {
-                "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"
-            }
+            assert await claude_env(disabled, client) == {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}
             assert await _codex_own_memory_launch(disabled, client) == (
                 ["features.memories=false"],
                 None,
             )
             advertised = AgentSpec(spec_version=1, memory_preference_available=True)
-            assert await _claude_auto_memory_env(advertised, client) == {
-                "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"
-            }
-            assert await _codex_own_memory_launch(advertised, client) == (
+            assert await claude_env(advertised, client) == {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}
+            assert await _codex_own_memory_launch(advertised, client, session_id="session") == (
                 ["features.memories=false"],
                 None,
             )
-            assert await _claude_auto_memory_env(advertised, None) == {
-                "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"
-            }
+            assert await claude_env(advertised, None) == {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}
 
     asyncio.run(run())

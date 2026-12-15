@@ -166,7 +166,10 @@ function MemorySettings({ server, viewer }: MemorySettingsProps) {
     setViewed(null);
     setTokens([null]);
     setPageIndex(0);
-    await client.invalidateQueries({ queryKey: baseKey });
+    await Promise.all([
+      client.invalidateQueries({ queryKey: [...baseKey, "page"] }),
+      client.invalidateQueries({ queryKey: [...baseKey, "entry"] }),
+    ]);
     if (!active.current) return;
     setMessage(
       failed.length
@@ -180,7 +183,7 @@ function MemorySettings({ server, viewer }: MemorySettingsProps) {
   return (
     <SettingsGroup title="Managed memory" testId="settings-group-managed-memory">
       <SettingsItem entry={MANAGED_MEMORY_ENTRY}>
-        {preference.isSuccess && !preference.isFetching && preference.data != null && (
+        {preference.isSuccess && preference.data != null && (
           <div className="mb-4 flex items-start justify-between gap-6 border-b border-border pb-4">
             <div className="min-w-0 text-sm">
               <p className="font-medium">Use managed memory</p>
@@ -193,7 +196,7 @@ function MemorySettings({ server, viewer }: MemorySettingsProps) {
             <Switch
               {...settingsControlProps(MANAGED_MEMORY_ENTRY, "toggle")}
               checked={preference.data?.enabled === true}
-              disabled={!preference.data || savePreference.isPending}
+              disabled={!preference.data || preference.isFetching || savePreference.isPending}
               onCheckedChange={(enabled) => savePreference.mutate(enabled)}
               className="mt-0.5 shrink-0"
             />

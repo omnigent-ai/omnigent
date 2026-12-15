@@ -1351,7 +1351,12 @@ it.each([
   expect(await screen.findByRole("heading", { name: heading })).toBeVisible();
   await waitUntilSettled({ client, routes });
   const requests = [...routes.answered(), ...routes.unmatched, ...routes.inFlight()];
-  expect(requests.filter((request) => request.includes("/v1/memory/"))).toEqual([]);
+  expect(
+    requests.filter(
+      (request) =>
+        request.includes("/v1/memory/") || request.includes("/v1/settings/managed-memory"),
+    ),
+  ).toEqual([]);
 });
 
 /** What auditing a set of scenarios found, and what rendered, for the whole page's checks. */

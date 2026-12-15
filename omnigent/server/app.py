@@ -5784,7 +5784,12 @@ def create_app(
 
     if user_settings_store is not None:
         app.include_router(
-            create_user_settings_router(user_settings_store, auth_provider),
+            create_user_settings_router(
+                user_settings_store,
+                auth_provider,
+                conversation_store=conversation_store,
+                permission_store=permission_store,
+            ),
             prefix="/v1",
             tags=["settings"],
         )

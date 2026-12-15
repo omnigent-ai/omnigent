@@ -507,17 +507,27 @@ def register_agent_routes(
         memory_available = getattr(request.app.state, "memory_available", None)
         memory_on = memory_available is not None and memory_available()
         memory_opted_out = False
-        preference_on = memory_on and await memory_preference_enabled(request)
+        preference_on = False
         settings_store = getattr(request.app.state, "user_settings_store", None)
-        if preference_on and settings_store is not None:
-            owner = await session_owner() if permission_store is not None else None
-            if permission_store is None or owner is not None:
-                memory_opted_out = not await asyncio.to_thread(
-                    settings_store.get_managed_memory_enabled, user_id=owner
+        if memory_on and settings_store is not None:
+            try:
+                preference_on = await memory_preference_enabled(request)
+                if preference_on:
+                    owner = await session_owner() if permission_store is not None else None
+                    memory_opted_out = (
+                        permission_store is not None and owner is None
+                    ) or not await asyncio.to_thread(
+                        settings_store.get_managed_memory_enabled, user_id=owner
+                    )
+            except Exception:
+                _logger.warning(
+                    "Memory preference check failed for session %s; disabling memory",
+                    session_id,
+                    exc_info=True,
                 )
-                memory_on = not memory_opted_out
-            else:
-                memory_on = False
+                # Do not fall back to native memory when the user's choice is unknown.
+                memory_opted_out = True
+            memory_on = not memory_opted_out
         selection_headers[MEMORY_OPT_OUT_HEADER] = "1" if memory_opted_out else "0"
         selection_headers[MEMORY_PREFERENCE_HEADER] = "1" if preference_on else "0"
         selection_headers[MEMORY_HEADER] = "1" if memory_on else "0"

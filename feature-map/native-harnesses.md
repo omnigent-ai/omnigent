@@ -41,7 +41,10 @@ implements them separately, so a fix for one harness does not reach the others.
   sessions start with a note on the `memory_*` tools and a quoted index of up to
   100 saved memories (path, short description, last-updated date; the session's
   project first), and can save and recall memories across sessions and
-  harnesses. Claude Code's own auto memory is off in those sessions. With memory off, or against an older server, they get neither the
+  harnesses. In **Settings > Manage memory**, you can view and delete saved
+  notes. When the server offers **Use managed memory**, you can turn it off
+  for your workspace without deleting your notes. With memory off, or against
+  a server without memory support, new sessions get neither the
   tools nor the note. `memory_search` is offered only when the server's memory
   backend can search; the default backend cannot.
 - `pi-host-mcp`: managed Pi sessions (pi-native with an Omnigent provider, and the
@@ -328,6 +331,12 @@ built once per launch, so a session started before the save finds the memory
 only with `memory_list` (or `memory_search` on a backend that can search). With
 memory off, the same sessions show no memory tools and no note. A session shared
 with someone who can add input refuses the memory tools.
+
+Open **Settings > Manage memory** and view the saved note. Turn off **Use
+managed memory**. The current session can no longer read or write memories,
+but its chat history stays intact. New Claude Code and Codex sessions disable
+their own memory and skip the offer to import local notes. You can still
+view notes, select them across pages and delete them in Settings.
 
 **Managed MCP config (Claude):** on a disposable machine whose Claude Code
 reads an enterprise `managed-mcp.json` containing the documented `omnigent`
@@ -863,12 +872,20 @@ Cross-harness journeys:
   `tests/runner/test_runner_entry.py::test_runner_offers_memory_tools_only_when_the_server_says_memory_is_available`,
   `tests/runner/test_memory_tool_dispatch.py::test_without_backend_search_memory_search_is_neither_offered_nor_proxied`
   and `tests/server/integration/test_memory_routes.py::test_by_default_the_routes_and_the_capability_are_off`
-  cover the tools following the server's memory and search settings. No test
+  cover the tools following the server's memory and search settings.
+  `tests/server/integration/test_managed_memory_settings.py` covers opt-out in
+  running sessions and on native launches. The component tests in
+  `web/src/pages/settings/ManagedMemorySettingsGroup.test.tsx` cover the
+  switch, pagination and retrying failed deletions. No test
   drives a live cross-harness recall. By hand: in a Claude Code session ask it
   to remember a preference, and confirm the entry with `GET /v1/memory/entries`.
   Then, in a new Codex session, ask about it without mentioning memory. The
   reply should name the preference after a `memory_get` call on the saved path,
   and the Codex session's startup instructions should list that path.
+  Turn off **Use managed memory** in **Settings > Manage memory**. Ask the
+  same session to save a different preference and check that the tool call
+  fails. Reopen Settings and confirm that the switch stays off and the
+  original note is still there. Turn the switch back on and retry the save.
 - **`side-chat`, Codex:**
   `tests/e2e_ui/chat/test_native_codex_side_chat.py::test_native_codex_side_chat_inherits_context_and_closes_independently`
   uses a real Codex CLI/app-server and the local mock model. It verifies inherited
@@ -1714,10 +1731,12 @@ against the real app, including retries and independent calls that share a call 
   the relay cancels its pending approval when the client disconnects. A timeout
   after execution starts has an unknown outcome and cannot undo a committed write.
 
-- Long-term memory is separate from a harness's own memory. With memory on,
-  Claude Code launches with its own auto memory off, but a
-  `CLAUDE_CODE_DISABLE_AUTO_MEMORY` value already in the runner's environment is
-  kept, and a Claude Code session started outside Omnigent still uses its own. Its
+- Long-term memory is separate from a harness's own memory. With managed memory
+  on, Omnigent disables Codex memory and turns off Claude Code auto memory
+  unless the runner already sets `CLAUDE_CODE_DISABLE_AUTO_MEMORY`. Opting out
+  overrides even `CLAUDE_CODE_DISABLE_AUTO_MEMORY=0` and `features.memories=true`
+  on the next launch. Claude Code started outside Omnigent still uses its own
+  memory. Its
   host-local notes can then answer a recall question by themselves and make
   `long-term-memory` look like it works when it doesn't, so recall from a
   different harness for a cross-harness check. The built-in `memory_get`,

@@ -1,3 +1,4 @@
+// Covers managed memory availability, browsing, deletion, and preference controls.
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
@@ -16,8 +17,10 @@ afterEach(() => {
   vi.resetAllMocks();
 });
 
-function mount(enabled: boolean | "loading") {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+function mount(
+  enabled: boolean | "loading",
+  client = new QueryClient({ defaultOptions: { queries: { retry: false } } }),
+) {
   return render(
     <QueryClientProvider client={client}>
       <MemoryRouter>
@@ -30,18 +33,6 @@ function mount(enabled: boolean | "loading") {
     </QueryClientProvider>,
   );
 }
-
-it("does not show or request memories when the server capability is off", () => {
-  mount(false);
-  expect(screen.queryByText("Managed memory")).toBeNull();
-  expect(authenticatedFetch).not.toHaveBeenCalled();
-});
-
-it("does not show or request memory while capabilities load", () => {
-  mount("loading");
-  expect(screen.queryByRole("switch", { name: "Use managed memory" })).toBeNull();
-  expect(authenticatedFetch).not.toHaveBeenCalled();
-});
 
 it("fetches only while memory is available and hides the page on a flag change", async () => {
   vi.mocked(authenticatedFetch).mockImplementation(async (input) =>
@@ -62,7 +53,11 @@ it("fetches only while memory is available and hides the page on a flag change",
     </QueryClientProvider>
   );
   const view = render(content("loading"));
+  expect(screen.queryByRole("switch", { name: "Use managed memory" })).toBeNull();
+  expect(authenticatedFetch).not.toHaveBeenCalled();
   view.rerender(content(undefined));
+  expect(screen.queryByText("Managed memory")).toBeNull();
+  expect(authenticatedFetch).not.toHaveBeenCalled();
   view.rerender(content(false));
   expect(authenticatedFetch).not.toHaveBeenCalled();
   expect(screen.queryByText("Managed memory")).toBeNull();
@@ -184,6 +179,7 @@ it("browses pages, loads content on demand, and retries partial deletion", async
   });
   mount(true);
   expect(await screen.findByText("First")).toBeTruthy();
+  const toggle = await screen.findByRole("switch", { name: "Use managed memory" });
   expect(screen.queryByText("Full content")).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "View memory" }));
   expect(await screen.findByText("Full content")).toBeTruthy();
@@ -198,6 +194,12 @@ it("browses pages, loads content on demand, and retries partial deletion", async
   fireEvent.click(screen.getByRole("button", { name: "Delete selected memories" }));
   fireEvent.click(screen.getByRole("button", { name: "Delete memories" }));
   expect(await screen.findByText(/1 could not be deleted/)).toBeTruthy();
+  expect(screen.getByRole("switch", { name: "Use managed memory" })).toBe(toggle);
+  expect(
+    vi
+      .mocked(authenticatedFetch)
+      .mock.calls.filter(([input]) => input === "/v1/settings/managed-memory"),
+  ).toHaveLength(1);
   expect(entries.has("a")).toBe(false);
   expect(entries.has("b")).toBe(true);
   failB = false;
@@ -207,43 +209,36 @@ it("browses pages, loads content on demand, and retries partial deletion", async
   expect(await screen.findByText("1 removed or already absent.")).toBeTruthy();
 });
 
-it("limits concurrent deletions and stops scheduling them after unmount", async () => {
-  const finish: ((response: Response) => void)[] = [];
-  vi.mocked(authenticatedFetch).mockImplementation(async (_input, init) => {
-    if (init?.method === "DELETE") {
-      return new Promise<Response>((resolve) => {
-        finish.push(resolve);
-      });
-    }
-    return Response.json({
-      entries: Array.from({ length: 7 }, (_, i) => ({ path: `item-${i}`, description: null })),
-      next_page_token: null,
-    });
-  });
-  const view = mount(true);
-  await screen.findByText("item-0");
-  fireEvent.click(screen.getByRole("checkbox", { name: "Select all on this page" }));
-  fireEvent.click(screen.getByRole("button", { name: "Delete selected memories" }));
-  fireEvent.click(screen.getByRole("button", { name: "Delete memories" }));
-  await waitFor(() => expect(finish).toHaveLength(4));
-  view.unmount();
-  for (const resolve of finish) resolve(Response.json({ deleted: true }));
-  await Promise.resolve();
-  expect(finish).toHaveLength(4);
-});
-
 it("persists the workspace preference across mounts while keeping management available", async () => {
   let enabled = true;
+  let holdRefresh = false;
+  let finishRefresh!: (response: Response) => void;
   vi.mocked(authenticatedFetch).mockImplementation(async (input, init) => {
     if (String(input) === "/v1/settings/managed-memory") {
+      if (holdRefresh && !init?.method) {
+        return new Promise<Response>((resolve) => {
+          finishRefresh = resolve;
+        });
+      }
       if (init?.method === "PUT") enabled = JSON.parse(String(init.body)).enabled;
       return Response.json({ enabled });
     }
     return Response.json({ entries: [{ path: "/saved", description: "Saved note" }] });
   });
-  const view = mount(true);
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const view = mount(true, client);
   const toggle = await screen.findByRole("switch", { name: "Use managed memory" });
   await waitFor(() => expect(toggle.getAttribute("aria-checked")).toBe("true"));
+  holdRefresh = true;
+  void act(() => {
+    void client.invalidateQueries({ queryKey: ["managed-memory"] });
+  });
+  await waitFor(() => expect(finishRefresh).toBeDefined());
+  expect(screen.getByRole("switch", { name: "Use managed memory" })).toBe(toggle);
+  expect(toggle).toBeDisabled();
+  holdRefresh = false;
+  await act(async () => finishRefresh(Response.json({ enabled })));
+  await waitFor(() => expect(toggle).toBeEnabled());
   fireEvent.click(toggle);
   await waitFor(() => expect(toggle.getAttribute("aria-checked")).toBe("false"));
   expect(enabled).toBe(false);

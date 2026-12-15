@@ -73,7 +73,11 @@ class UserSettingsStore:
         if raw is None:
             return True
         # Unexpected stored values must not silently re-enable memory.
-        return decode(raw, max_decoded_bytes=16) == "true"
+        try:
+            return decode(raw, max_decoded_bytes=16) == "true"
+        except (ValueError, zstandard.ZstdError):
+            _logger.warning("Stored managed memory preference is unreadable; disabling memory")
+            return False
 
     def save_managed_memory_enabled(self, enabled: bool, *, user_id: str | None) -> bool:
         """Persist the authenticated user's choice without changing session settings."""

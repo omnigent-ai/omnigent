@@ -199,7 +199,7 @@ export interface SettingsAvailability {
   /** The server offers the proactive agent. */
   proactiveAgent: boolean;
   /** The server offers the current user managed memory. */
-  memory?: boolean;
+  memory: boolean;
   /** Pull Requests v2 shows here: the tabs sidebar with `pull_requests_v2` on. */
   pullRequestsV2: boolean;
   /** The server's `github_read_budget` is on, so the open PR's refresh choice applies. */

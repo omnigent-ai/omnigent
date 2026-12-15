@@ -7,7 +7,10 @@ import asyncio
 from fastapi import APIRouter, Request
 
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.server.auth import AuthProvider
+from omnigent.server.mcp_identity import runner_authorized
+from omnigent.server.permissions import session_owner_id
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes.memory import _MemoryPreferenceRoute
 from omnigent.server.schemas import (
@@ -16,26 +19,48 @@ from omnigent.server.schemas import (
     SessionTitleInstructionsResponse,
 )
 from omnigent.server.server_config import SESSION_TITLE_INSTRUCTIONS_MAX_CHARS
+from omnigent.stores.conversation_store import ConversationStore
+from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.user_settings_store import UserSettingsStore
 
 
 def create_user_settings_router(
     store: UserSettingsStore,
     auth_provider: AuthProvider | None = None,
+    *,
+    conversation_store: ConversationStore | None = None,
+    permission_store: PermissionStore | None = None,
 ) -> APIRouter:
     """Build the caller-scoped settings router.
 
     :param store: Where the settings persist.
     :param auth_provider: Identifies the caller; ``None`` is single-user mode.
+    :param conversation_store: Validates the runner binding for launch-time reads.
+    :param permission_store: Resolves the session owner on multi-user servers.
     :returns: A configured :class:`APIRouter`.
     """
     router = APIRouter()
     memory_router = APIRouter(route_class=_MemoryPreferenceRoute)
 
+    def read_memory_choice(request: Request) -> bool:
+        source = (request.headers.get(ORCHESTRATION_SOURCE_HEADER) or "").strip()
+        if source and permission_store is not None:
+            # A bound runner may have no user credential, or one for a different user.
+            if conversation_store is None:
+                raise OmnigentError("Session lookup unavailable", code=ErrorCode.FORBIDDEN)
+            session = conversation_store.get_conversation(source)
+            if session is None or not runner_authorized(request, session, bound_only=True):
+                raise OmnigentError("Session runner required", code=ErrorCode.FORBIDDEN)
+            user_id = session_owner_id(conversation_store, permission_store, session)
+            if user_id is None:
+                raise OmnigentError("Session owner unavailable", code=ErrorCode.FORBIDDEN)
+        else:
+            user_id = require_user(request, auth_provider)
+        return store.get_managed_memory_enabled(user_id=user_id)
+
     @memory_router.get("/settings/managed-memory", response_model=ManagedMemorySettings)
     async def get_managed_memory(request: Request) -> ManagedMemorySettings:
-        user_id = require_user(request, auth_provider)
-        enabled = await asyncio.to_thread(store.get_managed_memory_enabled, user_id=user_id)
+        enabled = await asyncio.to_thread(read_memory_choice, request)
         return ManagedMemorySettings(enabled=enabled)
 
     @memory_router.put("/settings/managed-memory", response_model=ManagedMemorySettings)
