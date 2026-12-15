@@ -748,6 +748,13 @@ def create_spaces_router(
         ownership is unknown is dropped; a space acquired recently is served uncached for its grace
         period, then caught up once. Off, it reads only in-memory state.
         """
+        if not enabled:
+            # The drain starts at the first request after the feature turns off, also one that
+            # names no space yet, such as a create: it is admitted under the fence too.
+            if drain_completing[0] and owner_cache.epoch_value == 0:
+                drain_completing[0] = False
+            if owner_cache.epoch_value > 0 and drain_until[0] is None and not drain_completing[0]:
+                drain_until[0] = clock() + drain_seconds
         if space_id is None or not is_space_id(space_id):
             return _OwnerDecision()
         if enabled and (drain_until[0] is not None or drain_completing[0]):
@@ -763,10 +770,6 @@ def create_spaces_router(
                 warming=True,
             )
         if not enabled:
-            if drain_completing[0] and owner_cache.epoch_value == 0:
-                drain_completing[0] = False
-            if owner_cache.epoch_value > 0 and drain_until[0] is None and not drain_completing[0]:
-                drain_until[0] = clock() + drain_seconds
             if drain_until[0] is not None and clock() < drain_until[0]:
                 # Draining: owner routing and write refusals stay on, nothing is served or filled.
                 return _uncached_decision(space_id)

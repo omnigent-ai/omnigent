@@ -1993,13 +1993,27 @@ async def test_a_write_admitted_as_owner_is_refused_after_ownership_becomes_unkn
     assert read.json()["result"]["value"] == {"title": "v1"}
 
 
-@pytest.mark.parametrize("write", ["rpc-replace", "space-create", "template-use"])
+@pytest.mark.parametrize(
+    ("write", "admitted"),
+    [
+        ("rpc-replace", "with-the-feature-on"),
+        ("space-create", "with-the-feature-on"),
+        ("template-use", "with-the-feature-on"),
+        ("space-create", "first-after-it-turns-off"),
+        ("template-use", "first-after-it-turns-off"),
+    ],
+)
 async def test_a_delayed_body_uses_up_the_deadline_the_write_was_admitted_with(
-    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, write: str
+    stores: SimpleNamespace,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    write: str,
+    admitted: str,
 ) -> None:
     # The deadline runs from admission: a body that arrives after it refuses the write before any
     # file is created, even though ownership is confirmed. That holds for a request that names no
-    # space too, such as a create or a template use.
+    # space too, such as a create or a template use, also when it is the first request after the
+    # feature turns off, which starts the drain.
     from omnigent.stores.space_store import deadline as deadline_module
 
     real_monotonic = time.monotonic
@@ -2041,6 +2055,8 @@ async def test_a_delayed_body_uses_up_the_deadline_the_write_was_admitted_with(
         else:
             path, body = f"/v1/spaces/templates/{space['template_id']}/use", {}
         listed_before = await client.get("/v1/spaces", headers=_as(ALICE))
+        if admitted == "first-after-it-turns-off":
+            app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "spaces"})
         request = asyncio.create_task(
             client.post(path, json=body, headers={**_as(ALICE), "X-Delay-Body": "1"})
         )
