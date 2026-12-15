@@ -2086,8 +2086,15 @@ def test_inject_user_message_via_tui_redelivers_while_account_verifying(
 
 
 @pytest.mark.parametrize(
-    ("stop_at", "pastes_before_stop"),
-    [("before-paste", 0), ("after-paste", 1), ("after-rejected-submit", 1)],
+    ("stop_at", "pastes_before_stop", "submits"),
+    [
+        ("before-paste", 0, 0),
+        ("while-waiting-for-agy", 0, 0),
+        ("after-paste", 1, 0),
+        ("after-rejected-submit", 1, 1),
+        ("during-enter-retries", 1, 1),
+        ("before-steer-fallback", 1, 1),
+    ],
 )
 def test_inject_user_message_via_tui_stops_before_submitting_a_stopped_turn(
     tmp_path: Path,
@@ -2095,17 +2102,21 @@ def test_inject_user_message_via_tui_stops_before_submitting_a_stopped_turn(
     _fast_tmux_timeouts: None,
     stop_at: str,
     pastes_before_stop: int,
+    submits: int,
 ) -> None:
     """
     A turn stopped during delivery is never submitted to agy, or re-delivered.
 
-    After a paste the draft stays in agy's input box; no key is typed to clear it. A
-    stop after a submit key reached agy says agy may hold the message.
+    No further submit key is typed after the stop: not a retried Enter, nor the Enter
+    that queues a steer Alt+M left in place. After a paste the draft stays in agy's
+    input box; no key is typed to clear it. A stop after a submit key reached agy says
+    agy may hold the message.
     """
     bridge_dir = tmp_path / "bridge"
     write_tmux_target(bridge_dir, socket_path=Path("/tmp/ex/tmux.sock"), tmux_target="main")
     content = "do the thing"
-    tui = {"pane": "> \n? for shortcuts"}
+    footer = "esc to cancel" if stop_at == "before-steer-fallback" else "? for shortcuts"
+    tui = {"pane": "Loading..." if stop_at == "while-waiting-for-agy" else f"> \n{footer}"}
     stop = threading.Event()
     typed: list[list[str]] = []
     if stop_at == "before-paste":
@@ -2117,31 +2128,33 @@ def test_inject_user_message_via_tui_stops_before_submitting_a_stopped_turn(
         if "has-session" in cmd:
             return SimpleNamespace(returncode=0, stdout="", stderr="")
         if "capture-pane" in cmd:
+            if stop_at == "while-waiting-for-agy":
+                stop.set()
             return SimpleNamespace(returncode=0, stdout=tui["pane"], stderr="")
         typed.append(cmd)
         if "paste-buffer" in cmd:
-            tui["pane"] = f"> {content}\n? for shortcuts"
+            tui["pane"] = f"> {content}\n{footer}"
             if stop_at == "after-paste":
                 stop.set()
-        if cmd[-1] == "Enter":
-            tui["pane"] = _VERIFYING_PANE
-            if stop_at == "after-rejected-submit":
+        if cmd[-1] in ("Enter", _mod._AGY_STEER_KEY):
+            # The draft stays in the composer when agy folds the key into the paste.
+            if stop_at not in ("during-enter-retries", "before-steer-fallback"):
+                tui["pane"] = _VERIFYING_PANE
+            if stop_at != "after-paste":
                 stop.set()
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr("subprocess.run", _fake_run)
-    stopped = (
-        _mod.AgyDeliveryStoppedAfterSubmitError
-        if stop_at == "after-rejected-submit"
-        else _mod.AgyDeliveryStoppedError
-    )
+    stopped = _mod.AgyDeliveryStoppedAfterSubmitError if submits else _mod.AgyDeliveryStoppedError
+    began = time.monotonic()
     with pytest.raises(stopped):
-        inject_user_message_via_tui(bridge_dir, content=content, timeout_s=0.5, stop=stop)
+        inject_user_message_via_tui(bridge_dir, content=content, timeout_s=10.0, stop=stop)
 
+    # A stop while agy's input box is not up yet ends the wait for it at once.
+    assert time.monotonic() - began < 5.0
     assert sum("paste-buffer" in cmd for cmd in typed) == pastes_before_stop
-    submits = [cmd for cmd in typed if cmd[-1] in ("Enter", _mod._AGY_STEER_KEY)]
-    assert len(submits) == (1 if stop_at == "after-rejected-submit" else 0)
-    if stop_at == "before-paste":
+    assert len([cmd for cmd in typed if cmd[-1] in ("Enter", _mod._AGY_STEER_KEY)]) == submits
+    if stop_at in ("before-paste", "while-waiting-for-agy"):
         assert typed == []
 
 

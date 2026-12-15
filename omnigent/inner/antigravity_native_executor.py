@@ -223,15 +223,24 @@ class AntigravityNativeExecutor(Executor):
             per conversation.
         :param content: User-supplied content (string or content blocks).
         :returns: ``True`` when agy accepted the steering message, ``False``
-            when there was no text to send or agy never got it.
-        :raises InjectionDeliveryAmbiguous: When delivery failed after a submit key,
-            so agy may already hold the message and it must not be resent.
+            when there was no text to send, agy never got it, or the turn was stopped
+            before it reached agy.
+        :raises InjectionDeliveryAmbiguous: When delivery failed, or the turn was stopped,
+            after a submit key, so agy may already hold the message and it must not be resent.
         """
         del session_key
         text = _content_to_text(content, self._bridge_dir)
         if not text:
             return False
-        failure = await self._deliver(text)
+        # A steer stops with the turn it steers, so a Stop never lets it reach agy.
+        turn_interrupt = self._turn_interrupt
+        stop = threading.Event() if turn_interrupt is None else turn_interrupt.typing_stop
+        try:
+            failure = await self._deliver(text, stop=stop)
+        except AgyDeliveryStoppedError:
+            return False
+        except AgyDeliveryStoppedAfterSubmitError as exc:
+            raise InjectionDeliveryAmbiguous(str(exc)) from exc
         if failure is None:
             return True
         if failure.undelivered:
@@ -359,6 +368,8 @@ class AntigravityNativeExecutor(Executor):
             # agy never got the message, so there is no turn to stop.
             turn_interrupt.stopped.set_result(True)
         finally:
+            # A turn cancelled mid-delivery must not leave its message, or a steer, to be sent.
+            turn_interrupt.typing_stop.set()
             # An overlapping later turn may already have registered its own interrupt.
             if self._turn_interrupt is turn_interrupt:
                 self._turn_interrupt = None
@@ -509,9 +520,7 @@ class AntigravityNativeExecutor(Executor):
             user_input_at=_parse_activity_timestamp(summary.get("lastUserInputTime")),
         )
 
-    async def _deliver(
-        self, text: str, *, stop: threading.Event | None = None
-    ) -> ExecutorError | None:
+    async def _deliver(self, text: str, *, stop: threading.Event) -> ExecutorError | None:
         """
         Deliver one message to agy by typing it into the agy TUI.
 
@@ -541,7 +550,8 @@ class AntigravityNativeExecutor(Executor):
         discovers/binds — see :mod:`omnigent.harnesses.antigravity_native.reader`).
 
         :param text: User message text to deliver.
-        :param stop: Set when the turn is interrupted, so the message is not submitted.
+        :param stop: Set when the turn is interrupted, so the message is not submitted. A
+            cancelled delivery sets it too, and waits for the typing to stop.
         :returns: ``None`` on success, or the error when the turn could not be
             delivered to the TUI (e.g. the agy pane exited). It is ``undelivered``
             when nothing was submitted, so the server settles the message now.
@@ -561,13 +571,19 @@ class AntigravityNativeExecutor(Executor):
                 return ExecutorError(
                     message="Antigravity native session is no longer active", undelivered=True
                 )
-            try:
-                await asyncio.to_thread(
-                    inject_user_message_via_tui,
-                    self._bridge_dir,
-                    content=text,
-                    stop=stop,
+            typing = asyncio.ensure_future(
+                asyncio.to_thread(
+                    inject_user_message_via_tui, self._bridge_dir, content=text, stop=stop
                 )
+            )
+            try:
+                await asyncio.shield(typing)
+            except asyncio.CancelledError:
+                # Cancelling leaves the thread typing; hold the lock until its stop takes.
+                stop.set()
+                with contextlib.suppress(Exception):
+                    await asyncio.shield(typing)
+                raise
             except (AgyDeliveryStoppedError, AgyDeliveryStoppedAfterSubmitError):
                 raise
             except RuntimeError as exc:
