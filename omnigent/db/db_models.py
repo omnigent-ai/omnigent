@@ -2285,6 +2285,7 @@ class SqlScheduledTask(OmnigentBase):
         CheckConstraint(
             "typeof(max_retries) = 'integer'", name="ck_scheduled_tasks_max_retries_integer"
         ).ddl_if(callable_=_on_sqlite_family),
+        *sqlite_value_checks("scheduled_tasks", text_chars={"owner_team": 128}),
         Index("ix_scheduled_tasks_due", "state", "next_run_at", "workspace_id", "id"),
         # Covers a user's task listing ordered by creation time.
         Index(

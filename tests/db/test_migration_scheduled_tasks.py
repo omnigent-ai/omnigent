@@ -300,6 +300,30 @@ def test_scheduled_task_shares_bounds_grantee_bytes(db_engine: Engine) -> None:
         conn.execute(share("😀" * 128))
 
 
+@pytest.mark.parametrize("db_engine", _SCHEMA_PATHS, indirect=True)
+def test_owner_team_bounds_stored_bytes(db_engine: Engine) -> None:
+    """Enforces each dialect's ``owner_team`` size bound, as for a share's grantee."""
+    tasks = sa.Table("scheduled_tasks", sa.MetaData(), autoload_with=db_engine)
+
+    def task(owner_team: str) -> sa.Insert:
+        return tasks.insert().values(
+            id=b"w" * 16,
+            name="team task",
+            prompt=b"p",
+            rrule="FREQ=DAILY;BYHOUR=9",
+            agent_id=b"g" * 16,
+            timezone="UTC",
+            created_at=1,
+            owner_team=owner_team,
+        )
+
+    for oversized in ("a" * 16_384, "😀" * 128 + "a"):
+        with pytest.raises(DBAPIError), db_engine.begin() as conn:
+            conn.execute(task(oversized))
+    with db_engine.begin() as conn:
+        conn.execute(task("😀" * 128))
+
+
 @pytest.mark.parametrize("column", ["workspace_id", "level"])
 @pytest.mark.parametrize("db_engine", _SCHEMA_PATHS, indirect=True)
 def test_scheduled_task_shares_rejects_non_integer_codes(db_engine: Engine, column: str) -> None:
@@ -1831,20 +1855,32 @@ def test_owner_team_migration_leaves_existing_tasks_unowned_and_round_trips(
     _migrate_on_one_connection(engine, _OWNER_TEAM_REVISION)
     with engine.begin() as conn:
         assert conn.execute(sa.select(tasks.c.owner_team)).scalars().all() == [None] * 3
+    # The re-added column keeps its size bound.
+    with pytest.raises(DBAPIError), engine.begin() as conn:
+        conn.execute(tasks.update().values(owner_team="a" * 16_384))
 
 
 @pytest.mark.parametrize("dispatch_migration_engine", [_OWNER_TEAM_PREVIOUS], indirect=True)
-def test_owner_team_migration_skips_a_column_that_already_exists(
+def test_owner_team_migration_reruns_after_an_unsaved_stamp(
     dispatch_migration_engine: Engine,
 ) -> None:
     engine = dispatch_migration_engine
-    _migrate_on_one_connection(engine, _OWNER_TEAM_REVISION)
-    # DDL can commit before the revision stamp: the column exists, the stamp didn't move.
     config = _build_alembic_config(engine.url.render_as_string(hide_password=False))
-    with engine.connect() as connection:
-        config.attributes["connection"] = connection
-        command.stamp(config, _OWNER_TEAM_PREVIOUS)
-        connection.commit()
+
+    def stamp(revision: str) -> None:
+        with engine.connect() as connection:
+            config.attributes["connection"] = connection
+            command.stamp(config, revision)
+            connection.commit()
+
+    # DDL can commit before the revision stamp: the schema moved, the stamp didn't.
+    _migrate_on_one_connection(engine, _OWNER_TEAM_REVISION)
+    stamp(_OWNER_TEAM_PREVIOUS)
     _migrate_on_one_connection(engine, _OWNER_TEAM_REVISION)
     columns = [c["name"] for c in sa.inspect(engine).get_columns("scheduled_tasks")]
     assert columns.count("owner_team") == 1
+    _migrate_on_one_connection(engine, _OWNER_TEAM_PREVIOUS, downgrade=True)
+    stamp(_OWNER_TEAM_REVISION)
+    _migrate_on_one_connection(engine, _OWNER_TEAM_PREVIOUS, downgrade=True)
+    columns = [c["name"] for c in sa.inspect(engine).get_columns("scheduled_tasks")]
+    assert "owner_team" not in columns
