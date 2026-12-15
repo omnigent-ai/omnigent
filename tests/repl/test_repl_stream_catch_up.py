@@ -308,3 +308,40 @@ async def test_catch_up_reads_past_pages_of_items_already_shown(
     # Two pages after the newest item shown, the second one carrying the reply.
     assert [c.kwargs["after"] for c in list_items.await_args_list] == ["msg_user", "fc_99"]
     assert _shown(events) == expected
+
+
+async def test_in_progress_tool_call_does_not_stand_in_for_the_completed_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    opens = 0
+
+    async def stream(session_id: str, *, opened: asyncio.Event | None = None):
+        nonlocal opens
+        opens += 1
+        if opens == 1:
+            yield _consumed("msg_user", "hi")
+            raise httpx.ReadError("dropped")
+        assert opened is not None
+        opened.set()
+        # The live tail repeats the caught-up call, through its transient states.
+        yield _done({**_tool("fc_live_1", "function_call"), "status": "in_progress"})
+        yield _done({**_tool("fc_live_2", "function_call"), "status": "completed"})
+        yield _done(_tool("fco_live", "function_call_output"))
+        yield _done(_reply("msg_next", "next"))
+        await asyncio.Event().wait()
+
+    list_items = AsyncMock(
+        return_value=_page(
+            {**_tool("fc_stored", "function_call"), "status": "completed"},
+            _tool("fco_stored", "function_call_output"),
+        )
+    )
+    events = await _pump(stream, list_items, monkeypatch, expect=5, at_start=True)
+
+    assert _shown(events) == [
+        "input:msg_user",
+        "function_call:fc_stored",
+        "function_call_output:fco_stored",
+        "function_call:fc_live_1",
+        "message:msg_next",
+    ]

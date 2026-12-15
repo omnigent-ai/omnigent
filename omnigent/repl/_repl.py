@@ -1278,10 +1278,15 @@ def _item_keys(item: Mapping[str, object]) -> list[tuple[str, str]]:
     the live event keeps the runner's id, so the id alone can't match them.
     A call id or the message text does.
 
+    A tool call still in progress or awaiting action has none: the server
+    stores only the completed call, which the in-progress one must not stand in for.
+
     :param item: A live or stored item dict.
     :returns: ``("id", <id>)`` plus ``(<type>, <call id>)`` for tool items or
         ``(<role>, <text>)`` for messages, where present.
     """
+    if item.get("type") == "function_call" and item.get("status") not in (None, "completed"):
+        return []
     keys: list[tuple[str, str]] = []
     item_id = item.get("id")
     if isinstance(item_id, str):
@@ -1354,9 +1359,10 @@ class _StreamGapTracker:
 
         :param item: A live output item or consumed input.
         """
-        if item.get("type") not in _CATCH_UP_ITEM_TYPES:
+        keys = _stored_keys(item)
+        if item.get("type") not in _CATCH_UP_ITEM_TYPES or not keys:
             return False
-        index = _match_index(self._caught_up, _stored_keys(item))
+        index = _match_index(self._caught_up, keys)
         if index is None:
             self._caught_up.clear()
             return False
