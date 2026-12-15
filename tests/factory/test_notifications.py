@@ -56,7 +56,7 @@ from omnigent.factory.responder import (
 )
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.share_provider import SqlProjectShareProvider
-from omnigent.factory.stages import REVIEW_STAGE_SETTING
+from omnigent.factory.stages import REVIEW_STAGE_SETTING, project_stages, review_stage
 from omnigent.factory.ticket_store import (
     ACTOR_LEVEL_CAP_PAYLOAD_KEY,
     NOTIFICATION_AWAITING_WORKER,
@@ -1147,21 +1147,31 @@ async def test_a_reply_and_the_handoff_it_settles_are_saved_together(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("review", "stage_ids", "chosen"),
+    ("review", "stage_ids", "chosen", "stage_names", "expected_handoff"),
     [
         # A project on the default stages, with no setting, uses its review stage.
-        ("review", None, None),
-        ("code_review", ["open", "code_review", "done"], None),
+        ("review", None, None, {}, True),
+        ("code_review", ["open", "code_review", "done"], None, {}, True),
+        ("qa", ["open", "qa", "done"], None, {"qa": "review"}, True),
+        (
+            "done",
+            ["open", "qa", "done"],
+            None,
+            {"done": "Review"},
+            False,
+        ),
         # The setting wins over a stage called review.
-        ("qa", ["open", "qa", "review", "done"], "qa"),
+        ("qa", ["open", "qa", "review", "done"], "qa", {}, True),
     ],
-    ids=["default-stages", "code-review", "setting"],
+    ids=["default-stages", "code-review", "renamed-review-id", "complete-review-name", "setting"],
 )
 async def test_a_move_into_the_review_stage_hands_the_ticket_to_the_reviewer(
     board: _Board,
     review: str,
     stage_ids: list[str] | None,
     chosen: str | None,
+    stage_names: dict[str, str],
+    expected_handoff: bool,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Review transitions route work between reviewer and workers within the relay cap."""
@@ -1183,7 +1193,9 @@ async def test_a_move_into_the_review_stage_hands_the_ticket_to_the_reviewer(
                 "stages": [
                     {
                         "id": stage_id,
-                        "name": review_name if stage_id == chosen else stage_id.title(),
+                        "name": review_name
+                        if stage_id == chosen
+                        else stage_names.get(stage_id, stage_id.title()),
                     }
                     for stage_id in stage_ids
                 ]
@@ -1203,6 +1215,13 @@ async def test_a_move_into_the_review_stage_hands_the_ticket_to_the_reviewer(
     board.share(project, EDITOR, LEVEL_EDIT)
     as_editor = FactoryCaller(EDITOR, project, LEVEL_EDIT, worker)
     tickets.update_ticket(factory, as_editor, ticket, stage_id=review)
+    if not expected_handoff:
+        settings = factory.settings.snapshot(project).settings
+        assert review_stage(settings, project_stages(settings)) is None
+        await board.worker.run_pass()
+        assert board.sent.turns == []
+        assert board.states(project, ticket, "updated") == [NOTIFICATION_DIGEST_PENDING]
+        return
     tickets.comment_on_ticket(factory, as_editor, ticket, text="Ready: commit abc1234.")
     board.comment(project, ticket, "One blocking finding.", by=reviewing)
     await board.worker.run_pass()
