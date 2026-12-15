@@ -147,6 +147,28 @@ class RunnerSessionInitializer:
         ] = {}
         self._recovery_ids: dict[tuple[str, int, str, str, str | None, bool], str] = {}
 
+    async def _launch_window_for(
+        self, conversation: Conversation, store_slots: asyncio.Semaphore | None
+    ) -> int | None:
+        """The identity session's launch window, or ``None`` when it can't be read.
+
+        The read holds the same store slot as the init's other store reads. A failed
+        read is logged and leaves the stored launch labels in place, so it never fails
+        the init.
+        """
+        if self._launch_window is None:
+            return None
+        try:
+            async with store_slots or nullcontext():
+                return await asyncio.to_thread(self._launch_window, conversation)
+        except Exception:
+            _logger.warning(
+                "Could not resolve the launch window for session %s; using its stored labels",
+                conversation.id,
+                exc_info=True,
+            )
+            return None
+
     def log_decision(
         self,
         conversation: Conversation,
@@ -368,11 +390,7 @@ class RunnerSessionInitializer:
                 if resume_interrupted_turn
                 else None
             )
-            launch_window = (
-                await asyncio.to_thread(self._launch_window, conversation)
-                if self._launch_window is not None
-                else None
-            )
+            launch_window = await self._launch_window_for(conversation, store_slots)
             payload = build_runner_session_init_payload(
                 conversation,
                 server_version=self._server_version,

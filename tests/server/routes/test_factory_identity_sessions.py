@@ -10,6 +10,7 @@ from collections.abc import AsyncIterator, Collection
 from contextvars import ContextVar
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -325,6 +326,34 @@ async def test_role_creation_off_path_matches_mains_statement_count(
         )
     assert response.status_code == 404, response.text
     assert len(statements) == {"flag-off": 0, "project-off": 3}[state], statements
+
+
+@pytest.mark.parametrize(
+    ("client_flag", "factory_on", "identity_label", "expected"),
+    [
+        # Factory off on the deployment reads nothing; the identity read is the last row.
+        ("", True, True, 0),
+        ("factory", True, False, 0),  # a session that isn't an identity's
+        # Three reads (project, Lead witness, identity), each with its connection PRAGMAs.
+        ("factory", True, True, 9),
+    ],
+)
+async def test_launch_window_statement_budget(
+    client_for: Any,
+    db_uri: str,
+    client_flag: str,
+    factory_on: bool,
+    identity_label: bool,
+    expected: int,
+) -> None:
+    client = client_for(client_flag)
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=factory_on)
+    labels = {PROJECT_IDENTITY_LABEL_KEY: identity_id} if identity_label else {}
+    session = SimpleNamespace(id="launch-window-probe", project_id=project_id, labels=labels)
+    factory = client._transport.app.state.factory
+    with recorded_statements(db_uri) as statements:
+        factory.identity_launch_window(session)
+    assert len(statements) == expected, statements
 
 
 async def test_a_session_started_as_an_identity_takes_its_overrides_label_and_binding(

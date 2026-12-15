@@ -1457,6 +1457,8 @@ class FactoryRuntime:
         so Factory-off projects are unchanged. A saved value the rules refuse falls back
         to the default rather than failing the launch.
         """
+        if not self.may_be_enabled():
+            return None
         identity_id = conversation.labels.get(PROJECT_IDENTITY_LABEL_KEY)
         if not identity_id or self._project_store is None or not conversation.project_id:
             return None
