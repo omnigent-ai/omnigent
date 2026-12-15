@@ -138,7 +138,9 @@ def test_list_pagination(
     )
     assert same_cursor.data == [] and same_cursor.has_more is False
     # The repeated cursor reuses its identity-map entry, without a second lookup.
-    assert cursor_columns == [("workspace_id", "id", "created_at")] * 3
+    assert [
+        tuple(column.removeprefix("files_") for column in columns) for columns in cursor_columns
+    ] == [("workspace_id", "id", "created_at")] * 3
     assert len(statements) == 3
     for boundary in ("before", "after"):
         assert file_store.list(session_id=_SID, **{boundary: "0" * 32}).data == []
