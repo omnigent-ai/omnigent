@@ -289,6 +289,65 @@ def test_limit_parameter_caps_results(registry: AgentEditFilesystemRegistry) -> 
     )
 
 
+@pytest.mark.parametrize("edits_per_path", [1, 100])
+def test_observed_change_listing_checks_each_path_once(
+    registry: AgentEditFilesystemRegistry,
+    monkeypatch: pytest.MonkeyPatch,
+    edits_per_path: int,
+) -> None:
+    from omnigent.runtime import filesystem_registry as fsr
+
+    paths = [f"file-{index}.txt" for index in range(8)]
+    for _ in range(edits_per_path):
+        for path in paths:
+            registry.record_change(path, "modified", "session")
+
+    checked: list[str] = []
+    is_ephemeral = fsr._is_ephemeral
+
+    def record_check(path: str) -> bool:
+        checked.append(path)
+        return is_ephemeral(path)
+
+    monkeypatch.setattr(fsr, "_is_ephemeral", record_check)
+    listed = registry.list_changed_files("session", limit=100)
+    assert {entry["path"] for entry in listed} == set(paths)
+    assert len(checked) == len(paths)
+    assert sorted(checked) == paths
+
+
+@pytest.mark.parametrize(
+    "operations,status",
+    [
+        (["created", "deleted", "created"], "created"),
+        (["deleted", "created", "deleted", "created"], "modified"),
+        (["modified", "deleted", "modified"], "modified"),
+    ],
+)
+def test_observed_changes_keep_first_operation_and_latest_metadata(
+    registry: AgentEditFilesystemRegistry, operations: list[str], status: str
+) -> None:
+    target = registry.cwd / "file.txt"
+    for index, operation in enumerate(operations):
+        target.write_text("x" * (index + 1))
+        os.utime(target, (index + 1, index + 1))
+        registry.record_change("file.txt", operation, "session")
+
+    expected = {
+        "path": "file.txt",
+        "status": status,
+        "bytes": len(operations),
+        "modified_at": len(operations),
+    }
+    assert registry.list_changed_files("session", limit=1) == [expected]
+    assert registry.get_changed_file("session", "file.txt") == expected
+    assert registry.list_changed_files("other-session", limit=1) == []
+    registry.unregister_conversation("session")
+    assert registry.get_changed_file("session", "file.txt") is None
+    registry.record_change("file.txt", "modified", "session")
+    assert registry.get_changed_file("session", "file.txt") == {**expected, "status": "modified"}
+
+
 # ── seed_snapshot / get_baseline ─────────────────────────────────────────────
 
 
