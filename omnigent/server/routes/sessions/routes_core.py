@@ -2277,6 +2277,8 @@ def register_core_routes(
                     read_policy_task=request.app.state.feature_flags.enabled(
                         Feature.AUTOMATION_POLICIES
                     ),
+                    # The ownership check above read the root already.
+                    root=getattr(request.state, "orchestration_source_root", None),
                 )
             except Exception as exc:
                 _logger.exception(
