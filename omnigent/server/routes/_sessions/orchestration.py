@@ -16279,14 +16279,18 @@ async def _handle_mcp_tools_call(
         permission_store = (
             getattr(request.app.state, "permission_store", None) if request is not None else None
         )
-        if permission_store is not None and not await asyncio.to_thread(
-            check_session_access,
-            (actor or {}).get("run_as"),
-            session_id,
-            LEVEL_EDIT,
-            permission_store,
-            conversation_store,
-            conversation=conv,
+        if (
+            call_identity[2] is not None
+            and permission_store is not None
+            and not await asyncio.to_thread(
+                check_session_access,
+                (actor or {}).get("run_as"),
+                session_id,
+                LEVEL_EDIT,
+                permission_store,
+                conversation_store,
+                conversation=conv,
+            )
         ):
             return _mcp_error_response(rpc_id, -32000, "Approval does not match this call")
 

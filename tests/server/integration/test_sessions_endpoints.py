@@ -9600,13 +9600,16 @@ async def test_relay_tool_call_ask_decline_does_not_record_checkpoint(
 
 
 @pytest.mark.parametrize(
-    "actor_access_revoked", [False, True], ids=["actor-authorized", "actor-revoked"]
+    ("actor_access_revoked", "has_turn_actor"),
+    [(False, True), (True, True), (False, False)],
+    ids=["actor-authorized", "actor-revoked", "no-turn-actor"],
 )
 async def test_mcp_relay_tool_call_ask_approval_persists_checkpoint(
     auth_client: httpx.AsyncClient,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
     actor_access_revoked: bool,
+    has_turn_actor: bool,
 ) -> None:
     """A shared-session approval retains its stored actor and executes only once."""
     from omnigent.policies.builtins.cost import _ASK_APPROVED_KEY
@@ -9625,6 +9628,9 @@ async def test_mcp_relay_tool_call_ask_approval_persists_checkpoint(
 
     monkeypatch.delenv("OMNIGENT_LOCAL_SINGLE_USER", raising=False)
     alice, bob = "alice@example.test", "bob@example.test"
+    stored_actor = alice if has_turn_actor else None
+    if not has_turn_actor:
+        monkeypatch.setattr("omnigent.server.mcp_identity.mcp_policy_actor", lambda *_args: None)
     credential_user = bob if actor_access_revoked else alice
     auth_client.headers["X-Forwarded-Email"] = alice
     agent = await create_test_agent(
@@ -9686,7 +9692,12 @@ async def test_mcp_relay_tool_call_ask_approval_persists_checkpoint(
             assert result["resultType"] == "input_required", result
             elicitation_id = next(iter(result["inputRequests"]))
             pending = _pending_policy_ask_writes[elicitation_id]
-            assert pending.mcp_call_identity == (sid, "mcp__test__echo", alice, credential_user)
+            assert pending.mcp_call_identity == (
+                sid,
+                "mcp__test__echo",
+                stored_actor,
+                credential_user,
+            )
             assert not executions
             assert not actor_access_checks
             assert (store.get_conversation(sid).session_state or {}).get(_ASK_APPROVED_KEY) is None
@@ -9749,11 +9760,12 @@ async def test_mcp_relay_tool_call_ask_approval_persists_checkpoint(
                 Phase.TOOL_CALL,
                 Phase.TOOL_RESULT,
             ]
-            assert all(context.actor == {"run_as": alice} for context in evaluations)
+            expected_actor = {"run_as": stored_actor} if has_turn_actor else None
+            assert all(context.actor == expected_actor for context in evaluations)
             replay = await call(retry)
             assert replay["error"]["message"] == "Elicitation not found or already resolved"
             assert len(executions) == 1
-            assert actor_access_checks == [(alice, sid, LEVEL_EDIT)]
+            assert actor_access_checks == ([(alice, sid, LEVEL_EDIT)] if has_turn_actor else [])
         finally:
             if elicitation_id is not None:
                 _pending_policy_ask_writes.pop(elicitation_id, None)
