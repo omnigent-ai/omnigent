@@ -1370,7 +1370,7 @@ def _server_get(url: str, *, wait_out_rate_limits: bool = False, **kwargs: Any) 
     if is_loopback_url(url):
         kwargs["trust_env"] = False
     if wait_out_rate_limits:
-        return send_waiting_out_rate_limits(lambda: httpx.get(url, **kwargs))
+        return send_waiting_out_rate_limits(lambda: httpx.get(url, **kwargs), method="GET")
     return httpx.get(url, **kwargs)
 
 

@@ -7,6 +7,7 @@ import type { Ticket, TicketCardStatus } from "@/lib/factoryApi";
 import { LEAD_IDENTITY_ID } from "@/lib/factoryApi";
 import { CardStatusProvider } from "./FactoryTicketCardStatus";
 import { TicketCard } from "./FactoryTicketCards";
+import type { ComponentProps } from "react";
 
 const nowSeconds = () => Math.floor(Date.now() / 1000);
 
@@ -89,14 +90,25 @@ function renderCard(
   {
     canEdit = true,
     client = new QueryClient({ defaultOptions: { queries: { retry: false } } }),
-  }: { canEdit?: boolean; client?: QueryClient } = {},
+    linkProps,
+  }: {
+    canEdit?: boolean;
+    client?: QueryClient;
+    linkProps?: ComponentProps<typeof TicketCard>["linkProps"];
+  } = {},
 ) {
   return render(
     <QueryClientProvider client={client}>
       <MemoryRouter>
         <CardStatusProvider projectId="project" enabled visible canEdit={canEdit}>
           <ul>
-            <TicketCard ticket={ticket} unread={false} cancelled={false} selected={false} />
+            <TicketCard
+              ticket={ticket}
+              unread={false}
+              cancelled={false}
+              selected={false}
+              linkProps={linkProps}
+            />
           </ul>
         </CardStatusProvider>
       </MemoryRouter>
@@ -163,6 +175,29 @@ describe("ticket card stall note", () => {
     fireEvent.click(wake);
     expect(comments).toHaveLength(0);
   });
+
+  // A draggable card starts a drag from presses on its link, so the buttons must keep theirs.
+  it.each(["Wake the Lead", "Retry"])(
+    "keeps a press on %s from reaching the card",
+    async (name) => {
+      stubNetwork(name === "Retry" ? { identityFailures: 1 } : {});
+      const presses: string[] = [];
+      const record = (kind: string) => () => void presses.push(kind);
+      renderCard(cardWith({ idle_since: nowSeconds() - 2 * 3600, after_s: 1800 }), {
+        linkProps: {
+          onPointerDown: record("pointer"),
+          onMouseDown: record("mouse"),
+          onTouchStart: record("touch"),
+        },
+      });
+      const button = await screen.findByRole("button", { name });
+      await waitFor(() => expect(button).toBeEnabled());
+      fireEvent.pointerDown(button);
+      fireEvent.mouseDown(button);
+      fireEvent.touchStart(button);
+      expect(presses).toEqual([]);
+    },
+  );
 
   it("lets Wake be sent again after a rejected comment", async () => {
     const comments = stubNetwork({ commentFailures: 1 });

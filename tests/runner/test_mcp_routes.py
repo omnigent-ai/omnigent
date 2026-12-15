@@ -374,6 +374,7 @@ async def test_elicitation_reply_resumes_the_tool_with_the_user_input() -> None:
 
 async def test_builtin_self_compaction_uses_the_route_session() -> None:
     h = Harness()
+    h.spec_cache[SESSION] = _spec()
     status, body = await h.execute(_call("sys_session_compact"))
 
     assert status == 200
@@ -388,6 +389,7 @@ async def test_compaction_policy_reply_keeps_its_origin_after_a_new_turn(stale: 
     from omnigent.runner.proxy_mcp_manager import ProxyMcpManager
 
     h = Harness()
+    h.spec_cache[SESSION] = _spec()
     epoch = 1
     calls: list[dict[str, Any]] = []
 
@@ -515,8 +517,18 @@ async def test_builtin_tool_resolves_the_spec_entry_when_uncached(
     assert seen["local_tool_workdir"] == Path("/tmp/resolved")
 
 
-async def test_builtin_tool_tolerates_a_failed_spec_resolution(
+@pytest.mark.parametrize(
+    "resolve_error",
+    [
+        RuntimeError("unavailable"),
+        OmnigentError("agent gone", code=ErrorCode.NOT_FOUND),
+        httpx.ConnectError("connection reset"),
+        None,
+    ],
+)
+async def test_builtin_tool_is_refused_when_the_spec_fails_to_resolve(
     monkeypatch: pytest.MonkeyPatch,
+    resolve_error: Exception | None,
 ) -> None:
     seen: dict[str, Any] = {}
 
@@ -526,25 +538,40 @@ async def test_builtin_tool_tolerates_a_failed_spec_resolution(
 
     monkeypatch.setattr("omnigent.runner.tool_dispatch.execute_tool", _execute_tool)
     h = Harness(spec_resolver=object())
-    h.resolve_error = OmnigentError("agent gone", code=ErrorCode.NOT_FOUND)
+    h.resolve_error = resolve_error
     status, body = await h.execute(_call("sys_files_list"))
     assert status == 200
-    assert body == {"result": {"output": "ok"}}
-    assert seen["agent_spec"] is None
-    assert seen["local_tool_workdir"] == Path("/tmp/runner-workspace")
+    assert body["error"]["code"] == -32000
+    assert not seen, "a failed spec resolution must not dispatch the tool"
+
+
+async def test_builtin_tool_is_refused_without_a_resolver(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[str] = []
+
+    async def _execute_tool(**kwargs: Any) -> str:
+        seen.append("called")
+        return "ok"
+
+    monkeypatch.setattr("omnigent.runner.tool_dispatch.execute_tool", _execute_tool)
+    status, body = await Harness().execute(_call("sys_files_list"))
+    assert status == 200
+    assert body["error"]["code"] == -32000
+    assert not seen
 
 
 async def test_file_tool_is_refused_when_the_spec_fails_to_resolve() -> None:
     """
-    The real dispatch can't see a ``tool_groups.files`` opt-in without the
-    spec, so it refuses the file tool instead of calling the server's file API.
+    The real dispatch never runs: the route refuses the builtin call when the
+    spec cannot be resolved, with a client-safe error instead of internal detail.
     """
     h = Harness(spec_resolver=object())
     h.resolve_error = OmnigentError("agent gone", code=ErrorCode.NOT_FOUND)
     status, body = await h.execute(_call("sys_files_list"))
     assert status == 200
-    output = json.loads(body["result"]["output"])
-    assert output["error"].startswith("tool 'sys_files_list' is not enabled"), output
+    assert body["error"]["code"] == -32000
+    assert "agent gone" not in body["error"]["message"]
 
 
 async def test_builtin_tool_failure_is_generic_to_the_client(

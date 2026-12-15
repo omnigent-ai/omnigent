@@ -10,6 +10,7 @@ from typing import Any
 import httpx
 import pytest
 
+from omnigent.db.db_models import workspace_scope
 from omnigent.server import github_pr_status
 
 pytestmark = pytest.mark.asyncio
@@ -263,6 +264,115 @@ async def test_each_account_reads_and_caches_its_own_statuses() -> None:
     assert (await _one(fetch=public) or {})["availability"] == "unavailable"
     assert (await _one(scope="user:bob", fetch=public) or {})["availability"] == "unavailable"
     assert public_calls == [PR_PATH, PR_PATH] and alice_calls == [PR_PATH]
+
+
+@pytest.mark.parametrize(
+    ("batch_count", "duplicate_count"), [(1, 3), (3, 1)], ids=["same-batch", "separate-batches"]
+)
+@pytest.mark.parametrize("expired", [False, True], ids=["cold", "expired"])
+async def test_concurrent_status_polls_share_one_github_read_set(
+    batch_count: int, duplicate_count: int, expired: bool
+) -> None:
+    calls, reader = _reader(
+        {
+            PR_PATH: _pr(),
+            RUNS_PATH: {"total_count": 0, "check_runs": []},
+            STATUS_PATH: {"statuses": []},
+        }
+    )
+    if expired:
+        await _one(fetch=reader, now=lambda: 0.0)
+        calls.clear()
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def fetch(path: str) -> Any:
+        if path == PR_PATH:
+            started.set()
+            await release.wait()
+        return await reader(path)
+
+    batches = [
+        asyncio.create_task(
+            github_pr_status.pull_request_statuses(
+                [URL] * duplicate_count,
+                scope=PUBLIC,
+                fetch=fetch,
+                now=lambda: github_pr_status.PUBLIC_CACHE_TTL_S + 1,
+            )
+        )
+        for _ in range(batch_count)
+    ]
+    await started.wait()
+    release.set()
+    statuses = await asyncio.gather(*batches)
+    expected = {
+        "url": URL,
+        "state": "OPEN",
+        "is_draft": False,
+        "merge_state_status": None,
+        "checks_supported": True,
+        "checks": {"failing": 0, "pending": 0, "total": 0, "partial": False},
+    }
+    assert statuses == [[expected] * duplicate_count] * batch_count
+    assert calls == [PR_PATH, RUNS_PATH, STATUS_PATH]
+
+
+@pytest.mark.parametrize(
+    ("other_workspace", "other_scope"),
+    [(2, "user:alice"), (1, "user:bob"), (1, PUBLIC)],
+    ids=["workspace", "account", "public"],
+)
+async def test_concurrent_status_polls_keep_viewer_scopes_independent(
+    other_workspace: int, other_scope: str
+) -> None:
+    both_started = asyncio.Barrier(2)
+
+    async def read(workspace_id: int, scope: str, merged: bool) -> dict[str, Any] | None:
+        async def fetch(path: str) -> Any:
+            assert path == PR_PATH
+            await both_started.wait()
+            return _pr(state="closed", merged_at="2026-01-01T00:00:00Z" if merged else None)
+
+        with workspace_scope(workspace_id):
+            return await _one(scope=scope, fetch=fetch, deadline_s=1.0)
+
+    try:
+        first, second = await asyncio.gather(
+            read(1, "user:alice", True), read(other_workspace, other_scope, False)
+        )
+        assert (first or {})["state"] == "MERGED"
+        assert (second or {})["state"] == "CLOSED"
+    finally:
+        for workspace_id in (1, 2):
+            with workspace_scope(workspace_id):
+                github_pr_status.clear_cache()
+
+
+@pytest.mark.parametrize("leader_expires", [True, False], ids=["leader", "follower"])
+async def test_a_status_poll_deadline_does_not_strand_other_readers(leader_expires: bool) -> None:
+    started = asyncio.Event()
+    release = asyncio.Event()
+    calls, reader = _reader({PR_PATH: _pr(state="closed")})
+
+    async def slow(path: str) -> Any:
+        started.set()
+        await release.wait()
+        return await reader(path)
+
+    leader = asyncio.create_task(_one(fetch=slow, deadline_s=0.01 if leader_expires else 1.0))
+    await started.wait()
+    follower = asyncio.create_task(_one(fetch=reader, deadline_s=1.0 if leader_expires else 0.01))
+    try:
+        expired = await (leader if leader_expires else follower)
+        assert expired == {"url": URL, "availability": "unavailable", "reason": "timeout"}
+        release.set()
+        completed = await (follower if leader_expires else leader)
+        assert (completed or {})["state"] == "CLOSED"
+        assert calls == [PR_PATH]
+    finally:
+        release.set()
+        await asyncio.gather(leader, follower, return_exceptions=True)
 
 
 async def test_unknown_conclusions_fail_and_draft_conflicts_show() -> None:

@@ -15,6 +15,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, Literal, Never, cast
 
+import cachetools
 import httpx
 from fastapi import (
     APIRouter,
@@ -405,7 +406,22 @@ _retry_recovery_tasks: WorkspaceScopedCache[_RetryFlight, asyncio.Task[dict[str,
 # One background start per Lead that a Slack forward found without a connected runner.
 _forward_starts: WorkspaceScopedCache[str, asyncio.Task[None]] = WorkspaceScopedCache()
 # Each Lead's failed starts in a row and when the next may run, as unattended relaunches back off.
-_forward_start_failures: WorkspaceScopedCache[str, tuple[int, float]] = WorkspaceScopedCache()
+# Bounded like this module's other per-session caches; an evicted Lead just starts again.
+_forward_start_failures: WorkspaceScopedCache[str, tuple[int, float]] = WorkspaceScopedCache(
+    lambda: cachetools.LRUCache(maxsize=2048)
+)
+# The clock those backoffs run on.
+_forward_clock = time.monotonic
+
+
+def _forward_start_due(session_id: str) -> bool:
+    """Whether a forward may start this Lead now: no start of it is running or backing off."""
+    running = _forward_starts.get(session_id)
+    if running is not None and not running.done():
+        return False
+    failed = _forward_start_failures.get(session_id)
+    return failed is None or _forward_clock() >= failed[1]
+
 
 # POST /events types that arrive per streamed chunk — the harness echoing its
 # own live output back. Their per-call audit row is pure noise (the content is
@@ -613,13 +629,9 @@ def _start_lead_for_forward(
     background, or leave a start already running. The forward is refused meanwhile, so
     the watcher's next poll delivers it once the Lead is up. *request* keeps the wake on
     the route the forward came by."""
-    running = _forward_starts.get(conv.id)
-    if running is not None and not running.done():
+    if not _forward_start_due(conv.id):
         return
-
     failed = _forward_start_failures.get(conv.id)
-    if failed is not None and time.monotonic() < failed[1]:
-        return
 
     async def start() -> None:
         started = False
@@ -659,7 +671,7 @@ def _start_lead_for_forward(
 
             # A runner that keeps exiting isn't relaunched on every poll.
             failures = (failed[0] if failed is not None else 0) + 1
-            retry_at = time.monotonic() + unattended_relaunch_backoff_s(failures)
+            retry_at = _forward_clock() + unattended_relaunch_backoff_s(failures)
             _forward_start_failures[conv.id] = (failures, retry_at)
 
     task = asyncio.create_task(start(), name=f"forward-start-{conv.id}")
@@ -4056,7 +4068,14 @@ def register_events_routes(
                     _raise_if_managed_wake_misses_host_tunnel,
                 )
 
-                if host is not None and host.host_id == conv.host_id and _deployment_is_sharded():
+                # A forward that won't start the Lead now, as one is running or backing off,
+                # needs no routing check before its refusal.
+                if (
+                    host is not None
+                    and host.host_id == conv.host_id
+                    and _deployment_is_sharded()
+                    and _forward_start_due(conv.id)
+                ):
                     # A start must run where the host's tunnel lands: re-address the forward first.
                     await _raise_if_managed_wake_misses_host_tunnel(
                         conv=conv, host=host, request=request, app_state=request.app.state
@@ -4069,6 +4088,9 @@ def register_events_routes(
                     cast(Request, request),
                 )
                 await refuse_forwarding_unavailable()
+            # The Lead is reachable again, however it came up: an older failed start no longer
+            # holds back the next one.
+            _forward_start_failures.pop(conv.id, None)
             # A connected Lead this server hasn't set up since restarting is set up below.
         start_fire_stage("runner_start", session_id=session_id)
         # Whether the runner was initially unavailable or was woken below. In

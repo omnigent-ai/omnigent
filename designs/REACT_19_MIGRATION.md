@@ -132,6 +132,9 @@ React swapped at the pnpm level. 8 workers, `CI=true`, Node 22.
 - Known host-side risks:
   - The host's react-router (6.4.1) was never officially validated on 19.
   - The embed route has no dual-version E2E coverage.
+- The host's first landing was reverted, then re-landed in the current form. The first landing used bundler externals backed by globals set at startup, so every React module loaded up front. It was reverted for two reasons:
+  - A web worker that imported React read `window.<override>`; workers have no `window`, so it threw a `ReferenceError`. The re-land checks before merge that no worker bundle depends on React.
+  - `react-dom/server` moved from a lazy chunk into the main chunk. The re-land uses aliased shims, so the bundler graph keeps lazy chunks lazy, and it sets the globals only on the 19 path.
 
 ## Fail-safe matrix (D1)
 
@@ -172,7 +175,8 @@ Must demonstrate all of these before PRs 6–8:
   - CJS-wrapped modules evaluate lazily and in order (react → runtimes/dom → client).
 - [ ] **Build check:** fails on a 19 module outside the `react-19` chunk, on a missing React 18 in the entry's static closure, and on an unshimmed `react*` specifier (e.g. drop the `react-dom/client` alias).
 - [ ] `react-is` handling decided (F6).
-- [ ] Sizes compared with baseline: eager entry, lazy 19 chunk, total.
+- [ ] Sizes compared with baseline: eager entry, lazy 19 chunk, total. The eager entry grows by no more than the bootstrap and the shims, and today's lazy chunks stay lazy (F8).
+- [ ] Workers: the shim works with `window` undefined, and no worker bundle contains React or a shim.
 - [ ] Headless smoke (Node + jsdom, as B did): render with hooks, context, `forwardRef` and `flushSync` on each version, including one real built app chunk.
 - If any item fails, record it here and reconsider D4 against D7 (B plus an import-map polyfill or dropping iOS 15).
 
@@ -246,6 +250,7 @@ All of PRs 1–5 must stay green on 18 (CI). Their Test Plans include a local fu
 - Shims for `react`, `react/jsx-runtime`, `react/jsx-dev-runtime`, `react-dom`, `react-dom/client` (plus `react-is` per F6).
   - CJS form: `module.exports = globalThis.__OMNIGENT_REACT_OVERRIDE ??= require("react-18")`, one global per specifier.
   - Location and form come from step 0: likely a tiny local workspace package so Vite dev pre-bundles it.
+  - Shims use `globalThis` only, never `window`: web workers have no `window` (F8). Unit test: the shim works with `window` undefined.
 - `web/vite.config.ts` `resolve.alias`, for `build` and `serve` only, **never** `test`:
   - `^react$`, `^react/jsx-runtime$`, `^react/jsx-dev-runtime$`, `^react-dom$`, `^react-dom/client$` → the shims;
   - `react-18*` / `react-dom-18*` → `require.resolve` of the installed packages;

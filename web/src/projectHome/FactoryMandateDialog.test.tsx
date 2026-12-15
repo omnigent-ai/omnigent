@@ -1,5 +1,5 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider, type QueryClientConfig } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -38,6 +38,8 @@ vi.mock("@/hooks/useConversations", async (importOriginal) => ({
 }));
 vi.mock("@/components/ProjectIconPicker", () => ({ ProjectLandingIcon: () => null }));
 vi.mock("@/shell/Sidebar", () => ({ useProjectFolderMenu: () => ({ actions, dialogs: null }) }));
+
+type QueryOptionDefaults = NonNullable<NonNullable<QueryClientConfig["defaultOptions"]>["queries"]>;
 
 interface Recorded {
   method: string;
@@ -82,6 +84,7 @@ function serve({
     refuseResolve: false,
     resolveGate: null as Promise<void> | null,
     failListReads: 0,
+    refuseListReads: false,
   };
   const settings = () => ({
     enabled: true,
@@ -121,6 +124,8 @@ function serve({
         };
         state.proposals.push(proposal);
         reply = [200, proposal];
+      } else if (betaAvailable && url.pathname === proposals && state.refuseListReads) {
+        reply = [403, { error: { code: "forbidden", message: "No access" } }];
       } else if (betaAvailable && url.pathname === proposals && state.failListReads > 0) {
         state.failListReads -= 1;
         reply = [503, { error: { code: "unavailable", message: "Try later" } }];
@@ -155,8 +160,15 @@ function serve({
   return state;
 }
 
-function renderHeader({ factory = true }: { factory?: boolean } = {}) {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+function renderHeader({
+  factory = true,
+  queries = { retry: false },
+}: {
+  factory?: boolean;
+  /** Query defaults; most tests turn retries off. */
+  queries?: QueryOptionDefaults;
+} = {}) {
+  const client = new QueryClient({ defaultOptions: { queries } });
   render(
     <QueryClientProvider client={client}>
       <CapabilitiesProvider
@@ -675,13 +687,37 @@ describe("mandate proposals", () => {
     expect(within(dialog).getByRole("alert")).toHaveTextContent("Not found");
   });
 
+  it("doesn't retry a refused proposals list", async () => {
+    const server = serve({ mandate: "Ship weekly.", level: LEVEL_MANAGE, betaAvailable: true });
+    server.refuseListReads = true;
+    // The default retry count with no delay, so a retried refusal would show at once.
+    const client = renderHeader({ queries: { retryDelay: 0 } });
+    const listReads = () =>
+      server.recorded.filter(
+        (request) =>
+          request.method === "GET" && request.path === `${PROJECT}/factory/mandate-proposals`,
+      ).length;
+    // The menu's count reads first and stops at the refusal.
+    await waitFor(() =>
+      expect(client.getQueryState(factoryKeys.mandateProposals(PROJECT_ID))).toMatchObject({
+        status: "error",
+        fetchStatus: "idle",
+      }),
+    );
+    const before = listReads();
+    const { dialog } = await openMandateEditor();
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent("load proposed changes");
+    expect(listReads()).toBe(before + 1);
+  });
+
   it("retries a failed proposals list", async () => {
     const server = serve({ mandate: "Ship weekly.", level: LEVEL_MANAGE, betaAvailable: true });
     await propose("Ship daily.");
-    renderHeader();
-    // The menu's count has read the list; the dialog's own read fails.
+    // The default retry count with no delay: a passing failure is retried before it shows.
+    renderHeader({ queries: { retryDelay: 0 } });
+    // The menu's count has read the list; the dialog's own read and its 3 retries fail.
     await screen.findByRole("button", { name: "Project actions for Payments, 1 proposal waiting" });
-    server.failListReads = 1;
+    server.failListReads = 4;
     const { dialog } = await openMandateEditor();
     expect(await within(dialog).findByRole("alert")).toHaveTextContent("load proposed changes");
     fireEvent.click(within(dialog).getByRole("button", { name: "Try again" }));
