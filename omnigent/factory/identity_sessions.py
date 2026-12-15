@@ -17,7 +17,7 @@ replaces a live identity session; this route resumes it.
 # annotations, which are local to the router factory, as real objects.
 import asyncio
 import logging
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import ExitStack, asynccontextmanager, nullcontext
 from dataclasses import replace
 from typing import Annotated, Any
@@ -46,6 +46,7 @@ from omnigent.factory.session_overlay import (
     uses_sandbox_placement,
     with_project_defaults,
 )
+from omnigent.harness_availability import harness_launch_availability
 from omnigent.native.native_coding_agents import NATIVE_CODING_AGENTS
 from omnigent.planes.api import (
     RoleSessionAuthority,
@@ -233,11 +234,22 @@ async def _adopt_role_session(
     return await _ready_role_session(factory, project_id, identity_id, started)
 
 
-def default_project_agent(request: Request, factory: FactoryRuntime) -> Agent | None:
-    """Choose the first registered native agent allowed by the server."""
+def default_project_agent(
+    request: Request,
+    factory: FactoryRuntime,
+    host_id: str | None,
+    *,
+    configured_harnesses: Mapping[str, object] | None,
+) -> Agent | None:
+    """Choose the first registered native agent the target host can launch."""
     suppressed = getattr(request.app.state, "suppressed_agent_names", ())
     for native in NATIVE_CODING_AGENTS:
         if native.agent_name in suppressed:
+            continue
+        available, _ = harness_launch_availability(
+            native.harness, configured_harnesses if host_id else None
+        )
+        if available is False:
             continue
         agent = factory.agent_store.get_by_name(native.agent_name) if factory.agent_store else None
         if agent is not None and agent.operator_authored:
@@ -613,10 +625,11 @@ async def _start_identity_session(
             saved_host = identity.session_overrides.get("host_id") or project.config.get("host_id")
             sandbox = saved_host == "__sandbox__" or project.config.get("host_type") == "managed"
             hosts = request.app.state.host_store
+            host = None
             if saved_host and not sandbox and hosts is not None:
                 from omnigent.server.routes._host_launch import resolve_host_owner
 
-                resolve_host_owner(
+                host = resolve_host_owner(
                     user_id=caller.principal_id, host_id=saved_host, host_store=hosts
                 )
             online = (
@@ -631,8 +644,26 @@ async def _start_identity_session(
                     f"Connect a host to start the {identity.name}",
                     code=ErrorCode.FACTORY_ROLE_AGENT_REQUIRED,
                 )
-            agent = default_project_agent(request, factory)
+            agent = default_project_agent(
+                request,
+                factory,
+                saved_host,
+                configured_harnesses=host.configured_harnesses if host else None,
+            )
             if agent is None:
+                if host is not None and host.configured_harnesses:
+                    suppressed = getattr(request.app.state, "suppressed_agent_names", ())
+                    harnesses = ", ".join(
+                        native.display_name
+                        for native in NATIVE_CODING_AGENTS
+                        if native.agent_name not in suppressed
+                    )
+                    raise OmnigentError(
+                        "No default agent can run on this host. Install or configure a native "
+                        f"harness ({harnesses}) on the host, or choose an available agent "
+                        f"for the {identity.name}",
+                        code=ErrorCode.FACTORY_ROLE_AGENT_REQUIRED,
+                    )
                 raise OmnigentError(
                     f"Choose an agent for the {identity.name}",
                     code=ErrorCode.FACTORY_ROLE_AGENT_REQUIRED,

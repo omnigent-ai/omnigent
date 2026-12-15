@@ -25,7 +25,10 @@ from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjec
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.session_overlay import identity_create_fields
-from omnigent.native.native_coding_agents import CLAUDE_NATIVE_AGENT_NAME
+from omnigent.native.native_coding_agents import (
+    CLAUDE_NATIVE_AGENT_NAME,
+    CODEX_NATIVE_AGENT_NAME,
+)
 from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
 from omnigent.planes.api import (
     DELEGATED_ROLE_SESSION_PATH,
@@ -5023,6 +5026,51 @@ async def test_first_run_role_start_resolves_an_agent_after_a_host_connects(
         f"/v1/projects/{pid}/tickets", json={"title": "Our first task"}, headers=HEADERS
     )
     assert ticket.status_code == 200 and ticket.json()["title"] == "Our first task", ticket.text
+
+
+@pytest.mark.parametrize("codex_available", [True, False], ids=["next-fits", "none-fit"])
+async def test_role_default_agent_matches_the_target_hosts_harnesses(
+    client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, codex_available: bool
+) -> None:
+    codex_agent_id = uuid.uuid4().hex
+    monkeypatch.setitem(
+        AGENT_SPECS, codex_agent_id, (CODEX_NATIVE_AGENT_NAME, "harness: codex-native")
+    )
+    client = client_for("factory")
+    app = client._transport.app
+    project_id, identity_id = await _project_without_agents(client, db_uri)
+    host_id = _online_host(app, monkeypatch)
+    app.state.host_store.update_harness_readiness(
+        host_id, {"claude-native": "binary-missing", "codex-native": codex_available}
+    )
+    SqlAlchemyProjectIdentityStore(db_uri).update_identity(
+        project_id,
+        identity_id,
+        actor_user_id=ALICE,
+        session_overrides={"host_id": host_id, "workspace": "/work/reviewer"},
+    )
+
+    placement = await client.get(
+        f"/v1/projects/{project_id}/factory/identities/{identity_id}/placement", headers=HEADERS
+    )
+    assert placement.status_code == 200, placement.text
+    started = await _start(client, project_id, identity_id)
+    if codex_available:
+        assert placement.json()["agent_name"] == f"{CODEX_NATIVE_AGENT_NAME} (server default)"
+        assert started.status_code == 200, started.text
+        session = app.state.factory.conversation_store.get_conversation(
+            started.json()["session_id"]
+        )
+        assert session is not None
+        assert (session.host_id, session.agent_id) == (host_id, codex_agent_id)
+    else:
+        assert "agent" in placement.json()["unavailable"]
+        assert started.status_code == 400, started.text
+        error = started.json()["error"]
+        assert error["code"] == "factory_role_agent_required"
+        assert "No default agent can run on this host" in error["message"]
+        assert "Install or configure a native harness (Claude, Codex" in error["message"]
+        assert app.state.factory.conversation_store.list_conversations().data == []
 
 
 @pytest.mark.parametrize("placement", [{"host_type": "managed"}, {"host_id": "__sandbox__"}])
