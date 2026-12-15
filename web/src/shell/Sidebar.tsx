@@ -8041,6 +8041,7 @@ function ConversationRowImpl({
           className={cn(
             "flex items-center gap-0.5",
             !inPanel && "-translate-y-1/2 absolute right-1",
+            !inPanel && narrowActions && "pointer-events-none",
             !inPanel && overlayTop,
             !inPanel && "group-has-[[data-session-shortcut-hint]]:hidden",
           )}

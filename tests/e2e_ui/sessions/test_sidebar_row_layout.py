@@ -226,6 +226,23 @@ def test_session_row_uses_full_title_width_until_actions_are_revealed(
     expect(badge).to_have_css("opacity", "0")
     page.keyboard.up(modifier)
 
+    other_id = _seed_titled_session(base_url, f"e2e-sidebar-click-{uuid.uuid4().hex[:12]}")
+    try:
+        page.reload()
+        expect(page).to_have_url(f"{base_url}/c/{session_id}")
+        other_link = _row(page, other_id).locator(f'a[href="/c/{other_id}"]')
+        expect(other_link).to_be_visible(timeout=30_000)
+        other_trigger = other_link.locator(
+            'xpath=ancestor::div[@data-slot="hover-card-trigger"][1]'
+        )
+        other_trigger.scroll_into_view_if_needed()
+        box = other_trigger.bounding_box()
+        assert box is not None
+        page.mouse.click(box["x"] + box["width"] - 12, box["y"] + box["height"] / 2)
+        expect(page).to_have_url(f"{base_url}/c/{other_id}")
+    finally:
+        httpx.delete(f"{base_url}/v1/sessions/{other_id}", timeout=10.0)
+
 
 def test_collapsing_sessions_keeps_the_sidebar_row_width(
     launch_browser: Callable[..., Browser],
