@@ -10891,6 +10891,7 @@ async def _auto_create_claude_terminal(
         extra={"session_id": session_id},
     )
     from omnigent.harnesses.claude_native.caller_settings import (
+        capture_claude_user_settings_path,
         claude_settings_args_start,
         prepare_claude_caller_settings,
     )
@@ -10904,9 +10905,7 @@ async def _auto_create_claude_terminal(
     )
 
     async def prepare_settings(instance: TerminalInstance) -> None:
-        from omnigent.onboarding.ambient import claude_user_settings_path
-
-        instance.claude_user_settings_path = claude_user_settings_path(launch_cwd, launch_env)
+        capture_claude_user_settings_path(instance)
         await prepare_claude_caller_settings(
             instance,
             bridge_dir=bridge_dir,

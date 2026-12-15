@@ -2,7 +2,7 @@
 
 Overlapping switches share a private, locked record. Effort writes matching a
 pending selection are restored; other effort edits become the new baseline.
-Model writes are restored regardless of spelling because Claude saves aliases.
+Model writes must match a pending selection, including its known aliases.
 """
 
 from __future__ import annotations
@@ -24,6 +24,7 @@ from filelock import FileLock
 from filelock import Timeout as FileLockTimeout
 
 from omnigent.harnesses.claude_native.bridge import _atomic_write_user_json, _ensure_private_dir
+from omnigent.models.claude_model_vocabulary import matches_claude_model
 from omnigent.onboarding.ambient import claude_user_settings_path
 from omnigent.process_logging import data_dir
 
@@ -121,6 +122,12 @@ def _load_record(path: Path, now: float) -> dict[str, Any]:
                 isinstance(entry, dict)
                 and entry.get("kind") in (EFFORT_SWITCH, MODEL_SWITCH)
                 and isinstance(entry.get("level"), str)
+                and all(
+                    isinstance(entry.get(key, []), list)
+                    and all(isinstance(value, str) for value in entry.get(key, []))
+                    for key in ("expected", "unmarked")
+                )
+                and isinstance(entry.get("bound", False), bool)
                 and type(entry.get("until")) in (int, float)
                 and math.isfinite(entry["until"])
                 for entry in switches.values()
@@ -147,15 +154,36 @@ def _pending(record: dict[str, Any]) -> tuple[set[str], bool]:
     )
 
 
+def _matches_model(value: str, entry: dict[str, Any]) -> bool:
+    return entry["kind"] == MODEL_SWITCH and matches_claude_model(
+        value,
+        entry.get("expected", [entry["level"]]),
+        entry.get("unmarked", []),
+        bound_model=entry.get("bound", False),
+    )
+
+
 class SavedDefaultGuard:
     """One switch's hold on saved defaults, including any watch it replaces."""
 
     def __init__(
-        self, value: str, settings_path: Path | None = None, *, kind: str = EFFORT_SWITCH
+        self,
+        value: str,
+        settings_path: Path | None = None,
+        *,
+        kind: str = EFFORT_SWITCH,
+        expected_models: set[str] | None = None,
+        unmarked_models: set[str] | None = None,
+        bound_model: bool = False,
     ) -> None:
         if kind not in (EFFORT_SWITCH, MODEL_SWITCH):
             raise ValueError(f"unknown switch kind {kind!r}")
         self.value, self.kind = value, kind
+        self._model_spellings = {
+            "expected": sorted(expected_models if expected_models is not None else {value}),
+            "unmarked": sorted(unmarked_models or ()),
+            "bound": bound_model,
+        }
         self.settings_path = settings_path or claude_user_settings_path()
         self._id = uuid.uuid4().hex
         self._switch_ids = {self._id}
@@ -166,7 +194,7 @@ class SavedDefaultGuard:
     def take_over(self, previous: SavedDefaultGuard) -> None:
         """Transfer pending-switch cleanup from a watch being replaced."""
         self._switch_ids.update(previous._switch_ids)
-        self._pending_ids.update(previous._switch_ids)
+        self._pending_ids.update(previous._pending_ids)
         previous._switch_ids.clear()
 
     def begin(self) -> None:
@@ -190,6 +218,7 @@ class SavedDefaultGuard:
                 "kind": self.kind,
                 "level": self.value,
                 "until": now + WATCH_SECONDS,
+                **(self._model_spellings if self.kind == MODEL_SWITCH else {}),
             }
             _atomic_write_user_json(self._record_path, record)
 
@@ -204,23 +233,25 @@ class SavedDefaultGuard:
             settings = _read_settings(self.settings_path, missing_ok=False)
             if settings is None:
                 return False
-            levels, model_pending = _pending(record)
+            levels, _ = _pending(record)
             current, baseline = saved_defaults(settings), record["baseline"].copy()
             changed = False
             restored_values: set[str] = set()
-            restored_model = False
+            restored_model: str | None = None
             for key in current.keys() | baseline.keys():
                 now, before = current.get(key, _MISSING), baseline.get(key, _MISSING)
                 if now == before:
                     continue
-                switch_saved = (
-                    model_pending if key == MODEL_KEY else isinstance(now, str) and now in levels
+                switch_saved = isinstance(now, str) and (
+                    any(_matches_model(now, entry) for entry in record["switches"].values())
+                    if key == MODEL_KEY
+                    else now in levels
                 )
                 if switch_saved:
                     _put_back(settings, key, before)
                     changed = True
                     if key == MODEL_KEY:
-                        restored_model = True
+                        restored_model = now
                     elif isinstance(now, str):
                         restored_values.add(now)
                 elif now is _MISSING:
@@ -242,10 +273,16 @@ class SavedDefaultGuard:
                         other
                         for other in entries
                         if other["kind"] == entry["kind"]
-                        and (model or other["level"] == entry["level"])
+                        and (
+                            _matches_model(restored_model, other)
+                            if model and restored_model
+                            else other["level"] == entry["level"]
+                        )
                     ]
                     if len(candidates) == 1 and (
-                        restored_model if model else entry["level"] in restored_values
+                        bool(restored_model and _matches_model(restored_model, entry))
+                        if model
+                        else entry["level"] in restored_values
                     ):
                         self._pending_ids.discard(switch_id)
             return changed

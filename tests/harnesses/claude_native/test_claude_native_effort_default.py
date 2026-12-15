@@ -41,6 +41,7 @@ async def test_watch_restores_saved_defaults_and_stops(
         "provider/model-small" if kind == "model" else "high",
         path,
         kind="model" if kind == "model" else "effort",
+        expected_models={"provider/model-small", "small"} if kind == "model" else None,
     )
     guard.begin()
     assert guard._record_path.stat().st_mode & 0o777 == 0o600
@@ -112,24 +113,25 @@ def test_persons_new_default_is_kept_by_later_restores(tmp_path: Path) -> None:
     guard.end()
 
 
-@pytest.mark.parametrize("missing_settings", [False, True])
-def test_overlapping_switches_share_the_original_default(
-    tmp_path: Path, missing_settings: bool
-) -> None:
+@pytest.mark.parametrize("first_state", ["pending", "missing", "restored"])
+def test_overlapping_switches_share_the_original_default(tmp_path: Path, first_state: str) -> None:
     path = tmp_path / "settings.json"
     path.write_text('{"effortLevel": "medium"}')
     first, second = SavedDefaultGuard("high", path), SavedDefaultGuard("low", path)
     first.begin()
-    if missing_settings:
+    if first_state == "missing":
         baseline = first._record_path.read_bytes()
         path.unlink()
         assert first.settle() is False
         assert first._record_path.read_bytes() == baseline
     path.write_text('{"effortLevel": "high"}')
+    if first_state == "restored":
+        assert first.settle() is True
     second.begin()
     second.take_over(first)
     first.end()
-    assert second.settle() is True
+    assert (first._id in second._pending_ids) == (first_state != "restored")
+    assert second.settle() is (first_state != "restored")
     assert json.loads(path.read_text()) == {"effortLevel": "medium"}
     path.write_text('{"effortLevel": "low"}')
     assert second.settle() is True
@@ -162,6 +164,42 @@ async def test_takeover_waits_for_a_delayed_switch_after_restoring_another(
         assert json.loads(path.read_text()) == {"effortLevel": "medium"}
         assert not second._record_path.exists()
     finally:
+        watch.cancel()
+        await asyncio.gather(watch, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("persisted", ["claude-sonnet-4-6[1m]", "sonnet"])
+async def test_model_switch_keeps_an_unrelated_edit_until_the_expected_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, persisted: str
+) -> None:
+    monkeypatch.setattr(effort_default, "_POLL_SECONDS", 0.01)
+    path = tmp_path / "settings.json"
+    path.write_text('{"model":"opus"}')
+    guard = SavedDefaultGuard(
+        "sonnet[1m]",
+        path,
+        kind="model",
+        expected_models={"sonnet[1m]", "claude-sonnet-4-6[1m]"},
+        unmarked_models={"sonnet", "claude-sonnet-4-6"},
+    )
+    guard.begin()
+    path.write_text('{"model":"haiku"}')
+    watch = asyncio.create_task(guard.watch())
+    delayed_write = asyncio.get_running_loop().call_later(
+        3.1, path.write_text, json.dumps({"model": persisted})
+    )
+    try:
+        await poll_until_async(
+            lambda: not guard._pending_ids and json.loads(path.read_text()) == {"model": "haiku"},
+            timeout_s=5,
+        )
+        assert not watch.done()
+        await asyncio.wait_for(asyncio.shield(watch), timeout=5)
+        assert json.loads(path.read_text()) == {"model": "haiku"}
+        assert not guard._record_path.exists()
+    finally:
+        delayed_write.cancel()
         watch.cancel()
         await asyncio.gather(watch, return_exceptions=True)
 

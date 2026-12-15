@@ -1437,10 +1437,25 @@ def build_native_controls(
                 await task
 
     async def _keep_saved_default(
-        conv_id: str, value: str, kind: str
+        conv_id: str,
+        value: str,
+        kind: str,
+        *,
+        expected_models: set[str] | None = None,
+        unmarked_models: set[str] | None = None,
+        bound_model: bool = False,
     ) -> tuple[SavedDefaultGuard, asyncio.Task[None]] | None:
         # Finish startup before retiring only the cancelled request's switch.
-        start = asyncio.create_task(_start_saved_default(conv_id, value, kind))
+        start = asyncio.create_task(
+            _start_saved_default(
+                conv_id,
+                value,
+                kind,
+                expected_models=expected_models,
+                unmarked_models=unmarked_models,
+                bound_model=bound_model,
+            )
+        )
         _background_tasks.add(start)
         start.add_done_callback(_background_tasks.discard)
         try:
@@ -1450,7 +1465,13 @@ def build_native_controls(
             raise
 
     async def _start_saved_default(
-        conv_id: str, value: str, kind: str
+        conv_id: str,
+        value: str,
+        kind: str,
+        *,
+        expected_models: set[str] | None = None,
+        unmarked_models: set[str] | None = None,
+        bound_model: bool = False,
     ) -> tuple[SavedDefaultGuard, asyncio.Task[None]] | None:
         """Record the person's saved Claude default before a live switch, and watch it.
 
@@ -1466,8 +1487,22 @@ def build_native_controls(
             registry = resource_registry.terminal_registry
             instance = registry.get(conv_id, "claude", "main") if registry is not None else None
             if instance is None or instance.claude_user_settings_path is None:
+                from omnigent.process_logging import log_once
+
+                log_once(
+                    _logger,
+                    logging.DEBUG,
+                    "Skipping Claude default guard: no terminal settings path",
+                )
                 return None
-            guard = SavedDefaultGuard(value, instance.claude_user_settings_path, kind=kind)
+            guard = SavedDefaultGuard(
+                value,
+                instance.claude_user_settings_path,
+                kind=kind,
+                expected_models=expected_models,
+                unmarked_models=unmarked_models,
+                bound_model=bound_model,
+            )
             settings_path = guard.settings_path.resolve()
             lock = _claude_default_locks.get(settings_path)
             if lock is None:
@@ -1577,7 +1612,9 @@ def build_native_controls(
         from omnigent.models.claude_model_vocabulary import (
             alias_pins,
             canonical_claude_id,
+            claude_model_alias,
             claude_model_command_arg,
+            matches_claude_model,
             normalized_model_id,
             picker_command_values,
         )
@@ -1709,6 +1746,7 @@ def build_native_controls(
         # Claude Code's statusLine names a 1M model without its ``[1m]`` marker,
         # so once the marker reached the pane, the unmarked name confirms it.
         unmarked_expected: set[str] = set()
+        long_context_requested = marker_sent = False
         if not bound_model:
             # A repeated alias pick keeps the same model; its launch pin proves
             # the exact generation even when the options cache is cold.
@@ -1738,22 +1776,32 @@ def build_native_controls(
             # names the model without it; the unmarked name confirms the pick.
             unmarked_expected = {normalized_model_id(value) for value in expected}
 
-        def _switched(current: str | None) -> bool:
-            comparable = current if bound_model or not current else canonical_claude_id(current)
-            return bool(
-                current
-                and (
-                    current in expected
-                    or comparable in expected
-                    or (
-                        not current.lower().endswith("[1m]")
-                        and normalized_model_id(current) in unmarked_expected
-                    )
-                    or (baseline and current != baseline)
-                )
-            )
+        if not bound_model:
+            aliases = {
+                alias
+                for alias, pinned in alias_pins(env or {}).items()
+                if matches_claude_model(pinned, expected, unmarked_expected)
+            }
+            if resolved_model and (alias := claude_model_alias(resolved_model, env or {})):
+                aliases.add(normalized_model_id(alias))
+            for alias in aliases:
+                expected.add(alias + ("[1m]" if long_context_requested else ""))
+                if marker_sent:
+                    unmarked_expected.add(alias)
 
-        watch = await _keep_saved_default(conv_id, model_arg, "model")
+        def _switched(current: str | None) -> bool:
+            return matches_claude_model(
+                current, expected, unmarked_expected, bound_model=bound_model
+            ) or bool(current and baseline and current != baseline)
+
+        watch = await _keep_saved_default(
+            conv_id,
+            model_arg,
+            "model",
+            expected_models=expected,
+            unmarked_models=unmarked_expected,
+            bound_model=bound_model,
+        )
         submit_started = threading.Event()
         try:
             await _drive_claude_pane(

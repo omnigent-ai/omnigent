@@ -1766,6 +1766,7 @@ async def test_auto_launch_prepares_configured_caller_settings(
     monkeypatch.setattr(
         "omnigent.harness_startup_config.resolve_harness_command", lambda *_a, **_k: command
     )
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", "../terminal-config")
     observed = []
 
     async def launch(*, spec, prepare_terminal, **kwargs):
@@ -1781,11 +1782,15 @@ async def test_auto_launch_prepares_configured_caller_settings(
             private_dir=private,
             socket_path=private / "tmux.sock",
             os_env=Mock(cwd=bridge_dir),
-            inherit_env=False,
+            inherit_env=spec.inherit_env,
             env=spec.env,
         )
         try:
             await prepare_terminal(instance)
+            assert (
+                instance.claude_user_settings_path.resolve()
+                == (bridge_dir.parent / "terminal-config" / "settings.json").resolve()
+            )
             settings = json.loads((private / "claude-caller-settings.json").read_text())
             observed.append(settings)
             if not stdin_enabled:

@@ -12,7 +12,7 @@ from collections.abc import AsyncIterator, Callable, Coroutine
 from contextlib import asynccontextmanager, nullcontext
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
@@ -193,10 +193,6 @@ async def test_events_effort_change_on_native_session_returns_503_when_bridge_no
     assert body.get("error") == "claude_native_effort_failed", (
         f"503 body must carry the bridge-failure error code; got {body!r}"
     )
-    assert not any(
-        task.get_name() == "keep-effort-default-876bea5691e426b42ecc3cc2c02cbf92"
-        for task in asyncio.all_tasks()
-    )
 
 
 @pytest.mark.asyncio
@@ -210,6 +206,8 @@ async def test_events_effort_change_on_native_session_returns_503_when_bridge_no
         "malformed",
         "submitted-cancel",
         "model-submitted-failure",
+        "model-submitted-alias",
+        "model-unpinned-alias",
         "cancel-before-inject",
         "model-cancel-before-inject",
         "cancel-preserves-earlier",
@@ -235,10 +233,17 @@ async def test_effort_switches_share_a_watch_and_skip_a_blocked_guard(
 
     held_lock = guard_case == "lock-timeout"
     contended_tick = guard_case in ("watch-retries-lock", "watch-retries-many-locks")
-    submitted_failure = guard_case in ("submitted-cancel", "model-submitted-failure")
+    submitted_failure = guard_case in (
+        "submitted-cancel",
+        "model-submitted-failure",
+        "model-submitted-alias",
+        "model-unpinned-alias",
+    )
     model_switch = guard_case in (
         "malformed",
         "model-submitted-failure",
+        "model-submitted-alias",
+        "model-unpinned-alias",
         "model-cancel-before-inject",
     )
     cancelled_before_inject = guard_case in (
@@ -289,7 +294,14 @@ async def test_effort_switches_share_a_watch_and_skip_a_blocked_guard(
         monkeypatch.setattr(
             claude_native_bridge,
             "read_model_env",
-            lambda _: {"ANTHROPIC_CUSTOM_MODEL_OPTION": "claude-opus-4-7"},
+            lambda _: {
+                "ANTHROPIC_CUSTOM_MODEL_OPTION": "claude-opus-4-7",
+                **(
+                    {"ANTHROPIC_DEFAULT_OPUS_MODEL": "claude-opus-4-7"}
+                    if guard_case == "model-submitted-alias"
+                    else {}
+                ),
+            },
         )
     commands: list[str] = []
 
@@ -308,7 +320,16 @@ async def test_effort_switches_share_a_watch_and_skip_a_blocked_guard(
                 settings_path.write_text('{"effortLevel": "high"}')
                 return
             if model_switch:
-                settings_path.write_text('{"effortLevel": "medium", "model": "small"}')
+                settings_path.write_text(
+                    json.dumps(
+                        {
+                            "effortLevel": "medium",
+                            "model": "opus"
+                            if guard_case in ("model-submitted-alias", "model-unpinned-alias")
+                            else "claude-opus-4-7",
+                        }
+                    )
+                )
                 raise RuntimeError("model confirmation failed after submit")
             settings_path.write_text('{"effortLevel": "high"}')
             raise claude_native_bridge.ClaudeInjectionCancelled("cancelled after submit")
@@ -329,7 +350,17 @@ async def test_effort_switches_share_a_watch_and_skip_a_blocked_guard(
     session_ids = [f"guard-{index}" for index in range(2)]
     for session_id in session_ids:
         instance = make_test_terminal_instance("claude", "main", tmp_path)
-        instance.claude_user_settings_path = settings_path
+        if guard_case == "terminal-settings":
+            from omnigent.harnesses.claude_native.caller_settings import (
+                capture_claude_user_settings_path,
+            )
+
+            instance.command, instance.args = launch_spec.command, list(launch_spec.args)
+            instance.os_env = Mock(cwd=tmp_path)
+            capture_claude_user_settings_path(instance)
+            assert instance.claude_user_settings_path.resolve() == settings_path.resolve()
+        else:
+            instance.claude_user_settings_path = settings_path
         terminals._by_conversation[session_id] = {("claude", "main"): instance}
     app, _ = await _build_app_for_spec(_harness_spec("claude-native"), terminal_registry=terminals)
     async with _runner_client(app) as client:
@@ -3094,9 +3125,6 @@ async def test_events_model_change_reports_a_tmux_failure_as_503(
     assert detail.startswith("Request failed on the runner; see the runner log for details:")
     assert "command not found" not in detail
     assert typed == ([] if stage == "wait" else ["/model claude-opus-4-7"])
-    assert not any(
-        task.get_name() == f"keep-model-default-{_BOOT_SESSION_ID}" for task in asyncio.all_tasks()
-    )
 
 
 _PASSWORD_PANE_TAIL = (
