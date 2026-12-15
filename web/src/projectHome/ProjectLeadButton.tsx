@@ -134,9 +134,16 @@ export function toastLeadStartError(
  * roster read names the Lead's session. While the Lead's session starts it waits, unless the
  * viewer opens another panel meanwhile. A Lead with none opens the Team tool, which lists it
  * with the way to start it, and a toast says why it isn't running; *onConnectHost* is its
- * action when no host is online for the Lead.
+ * action when no host is online for the Lead. That toast waits while *ownerPending*, since
+ * whether it offers the action turns on ownership.
  */
-export function useProjectLeadRequest(projectId: string, onConnectHost?: () => void) {
+export function useProjectLeadRequest(
+  projectId: string,
+  {
+    onConnectHost,
+    ownerPending = false,
+  }: { onConnectHost?: () => void; ownerPending?: boolean } = {},
+) {
   const [search] = useSearchParams();
   const replaceSearch = useReplaceSearchParams();
   const requested = search.has(PROJECT_OPEN_LEAD_PARAM);
@@ -173,6 +180,7 @@ export function useProjectLeadRequest(projectId: string, onConnectHost?: () => v
     } else if (sessionId !== null) {
       replaceSearch(new URLSearchParams(projectBoardSessionPanelSearch(next, sessionId)));
     } else {
+      if (ownerPending && roleStartNeedsHost(start.error)) return;
       if (start.error) toastLeadStartError(projectId, start.error, { name, onConnectHost });
       else toast.info(`${name} has no session`, toastOptions);
       replaceSearch(projectToolSearch(next, "team"));
@@ -191,6 +199,7 @@ export function useProjectLeadRequest(projectId: string, onConnectHost?: () => v
     name,
     projectId,
     onConnectHost,
+    ownerPending,
   ]);
 }
 

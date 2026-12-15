@@ -205,7 +205,7 @@ export function FactoryProjectGate({
   composer?: ReactNode;
   overlayClearance?: string;
 }) {
-  const { projectId, owner, pending, error, retry } = useFactoryProject(projectName);
+  const { projectId, owner, ownerPending, pending, error, retry } = useFactoryProject(projectName);
   if (pending) {
     return (
       <FactoryBoardPlaceholder composer={composer}>
@@ -236,6 +236,7 @@ export function FactoryProjectGate({
     <FactoryProjectHome
       key={projectId}
       owner={owner}
+      ownerPending={ownerPending}
       projectId={projectId}
       projectName={projectName}
       searchQuery={searchQuery}
@@ -247,6 +248,7 @@ export function FactoryProjectGate({
 
 function FactoryProjectHome({
   owner,
+  ownerPending,
   projectId,
   projectName,
   searchQuery,
@@ -254,6 +256,7 @@ function FactoryProjectHome({
   overlayClearance,
 }: {
   owner: boolean;
+  ownerPending: boolean;
   projectId: string;
   projectName: string;
   searchQuery: string;
@@ -299,7 +302,7 @@ function FactoryProjectHome({
       .then((online) => setRulesDialog(online ? "settings" : "connect-host"));
   }, [queryClient]);
   const onConnectHost = owner && settings.data?.beta_available === true ? connectHost : undefined;
-  useProjectLeadRequest(projectId, onConnectHost);
+  useProjectLeadRequest(projectId, { onConnectHost, ownerPending });
   const sessionPanelIdentity =
     identities.data?.data.find(
       (identity) =>
@@ -1122,7 +1125,7 @@ function FactoryProjectHome({
       {rulesDialog === "connect-host" && owner && (
         <ConnectHostDialog
           open
-          label="Run this on the machine you want the Lead to use, then try again:"
+          label="Run this on the machine the Lead should use, then try again:"
           onOpenChange={(open) => {
             if (!open) setRulesDialog(null);
           }}

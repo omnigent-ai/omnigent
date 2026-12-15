@@ -2,8 +2,11 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { Link, MemoryRouter, Route, Routes, useLocation, useParams } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { toast } from "sonner";
+import { Toaster } from "@/components/ui/sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { ProjectLeadButton } from "./ProjectLeadButton";
+import { ApiError } from "@/lib/sessionsApi";
+import { ProjectLeadButton, toastLeadStartError } from "./ProjectLeadButton";
 
 const mocks = vi.hoisted(() => ({
   leads: {
@@ -67,8 +70,27 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  toast.dismiss();
   cleanup();
   vi.clearAllMocks();
+});
+
+it("drops Connect a host when a later Lead start failure replaces its toast", async () => {
+  render(<Toaster />);
+  const onConnectHost = vi.fn();
+  const noHost = new ApiError(
+    "Connect a host to start the Lead",
+    400,
+    "factory_role_agent_required",
+  );
+  act(() => toastLeadStartError("alpha", noHost, { onConnectHost }));
+  expect(await screen.findByRole("button", { name: "Connect a host" })).toBeInTheDocument();
+  // The same toast now says why the start failed, and a host wouldn't fix it.
+  const noAgent = new ApiError("Choose an agent for the Lead", 400, "factory_role_agent_required");
+  act(() => toastLeadStartError("alpha", noAgent, { onConnectHost }));
+  expect(await screen.findByText("Choose an agent for the Lead")).toBeInTheDocument();
+  expect(screen.queryByText("The Lead needs a host to run on.")).toBeNull();
+  expect(screen.queryByRole("button", { name: "Connect a host" })).toBeNull();
 });
 
 it("abandons a pending Lead open after leaving and returning to its project", async () => {

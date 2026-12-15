@@ -109,6 +109,8 @@ export function useFactoryProject(projectName: string): {
   reviewWorkflow: boolean;
   canCreateSession: boolean;
   owner: boolean;
+  /** Whether a projects refresh may yet show the viewer owns it, as just after creating it. */
+  ownerPending: boolean;
   pending: boolean;
   error: Error | null;
   retry: () => void;
@@ -148,6 +150,7 @@ export function useFactoryProject(projectName: string): {
   const denied = isLastingRefusal(settings.error);
   return {
     owner: ownProject !== undefined,
+    ownerPending: featureOn && ownProject === undefined && projects.isFetching,
     betaAvailable: featureOn && !denied && settings.data?.beta_available === true,
     homeSpaceSupported:
       featureOn && !denied && settings.data !== undefined && "home_space_id" in settings.data,

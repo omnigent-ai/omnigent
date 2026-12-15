@@ -6489,8 +6489,73 @@ describe("Factory team session panel", () => {
     expect(
       dialog === "Project settings"
         ? within(opened).getByTestId("project-settings-host")
-        : within(opened).getByText(/Run this on the machine you want the Lead to use/),
+        : within(opened).getByText(/Run this on the machine the Lead should use/),
     ).toBeVisible();
+  });
+
+  it("waits for a new project's ownership before saying the Lead needs a host", async () => {
+    const error = vi.spyOn(toast, "error");
+    let refreshProjects: (() => void) | undefined;
+    const recorded = serve({
+      owned: true,
+      level: LEVEL_MANAGE,
+      betaAvailable: true,
+      override: (method, path) => {
+        if (path === "/v1/hosts") return [200, { hosts: [] }];
+        // The projects refresh that follows creating the project is still on its way.
+        if (path === "/v1/sessions/projects")
+          return new Promise<Reply>((resolve) => {
+            refreshProjects = () => resolve([200, [{ id: PROJECT_ID, name: "Payments" }]]);
+          });
+        if (
+          method === "POST" &&
+          path === `/v1/projects/${PROJECT_ID}/identities/orchestrator/session`
+        )
+          return [
+            400,
+            {
+              error: {
+                code: "factory_role_agent_required",
+                message: "Connect a host to start the Lead",
+              },
+            },
+          ];
+        return serveLeadSession(null)(method, path);
+      },
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    // The list cached before the project was made doesn't have it yet.
+    client.setQueryData(["projects"], []);
+    void client.invalidateQueries({ queryKey: ["projects"], refetchType: "none" });
+    const start = renderHook(() => useStartFactoryLead(), {
+      wrapper: ({ children }) => (
+        <QueryClientProvider client={client}>{children}</QueryClientProvider>
+      ),
+    });
+    act(() => start.result.current.mutate(PROJECT_ID));
+    renderHome(true, `/projects/Payments?projectId=${PROJECT_ID}&lead=open`, { client });
+
+    // Settings, the roster and the failed start all settle before the projects refresh.
+    expect(await screen.findByRole("link", { name: "Summary" })).toBeVisible();
+    await waitFor(() => expect(start.result.current.isError).toBe(true));
+    await waitFor(() =>
+      expect(recorded.some(({ path }) => path.includes(`${PROJECT_ID}/identities`))).toBe(true),
+    );
+    expect(refreshProjects).toBeTypeOf("function");
+    await act(async () => {
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 50);
+      });
+    });
+    expect(error).not.toHaveBeenCalled();
+    expect(screen.getByTestId("location")).toHaveTextContent("lead=open");
+
+    await act(async () => refreshProjects!());
+    expect(await screen.findByRole("tabpanel", { name: "Team" })).toBeVisible();
+    expect(error).toHaveBeenCalledExactlyOnceWith("The Lead needs a host to run on.", {
+      id: `project-lead-request-${PROJECT_ID}`,
+      action: { label: "Connect a host", onClick: expect.any(Function) },
+    });
   });
 
   it("keeps a panel the viewer opens while the Lead's session starts", async () => {
