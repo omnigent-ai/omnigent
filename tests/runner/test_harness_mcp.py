@@ -1231,6 +1231,42 @@ async def test_a_strict_launch_excludes_user_project_and_plugin_servers(
         assert excluded.pid() is None
     assert named.pid() is not None
 
+    # An unapproved project entry reusing a launch server's name: the strict launch
+    # never loaded it, so both of the launch's GitHub servers stay listed and the
+    # check sees two candidates for its tool instead of a falsely unique one.
+    second = stubs.make("second-github")
+    (project / ".mcp.json").write_text(
+        json.dumps({"mcpServers": {"github": project_server.stdio_entry()}})
+    )
+    (config_home / "config.yaml").write_text(
+        "mcp:\n  inherit: false\n  allow:\n    - github\n    - github-two\n"
+    )
+
+    schemas, failures = await harness_mcp.list_harness_tools(
+        "github",
+        harness="claude-native",
+        cwd=project,
+        codex_home=None,
+        claude_launch_env=_launch_env(home),
+        claude_selection=ClaudeLaunchSelection(
+            mcp_config_tables=(
+                {
+                    "mcpServers": {
+                        "github": named.stdio_entry(),
+                        "github-two": second.stdio_entry(),
+                    }
+                },
+            ),
+            strict_mcp_config=True,
+        ),
+    )
+
+    assert failures == {}
+    listed = {schema["name"] for schema in schemas}
+    assert set(GITHUB_SCHEMA_NAMES) <= listed
+    assert harness_mcp.harness_tool_name("github-two", "search_issues") in listed
+    assert project_server.startups() == []
+
 
 @pytest.mark.parametrize(
     ("variable", "launched", "expected"),

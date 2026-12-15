@@ -501,7 +501,11 @@ def _claude_project_disabled(
     # Provenance first: a server a project `.mcp.json` defines needs the
     # project's approval, and missing approval metadata — no user config, no
     # `projects` map, no matching entry — is an empty approval set, not approval.
-    from_project_file = any(
+    # A strict launch loads no project server at all, so a launch-named server
+    # sharing a project entry's name is never one; elsewhere a shared name is
+    # already a listing configured in two layers, which declines.
+    strict = selection is not None and selection.strict_mcp_config
+    from_project_file = not strict and any(
         isinstance((project_data := _read_config(directory / ".mcp.json", "claude project")), dict)
         and isinstance(project_data.get("mcpServers"), dict)
         and name in project_data["mcpServers"]

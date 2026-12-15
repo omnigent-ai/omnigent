@@ -1216,6 +1216,11 @@ class PersistentTaskScheduler:
                 self._trigger_checks.pop(key, None)
                 run.check.cancel()
             in_flight = sum(not pending.check.done() for pending in self._trigger_checks.values())
+            # A check that timed out but whose lifecycle still runs holds its resources
+            # until it finishes, so it still counts.
+            abandoned = getattr(type(self._trigger_check), "abandoned_running", None)
+            if abandoned is not None:
+                in_flight += abandoned(self._trigger_check)
             if in_flight >= TRIGGER_CHECK_MAX_IN_FLIGHT:
                 _check_inconclusive(task, "concurrency_limit")
                 return await self._undecided(task, now)

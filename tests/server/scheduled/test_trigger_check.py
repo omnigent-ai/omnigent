@@ -312,6 +312,10 @@ class _AnchoredCheck:
     def __getattr__(self, name):
         return getattr(self.__dict__["_runner"], name)
 
+    def abandoned_running(self) -> int:
+        # The scheduler looks this up on the check's type, so it is spelled out here.
+        return self._runner.abandoned_running()
+
 
 def anchored_trigger_check(deps, resolver=None, fire_identity=None):
     """The real check with the accepted anchor a delivered poll would have left.
@@ -1387,6 +1391,48 @@ async def test_no_more_than_the_in_flight_bound_of_checks_run_at_once(store, db_
     await scheduler.stop()
 
 
+async def test_a_timed_out_check_still_running_counts_against_the_bound(
+    store, monkeypatch, request, db_uri: str
+) -> None:
+    # A check whose deadline passed while its identity hook still releases the owner
+    # keeps running past its outer task. It holds its resources until it finishes, so
+    # it still counts: with a bound of one, the next due trigger polls at once instead
+    # of starting a second check beside it.
+    from omnigent.server.scheduled import dispatch_scheduler
+
+    monkeypatch.setattr(fire_mod, "TRIGGER_CHECK_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(dispatch_scheduler, "TRIGGER_CHECK_MAX_IN_FLIGHT", 1)
+    register_trigger_check_adapter("fake", _FakeAdapter(False))
+    conversation_store, conversation_id = _real_conversation(db_uri)
+    _connect(monkeypatch, _Runner(session_id=conversation_id))
+    identity = _HeldIdentity("identity-exit")
+    request.addfinalizer(identity.release.set)
+    first = _task(store, session_id=conversation_id, seed="held-exit")
+    check = anchored_trigger_check(
+        _deps(conversation_store, task_store=store), _resolver(True), identity
+    )
+    scheduler, clock = _scheduler(store, trigger_check=check)
+    fire = AsyncMock()
+    scheduler._on_fire = fire
+    clock["now"] = first.next_run_at
+    try:
+        await scheduler.poll_once()
+        await _drain(scheduler)
+        await _settle_checks(scheduler)
+        assert check.abandoned_running() == 1, "the timed-out lifecycle is still running"
+
+        second = _task(store, session_id=conversation_id, seed="next-due")
+        clock["now"] = max(clock["now"], second.next_run_at)
+        await scheduler.poll_once()
+        await _drain(scheduler)
+
+        assert (second.workspace_id, second.id) not in scheduler._trigger_checks
+        assert second.id in {call.args[0].id for call in fire.await_args_list}
+    finally:
+        identity.release.set()
+        await scheduler.stop()
+
+
 # Reported keys: the sequence across sent polls, with the real GitHub adapter.
 
 
@@ -1747,22 +1793,20 @@ async def test_a_failed_dispatch_does_not_make_seen_keys_count(
     store.update(task_id, last_run_at=NOW + 60)
 
     runner.now = NOW + 120
+    calls_before = len(runner.calls)
     assert await check(store.get(task_id), NOW + 120) is False
 
-    # The second check's query still reaches X: the window kept the finding
-    # search's bound, not the failed fire's later stamp.
-    query = runner.calls[-1]["params"]["arguments"]["query"]
-    bound = datetime.strptime(query.rsplit("created:>=", 1)[1], "%Y-%m-%dT%H:%M:%SZ").replace(
-        tzinfo=UTC
-    )
-    assert bound <= datetime.fromtimestamp(arrived, tz=UTC)
+    # The outstanding debt answers without a search, and the window the state keeps
+    # is the finding search's bound, not the failed fire's later stamp, so X stays in it.
+    assert len(runner.calls) == calls_before, "debt sends the poll without searching"
 
     # The check re-answered "new", keeping X recorded and the window unmoved.
     saved = conversation_store.get_conversation(
         conversation_id, label_keys=(SINCE_LABEL, SEEN_LABEL)
     )
-    _, hashes, _polls, _base, _bound = parse_seen(saved.labels[SEEN_LABEL], GITHUB_FP)
+    _, hashes, _polls, _base, bound = parse_seen(saved.labels[SEEN_LABEL], GITHUB_FP)
     assert hashes == {item_key_hash(ITEM_A)}
+    assert bound <= datetime.fromtimestamp(arrived, tz=UTC)
     assert SINCE_LABEL not in saved.labels
 
 

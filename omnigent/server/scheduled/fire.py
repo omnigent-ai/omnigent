@@ -910,7 +910,8 @@ class TriggerCheckRunner:
 
     A stalled identity hook, on entry or exit, cannot hold the scheduler's pending check past the
     deadline: the check returns ``timeout`` and the poll is sent. A lifecycle task that does not
-    finish when cancelled is kept until it does, so it is not garbage-collected, and
+    finish when cancelled is kept until it does, so it is not garbage-collected, it counts
+    against the scheduler's check capacity (:meth:`abandoned_running`), and
     :meth:`cancel_abandoned` cancels it again when the scheduler stops.
     """
 
@@ -967,6 +968,10 @@ class TriggerCheckRunner:
         """Cancel the lifecycle tasks that timed out and have not finished yet."""
         for lifecycle in list(self._abandoned):
             lifecycle.cancel()
+
+    def abandoned_running(self) -> int:
+        """Lifecycle tasks that timed out and still run; they count against capacity."""
+        return sum(not lifecycle.done() for lifecycle in self._abandoned)
 
 
 def build_trigger_check(
