@@ -1641,7 +1641,10 @@ async def _codex_native_launch_config(
         not isinstance(external_session_id, str) or not external_session_id
     ):
         raise RuntimeError(f"Invalid external_session_id for Codex session {session_id!r}.")
-    from omnigent.harnesses.codex_native.app_server import codex_auto_compact_launch_args
+    from omnigent.harnesses.codex_native.app_server import (
+        _configured_app_server_command,
+        codex_auto_compact_launch_args,
+    )
     from omnigent.harnesses.codex_native.bridge import CODEX_NATIVE_BRIDGE_ID_LABEL_KEY
     from omnigent.stores.conversation_store import auto_compact_window_from_labels
     from omnigent.util.reasoning_effort import CODEX_NATIVE_EFFORTS, validate_effort
@@ -1714,14 +1717,21 @@ async def _codex_native_launch_config(
         harness_override=_harness_override if isinstance(_harness_override, str) else None,
         labels=labels if isinstance(labels, dict) else None,
     )
+    window = (
+        auto_compact_window
+        if auto_compact_window is not None
+        else auto_compact_window_from_labels(labels)
+    )
+    # The configured wrapper's args precede the generated overrides, so an explicit limit
+    # there wins.
+    configured_app_server_args = _configured_app_server_command()[1:] if window is not None else ()
     return _CodexNativeLaunchConfig(
         workspace=_codex_session_workspace(session_workspace),
         policy_server_url=_required_runner_env("RUNNER_SERVER_URL"),
         terminal_launch_args=codex_auto_compact_launch_args(
             terminal_launch_args,
-            auto_compact_window
-            if auto_compact_window is not None
-            else auto_compact_window_from_labels(labels),
+            window,
+            configured_args=configured_app_server_args,
         ),
         model_override=model_override,
         external_session_id=external_session_id,

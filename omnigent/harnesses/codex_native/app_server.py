@@ -5433,23 +5433,45 @@ def codex_model_window_overrides(terminal_launch_args: Sequence[str] | None) -> 
     return [f"{key}={value}" for key, value in windows.items()]
 
 
-def codex_auto_compact_launch_args(
-    terminal_launch_args: Sequence[str] | None, auto_compact_window: int | None
-) -> list[str] | None:
-    """Return the launch args with Codex's auto-compaction limit set, unless the args set one.
+def _sets_auto_compact_limit(args: Sequence[str]) -> bool:
+    """Whether *args* carry an explicit ``model_auto_compact_token_limit`` assignment.
 
+    Scans every element, including past a ``--`` separator, since a configured wrapper's
+    own ``-c`` can follow one.
+    """
+    key = "model_auto_compact_token_limit="
+    for index, arg in enumerate(args):
+        if arg in ("-c", "--config") and index + 1 < len(args):
+            if args[index + 1].startswith(key):
+                return True
+        elif arg.startswith(("--config=", "-c=")) and arg.split("=", 1)[1].startswith(key):
+            return True
+    return False
+
+
+def codex_auto_compact_launch_args(
+    terminal_launch_args: Sequence[str] | None,
+    auto_compact_window: int | None,
+    *,
+    configured_args: Sequence[str] = (),
+) -> list[str] | None:
+    """Return the launch args with Codex's auto-compaction limit set, unless one is explicit.
+
+    An explicit limit is one in the session's launch args or in the configured app-server
+    args, which precede the generated overrides, so a Factory default there would win.
     The limit goes first, ahead of any ``--`` prompt separator the args carry.
 
     :param terminal_launch_args: Persisted Codex launch arguments, e.g.
         ``["--model", "gpt-6"]``.
     :param auto_compact_window: Token count to compact at, e.g. ``250000``;
         ``None`` leaves the args unchanged.
+    :param configured_args: The configured app-server wrapper's args, e.g.
+        ``["-c", "model_auto_compact_token_limit=90000"]``.
     :returns: The launch args, e.g. ``["-c", "model_auto_compact_token_limit=250000", ...]``.
     """
     args = list(terminal_launch_args) if terminal_launch_args is not None else None
-    if auto_compact_window is None or any(
-        key == "model_auto_compact_token_limit"
-        for key, _ in _codex_config_assignments(terminal_launch_args)
+    if auto_compact_window is None or _sets_auto_compact_limit(
+        [*configured_args, *(terminal_launch_args or [])]
     ):
         return args
     return ["-c", f"model_auto_compact_token_limit={auto_compact_window}", *(args or [])]
