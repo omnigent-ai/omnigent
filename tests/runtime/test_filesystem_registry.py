@@ -1132,6 +1132,82 @@ def test_git_list_changed_files_expanding_an_untracked_workspace_skips_its_skip_
     assert ":(exclude)newproj/node_modules" in calls[1], calls[1]
 
 
+@pytest.mark.parametrize("workspace_name", ["", "sub/ws"], ids=["root", "subdir"])
+def test_git_list_changed_files_renames_across_a_skip_dir_show_the_visible_side(
+    tmp_path: Path, workspace_name: str
+) -> None:
+    """A staged move into or out of a root skip dir lists only the visible side.
+
+    A file moved into ``node_modules/`` reads as deleted, and one moved out as
+    created, as when the skip dir is never scanned; a visible rename is unchanged.
+    """
+    env = _git_env()
+    subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True, env=env)
+    workspace = tmp_path / workspace_name if workspace_name else tmp_path
+    (workspace / "node_modules").mkdir(parents=True)
+    (workspace / "visible.txt").write_text("going into the skip dir\n")
+    (workspace / "node_modules" / "hidden.txt").write_text("coming out of the skip dir\n")
+    (workspace / "old.txt").write_text("renamed in plain sight\n")
+    subprocess.run(["git", "add", "-A"], cwd=tmp_path, check=True, capture_output=True, env=env)
+    subprocess.run(
+        ["git", "commit", "-m", "init"], cwd=tmp_path, check=True, capture_output=True, env=env
+    )
+    for source, destination in (
+        ("visible.txt", "node_modules/moved.txt"),
+        ("node_modules/hidden.txt", "arrived.txt"),
+        ("old.txt", "new.txt"),
+    ):
+        subprocess.run(
+            ["git", "mv", source, destination],
+            cwd=workspace,
+            check=True,
+            capture_output=True,
+            env=env,
+        )
+
+    reg = GitFilesystemRegistry(watch_path=workspace, git_root=tmp_path)
+    records = {r["path"]: r["status"] for r in reg.list_changed_files("any-conv", limit=100)}
+
+    assert records == {"visible.txt": "deleted", "arrived.txt": "created", "new.txt": "modified"}
+
+
+@pytest.mark.parametrize("workspace_name", ["", "sub/ws"], ids=["root", "subdir"])
+def test_git_list_changed_files_copies_across_a_skip_dir_show_the_visible_side(
+    tmp_path: Path, workspace_name: str
+) -> None:
+    """With copy detection on, a copy into a skip dir lists nothing, one out of it a new file."""
+    env = _git_env()
+    subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True, env=env)
+    subprocess.run(
+        ["git", "config", "status.renames", "copies"], cwd=tmp_path, check=True, env=env
+    )
+    workspace = tmp_path / workspace_name if workspace_name else tmp_path
+    (workspace / "node_modules").mkdir(parents=True)
+    (workspace / "visible.txt").write_text("".join(f"{n}\n" for n in range(50)))
+    (workspace / "node_modules" / "hidden.txt").write_text("".join(f"{n}\n" for n in range(99)))
+    subprocess.run(["git", "add", "-A"], cwd=tmp_path, check=True, capture_output=True, env=env)
+    subprocess.run(
+        ["git", "commit", "-m", "init"], cwd=tmp_path, check=True, capture_output=True, env=env
+    )
+    shutil.copy(workspace / "visible.txt", workspace / "node_modules" / "copied.txt")
+    shutil.copy(workspace / "node_modules" / "hidden.txt", workspace / "out.txt")
+    # Copy detection only pairs a destination with a source that changed too.
+    with (workspace / "visible.txt").open("a") as handle:
+        handle.write("extra\n")
+    with (workspace / "node_modules" / "hidden.txt").open("a") as handle:
+        handle.write("extra\n")
+    subprocess.run(["git", "add", "-A"], cwd=tmp_path, check=True, capture_output=True, env=env)
+    porcelain = subprocess.run(
+        ["git", "status", "--porcelain"], cwd=tmp_path, check=True, capture_output=True, env=env
+    ).stdout.decode()
+    assert porcelain.count("C  ") == 2, porcelain
+
+    reg = GitFilesystemRegistry(watch_path=workspace, git_root=tmp_path)
+    records = {r["path"]: r["status"] for r in reg.list_changed_files("any-conv", limit=100)}
+
+    assert records == {"visible.txt": "modified", "out.txt": "created"}
+
+
 # ── git-status performance tuning (timeout / pathspec / untracked cache) ──────
 
 

@@ -1412,7 +1412,7 @@ class GitFilesystemRegistry(FilesystemRegistry):
         records: list[dict[str, Any]] = []
         untracked: set[str] = set()
         for line in lines:
-            parsed = _parse_git_porcelain_line(line)
+            parsed = self._visible_side(line)
             if parsed is None:
                 continue
             git_path, operation = parsed
@@ -1525,6 +1525,35 @@ class GitFilesystemRegistry(FilesystemRegistry):
         return subprocess.run(
             argv, cwd=str(self._git_root), capture_output=True, timeout=_git_timeout_seconds()
         )
+
+    def _in_root_skip_dir(self, git_path: str) -> bool:
+        """Whether *git_path* lies under a :data:`_SKIP_DIRS` entry at the workspace root."""
+        rel_path = self._git_to_rel(git_path)
+        parts = Path(rel_path).parts if rel_path is not None else ()
+        return bool(parts) and parts[0] in _SKIP_DIRS
+
+    def _visible_side(self, line: str) -> tuple[str, str] | None:
+        """Parse a porcelain line, keeping a rename or copy's side outside a skip dir.
+
+        Status scans skip dirs, so git can pair a move into or out of one. As
+        if the skip dir were never scanned, a rename into it reads as the source
+        deleted, a copy into it as nothing, and a move out as the destination created.
+
+        :param line: One ``git status --porcelain`` line.
+        :returns: ``(git_path, operation)`` as :func:`_parse_git_porcelain_line`,
+            or ``None`` for nothing to list.
+        """
+        parsed = _parse_git_porcelain_line(line)
+        if parsed is None or line[0] not in ("R", "C") or " -> " not in line[3:]:
+            return parsed
+        source = _strip_git_quotes(line[3:].split(" -> ", 1)[0])
+        source_skipped = self._in_root_skip_dir(source)
+        destination_skipped = self._in_root_skip_dir(parsed[0])
+        if destination_skipped and not source_skipped:
+            return (source, "deleted") if line[0] == "R" else None
+        if source_skipped and not destination_skipped:
+            return parsed[0], "created"
+        return parsed
 
     def _status_lines(self, argv: list[str], caller: str) -> list[str]:
         """Run one ``git status`` read and return its output lines.
