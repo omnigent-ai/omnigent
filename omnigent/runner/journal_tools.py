@@ -75,6 +75,9 @@ class _ServerFeatures:
 
 
 _server_features: WeakKeyDictionary[httpx.AsyncClient, _ServerFeatures] = WeakKeyDictionary()
+_server_feature_refreshes: WeakKeyDictionary[
+    httpx.AsyncClient, asyncio.Task[dict[str, bool] | None]
+] = WeakKeyDictionary()
 
 
 def invalidate_server_features(server_client: httpx.AsyncClient | None) -> None:
@@ -152,16 +155,32 @@ async def server_features_all_on(
             on and recheck_on_after_s is not None and now - cached.fetched_at >= recheck_on_after_s
         ):
             return on
+    refresh = _server_feature_refreshes.get(server_client)
+    if refresh is None:
+        refresh = asyncio.create_task(_refresh_server_features(server_client))
+        _server_feature_refreshes[server_client] = refresh
+
+        def clear_refresh(finished: asyncio.Task[dict[str, bool] | None]) -> None:
+            if _server_feature_refreshes.get(server_client) is finished:
+                _server_feature_refreshes.pop(server_client, None)
+
+        refresh.add_done_callback(clear_refresh)
+    flags = await asyncio.shield(refresh)
+    if flags is None:
+        return _read_failed(server_client, cached, features, keep=keep, space=retry_failed_after_s)
+    return all(flags.get(feature) is True for feature in features)
+
+
+async def _refresh_server_features(server_client: httpx.AsyncClient) -> dict[str, bool] | None:
+    """Fetch a shared feature answer; a failed read leaves fallback to each caller."""
     try:
         # Capability discovery must not inherit a streaming client's unlimited read timeout.
         response = await server_client.get("/v1/info", timeout=5.0)
         if response.status_code != 200:
-            return _read_failed(
-                server_client, cached, features, keep=keep, space=retry_failed_after_s
-            )
+            return None
         info = response.json()
     except (httpx.HTTPError, ValueError):
-        return _read_failed(server_client, cached, features, keep=keep, space=retry_failed_after_s)
+        return None
     answered = info.get("features") if isinstance(info, dict) else None
     flags = (
         {name: value is True for name, value in answered.items() if isinstance(name, str)}
@@ -169,7 +188,7 @@ async def server_features_all_on(
         else {}
     )
     _server_features[server_client] = _ServerFeatures(flags)
-    return all(flags.get(feature) is True for feature in features)
+    return flags
 
 
 def _read_failed(

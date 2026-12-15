@@ -23,6 +23,7 @@ from omnigent.runner.journal_tools import (
     execute_journal_tool,
     invalidate_server_features,
     record_server_features,
+    server_feature_enabled,
     server_features_all_on,
     server_session_triggers_enabled,
     server_workflows_enabled,
@@ -213,6 +214,73 @@ async def test_answers_keep_until_reconnect_or_a_stamp_and_failed_reads_are_spac
         # Workflows, read without a spacing, keep their answer as before.
         assert await server_workflows_enabled(client) is False
         assert len(requests) == 3
+
+
+async def test_concurrent_stale_feature_reads_share_one_refresh() -> None:
+    requests: list[httpx.Request] = []
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    failing = False
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        assert request.url.path == "/v1/info"
+        if len(requests) > 1:
+            entered.set()
+            await release.wait()
+        return (
+            httpx.Response(503)
+            if failing
+            else httpx.Response(
+                200,
+                json={"features": {"workflows": True}},
+            )
+        )
+
+    async with _client(respond) as client:
+        assert await server_feature_enabled(client, "workflows") is True
+        invalidate_server_features(client)
+        callers = [
+            asyncio.create_task(server_feature_enabled(client, "workflows")) for _ in range(8)
+        ]
+        try:
+            await asyncio.wait_for(entered.wait(), 1)
+            release.set()
+            assert await asyncio.gather(*callers) == [True] * 8
+            assert len(requests) == 2
+
+            # Shared failures still apply each caller's fallback policy.
+            failing = True
+            entered.clear()
+            release.clear()
+            invalidate_server_features(client)
+            callers = [
+                asyncio.create_task(
+                    server_feature_enabled(
+                        client,
+                        "workflows",
+                        keep_last_on_failure=keep,
+                    )
+                )
+                for keep in [True, False] * 4
+            ]
+            await asyncio.wait_for(entered.wait(), 1)
+            release.set()
+            assert await asyncio.gather(*callers) == [True, False] * 4
+            assert len(requests) == 3
+            # A settled failure must not become a permanently shared answer.
+            assert (
+                await server_feature_enabled(
+                    client,
+                    "workflows",
+                    keep_last_on_failure=False,
+                )
+                is False
+            )
+            assert len(requests) == 4
+        finally:
+            release.set()
+            await asyncio.gather(*callers, return_exceptions=True)
 
 
 @pytest.mark.parametrize("failure", ["unavailable", "invalid_json", "offline", "read_timeout"])

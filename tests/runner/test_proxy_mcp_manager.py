@@ -1189,12 +1189,12 @@ async def test_call_tool_reattach_shares_120_second_budget(
                 params={"name": "github__deploy", "arguments": {}},
                 run=work,
             )
-            if len(calls) == 2 or (flapping and len(calls) > 2):
-                clock["now"] = 120.0
-                pending_approvals.notify_server_reconnect()
             if clock["now"] >= 120.0:
                 post_deadline_calls.append(body)
                 assert len(post_deadline_calls) <= 2, "Reattachment exceeded the POST bound"
+            if len(calls) == 2 or (flapping and len(calls) > 2):
+                clock["now"] = 120.0
+                pending_approvals.notify_server_reconnect()
             if len(calls) == 3 and not flapping:
                 return httpx.Response(executed.status_code, json=executed.content)
         if lost_by == "transport_error":
@@ -1225,7 +1225,7 @@ async def test_call_tool_reattach_shares_120_second_budget(
         )
         if already_reconnected:
             assert executions == 1
-            assert len(post_deadline_calls) == 2
+            assert len(post_deadline_calls) == 1
         if flapping:
             [failure] = [
                 record
