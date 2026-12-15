@@ -27,6 +27,7 @@ from omnigent.mcp_disabled_servers import active_disabled_entries
 from omnigent.mcp_inheritance import resolve_mcp_inheritance
 from omnigent.runner.identity import runner_mcp_disabled_servers_active_harnesses
 from omnigent.runner.mcp_manager import compute_server_hash
+from omnigent.server.scheduled.trigger_check import server_matches_source
 from omnigent.spec.types import MCPServerConfig
 from omnigent.tools.mcp import McpServerConnection, McpToolDef, _normalize_input_schema
 
@@ -51,24 +52,11 @@ MAX_SERVERS_PER_SOURCE = 8
 # Rendered size of one harness listing's schemas; the server reads no more of a reply
 # than this, so a larger listing is declined here instead of rendered.
 MAX_LISTING_BYTES = 2 * 1024 * 1024
-# A trigger source may also be served by harness servers named for its vendor.
-_SOURCE_NAME_ALIASES = {"jira": ("jira", "atlassian")}
 
 
 def harness_tool_name(server_name: str, tool_name: str) -> str:
     """The listed name of one harness tool: ``harness_mcp__<server>__<tool>``."""
     return f"{HARNESS_MCP_TOOL_PREFIX}{server_name}__{tool_name}"
-
-
-def server_matches_source(server_name: str, source: str) -> bool:
-    """Whether a configured server's name serves ``source``, case-insensitively.
-
-    The source may appear anywhere in the name, so ``team-github`` serves ``github``;
-    ``jira`` also matches servers named for Atlassian.
-    """
-    lowered = server_name.lower()
-    names = _SOURCE_NAME_ALIASES.get(source.lower(), (source.lower(),))
-    return any(name in lowered for name in names)
 
 
 @dataclass(frozen=True)

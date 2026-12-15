@@ -194,6 +194,40 @@ def trigger_check_adapter(source: object) -> TriggerCheckAdapter | None:
     return _ADAPTERS.get(source) if isinstance(source, str) else None
 
 
+# A trigger source may also be served by servers named for its vendor.
+_SOURCE_NAME_ALIASES = {"jira": ("jira", "atlassian")}
+
+
+def server_matches_source(server_name: str, source: str) -> bool:
+    """Whether a configured server's name serves ``source``, case-insensitively.
+
+    The source may appear anywhere in the name, so ``team-github`` serves ``github``;
+    ``jira`` also matches servers named for Atlassian.
+    """
+    lowered = server_name.lower()
+    names = _SOURCE_NAME_ALIASES.get(source.lower(), (source.lower(),))
+    return any(name in lowered for name in names)
+
+
+def tools_serving_source(
+    tools: Sequence[Mapping[str, Any]], source: str
+) -> list[Mapping[str, Any]]:
+    """The listed tools whose server namespace serves ``source``.
+
+    A tool name alone says nothing of which source answers it, so a tool without a
+    server namespace, or from a server named for another source, never certifies one.
+    """
+    serving: list[Mapping[str, Any]] = []
+    for tool in tools:
+        name = tool.get("name")
+        if not isinstance(name, str):
+            continue
+        server, separator, _ = name.rpartition("__")
+        if separator and server_matches_source(server, source):
+            serving.append(tool)
+    return serving
+
+
 def _names_ending_with(tools: Sequence[Mapping[str, Any]], bare_name: str) -> list[str]:
     """Every listed tool name whose part after ``__`` is ``bare_name``."""
     names = [tool.get("name") for tool in tools]

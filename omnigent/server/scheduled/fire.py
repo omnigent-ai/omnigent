@@ -218,6 +218,7 @@ from omnigent.server.scheduled.trigger_check import (
     TRIGGER_CHECK_TIMEOUT_SECONDS,
     CheckResult,
     PlannedCall,
+    TriggerCheckAdapter,
     TriggerPollResolver,
     combine_results,
     decide_check,
@@ -235,6 +236,7 @@ from omnigent.server.scheduled.trigger_check import (
     query_since,
     seen_keys,
     seen_label_room,
+    tools_serving_source,
     trigger_check_accepted_key,
     trigger_check_adapter,
     trigger_check_label_keys,
@@ -1276,6 +1278,22 @@ async def _run_trigger_check(
         return await _run_trigger_check_once(deps, task, now, resolver)
 
 
+def _plan_source(
+    adapter: TriggerCheckAdapter,
+    config: Mapping[str, Any],
+    tools: Sequence[Mapping[str, Any]],
+    source: str,
+    since: datetime,
+    check_now: datetime,
+) -> tuple[list[Mapping[str, Any]], tuple[PlannedCall, ...]]:
+    """The tools whose server serves ``source``, and the adapter's plan over only those.
+
+    A tool of the right name from an unrelated server never answers for the source.
+    """
+    serving = tools_serving_source(tools, source)
+    return serving, plan_calls(adapter.plan(config, serving, since, check_now))
+
+
 async def _run_trigger_check_once(
     deps: FireDeps,
     task: ScheduledTask,
@@ -1389,13 +1407,17 @@ async def _run_trigger_check_once(
     if not _live_check_enabled(resolver, task, now):
         return _inconclusive(task, "disabled")
     source = config.get("source")
+    if not isinstance(source, str):
+        return _inconclusive(task, "adapter_declined")
     check_now = datetime.fromtimestamp(now, tz=UTC)
     tools = await _runner_tools(runner_client, conversation.id)
     if tools is None:
         return _inconclusive(task, "tools_unavailable")
     # A plan walks the whole schema list, and a result walk grows with the reply, so both
     # run off the loop; the reply itself was bounded before parsing.
-    calls = plan_calls(await asyncio.to_thread(adapter.plan, config, tools, since, check_now))
+    tools, calls = await asyncio.to_thread(
+        _plan_source, adapter, config, tools, source, since, check_now
+    )
     harness_source: str | None = None
     if not calls:
         # Only a session whose own listing genuinely lacks the source's tool
@@ -1405,12 +1427,9 @@ async def _run_trigger_check_once(
         session_lacks_tool = (
             declared is not None
             and len(declared) > 0
-            and not any(
-                isinstance(tool.get("name"), str) and tool["name"].rpartition("__")[2] in declared
-                for tool in tools
-            )
+            and not any(tool["name"].rpartition("__")[2] in declared for tool in tools)
         )
-        if not session_lacks_tool or not isinstance(source, str):
+        if not session_lacks_tool:
             return _inconclusive(task, "adapter_declined")
         if not _live_check_enabled(resolver, task, now):
             return _inconclusive(task, "disabled")
@@ -1418,7 +1437,9 @@ async def _run_trigger_check_once(
         tools = await _runner_tools(runner_client, conversation.id, harness_source=harness_source)
         if tools is None:
             return _inconclusive(task, "harness_tools_unavailable")
-        calls = plan_calls(await asyncio.to_thread(adapter.plan, config, tools, since, check_now))
+        _, calls = await asyncio.to_thread(
+            _plan_source, adapter, config, tools, source, since, check_now
+        )
     if not 0 < len(calls) <= TRIGGER_CHECK_MAX_CALLS:
         return _inconclusive(task, "adapter_declined")
     parts: list[CheckResult] = []

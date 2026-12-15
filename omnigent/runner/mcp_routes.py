@@ -386,10 +386,7 @@ def _session_claude_launch(
     cannot be reproduced falls back to its normal poll.
     """
     if harness == "claude-sdk":
-        # The SDK launcher runs the CLI as its own child, inside the OS sandbox and
-        # egress boundary it applies and with the sanitized environment it builds.
-        # The check does not reproduce that containment, so it declines rather
-        # than read configuration the session's launcher never sees.
+        # SDK sessions use a sandbox this check cannot reproduce.
         return ClaudeSessionLaunch(
             None, None, declined="sdk session containment is not reproduced"
         )

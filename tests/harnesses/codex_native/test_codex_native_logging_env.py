@@ -136,8 +136,11 @@ async def test_app_server_start_respects_logging_opt_in_and_operator_passthrough
             host_filter if host_filter is not None else CODEX_DIAGNOSTIC_RUST_LOG
         )
     assert spawn_env == expected
-    # The spawn records its environment, so a reader rebuilds exactly what it ran with.
+    # The spawn records its environment, so a reader rebuilds exactly what it ran with,
+    # and refuses once the runner's own environment has changed since the launch.
     assert read_launch_env(tmp_path / "bridge", _clean_codex_env()) == spawn_env
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://changed.example.test/v1")
+    assert read_launch_env(tmp_path / "bridge", _clean_codex_env()) is None
     if operator_passthrough:
         forwarded_filter = spawn_env.get("RUST_LOG")
         assert forwarded_filter == host_filter

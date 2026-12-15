@@ -72,6 +72,7 @@ from omnigent.server.scheduled.trigger_check import (
     register_trigger_check_adapter,
     seen_keys,
     seen_label_room,
+    tools_serving_source,
     trigger_body_fingerprint,
     trigger_check_accepted_key,
     trigger_check_label_keys,
@@ -579,24 +580,49 @@ class _NoRunnerRouter:
     client_for_session_control = client_for_session_resources
 
 
+def _github_search_schema(name: str) -> dict[str, object]:
+    return {
+        "name": name,
+        "parameters": {
+            "type": "object",
+            "properties": {"query": {"type": "string"}, "perPage": {"type": "number"}},
+            "required": ["query"],
+        },
+    }
+
+
 def _github_runner(output: str, session_id: str = SESSION_ID) -> _Runner:
     return _Runner(
         session_id=session_id,
-        schemas=[
-            {
-                "name": "github__search_issues",
-                "parameters": {
-                    "type": "object",
-                    "properties": {"query": {"type": "string"}, "perPage": {"type": "number"}},
-                    "required": ["query"],
-                },
-            }
-        ],
+        schemas=[_github_search_schema("github__search_issues")],
         reply={"result": {"output": output}},
     )
 
 
 # Pure helpers
+
+
+def test_only_tools_of_a_server_named_for_the_source_serve_it() -> None:
+    # A tool's name alone never says which source answers it: a bare name, or the same
+    # name on a server named for another source, is not the source's tool.
+    tools = [
+        {"name": "github__search_issues"},
+        {"name": "team-github__search_issues"},
+        {"name": "harness_mcp__github__search_issues"},
+        {"name": "other__search_issues"},
+        {"name": "search_issues"},
+        {"name": "atlassian__searchJiraIssuesUsingJql"},
+        {"name": None},
+    ]
+
+    assert [tool["name"] for tool in tools_serving_source(tools, "github")] == [
+        "github__search_issues",
+        "team-github__search_issues",
+        "harness_mcp__github__search_issues",
+    ]
+    assert [tool["name"] for tool in tools_serving_source(tools, "jira")] == [
+        "atlassian__searchJiraIssuesUsingJql"
+    ]
 
 
 def test_parse_trigger_config_reads_the_header_object_only() -> None:
@@ -924,6 +950,28 @@ async def test_a_long_template_body_still_checks_but_an_oversized_header_does_no
     assert await check(task, NOW) is None
 
 
+async def test_a_same_named_tool_of_another_source_never_answers_for_the_source(
+    store, monkeypatch, github_builtin
+) -> None:
+    # The session's only search_issues tool belongs to an unrelated server; GitHub is
+    # configured only in the harness. The other server's empty answer must not
+    # certify GitHub: the check searches the harness's GitHub tool instead.
+    runner = _Runner(
+        schemas=[_github_search_schema("other__search_issues")],
+        harness_schemas=[_github_search_schema("harness_mcp__github__search_issues")],
+        reply={"result": {"output": '{"total_count": 0, "items": []}'}},
+    )
+    _connect(monkeypatch, runner)
+    conversations = _Conversations()
+
+    check = anchored_trigger_check(_deps(conversations, task_store=store))
+    assert await check(_task(store, prompt=GITHUB_PROMPT), NOW) is True
+
+    assert [call["method"] for call in runner.calls] == ["tools/list", "tools/list", "tools/call"]
+    assert runner.calls[1]["harness_tools"] == {"source": "github"}
+    assert runner.calls[2]["params"]["name"] == "harness_mcp__github__search_issues"
+
+
 async def test_an_ambiguous_session_tool_never_falls_back_to_the_harness(
     store, monkeypatch, caplog
 ) -> None:
@@ -932,8 +980,8 @@ async def test_an_ambiguous_session_tool_never_falls_back_to_the_harness(
     # the check cannot say which of the two sources the session's own tools represent.
     caplog.set_level(logging.INFO)
     ambiguous = [
-        {"name": "one__list_items", "parameters": {}},
-        {"name": "two__list_items", "parameters": {}},
+        {"name": "fake_one__list_items", "parameters": {}},
+        {"name": "fake_two__list_items", "parameters": {}},
     ]
     runner = _Runner(schemas=ambiguous, harness_schemas=[{"name": HARNESS_TOOL, "parameters": {}}])
     _connect(monkeypatch, runner)

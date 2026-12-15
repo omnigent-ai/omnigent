@@ -551,6 +551,11 @@ def read_policy_hook_config(bridge_dir: Path) -> dict[str, object] | None:
     return raw
 
 
+def _environment_digest(environment: Mapping[str, str]) -> str:
+    """A digest identifying one environment's exact contents."""
+    return hashlib.sha256(json.dumps(sorted(environment.items())).encode("utf-8")).hexdigest()
+
+
 def write_launch_env(
     bridge_dir: Path, base: Mapping[str, str], launched: Mapping[str, str]
 ) -> None:
@@ -558,7 +563,8 @@ def write_launch_env(
     Record how one app-server launch's environment differs from *base*.
 
     Like ``policy_hook.json``, the record stays in the private bridge dir. A
-    previous launch's record is removed first, so a failed write leaves none.
+    previous launch's record is removed first, so a failed write leaves none,
+    and a digest of *base* lets a reader refuse a base that has since changed.
 
     :param bridge_dir: Native Codex bridge directory.
     :param base: The runner's filtered Codex environment at launch.
@@ -569,6 +575,7 @@ def write_launch_env(
     with contextlib.suppress(FileNotFoundError):
         path.unlink()
     payload = {
+        "base": _environment_digest(base),
         "set": {key: value for key, value in launched.items() if base.get(key) != value},
         "unset": sorted(key for key in base if key not in launched),
     }
@@ -590,7 +597,8 @@ def read_launch_env(bridge_dir: Path, base: Mapping[str, str]) -> dict[str, str]
 
     :param bridge_dir: Native Codex bridge directory.
     :param base: The runner's filtered Codex environment now.
-    :returns: The launch environment, or ``None`` when no readable record exists.
+    :returns: The launch environment, or ``None`` when no readable record exists
+        or *base* differs from the one the launch started from.
     """
     from omnigent.spec.skill_sources import read_config_text
 
@@ -598,7 +606,7 @@ def read_launch_env(bridge_dir: Path, base: Mapping[str, str]) -> dict[str, str]
         payload = json.loads(read_config_text(bridge_dir / _LAUNCH_ENV_FILE))
     except (OSError, ValueError, RecursionError):
         return None
-    if not isinstance(payload, dict):
+    if not isinstance(payload, dict) or payload.get("base") != _environment_digest(base):
         return None
     added, removed = payload.get("set"), payload.get("unset")
     if not (
