@@ -342,6 +342,7 @@ from omnigent.server.routes._sessions.helpers import (
     _get_runner_client,
     _handle_advise_models_mcp,
     _HostRunnerStopAttempt,
+    _inheritable_parent_runner_id,
     _inherited_parent_permission_launch_args,
     _invalidate_runner_backed_snapshot_state,
     _is_acp_executor_harness,
@@ -353,6 +354,7 @@ from omnigent.server.routes._sessions.helpers import (
     _latest_assistant_text_from_store,
     _latest_message_preview,
     _launch_runner_on_host,
+    _lineage_session_owner,
     _load_agent_spec_for_session,
     _load_model_options,
     _load_model_options_from_host,
@@ -4978,6 +4980,32 @@ async def _heal_subagent_runner_binding_via_parent(
     if live_runner_id is None or live_client is None:
         return None
 
+    if runner_router is not None:
+        if not callable(getattr(runner_router, "runner_owner", None)):
+            admitted = False
+        elif (runner_owner := runner_router.runner_owner(live_runner_id)) is None:
+            # Ownerless live runners support single-user servers.
+            admitted = runner_router.runner_is_online(live_runner_id)
+        else:
+            child_owner = await asyncio.to_thread(
+                _lineage_session_owner, conversation_store, child_conv
+            )
+            if runner_owner == RESERVED_USER_LOCAL:
+                admitted = child_owner in (None, RESERVED_USER_LOCAL)
+            elif child_owner is None and live_runner_id == child_conv.runner_id:
+                # Preserve an unresolved legacy child's existing binding.
+                admitted = True
+            else:
+                admitted = child_owner == runner_owner
+        if not admitted:
+            _logger.info(
+                "Sub-agent %s not healed: ancestor runner %s is not owned by its owner",
+                child_conv.id,
+                live_runner_id,
+                extra={"session_id": child_conv.id},
+            )
+            return None
+
     if live_runner_id != child_conv.runner_id:
         from omnigent.harnesses.codex_native.side_chat import is_side_chat_child
 
@@ -5022,8 +5050,7 @@ async def _recover_subagent_status_forward_via_parent(
     :func:`_require_external_status_forward`). The parent never receives the
     child's inbox result and hangs with no timeout.
 
-    A child always runs on its parent's runner, so the live binding is the
-    parent's. This re-resolves the forward through the parent/root
+    When ownership permits, re-resolve the forward through the parent/root
     conversation's *current* ``runner_id``: it waits briefly for that runner's
     tunnel to (re)connect (covering the reconnect gap right after a relaunch),
     heals the child's stale ``runner_id`` so future forwards and
@@ -14515,10 +14542,16 @@ async def _create_session_from_existing_agent(
         if body.parent_session_id is not None
         else None
     )
-    parent_runner_id = _parent_for_routing.runner_id if _parent_for_routing is not None else None
-    if parent_runner_id is not None and user_id is not None and runner_router is not None:
-        if runner_router.runner_owner(parent_runner_id) not in (None, user_id):
-            parent_runner_id = None
+    parent_runner_id = (
+        await _inheritable_parent_runner_id(
+            _parent_for_routing,
+            user_id=user_id,
+            runner_router=runner_router,
+            conversation_store=conversation_store,
+        )
+        if _parent_for_routing is not None
+        else None
+    )
     approval_required = project_identity_id is not None or any(
         session is not None and role_requires_approval(session.labels)
         for session in (_parent_for_routing, created_by, continuation)
