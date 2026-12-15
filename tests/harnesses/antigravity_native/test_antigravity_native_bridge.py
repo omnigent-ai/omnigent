@@ -1539,6 +1539,8 @@ def test_inject_user_message_via_tui_types_nothing_without_agy_composer(
         # An input box drawn without rules: the prompt row and the rows below it.
         "earlier answer\n> earlier message\n\n? for shortcuts",
         "earlier answer\n>\n  second row of an earlier draft\n? for shortcuts",
+        # A tall draft scrolled its prompt row out of the box.
+        f"{'─' * 60}\n  ↑ 3 more lines\n  fourth row of a tall draft\n{'─' * 60}\n? for shortcuts",
     ],
     ids=[
         "single-line",
@@ -1546,6 +1548,7 @@ def test_inject_user_message_via_tui_types_nothing_without_agy_composer(
         "paste-placeholder",
         "unframed-prompt-row",
         "unframed-row-below-the-prompt",
+        "prompt-row-scrolled-away",
     ],
 )
 def test_draft_left_in_agy_input_box_is_never_pasted_onto(
@@ -1557,6 +1560,29 @@ def test_draft_left_in_agy_input_box_is_never_pasted_onto(
     agy_pane.screen = leftover
 
     with pytest.raises(AgyMessageNotSentError, match="still holds an earlier draft"):
+        inject_user_message_via_tui(bridge_dir, content="hi", timeout_s=0.5)
+
+    assert agy_pane.typed == []
+
+
+@pytest.mark.parametrize(
+    "screen",
+    [
+        f"{'─' * 60}\n  half-written draft\n{'─' * 60}\n? for shortcuts",
+        f"{'─' * 60}\n❯ half-written draft\n{'─' * 60}\n? for shortcuts",
+        "earlier answer\n\n? for shortcuts",
+    ],
+    ids=["draft-rows-without-a-glyph", "another-prompt-glyph", "footer-only"],
+)
+def test_idle_footer_without_a_prompt_row_is_never_pasted_into(
+    tmp_path: Path, agy_pane: _FakeAgyPane, _fast_tmux_timeouts: None, screen: str
+) -> None:
+    """Without agy's prompt row the bridge cannot tell an empty box from a half-written draft."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    agy_pane.screen = screen
+
+    with pytest.raises(AgyMessageNotSentError, match="input box is not showing"):
         inject_user_message_via_tui(bridge_dir, content="hi", timeout_s=0.5)
 
     assert agy_pane.typed == []
