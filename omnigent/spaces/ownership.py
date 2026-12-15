@@ -88,8 +88,9 @@ class SpaceOwnership(ABC):
     cache's invalidation waits on a blocking lock. So notify from a worker thread, never from
     the event loop. The owner keeps its acquisition state on the event loop: it applies a
     notification once the loop next runs, and each request decides with every notification that
-    arrived before it. :meth:`owns`, :meth:`cache_epoch` and :meth:`writers_fenced` are called on
-    the event loop and must not block; they must also be safe to call from any thread.
+    arrived before it. :meth:`owns`, :meth:`routing_key`, :meth:`cache_epoch` and
+    :meth:`writers_fenced` are called on the event loop and must not block (no I/O); they must
+    also be safe to call from any thread.
     """
 
     def _listeners(self, name: str) -> list[Callable[[str], None]]:
