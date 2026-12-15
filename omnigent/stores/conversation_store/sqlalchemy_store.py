@@ -213,6 +213,7 @@ _FAMILY_READ_BATCH_SIZE = 10
 # Children one sub-agent label lookup statement examines, and matches one hydration reads.
 _CHILD_LABEL_WINDOW = 500
 _CHILD_LABEL_HYDRATE_BATCH_SIZE = 100
+_SESSION_ACTIVITY_READ_BATCH_SIZE = 200
 # Runners show agents only the first 200 characters of an error body; this fits.
 FAMILY_FULL_MESSAGE = (
     f"Session family full: {MAX_SESSION_FAMILY_MEMBERS} sessions. "
@@ -866,6 +867,52 @@ _SELECT_METADATA_ROWS = select(*_row_columns(SqlConversationMetadata)).where(
     _CONVERSATION_METADATA.c.workspace_id == bindparam("workspace_id"),
     _CONVERSATION_METADATA.c.id.in_(bindparam("conversation_ids", expanding=True)),
 )
+_SESSION_ACTIVITY_METADATA_COLUMNS = (
+    _CONVERSATION_METADATA.c.live_status,
+    _CONVERSATION_METADATA.c.session_usage,
+    _CONVERSATION_METADATA.c.pending_elicitation_count,
+    _CONVERSATION_METADATA.c.runner_id,
+)
+_SELECT_SESSION_ACTIVITY_METADATA = (
+    select(_CONVERSATION_METADATA.c.id, *_SESSION_ACTIVITY_METADATA_COLUMNS)
+    .with_hint(_CONVERSATION_METADATA, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
+    .where(
+        _CONVERSATION_METADATA.c.workspace_id == bindparam("workspace_id"),
+        _CONVERSATION_METADATA.c.id.in_(bindparam("conversation_ids", expanding=True)),
+    )
+)
+_SELECT_SESSION_ACTIVITY = (
+    select(
+        _CONVERSATIONS.c.id,
+        _CONVERSATIONS.c.updated_at,
+        _CONVERSATIONS.c.archived,
+        _CONVERSATION_LABELS.c.value.label("current_run_id"),
+    )
+    .select_from(
+        _CONVERSATIONS.outerjoin(
+            _CONVERSATION_LABELS,
+            and_(
+                _CONVERSATION_LABELS.c.workspace_id == _CONVERSATIONS.c.workspace_id,
+                _CONVERSATION_LABELS.c.conversation_id == _CONVERSATIONS.c.id,
+                _CONVERSATION_LABELS.c.key == SCHEDULED_TASK_RUN_LABEL_KEY,
+            ),
+        )
+    )
+    .where(
+        _CONVERSATIONS.c.workspace_id == bindparam("workspace_id"),
+        _CONVERSATIONS.c.id.in_(bindparam("conversation_ids", expanding=True)),
+    )
+    .with_hint(_CONVERSATIONS, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
+)
+_SELECT_SESSION_ACTIVITY_WITH_METADATA = _SELECT_SESSION_ACTIVITY.add_columns(
+    *_SESSION_ACTIVITY_METADATA_COLUMNS
+).outerjoin(
+    _CONVERSATION_METADATA,
+    and_(
+        _CONVERSATION_METADATA.c.workspace_id == _CONVERSATIONS.c.workspace_id,
+        _CONVERSATION_METADATA.c.id == _CONVERSATIONS.c.id,
+    ),
+)
 _SELECT_LABELS = select(_CONVERSATION_LABELS.c.key, _CONVERSATION_LABELS.c.value).where(
     _CONVERSATION_LABELS.c.workspace_id == bindparam("workspace_id"),
     _CONVERSATION_LABELS.c.conversation_id == bindparam("conversation_id"),
@@ -1165,6 +1212,16 @@ _BULK_VALUE_ESCAPE_HEADROOM = 2
 # Flat per-value estimate covering quoting, separators, the column names a
 # row repeats, and non-text values (ints, enum codes) bound per row.
 _BULK_VALUE_OVERHEAD_BYTES = 32
+
+
+def _session_activity_batch_size(dialect_name: str) -> int:
+    # Leave room for the workspace and current-run label key.
+    max_parameters = (
+        _D1_MAX_BOUND_PARAMETERS
+        if dialect_name == "cloudflare_d1"
+        else _SQLITE_MAX_BOUND_PARAMETERS
+    )
+    return min(_SESSION_ACTIVITY_READ_BATCH_SIZE, max_parameters - 2)
 
 
 def _bulk_insert_max_rows(dialect_name: str, column_count: int) -> int:
@@ -2115,45 +2172,44 @@ class SqlAlchemyConversationStore(ConversationStore):
         }
 
     def get_session_activity(self, conversation_ids: list[str]) -> dict[str, SessionActivity]:
-        """One ``SELECT`` per database for the ids' activity and usage."""
+        """Read bounded activity batches, joining tables only on the same engine."""
         if not conversation_ids:
             return {}
-        unique_ids = list(set(conversation_ids))
+        workspace_id = current_workspace_id()
+        unique_ids = list(dict.fromkeys(conversation_ids))
+        shared_engine = self._engine is self._conv_engine
+        statement = (
+            _SELECT_SESSION_ACTIVITY_WITH_METADATA if shared_engine else _SELECT_SESSION_ACTIVITY
+        )
+        updated: list[Any] = []
         with self._conv_session("get_session_activity") as session:
-            updated = session.execute(
-                select(
-                    SqlConversation.id, SqlConversation.updated_at, SqlConversation.archived
-                ).where(
-                    SqlConversation.workspace_id == current_workspace_id(),
-                    SqlConversation.id.in_(unique_ids),
+            for batch in batched(
+                unique_ids, _session_activity_batch_size(self._conv_engine.dialect.name)
+            ):
+                updated.extend(
+                    session.execute(
+                        statement,
+                        {"workspace_id": workspace_id, "conversation_ids": list(batch)},
+                    ).all()
                 )
-            ).all()
-            current_runs = dict(
-                session.execute(
-                    select(SqlConversationLabel.conversation_id, SqlConversationLabel.value).where(
-                        SqlConversationLabel.workspace_id == current_workspace_id(),
-                        SqlConversationLabel.conversation_id.in_(unique_ids),
-                        SqlConversationLabel.key == SCHEDULED_TASK_RUN_LABEL_KEY,
-                    )
-                )
-                .tuples()
-                .all()
-            )
         if not updated:
             return {}
-        with self._session("get_session_activity") as session:
-            meta_rows = session.execute(
-                select(
-                    SqlConversationMetadata.id,
-                    SqlConversationMetadata.live_status,
-                    SqlConversationMetadata.session_usage,
-                    SqlConversationMetadata.pending_elicitation_count,
-                    SqlConversationMetadata.runner_id,
-                ).where(
-                    SqlConversationMetadata.workspace_id == current_workspace_id(),
-                    SqlConversationMetadata.id.in_([row.id for row in updated]),
-                )
-            ).all()
+        meta_rows: list[Any] = updated
+        if not shared_engine:
+            meta_rows = []
+            with self._session("get_session_activity") as session:
+                for batch in batched(
+                    updated, _session_activity_batch_size(self._engine.dialect.name)
+                ):
+                    meta_rows.extend(
+                        session.execute(
+                            _SELECT_SESSION_ACTIVITY_METADATA,
+                            {
+                                "workspace_id": workspace_id,
+                                "conversation_ids": [row.id for row in batch],
+                            },
+                        ).all()
+                    )
         statuses = {row.id: row.live_status for row in meta_rows}
         pending_counts = {row.id: row.pending_elicitation_count for row in meta_rows}
         runner_ids = {row.id: row.runner_id for row in meta_rows}
@@ -2177,7 +2233,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 pending_elicitation_count=pending_counts.get(row.id),
                 runner_id=runner_ids.get(row.id),
                 archived=bool(row.archived),
-                current_run_id=current_runs.get(row.id),
+                current_run_id=row.current_run_id,
             )
         return activity
 
