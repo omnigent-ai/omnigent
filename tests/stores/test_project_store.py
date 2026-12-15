@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 import uuid
+from collections import Counter
 from typing import Any
 
 import pytest
@@ -16,10 +17,12 @@ from sqlalchemy.exc import IntegrityError
 
 import omnigent.factory.ticket_store as ticket_store_module
 import omnigent.stores.project_store.sqlalchemy_store as project_store_module
+from omnigent.db import compression
 from omnigent.db.db_models import (
     SqlProject,
     SqlProjectShare,
     SqlProjectTicketCounter,
+    workspace_scope,
 )
 from omnigent.db.query_context import current_query_name
 from omnigent.db.utils import create_small_pool_engine, run_write_transaction
@@ -620,6 +623,76 @@ def test_list_scoped_to_owner(store: SqlAlchemyProjectStore) -> None:
 def test_list_empty(store: SqlAlchemyProjectStore) -> None:
     """``list`` returns an empty list when the owner has no projects."""
     assert store.list(user_id="alice@example.com") == []
+
+
+@pytest.mark.parametrize("user_id", [None, "owner@example.test"])
+def test_list_page_only_decodes_configs_for_page_rows(
+    store: SqlAlchemyProjectStore, monkeypatch: pytest.MonkeyPatch, user_id: str | None
+) -> None:
+    monkeypatch.setattr(project_store_module, "now_epoch", lambda: 1000)
+    projects = [
+        store.create(f"{index:032x}", f"Project {index}", user_id, {"payload": str(index) * 32768})
+        for index in range(1, 5)
+    ]
+    foreign = store.create("e" * 32, "Other owner's project", "other@example.test")
+    with workspace_scope(101):
+        store.create(projects[1].id, "Same cursor in another workspace", user_id)
+        elsewhere = store.create("f" * 32, "Other workspace's project", user_id)
+
+    operation = "first"
+    decoded: Counter[str] = Counter()
+    selections: dict[str, list[set[str]]] = {}
+    decode = compression.decode
+
+    def count_decode(value: bytes | str | memoryview | None, **kwargs: Any) -> str | None:
+        decoded[operation] += 1
+        return decode(value, **kwargs)
+
+    def capture_columns(_conn, _cursor, _statement, _parameters, context, _many):
+        columns = getattr(context.compiled, "statement", None)
+        columns = getattr(columns, "selected_columns", ())
+        names = {
+            column.name
+            for column in SqlProject.__table__.columns
+            if any(selected.shares_lineage(column) for selected in columns)
+        }
+        if names:
+            selections.setdefault(operation, []).append(names)
+
+    monkeypatch.setattr(compression, "decode", count_decode)
+    sa.event.listen(store._engine, "before_cursor_execute", capture_columns)
+    try:
+        first, more = store.list_page(user_id=user_id, limit=2)
+        assert first == projects[:2] and more
+        operation = "cursor"
+        second, more = store.list_page(user_id=user_id, limit=2, after_id=first[-1].id)
+        assert second == projects[2:] and not more
+        operation = "end"
+        assert store.list_page(user_id=user_id, limit=2, after_id=second[-1].id) == ([], False)
+        for operation, cursor in (
+            ("foreign", foreign.id),
+            ("missing", _uid("missing-project-cursor")),
+            ("workspace", elsewhere.id),
+        ):
+            with pytest.raises(ValueError, match="after must be the id of one of your projects"):
+                store.list_page(user_id=user_id, limit=2, after_id=cursor)
+    finally:
+        sa.event.remove(store._engine, "before_cursor_execute", capture_columns)
+
+    operations = ["first", "cursor", "end", "foreign", "missing", "workspace"]
+    decode_counts = [decoded[name] for name in operations]
+    select_counts = [len(selections[name]) for name in operations]
+    print(
+        f"PROJECT_CURSOR_READ user_id={user_id!r} operations={operations} "
+        f"config_decodes={decode_counts} project_selects={select_counts}"
+    )
+    assert decode_counts == [3, 2, 0, 0, 0, 0]
+    assert select_counts == [1, 2, 2, 1, 1, 1]
+    cursor_columns = {"id", "user_id", "created_at"}
+    for name in operations[1:]:
+        assert selections[name][0] == cursor_columns
+    for name in operations[:3]:
+        assert "config" in selections[name][-1]
 
 
 # ── single-user (None owner) vs multi-user isolation ────────────────────────
