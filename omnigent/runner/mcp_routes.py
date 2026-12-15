@@ -35,7 +35,10 @@ from omnigent.runner.app_support import (
     _SpecEntry,
 )
 from omnigent.runner.mcp_execution_registry import (
+    RUNNER_MCP_EXECUTION_NOT_ATTACHED_CODE,
+    RUNNER_MCP_EXECUTION_NOT_ATTACHED_MESSAGE,
     McpExecutionConflict,
+    McpExecutionNotStarted,
     McpExecutionRegistry,
     McpExecutionResult,
 )
@@ -125,7 +128,7 @@ def register_mcp_routes(
         params: _JsonObject = body.get("params") or {}
 
         raw_operation = body.get("_omnigent_operation")
-        if method == "tools/call" and raw_operation is not None:
+        if method in {"tools/call", "tools/reattach"} and raw_operation is not None:
             operation = raw_operation if isinstance(raw_operation, dict) else {}
             operation_id = operation.get("id")
             operation_step = operation.get("step")
@@ -162,19 +165,45 @@ def register_mcp_routes(
                 )
 
             try:
-                retained = await mcp_execution_registry.execute(
-                    session_id=session_id,
-                    operation_id=operation_id,
-                    step=operation_step,
-                    params=cast("_JsonObject", {"method": method, "params": params}),
-                    run=_run_retained_mcp_execution,
-                )
-            except McpExecutionConflict as exc:
+                if method == "tools/reattach":
+                    retained = await mcp_execution_registry.attach(
+                        session_id=session_id,
+                        operation_id=operation_id,
+                        step=operation_step,
+                        params=cast("_JsonObject", {"method": "tools/call", "params": params}),
+                    )
+                else:
+                    retained = await mcp_execution_registry.execute(
+                        session_id=session_id,
+                        operation_id=operation_id,
+                        step=operation_step,
+                        params=cast("_JsonObject", {"method": method, "params": params}),
+                        run=_run_retained_mcp_execution,
+                    )
+            except (McpExecutionConflict, McpExecutionNotStarted) as exc:
                 return JSONResponse(
                     status_code=200,
-                    content={"error": {"code": -32000, "message": str(exc)}},
+                    content={
+                        "error": {
+                            "code": RUNNER_MCP_EXECUTION_NOT_ATTACHED_CODE
+                            if method == "tools/reattach"
+                            else -32000,
+                            "message": str(exc),
+                        }
+                    },
                 )
             return JSONResponse(status_code=retained.status_code, content=retained.content)
+
+        if method == "tools/reattach":
+            return JSONResponse(
+                status_code=200,
+                content={
+                    "error": {
+                        "code": RUNNER_MCP_EXECUTION_NOT_ATTACHED_CODE,
+                        "message": RUNNER_MCP_EXECUTION_NOT_ATTACHED_MESSAGE,
+                    }
+                },
+            )
 
         if method == "tools/list":
             if mcp_manager is None:

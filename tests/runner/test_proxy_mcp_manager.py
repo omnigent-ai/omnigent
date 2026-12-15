@@ -23,9 +23,7 @@ from typing import Any
 import httpx
 import pytest
 
-from omnigent.runner import mcp_execution_registry as mcp_execution_registry_mod
 from omnigent.runner import pending_approvals, proxy_mcp_manager
-from omnigent.runner.journal_tools import invalidate_server_features
 from omnigent.runner.mcp_execution_registry import (
     MCP_OPERATION_ID_PARAM,
     RUNNER_MCP_EXECUTION_DETACHED_CODE,
@@ -194,6 +192,7 @@ async def test_call_tool_rate_limited_reattach_does_not_say_not_run(
     """A limit that outlasts a reattach can't vouch for the first send, which may have run."""
     _virtual_clock(monkeypatch)
     sends = 0
+    registry = McpExecutionRegistry()
 
     class _LoseThenRateLimit(httpx.AsyncBaseTransport):
         async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
@@ -201,6 +200,16 @@ async def test_call_tool_rate_limited_reattach_does_not_say_not_run(
             sends += 1
             if sends > 1:
                 return _rate_limited()
+            body = json.loads(request.content)
+            await registry.execute(
+                session_id="conv_test",
+                operation_id=body["params"][MCP_OPERATION_ID_PARAM],
+                step="initial",
+                params=body["params"],
+                run=lambda: asyncio.sleep(
+                    0, result=McpExecutionResult(200, {"result": {"output": "done"}})
+                ),
+            )
             # The first send reaches the server, then its server goes away.
             pending_approvals.notify_server_reconnect()
             if lost_by == "transport_error":
@@ -220,7 +229,7 @@ async def test_call_tool_rate_limited_reattach_does_not_say_not_run(
             transport=_LoseThenRateLimit(), base_url="http://ap-server"
         ) as client:
             manager = ProxyMcpManager(
-                session_id="conv_test", ap_client=client, execution_registry=McpExecutionRegistry()
+                session_id="conv_test", ap_client=client, execution_registry=registry
             )
             with pytest.raises(RuntimeError) as raised:
                 await manager.call_tool(None, "sys_os_write", {"content": "x"})
@@ -673,132 +682,6 @@ async def test_call_tool_recreates_approval_after_server_reconnect() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("lost_by", ["detached_response", "transport_error", 502])
-@pytest.mark.parametrize("phase", ["before_dispatch", "during_execution", "after_completion"])
-async def test_call_tool_reattaches_expired_execution_after_server_disconnect(
-    monkeypatch: pytest.MonkeyPatch,
-    lost_by: str | int,
-    phase: str,
-) -> None:
-    """A reserved operation starts once or reuses work across a lost proxy response."""
-    clock, _ = _virtual_clock(monkeypatch)
-    monkeypatch.setattr(mcp_execution_registry_mod, "_COMPLETED_TTL_S", 1.0)
-    monkeypatch.setattr(mcp_execution_registry_mod, "monotonic", lambda: clock["now"])
-    registry = McpExecutionRegistry()
-    work_started = asyncio.Event()
-    release_work = asyncio.Event()
-    reattached = asyncio.Event()
-    executions: list[asyncio.Task[McpExecutionResult]] = []
-
-    class _DetachThenSucceedTransport(httpx.AsyncBaseTransport):
-        def __init__(self) -> None:
-            self.calls: list[_Call] = []
-            self.external_invocations = 0
-
-        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-            if request.method == "GET":
-                assert request.url.path == "/v1/info"
-                return _json_resp({"features": {"mcp_operation_reattach": True}})
-            body = json.loads(request.content)
-            self.calls.append(_Call(url=str(request.url), body=body))
-            operation_id = body["params"][MCP_OPERATION_ID_PARAM]
-            assert registry._operation_leases[("conv_test", operation_id)] == 1
-            first_send = len(self.calls) == 1
-
-            async def _retained_work() -> McpExecutionResult:
-                self.external_invocations += 1
-                work_started.set()
-                if phase == "during_execution":
-                    await release_work.wait()
-                return McpExecutionResult(
-                    status_code=200,
-                    content={"result": {"content": [{"type": "text", "text": "retained"}]}},
-                )
-
-            if not first_send:
-                reattached.set()
-            executed = None
-            if not first_send or phase != "before_dispatch":
-                execution = asyncio.create_task(
-                    registry.execute(
-                        session_id="conv_test",
-                        operation_id=operation_id,
-                        step="initial",
-                        params={"name": "github__deploy", "arguments": {}},
-                        run=_retained_work,
-                    )
-                )
-                executions.append(execution)
-                if first_send and phase == "during_execution":
-                    await work_started.wait()
-                    execution.cancel()
-                    with pytest.raises(asyncio.CancelledError):
-                        await execution
-                else:
-                    executed = await execution
-            if first_send:
-                if lost_by == "transport_error":
-                    raise httpx.ReadError("response lost", request=request)
-                if lost_by == 502:
-                    return httpx.Response(502)
-                return _json_resp(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": body["id"],
-                        "error": {
-                            "code": RUNNER_MCP_EXECUTION_DETACHED_CODE,
-                            "message": "Runner MCP execution detached.",
-                        },
-                    }
-                )
-            assert executed is not None
-            return _json_resp({"jsonrpc": "2.0", "id": body["id"], **executed.content})
-
-    transport = _DetachThenSucceedTransport()
-    pending_approvals.reset_for_tests()
-    async with httpx.AsyncClient(transport=transport, base_url="http://ap-server") as client:
-        manager = ProxyMcpManager(
-            session_id="conv_test",
-            ap_client=client,
-            execution_registry=registry,
-        )
-        task = asyncio.create_task(manager.call_tool(None, "github__deploy", {}))
-        try:
-            for _ in range(1000):
-                if task.done():
-                    await task
-                if pending_approvals._server_reconnect_waiters:
-                    break
-                await asyncio.sleep(0.001)
-            assert pending_approvals._server_reconnect_waiters
-            assert transport.external_invocations == (0 if phase == "before_dispatch" else 1)
-            operation_id = transport.calls[0].body["params"][MCP_OPERATION_ID_PARAM]
-            assert registry._operation_leases[("conv_test", operation_id)] == 1
-            clock["now"] = 2.0
-            pending_approvals.notify_server_reconnect()
-            await asyncio.wait_for(reattached.wait(), 1)
-            if phase == "during_execution":
-                assert not task.done()
-                assert transport.external_invocations == 1
-            release_work.set()
-            assert await asyncio.wait_for(task, 1) == "retained"
-            assert ("conv_test", operation_id) not in registry._operation_leases
-        finally:
-            release_work.set()
-            if not task.done():
-                task.cancel()
-            await asyncio.gather(task, *executions, return_exceptions=True)
-            await registry.cancel_session("conv_test")
-            pending_approvals.reset_for_tests()
-
-    assert transport.external_invocations == 1
-    assert [call.body["id"] for call in transport.calls] == [1, 2]
-    first_params, retry_params = [call.body["params"] for call in transport.calls]
-    assert retry_params == first_params
-    assert first_params[MCP_OPERATION_ID_PARAM].startswith("mcpop_")
-
-
-@pytest.mark.asyncio
 async def test_call_tool_is_error_returns_json_error_string() -> None:
     """``isError=True`` in result must be returned as a JSON error string, not raised.
 
@@ -924,80 +807,6 @@ async def test_call_tool_network_error_raises() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("capability", "downgrade"), [(False, False), (True, False), (True, True)]
-)
-async def test_gateway_reattach_requires_server_operation_capability(
-    monkeypatch: pytest.MonkeyPatch,
-    capability: bool,
-    downgrade: bool,
-) -> None:
-    registry = McpExecutionRegistry()
-    calls: list[dict[str, Any]] = []
-    reconnects: list[int] = []
-    executions = 0
-
-    async def reconnect(after_generation: int, *, timeout_seconds: float) -> int:
-        reconnects.append(after_generation)
-        if downgrade:
-            invalidate_server_features(client)
-        pending_approvals.notify_server_reconnect()
-        return pending_approvals.current_server_generation()
-
-    async def work() -> McpExecutionResult:
-        nonlocal executions
-        executions += 1
-        return McpExecutionResult(
-            status_code=200,
-            content={"result": {"content": [{"type": "text", "text": "original result"}]}},
-        )
-
-    async def respond(request: httpx.Request) -> httpx.Response:
-        if request.method == "GET":
-            assert request.url.path == "/v1/info"
-            supported = capability and not (downgrade and reconnects)
-            return _json_resp({"features": {"mcp_operation_reattach": True} if supported else {}})
-        body = json.loads(request.content)
-        calls.append(body)
-        if capability:
-            result = await registry.execute(
-                session_id="conv_test",
-                operation_id=body["params"][MCP_OPERATION_ID_PARAM],
-                step="initial",
-                params={"name": "github__deploy", "arguments": {}},
-                run=work,
-            )
-        else:
-            # An older server omits operation metadata and cannot deduplicate.
-            result = await work()
-        if len(calls) == 1:
-            return httpx.Response(502)
-        return httpx.Response(result.status_code, json=result.content)
-
-    monkeypatch.setattr(pending_approvals, "wait_for_server_reconnect", reconnect)
-    pending_approvals.reset_for_tests()
-    try:
-        async with httpx.AsyncClient(
-            transport=httpx.MockTransport(respond),
-            base_url="http://ap-server",
-        ) as client:
-            manager = ProxyMcpManager("conv_test", client, execution_registry=registry)
-            if capability and not downgrade:
-                assert await manager.call_tool(None, "github__deploy", {}) == "original result"
-            else:
-                with pytest.raises(RuntimeError, match="502") as failure:
-                    await manager.call_tool(None, "github__deploy", {})
-                assert isinstance(failure.value.__cause__, httpx.HTTPStatusError)
-        assert len(calls) == (2 if capability and not downgrade else 1)
-        assert len(reconnects) == (1 if capability else 0)
-        assert executions == 1
-        assert all(call["params"] == calls[0]["params"] for call in calls)
-    finally:
-        await registry.cancel_session("conv_test")
-        pending_approvals.reset_for_tests()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
     ("status", "rpc_body", "retained"),
     [
         (status, rpc_body, retained)
@@ -1093,13 +902,30 @@ async def test_call_tool_server_reattach_failure_keeps_operation_evidence(
     response.headers["x-request-id"] = request_id
     transport = _StubTransport([response])
     registry = McpExecutionRegistry() if retained else None
+    original_handle = transport.handle_async_request
+
+    async def handle(request):
+        if registry is not None:
+            body = json.loads(request.content)
+            await registry.execute(
+                session_id="conv_test",
+                operation_id=body["params"][MCP_OPERATION_ID_PARAM],
+                step="initial",
+                params=body["params"],
+                run=lambda: asyncio.sleep(
+                    0, result=McpExecutionResult(200, {"result": {"output": "done"}})
+                ),
+            )
+        return await original_handle(request)
+
+    monkeypatch.setattr(transport, "handle_async_request", handle)
     pending_approvals.reset_for_tests()
     try:
         async with httpx.AsyncClient(transport=transport, base_url="http://ap-server") as client:
             manager = ProxyMcpManager(
                 session_id="conv_test", ap_client=client, execution_registry=registry
             )
-            expected = "no replacement" if retained else "without a reserved"
+            expected = "no replacement" if retained else "without a started"
             with caplog.at_level(logging.WARNING), pytest.raises(RuntimeError, match=expected):
                 await manager.call_tool(None, "sys_os_write", {"content": "private-file-content"})
     finally:
@@ -1121,7 +947,7 @@ async def test_call_tool_server_reattach_failure_keeps_operation_evidence(
     assert attrs["phase_elapsed_ms"] >= 0
     assert "private-" not in record.getMessage() + json.dumps(attrs)
     if registry is not None:
-        assert not registry.has_operation("conv_test", attrs["operation_id"])
+        assert ("conv_test", attrs["operation_id"]) not in registry._operation_leases
 
 
 @pytest.mark.asyncio
@@ -1176,19 +1002,17 @@ async def test_call_tool_reattach_shares_120_second_budget(
         )
 
     async def respond(request: httpx.Request) -> httpx.Response:
-        if request.method == "GET":
-            assert request.url.path == "/v1/info"
-            return _json_resp({"features": {"mcp_operation_reattach": True}})
         body = json.loads(request.content)
         calls.append(body)
+        assert request.url.path.endswith("/mcp" if len(calls) == 1 else "/mcp/reattach")
+        executed = await registry.execute(
+            session_id="conv_test",
+            operation_id=body["params"][MCP_OPERATION_ID_PARAM],
+            step="initial",
+            params={"name": "github__deploy", "arguments": {}},
+            run=work,
+        )
         if already_reconnected:
-            executed = await registry.execute(
-                session_id="conv_test",
-                operation_id=body["params"][MCP_OPERATION_ID_PARAM],
-                step="initial",
-                params={"name": "github__deploy", "arguments": {}},
-                run=work,
-            )
             if clock["now"] >= 120.0:
                 post_deadline_calls.append(body)
                 assert len(post_deadline_calls) <= 2, "Reattachment exceeded the POST bound"

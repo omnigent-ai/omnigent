@@ -967,3 +967,25 @@ async def test_elicitation_forward_failure_is_502_with_a_generic_detail() -> Non
     assert status == 502
     assert body["error"] == "elicitation_failed"
     assert "harness.sock" not in body["detail"]
+
+
+@pytest.mark.parametrize("started", [False, True])
+async def test_reattach_method_never_starts_a_tool(started: bool) -> None:
+    manager = _FakeMcpManager()
+    harness = Harness(mcp_manager=manager)
+    harness.spec_cache[SESSION] = _spec()
+    body = _call("jira__search", arguments={})
+    body["_omnigent_operation"] = {"id": "mcpop_attach", "step": "initial"}
+    if started:
+        assert (await harness.execute(body))[0] == 200
+    else:
+        harness.registry.retain_operation(SESSION, "mcpop_attach")
+    body["method"] = "tools/reattach"
+    status, result = await harness.execute(body)
+    assert status == 200
+    if started:
+        assert result == {"result": {"output": "tool-output"}}
+    else:
+        assert result["error"]["code"] == -32097
+        assert "not attached" in result["error"]["message"].lower()
+    assert len(manager.calls) == (1 if started else 0)

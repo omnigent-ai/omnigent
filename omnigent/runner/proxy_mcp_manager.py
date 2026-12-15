@@ -35,7 +35,6 @@ import httpx
 from omnigent.debug_logging import debug_event
 from omnigent.mcp_selection import mcp_service_path
 from omnigent.runner import pending_approvals
-from omnigent.runner.journal_tools import server_feature_enabled
 from omnigent.runner.mcp_execution_registry import (
     MCP_OPERATION_ID_PARAM,
     RUNNER_MCP_EXECUTION_DETACHED_CODE,
@@ -488,7 +487,9 @@ class ProxyMcpManager:
             remaining = max(0.0, reconnect_deadline - started)
             trigger = type(cause).__name__ if cause is not None else "detached_response"
             registry = self._execution_registry
-            if registry is None or not registry.has_operation(self._session_id, operation_id):
+            if registry is None or not registry.has_started_execution(
+                self._session_id, operation_id
+            ):
                 _record_failure(
                     cause,
                     phase="server_reattach",
@@ -499,8 +500,8 @@ class ProxyMcpManager:
                 )
                 raise RuntimeError(
                     f"MCP proxy call for tool {tool_name!r} in session "
-                    f"{self._session_id!r} lost its server without a reserved "
-                    "runner operation"
+                    f"{self._session_id!r}: completion is unknown; without a started "
+                    "runner execution, the call was not retried"
                 ) from cause
             try:
                 if remaining <= 0:
@@ -528,7 +529,8 @@ class ProxyMcpManager:
                 raise RuntimeError(
                     f"MCP proxy call for tool {tool_name!r} in session "
                     f"{self._session_id!r} lost its server and no replacement "
-                    f"connected within {_SERVER_RECONNECT_WAIT_S:.0f}s{status_context}"
+                    f"connected within {_SERVER_RECONNECT_WAIT_S:.0f}s{status_context}; "
+                    "completion is unknown"
                 ) from reconnect_exc
 
             reattaching = True
@@ -553,7 +555,7 @@ class ProxyMcpManager:
                     # it out can't run the tool twice.
                     resp = await wait_out_rate_limits(
                         lambda client=request_client, body=payload: client.post(
-                            url,
+                            f"{self._mcp_url}/reattach" if reattaching else url,
                             json=body,
                             headers={"X-Omnigent-Session-Id": self._session_id} if managed else {},
                             # Short connect timeout still fails fast on an unreachable
@@ -580,14 +582,7 @@ class ProxyMcpManager:
                     and isinstance(exc, httpx.HTTPStatusError)
                     and _is_gateway_transport_loss(exc.response)
                 )
-                transport_loss = isinstance(exc, httpx.TransportError) or (
-                    gateway_loss
-                    and await server_feature_enabled(
-                        self._omnigent_client,
-                        "mcp_operation_reattach",
-                        keep_last_on_failure=False,
-                    )
-                )
+                transport_loss = isinstance(exc, httpx.TransportError) or gateway_loss
                 if transport_loss:
                     if managed:
                         _record_failure(
@@ -601,16 +596,9 @@ class ProxyMcpManager:
                             "Call was not retried."
                         ) from exc
                     await _wait_to_reattach(request_generation, exc, response=resp)
-                    # Recheck after reconnect: the replacement server may be older.
-                    if not gateway_loss or await server_feature_enabled(
-                        self._omnigent_client,
-                        "mcp_operation_reattach",
-                        keep_last_on_failure=False,
-                    ):
-                        # The leased operation reuses its task or retained result.
-                        request_id += 1
-                        payload = cast("_JsonObject", {**payload, "id": request_id})
-                        continue
+                    request_id += 1
+                    payload = cast("_JsonObject", {**payload, "id": request_id})
+                    continue
                 _record_failure(
                     exc,
                     phase=failure_phase,
@@ -628,6 +616,7 @@ class ProxyMcpManager:
                 raise RuntimeError(
                     f"MCP proxy call failed for tool {tool_name!r} in session "
                     f"{self._session_id!r}: {exc}"
+                    + ("; completion is unknown" if reattaching else "")
                 ) from exc
 
             if "error" in data:
@@ -643,6 +632,11 @@ class ProxyMcpManager:
                     request_id += 1
                     payload = cast("_JsonObject", {**payload, "id": request_id})
                     continue
+                if reattaching:
+                    raise RuntimeError(
+                        f"MCP reattach refused for tool {tool_name!r}: {msg}; "
+                        "completion is unknown"
+                    )
                 # -32000 is the MCP convention for server-defined errors (tool
                 # denials, tool errors).  Return as a JSON error string so the
                 # harness feeds the refusal back to the LLM rather than raising.

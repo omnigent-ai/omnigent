@@ -480,7 +480,6 @@ async def test_info_includes_server_version(
     # editable or "source"-placeholder install.
     assert body["server_version"] == VERSION
     assert body["comment_anchor_metadata"] is True
-    assert body["features"]["mcp_operation_reattach"] is True
 
 
 def _branding_png(color: tuple[int, int, int, int]) -> bytes:

@@ -153,3 +153,69 @@ async def test_reattach_rejects_changed_execution_parameters() -> None:
         )
 
     assert invocations == 1
+
+
+@pytest.mark.asyncio
+async def test_reserved_operation_cannot_attach_or_start_work() -> None:
+    registry = McpExecutionRegistry()
+    registry.retain_operation("session", "operation")
+    assert registry.has_operation("session", "operation")
+    assert not registry.has_started_execution("session", "operation")
+    with pytest.raises(RuntimeError, match="not attached"):
+        await registry.attach(
+            session_id="session", operation_id="operation", step="initial", params={}
+        )
+    assert not registry.has_started_execution("session", "operation")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("completed", [False, True])
+async def test_attach_reuses_started_execution(completed: bool) -> None:
+    registry = McpExecutionRegistry()
+    started, release = asyncio.Event(), asyncio.Event()
+    invocations = 0
+
+    async def work():
+        nonlocal invocations
+        invocations += 1
+        started.set()
+        await release.wait()
+        return McpExecutionResult(200, {"result": {"output": "original"}})
+
+    if completed:
+        release.set()
+    first = asyncio.create_task(
+        registry.execute(
+            session_id="session",
+            operation_id="operation",
+            step="initial",
+            params={"name": "tool"},
+            run=work,
+        )
+    )
+    try:
+        await started.wait()
+        if completed:
+            await first
+        assert registry.has_started_execution("session", "operation")
+        attached = asyncio.create_task(
+            registry.attach(
+                session_id="session",
+                operation_id="operation",
+                step="initial",
+                params={"name": "tool"},
+            )
+        )
+        release.set()
+        assert await attached == await first
+        assert invocations == 1
+        with pytest.raises(McpExecutionConflict):
+            await registry.attach(
+                session_id="session",
+                operation_id="operation",
+                step="initial",
+                params={"name": "different"},
+            )
+    finally:
+        release.set()
+        await first

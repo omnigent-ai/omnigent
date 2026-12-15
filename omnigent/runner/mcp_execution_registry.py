@@ -29,8 +29,14 @@ _executing_operation: ContextVar[tuple[str, str] | None] = ContextVar(
 # Private runner/server protocol fields. The detached error is only actionable
 # when the caller can prove it still owns the matching operation locally.
 MCP_OPERATION_ID_PARAM = "_omnigent_operation_id"
+RUNNER_MCP_EXECUTION_NOT_ATTACHED_CODE = -32097
+RUNNER_MCP_EXECUTION_NOT_ATTACHED_MESSAGE = "MCP execution not attached; not run"
 RUNNER_MCP_EXECUTION_DETACHED_CODE = -32098
 RUNNER_MCP_EXECUTION_DETACHED_MESSAGE = "Runner MCP execution detached."
+
+
+class McpExecutionNotStarted(RuntimeError):
+    """An attach-only request cannot find an execution to join."""
 
 
 class McpExecutionConflict(RuntimeError):
@@ -104,6 +110,28 @@ class McpExecutionRegistry:
             stored_session == session_id and stored_operation == operation_id
             for stored_session, stored_operation, _step in self._entries
         )
+
+    def has_started_execution(self, session_id: str, operation_id: str) -> bool:
+        """Require a server-forwarded execution, rather than a proxy reservation."""
+        self._prune()
+        return any(key[:2] == (session_id, operation_id) for key in self._entries)
+
+    async def attach(
+        self,
+        *,
+        session_id: str,
+        operation_id: str,
+        step: str,
+        params: JsonObject,
+    ) -> McpExecutionResult:
+        """Join a matching task or retained result without ever starting work."""
+        self._prune()
+        entry = self._entries.get((session_id, operation_id, step))
+        if entry is None:
+            raise McpExecutionNotStarted(RUNNER_MCP_EXECUTION_NOT_ATTACHED_MESSAGE)
+        if entry.fingerprint != _fingerprint(params):
+            raise McpExecutionConflict("MCP execution not attached; not run: parameters changed")
+        return await asyncio.shield(entry.task)
 
     def current_operation_can_execute(self, session_id: str) -> bool:
         """Recheck a retained call's admission guard at its mutation boundary."""

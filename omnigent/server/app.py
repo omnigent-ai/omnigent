@@ -5028,8 +5028,6 @@ def create_app(
         # Resolve the gate per request with the same resolver used by route enforcement.
         current_harness_install_enabled = harness_install_enabled(app.state.harness_install)
         frontend_features = app.state.feature_flags.frontend_dict()
-        # Build capability: session MCP forwards operation ids to the runner.
-        frontend_features["mcp_operation_reattach"] = True
         frontend_features[Feature.HARNESS_INSTALL.value] = current_harness_install_enabled
         # The flag alone doesn't mount the space routes; the web reads this to show spaces.
         frontend_features[Feature.SPACES.value] = app.state.spaces_available()

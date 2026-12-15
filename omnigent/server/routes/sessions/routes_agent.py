@@ -39,6 +39,11 @@ from omnigent.memory_availability import MEMORY_HEADER, MEMORY_SEARCH_HEADER
 from omnigent.native.native_coding_agents import native_coding_agent_for_agent_name
 from omnigent.policies.registry import LOCAL_SINGLE_USER_HEADER, POLICY_MODULES_HEADER
 from omnigent.runner.identity import OMNIGENT_INTERNAL_WS_ORIGIN, RUNNER_TUNNEL_TOKEN_HEADER
+from omnigent.runner.mcp_execution_registry import (
+    MCP_OPERATION_ID_PARAM,
+    RUNNER_MCP_EXECUTION_NOT_ATTACHED_CODE,
+    RUNNER_MCP_EXECUTION_NOT_ATTACHED_MESSAGE,
+)
 from omnigent.runner.routing import RunnerRouter
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.runtime.policies.approval import _ELICITATION_MODE
@@ -636,6 +641,23 @@ def register_agent_routes(
         session_id: str,
         request: Request,
     ) -> Response:
+        return await _mcp_proxy_request(session_id, request, reattach_only=False)
+
+    @router.post(
+        "/sessions/{session_id}/mcp/reattach",
+        include_in_schema=False,
+        response_model=None,
+        dependencies=[Depends(require_json_content_type)],
+    )
+    async def mcp_reattach(session_id: str, request: Request) -> Response:
+        return await _mcp_proxy_request(session_id, request, reattach_only=True)
+
+    async def _mcp_proxy_request(
+        session_id: str,
+        request: Request,
+        *,
+        reattach_only: bool,
+    ) -> Response:
         """
         MCP Streamable HTTP proxy endpoint.
 
@@ -687,6 +709,17 @@ def register_agent_routes(
         rpc_id: int | str | None = body.get("id")
         method: str = body.get("method") or ""
         params: dict[str, Any] = body.get("params") or {}
+
+        if reattach_only and (
+            method != "tools/call"
+            or not isinstance(params, dict)
+            or not params.get(MCP_OPERATION_ID_PARAM)
+        ):
+            return _mcp_error_response(
+                rpc_id,
+                RUNNER_MCP_EXECUTION_NOT_ATTACHED_CODE,
+                RUNNER_MCP_EXECUTION_NOT_ATTACHED_MESSAGE,
+            )
 
         _logger.debug(
             "MCP proxy: session=%r method=%r rpc_id=%r",
@@ -773,6 +806,7 @@ def register_agent_routes(
                 actor=actor,
                 credential_user=user_id,
                 request=request,
+                reattach_only=reattach_only,
             )
 
         return _mcp_error_response(rpc_id, -32601, f"Method not found: {method!r}")

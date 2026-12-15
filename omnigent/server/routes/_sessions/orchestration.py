@@ -120,6 +120,8 @@ from omnigent.runner.mcp_execution_registry import (
     MCP_OPERATION_ID_PARAM,
     RUNNER_MCP_EXECUTION_DETACHED_CODE,
     RUNNER_MCP_EXECUTION_DETACHED_MESSAGE,
+    RUNNER_MCP_EXECUTION_NOT_ATTACHED_CODE,
+    RUNNER_MCP_EXECUTION_NOT_ATTACHED_MESSAGE,
 )
 from omnigent.runner.routing import RunnerRouter, routing_host_id
 from omnigent.runner.session_init_protocol import build_runner_session_init_payload
@@ -16132,6 +16134,7 @@ async def _handle_mcp_tools_call(
     request: Request | None = None,
     execute_tool: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
     credential_user: str | None = None,
+    reattach_only: bool = False,
 ) -> Response:
     """
     Handle a ``tools/call`` JSON-RPC request for the MCP proxy endpoint.
@@ -16190,6 +16193,16 @@ async def _handle_mcp_tools_call(
     operation_id = cast("str | None", operation_id_value)
     is_retry = request_state_str is not None
 
+    def not_attached() -> Response:
+        return _mcp_error_response(
+            rpc_id,
+            RUNNER_MCP_EXECUTION_NOT_ATTACHED_CODE,
+            RUNNER_MCP_EXECUTION_NOT_ATTACHED_MESSAGE,
+        )
+
+    if reattach_only and operation_id is None:
+        return not_attached()
+
     def _runner_execute_body(
         execute_params: dict[str, Any],
         *,
@@ -16203,7 +16216,10 @@ async def _handle_mcp_tools_call(
                 execute_params.get("name", ""), execute_params.get("arguments") or {}
             ),
         }
-        body: dict[str, Any] = {"method": "tools/call", "params": execute_params}
+        body: dict[str, Any] = {
+            "method": "tools/reattach" if reattach_only else "tools/call",
+            "params": execute_params,
+        }
         if operation_id is not None:
             body["_omnigent_operation"] = {"id": operation_id, "step": step}
         return body
@@ -16234,7 +16250,25 @@ async def _handle_mcp_tools_call(
     if spec is None:
         return _mcp_error_response(rpc_id, -32000, f"Agent not found: {conv.agent_id!r}")
 
-    if is_retry:
+    if reattach_only:
+        # Re-evaluate access to the result without creating a new approval or dispatch.
+        engine, call_result = await _evaluate_policy_with_fresh_engine(
+            session_id,
+            spec,
+            conversation_store,
+            conv,
+            EvaluationContext(
+                phase=Phase.TOOL_CALL,
+                content={"name": namespaced_name, "arguments": arguments},
+                tool_name=namespaced_name,
+                actor=actor,
+            ),
+        )
+        if call_result.action != PolicyAction.ALLOW:
+            return not_attached()
+        if call_result.data is not None:
+            arguments = cast("dict[str, object]", call_result.data)
+    elif is_retry:
         # ── Retry path: user has responded to the elicitation ────────
         # Verify the opaque requestState.
         try:
@@ -16386,6 +16420,11 @@ async def _handle_mcp_tools_call(
     # ── Server-side sys_advise_models intercept ──────────────────────────
     # After policy evaluation (DENY/ASK handled above); arguments may have
     # been transformed. The advisor runs server-side where routing_client lives.
+    if reattach_only and (
+        execute_tool is not None
+        or namespaced_name in ("sys_advise_models", "mcp__omnigent__sys_advise_models")
+    ):
+        return not_attached()
     if namespaced_name in ("sys_advise_models", "mcp__omnigent__sys_advise_models"):
         return await _handle_advise_models_mcp(
             rpc_id,
@@ -16411,6 +16450,8 @@ async def _handle_mcp_tools_call(
             ),
             None,
         )
+    if reattach_only and registry_config is not None:
+        return not_attached()
     if execute_tool is not None:
         exec_data = await execute_tool(arguments)
     elif registry_config is not None:
@@ -16505,6 +16546,8 @@ async def _handle_mcp_tools_call(
     # Surface each elicitation to the user via the existing SSE
     # infrastructure, gather responses, then retry on the runner.
     mcp_input_required = exec_data.get("result", {}).get("input_required")
+    if reattach_only and mcp_input_required is not None:
+        return not_attached()
     if mcp_input_required is not None:
         if request is None:
             return _mcp_error_response(
