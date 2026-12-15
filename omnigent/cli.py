@@ -754,7 +754,9 @@ _GLOBAL_CONFIG_KEYS: frozenset[str] = frozenset(
         _AUTO_OPEN_CONVERSATION_CONFIG_KEY,
     }
 )
-_USER_LEVEL_ONLY_CONFIG_KEYS: frozenset[str] = frozenset({"server", "session_title_instructions"})
+_USER_LEVEL_ONLY_CONFIG_KEYS: frozenset[str] = frozenset(
+    {"server", "default_agent", "session_title_instructions"}
+)
 _BOOLEAN_CONFIG_KEYS: frozenset[str] = frozenset({_AUTO_OPEN_CONVERSATION_CONFIG_KEY})
 _CONFIG_TRUE_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
 _CONFIG_FALSE_VALUES: frozenset[str] = frozenset({"0", "false", "no", "off"})
@@ -2232,7 +2234,7 @@ def cli() -> None:
 
     \b
     Exit codes, besides 0 for success and 1 for an error:
-      75  Rate limited for longer than the command waits; retry later.
+      75  Rate limited for longer than the command waits, or unavailable; retry later.
       77  An administrator has disabled execution for this account; don't retry.
     """
 
@@ -2555,11 +2557,12 @@ def main() -> None:
         click.echo("Aborted!", err=True)
         raise SystemExit(1) from exc
     except Exception as exc:
-        from omnigent.server_rejection import rejection_of
+        from omnigent.server_rejection import rejection_of, transport_failure_of
 
-        rejection = rejection_of(exc)
+        rejection = rejection_of(exc) or transport_failure_of(exc)
         if rejection is not None:
-            # The server rate-limited or banned this caller: report it, not a crash.
+            # The server rate-limited or banned this caller, or couldn't answer for a
+            # moment: report it, not a crash.
             log_cli_exception(exc, prefix="Server rejected the CLI request")
             click.echo(f"Error: {rejection.message}", err=True)
             raise SystemExit(rejection.exit_code) from exc
@@ -7551,6 +7554,13 @@ def import_session_command(
     from omnigent.chat import _remote_headers
     from omnigent.conversation_browser import conversation_url
     from omnigent.entities import NewConversationItem
+    from omnigent.server_rejection import (
+        ServerRejectionError,
+        send_waiting_out_rate_limits,
+        server_rejection,
+        transient_server_error,
+        transport_failure_of,
+    )
     from omnigent.session_import import (
         ImportSource,
         SessionImportNotFoundError,
@@ -7617,6 +7627,8 @@ def import_session_command(
     host_identity = (
         None if no_host else load_host_identity_if_present(_effective_global_config_path())
     )
+    # Set when the user interrupts a batch, so no import keeps waiting out a rate limit.
+    stop = threading.Event()
 
     def _import_one(target: tuple[ImportSource, str]) -> _SessionImportResult:
         # Each target carries its own harness so an "all" batch can span them.
@@ -7642,11 +7654,16 @@ def import_session_command(
             payload["project_id"] = project_id
 
         def _post(items: Sequence[NewConversationItem]) -> httpx.Response:
-            return httpx.post(
-                f"{base_url}/v1/imports",
-                json={**payload, "items": [import_item_payload(item) for item in items]},
-                headers=_remote_headers(server_url=base_url, host_id=None),
-                timeout=120.0,
+            request_body = {**payload, "items": [import_item_payload(item) for item in items]}
+            # A 429 means the server didn't take the import, so re-sending it is safe.
+            return send_waiting_out_rate_limits(
+                lambda: httpx.post(
+                    f"{base_url}/v1/imports",
+                    json=request_body,
+                    headers=_remote_headers(server_url=base_url, host_id=None),
+                    timeout=120.0,
+                ),
+                stop=stop,
             )
 
         trimmed = imported.trimmed
@@ -7662,14 +7679,25 @@ def import_session_command(
                 response = _post(suffix)
                 trimmed = True
         except httpx.RequestError as exc:
+            # A dropped or failed connection is transient: report it as such, not as a
+            # stale host.
+            raw_exc: BaseException = exc
+            if (transient := transport_failure_of(exc)) is not None:
+                raw_exc = ServerRejectionError(transient)
+                raw_exc.__cause__ = exc  # keeps the httpx error in the diagnostics log
             return _SessionImportResult(
                 sid,
                 "unreachable",
                 message=f"Could not reach the Omnigent server: {exc}",
-                raw_exc=exc,
+                raw_exc=raw_exc,
             )
 
         if response.is_error:
+            rejection = server_rejection(response) or transient_server_error(response)
+            if rejection is not None:
+                # A limit the import couldn't wait out, the ban, or a 502/503/504.
+                error = ServerRejectionError(rejection)
+                return _SessionImportResult(sid, "failed", message=error.message, raw_exc=error)
             try:
                 body = response.json()
                 detail = body.get("error", {}).get("message") or body.get("detail")
@@ -7715,6 +7743,8 @@ def import_session_command(
                 raise click.ClickException(str(result.raw_exc)) from result.raw_exc
             assert result.raw_exc is not None
             raise result.raw_exc
+        if isinstance(result.raw_exc, ServerRejectionError):
+            raise result.raw_exc
         raise click.ClickException(result.message or "Import failed")
 
     # Distinct sessions are independent conversations on the server (their own
@@ -7727,9 +7757,15 @@ def import_session_command(
     max_workers = min(len(import_targets), _IMPORT_BATCH_MAX_WORKERS)
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
         futures = {executor.submit(_import_one, target): target for target in import_targets}
-        for future in concurrent.futures.as_completed(futures):
-            target = futures[future]
-            results[target] = future.result()
+        try:
+            for future in concurrent.futures.as_completed(futures):
+                target = futures[future]
+                results[target] = future.result()
+        except BaseException:
+            # Ctrl-C: start no queued import, and end the running ones' rate-limit waits.
+            stop.set()
+            executor.shutdown(wait=False, cancel_futures=True)
+            raise
 
     # A per-session network failure (e.g. one large session's read timeout) is
     # reported and counted like any other failure so the rest of the batch still
@@ -7757,6 +7793,15 @@ def import_session_command(
     click.echo(f"Already imported: {already_imported_count}")
     click.echo(f"Failed: {failed_count}")
     if failed_count:
+        rejections = [
+            outcome.raw_exc
+            for outcome in results.values()
+            if isinstance(outcome.raw_exc, ServerRejectionError)
+        ]
+        if len(rejections) == failed_count:
+            raise ServerRejectionError(
+                rejections[-1].rejection, context=f"{failed_count} session(s) failed to import: "
+            )
         raise click.ClickException(f"{failed_count} session(s) failed to import")
 
 
@@ -9538,16 +9583,28 @@ def _require_live_conversation(
     from omnigent.util.server_url import display_server_url
 
     if result.status_code == 0:
-        raise click.ClickException(
+        from omnigent.cli_diagnostics import SUPPRESS_RECOVERY_HINT_ATTR
+
+        unreachable = click.ClickException(
             f"Couldn't reach a server at {display_server_url(base_url)}: "
             f"{_host_error_text(result.body)}. "
             "`attach` never starts a server — check the URL, or start one with "
             f"`{cli_invocation()} run`."
         )
-    if result.rejection is not None:
-        from omnigent.server_rejection import ServerRejectionError
+        # No server answered, so this is no runner tunnel rejection: stale hosts aren't the cause.
+        setattr(unreachable, SUPPRESS_RECOVERY_HINT_ATTR, True)
+        raise unreachable
+    from omnigent.server_rejection import (
+        TRANSIENT_STATUS_CODES,
+        ServerRejectionError,
+        server_unavailable,
+    )
 
+    if result.rejection is not None:
         raise ServerRejectionError(result.rejection)
+    if result.status_code in TRANSIENT_STATUS_CODES:
+        # The server or its gateway can't answer right now; that says nothing about the session.
+        raise ServerRejectionError(server_unavailable(result.status_code))
     if result.status_code != 200:
         raise click.ClickException(
             f"No live session '{conversation_id}' on {display_server_url(base_url)} "
@@ -12511,7 +12568,7 @@ def _validate_config_set_scope(settings: Mapping[str, object], *, is_global: boo
         names = ", ".join(repr(key) for key in user_only)
         raise click.ClickException(
             f"Config key(s) {names} can only be set with --global because they "
-            "configure user-level server behavior."
+            "are user-level settings."
         )
 
 
@@ -12985,12 +13042,12 @@ def config_set(is_global: bool, settings: tuple[str, ...]) -> None:
     Without ``--global``, pairs are written to ``.omnigent/config.yaml``
     in the current directory (project-level, like ``.git/config``); with
     ``--global`` to ``~/.omnigent/config.yaml`` (user-level, like
-    ``~/.gitconfig``). Project defaults take precedence except for harness
-    executables and arguments, which are user-owned.
+    ``~/.gitconfig``). Project defaults take precedence except for the default
+    agent and harness executables and arguments, which are user-owned.
 
     Supported keys: auto_open_conversation, default_agent, harness,
-    model, server, session_title_instructions. Server selection and session
-    title instructions require ``--global``. A project-local ``server`` is
+    model, server, session_title_instructions. Server selection, the default
+    agent and session title instructions require ``--global``. A project-local ``server`` is
     ignored; use ``--server`` for a per-invocation destination.
 
     :param is_global: When ``True``, write to ``~/.omnigent/config.yaml``;
@@ -13000,7 +13057,7 @@ def config_set(is_global: bool, settings: tuple[str, ...]) -> None:
 
     \b
     Examples:
-      omnigent config set default_agent=examples/hello_world.yaml
+      omnigent config set --global default_agent=examples/hello_world.yaml
       omnigent config set --global server=https://<app>.databricksapps.com
     """
     parsed = _parse_config_settings(settings, resolve_paths=is_global)

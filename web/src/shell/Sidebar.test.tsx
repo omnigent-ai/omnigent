@@ -1,4 +1,5 @@
 // Guard sidebar navigation, ownership filters, shared-project recovery and session actions.
+import genieCodeLogo from "@/assets/genie-code-logo.svg";
 import {
   addNestedSessionDraft,
   updateNestedSessionDraft,
@@ -1674,12 +1675,20 @@ describe("Sidebar session list", () => {
     }
   });
 
-  it.each(["/", "/inbox"])("counts an unread session in the Inbox badge on %s", (route) => {
-    seedReadState([{ id: "conv_unread", viewer_last_seen: 199 }]);
-    mockConversations([conv("conv_unread", "Codex", { status: "idle", updated_at: 200 })]);
+  it.each(["/", "/inbox"])("leaves unread sessions out of the Inbox badge on %s", (route) => {
+    // The row dot already flags them; the badge counts only what needs the viewer.
+    seedReadState([
+      { id: "conv_done", viewer_last_seen: 199 },
+      { id: "conv_failed", viewer_last_seen: 199 },
+    ]);
+    mockConversations([
+      conv("conv_done", "Codex", { status: "idle", updated_at: 200 }),
+      conv("conv_failed", "Codex", { status: "failed", updated_at: 200 }),
+      conv("conv_awaiting", "Claude Code", { pending_elicitations_count: 1 }),
+    ]);
     renderSidebar(true, route);
 
-    const row = screen.getByRole("link", { name: /conv_unread/ }).closest("li")!;
+    const row = screen.getByRole("link", { name: /conv_done/ }).closest("li")!;
     expect(within(row).getByRole("img", { name: "New messages" })).toBeInTheDocument();
     expect(
       within(screen.getByTestId("inbox-button")).getByLabelText("1 inbox item waiting"),
@@ -5088,7 +5097,7 @@ describe("Sidebar active-row auto-scroll", () => {
     expect(screen.queryByTestId("mark-read-conversation")).toBeNull();
   });
 
-  it("leaves the open session out of the Inbox badge until it is marked unread", () => {
+  it("keeps the Inbox badge empty when the open session is marked unread", () => {
     vi.spyOn(Element.prototype, "scrollIntoView").mockImplementation(() => {});
     seedReadState([{ id: "conv_active", viewer_last_seen: 199 }]);
     mockConversations([conv("conv_active", "Codex", { status: "idle", updated_at: 200 })]);
@@ -5096,10 +5105,9 @@ describe("Sidebar active-row auto-scroll", () => {
     renderAtRoute("/c/conv_active");
 
     const inbox = screen.getByTestId("inbox-button");
-    expect(within(inbox).queryByLabelText(/inbox items? waiting/)).toBeNull();
+    const row = screen.getByRole("link", { name: "conv_active" }).closest("li")!;
     act(() => markConversationUnread("conv_active", 200));
-    expect(within(inbox).getByLabelText("1 inbox item waiting")).toHaveTextContent("1");
-    act(() => markConversationRead("conv_active", 200));
+    expect(within(row).getByRole("img", { name: "New messages" })).toBeInTheDocument();
     expect(within(inbox).queryByLabelText(/inbox items? waiting/)).toBeNull();
     vi.restoreAllMocks();
   });
@@ -6193,6 +6201,19 @@ describe("Sidebar view options", () => {
     },
   );
 
+  it("draws Genie's gradient mark in the session tooltip", async () => {
+    mockConversations([conv("conv_genie", "genie", { harness: "genie" })]);
+    renderGroupingSidebar();
+
+    fireEvent.pointerEnter(screen.getByRole("link", { name: "conv_genie" }), {
+      pointerType: "mouse",
+    });
+    const tooltip = await screen.findByTestId("session-tooltip-content");
+    expect(
+      within(tooltip).getByTestId("session-tooltip-harness").querySelector("img"),
+    ).toHaveAttribute("src", genieCodeLogo);
+  });
+
   it.each([
     {
       merge_state_status: "DIRTY",
@@ -6765,6 +6786,19 @@ describe("sidebar_grouping_ui release flag", () => {
       "justify-center",
     );
     expect(loading).not.toHaveClass("text-sm");
+  });
+
+  it("shows no loading footer under a folder's rows while its first page is in flight", () => {
+    projectsMock.push("Alpha");
+    projectSessionsLoadingRef.current = true;
+    mockConversations([conv("conv_mine", "Claude Code", { labels: { omni_project: "Alpha" } })]);
+    renderGroupingSidebar();
+    fireEvent.click(screen.getByRole("button", { name: /^Alpha/ }));
+
+    // The folder already lists this session from the global window, so the
+    // footer below it would read as a stuck fetch under a loaded list.
+    expect(screen.getByText("conv_mine")).toBeInTheDocument();
+    expect(screen.queryByText("Loading…")).toBeNull();
   });
 
   it("selects project, Shared and Sessions rows together from the Projects header", () => {

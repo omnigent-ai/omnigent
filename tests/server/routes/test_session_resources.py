@@ -372,6 +372,8 @@ class _FakeRunnerClient:
         self._text_responses = text_responses or {}
         self.calls: list[tuple[str, str]] = []
         self.post_json_calls: list[tuple[str, Any]] = []
+        # Each PUT's body as sent: ``("json", obj)`` or ``("content", bytes)``.
+        self.put_bodies: list[tuple[str, Any]] = []
         # Query params passed to each GET, in call order. ``None`` when
         # the caller sent no params — lets tests assert that a proxy
         # forwarded (or deliberately dropped) the incoming query string.
@@ -460,10 +462,13 @@ class _FakeRunnerClient:
         url: str,
         *,
         json: Any = None,
+        content: bytes | None = None,
+        headers: dict[str, str] | None = None,
         timeout: float | None = None,
     ) -> httpx.Response:
         """Record and return a PUT response."""
-        del json, timeout
+        del headers, timeout
+        self.put_bodies.append(("content", content) if content is not None else ("json", json))
         return self._make_response("PUT", url)
 
     async def patch(
@@ -490,10 +495,15 @@ class _RoutedRunner:
 
 
 class _FakeRunnerRouter:
-    def __init__(self, client: _FakeRunnerClient) -> None:
+    def __init__(self, client: _FakeRunnerClient, *, capabilities: tuple[str, ...] = ()) -> None:
         self.client = client
         self.resource_calls: list[str] = []
         self.resource_conversations: list[Conversation | None] = []
+        self.capabilities = capabilities
+
+    def runner_has_capability(self, runner_id: str, capability: str) -> bool:
+        del runner_id
+        return capability in self.capabilities
 
     def client_for_session_control(
         self, conversation_id: str, *, conversation: Conversation | None = None
@@ -1833,6 +1843,129 @@ async def test_create_terminal_rejected_for_undeclared_name(
     assert fake_runner.calls == []
 
 
+class _OldCatalogBackend:
+    """A reaped pane's old app-server: a catalog request waits, then answers late."""
+
+    def __init__(self, late_answer: int) -> None:
+        self.answer = asyncio.Event()
+        self.late_answer = late_answer
+
+    async def get(self, url: str, timeout: float = 5.0) -> httpx.Response:
+        await self.answer.wait()
+        if self.late_answer == 200:
+            return httpx.Response(
+                200,
+                json={
+                    "models": [
+                        {"id": "old-model", "model": "databricks-old", "displayName": "Old"}
+                    ]
+                },
+            )
+        return httpx.Response(503, json={"error": "refused"})
+
+
+class _LiveCatalogBackend:
+    """A re-created pane's app-server: a catalog request answers one model."""
+
+    async def get(self, url: str, timeout: float = 5.0) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "models": [{"id": "gpt-5.4", "model": "databricks-gpt-5-4", "displayName": "GPT"}]
+            },
+        )
+
+
+def _codex_conv(session_id: str) -> Conversation:
+    """A codex-native session row, for the snapshot path's catalog fetch."""
+    from omnigent.server.routes import sessions as _mod
+
+    return Conversation(
+        id=session_id,
+        created_at=1,
+        updated_at=1,
+        root_conversation_id=session_id,
+        labels={_mod._CLAUDE_NATIVE_WRAPPER_LABEL_KEY: _mod._CODEX_NATIVE_WRAPPER_LABEL_VALUE},
+    )
+
+
+async def _catalog_fetch_on_the_old_backend(
+    monkeypatch: pytest.MonkeyPatch, session_id: str, late_answer: int
+) -> tuple[_OldCatalogBackend, asyncio.Task[None]]:
+    """
+    A reaped pane's session: a catalog fetch is still waiting on the old app-server,
+    and an earlier failure's hold is still up. The clock doesn't move.
+    """
+    from omnigent.server.routes import sessions as _mod
+    from omnigent.server.routes._sessions import helpers as _helpers
+
+    monkeypatch.setattr(_helpers, "_model_options_hold_clock", lambda: 1000.0)
+    monkeypatch.setattr(_mod, "_MODEL_OPTIONS_RETRY_DELAYS_S", ())
+    _helpers._model_options_failure_hold.clear()
+    _helpers._model_options_inflight.clear()
+    _helpers._model_options_cache.pop(session_id, None)
+    old = _OldCatalogBackend(late_answer)
+    await _mod._fetch_model_options(old, session_id, _codex_conv(session_id))  # type: ignore[arg-type]
+    fetch = _helpers._model_options_inflight[session_id]
+    _helpers._hold_model_options_after_failure(session_id)
+    assert _helpers._model_options_held(session_id)
+    await asyncio.sleep(0)  # its request is now waiting on the old app-server
+    return old, fetch
+
+
+async def _assert_the_new_pane_is_asked_at_once(
+    session_id: str, old: _OldCatalogBackend, old_fetch: asyncio.Task[None]
+) -> None:
+    """The next fetch asks the new pane at once; the old fetch's late answer changes nothing."""
+    from omnigent.server.routes import sessions as _mod
+    from omnigent.server.routes._sessions import helpers as _helpers
+
+    assert not _helpers._model_options_held(session_id)
+    await _mod._fetch_model_options(_LiveCatalogBackend(), session_id, _codex_conv(session_id))  # type: ignore[arg-type]
+    new_fetch = _helpers._model_options_inflight[session_id]
+    assert new_fetch is not old_fetch
+    await new_fetch
+    assert [option["id"] for option in _helpers._model_options_cache[session_id]] == ["gpt-5.4"]
+    old.answer.set()
+    await old_fetch
+    await asyncio.sleep(0)
+    assert not _helpers._model_options_held(session_id)
+    assert [option["id"] for option in _helpers._model_options_cache[session_id]] == ["gpt-5.4"]
+    _helpers._model_options_cache.pop(session_id, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("late_answer", [503, 200])
+async def test_a_recreated_native_pane_clears_the_model_options_hold(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, late_answer: int
+) -> None:
+    """A native pane re-created on the same runner gets its catalog asked for at once.
+
+    A reaped pane's dead app-server left a failure hold, and a catalog fetch may still be
+    waiting on the old app-server. Neither may hold the picker off once the pane is back,
+    and that fetch's late answer mustn't replace the new pane's catalog.
+    """
+    session_id = "79b22ebd2309e48fdeb450c65611d51b"
+    old, old_fetch = await _catalog_fetch_on_the_old_backend(monkeypatch, session_id, late_answer)
+    terminal_resource = {
+        "id": "terminal_codex_main",
+        "object": "session.resource",
+        "type": "terminal",
+        "session_id": session_id,
+        "name": "codex:main",
+        "metadata": {"terminal_name": "codex", "session_key": "main", "running": True},
+    }
+    set_runner_router(_FakeRunnerRouter(_FakeRunnerClient(payload=terminal_resource)))  # type: ignore[arg-type]
+
+    resp = await client.post(
+        f"/v1/sessions/{session_id}/resources/terminals",
+        json={"terminal": "codex", "session_key": "main", "ensure_native_terminal": True},
+    )
+
+    assert resp.status_code == 200
+    await _assert_the_new_pane_is_asked_at_once(session_id, old, old_fetch)
+
+
 @pytest.mark.asyncio
 async def test_create_terminal_native_bootstrap_exempt_from_gate(
     client: httpx.AsyncClient,
@@ -1914,6 +2047,61 @@ async def test_create_terminal_bootstrap_markers_do_not_bypass_gate_for_other_sh
     # Gate fired before the proxy — a recorded call means the marker
     # bypassed the gate and the unauthorized launch reached the runner.
     assert fake_runner.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("runner_hint", "retry_after"),
+    [
+        pytest.param(1, "1", id="short-hint"),
+        pytest.param(None, "60", id="no-hint"),
+    ],
+)
+async def test_create_terminal_passes_a_rate_limited_launchs_wait_on(
+    client: httpx.AsyncClient,
+    bash_terminal_spec: None,
+    monkeypatch: pytest.MonkeyPatch,
+    runner_hint: float | None,
+    retry_after: str,
+) -> None:
+    """A runner's rate-limited launch becomes a 429 carrying the limit's own wait.
+
+    This module's app has a stand-in error handler, so the test checks the error the
+    route raises and what the server's own handler makes of it.
+
+    :param runner_hint: The ``retry_after_s`` in the runner's error, if any.
+    :param retry_after: The ``Retry-After`` the server's handler should send.
+    :returns: None.
+    """
+    from omnigent.errors import RateLimitedError
+    from omnigent.server.app import _rate_limited_retry_after_s
+    from omnigent.server.routes.sessions import routes_resources
+
+    raised: list[RateLimitedError] = []
+
+    class _Recorded(RateLimitedError):
+        def __init__(self, message: str, **kwargs: Any) -> None:
+            super().__init__(message, **kwargs)
+            raised.append(self)
+
+    monkeypatch.setattr(routes_resources, "RateLimitedError", _Recorded)
+    path = "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/terminals"
+    error: dict[str, Any] = {
+        "code": ErrorCode.RATE_LIMITED,
+        "message": "Native Codex terminal couldn't start: rate limited by the server.",
+    }
+    if runner_hint is not None:
+        error["retry_after_s"] = runner_hint
+    fake_runner = _FakeRunnerClient(responses={path: (429, {"error": error})})
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+
+    resp = await client.post(path, json={"terminal": "bash", "session_key": "s1"})
+
+    assert resp.status_code == 429
+    assert resp.json()["error"]["code"] == ErrorCode.RATE_LIMITED
+    (exc,) = raised
+    assert exc.retry_after_s == runner_hint
+    assert str(_rate_limited_retry_after_s(exc)) == retry_after
 
 
 @pytest.mark.asyncio
@@ -6072,6 +6260,81 @@ async def test_file_write_and_edit_refuse_a_body_that_is_not_a_json_object(
     assert fake_runner.calls == []
 
 
+_LARGE_WRITE_PATH = (
+    "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/environments/default"
+    "/filesystem/big.txt"
+)
+
+
+def _bind_test_session_to_runner(app: FastAPI) -> None:
+    store = app.state.test_conversation_store
+    conversation = store._conversations["79b22ebd2309e48fdeb450c65611d51b"]
+    store._conversations[conversation.id] = dataclasses.replace(
+        conversation, runner_id="runner_one"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("runner_takes_chunks", [True, False], ids=["new_runner", "old_runner"])
+async def test_a_large_file_write_reaches_the_runner_unparsed_only_if_it_takes_chunks(
+    client: httpx.AsyncClient, app: FastAPI, runner_takes_chunks: bool
+) -> None:
+    """A large body goes as received to a runner that checks it, else as today."""
+    from omnigent.runner.transports.ws_tunnel.frames import (
+        BODY_CHUNK_MAX_BYTES,
+        CAP_REQUEST_BODY_CHUNKS,
+    )
+
+    _bind_test_session_to_runner(app)
+    fake_runner = _FakeRunnerClient(payload=_fs_write_payload())
+    capabilities = (CAP_REQUEST_BODY_CHUNKS,) if runner_takes_chunks else ()
+    set_runner_router(_FakeRunnerRouter(fake_runner, capabilities=capabilities))  # type: ignore[arg-type]
+    document = {"content": "x" * (BODY_CHUNK_MAX_BYTES + 10), "encoding": "utf-8"}
+    raw = json.dumps(document).encode()
+
+    resp = await client.put(
+        _LARGE_WRITE_PATH, content=raw, headers={"content-type": "application/json"}
+    )
+
+    assert resp.status_code == 200, resp.text
+    expected = ("content", raw) if runner_takes_chunks else ("json", document)
+    assert fake_runner.put_bodies == [expected]
+
+
+@pytest.mark.asyncio
+async def test_a_large_invalid_body_gets_a_400_from_either_runner(
+    client: httpx.AsyncClient, app: FastAPI
+) -> None:
+    """An older runner's write is refused here; a new runner refuses it with the same 400."""
+    from omnigent.runner.transports.ws_tunnel.frames import (
+        BODY_CHUNK_MAX_BYTES,
+        CAP_REQUEST_BODY_CHUNKS,
+    )
+
+    _bind_test_session_to_runner(app)
+    raw = b"[" + b"1," * BODY_CHUNK_MAX_BYTES + b"1]"
+    older = _FakeRunnerClient(payload=_fs_write_payload())
+    set_runner_router(_FakeRunnerRouter(older))  # type: ignore[arg-type]
+    resp = await client.put(
+        _LARGE_WRITE_PATH, content=raw, headers={"content-type": "application/json"}
+    )
+    assert resp.status_code == 400, resp.text
+    assert resp.json()["detail"] == "Request body must be a JSON object."
+    assert older.put_bodies == []
+
+    refusal: dict[str, object] = {
+        "error": {"code": "invalid_input", "message": "Request body must be a JSON object."}
+    }
+    newer = _FakeRunnerClient(payload=refusal, status_code=400)
+    set_runner_router(_FakeRunnerRouter(newer, capabilities=(CAP_REQUEST_BODY_CHUNKS,)))  # type: ignore[arg-type]
+    resp = await client.put(
+        _LARGE_WRITE_PATH, content=raw, headers={"content-type": "application/json"}
+    )
+    assert resp.status_code == 400, resp.text
+    assert resp.json()["detail"] == "Request body must be a JSON object."
+    assert newer.put_bodies == [("content", raw)]
+
+
 @pytest.mark.asyncio
 async def test_filesystem_delete_proxies_to_runner(
     client: httpx.AsyncClient,
@@ -9241,6 +9504,30 @@ async def test_ensure_native_terminal_ready_host_bound_refuses_unwaitable_tunnel
     assert exc.value.code == ErrorCode.RUNNER_UNAVAILABLE
     assert router.waits == []
     assert len(client.calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("late_answer", [503, 200])
+async def test_ensure_native_terminal_ready_clears_the_model_options_hold(
+    monkeypatch: pytest.MonkeyPatch, late_answer: int
+) -> None:
+    """The pre-send ensure that re-creates a reaped pane lets the picker refill at once."""
+    from omnigent.server.routes.sessions import _ensure_native_terminal_ready
+
+    store = _ConversationStore()
+    conv = _host_bound_native_conv(store)
+    old, old_fetch = await _catalog_fetch_on_the_old_backend(monkeypatch, conv.id, late_answer)
+    client = _FailingEnsureRunnerClient(f"/v1/sessions/{conv.id}/resources/terminals", [])
+
+    outcome = await _ensure_native_terminal_ready(
+        client,  # type: ignore[arg-type]
+        conv.id,
+        conv,
+        runner_router=_ReconnectWaitRouter(reconnects=True),  # type: ignore[arg-type]
+    )
+
+    assert outcome.error is None
+    await _assert_the_new_pane_is_asked_at_once(conv.id, old, old_fetch)
 
 
 @pytest.mark.asyncio

@@ -149,6 +149,13 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   default or the user's Codex config), Ask for approval, Approve for me, Full
   Access, Read Only, and Bypass approvals & sandbox; a running session offers
   Ask for approval, Approve for me, and Full Access.
+  With Smart Routing as the harness, New Chat offers Auto review (the default:
+  the routed CLI starts in its automatic-review mode) and Manual, which sends
+  `automatic_approval: false` so the server starts the routed CLI in its explicit
+  manual mode (Claude Code `--permission-mode default`, Codex Ask for approval)
+  rather than whatever the CLI's own settings default to. The pick is
+  remembered under `smart-routing`; servers without the choice show the locked
+  Default row and receive no field.
 - `permissions-command`: in Codex native sessions, `/permissions` opens the
   composer's approval-mode menu instead of Codex's own popup. Other sessions,
   including Claude Code (whose `/permissions` edits tool rules) and Devin, don't
@@ -416,8 +423,7 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   Without it, the button starts macOS Dictation in the message box on a Mac,
   which then uses its own Dictation controls, and is absent elsewhere.
 - `send-shortcut`: Enter or Mod+Enter, chosen in settings; only one gesture sends.
-  Shift+Enter and Alt/Option+Enter insert a newline in both composers. The
-  Inbox reply box follows the same shortcut.
+  Shift+Enter and Alt/Option+Enter insert a newline in both composers.
 - `blocked-start`: hovering or focusing disabled Start explains the missing
   setup. Clicking, tapping, or trying to submit pins that explanation until
   dismissed or the missing setup is completed.
@@ -453,6 +459,11 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   agent will read it after its current step. The note wraps on narrow chats
   without shifting the bubble on hover. On touch, these details stay visible
   until read. Reading the message restores full opacity and removes the note.
+- `saved-send-waiting`: a message the server accepted and saved but the agent
+  hasn't taken yet stays in place after the agent's turn ends, marked "Will be
+  delivered when the agent is ready". It shows the same way after a reload or on
+  another device, and becomes a normal message once the agent takes it. Stop
+  removes it, except in native terminal sessions.
 - `host-offline-hold`: a message sent to a native session whose host is offline
   waits in the queue as "Waiting for host", ahead of other queued messages, and
   sends once the host reconnects; no failed turn is recorded.
@@ -479,6 +490,9 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   Send now interrupts the turn and compacts. During compaction, queued messages
   wait in the web queue; immediate sends are retained by the Pi integration.
 - `draft-persistence`: unsent text survives arriving messages and prompts.
+  New session's text and "@"-tags also survive a reload of the same tab or
+  window for the same signed-in user, such as the desktop app's automatic
+  refresh; attachments and picker choices do not.
 - `prompt-history`: Up starts history recall only from empty text in an existing
   session. Up/Down at the text boundaries browse recalled messages; editing one
   returns to normal caret navigation. Whitespace and queued messages recalled
@@ -602,6 +616,8 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   Claude SDK `/compact` still operates on the existing client's context.
   `/effort default` restores the harness's default. This is the in-session
   dial, distinct from the new-session composer's effort choice.
+- For a `genie` session, open configuration: it offers effort only, with no
+  model picker, because Genie Code CLI runs the model its own sign-in chose.
 - Press Ctrl+Shift+M (Ctrl on every platform) to open the model picker without
   the gear; press Ctrl+Shift+L to focus the message box.
 - In a new native session on a managed sandbox, open the model picker while it
@@ -714,6 +730,10 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   deployment stays under its mount path. Browser proof:
   `tests/browser_ui/chat/test_prompt_url.py`; router and draft edge cases:
   `web/src/shell/NewChatDialog.test.tsx` (`prompt URL handoff`).
+- Type a prompt in New session, inside a project or not, and reload without
+  sending. The text and its "@"-tags come back. Browser proof:
+  `tests/browser_ui/chat/test_prompt_url.py::test_unsent_new_session_prompt_survives_page_reload`;
+  reload edge cases: `web/src/shell/NewChatDialog.linkedPrompt.test.tsx`.
 - From the Inbox, expand an Omni Advisor suggestion and click one of its action
   buttons. The New Chat composer opens with the action's prompt as an editable
   draft, through the same one-time handoff token; nothing is sent until Send.
@@ -735,7 +755,8 @@ and opens the composer with its prompt`).
 - Hover the host chip to see the selected host or sandbox and its connection.
 - Pick a harness, then open its configuration for model, effort (Codex, Claude,
   Pi, Devin), and permission mode before the session exists. Ctrl+Shift+M also
-  opens the agent/model picker here.
+  opens the agent/model picker here. Genie is under **Other…** and shows no
+  model list; like the other Agent SDK harnesses, it has no effort choice here.
 - Press Ctrl+Alt+M or Ctrl+Alt+E to cycle models or effort before launch.
   The menu previews the choice briefly while focus stays in the message box.
 - With a managed sandbox selected and no connected host, the model picker lists

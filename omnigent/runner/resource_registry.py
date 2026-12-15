@@ -2235,6 +2235,7 @@ class SessionResourceRegistry:
                                 session_id=session_id,
                                 harness=resource_role,
                                 terminal_instance_id=instance.diagnostic_id,
+                                terminal_launch_id=instance.lifecycle_trace.launch_id,
                                 stage="native_input",
                             ),
                         )

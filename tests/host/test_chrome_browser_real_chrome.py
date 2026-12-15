@@ -89,6 +89,34 @@ _OPENER_PAGE = (
     "</script></body></html>"
 )
 _EMPTY_MARKUP = "<html><head></head><body></body></html>"
+# Buttons rendered by components as React keeps them: a fiber on the node and its `return`
+# chain. Save's is a development build's (`_debugOwner` on each fiber), through a forwardRef,
+# a context provider and a minified name, with its words in a span. Pay's is a production
+# build's, whose mangled names mean nothing. Share's is inside an open shadow root.
+_ANNOTATE_PAGE = (
+    '<html><head><title>Annotate</title></head><body style="margin: 0">'
+    '<button id=save data-testid=save-order style="position: absolute; left: 100px; '
+    'top: 100px; width: 200px; height: 50px"><span>Save</span></button>'
+    '<button id=pay style="position: absolute; left: 100px; top: 200px; width: 200px; '
+    'height: 50px">Pay</button>'
+    '<div id=widget style="position: absolute; left: 100px; top: 300px; width: 200px; '
+    'height: 50px"></div>'
+    "<script>"
+    "function dev(type, parent) { return { type: type, return: parent, _debugOwner: null }; }"
+    "function Toolbar() {} function a() {} function SaveButton() {} function ShareButton() {}"
+    "var toolbar = dev(Toolbar, null);"
+    "var provider = dev({ $$typeof: 1, _context: {} }, dev(a, toolbar));"
+    "var field = dev({ $$typeof: 2, render: SaveButton }, provider);"
+    "document.getElementById('save')['__reactFiber$test'] = dev('button', field);"
+    "function Xe() {} function Qt() {}"
+    "document.getElementById('pay')['__reactFiber$test'] = "
+    "{ type: 'button', return: { type: Xe, return: { type: Qt, return: null } } };"
+    "var shadow = document.getElementById('widget').attachShadow({ mode: 'open' });"
+    "shadow.innerHTML = '<button style=\"width: 100%; height: 100%\">Share</button>';"
+    "shadow.querySelector('button')['__reactFiber$test'] = "
+    "dev('button', dev(ShareButton, null));"
+    "</script></body></html>"
+)
 
 
 class _PageHandler(BaseHTTPRequestHandler):
@@ -98,6 +126,8 @@ class _PageHandler(BaseHTTPRequestHandler):
             body = _FORM_PAGE
         elif self.path == "/opener":
             body = _OPENER_PAGE
+        elif self.path == "/annotate":
+            body = _ANNOTATE_PAGE
         elif self.path == "/controls":
             body = _CONTROLS_PAGE.replace("{port}", str(self.server.server_address[1]))
         encoded = body.encode()
@@ -422,6 +452,74 @@ async def test_real_chrome_shows_the_agent_no_blank_page_another_page_filled(
         "(() => { try { return String(opener.document.body); } catch (e) { return e.name; } })()"
     )
     assert await _evaluate_in(real_chrome, popup_id, reach) == "SecurityError"
+
+    viewer.disconnect()
+    await asyncio.wait_for(bridge, timeout=10)
+
+
+async def test_real_chrome_answers_annotate_from_an_isolated_world_and_the_pages_components(
+    real_chrome: ChromeBrowserHost, page_url: str
+) -> None:
+    viewer, bridge = await _attach(real_chrome, "session-a")
+    assert viewer.of_type("ready")[0]["design_ops"] == ["hit_test", "react"]
+    viewer.say(type="navigate", url=f"{page_url}annotate")
+    await poll_until_async(
+        lambda: any(state["title"] == "Annotate" for state in viewer.of_type("state")),
+        timeout_s=30,
+    )
+
+    def answer(request_id: str) -> object:
+        for message in viewer.of_type("design_result"):
+            if message["id"] == request_id:
+                assert "error" not in message, message
+                return json.loads(message["result"])
+        return None
+
+    # Over the button's word: the button is what's meant, not the span holding the word.
+    viewer.say(type="design", id="d1", op="hit_test", x=150, y=125)
+    await poll_until_async(lambda: answer("d1") is not None, timeout_s=10)
+    hit = answer("d1")
+    assert isinstance(hit, dict)
+    assert hit["element"]["tag"] == "button"
+    assert hit["element"]["testId"] == "save-order"
+    assert hit["rect"] == {"x": 100, "y": 100, "width": 200, "height": 50}
+    assert re.fullmatch(r"\d+-e\d+", hit["key"])
+    # Nothing that means anything outside it.
+    viewer.say(type="design", id="d2", op="hit_test", x=700, y=500)
+    await poll_until_async(
+        lambda: any(message["id"] == "d2" for message in viewer.of_type("design_result")),
+        timeout_s=10,
+    )
+    assert answer("d2") is None
+
+    tab_id = viewer.of_type("state")[-1]["tab_id"]
+    # Hovering added nothing to the page's own world, and its keys stay out of the page's reach.
+    probe = "typeof window.__omnigentComponentProbe + ' ' + typeof window.omnigentElementKeys"
+    assert await _evaluate_in(real_chrome, tab_id, probe) == "undefined undefined"
+
+    viewer.say(type="design", id="d3", op="react", key=hit["key"])
+    await poll_until_async(lambda: answer("d3") is not None, timeout_s=10)
+    # Names only, the nearest first: through the forwardRef, past the provider and the
+    # minified name.
+    assert answer("d3") == {"components": ["SaveButton", "Toolbar"]}
+    assert await _evaluate_in(real_chrome, tab_id, probe) == "boolean undefined"
+
+    async def components_at(x: int, y: int, request: str) -> object:
+        viewer.say(type="design", id=f"{request}-hit", op="hit_test", x=x, y=y)
+        await poll_until_async(lambda: answer(f"{request}-hit") is not None, timeout_s=10)
+        hit = answer(f"{request}-hit")
+        assert isinstance(hit, dict)
+        viewer.say(type="design", id=request, op="react", key=hit["key"])
+        await poll_until_async(
+            lambda: any(message["id"] == request for message in viewer.of_type("design_result")),
+            timeout_s=10,
+        )
+        return answer(request)
+
+    # A production build's mangled names aren't components the agent could look for.
+    assert await components_at(150, 225, "d4") is None
+    # Inside an open shadow root, the element picked, not the host it's retargeted to.
+    assert await components_at(150, 325, "d5") == {"components": ["ShareButton"]}
 
     viewer.disconnect()
     await asyncio.wait_for(bridge, timeout=10)

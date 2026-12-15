@@ -25,6 +25,7 @@ from omnigent.runtime import set_runner_client
 from omnigent.server.app import request_route_template_for_metrics
 from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.single_flight import PollSingleFlightMiddleware
+from tests.budgets import budget
 from tests.server.routes.test_factory_routes import _project
 from tests.server.test_project_access_provider import ALICE, BOB, _build_app, _seed_session
 
@@ -128,7 +129,7 @@ def _blocked_reads(db_uri: str, operation: str) -> Iterator[Any]:
         ):
             statements.append(statement)
             loop.call_soon_threadsafe(entered.set)
-            assert release.wait(10), "test did not release its database read"
+            assert release.wait(budget(10)), "test did not release its database read"
 
     engine = get_or_create_engine(db_uri)
     sa.event.listen(engine, "before_cursor_execute", read)
@@ -205,9 +206,9 @@ async def test_poll_burst_shares_only_the_same_viewer(
         with _blocked_reads(db_uri, "omnigent.conversation_store.list_conversations") as gate:
             entered, release, statements = gate
             await asyncio.gather(*(poll.started.wait() for poll in polls))
-            await asyncio.wait_for(entered.wait(), 5)
+            await asyncio.wait_for(entered.wait(), budget(5))
             release.set()
-            await asyncio.wait_for(asyncio.gather(*tasks), 10)
+            await asyncio.wait_for(asyncio.gather(*tasks), budget(10))
             bodies = [poll.body() for poll in polls]
             assert [row["id"] for row in bodies[0]["data"]] == [session]
             assert all(body == bodies[0] for body in bodies[:-1])
@@ -268,17 +269,17 @@ async def test_file_polls_cancel_only_when_the_last_caller_disconnects(
         try:
             tasks = [asyncio.create_task(poll.run()) for poll in polls]
             await asyncio.gather(*(poll.started.wait() for poll in polls))
-            await asyncio.wait_for(entered.wait(), 5)
+            await asyncio.wait_for(entered.wait(), budget(5))
             gone = 1 if leaving == "follower" else 0
             polls[gone].disconnect.set()
-            await asyncio.wait_for(asyncio.shield(tasks[gone]), 2)
+            await asyncio.wait_for(asyncio.shield(tasks[gone]), budget(2))
             assert polls[gone].messages[0]["status"] == 499
             if leaving == "only":
-                await asyncio.wait_for(cancelled.wait(), 2)
+                await asyncio.wait_for(cancelled.wait(), budget(2))
             else:
                 assert not cancelled.is_set()
             release.set()
-            await asyncio.wait_for(asyncio.gather(*tasks), 5)
+            await asyncio.wait_for(asyncio.gather(*tasks), budget(5))
             for index, poll in enumerate(polls):
                 if index != gone:
                     assert poll.body() == {"data": [{"path": "example.py", "status": "modified"}]}
@@ -316,9 +317,9 @@ async def test_board_poll_burst_executes_one_store_read(
                 tasks = [asyncio.create_task(poll.run()) for poll in polls]
                 try:
                     await asyncio.gather(*(poll.started.wait() for poll in polls))
-                    await asyncio.wait_for(entered.wait(), 5)
+                    await asyncio.wait_for(entered.wait(), budget(5))
                     release.set()
-                    await asyncio.wait_for(asyncio.gather(*tasks), 10)
+                    await asyncio.wait_for(asyncio.gather(*tasks), budget(10))
                     assert all(poll.body()["data"] == [] for poll in polls)
                     assert len(statements) == expected_reads
                 finally:
@@ -328,6 +329,55 @@ async def test_board_poll_burst_executes_one_store_read(
                     await asyncio.gather(*tasks, return_exceptions=True)
     finally:
         app.state.factory.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/health",
+        "/v1/hosts",
+        "/v1/hosts/host",
+        "/v1/sessions/session/child_sessions",
+        "/v1/sessions/session/descendants",
+        "/v1/sessions/session/agent_costs",
+    ],
+)
+async def test_liveness_and_tree_poll_bursts_share_only_in_flight_reads(path: str) -> None:
+    # Hold the downstream read so both requests overlap, without replacing the coalescer.
+    entered, release = asyncio.Event(), asyncio.Event()
+    executions = 0
+
+    async def endpoint(scope: Scope, receive: Any, send: Any) -> None:
+        nonlocal executions
+        executions += 1
+        number = executions
+        entered.set()
+        await release.wait()
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": json.dumps({"read": number}).encode()})
+
+    app = PollSingleFlightMiddleware(endpoint)
+    leader, follower = _Poll(app, path), _Poll(app, path)
+    tasks = [asyncio.create_task(leader.run())]
+    try:
+        await asyncio.wait_for(entered.wait(), budget(5))
+        tasks.append(asyncio.create_task(follower.run()))
+        await follower.started.wait()
+        release.set()
+        await asyncio.wait_for(asyncio.gather(*tasks), budget(5))
+        assert leader.body() == follower.body() == {"read": 1}
+        assert executions == 1
+
+        later = _Poll(app, path)
+        await later.run()
+        assert later.body() == {"read": 2}
+        assert executions == 2
+    finally:
+        release.set()
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 @pytest.mark.asyncio

@@ -273,6 +273,12 @@ def test_run_harness_live_matrix_covers_registered_coding_harnesses() -> None:
     not ``omnigent run --harness muse-native``, AND it wraps the own-auth
     ``muse`` CLI.
 
+    ``genie`` (Databricks Genie Code CLI) is excluded because it wraps the
+    separately distributed ``genie`` binary, which CI does not install, and it
+    reads its workspace and model from its own onboarding, which CI cannot run.
+    Its coverage is ``tests/inner/test_genie_executor.py`` plus the genie
+    spawn-env, readiness, and background-title unit tests.
+
     Builtin ACP CLI harnesses (every row of ``ACP_CLI_HARNESSES``) are excluded
     for the same reason as ``goose``: each wraps an own-auth vendor CLI, so its
     spawn env carries no gateway/profile probe vars for this matrix to drive.
@@ -302,6 +308,7 @@ def test_run_harness_live_matrix_covers_registered_coding_harnesses() -> None:
         "muse",
         "muse-native",
         "devin-native",
+        "genie",
         *ACP_CLI_HARNESSES,
     }
     assert {probe.harness for probe in HARNESS_PROBES} == expected_live_harnesses

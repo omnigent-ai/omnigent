@@ -6,13 +6,13 @@ import gc
 import hashlib
 import json
 import logging
+import math
 import mimetypes
 import os
 import posixpath
 import re
 import tarfile
 import time
-import uuid
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import AbstractContextManager, asynccontextmanager, suppress
 from dataclasses import dataclass
@@ -64,6 +64,7 @@ from omnigent.errors import (
     ErrorImpact,
     ErrorPhase,
     OmnigentError,
+    RateLimitedError,
     WrongReplicaError,
     is_cancelled_rpc_error,
     is_permission_denied_rpc_error,
@@ -217,10 +218,6 @@ from omnigent.server.scheduled.dispatch_scheduler import (
     PersistentTaskScheduler,
     ScheduledTaskDispatchHooks,
 )
-from omnigent.server.scheduled.idle_archive import (
-    AutomationIdleArchiver,
-    sweep_interval_seconds,
-)
 from omnigent.server.seeded_agents import (
     SEEDED_AGENTS_ENV,
     seeded_agent_allowed,
@@ -268,6 +265,7 @@ from omnigent.stores.user_settings_store import (
 )
 from omnigent.tools.builtins.session_message import SESSION_MESSAGE_MAX_CHARS
 from omnigent.util.event_loop_watchdog import monitor_event_loop
+from omnigent.util.uuid import nonsecret_uuid4_hex
 
 if TYPE_CHECKING:
     from omnigent.db.utils import SchemaOptions
@@ -280,6 +278,25 @@ _logger = logging.getLogger(__name__)
 
 _RECONNECT_BINDING_BATCH_SIZE = 128
 _HOST_HOLD_SNAPSHOT_BATCH_SIZE = 128
+# The ``Retry-After`` a ``RATE_LIMITED`` error sends when the limit gave no hint, and
+# the most it sends: 60 s, matching its "try again in a minute".
+_RATE_LIMITED_RETRY_AFTER_S = 60
+
+
+def _rate_limited_retry_after_s(exc: OmnigentError) -> int:
+    """
+    Return the ``Retry-After`` a ``RATE_LIMITED`` error sends.
+
+    The limit's own hint, rounded up and kept to 1-60 s, so a caller like the CLI's
+    retry transport waits out a short limit instead of reporting it.
+
+    :param exc: The ``RATE_LIMITED`` error.
+    :returns: Whole seconds, e.g. ``2`` for a 1.2 s hint; 60 when it gave none.
+    """
+    hint = exc.retry_after_s if isinstance(exc, RateLimitedError) else None
+    if hint is None:
+        return _RATE_LIMITED_RETRY_AFTER_S
+    return max(1, min(_RATE_LIMITED_RETRY_AFTER_S, math.ceil(hint)))
 
 
 @dataclass(frozen=True)
@@ -528,6 +545,9 @@ class ServerInfoResponse(BaseModel):
     # GET/PUT /v1/settings/session-title-instructions; absent on older servers,
     # which clients treat as unsupported.
     session_title_instructions: bool = False
+    # Smart Routing creates start in automatic review, and the create field
+    # ``automatic_approval`` opts one out; absent on older servers, which ignore it.
+    smart_routing_automatic_approval: bool = True
     admin_view: bool = False
     # Session comments accept and preserve immutable PR coordinates.
     comment_anchor_metadata: bool = True
@@ -1146,7 +1166,7 @@ class _HttpMetricsMiddleware:
         :param send: ASGI send callable.
         """
         request = Request(scope, receive)
-        request_id = uuid.uuid4().hex
+        request_id = nonsecret_uuid4_hex()
         request.state.audit_request_id = request_id
         set_request_id_for_access_log(request_id)
         set_current_request_id(request_id)
@@ -1314,7 +1334,15 @@ class _HttpMetricsMiddleware:
             _bag = current_request_audit_attrs()
             if operation == "create_session":
                 creation_failed = failed or status_code is None or status_code >= 400
-                creation_log = _logger.error if creation_failed else _logger.info
+                # Client rejections are warnings; ERROR tracks server faults.
+                creation_server_fault = failed or status_code is None or status_code >= 500
+                creation_log = (
+                    _logger.error
+                    if creation_server_fault
+                    else _logger.warning
+                    if creation_failed
+                    else _logger.info
+                )
                 creation_log(
                     "Session creation request finished",
                     extra=debug_event(
@@ -1806,6 +1834,7 @@ def _ensure_default_agents(
         | _ensure_default_acp_agents(agent_store, artifact_store, agent_cache, allowlist)
         | _ensure_default_debby_agent(agent_store, artifact_store, agent_cache, allowlist)
         | _ensure_default_polly_agent(agent_store, artifact_store, agent_cache, allowlist)
+        | _ensure_default_genie_agent(agent_store, artifact_store, agent_cache, allowlist)
     )
     extras = _ensure_extra_builtin_agents(agent_store, artifact_store, agent_cache)
     # Outside the allowlist: only hidden tasks run it, and GET /v1/agents never lists it.
@@ -2377,6 +2406,66 @@ def _freeze_startup_heap() -> bool:
     gc.collect()
     gc.freeze()
     return True
+
+
+def _ensure_default_genie_agent(
+    agent_store: AgentStore,
+    artifact_store: ArtifactStore,
+    agent_cache: Any,
+    allowlist: frozenset[str] | None = None,
+) -> frozenset[str]:
+    """
+    Register the headless Genie agent.
+
+    Genie is the headless Databricks Genie Code CLI harness.
+    Seeding it lets the Web UI's new-session picker offer Genie as a
+    host-launchable card next to Claude Code and Codex. Unlike polly and debby,
+    Genie's spec is materialized on-the-fly since it's a built-in harness with
+    no external bundle.
+
+    :param agent_store: Store for agent metadata.
+    :param artifact_store: Store for agent bundles.
+    :param agent_cache: Cache for loaded agent specs.
+    :param allowlist: Packaged names to seed, or ``None`` to seed all.
+    :returns: ``{"genie"}`` — the packaged name this helper owns.
+    """
+    import tempfile
+
+    from omnigent.inner.genie_harness import _materialize_genie_agent_spec
+
+    owned = frozenset({"genie"})
+    if not seeded_agent_allowed("genie", allowlist):
+        return owned
+    from omnigent.spec import materialize_bundle
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        spec_path = _materialize_genie_agent_spec(Path(tmpdir))
+        bundle_dir = materialize_bundle(spec_path, Path(tmpdir) / "bundle")
+        bundle_bytes = _tar_gz_dir(bundle_dir)
+
+    _ensure_builtin_agent(
+        agent_store,
+        artifact_store,
+        agent_cache,
+        name="genie",
+        bundle_bytes=bundle_bytes,
+    )
+    return owned
+
+
+def _runner_owner_from_bound_sessions(conversation_store: Any, runner_id: str) -> str | None:
+    """Return the owner of the session that launched the runner, if known."""
+    for conv in conversation_store.list_conversations_by_runner_id(runner_id):
+        is_child = conv.parent_conversation_id is not None
+        if is_child:
+            # A co-located child is not the runner's launch session.
+            parent = conversation_store.get_conversation(conv.parent_conversation_id)
+            if parent is not None and parent.runner_id == runner_id:
+                continue
+        owner = conversation_store.get_session_owner(conv.id, owner_only=is_child)
+        if owner is not None:
+            return owner
+    return None
 
 
 def create_app(
@@ -3061,38 +3150,6 @@ def create_app(
         # which would run context-free (default workspace) over a
         # workspace-blind registry and never stamp a multi-tenant row.
 
-        # Opt-in retention: archive automation-created sessions idle past the
-        # configured window. The archiver keeps no timer of its own — the
-        # database scheduler's poll loop triggers it below, and the live flag
-        # gates every sweep and every page, so a closed flag adds no load and
-        # an opened one starts retention at the next poll.
-        automation_idle_archiver: AutomationIdleArchiver | None = None
-        if (
-            dispatch_config.automation_idle_archive_seconds > 0
-            and automations_v2_enabled
-            and automations_enabled
-            and scheduled_task_store is not None
-            and conversation_store is not None
-        ):
-            automation_idle_archiver = AutomationIdleArchiver(
-                conversations=conversation_store,
-                scheduled_tasks=scheduled_task_store,
-                idle_seconds=dispatch_config.automation_idle_archive_seconds,
-                sweep_interval_s=sweep_interval_seconds(
-                    dispatch_config.automation_idle_archive_seconds,
-                    dispatch_config.poll_seconds,
-                ),
-                enabled=lambda: app.state.feature_flags.enabled(Feature.AUTOMATION_IDLE_ARCHIVE),
-            )
-            # Pin writes and continuation saves take their coordination
-            # locks only while retention actually runs: the gate is evaluated
-            # live against the flag, the same check every sweep makes, and
-            # the block only exists when the window is set.
-            conversation_store.idle_archive_gate = lambda: app.state.feature_flags.enabled(
-                Feature.AUTOMATION_IDLE_ARCHIVE
-            )
-            app_inst.state.automation_idle_archiver = automation_idle_archiver
-
         # The release flag selects one scheduler for the lifetime of this server.
         scheduler_start_retry: asyncio.Task[None] | None = None
         scheduled_task_scheduler: ScheduledTaskScheduler | PersistentTaskScheduler | None = None
@@ -3167,15 +3224,17 @@ def create_app(
                         build_busy_until(fire_deps) if dispatch_hooks.on_fire is None else None
                     ),
                     session_busy=build_session_busy(fire_deps),
-                    on_poll=None
-                    if automation_idle_archiver is None
-                    else automation_idle_archiver.poll_due,
+                    groups_events=dispatch_hooks.groups_events,
                     poll_seconds=dispatch_config.poll_seconds,
                     renewal_seconds=dispatch_config.renewal_seconds,
                     lease_seconds=dispatch_config.lease_seconds,
                     batch_size=dispatch_config.batch_size,
                     max_startups=dispatch_config.max_startups,
                     recovery_seconds=dispatch_config.recovery_seconds,
+                )
+                # Events recorded, or a continued session gone idle, start a poll at once.
+                session_triggers.install_scheduler_wake(
+                    scheduled_task_scheduler.wake, groups_events=dispatch_hooks.groups_events
                 )
             app_inst.state.scheduled_task_scheduler = None
 
@@ -3339,7 +3398,9 @@ def create_app(
                 unregister_factory_tools()
             install_background_title_coordinator(None)
             session_pull_requests.install_refresher(None)
-            # Another app in this process must not record into this one's stores.
+            # Record the events the trigger worker still holds, briefly; then another app
+            # in this process must not record into this one's stores.
+            await asyncio.to_thread(session_triggers.flush)
             session_triggers.configure(None)
             await pull_request_refresher.aclose()
             if app.state.factory_retention_task is not None:
@@ -3363,8 +3424,6 @@ def create_app(
                 scheduled_task_scheduler.stop()
             if managed_sandbox_reaper is not None:
                 await managed_sandbox_reaper.shutdown()
-            if automation_idle_archiver is not None:
-                await automation_idle_archiver.shutdown()
             metrics_publish_task.cancel()
             with suppress(asyncio.CancelledError):
                 await metrics_publish_task
@@ -3398,6 +3457,12 @@ def create_app(
             # endpoint. Best-effort — individual close failures are logged
             # inside shutdown_all().
             await _mcp_pool.shutdown_all()
+            if space_store is not None:
+                # Off the loop: closing can join threads and close database connections.
+                try:
+                    await asyncio.to_thread(space_store.close)
+                except Exception:
+                    _logger.exception("Space store failed to close at shutdown")
 
     from omnigent.server.auth import AccountAuthorityMiddleware, UnifiedAuthProvider
 
@@ -3579,6 +3644,16 @@ def create_app(
         )
 
     app.state.automations_available = automations_available
+
+    def session_triggers_available() -> bool:
+        """Whether event triggers are on now: automations, the database scheduler, the flag."""
+        return (
+            automations_available()
+            and automations_v2_enabled
+            and app.state.feature_flags.enabled(Feature.SESSION_TRIGGERS)
+        )
+
+    app.state.session_triggers_available = session_triggers_available
     user_inbox_gate: DeploymentGate = (
         resolved_feature_flags.enabled(Feature.USER_INBOX) if user_inbox is None else user_inbox
     )
@@ -3811,6 +3886,18 @@ def create_app(
             if _provider.owner_identity_resolver is not None
             and getattr(app.state, f"{_provider.name}_store", None) is not None
         }
+
+        def factory_project_enabled(project_id: str | None) -> bool:
+            factory = app.state.factory
+            if factory is None or project_id is None or not factory.may_be_enabled():
+                return False
+            project = factory.project(project_id, refresh_gate=False)
+            return project is not None and factory.project_active(project)
+
+        if app.state.factory is not None:
+            sandbox_config = _dc_replace(
+                sandbox_config, factory_project_enabled=factory_project_enabled
+            )
         if _owner_credentials:
             sandbox_config = _dc_replace(sandbox_config, owner_credentials=_owner_credentials)
         if "daytona" in sandbox_config.launchable_providers():
@@ -3833,6 +3920,8 @@ def create_app(
             sandbox_config=sandbox_config,
             deployment_gate=host_session_recovery,
             recovery_prompt=(server_config or {}).get("recovery_prompt"),
+            startup_inputs=factory_inputs,
+            app=app,
         )
         if host_store is not None and host_session_recovery is not False
         else None
@@ -3872,6 +3961,7 @@ def create_app(
                 bind=not allow_unbound and transfer_from_host_id is None,
                 sandbox_provider=host.sandbox_provider if host is not None else None,
                 user_id=host.user_id if host is not None else None,
+                host=host,
             )
 
         host_registry.launch_authorizer = admit_profiled_launch
@@ -4130,6 +4220,22 @@ def create_app(
                     error_phase=exc.phase.value,
                 ),
             )
+        elif exc.code == ErrorCode.HOST_OFFLINE:
+            # Same reasoning as RUNNER_UNAVAILABLE: the user's own host is
+            # offline and the client holds the message until it reconnects.
+            _logger.warning(
+                "Host offline: %s",
+                exc.message,
+                extra=_error_audit_extra(
+                    request,
+                    phase="unavailable",
+                    code=str(exc.code),
+                    http_status=str(exc.http_status),
+                    error_category=exc.category.value,
+                    error_impact=exc.impact.value,
+                    error_phase=exc.phase.value,
+                ),
+            )
         elif exc.http_status >= 500:
             _logger.error(
                 "Internal error: %s",
@@ -4159,12 +4265,22 @@ def create_app(
                     error_phase=exc.phase.value,
                 ),
             )
-        error = (
+        error: dict[str, Any] = (
             _wrong_replica_error_body(request, exc)
             if isinstance(exc, WrongReplicaError)
             else {"code": exc.code, "message": exc.message}
         )
-        return JSONResponse(status_code=exc.http_status, content={"error": error})
+        if getattr(exc, "details", None):
+            error["details"] = exc.details
+        # A rate limit says when to retry, as the server's own 429s do. It relays a
+        # limit that work for this request hit, not a server budget, so it names no
+        # ``error.limit``.
+        headers = (
+            {"Retry-After": str(_rate_limited_retry_after_s(exc))}
+            if exc.code == ErrorCode.RATE_LIMITED
+            else None
+        )
+        return JSONResponse(status_code=exc.http_status, content={"error": error}, headers=headers)
 
     @app.exception_handler(RequestValidationError)
     async def _handle_validation_error(
@@ -4851,7 +4967,8 @@ def create_app(
         # boolean about whether setup is pending, not a secret.
         needs_setup = False
         if accounts_enabled and account_store is not None:
-            needs_setup = not any(u.has_password for u in account_store.list_users())
+            users = await asyncio.to_thread(account_store.list_users)
+            needs_setup = not any(u.has_password for u in users)
         # databricks_features gates the Databricks-only UI hints (the
         # "Databricks Lakebox" connect tab). True only when the lakebox launcher
         # module is present; otherwise the SPA shows the provider-agnostic hints.
@@ -4958,6 +5075,9 @@ def create_app(
         dictation_available, _ = await asyncio.to_thread(engine_availability)
         filesystem_attachment_policy = app.state.filesystem_attachment_policy()
         automations_enabled = app.state.automations_available()
+        # Runners read this to offer the orchestrator skill.
+        session_triggers_on = app.state.session_triggers_available()
+        frontend_features[Feature.SESSION_TRIGGERS.value] = session_triggers_on
         automation_sharing = automations_enabled and scheduled_task_sharing_supported(
             app.state, permission_store
         )
@@ -5065,12 +5185,7 @@ def create_app(
                 },
                 "scheduled_task_projects": automations_enabled and project_store is not None,
                 "scheduled_task_inbox": automations_enabled,
-                "scheduled_task_session_triggers": (
-                    automations_enabled
-                    and automations_v2_enabled
-                    and scheduled_task_store is not None
-                    and app.state.feature_flags.enabled(Feature.SESSION_TRIGGERS)
-                ),
+                "scheduled_task_session_triggers": session_triggers_on,
                 "scheduled_task_one_time": automations_enabled
                 and bool(app.state.one_time_automations_enabled),
                 "scheduled_task_sharing": automation_sharing,
@@ -6051,6 +6166,8 @@ def create_app(
 
     async def _relay_turn_held_for_host(runner_id: str, session_id: str) -> bool:
         """Whether host recovery owns the lost relay's outcome."""
+        from omnigent.server.routes._sessions.orchestration import _host_recovery_owns_turn
+
         task = _disconnect_grace_tasks.get(runner_id)
         if (task is None or task.done()) and host_session_recoverer is None:
             return False
@@ -6064,12 +6181,7 @@ def create_app(
                 recovery = await asyncio.to_thread(
                     conversation_store.get_session_recovery, session_id
                 )
-                if (
-                    recovery is not None
-                    and recovery.host_id == conv.host_id
-                    and recovery.runner_id == conv.runner_id
-                    and recovery.phase in {"pending", "launching", "dispatching", "submitted"}
-                ):
+                if _host_recovery_owns_turn(recovery, conv):
                     return True
         except Exception:  # noqa: BLE001 — unreadable: the relay fails the turn as before
             return False
@@ -6268,6 +6380,19 @@ def create_app(
             interrupted_at=int(time.time()),
         )
 
+    def _runner_runs_no_turn(response: httpx.Response) -> bool:
+        """Whether a session-init reply says a fresh runtime has no turn running for it.
+
+        Only runners that report ``turn_running`` count; an older one's ``status``
+        misses a turn typed into the native terminal. A runner that already had the
+        session (``runtime_restarted`` false) reports its own turn's outcome.
+        """
+        try:
+            reply = response.json()
+            return reply.get("turn_running") is False and reply.get("runtime_restarted") is True
+        except (ValueError, AttributeError):
+            return False
+
     async def _on_runner_connect(runner_id: str, connection: RunnerSession) -> None:
         """Attach bound streams, then recover independent session trees concurrently."""
         from omnigent.entities import Conversation
@@ -6280,10 +6405,16 @@ def create_app(
             restore_active_children,
         )
         from omnigent.server.routes._sessions.common import (
+            _next_status_intake,
             _session_sandbox_status_cache,
             _session_status_cache,
         )
         from omnigent.server.routes._sessions.helpers import _last_task_error_from_labels
+        from omnigent.server.routes._sessions.orchestration import (
+            _host_recovery_owns_turn,
+            _publish_turn_lost_with_runner,
+            _record_turn_lost_with_runner,
+        )
         from omnigent.server.routes.sessions import (
             _ensure_runner_relay,
             _publish_runner_recovered_status,
@@ -6293,6 +6424,8 @@ def create_app(
 
         if tunnel_registry.get(runner_id) is not connection:
             return
+        # Status edges applied after this point come from work on this connection.
+        connect_intake = _next_status_intake()
         _logger.info(
             "Runner connected",
             extra=debug_event("runner_connected", runner_id=runner_id),
@@ -6550,6 +6683,16 @@ def create_app(
                             ),
                         )
                     if initialize_runtime:
+                        recovery = (
+                            await asyncio.to_thread(
+                                conversation_store.get_session_recovery, conv.id
+                            )
+                            if host_session_recoverer is not None
+                            and await asyncio.to_thread(
+                                host_session_recoverer.enabled, conv.host_id
+                            )
+                            else None
+                        )
                         response = await runner_session_initializer.initialize(
                             conv,
                             client,
@@ -6557,27 +6700,51 @@ def create_app(
                             generation=connection.generation,
                             store_slots=store_slots,
                             trigger="runner_connect",
-                            suppress_recovery_turn=bool(
-                                host_session_recoverer is not None
-                                and await asyncio.to_thread(
-                                    host_session_recoverer.enabled, conv.host_id
-                                )
-                                and await asyncio.to_thread(
-                                    conversation_store.get_session_recovery, conv.id
-                                )
-                                is not None
-                            ),
+                            suppress_recovery_turn=recovery is not None,
                         )
                         # A removed agent was already logged as expected.
                         if is_session_agent_removed(response):
                             return
                         response.raise_for_status()
+                        # A fresh runner under the same id doesn't run the dead one's turn,
+                        # unless host recovery is resuming it. The publish skips an edge
+                        # newer than the connect.
+                        owner = None
+                        if _runner_runs_no_turn(response) and not _host_recovery_owns_turn(
+                            recovery, conv
+                        ):
+                            # The session may have moved to another runner during the init.
+                            async with store_slots:
+                                owner = await asyncio.to_thread(
+                                    conversation_store.get_conversation, conv.id
+                                )
+                        # No await from here to the publish.
+                        failure = (
+                            _publish_turn_lost_with_runner(conv.id, status_intake=connect_intake)
+                            if owner is not None
+                            and owner.runner_id == runner_id
+                            and owner.host_id == conv.host_id
+                            and _session_status_cache.get(conv.id, conv.live_status) == "running"
+                            else None
+                        )
+                        if failure is not None:
+                            async with store_slots:
+                                await _record_turn_lost_with_runner(
+                                    conv.id,
+                                    conversation_store,
+                                    runner_id,
+                                    failure,
+                                    conversation=conv,
+                                )
                     prefetch_session_routing_catalogs(conv.id, conv, client)
                     # Clear only a root's disconnect failure, after successful init.
                     # Children retain interruption evidence until continuation runs.
                     async with store_slots:
                         await _publish_runner_recovered_status(
-                            conv.id, conversation_store, require_disconnect_code=True
+                            conv.id,
+                            conversation_store,
+                            require_disconnect_code=True,
+                            status_intake=connect_intake,
                         )
                     if initialize_runtime:
                         await restore_active_children(
@@ -6679,11 +6846,7 @@ def create_app(
                 return runner_account_store.with_runner_authority(runner_id, lambda owner: owner)
             except OmnigentError:
                 return None
-        for conv in conversation_store.list_conversations_by_runner_id(runner_id):
-            owner = conversation_store.get_session_owner(conv.id)
-            if owner is not None:
-                return owner
-        return None
+        return _runner_owner_from_bound_sessions(conversation_store, runner_id)
 
     # WS tunnel endpoint for runners (RUNNER.md §2-3).
     app.include_router(
