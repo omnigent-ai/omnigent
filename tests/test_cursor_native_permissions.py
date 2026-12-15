@@ -1415,3 +1415,67 @@ class _FakeAsyncCM:
 
     async def __aexit__(self, *_exc: object) -> bool:
         return False
+
+
+_QUESTION: dict[str, object] = {
+    "questions": [
+        {"id": "name", "prompt": "Pick a name", "options": [{"label": "alpha"}, {"label": "beta"}]}
+    ]
+}
+
+
+def test_literal_pane_text_cleans_control_characters() -> None:
+    """Newlines flatten, control characters drop, and a trailing semicolon is escaped."""
+    cases = [
+        ("plain answer", "plain answer"),
+        ("two\nlines\r\nand\ttab", "two lines and tab"),
+        ("bell\x07 esc\x1b[0m del\x7f c1\x9b", "bell esc[0m del c1"),
+        ("ends with;", "ends with\;"),
+        # Format-job text stays text: -l -- types it literally.
+        ("#(MARK)", "#(MARK)"),
+    ]
+    for raw, expected in cases:
+        assert cnb._literal_pane_text(raw) == expected
+
+
+def test_send_cursor_pane_text_types_literally(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[object, ...]] = []
+    monkeypatch.setattr(
+        cnb, "read_tmux_info", lambda _dir: {"socket_path": "/s", "tmux_target": "cursor:0"}
+    )
+    monkeypatch.setattr(cnb, "_run_tmux", lambda socket, *args: calls.append((socket, *args)))
+
+    cnb.send_cursor_pane_text(Path("/bridge"), "-N1#(MARK)\nEnter")
+
+    assert calls == [("/s", "send-keys", "-t", "cursor:0", "-l", "--", "-N1#(MARK) Enter")]
+
+
+def test_free_form_answers_are_marked_as_text_and_key_names_are_not() -> None:
+    keys = cnp._askquestion_keystrokes(_QUESTION, {"name": ["beta", "Escape", "-N1#(MARK)"]})
+
+    texts = [key for key in keys if isinstance(key, cnp._AnswerText)]
+    assert texts == ["Escape", "-N1#(MARK)"]
+    # Every key the harness chose itself stays a plain tmux key name.
+    assert {key for key in keys if not isinstance(key, cnp._AnswerText)} <= {
+        "Down",
+        "Space",
+        "Enter",
+    }
+
+
+def test_answer_text_never_reaches_send_keys_as_keys(monkeypatch: pytest.MonkeyPatch) -> None:
+    sent_keys: list[str] = []
+    typed_text: list[str] = []
+    monkeypatch.setattr(cnp, "_KEY_INTERVAL_S", 0)
+    monkeypatch.setattr(cnp, "_KEY_ENTER_SETTLE_S", 0)
+    monkeypatch.setattr(cnp, "send_cursor_pane_keys", lambda _dir, *keys: sent_keys.extend(keys))
+    monkeypatch.setattr(cnp, "send_cursor_pane_text", lambda _dir, text: typed_text.append(text))
+    # A payload of tmux key names and an option-shaped value as the answer list.
+    payload = ["Escape", "literal answer text", "Enter"] + ["-N1#(MARK)"] * 3
+    keys = cnp._askquestion_keystrokes(_QUESTION, {"name": payload})
+
+    delivered = asyncio.run(cnp._send_cursor_keys(Path("/bridge"), "session", *keys))
+
+    assert delivered
+    assert typed_text == payload
+    assert set(sent_keys) <= {"Down", "Space", "Enter"}
