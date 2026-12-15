@@ -1,5 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
+import { FactoryIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { useProjectConfig, useProjects } from "@/hooks/useConversations";
@@ -46,7 +47,10 @@ export function FactoryOptInControl({
   return (
     <div className="flex flex-col gap-1 text-sm">
       <div className="flex items-center justify-between gap-3">
-        <span>Factory</span>
+        <span className="flex items-center gap-2 font-medium">
+          <FactoryIcon className="size-4 text-primary" aria-hidden="true" />
+          Factory
+        </span>
         <Switch
           aria-label="Factory"
           checked={checked}
@@ -55,13 +59,9 @@ export function FactoryOptInControl({
         />
       </div>
       <p className="text-muted-foreground">
-        A ticket board and a team of roles whose sessions run as you. Turning it off hides them and
-        keeps their data.{" "}
-        {saveImmediately
-          ? "Changes save immediately, independently of the project settings form."
-          : checked
-            ? "Factory will be turned on after the project is created."
-            : "Factory will stay off after the project is created."}
+        A ticket board where a team of agents collaborate on your tickets.
+        {saveImmediately &&
+          " Changes save immediately, independently of the project settings form."}
       </p>
     </div>
   );
