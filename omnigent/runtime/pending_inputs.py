@@ -115,7 +115,6 @@ import threading
 import time
 import uuid
 from collections.abc import Iterable
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
@@ -363,8 +362,6 @@ _pending: WorkspaceScopedCache[str, dict[str, _Entry]] = WorkspaceScopedCache()
 _cap_drops: WorkspaceScopedCache[str, int] = WorkspaceScopedCache()
 _lock = threading.Lock()
 _logger = logging.getLogger(__name__)
-# One worker keeps drop warnings in order; drops are rare (powers of two per session).
-_drop_log_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pending-input-drops")
 
 
 def _awaits_shell_mirror(entry: _Entry) -> bool:
@@ -511,19 +508,24 @@ def record(
 
 def _report_cap_drops(conversation_id: str, drops: list[tuple[str, int]]) -> None:
     """
-    Log cap drops, handing the writes to a worker when the caller is on an event loop.
+    Log cap drops, off the event loop when the caller runs on one.
 
     The process log file blocks on each write, so a :func:`record` made from
-    async code must not write on the loop. Other callers log inline.
+    async code hands the writes to the loop's default executor without awaiting
+    them. Other callers, and a loop that refuses work, log inline: record() never
+    raises because of logging.
     """
     if not drops:
         return
     try:
-        asyncio.get_running_loop()
+        loop = asyncio.get_running_loop()
     except RuntimeError:
         _write_cap_drop_logs(conversation_id, drops)
         return
-    _drop_log_executor.submit(_write_cap_drop_logs, conversation_id, drops)
+    try:
+        loop.run_in_executor(None, _write_cap_drop_logs, conversation_id, drops)
+    except RuntimeError:
+        _write_cap_drop_logs(conversation_id, drops)
 
 
 def _write_cap_drop_logs(conversation_id: str, drops: list[tuple[str, int]]) -> None:
