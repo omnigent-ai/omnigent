@@ -185,7 +185,11 @@ from omnigent.runner.resource_registry import (
     trim_terminal_output,
 )
 from omnigent.runner.resource_routes import register_resource_routes
-from omnigent.runner.session_history import build_session_history, is_cancellation_marker
+from omnigent.runner.session_history import (
+    build_session_history,
+    is_cancellation_marker,
+    unseen_catch_up_items,
+)
 from omnigent.runner.session_init_protocol import (
     RunnerSessionInitEnvelope,
     parse_runner_session_init_envelope,
@@ -10443,9 +10447,9 @@ def create_runner_app(
                 if not all_new:
                     continue
                 new_items = _convert_raw_items_to_input(all_new)
-                _session_histories.setdefault(session_id, []).extend(
-                    new_items,
-                )
+                history = _session_histories.setdefault(session_id, [])
+                # The cursor predates this runner's own recent turns; add only what it missed.
+                history.extend(unseen_catch_up_items(history, new_items))
                 if (
                     session_id not in _active_turns
                     and new_items
@@ -10463,6 +10467,12 @@ def create_runner_app(
                             session_id,
                             next(_CATCH_UP_ACCEPTED_RERUNS),
                         )
+                    trigger = new_items[-1]
+                    if not history or (
+                        history[-1] is not trigger and history[-1].get("id") != trigger.get("id")
+                    ):
+                        # A re-run of a held input still ends its turn's input on that input.
+                        history.append(trigger)
                     _begin_turn_slot(session_id)
                     _publish_turn_status(session_id, "running")
                     agent_id = _session_agent_ids.get(session_id)

@@ -60,6 +60,78 @@ def is_cancellation_marker(item: dict[str, object]) -> bool:
     )
 
 
+def _message_text(content: object) -> str:
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return ""
+    return "".join(
+        text
+        for block in content
+        if isinstance(block, dict) and isinstance(text := block.get("text"), str)
+    )
+
+
+def _held_key(item: _JsonObject) -> tuple[str, str, str] | None:
+    item_type = item.get("type")
+    if item_type in ("function_call", "function_call_output"):
+        call_id = item.get("call_id")
+        return (item_type, str(call_id), "") if call_id else None
+    if item_type == "message":
+        return ("message", str(item.get("role", "user")), _message_text(item.get("content")))
+    return None
+
+
+def unseen_catch_up_items(
+    history: list[_JsonObject], fetched: list[_JsonObject]
+) -> list[_JsonObject]:
+    """
+    Drop the fetched catch-up items that *history* already holds.
+
+    The runner appends its own turns' items to history as they happen, but the
+    catch-up cursor moves only on history loads and scans, so a reconnect scan
+    re-fetches them. Messages match by server item ID, tool items by type and
+    call ID, and messages the runner recorded without an ID by role and text.
+    Each held item matches once. The runner records a turn's assistant text as
+    one message, while the server stores the text before each tool call
+    separately, so a fetched assistant message matches the unmatched part of a
+    held one that contains its text.
+
+    :param history: The session's in-memory harness input.
+    :param fetched: Converted server items newer than the catch-up cursor.
+    :returns: The fetched items the runner has not seen, in server order.
+    """
+    held_ids = {item["id"] for item in history if item.get("type") == "message" and item.get("id")}
+    held: dict[tuple[str, str, str], int] = {}
+    held_assistant_text: list[str] = []
+    for item in history:
+        key = None if item.get("id") in held_ids else _held_key(item)
+        if key is None:
+            continue
+        if key[:2] == ("message", "assistant") and key[2]:
+            held_assistant_text.append(key[2])
+        else:
+            held[key] = held.get(key, 0) + 1
+    unseen: list[_JsonObject] = []
+    for item in fetched:
+        if item.get("type") == "message" and item.get("id") in held_ids:
+            continue
+        key = _held_key(item)
+        if key is not None and key[:2] == ("message", "assistant") and key[2]:
+            text = key[2]
+            index = next(
+                (i for i, held_text in enumerate(held_assistant_text) if text in held_text), None
+            )
+            if index is not None:
+                held_assistant_text[index] = held_assistant_text[index].replace(text, "", 1)
+                continue
+        elif key is not None and held.get(key, 0) > 0:
+            held[key] -= 1
+            continue
+        unseen.append(item)
+    return unseen
+
+
 def build_session_history(
     *,
     _background_tasks: set[asyncio.Task[Any]],
