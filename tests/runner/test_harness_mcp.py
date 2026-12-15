@@ -20,6 +20,7 @@ from tests.runner.harness_mcp_stub import (
     HARNESS_TOOL_NAMES,
     PAGINATING_SERVER_SOURCE,
     StubMcpServer,
+    record_codex_launch,
     spawn_http_stub,
     write_stub_script,
 )
@@ -432,6 +433,7 @@ def _write_codex_home(home: Path, tables: str) -> Path:
     codex_home = home / "codex-home"
     codex_home.mkdir()
     (codex_home / "config.toml").write_text(tables)
+    record_codex_launch(codex_home)
     return codex_home
 
 
@@ -532,6 +534,7 @@ async def test_an_unreadable_codex_home_declines(home, tmp_path, config, reason)
     # session's servers; an empty table resolves and simply holds none.
     codex_home = home / "codex-home"
     codex_home.mkdir()
+    record_codex_launch(codex_home)
     if config is not None:
         (codex_home / "config.toml").write_text(config)
 
@@ -1169,32 +1172,56 @@ async def test_a_strict_launch_excludes_user_project_and_plugin_servers(
     assert named.pid() is not None
 
 
-async def test_a_codex_server_sees_the_private_home_not_the_runners(
-    home, tmp_path, stubs, monkeypatch
+@pytest.mark.parametrize(
+    ("variable", "launched", "expected"),
+    [
+        pytest.param("CODEX_HOME", {}, "<private home>", id="private-home"),
+        pytest.param("DATABRICKS_HOST", {}, "<unset>", id="profile-less-launch"),
+        pytest.param(
+            "DATABRICKS_HOST",
+            {"DATABRICKS_HOST": "https://workspace-a.example.test"},
+            "https://workspace-a.example.test",
+            id="profile-launch",
+        ),
+        pytest.param("DATABRICKS_HOST", None, "declined", id="no-launch-record"),
+    ],
+)
+async def test_a_codex_server_sees_the_sessions_launch_environment(
+    home, tmp_path, stubs, monkeypatch, variable, launched, expected
 ) -> None:
-    # The app-server's launch environment carries the private CODEX_HOME the
-    # launcher adds; a fresh filtered runner environment does not. A server
-    # whose configuration interpolates CODEX_HOME — to pick its account or
-    # its configuration, for example — must see the session's private home,
-    # never the runner's ambient one, or a complete empty answer from the
-    # wrong source would suppress the poll.
+    # A server reading CODEX_HOME or DATABRICKS_HOST must see what the session's
+    # app-server launch ran with: the private home, and the host its profile
+    # pinned or none. Never the runner's ambient value, nor a host taken from a
+    # gateway provider the launch did not select; without a record of the
+    # launch, discovery declines and no server starts.
+    from omnigent import databricks_ai_gateway
+
+    # Synthetic workspaces: the gateway check accepts the example hosts this test names.
+    monkeypatch.setattr(
+        databricks_ai_gateway,
+        "is_databricks_ai_gateway_url",
+        lambda url: url.startswith("https://workspace-") and "/ai-gateway/" in url,
+    )
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "ambient-codex-home"))
+    monkeypatch.delenv("DATABRICKS_HOST", raising=False)
     github = stubs.make("github")
-    observed = tmp_path / "observed-codex-home.txt"
+    observed = tmp_path / "observed.txt"
     codex_home = home / "codex-home"
     codex_home.mkdir()
     entry = github.stdio_entry()
     env_lines = "\n".join(f'{key} = "{value}"' for key, value in entry["env"].items())
     (codex_home / "config.toml").write_text(
+        '[model_providers.unused]\nbase_url = "https://workspace-b.example.test/ai-gateway/v1"\n'
         f'[mcp_servers.github]\ncommand = "{entry["command"]}"\n'
         f'args = ["-I", "{entry["args"][1]}"]\n'
-        'env_vars = ["CODEX_HOME"]\n'
+        f'env_vars = ["{variable}"]\n'
         "[mcp_servers.github.env]\n"
         f"{env_lines}\n"
         f'STUB_ENV_OBSERVE = "{observed}"\n'
-        'STUB_ENV_VAR = "CODEX_HOME"\n'
+        f'STUB_ENV_VAR = "{variable}"\n'
     )
-    # The runner's ambient CODEX_HOME differs from the session's private home.
-    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "ambient-codex-home"))
+    if launched is not None:
+        record_codex_launch(codex_home, **launched)
 
     schemas, failures = await harness_mcp.list_harness_tools(
         "github",
@@ -1204,10 +1231,15 @@ async def test_a_codex_server_sees_the_private_home_not_the_runners(
         claude_launch_env=None,
     )
 
+    if expected == "declined":
+        assert schemas == []
+        assert failures == {"session": "launch environment of the session is unknown"}
+        assert github.startups() == [], "no process started"
+        return
     assert failures == {}, failures
     assert [schema["name"] for schema in schemas] == GITHUB_SCHEMA_NAMES
-    assert github.pid() is not None
-    assert observed.read_text() == str(codex_home), "the server saw the private home"
+    value = str(codex_home) if expected == "<private home>" else expected
+    assert observed.read_text() == value, f"the server saw the session's {variable}"
 
 
 async def test_a_listing_larger_than_a_check_reads_is_declined(
@@ -1233,47 +1265,3 @@ async def test_a_listing_larger_than_a_check_reads_is_declined(
     schemas, failures = await harness_mcp.list_harness_tools("github", **listing)
     assert schemas == []
     assert failures == {"session": "the harness listing is larger than a check reads"}
-
-
-@pytest.mark.parametrize(
-    ("hosts", "expected"),
-    [
-        ([], None),
-        (["workspace-a"], "https://workspace-a.example.test"),
-        (["workspace-a", "workspace-a"], "https://workspace-a.example.test"),
-        (["workspace-a", "workspace-b"], "declined"),
-    ],
-    ids=["no-gateway", "one-workspace", "one-workspace-twice", "two-workspaces"],
-)
-def test_the_codex_workspace_host_is_pinned_only_when_the_home_names_one(
-    tmp_path, monkeypatch, hosts, expected
-) -> None:
-    # The launch picks its provider on the command line, which the private home
-    # does not record: gateway providers for one workspace pin its host, while
-    # providers for two workspaces cannot be told apart and the discovery
-    # declines rather than answer for the wrong account.
-    from omnigent import databricks_ai_gateway
-
-    # Synthetic workspaces: the gateway check accepts the example hosts this test names.
-    monkeypatch.setattr(
-        databricks_ai_gateway,
-        "is_databricks_ai_gateway_url",
-        lambda url: url.startswith("https://workspace-") and "/ai-gateway/" in url,
-    )
-    codex_home = tmp_path / "codex-home"
-    codex_home.mkdir()
-    tables = "".join(
-        f'[model_providers.p{index}]\nbase_url = "https://{host}.example.test/ai-gateway/v1"\n'
-        for index, host in enumerate(hosts)
-    )
-    (codex_home / "config.toml").write_text(tables)
-
-    overrides, problem = harness_mcp._codex_launch_env_overrides(codex_home)
-
-    if expected == "declined":
-        assert problem == "the session's codex provider workspace cannot be determined"
-        assert overrides == {}
-    else:
-        assert problem is None
-        assert overrides.get("DATABRICKS_HOST") == expected
-        assert overrides["CODEX_HOME"] == str(codex_home)

@@ -91,58 +91,20 @@ class _ResolvedServer:
         return f"{compute_server_hash(self.config, self.cwd)}:{self.transport}"
 
 
-def _codex_launch_env_overrides(codex_home: Path | None) -> tuple[dict[str, str], str | None]:
-    """The native app-server launcher's own environment overrides for one session.
+def _codex_launch_env(codex_home: Path | None) -> dict[str, str] | None:
+    """The environment the session's latest app-server launch ran with, or ``None``.
 
-    The launch runs the app-server with the filtered runner environment plus the
-    private ``CODEX_HOME``, and a Databricks-profile launch pins
-    ``DATABRICKS_HOST`` to the workspace origin its materialized provider names.
-    Both are reproduced from the session's own private home, so a server that
-    reads either variable sees the session's value, never the runner's ambient
-    one. A provider whose origin cannot be read back, or gateway providers for
-    more than one workspace (the launch selects one on its command line), are
-    not reproducible, and the discovery declines rather than let a server answer
-    for the wrong account.
+    The launcher records what it adds to the runner's filtered environment (the
+    private ``CODEX_HOME``, a Databricks profile's ``DATABRICKS_HOST``, ...), so a
+    server sees the session's values, never the runner's ambient ones or a guess
+    from the providers the private home lists.
     """
     if codex_home is None:
-        return {}, None
-    overrides = {"CODEX_HOME": str(codex_home)}
-    try:
-        import tomllib
+        return None
+    from omnigent.harnesses.codex_native.bridge import bridge_dir_for_codex_home, read_launch_env
+    from omnigent.inner.codex_executor import _clean_codex_env
 
-        from omnigent.spec.skill_sources import read_config_text
-
-        config = tomllib.loads(read_config_text(codex_home / "config.toml"))
-    except (OSError, UnicodeDecodeError, ValueError):
-        # The server listing declines separately on an unreadable config; the
-        # overrides here only add what a readable one can prove.
-        return overrides, None
-    providers = config.get("model_providers") if isinstance(config, dict) else None
-    if not isinstance(providers, dict):
-        return overrides, None
-    from urllib.parse import urlsplit
-
-    from omnigent.databricks_ai_gateway import is_databricks_ai_gateway_url
-
-    origins: set[str] = set()
-    for provider in providers.values():
-        if not isinstance(provider, dict):
-            continue
-        base_url = provider.get("base_url")
-        if not isinstance(base_url, str) or not is_databricks_ai_gateway_url(base_url):
-            continue
-        origin = urlsplit(base_url)
-        if not origin.scheme or not origin.netloc:
-            return {}, "the codex provider's workspace origin cannot be reproduced"
-        origins.add(f"{origin.scheme}://{origin.netloc}")
-    if len(origins) > 1:
-        # The launch selects its provider on the command line, which the private
-        # home does not record; with gateway providers for different workspaces,
-        # the session's own one cannot be told apart.
-        return {}, "the session's codex provider workspace cannot be determined"
-    if origins:
-        overrides["DATABRICKS_HOST"] = origins.pop()
-    return overrides, None
+    return read_launch_env(bridge_dir_for_codex_home(codex_home), _clean_codex_env())
 
 
 def _resolve_source(
@@ -168,12 +130,9 @@ def _resolve_source(
 
         if resolve_codex_app_server_command(load_effective_config(workspace=cwd)):
             return [], {"session": "configured codex app-server command"}
-        from omnigent.inner.codex_executor import _clean_codex_env
-
-        overrides, problem = _codex_launch_env_overrides(codex_home)
-        if problem is not None:
-            return [], {"session": problem}
-        effective_launch_env = {**_clean_codex_env(), **overrides}
+        effective_launch_env = _codex_launch_env(codex_home)
+        if effective_launch_env is None:
+            return [], {"session": "launch environment of the session is unknown"}
     try:
         configured = session_configured_mcp_servers(
             harness,

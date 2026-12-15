@@ -10,10 +10,12 @@ from unittest.mock import AsyncMock
 import pytest
 
 from omnigent.harnesses.codex_native import app_server
+from omnigent.harnesses.codex_native.bridge import read_launch_env
 from omnigent.harnesses.codex_native.stderr_diagnostics import (
     CODEX_DIAGNOSTIC_RUST_LOG,
     codex_app_server_diagnostic_env,
 )
+from omnigent.inner.codex_executor import _clean_codex_env
 from omnigent.process_logging import HARNESS_STDERR_ENABLED_ENV_VAR
 
 
@@ -134,6 +136,8 @@ async def test_app_server_start_respects_logging_opt_in_and_operator_passthrough
             host_filter if host_filter is not None else CODEX_DIAGNOSTIC_RUST_LOG
         )
     assert spawn_env == expected
+    # The spawn records its environment, so a reader rebuilds exactly what it ran with.
+    assert read_launch_env(tmp_path / "bridge", _clean_codex_env()) == spawn_env
     if operator_passthrough:
         forwarded_filter = spawn_env.get("RUST_LOG")
         assert forwarded_filter == host_filter

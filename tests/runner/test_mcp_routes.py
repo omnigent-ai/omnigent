@@ -767,7 +767,7 @@ async def test_a_codex_session_journey_serves_its_private_home(
     codex_home = codex_home_for_bridge_dir(bridge_dir_for_bridge_id(SESSION))
     codex_home.mkdir(parents=True, exist_ok=True)
     from tests._helpers.live_server import reserve_port
-    from tests.runner.harness_mcp_stub import spawn_http_stub
+    from tests.runner.harness_mcp_stub import record_codex_launch, spawn_http_stub
 
     with reserve_port() as held:
         port = held.getsockname()[1]
@@ -775,6 +775,7 @@ async def test_a_codex_session_journey_serves_its_private_home(
     (codex_home / "config.toml").write_text(
         f'[mcp_servers.github]\nurl = "http://127.0.0.1:{port}/mcp"\n'
     )
+    record_codex_launch(codex_home)
     h = Harness(runtime_cwd=tmp_path, harness_name="codex-native", workspace=tmp_path)
     _, listed = await h.execute({"method": "tools/list", "harness_tools": {"source": "github"}})
     _, called = await h.execute(
@@ -1855,7 +1856,11 @@ async def test_a_runner_only_secret_never_reaches_a_codex_transport(
         codex_home_for_bridge_dir,
     )
     from tests._helpers.mcp_disabled_servers import isolate_codex_system_layers
-    from tests.runner.harness_mcp_stub import StubMcpServer, write_stub_script
+    from tests.runner.harness_mcp_stub import (
+        StubMcpServer,
+        record_codex_launch,
+        write_stub_script,
+    )
 
     # The machine's system Codex layers must not add servers to this listing.
     isolate_codex_system_layers(monkeypatch, tmp_path / "codex-system")
@@ -1876,6 +1881,7 @@ async def test_a_runner_only_secret_never_reaches_a_codex_transport(
         f'STUB_MARKER_OBSERVE = "{marker_observed}"\n'
         'TOKEN = "${RUNNER_ONLY_SECRET}"\n'
     )
+    record_codex_launch(codex_home)
     h = Harness(harness_name="codex-native", workspace=tmp_path)
     _, listed = await h.execute({"method": "tools/list", "harness_tools": {"source": "github"}})
 

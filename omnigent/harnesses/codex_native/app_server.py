@@ -55,6 +55,7 @@ from omnigent.harnesses.codex_native.bridge import (
     read_codex_home_config_model,
     read_unmirrored_codex_settings,
     record_certificate_failure,
+    write_launch_env,
     write_policy_hook_config,
 )
 from omnigent.harnesses.codex_native.diagnostics import collect_codex_startup_diagnostics
@@ -2746,6 +2747,11 @@ class CodexNativeAppServer:
         proc_env = codex_app_server_diagnostic_env(
             {**self.env, "CODEX_HOME": str(self.codex_home)}
         )
+        try:
+            write_launch_env(self.bridge_dir, _clean_codex_env(), proc_env)
+        except OSError:
+            # Without a record, readers of the session's environment decline.
+            _logger.warning("codex-native: could not record the app-server launch environment")
         self.process_owner_lock = acquire_codex_native_process_owner_lock()
         try:
             self.proc = await asyncio.create_subprocess_exec(

@@ -149,6 +149,20 @@ class StubMcpServer:
         return True
 
 
+def record_codex_launch(codex_home: Path, **added: str) -> None:
+    """Record a launch of ``codex_home``'s session the way its app-server spawn does.
+
+    The launch adds the private ``CODEX_HOME`` and any ``added`` variables to the
+    runner's filtered environment, e.g. ``DATABRICKS_HOST`` for a profile launch.
+    """
+    from omnigent.harnesses.codex_native.bridge import bridge_dir_for_codex_home, write_launch_env
+    from omnigent.inner.codex_executor import _clean_codex_env
+
+    base = _clean_codex_env()
+    launched = {**base, "CODEX_HOME": str(codex_home), **added}
+    write_launch_env(bridge_dir_for_codex_home(codex_home), base, launched)
+
+
 def write_stub_script(root: Path) -> Path:
     """Write the shared stub server script once per test root."""
     script = root / "stub_mcp_server.py"
