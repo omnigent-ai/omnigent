@@ -1,3 +1,4 @@
+import { setSidebarWidth } from "@/test/sidebarTestHelpers";
 // Guard sidebar navigation, ownership filters, shared-project recovery and session actions.
 import genieCodeLogo from "@/assets/genie-code-logo.svg";
 import {
@@ -437,6 +438,8 @@ beforeEach(() => {
   useSessionWorktreesMock.mockReset();
   useSessionWorktreesMock.mockReturnValue({ data: undefined });
   localStorage.clear();
+  // Existing scenarios pin the wide layout; narrow rows get their own coverage.
+  setSidebarWidth(400);
   resetReadStateForTests();
   clearSessionDrafts();
   clearOptimisticTitles();
@@ -1477,6 +1480,7 @@ describe("Sidebar session list", () => {
   });
 
   it("docks the settings menu beside the page on a wide phone, collapsing from its header", () => {
+    setSidebarWidth(320);
     const mediaQuery = window.matchMedia("(max-width: 1180.98px)");
     const matchMedia = vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
       ...mediaQuery,

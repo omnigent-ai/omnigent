@@ -6,7 +6,7 @@ import type { Conversation } from "@/hooks/useConversations";
 import type * as SessionIndicatorModule from "@/hooks/useSessionIndicatorState";
 import { sessionRowsPage } from "@/lib/sidebarData";
 import type { ConversationsInfiniteData } from "@/lib/sessionListCache";
-import { renderSidebar } from "@/test/sidebarTestHelpers";
+import { renderSidebar, setSidebarWidth } from "@/test/sidebarTestHelpers";
 import { conversation } from "@/test/sidebarMockHelpers";
 
 const indicatorCalls = vi.hoisted(() => ({ count: 0 }));
@@ -67,6 +67,7 @@ describe("Sidebar row renders on a session update", () => {
       }),
     );
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    setSidebarWidth(320);
     renderSidebar({ route: "/", features: {}, queryClient });
     await screen.findByText("Session 100");
     await act(async () => {});
@@ -81,5 +82,14 @@ describe("Sidebar row renders on a session update", () => {
 
     expect(indicatorCalls.count).toBeGreaterThan(0);
     expect(indicatorCalls.count).toBeLessThanOrEqual(5);
+
+    // A resize within the same narrow band re-renders the sidebar but no rows.
+    indicatorCalls.count = 0;
+    setSidebarWidth(350);
+    expect(indicatorCalls.count).toBe(0);
+    setSidebarWidth(400);
+    indicatorCalls.count = 0;
+    setSidebarWidth(420);
+    expect(indicatorCalls.count).toBe(0);
   });
 });
