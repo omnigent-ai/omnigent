@@ -1084,35 +1084,46 @@ async def test_an_unusable_answer_sends_the_poll_and_keeps_the_cursor(
 
 
 @pytest.mark.parametrize(
-    ("body", "reason"),
+    ("body", "projected", "expected"),
     [
+        pytest.param({"result": {"output": "[]"}}, True, {"output": "[]"}, id="an-answer"),
+        pytest.param({"result": {"output": "[]"}}, False, None, id="no-projection-header"),
         pytest.param(
             {"error": {"code": -32000, "message": "boom"}, "result": {"output": "[]"}},
-            "jsonrpc-error",
+            True,
+            None,
+            id="jsonrpc-error",
         ),
-        pytest.param({"result": {"input_required": {"inputRequests": []}}}, "input-required"),
-        pytest.param({"result": None}, "no-result"),
-        pytest.param(["not", "an", "object"], "not-a-dict"),
+        pytest.param(
+            {"result": {"input_required": {"inputRequests": []}}},
+            True,
+            None,
+            id="input-required",
+        ),
+        pytest.param({"result": ["not", "a", "mapping"]}, True, None, id="result-not-a-mapping"),
+        pytest.param(["not", "an", "object"], True, None, id="not-a-dict"),
     ],
 )
 async def test_a_reply_that_cannot_be_an_answer_is_refused_before_the_adapter(
-    body, reason
+    body, projected, expected
 ) -> None:
-    # The refusal guards: an error reply and an input request never reach the
-    # adapter, so no fabricated output can turn them into a check answer. A
-    # real response envelope, so each case reaches its own guard — remove a
-    # guard and its case fails.
+    # The refusal guards: a reply without the projection header, an error reply and
+    # an input request never reach the adapter, so no fabricated output can turn them
+    # into a check answer. A real response envelope, so each case reaches its own
+    # guard, and the answering control shows the rest of the envelope passes.
     import httpx
 
     from omnigent.server.scheduled.fire import _runner_result
 
+    headers = {TRIGGER_CHECK_PROJECTED_HEADER: "1"} if projected else {}
+
     def answer(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, content=json.dumps(body).encode())
+        return httpx.Response(200, content=json.dumps(body).encode(), headers=headers)
 
     async with httpx.AsyncClient(
         base_url="http://runner", transport=httpx.MockTransport(answer)
     ) as runner:
-        assert await _runner_result(runner, "session-1", {"method": "tools/call"}) is None, reason
+        assert await _runner_result(runner, "session-1", {"method": "tools/call"}) == expected
 
 
 async def test_an_adapter_error_sends_the_poll(store, monkeypatch) -> None:

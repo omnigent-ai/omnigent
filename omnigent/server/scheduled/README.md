@@ -449,8 +449,10 @@ source (a registered adapter, a session, and a poll recorded within the last hou
 asks the session's runner for one coarse search. A complete answer with no unseen items
 skips the poll; anything else sends it. Each check costs at most two `tools/list`s (the
 session's own, and the harness's only when the session's listing serves no usable search
-tool), five `tools/call`s, and one conditional label write; every reply is size-bounded,
-and a listing over the tool or byte caps is no answer. Through the harness, the listing
+tool), five `tools/call`s, and one conditional label write. Each request names what the
+runner may send back (the adapter's search tools for a listing, the reply fields it reads
+for a call); the runner sends only that and marks the reply, and a reply without the mark,
+over 256 KiB, or over the tool caps is no answer. Through the harness, the listing
 starts each matching server (at most 8) and each call starts its server again, so one
 check can start up to 13 server processes or connections; with a 30-second cadence that
 is up to twice a minute per trigger. A deployment's hook registers or
@@ -495,9 +497,12 @@ the SHA-256 of the trigger's task ID:
   agent then stops early or fails, so work it left undone waits for the
   safety-net poll, not the next normal poll.
 
-Every check state write is one conditional store transaction: it applies only while the
-since, seen and accepted labels still hold the values the check read, so a stale write
-is a no-op however late it lands, and a store without the primitive never checks. The
+Every write a check makes is one conditional store transaction: it applies only while
+the since, seen and accepted labels still hold the values the check read, so a stale
+write is a no-op however late it lands, and a store without the primitive never checks.
+The accepted-poll count a delivered prompt records is a plain label write; a check that
+read the label before it lands makes its own write a no-op, so that race costs at most
+an extra poll. The
 coverage labels' provenance is the server-first rollout: every server replica must run
 a version that rejects client writes to these three namespaces — labels patches and
 create-time stripping both do — before the feature is enabled, because only servers
