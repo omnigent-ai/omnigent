@@ -2716,10 +2716,22 @@ def test_a_viewer_write_that_lands_after_deletion_is_still_cleaned_up(
         "data.v1.create",
         {"collection": "progress", "id": "b1", "value": {}, "operation_id": "b1"},
     )
-    # Alice's request resolved her registration before the deletion.
+    # Alice's request resolves her registration and is authorized; her account is deleted while
+    # its write is under way, as the write first makes a folder of her files, so the folders it
+    # goes on to make and the record it commits land after the deletion.
     old_alice = service("alice")
-    assert accounts.delete_user("alice") is True
     late_write = {"collection": "progress", "id": "a1", "value": {}, "operation_id": "a1"}
+    deleted: list[bool] = []
+    started: list[bool] = []
+    real_mkdir = os.mkdir
+
+    def deleting_mkdir(path, *args, **keywords):  # type: ignore[no-untyped-def]
+        if not started:  # once: the deletion's own cleanup makes folders too
+            started.append(True)
+            deleted.append(accounts.delete_user("alice"))
+        real_mkdir(path, *args, **keywords)
+
+    monkeypatch.setattr(os, "mkdir", deleting_mkdir)
 
     if ending == "fails-after-the-commit":
         # The record's file is linked, then the create-index link after it fails at the
@@ -2755,6 +2767,7 @@ def test_a_viewer_write_that_lands_after_deletion_is_still_cleaned_up(
             )
         assert clock[0] == 1060.0  # the deadline passed after the record's link, as intended
     monkeypatch.undo()
+    assert deleted == [True]  # during the write, after its authorization
 
     from omnigent.spaces.accounts import DeletedAccountSpaces
 
