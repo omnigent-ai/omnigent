@@ -16133,6 +16133,7 @@ async def _handle_mcp_tools_call(
     execute_tool: Callable[[dict[str, Any], dict[str, str] | None], Awaitable[dict[str, Any]]]
     | None = None,
     credential_user: str | None = None,
+    ancestry: dict[str, Conversation | None] | None = None,
 ) -> Response:
     """
     Handle a ``tools/call`` JSON-RPC request for the MCP proxy endpoint.
@@ -16173,6 +16174,7 @@ async def _handle_mcp_tools_call(
         authenticated caller for direct calls, or ``None`` when unknown.
     :param credential_user: Authenticated caller whose registry grant is used;
         independent of the initiating policy actor.
+    :param ancestry: Conversation rows already loaded by this request's access checks.
     :returns: A JSON-RPC 2.0 response carrying the tool result as MCP
         ``content`` blocks, an ``InputRequiredResult`` on ASK, or an
         error response when the call is denied, the runner is
@@ -16290,6 +16292,7 @@ async def _handle_mcp_tools_call(
                 permission_store,
                 conversation_store,
                 conversation=conv,
+                ancestry=ancestry,
             )
         ):
             return _mcp_error_response(rpc_id, -32000, "Approval does not match this call")

@@ -377,4 +377,5 @@ class McpPolicyAdapter:
             credential_user=context.credential_user,
             request=request,
             execute_tool=execute,
+            ancestry=context.ancestry,
         )

@@ -9636,21 +9636,38 @@ async def test_mcp_relay_tool_call_ask_approval_persists_checkpoint(
     agent = await create_test_agent(
         auth_client, user=alice, guardrails=_COST_GUARD_SOFT_GUARDRAILS
     )
-    sid = agent["_session_id"]
-    await _share_editor(auth_client, sid, alice, bob)
+    parent_session_id = agent["_session_id"]
+    await _share_editor(auth_client, parent_session_id, alice, bob)
     other_session = await _create_session(auth_client, agent["id"])
     store = SqlAlchemyConversationStore(db_uri)
+    sid = store.create_conversation(
+        kind="sub_agent", parent_conversation_id=parent_session_id, agent_id=agent["id"]
+    ).id
     binding = "test-approval-turn-runner"
     store.set_runner_id(sid, token_bound_runner_id(binding))
     executions: list[dict[str, Any]] = []
     evaluations = []
     actor_access_checks = []
+    conversation_reads = []
+    actor_access_parent_reads = []
     evaluate = orchestration._evaluate_policy_with_fresh_engine
     check_access = orchestration.check_session_access
+    get_conversation = SqlAlchemyConversationStore.get_conversation
+
+    def capture_conversation_read(self, conversation_id, *args, **kwargs):
+        conversation_reads.append(conversation_id)
+        return get_conversation(self, conversation_id, *args, **kwargs)
 
     def capture_actor_access(user_id, session_id, required_level, *args, **kwargs):
         actor_access_checks.append((user_id, session_id, required_level))
-        return check_access(user_id, session_id, required_level, *args, **kwargs)
+        reads_before = len(conversation_reads)
+        allowed = check_access(user_id, session_id, required_level, *args, **kwargs)
+        actor_access_parent_reads.extend(
+            conversation_id
+            for conversation_id in conversation_reads[reads_before:]
+            if conversation_id == parent_session_id
+        )
+        return allowed
 
     async def capture_evaluation(session_id, spec, conversation_store, conv, context):
         evaluations.append(context)
@@ -9664,6 +9681,7 @@ async def test_mcp_relay_tool_call_ask_approval_persists_checkpoint(
 
     monkeypatch.setattr(orchestration, "_evaluate_policy_with_fresh_engine", capture_evaluation)
     monkeypatch.setattr(orchestration, "check_session_access", capture_actor_access)
+    monkeypatch.setattr(SqlAlchemyConversationStore, "get_conversation", capture_conversation_read)
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(runner_response), base_url="http://runner.test"
     ) as runner:
@@ -9700,12 +9718,14 @@ async def test_mcp_relay_tool_call_ask_approval_persists_checkpoint(
             )
             assert not executions
             assert not actor_access_checks
-            assert (store.get_conversation(sid).session_state or {}).get(_ASK_APPROVED_KEY) is None
+            assert (store.get_conversation(parent_session_id).session_state or {}).get(
+                _ASK_APPROVED_KEY
+            ) is None
 
             await _forward_user_input(store, sid, created_by=bob)
             assert store.get_conversation(sid).labels[_TURN_ACTOR_LABEL] == bob
             if actor_access_revoked:
-                SqlAlchemyPermissionStore(db_uri).revoke(alice, sid)
+                SqlAlchemyPermissionStore(db_uri).revoke(alice, parent_session_id)
             approval = await auth_client.post(
                 f"/v1/sessions/{sid}/events",
                 headers={"X-Forwarded-Email": credential_user},
@@ -9727,10 +9747,11 @@ async def test_mcp_relay_tool_call_ask_approval_persists_checkpoint(
                 assert refused["error"]["code"] == -32000, refused
                 assert not executions
                 assert _pending_policy_ask_writes.get(elicitation_id) is pending
-                assert (store.get_conversation(sid).session_state or {}).get(
+                assert (store.get_conversation(parent_session_id).session_state or {}).get(
                     _ASK_APPROVED_KEY
                 ) is None
                 assert actor_access_checks == [(alice, sid, LEVEL_EDIT)]
+                assert not actor_access_parent_reads, actor_access_parent_reads
                 assert len(evaluations) == 1
                 return
             for params, target in [
@@ -9754,7 +9775,9 @@ async def test_mcp_relay_tool_call_ask_approval_persists_checkpoint(
             assert executions == [
                 {"method": "tools/call", "params": {"name": "mcp__test__echo", "arguments": {}}}
             ]
-            assert (store.get_conversation(sid).session_state or {}).get(_ASK_APPROVED_KEY) == 0.05
+            assert (store.get_conversation(parent_session_id).session_state or {}).get(
+                _ASK_APPROVED_KEY
+            ) == 0.05
             assert [context.phase for context in evaluations] == [
                 Phase.TOOL_CALL,
                 Phase.TOOL_CALL,
@@ -9766,6 +9789,7 @@ async def test_mcp_relay_tool_call_ask_approval_persists_checkpoint(
             assert replay["error"]["message"] == "Elicitation not found or already resolved"
             assert len(executions) == 1
             assert actor_access_checks == ([(alice, sid, LEVEL_EDIT)] if has_turn_actor else [])
+            assert not actor_access_parent_reads, actor_access_parent_reads
         finally:
             if elicitation_id is not None:
                 _pending_policy_ask_writes.pop(elicitation_id, None)

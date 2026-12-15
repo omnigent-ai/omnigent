@@ -670,8 +670,14 @@ def register_agent_routes(
             )
 
         user_id = _require_user(request, auth_provider)
+        ancestry: dict[str, Conversation | None] = {}
         await _require_access(
-            user_id, session_id, LEVEL_EDIT, permission_store, conversation_store
+            user_id,
+            session_id,
+            LEVEL_EDIT,
+            permission_store,
+            conversation_store,
+            ancestry=ancestry,
         )
 
         # Parse JSON-RPC body. Return a parse-error response (not HTTP
@@ -773,6 +779,7 @@ def register_agent_routes(
                 actor=actor,
                 credential_user=user_id,
                 request=request,
+                ancestry=ancestry,
             )
 
         return _mcp_error_response(rpc_id, -32601, f"Method not found: {method!r}")
