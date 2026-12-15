@@ -5167,8 +5167,8 @@ async def _drive_terminal_resolved_elicitation_from_store(
     if data.call_id in _recent_mirrored_tool_calls:
         return
     if not any(
-        parked.session_id == session_id and not parked.resolved_elsewhere.is_set()
-        for parked in _harness_parked_elicitations.values()
+        not parked.resolved_elsewhere.is_set()
+        for parked in _harness_parked_elicitations.for_session(session_id)
     ):
         return
     try:

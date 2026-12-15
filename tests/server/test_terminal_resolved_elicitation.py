@@ -38,6 +38,7 @@ from typing import Any
 
 import pytest
 
+from omnigent.db.db_models import workspace_scope
 from omnigent.entities.conversation import (
     ConversationItem,
     FunctionCallData,
@@ -125,6 +126,15 @@ def _park(
     )
     _harness_parked_elicitations[elicitation_id] = parked
     return parked
+
+
+class _CountingSessionId(str):
+    comparisons = 0
+    __hash__ = str.__hash__
+
+    def __eq__(self, other: object) -> bool:
+        type(self).comparisons += 1
+        return super().__eq__(other)
 
 
 def _function_call_item(call_id: str, name: str, tool_input: dict[str, Any]) -> ConversationItem:
@@ -284,6 +294,72 @@ def test_already_resolved_candidate_is_skipped() -> None:
     assert b.resolved_elsewhere.is_set()
 
 
+def test_repark_keeps_first_match_order_and_replacement_cleanup() -> None:
+    original = _park("e_first", "Bash", {"command": "ls"})
+    second = _park("e_second", "Bash", {"command": "ls"})
+    replacement = _park("e_first", "Bash", {"command": "ls"})
+
+    assert _harness_parked_elicitations.for_session(SESSION) == [replacement, second]
+    # An older waiter's identity-guarded cleanup must leave the re-park intact.
+    if _harness_parked_elicitations.get("e_first") is original:
+        _harness_parked_elicitations.pop("e_first", None)
+    sessions_route._signal_terminal_resolved_harness_elicitation(
+        SESSION, "Bash", {"command": "ls"}
+    )
+    assert replacement.resolved_elsewhere.is_set()
+    assert not original.resolved_elsewhere.is_set()
+    assert not second.resolved_elsewhere.is_set()
+
+    assert _harness_parked_elicitations.pop("e_first") is replacement
+    del _harness_parked_elicitations["e_second"]
+    assert _harness_parked_elicitations.for_session(SESSION) == []
+    assert _harness_parked_elicitations._by_session.get(SESSION) is None
+    assert _harness_parked_elicitations.pop("e_first", default=None) is None
+    with pytest.raises(KeyError):
+        _harness_parked_elicitations.pop("e_first")
+
+
+def test_parked_session_index_preserves_mapping_mutations() -> None:
+    moved = _park("e_first", "Bash", {"command": "ls"}, session_id="conv_other")
+    second = _park("e_second", "Bash", {"command": "pwd"})
+    replacement = _ParkedHarnessElicitation(
+        session_id=SESSION,
+        tool_name="Bash",
+        tool_input={"command": "ls"},
+        resolved_elsewhere=asyncio.Event(),
+    )
+
+    assert _harness_parked_elicitations.setdefault("e_first", replacement) is moved
+    _harness_parked_elicitations.update({"e_first": replacement})
+    assert _harness_parked_elicitations.for_session("conv_other") == []
+    assert _harness_parked_elicitations.for_session(SESSION) == [replacement, second]
+    assert _harness_parked_elicitations.values() == [replacement, second]
+    _harness_parked_elicitations.clear()
+    assert _harness_parked_elicitations.setdefault("e_new", replacement) is replacement
+    assert _harness_parked_elicitations.for_session(SESSION) == [replacement]
+
+
+def test_parked_session_index_is_workspace_scoped_and_reset_globally() -> None:
+    with workspace_scope(111):
+        first = _park("e_shared", "Bash", {"command": "ls"})
+    with workspace_scope(222):
+        second = _park("e_shared", "Bash", {"command": "pwd"})
+        assert _harness_parked_elicitations.for_session(SESSION) == [second]
+    with workspace_scope(111):
+        assert _harness_parked_elicitations.for_session(SESSION) == [first]
+        del _harness_parked_elicitations["e_shared"]
+        assert _harness_parked_elicitations.for_session(SESSION) == []
+    with workspace_scope(222):
+        assert _harness_parked_elicitations.get("e_shared") is second
+    with workspace_scope(111):
+        _park("e_shared", "Bash", {"command": "ls"})
+        _harness_parked_elicitations.clear()
+        assert _harness_parked_elicitations.for_session(SESSION) == []
+    with workspace_scope(222):
+        assert _harness_parked_elicitations.for_session(SESSION) == []
+        assert _harness_parked_elicitations.get("e_shared") is None
+
+
 def test_drive_mirrored_output_resolves_matching_parked_prompt() -> None:
     """
     End-to-end server path: a mirrored ``function_call`` caches the tool
@@ -302,6 +378,31 @@ def test_drive_mirrored_output_resolves_matching_parked_prompt() -> None:
 
     assert a.resolved_elsewhere.is_set()
     assert not b.resolved_elsewhere.is_set()
+
+
+@pytest.mark.parametrize("unrelated_prompts", [32, 1024])
+def test_cached_results_do_not_scan_other_sessions(unrelated_prompts: int) -> None:
+    for index in range(unrelated_prompts):
+        _park(
+            f"e_other_{index}",
+            "Bash",
+            {"command": "ls"},
+            session_id=_CountingSessionId(f"conv_other_{index}"),
+        )
+    matching = _park("e_matching", "Bash", {"command": "ls"})
+    sibling = _park("e_sibling", "Bash", {"command": "pwd"})
+    sessions_route._drive_terminal_resolved_elicitation(
+        SESSION, _function_call_item("toolu_a", "Bash", {"command": "ls"})
+    )
+    output = _function_call_output_item("toolu_a")
+    _CountingSessionId.comparisons = 0
+
+    for _ in range(100):
+        sessions_route._drive_terminal_resolved_elicitation(SESSION, output)
+
+    assert matching.resolved_elsewhere.is_set()
+    assert not sibling.resolved_elsewhere.is_set()
+    assert _CountingSessionId.comparisons == 0
 
 
 def test_drive_output_without_known_call_id_is_noop() -> None:
@@ -377,17 +478,30 @@ def _record_list_items(store: SqlAlchemyConversationStore) -> list[str]:
     return reads
 
 
-async def test_store_fallback_skips_store_without_a_parked_prompt(db_uri: str) -> None:
+@pytest.mark.parametrize("unrelated_prompts", [1, 32, 1024])
+async def test_store_fallback_skips_store_without_a_parked_prompt(
+    db_uri: str, unrelated_prompts: int
+) -> None:
     """With nothing parked for the session, a cache miss reads nothing."""
     store, session_id = _store_with_mirrored_call(db_uri, "toolu_q", "Bash", {"command": "ls"})
-    _park("e_elsewhere", "Bash", {"command": "ls"}, session_id="conv_other")
+    for index in range(unrelated_prompts):
+        _park(
+            f"e_other_{index}",
+            "Bash",
+            {"command": "ls"},
+            session_id=_CountingSessionId(f"conv_other_{index}"),
+        )
     reads = _record_list_items(store)
+    output = _function_call_output_item("toolu_q")
+    _CountingSessionId.comparisons = 0
 
-    await sessions_route._drive_terminal_resolved_elicitation_from_store(
-        session_id, _function_call_output_item("toolu_q"), store
-    )
+    for _ in range(100):
+        await sessions_route._drive_terminal_resolved_elicitation_from_store(
+            session_id, output, store
+        )
 
     assert reads == []
+    assert _CountingSessionId.comparisons == 0
 
 
 async def test_store_fallback_skips_store_on_a_cache_hit(db_uri: str) -> None:

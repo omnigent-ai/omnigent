@@ -1166,10 +1166,8 @@ def _signal_terminal_resolved_harness_elicitation_impl(
     """
     candidates = [
         parked
-        for parked in _harness_parked_elicitations.values()
-        if parked.session_id == session_id
-        and parked.tool_name == tool_name
-        and not parked.resolved_elsewhere.is_set()
+        for parked in _harness_parked_elicitations.for_session(session_id)
+        if parked.tool_name == tool_name and not parked.resolved_elsewhere.is_set()
     ]
     if not candidates:
         return
