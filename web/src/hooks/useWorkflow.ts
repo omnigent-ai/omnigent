@@ -3,7 +3,7 @@ import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tansta
 import type { SavedWorkflow } from "@/hooks/useSavedWorkflows";
 import { authenticatedFetch } from "@/lib/identity";
 import type { JournalEntry, JournalPlanStep } from "@/lib/sessionJournal";
-import type { WorkflowRun } from "@/lib/workflowRuns";
+import { isWorkflowRunWorking, type WorkflowRun } from "@/lib/workflowRuns";
 import type { WorkflowStep } from "@/lib/workflowGraphLayout";
 import { ApiError, apiErrorFromResponse } from "@/lib/sessionsApi";
 
@@ -29,6 +29,8 @@ export class WorkflowNotFoundError extends Error {
 }
 
 const RUNS_PAGE = 20;
+const RUNS_REFRESH_MS = 10_000;
+const IDLE_RUNS_REFRESH_MS = 60_000;
 
 function workflowPath(workflowId: string): string {
   return `/v1/workflows/${encodeURIComponent(workflowId)}`;
@@ -192,6 +194,23 @@ interface RunsPage {
   nextCursor: string | null;
 }
 
+function hasActiveWorkflowRun(run: WorkflowRun): boolean {
+  return (
+    isWorkflowRunWorking(run) ||
+    (run.isCurrent && run.progress.needsInput > 0) ||
+    run.descendantRunsActive === true ||
+    (run.descendantRuns?.some(hasActiveWorkflowRun) ?? false)
+  );
+}
+
+function runsRefreshInterval(pages: RunsPage[] | undefined, parent?: WorkflowRun): number {
+  return pages === undefined ||
+    (parent !== undefined && hasActiveWorkflowRun(parent)) ||
+    pages.some((page) => page.runs.some(hasActiveWorkflowRun))
+    ? RUNS_REFRESH_MS
+    : IDLE_RUNS_REFRESH_MS;
+}
+
 interface RawRun {
   id: string;
   plan_graph_revision?: string | number | null;
@@ -285,9 +304,9 @@ export function useWorkflowRuns(workflowId: string, sessionId?: string) {
     initialPageParam: null as string | null,
     getNextPageParam: (page) => page.nextCursor,
     enabled: workflowId !== "",
-    staleTime: 10_000,
-    // Other sessions and automations can start runs while this page stays open.
-    refetchInterval: 10_000,
+    staleTime: RUNS_REFRESH_MS,
+    // Keep discovering out-of-band runs without polling settled histories at the active rate.
+    refetchInterval: (query) => runsRefreshInterval(query.state.data?.pages),
   });
 }
 
@@ -311,8 +330,8 @@ export function useWorkflowRunDescendants(workflowId: string, run: WorkflowRun, 
     initialPageParam: cursor,
     getNextPageParam: (page) => page.nextCursor,
     enabled: enabled && cursor !== null,
-    staleTime: 10_000,
-    // Loaded pages keep up with their runs, as the first page does.
-    refetchInterval: 10_000,
+    staleTime: RUNS_REFRESH_MS,
+    // The parent also reports activity beyond the loaded descendant pages.
+    refetchInterval: (query) => runsRefreshInterval(query.state.data?.pages, run),
   });
 }
