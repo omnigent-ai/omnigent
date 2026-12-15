@@ -45,6 +45,9 @@ vi.mock("@/projectHome/FactoryOptInField", async () => {
   };
 });
 
+// Saves on its own, apart from this form; covered by its own tests.
+vi.mock("./ProjectMcpDisabledField", () => ({ ProjectMcpDisabledField: () => null }));
+
 vi.mock("@/lib/projectsApi", () => ({
   getProject: vi.fn(),
   updateProjectConfig: vi.fn(),
