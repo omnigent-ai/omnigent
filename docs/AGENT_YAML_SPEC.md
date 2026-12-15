@@ -114,6 +114,27 @@ authoritative approval surface; supported one-time tool approvals can also be
 mirrored into Chat cards, while persistent trust choices remain explicit Kiro
 TUI/flag actions. See `kiro-native-elicitation.md`.
 
+### Harness choices
+
+`allowed_harnesses` lists harnesses a session may run instead of
+`executor.harness`. The web New Chat picker offers the declared harness plus
+this list, and session create rejects any other `harness_override` for the
+agent. Without the list, the picker offers every Agent SDK harness. Add `auto`
+to offer Smart Routing.
+
+```yaml
+executor:
+  harness: claude-sdk
+  model: databricks-claude-sonnet-4-6
+  allowed_harnesses: [genie, codex]
+```
+
+On a sub-agent, the same list bounds the `harness` a parent may pass to
+`sys_session_send`. With `inherit_parent_harness: true`, a sub-agent dispatched
+without a `harness` runs its parent session's harness when that harness is in
+its `allowed_harnesses`, and its declared harness otherwise. In a directory
+bundle, set both keys under `executor.config`.
+
 ### Antigravity (Gemini)
 
 `harness: antigravity` runs the agent through Google's

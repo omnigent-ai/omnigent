@@ -2576,7 +2576,9 @@ def _resolve_harness_impl(
         return None
 
 
-def _validated_harness_override(value: str | None, agent: Agent) -> str | None:
+def _validated_harness_override(
+    value: str | None, agent: Agent, *, sub_agent_name: str | None = None
+) -> str | None:
     """
     Validate + canonicalize a session-create ``harness_override``.
 
@@ -2589,9 +2591,14 @@ def _validated_harness_override(value: str | None, agent: Agent) -> str | None:
     :param value: The raw override from the request body, e.g. ``"pi"``
         or the ``"openai-agents-sdk"`` alias. ``None`` means no override.
     :param agent: The bound agent row (already fetched by the caller).
+    :param sub_agent_name: The sub-agent a child session runs, or ``None`` for a
+        top-level session. Only a top-level session is checked against the
+        agent's ``allowed_harnesses``: a child binds its parent's agent, and the
+        runner checks the sub-agent's own list before dispatch.
     :returns: The canonical id, preserving a namespaced ACP selection.
     :raises OmnigentError: ``invalid_input`` for an unknown harness, a
-        non-omnigent executor type, or an unloadable agent bundle.
+        non-omnigent executor type, an unloadable agent bundle, or a harness
+        outside the agent's ``allowed_harnesses``.
     """
     if value is None:
         return None
@@ -2634,7 +2641,19 @@ def _validated_harness_override(value: str | None, agent: Agent) -> str | None:
             f"declares executor.type {executor_type!r}",
             code=ErrorCode.INVALID_INPUT,
         )
-    return value if namespaced_acp else canonical
+    selected = value if namespaced_acp else canonical
+    if sub_agent_name is None:
+        from omnigent.models.model_catalog import spec_allowed_harnesses
+
+        allowed = spec_allowed_harnesses(loaded.spec)
+        declared = _spec_harness(loaded.spec)
+        if allowed and canonical != declared and not {selected, canonical} & set(allowed):
+            raise OmnigentError(
+                f"invalid harness_override: agent {agent.name!r} allows only "
+                f"{sorted({*allowed, declared})}, got {value!r}",
+                code=ErrorCode.INVALID_INPUT,
+            )
+    return selected
 
 
 def _validated_harness_override_executor_type(agent: Agent) -> None:

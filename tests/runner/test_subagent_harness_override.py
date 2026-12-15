@@ -52,3 +52,78 @@ def test_allowed_harnesses_empty_for_unknown_subagent() -> None:
 
 def test_allowed_harnesses_no_spec() -> None:
     assert _subagent_allowed_harnesses("codex", None) == frozenset()
+
+
+def test_spec_allowed_harnesses_accepts_object_config_and_rejects_scalars() -> None:
+    from omnigent.models.model_catalog import spec_allowed_harnesses
+
+    config = SimpleNamespace(allowed_harnesses=(" genie ", "openai-agents-sdk", "genie", 7))
+    spec = SimpleNamespace(executor=SimpleNamespace(config=config))
+    assert spec_allowed_harnesses(spec) == ("genie", "openai-agents")
+    scalar = SimpleNamespace(executor=SimpleNamespace(config={"allowed_harnesses": "genie"}))
+    assert spec_allowed_harnesses(scalar) == ()
+    assert spec_allowed_harnesses(SimpleNamespace(executor=None)) == ()
+
+
+@pytest.mark.parametrize(("value", "expected"), [(True, True), ("true", False), (None, False)])
+def test_spec_inherits_parent_harness_requires_literal_true(value: object, expected: bool) -> None:
+    from omnigent.models.model_catalog import spec_inherits_parent_harness
+
+    config = {} if value is None else {"inherit_parent_harness": value}
+    spec = SimpleNamespace(executor=SimpleNamespace(config=config))
+    assert spec_inherits_parent_harness(spec) is expected
+
+
+_INHERITING_WORKER = {"allowed_harnesses": ["codex", "genie"], "inherit_parent_harness": True}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("worker_config", "parent_harness", "explicit_harness", "expected"),
+    [
+        (_INHERITING_WORKER, "codex", None, "codex"),
+        # An alias in the parent snapshot still matches the canonical allowlist.
+        (
+            {"allowed_harnesses": ["openai-agents"], "inherit_parent_harness": True},
+            "openai-agents-sdk",
+            None,
+            "openai-agents",
+        ),
+        # Opted out: the worker keeps its declared harness.
+        ({"allowed_harnesses": ["codex"]}, "codex", None, None),
+        # The parent's harness is outside the worker's allowlist.
+        (_INHERITING_WORKER, "pi", None, None),
+        # The parent already runs the worker's declared harness.
+        (_INHERITING_WORKER, "claude-sdk", None, None),
+        # No parent snapshot: inheritance is best-effort.
+        (_INHERITING_WORKER, None, None, None),
+        # An explicit allowlisted ``args.harness`` wins over inheritance.
+        (_INHERITING_WORKER, "codex", "genie", "genie"),
+    ],
+)
+async def test_subagent_inherits_parent_harness_only_when_allowlisted(
+    monkeypatch: pytest.MonkeyPatch,
+    worker_config: dict[str, object],
+    parent_harness: str | None,
+    explicit_harness: str | None,
+    expected: str | None,
+) -> None:
+    from tests.runner.test_subagent_model_inheritance import (
+        _dispatch_without_model,
+        _spec_with_worker,
+        _stub_worker_launchable,
+    )
+
+    _stub_worker_launchable(monkeypatch)
+    conv_id = f"conv_parent_harness_{parent_harness}_{explicit_harness}"
+    snapshot = None
+    if parent_harness is not None:
+        snapshot = {"id": conv_id, "agent_id": "ag_parent", "harness": parent_harness}
+    bodies = await _dispatch_without_model(
+        monkeypatch,
+        agent_spec=_spec_with_worker("claude-sdk", worker_config=worker_config),
+        conv_id=conv_id,
+        parent_snapshot=snapshot,
+        explicit_harness=explicit_harness,
+    )
+    assert bodies[0].get("harness_override") == expected

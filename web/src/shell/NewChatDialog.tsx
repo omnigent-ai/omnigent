@@ -259,6 +259,8 @@ import {
   SANDBOX_HOST_CHOICE,
 } from "@/lib/hostPreferences";
 import {
+  agentAllowsHarness,
+  allowedHarnessPick,
   readLastHarness,
   resolveHarnessPreference,
   writeLastHarness,
@@ -3333,7 +3335,7 @@ function NewChatLandingContent({
   // Per-session brain-harness override for bundle agents (polly / debby).
   // null = the agent spec's declared harness (no override sent). On agent
   // switch, seeded from the user's last stored pick for that agent.
-  const [pickedHarness, setPickedHarness] = useState<string | null>(
+  const [storedPickedHarness, setPickedHarness] = useState<string | null>(
     () =>
       restoredDraft?.pickedHarness ??
       readLastHarness(restoredDraft?.pickedAgentId ?? readLastAgentId()),
@@ -3469,7 +3471,7 @@ function NewChatLandingContent({
     cursorExecMode,
     agySkipMode,
     devinPermissionMode,
-    pickedHarness,
+    pickedHarness: storedPickedHarness,
     pickedModel,
     pickedEffort,
     costControlMode,
@@ -3959,6 +3961,8 @@ function NewChatLandingContent({
         : agentList.find((a) => a.id === effectiveAgentId),
     [agentList, effectiveAgentId, pendingAgent],
   );
+  // A remembered pick outside the agent's allowed harnesses launches its declared one.
+  const pickedHarness = allowedHarnessPick(selectedAgent, storedPickedHarness);
   // The selected native harness persists and restores harness-specific model,
   // effort, and permission knobs.
   const selectedNativeHarness = nativeCodingAgentForAvailableAgent(selectedAgent)?.harness ?? null;
@@ -4662,9 +4666,10 @@ function NewChatLandingContent({
   const sdkEntries = selectedAgentHasAdvancedSettings
     ? Object.entries(brainHarnessLabels).filter(
         ([id]) =>
-          id === activeSdk ||
-          !hideUnconfiguredHarnesses ||
-          !harnessUnconfiguredOnHost(id, harnessWarningHost),
+          agentAllowsHarness(selectedAgent, id) &&
+          (id === activeSdk ||
+            !hideUnconfiguredHarnesses ||
+            !harnessUnconfiguredOnHost(id, harnessWarningHost)),
       )
     : [];
   // Devin Fusion: the composed `fusion-…` variant id IS the model, so it lands
@@ -4883,7 +4888,10 @@ function NewChatLandingContent({
     [...harnessEntries, ...agentEntries].map((agent) => {
       const native = nativeCodingAgentForAvailableAgent(agent);
       if (!native) {
-        const harness = agent.id === effectiveAgentId ? pickedHarness : readLastHarness(agent.id);
+        const harness =
+          agent.id === effectiveAgentId
+            ? pickedHarness
+            : allowedHarnessPick(agent, readLastHarness(agent.id));
         return [agent.id, brainHarnessLabelsAll[harness ?? agent.harness ?? ""] ?? "Default"];
       }
       const saved = readRememberedHarnessOptions(native.harness);

@@ -14771,7 +14771,10 @@ async def _create_session_from_existing_agent(
         model_override = None
     else:
         harness_override = await asyncio.to_thread(
-            _validated_harness_override, body.harness_override, agent
+            _validated_harness_override,
+            body.harness_override,
+            agent,
+            sub_agent_name=body.sub_agent_name,
         )
 
     inference_snapshot = None

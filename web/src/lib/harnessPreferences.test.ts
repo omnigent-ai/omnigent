@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { HarnessReadiness } from "./harnessSetup";
 import {
+  allowedHarnessPick,
   readLastHarness,
   resolveHarnessPreference,
   type HarnessPreferenceCandidate,
@@ -14,6 +15,16 @@ afterEach(() => {
 });
 
 describe("harnessPreferences", () => {
+  it("keeps a pick only when the agent's allowlist permits it", () => {
+    const agent = { harness: "claude-sdk", allowed_harnesses: ["genie", "codex"] };
+    expect(allowedHarnessPick(agent, "genie")).toBe("genie");
+    expect(allowedHarnessPick(agent, "claude-sdk")).toBe("claude-sdk");
+    expect(allowedHarnessPick(agent, "pi")).toBeNull();
+    expect(allowedHarnessPick(agent, "auto")).toBeNull();
+    expect(allowedHarnessPick({ harness: "claude-sdk" }, "pi")).toBe("pi");
+    expect(allowedHarnessPick(agent, null)).toBeNull();
+  });
+
   it("returns null when nothing is stored", () => {
     expect(readLastHarness("ag_polly")).toBeNull();
   });

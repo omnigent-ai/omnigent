@@ -579,6 +579,54 @@ def spec_harness(spec: object) -> str | None:
     return executor_type if isinstance(executor_type, str) and executor_type else None
 
 
+#: ``executor.config`` key listing the harnesses a (sub-)agent may run on.
+ALLOWED_HARNESSES_CONFIG_KEY = "allowed_harnesses"
+#: ``executor.config`` key by which a sub-agent opts into its parent's harness.
+INHERIT_PARENT_HARNESS_CONFIG_KEY = "inherit_parent_harness"
+
+
+def _spec_executor_config_value(spec: object, key: str) -> object:
+    executor = getattr(spec, "executor", None)
+    config = getattr(executor, "config", None)
+    if isinstance(config, dict):
+        return config.get(key)
+    return getattr(config, key, None) if config is not None else None
+
+
+def spec_allowed_harnesses(spec: object) -> tuple[str, ...]:
+    """Return the canonical harnesses a spec's ``executor.config.allowed_harnesses`` lists.
+
+    Aliases are canonicalized so ``"claude"`` matches ``"claude-sdk"``; order
+    follows the spec and duplicates are dropped. Malformed values read as an
+    empty list, which means the spec declares no allowlist.
+
+    :param spec: An :class:`AgentSpec` (or structural equivalent).
+    :returns: Canonical harness ids, e.g. ``("claude-sdk", "genie")``.
+    """
+    raw_allowed = _spec_executor_config_value(spec, ALLOWED_HARNESSES_CONFIG_KEY)
+    if isinstance(raw_allowed, (set, frozenset)):
+        raw_allowed = sorted(entry for entry in raw_allowed if isinstance(entry, str))
+    if not isinstance(raw_allowed, (list, tuple)):
+        return ()
+    allowed: list[str] = []
+    for entry in raw_allowed:
+        if not isinstance(entry, str) or not entry.strip():
+            continue
+        canonical = canonicalize_harness(entry.strip()) or entry.strip()
+        if canonical not in allowed:
+            allowed.append(canonical)
+    return tuple(allowed)
+
+
+def spec_inherits_parent_harness(spec: object) -> bool:
+    """Whether a sub-agent spec sets ``executor.config.inherit_parent_harness: true``.
+
+    :param spec: A sub-agent :class:`AgentSpec` (or structural equivalent).
+    :returns: ``True`` only for an explicit boolean ``true``.
+    """
+    return _spec_executor_config_value(spec, INHERIT_PARENT_HARNESS_CONFIG_KEY) is True
+
+
 def resolve_model_provider(spec: object, harness: str | None) -> ResolvedModelProvider:
     """Resolve the model provider a worker's launch path would use.
 

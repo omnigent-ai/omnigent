@@ -246,6 +246,39 @@ async def test_create_rejects_unknown_harness_override(
     assert "bogus" in resp.text
 
 
+@pytest.mark.parametrize(
+    ("override", "sub_agent", "status"),
+    [
+        ("genie", False, 201),
+        ("openai-agents-sdk", False, 201),
+        ("claude-sdk", False, 201),
+        ("pi", False, 400),
+        ("acp:goose", False, 400),
+        # The runner checks a child's harness against the sub-agent's own list.
+        ("pi", True, 201),
+    ],
+)
+async def test_create_enforces_agent_allowed_harnesses(
+    client: httpx.AsyncClient, override: str, sub_agent: bool, status: int
+) -> None:
+    """A top-level override must be the declared harness or on the allowlist."""
+    executor = {
+        "type": "omnigent",
+        "config": {"harness": "claude-sdk", "allowed_harnesses": ["genie", "openai-agents"]},
+    }
+    agent = await create_test_agent(
+        client, executor=executor, sub_agents=[{"name": "worker"}] if sub_agent else None
+    )
+    assert agent["allowed_harnesses"] == ["genie", "openai-agents"]
+    body: dict[str, Any] = {"agent_id": agent["id"], "harness_override": override}
+    if sub_agent:
+        body.update(parent_session_id=agent["_session_id"], sub_agent_name="worker")
+    response = await client.post("/v1/sessions", json=body)
+    assert response.status_code == status, response.text
+    if status == 400:
+        assert "allows only ['claude-sdk', 'genie', 'openai-agents']" in response.text
+
+
 @pytest.mark.parametrize("override", ["pi", "acp:goose"])
 async def test_create_rejects_harness_override_for_non_omnigent_agent(
     client: httpx.AsyncClient,

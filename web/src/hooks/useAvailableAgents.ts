@@ -22,6 +22,10 @@ export interface AvailableAgent {
   // the agent's spec. Lets the picker recognise Codex vs Claude agents
   // by kind rather than by name slug.
   harness: string | null;
+  // Harnesses the spec's `executor.config.allowed_harnesses` lets a session
+  // pick instead of `harness`. Omitted when the spec declares none or on
+  // older servers, where the picker offers every harness.
+  allowed_harnesses?: string[];
   // Skills bundled in the agent spec (name + one-line description).
   // Shown while discovery loads; the skills endpoint returns the effective catalog.
   // Empty on older servers without the field.
@@ -132,6 +136,7 @@ interface BuiltinAgentWire {
   name: string;
   description?: string | null;
   harness?: string | null;
+  allowed_harnesses?: string[] | null;
   skills?: SkillSummary[];
   // True only for server-seeded built-ins (deterministic id). Absent on
   // older servers, where every catalog row degrades to a protected entry.
@@ -193,6 +198,7 @@ function agentFromWire(a: BuiltinAgentWire): AvailableAgent {
     display_name: displayNameForAgent(a.name, a.harness),
     description: a.description ?? null,
     harness: a.harness ?? null,
+    ...(a.allowed_harnesses?.length ? { allowed_harnesses: a.allowed_harnesses } : {}),
     skills: a.skills ?? [],
     // Omit rather than set to undefined so toEqual comparisons aren't
     // sensitive to absent-vs-undefined. Logic that reads builtin treats
@@ -321,6 +327,7 @@ interface AgentObjectWire {
   name: string;
   description?: string | null;
   harness?: string | null;
+  allowed_harnesses?: string[] | null;
   skills?: SkillSummary[];
 }
 
@@ -355,6 +362,9 @@ export async function prefetchAvailableAgentDetails(
               display_name: displayNameForAgent(json.name, json.harness),
               description: json.description ?? null,
               harness: json.harness ?? null,
+              ...(json.allowed_harnesses?.length
+                ? { allowed_harnesses: json.allowed_harnesses }
+                : {}),
               skills: json.skills ?? [],
             },
       );

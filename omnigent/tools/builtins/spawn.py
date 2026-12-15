@@ -199,17 +199,9 @@ def _spec_opts_into_harness_override(spec: Any) -> bool:
     :param spec: A sub-agent :class:`AgentSpec` (or structural equivalent).
     :returns: ``True`` when the spec declares a non-empty allowlist.
     """
-    executor = getattr(spec, "executor", None)
-    config = getattr(executor, "config", None)
-    if isinstance(config, dict):
-        raw_allowed: Any = config.get("allowed_harnesses")
-    elif config is not None:
-        raw_allowed = getattr(config, "allowed_harnesses", None)
-    else:
-        raw_allowed = None
-    if not isinstance(raw_allowed, (list, tuple, set, frozenset)):
-        return False
-    return any(isinstance(entry, str) and entry for entry in raw_allowed)
+    from omnigent.models.model_catalog import spec_allowed_harnesses
+
+    return bool(spec_allowed_harnesses(spec))
 
 
 def _build_sys_session_send_schema(
@@ -296,7 +288,9 @@ def _build_sys_session_send_schema(
                     "allowlists it via "
                     "executor.config.allowed_harnesses; "
                     "otherwise rejected. Omitted = the "
-                    "sub-agent's declared harness."
+                    "sub-agent's declared harness, or "
+                    "your own harness when the sub-agent "
+                    "inherits it."
                 ),
             }
         }

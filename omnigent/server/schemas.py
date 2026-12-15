@@ -439,6 +439,12 @@ class AgentObject(BaseModel):
         a user-registered template is superseded by a newer
         same-named upload. Always ``False`` for session-scoped
         agents.
+    :param allowed_harnesses: Canonical harnesses the spec's
+        ``executor.config.allowed_harnesses`` lists, e.g.
+        ``["claude-sdk", "genie"]``. The new-session picker offers only
+        these (plus the declared harness) as the agent's harness choices,
+        and session create rejects any other ``harness_override``.
+        ``None`` when the spec declares no list or cannot be loaded.
     """
 
     id: str
@@ -457,6 +463,7 @@ class AgentObject(BaseModel):
     skills: list[SkillSummary] = Field(default_factory=list)
     terminals: list[str] = Field(default_factory=list)
     builtin: bool = False
+    allowed_harnesses: list[str] | None = None
 
 
 class AgentDetailObject(AgentObject):

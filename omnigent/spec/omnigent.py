@@ -161,6 +161,8 @@ def agent_spec_to_agent_def(spec: AgentSpec) -> AgentDef:
         profile=spec.executor.config.get("profile"),
         context_files=spec.executor.config.get("context_files"),
         system_prompt_mode=spec.executor.config.get("system_prompt_mode"),
+        allowed_harnesses=spec.executor.config.get("allowed_harnesses"),
+        inherit_parent_harness=spec.executor.config.get("inherit_parent_harness"),
     )
 
     # ``AgentDef.name`` / ``AgentDef.prompt`` are ``str | None`` — pass
@@ -458,6 +460,8 @@ def _sub_spec_to_agent_tool(sub: AgentSpec) -> AgentTool:
             profile=profile,
             context_files=sub.executor.config.get("context_files"),
             system_prompt_mode=sub.executor.config.get("system_prompt_mode"),
+            allowed_harnesses=sub.executor.config.get("allowed_harnesses"),
+            inherit_parent_harness=sub.executor.config.get("inherit_parent_harness"),
         ),
     )
 
@@ -1781,6 +1785,10 @@ def _translate_executor_from_def(
         config["context_files"] = oa_executor.context_files
     if oa_executor is not None and oa_executor.system_prompt_mode is not None:
         config["system_prompt_mode"] = oa_executor.system_prompt_mode
+    if oa_executor is not None and oa_executor.allowed_harnesses is not None:
+        config["allowed_harnesses"] = list(oa_executor.allowed_harnesses)
+    if oa_executor is not None and oa_executor.inherit_parent_harness is not None:
+        config["inherit_parent_harness"] = oa_executor.inherit_parent_harness
     # These are not fields on the omnigent inner ExecutorSpec, so read them
     # from the raw YAML dict and carry them forward explicitly.
     # The openai-agents harness spawn-env builder reads
