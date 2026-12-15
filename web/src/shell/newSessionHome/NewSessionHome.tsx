@@ -1,8 +1,16 @@
-import { lazy, Suspense } from "react";
+import { Suspense } from "react";
+import { RenderErrorBoundary } from "@/components/RenderErrorBoundary";
+import { retryingChunk } from "@/components/BrowserPane/designTools/retryingChunk";
 import { BrandLogo } from "@/components/BrandLogo";
 import "./newSessionHome.css";
 
-const FactoryHomeIdeas = lazy(() => import("./FactoryHomeIdeas"));
+interface FactoryHomeIdeasProps {
+  onChooseIdea: (prompt: string) => void;
+}
+
+const factoryHomeIdeas = retryingChunk<FactoryHomeIdeasProps>(() =>
+  import("./FactoryHomeIdeas").then((module) => module.default),
+);
 
 export function NewSessionGreeting({
   heading,
@@ -26,10 +34,13 @@ export function NewSessionGreeting({
   );
 }
 
-export function NewSessionFactory({ onChooseIdea }: { onChooseIdea: (prompt: string) => void }) {
+export function NewSessionFactory({ onChooseIdea }: FactoryHomeIdeasProps) {
+  const FactoryHomeIdeas = factoryHomeIdeas.useComponent();
   return (
-    <Suspense fallback={<div className="home-factory-loading" aria-hidden="true" />}>
-      <FactoryHomeIdeas onChooseIdea={onChooseIdea} />
-    </Suspense>
+    <RenderErrorBoundary name="Factory ideas" fallback={null}>
+      <Suspense fallback={<div className="home-factory-loading" aria-hidden="true" />}>
+        <FactoryHomeIdeas onChooseIdea={onChooseIdea} />
+      </Suspense>
+    </RenderErrorBoundary>
   );
 }

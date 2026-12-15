@@ -7895,7 +7895,7 @@ function NewChatLandingContent({
           className={cn(
             "relative flex min-w-0 flex-col gap-0",
             floating ? "min-h-0 w-full flex-1" : COMPOSER_COLUMN_WIDTH,
-            showNewSessionHome && "new-session-home-surface max-w-none",
+            showNewSessionHome && "new-session-home-surface",
           )}
           data-testid="new-chat-landing-composer-surface"
         >

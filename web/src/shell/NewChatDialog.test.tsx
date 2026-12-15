@@ -186,6 +186,25 @@ import {
   peekNewSessionHandoff,
 } from "@/lib/newSessionHandoff";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { CHUNK_RETRY_MS } from "@/components/BrowserPane/designTools/retryingChunk";
+
+import type * as FactoryHomeIdeasModule from "./newSessionHome/FactoryHomeIdeas";
+
+const factoryChunk = vi.hoisted(() => ({ broken: false, attempts: 0 }));
+vi.mock("./newSessionHome/FactoryHomeIdeas", async (importOriginal) => {
+  const original = await importOriginal<typeof FactoryHomeIdeasModule>();
+  return {
+    get default() {
+      factoryChunk.attempts += 1;
+      if (factoryChunk.broken) {
+        throw new TypeError(
+          "Failed to fetch dynamically imported module: /assets/FactoryHomeIdeas.js",
+        );
+      }
+      return original.default;
+    },
+  };
+});
 
 describe("ComposerAddMenu", () => {
   it("groups real actions and opens the existing attachment picker only after selection", () => {
@@ -4010,6 +4029,35 @@ describe("NewChatLandingScreen", () => {
     vi.restoreAllMocks();
   });
 
+  it("keeps the composer and typed draft without reloading when the Factory chunk rejects", async () => {
+    await import("./newSessionHome/FactoryHomeIdeas");
+    const reload = vi.fn();
+    vi.stubGlobal("location", { ...window.location, reload });
+    const view = renderLanding();
+    const input = screen.getByTestId("new-chat-landing-input");
+    fireEvent.change(input, { target: { value: "Keep my draft while ideas load" } });
+    factoryChunk.broken = true;
+    factoryChunk.attempts = 0;
+    vi.useFakeTimers();
+    try {
+      view.rerenderWith({ factory_available: true });
+      await act(() => vi.advanceTimersByTimeAsync(20));
+      expect(factoryChunk.attempts).toBeGreaterThan(0);
+      expect(screen.getByTestId("new-chat-landing-input")).toBe(input);
+      expect(input).toHaveValue("Keep my draft while ideas load");
+      expect(screen.getByTestId("new-chat-landing-submit")).toBeInTheDocument();
+      expect(reload).not.toHaveBeenCalled();
+      factoryChunk.broken = false;
+      await act(() => vi.advanceTimersByTimeAsync(CHUNK_RETRY_MS));
+      expect(screen.getByRole("tablist", { name: "Project idea categories" })).toBeInTheDocument();
+      expect(input).toHaveValue("Keep my draft while ideas load");
+      expect(reload).not.toHaveBeenCalled();
+    } finally {
+      factoryChunk.broken = false;
+      vi.useRealTimers();
+    }
+  });
+
   it("renders the inline composer with the prompt headline", () => {
     renderLanding();
     // The home page offers an inline chat box rather than the old
@@ -4377,7 +4425,8 @@ describe("NewChatLandingScreen", () => {
     expect(composerSurface.firstElementChild).toBe(workspaceControls);
     expect(workspaceControls).toContainElement(workspace);
     expect(workspaceControls.nextElementSibling).toBe(composer.closest("form"));
-    expect(composerSurface).toHaveClass("gap-0", "w-full");
+    expect(composerSurface).toHaveClass("gap-0", "w-full", "max-w-[var(--chat-column-width)]");
+    expect(composerSurface).not.toHaveClass("max-w-none");
     expect(workspaceControls).toHaveClass(
       "mx-3",
       "-mb-px",

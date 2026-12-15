@@ -34,7 +34,7 @@
 }
 
 .new-session-home-content {
-  max-width: 880px;
+  max-width: calc(48rem + 80px);
   padding: clamp(48px, 10vh, 104px) 40px 40px;
 }
 

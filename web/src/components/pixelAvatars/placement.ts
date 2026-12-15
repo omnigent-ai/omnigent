@@ -1,5 +1,5 @@
 import type { PixelArtwork, PixelAvatarDefinition, PixelFrame } from "./types";
-// Start from the previous shared-height fit, then balance visible pixel area.
+// Start from a shared-height fit, then balance visible pixel area.
 // Thin tips should not make the entire body look small. Sizing and centering
 // are independent: retain the optical scale, then balance silhouette insets.
 export const PRIMARY_PORTRAIT_HEIGHT = 0.64;
@@ -31,15 +31,15 @@ export function fitPrimaryPortrait(
   const centerY = pixels.reduce((sum, p) => sum + p.y + 0.5, 0) / pixels.length;
   const base = (artwork.tile * PRIMARY_PORTRAIT_HEIGHT) / (bottom - top);
   const optical = artwork.tile * Math.sqrt(PRIMARY_PORTRAIT_AREA / pixels.length);
-  // Keep corrections restrained: up to 20% larger or 12% smaller than before.
+  // Clamp optical correction to 88–120% of the height-based scale.
   const adjusted = Math.max(base * 0.88, Math.min(base * 1.2, optical));
   const extent = Math.max(centerX - left, right - centerX, centerY - top, bottom - centerY);
-  // Preserve the accepted optical sizes, including their original safety cap.
+  // Cap optical scaling to keep the silhouette inside the portrait margin.
   // Stella's portrait renders 6% smaller than the shared optical size.
   const correction = identity?.seed === "agent-52" ? 0.94 : 1;
   const scale =
     Math.min(adjusted, (artwork.tile * (0.5 - PRIMARY_PORTRAIT_MARGIN)) / extent) * correction;
-  // Milo gets a small width-only adjustment; retain its accepted height.
+  // Milo gets a small width-only adjustment at the shared optical height.
   const widthScale = identity?.seed === "flat:capsule" ? 1.08 : 1;
   return {
     ...artwork,
