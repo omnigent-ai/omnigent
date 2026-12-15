@@ -2891,6 +2891,8 @@ class _SessionsChatReplAdapter:
             if event.elicitation_id in self._shown_elicitation_ids:
                 continue
             self._shown_elicitation_ids.add(event.elicitation_id)
+            # Pending again, e.g. a re-ask that reuses a resolved id.
+            self._resolved_elicitation_ids.discard(event.elicitation_id)
             self._on_event(event)
 
     async def show_pending_elicitations(self, opened: asyncio.Event | None = None) -> None:

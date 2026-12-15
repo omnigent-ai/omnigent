@@ -401,6 +401,37 @@ async def test_viewing_a_child_withdraws_the_parent_prompt_without_a_verdict() -
     assert [c.args[1] for c in resolve.await_args_list] == ["elic_b"]
 
 
+async def test_reask_with_a_resolved_id_missed_in_the_gap_is_shown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # X is answered, its resolution arrives live, then a re-ask reusing id X
+    # is published while the stream is down: only the snapshot has it.
+    async def stream(session_id: str, *, opened: asyncio.Event | None = None):
+        yield ElicitationResolvedEvent(
+            type="response.elicitation_resolved", elicitation_id="elic_x", action="accept"
+        )
+        await asyncio.Event().wait()
+
+    get = AsyncMock(return_value=_snapshot("elic_x"))
+    adapter, state, resolve, tasks = _with_real_prompt(get)
+    adapter._client.sessions.stream = stream
+    adapter._show_pending_elicitations([_elicitation("elic_x")])
+    await poll_until_async(lambda: state._current_elicitation_id == "elic_x")
+    state.resolve_verdict(repl_mod._ApprovalVerdict.APPROVE_ONCE)
+    await poll_until_async(lambda: resolve.await_count == 1)
+    pump = asyncio.create_task(adapter._stream_pump())
+    try:
+        await poll_until_async(lambda: "elic_x" in adapter._resolved_elicitation_ids)
+    finally:
+        pump.cancel()
+
+    await adapter.show_pending_elicitations()
+    await poll_until_async(lambda: state._current_elicitation_id == "elic_x")
+    state.resolve_verdict(repl_mod._ApprovalVerdict.APPROVE_ONCE)
+    await asyncio.gather(*tasks)
+    assert [c.args[1] for c in resolve.await_args_list] == ["elic_x", "elic_x"]
+
+
 def test_session_snapshot_exposes_pending_elicitations() -> None:
     assert _snapshot("elic_a").pending_elicitations == [_elicitation("elic_a")]
     old_server = Session.from_dict({"id": "c", "agent_id": "a", "status": "idle", "created_at": 1})
