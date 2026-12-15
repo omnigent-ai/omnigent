@@ -138,6 +138,10 @@ class GitStatusUnavailable(RuntimeError):
         self.reason = reason
 
 
+class _GitStatusFailed(GitStatusUnavailable):
+    """``git status`` ran and exited non-zero, as opposed to timing out or not starting."""
+
+
 # Filename patterns for ephemeral process artifacts that should never appear in
 # the Files panel regardless of .gitignore rules.  These are write-temp files
 # produced by editors, package managers, and system tools (not real source
@@ -569,6 +573,29 @@ def _strip_git_quotes(path_part: str) -> str:
     return path_part
 
 
+def _split_rename(path_part: str) -> tuple[str, str] | None:
+    """Split a porcelain ``old -> new`` field into both unquoted paths.
+
+    git quotes any path holding `` -> ``, so the separator only sits outside a
+    quoted source, e.g. ``"a -> b" -> node_modules/x``.
+
+    :param path_part: The path field of an ``R`` or ``C`` line.
+    :returns: ``(source, destination)``, or ``None`` when there is no separator.
+    """
+    if path_part.startswith('"'):
+        index = 1
+        while index < len(path_part) and path_part[index] != '"':
+            index += 2 if path_part[index] == "\\" else 1
+        source, rest = path_part[: index + 1], path_part[index + 1 :]
+        if not rest.startswith(" -> "):
+            return None
+        return _strip_git_quotes(source), _strip_git_quotes(rest[4:])
+    if " -> " not in path_part:
+        return None
+    source, destination = path_part.split(" -> ", 1)
+    return _strip_git_quotes(source), _strip_git_quotes(destination)
+
+
 def _parse_git_porcelain_line(line: str) -> tuple[str, str] | None:
     """Parse one line of ``git status --porcelain`` output.
 
@@ -598,11 +625,8 @@ def _parse_git_porcelain_line(line: str) -> tuple[str, str] | None:
 
     # Renames/copies: take only the destination path.  Gate on status code so
     # filenames containing literal " -> " are handled correctly.
-    if xy[0] in ("R", "C") and " -> " in path_part:
-        dest = path_part.split(" -> ", 1)[1]
-        path_part = _strip_git_quotes(dest)
-    else:
-        path_part = _strip_git_quotes(path_part)
+    renamed = _split_rename(path_part) if xy[0] in ("R", "C") else None
+    path_part = renamed[1] if renamed is not None else _strip_git_quotes(path_part)
 
     x, y = xy[0], xy[1]
     if xy in ("??", " A") or x == "A":
@@ -1406,7 +1430,12 @@ class GitFilesystemRegistry(FilesystemRegistry):
         argv = ["git", "status", "--porcelain", "--untracked-files=normal"]
         # A workspace below the root keeps its scoped walk, cheaper than the whole repo.
         argv.extend(self._workspace_pathspecs())
-        lines = self._expand_untracked_directories(self._status_lines(argv, "list_changed_files"))
+        try:
+            lines = self._status_lines(argv, "list_changed_files")
+        except _GitStatusFailed:
+            # Something git can't read under a skip dir (a broken submodule, say); skip them.
+            lines = self._status_lines(argv + self._skip_dir_pathspecs(), "list_changed_files")
+        lines = self._expand_untracked_directories(lines)
 
         numstat = self._run_git_numstat()
         records: list[dict[str, Any]] = []
@@ -1544,9 +1573,10 @@ class GitFilesystemRegistry(FilesystemRegistry):
             or ``None`` for nothing to list.
         """
         parsed = _parse_git_porcelain_line(line)
-        if parsed is None or line[0] not in ("R", "C") or " -> " not in line[3:]:
+        renamed = _split_rename(line[3:]) if parsed is not None and line[0] in ("R", "C") else None
+        if parsed is None or renamed is None:
             return parsed
-        source = _strip_git_quotes(line[3:].split(" -> ", 1)[0])
+        source = renamed[0]
         source_skipped = self._in_root_skip_dir(source)
         destination_skipped = self._in_root_skip_dir(parsed[0])
         if destination_skipped and not source_skipped:
@@ -1599,7 +1629,7 @@ class GitFilesystemRegistry(FilesystemRegistry):
                 elapsed,
                 stderr,
             )
-            raise GitStatusUnavailable(
+            raise _GitStatusFailed(
                 f"git status exited {result.returncode}" + (f": {stderr}" if stderr else "")
             )
         return result.stdout.decode("utf-8", errors="replace").splitlines()

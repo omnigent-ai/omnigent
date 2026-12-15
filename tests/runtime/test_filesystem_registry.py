@@ -1152,10 +1152,19 @@ def test_git_list_changed_files_renames_across_a_skip_dir_show_the_visible_side(
     subprocess.run(
         ["git", "commit", "-m", "init"], cwd=tmp_path, check=True, capture_output=True, env=env
     )
+    (workspace / "a -> b").write_text("arrow going in\n")
+    (workspace / "node_modules" / "c -> d").write_text("arrow coming out\n")
+    subprocess.run(["git", "add", "-A"], cwd=tmp_path, check=True, capture_output=True, env=env)
+    subprocess.run(
+        ["git", "commit", "-m", "arrows"], cwd=tmp_path, check=True, capture_output=True, env=env
+    )
     for source, destination in (
         ("visible.txt", "node_modules/moved.txt"),
         ("node_modules/hidden.txt", "arrived.txt"),
         ("old.txt", "new.txt"),
+        # git quotes names holding the separator: ``R  "a -> b" -> node_modules/x``.
+        ("a -> b", "node_modules/x"),
+        ("node_modules/c -> d", "out -> here"),
     ):
         subprocess.run(
             ["git", "mv", source, destination],
@@ -1168,7 +1177,89 @@ def test_git_list_changed_files_renames_across_a_skip_dir_show_the_visible_side(
     reg = GitFilesystemRegistry(watch_path=workspace, git_root=tmp_path)
     records = {r["path"]: r["status"] for r in reg.list_changed_files("any-conv", limit=100)}
 
-    assert records == {"visible.txt": "deleted", "arrived.txt": "created", "new.txt": "modified"}
+    assert records == {
+        "visible.txt": "deleted",
+        "arrived.txt": "created",
+        "new.txt": "modified",
+        "a -> b": "deleted",
+        "out -> here": "created",
+    }
+
+
+@pytest.mark.parametrize("workspace_name", ["", "sub/ws"], ids=["root", "subdir"])
+def test_git_list_changed_files_survive_a_broken_submodule_in_a_skip_dir(
+    tmp_path: Path, workspace_name: str
+) -> None:
+    """A broken submodule under ``node_modules/`` doesn't hide the workspace's changes.
+
+    The whole-tree status fails on it, so the listing retries with the skip
+    dirs excluded, as it always scanned before.
+    """
+    env = _git_env()
+    subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True, env=env)
+    workspace = tmp_path / workspace_name if workspace_name else tmp_path
+    workspace.mkdir(parents=True, exist_ok=True)
+    (workspace / "visible.txt").write_text("a\n")
+    subprocess.run(["git", "add", "-A"], cwd=tmp_path, check=True, capture_output=True, env=env)
+    subprocess.run(
+        ["git", "commit", "-m", "init"], cwd=tmp_path, check=True, capture_output=True, env=env
+    )
+    head = (
+        subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=tmp_path, check=True, capture_output=True, env=env
+        )
+        .stdout.decode()
+        .strip()
+    )
+    prefix = f"{workspace_name}/" if workspace_name else ""
+    subprocess.run(
+        ["git", "update-index", "--add", "--cacheinfo", f"160000,{head},{prefix}node_modules/pkg"],
+        cwd=tmp_path,
+        check=True,
+        capture_output=True,
+        env=env,
+    )
+    subprocess.run(
+        ["git", "commit", "-m", "submodule"],
+        cwd=tmp_path,
+        check=True,
+        capture_output=True,
+        env=env,
+    )
+    (workspace / "node_modules" / "pkg").mkdir(parents=True)
+    (workspace / "node_modules" / "pkg" / ".git").write_text("gitdir: ../nowhere\n")
+    (workspace / "visible.txt").write_text("a\nb\n")
+    broken = subprocess.run(
+        ["git", "status", "--porcelain"], cwd=tmp_path, capture_output=True, env=env
+    )
+    assert broken.returncode != 0, broken
+
+    reg = GitFilesystemRegistry(watch_path=workspace, git_root=tmp_path)
+    records = {r["path"]: r["status"] for r in reg.list_changed_files("any-conv", limit=100)}
+
+    assert records == {"visible.txt": "modified"}
+
+
+def test_git_list_changed_files_raises_when_the_expansion_fails(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A failing second status raises instead of returning a partial listing."""
+    _init_git_with_commit(tmp_path, "tracked.txt", "a\n")
+    (tmp_path / "new").mkdir()
+    (tmp_path / "new" / "file.txt").write_text("x\n")
+    (tmp_path / "top.txt").write_text("x\n")
+    real_run = subprocess.run
+
+    def _fail_expansion(argv, *args, **kwargs):
+        if isinstance(argv, list) and "--untracked-files=all" in argv:
+            return subprocess.CompletedProcess(argv, 128, b"", b"fatal: expansion broke")
+        return real_run(argv, *args, **kwargs)
+
+    monkeypatch.setattr("omnigent.runtime.filesystem_registry.subprocess.run", _fail_expansion)
+    reg = GitFilesystemRegistry(watch_path=tmp_path, git_root=tmp_path)
+
+    with pytest.raises(GitStatusUnavailable, match="expansion broke"):
+        reg.list_changed_files("any-conv", limit=100)
 
 
 @pytest.mark.parametrize("workspace_name", ["", "sub/ws"], ids=["root", "subdir"])
