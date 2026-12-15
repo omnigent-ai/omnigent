@@ -778,7 +778,9 @@ class FactoryNotifications:
                 self._runtime.tickets.reserve_notification_batch,
                 events,
                 session_id=session_id,
-                text=ticket_batch_turn(events),
+                text=ticket_batch_turn(
+                    events, await asyncio.to_thread(self._sender_names, project)
+                ),
                 creation_comments=creation_comments,
             )
         except TicketValueTooLargeError:
@@ -859,13 +861,14 @@ class FactoryNotifications:
                 return False
             self._defer_batch(input_id)
             return True
+        names = await asyncio.to_thread(self._sender_names, project)
         batch = NotificationBatch(
             event.workspace_id,
             event.project_id,
             event.actor.user_id,
             recipient,
             ((event.ticket_id, event.id),),
-            ticket_batch_turn([event]),
+            ticket_batch_turn([event], names),
             event.created_at,
         )
         return await self._deliver_digest(project, batch, input_id, singleton=event)
@@ -1197,12 +1200,13 @@ class FactoryNotifications:
             is None
         ):
             return False, first_comment
+        names = await asyncio.to_thread(self._sender_names, project)
         try:
             batch = await asyncio.to_thread(
                 self._runtime.tickets.reserve_notification_batch,
                 [creation_event, comment_event],
                 session_id=router.id,
-                text=ticket_batch_turn([creation_event, comment_event]),
+                text=ticket_batch_turn([creation_event, comment_event], names),
                 creation_comment=True,
             )
         except EnvelopeWorkspaceError:
@@ -1293,6 +1297,14 @@ class FactoryNotifications:
         retired = retired_identities(factory_settings(project.config))
         page = self._runtime.identities.list_identities(project.id, limit=IDENTITY_PAGE_MAX)
         return {role.id: role for role in page.items if role.id not in retired}
+
+    def _sender_names(self, project: Project) -> dict[str, str]:
+        """Each role's current session, by id, so a digest names its senders."""
+        return {
+            role.active_session_id: role.name
+            for role in self._roles(project).values()
+            if role.active_session_id
+        }
 
     def _role_session(self, project: Project, role: ProjectIdentity | None) -> Conversation | None:
         """The role's session while it still works as the role in this project."""
