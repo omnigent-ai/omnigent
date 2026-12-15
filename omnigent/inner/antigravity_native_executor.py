@@ -133,6 +133,8 @@ _INTERRUPT_CONFIRM_TIMEOUT_S = 2.5
 _STOP_PENDING_TIMEOUT_S = 1.5
 # Seconds between reads while a stop waits for agy to show the turn running.
 _STOP_PENDING_POLL_S = 0.2
+# How long a status read may take once a stop is requested, so a slow agy cannot delay it.
+_STOP_STATUS_READ_TIMEOUT_S = 0.5
 
 
 @dataclass
@@ -430,7 +432,9 @@ class AntigravityNativeExecutor(Executor):
         quiet_reads = 0
         stop_pending_since: float | None = None
         while True:
-            status = await asyncio.to_thread(self._read_agy_run_status)
+            status = await asyncio.to_thread(
+                self._read_agy_run_status, stopping=turn_interrupt.requested.is_set()
+            )
             now = time.monotonic()
             if status is None:
                 if not await asyncio.to_thread(agy_terminal_alive, self._bridge_dir):
@@ -486,10 +490,12 @@ class AntigravityNativeExecutor(Executor):
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(turn_interrupt.requested.wait(), _TURN_POLL_INTERVAL_S)
 
-    def _read_agy_run_status(self) -> _AgyRunStatus | None:
+    def _read_agy_run_status(self, *, stopping: bool = False) -> _AgyRunStatus | None:
         """
         Read agy's run status for the session's cascade over connect-RPC.
 
+        :param stopping: Whether the turn is being stopped, which shortens the read's
+            timeout to :data:`_STOP_STATUS_READ_TIMEOUT_S`.
         :returns: The status, or ``None`` before agy has minted the cascade or
             when its port or summary cannot be read.
         """
@@ -503,9 +509,10 @@ class AntigravityNativeExecutor(Executor):
                 return None
             self._status_target = (cascade_id, port)
         try:
-            summaries = get_all_cascade_trajectories(self._status_target[1]).get(
-                "trajectorySummaries"
-            )
+            summaries = get_all_cascade_trajectories(
+                self._status_target[1],
+                timeout_s=_STOP_STATUS_READ_TIMEOUT_S if stopping else None,
+            ).get("trajectorySummaries")
         except (httpx.HTTPError, ValueError):
             # agy may have restarted on another port; rediscover it next read.
             self._status_target = None

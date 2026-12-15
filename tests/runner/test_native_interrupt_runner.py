@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -285,12 +286,97 @@ async def test_confirm_native_stop_reports_agy_still_running_after_the_cancel(
     runner, captured = _make_runner(server_client=client, has_live_turn=lambda _conv_id: False)
 
     with caplog.at_level(logging.WARNING, logger="test.interrupt"):
-        response = await runner.confirm_native_stop(harness, "conv_agy")
+        response = await runner.confirm_native_stop(harness, "conv_agy", began=time.monotonic())
 
     assert (response.status_code if response is not None else None) == status
     assert presses == ([] if harness == "claude-sdk" else [(bridge_dir, 1.0)])
     assert any("session=conv_agy" in r.getMessage() for r in caplog.records) is (status == 503)
     assert captured["published"] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("elapsed_s", "verify_s"),
+    [(0.0, 1.0), (4.0, 0.2), (10.0, 0.0)],
+    ids=["early", "late", "past-the-deadline"],
+)
+async def test_confirm_native_stop_fits_in_the_servers_interrupt_wait(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, elapsed_s: float, verify_s: float
+) -> None:
+    """
+    The re-check after the cancel answers before the server stops waiting, at 5s.
+
+    It reuses the bridge the runner already resolved for the session, with no label
+    lookup, and gives agy only the time left to stop.
+    """
+    isolate_native_bridge_roots(tmp_path, monkeypatch)
+    bridge_dir = antigravity_bridge.bridge_dir_for_bridge_id("shared-bridge")
+    antigravity_bridge.write_bridge_state(
+        bridge_dir,
+        antigravity_bridge.AntigravityNativeBridgeState(
+            session_id="conv_agy", conversation_id="cascade-1"
+        ),
+    )
+    presses: list[float] = []
+
+    def _interrupt(target: Path, *, timeout_s: float) -> bool | None:
+        assert target == bridge_dir
+        presses.append(timeout_s)
+        return True
+
+    monkeypatch.setattr(antigravity_bridge, "interrupt_turn_via_tui", _interrupt)
+    client = SimpleNamespace(get=AsyncMock(side_effect=AssertionError("looked up labels")))
+    runner, _ = _make_runner(
+        server_client=client,
+        has_live_turn=lambda _conv_id: False,
+        cached_bridge_dir=lambda conv_id: bridge_dir if conv_id == "conv_agy" else None,
+    )
+
+    began = time.monotonic() - elapsed_s
+    assert await runner.confirm_native_stop("antigravity-native", "conv_agy", began=began) is None
+    assert len(presses) == 1
+    assert presses[0] == pytest.approx(verify_s, abs=0.05)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "lookup",
+    [httpx.ConnectError("server unreachable"), httpx.Response(502, text="bad gateway")],
+    ids=["unreachable", "server-error"],
+)
+async def test_antigravity_interrupt_reports_a_failed_bridge_lookup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lookup: Exception | httpx.Response
+) -> None:
+    """
+    A failed label lookup is a 503: the session id's bridge may not be this agy's.
+
+    Typing into it could miss agy and report its turn as stopped.
+    """
+    isolate_native_bridge_roots(tmp_path, monkeypatch)
+    antigravity_bridge.write_bridge_state(
+        antigravity_bridge.bridge_dir_for_bridge_id("conv_agy"),
+        antigravity_bridge.AntigravityNativeBridgeState(
+            session_id="conv_agy", conversation_id="cascade-1"
+        ),
+    )
+    monkeypatch.setattr(
+        antigravity_bridge,
+        "interrupt_turn_via_tui",
+        lambda *_args, **_kwargs: pytest.fail("pressed the key without knowing agy's bridge"),
+    )
+    get = (
+        AsyncMock(side_effect=lookup)
+        if isinstance(lookup, Exception)
+        else AsyncMock(return_value=lookup)
+    )
+    runner, _ = _make_runner(
+        server_client=SimpleNamespace(get=get), has_live_turn=lambda _conv_id: False
+    )
+
+    response = await runner.interrupt("antigravity-native", "conv_agy")
+
+    assert response is not None and response.status_code == 503
+    assert json.loads(bytes(response.body))["error"] == "antigravity_native_interrupt_failed"
 
 
 @pytest.mark.asyncio
