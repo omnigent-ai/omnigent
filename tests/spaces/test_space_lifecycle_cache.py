@@ -14,7 +14,7 @@ from omnigent.spaces.service import SpaceService, SpaceViewer
 from omnigent.stores.space_store import NotFound
 from omnigent.stores.space_store.cache import SpaceCache
 from omnigent.stores.space_store.deadline import WriteDeadlineExceeded, write_fence
-from tests.spaces.conftest import READ, Fixture, person
+from tests.spaces.conftest import Fixture, person
 from tests.spaces.test_space_templates import revision
 
 
@@ -125,16 +125,23 @@ def test_a_rename_to_the_cached_name_renames_what_the_store_holds(spaces: Fixtur
 
 @pytest.mark.parametrize("operation", ["create", "copy"])
 def test_a_creation_whose_write_passes_its_deadline_leaves_no_space(
-    spaces: Fixture, monkeypatch: pytest.MonkeyPatch, operation: str
+    spaces: Fixture, db_uri: str, monkeypatch: pytest.MonkeyPatch, operation: str
 ) -> None:
     # The deadline passes while the third staged file of the creation is written (for a copy: the
     # owner's head, the copy's metadata, then its settings), after the space exists. A cached
-    # reader warms that space meanwhile, and the owner grants another person access to it. The
-    # cleanup, through its rollback path, must leave no space and no grant behind, and the reader
-    # must not answer for it.
+    # reader warms that space meanwhile, and another person is granted access to it. The cleanup,
+    # through its rollback path, must leave no space and no grant behind, and the reader must not
+    # answer for it. Access is the production class over a permission store that keeps space
+    # grants; OSS persists none, so the test store keeps them in memory.
+    from omnigent.server.auth import LEVEL_READ
+    from omnigent.spaces.access import PermissionStoreSpaceAccess
+    from tests.spaces.grant_store import SpaceGrantStore
+
+    grants = SpaceGrantStore(db_uri)
+    access = PermissionStoreSpaceAccess(spaces.store, grants)
     cache = SpaceCache()
-    service = SpaceService(spaces.store, spaces.access, SpaceViewer(person(1)), cache=cache)
-    reader = SpaceService(spaces.store, spaces.access, SpaceViewer(person(1)), cache=cache)
+    service = SpaceService(spaces.store, access, SpaceViewer(person(1)), cache=cache)
+    reader = SpaceService(spaces.store, access, SpaceViewer(person(1)), cache=cache)
     source = None
     if operation == "copy":
         source = service.create("Board")
@@ -148,7 +155,7 @@ def test_a_creation_whose_write_passes_its_deadline_leaves_no_space(
             if item["name"] == name:
                 warmed.append(item["id"])
                 reader.get(item["id"])
-                spaces.access.share(item, 2, READ)  # a grant that completes meanwhile
+                grants.grant_for_space(person(2), item["id"], LEVEL_READ)  # completes meanwhile
 
     _late_on_the_third_staged_file(monkeypatch, warm_the_space)
 
@@ -164,7 +171,5 @@ def test_a_creation_whose_write_passes_its_deadline_leaves_no_space(
     assert len(warmed) == 1
     with pytest.raises(NotFound):
         # A later request gets its own service, so nothing this one resolved carries over.
-        SpaceService(spaces.store, spaces.access, SpaceViewer(person(1)), cache=cache).get(
-            warmed[0]
-        )
-    assert [key for key in spaces.access.grants if key[1] == warmed[0]] == []
+        SpaceService(spaces.store, access, SpaceViewer(person(1)), cache=cache).get(warmed[0])
+    assert grants.list_for_space(warmed[0]) == ([], None)
