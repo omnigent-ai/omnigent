@@ -672,14 +672,22 @@ async def test_call_tool_recreates_approval_after_server_reconnect() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("lost_by", ["detached_response", "transport_error", 502, 503, 504])
+@pytest.mark.parametrize("phase", ["before_dispatch", "during_execution", "after_completion"])
 async def test_call_tool_reattaches_expired_execution_after_server_disconnect(
     monkeypatch: pytest.MonkeyPatch,
+    lost_by: str | int,
+    phase: str,
 ) -> None:
-    """A reconnect wait pins completed work past its normal retention window."""
-    clock = 0.0
+    """A reserved operation starts once or reuses work across a lost proxy response."""
+    clock, _ = _virtual_clock(monkeypatch)
     monkeypatch.setattr(mcp_execution_registry_mod, "_COMPLETED_TTL_S", 1.0)
-    monkeypatch.setattr(mcp_execution_registry_mod, "monotonic", lambda: clock)
+    monkeypatch.setattr(mcp_execution_registry_mod, "monotonic", lambda: clock["now"])
     registry = McpExecutionRegistry()
+    work_started = asyncio.Event()
+    release_work = asyncio.Event()
+    reattached = asyncio.Event()
+    executions: list[asyncio.Task[McpExecutionResult]] = []
 
     class _DetachThenSucceedTransport(httpx.AsyncBaseTransport):
         def __init__(self) -> None:
@@ -690,22 +698,50 @@ async def test_call_tool_reattaches_expired_execution_after_server_disconnect(
             body = json.loads(request.content)
             self.calls.append(_Call(url=str(request.url), body=body))
             operation_id = body["params"][MCP_OPERATION_ID_PARAM]
+            assert registry._operation_leases[("conv_test", operation_id)] == 1
+            first_send = len(self.calls) == 1
 
             async def _retained_work() -> McpExecutionResult:
                 self.external_invocations += 1
+                work_started.set()
+                if phase == "during_execution":
+                    await release_work.wait()
                 return McpExecutionResult(
                     status_code=200,
-                    content={"result": {"output": "retained"}},
+                    content={"result": {"content": [{"type": "text", "text": "retained"}]}},
                 )
 
-            await registry.execute(
-                session_id="conv_test",
-                operation_id=operation_id,
-                step="initial",
-                params={"name": "github__deploy", "arguments": {}},
-                run=_retained_work,
-            )
-            if len(self.calls) == 1:
+            if not first_send:
+                reattached.set()
+            executed = None
+            if not first_send or phase != "before_dispatch":
+                execution = asyncio.create_task(
+                    registry.execute(
+                        session_id="conv_test",
+                        operation_id=operation_id,
+                        step="initial",
+                        params={"name": "github__deploy", "arguments": {}},
+                        run=_retained_work,
+                    )
+                )
+                executions.append(execution)
+                if first_send and phase == "during_execution":
+                    await work_started.wait()
+                    execution.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await execution
+                else:
+                    executed = await execution
+            if first_send:
+                if lost_by == "transport_error":
+                    raise httpx.ReadError("response lost", request=request)
+                if isinstance(lost_by, int):
+                    # Exercise empty, HTML and non-RPC JSON gateway bodies.
+                    return {
+                        502: httpx.Response(502),
+                        503: httpx.Response(503, text="<html>unavailable</html>"),
+                        504: httpx.Response(504, json={"detail": "gateway timeout"}),
+                    }[lost_by]
                 return _json_resp(
                     {
                         "jsonrpc": "2.0",
@@ -716,41 +752,45 @@ async def test_call_tool_reattaches_expired_execution_after_server_disconnect(
                         },
                     }
                 )
-            return _json_resp(
-                {
-                    "jsonrpc": "2.0",
-                    "id": body["id"],
-                    "result": {
-                        "content": [{"type": "text", "text": "reattached"}],
-                        "isError": False,
-                    },
-                }
-            )
+            assert executed is not None
+            return _json_resp({"jsonrpc": "2.0", "id": body["id"], **executed.content})
 
     transport = _DetachThenSucceedTransport()
-    client = httpx.AsyncClient(transport=transport, base_url="http://ap-server")
-    manager = ProxyMcpManager(
-        session_id="conv_test",
-        ap_client=client,
-        execution_registry=registry,
-    )
     pending_approvals.reset_for_tests()
-    task = asyncio.create_task(manager.call_tool(None, "github__deploy", {}))
-    try:
-        for _ in range(1000):
-            if pending_approvals._server_reconnect_waiters:
-                break
-            await asyncio.sleep(0.001)
-        assert pending_approvals._server_reconnect_waiters
-        clock = 2.0
-        pending_approvals.notify_server_reconnect()
-
-        assert await task == "reattached"
-    finally:
-        if not task.done():
-            task.cancel()
-        await client.aclose()
-        pending_approvals.reset_for_tests()
+    async with httpx.AsyncClient(transport=transport, base_url="http://ap-server") as client:
+        manager = ProxyMcpManager(
+            session_id="conv_test",
+            ap_client=client,
+            execution_registry=registry,
+        )
+        task = asyncio.create_task(manager.call_tool(None, "github__deploy", {}))
+        try:
+            for _ in range(1000):
+                if task.done():
+                    await task
+                if pending_approvals._server_reconnect_waiters:
+                    break
+                await asyncio.sleep(0.001)
+            assert pending_approvals._server_reconnect_waiters
+            assert transport.external_invocations == (0 if phase == "before_dispatch" else 1)
+            operation_id = transport.calls[0].body["params"][MCP_OPERATION_ID_PARAM]
+            assert registry._operation_leases[("conv_test", operation_id)] == 1
+            clock["now"] = 2.0
+            pending_approvals.notify_server_reconnect()
+            await asyncio.wait_for(reattached.wait(), 1)
+            if phase == "during_execution":
+                assert not task.done()
+                assert transport.external_invocations == 1
+            release_work.set()
+            assert await asyncio.wait_for(task, 1) == "retained"
+            assert ("conv_test", operation_id) not in registry._operation_leases
+        finally:
+            release_work.set()
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, *executions, return_exceptions=True)
+            await registry.cancel_session("conv_test")
+            pending_approvals.reset_for_tests()
 
     assert transport.external_invocations == 1
     assert [call.body["id"] for call in transport.calls] == [1, 2]
@@ -884,20 +924,50 @@ async def test_call_tool_network_error_raises() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "rpc_body", "retained"),
+    [
+        (status, rpc_body, retained)
+        for status in [400, 500, 501, 502, 503, 504]
+        for rpc_body, retained in [(False, False), (True, True)]
+    ]
+    + [(status, False, True) for status in [400, 500, 501]],
+)
 @pytest.mark.parametrize("request_id", ["00000000-0000-4000-8000-000000000001", "private-header"])
 async def test_call_tool_http_failure_keeps_operation_evidence_without_replaying(
-    caplog: pytest.LogCaptureFixture, request_id: str
+    caplog: pytest.LogCaptureFixture,
+    request_id: str,
+    status: int,
+    rpc_body: bool,
+    retained: bool,
 ) -> None:
     response = httpx.Response(
-        504,
-        text="private-response-body",
+        status,
+        content=(
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "error": {
+                        "code": -32000,
+                        "message": "private-application-error",
+                    },
+                }
+            )
+            if rpc_body
+            else "private-response-body"
+        ),
         headers={"x-request-id": request_id, "authorization": "private-credential"},
     )
     transport = _StubTransport([response])
-    manager = _make_manager(transport)
+    client = httpx.AsyncClient(transport=transport, base_url="http://ap-server")
+    manager = ProxyMcpManager(
+        "conv_test", client, execution_registry=McpExecutionRegistry() if retained else None
+    )
 
-    with caplog.at_level(logging.WARNING), pytest.raises(RuntimeError, match="504"):
-        await manager.call_tool(None, "sys_os_shell", {"command": "private-shell-command"})
+    async with client:
+        with caplog.at_level(logging.WARNING), pytest.raises(RuntimeError, match=str(status)):
+            await manager.call_tool(None, "sys_os_shell", {"command": "private-shell-command"})
 
     assert len(transport.calls) == 1
     [record] = [
@@ -907,7 +977,7 @@ async def test_call_tool_http_failure_keeps_operation_evidence_without_replaying
     assert attrs["operation_id"] == transport.calls[0].body["params"][MCP_OPERATION_ID_PARAM]
     assert attrs["jsonrpc_request_id"] == 1
     assert attrs["failure_phase"] == "http_status"
-    assert attrs["http_status"] == 504
+    assert attrs["http_status"] == status
     assert attrs["exception_type"] == "HTTPStatusError"
     assert attrs["proxy_route"] == "session"
     assert attrs["phase_elapsed_ms"] >= 0
@@ -979,6 +1049,55 @@ async def test_call_tool_server_reattach_failure_keeps_operation_evidence(
     assert "private-" not in record.getMessage() + json.dumps(attrs)
     if registry is not None:
         assert not registry.has_operation("conv_test", attrs["operation_id"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lost_by", ["transport_error", 502, 503, 504])
+@pytest.mark.parametrize("repeated", [False, True])
+async def test_call_tool_reattach_shares_120_second_budget(
+    monkeypatch: pytest.MonkeyPatch,
+    lost_by: str | int,
+    repeated: bool,
+) -> None:
+    clock, _ = _virtual_clock(monkeypatch)
+    waits: list[float] = []
+    registry = McpExecutionRegistry()
+
+    async def reconnect(after_generation: int, *, timeout_seconds: float) -> int:
+        assert registry._operation_leases
+        waits.append(timeout_seconds)
+        if repeated and len(waits) == 1:
+            clock["now"] += 80
+            pending_approvals.notify_server_reconnect()
+            return pending_approvals.current_server_generation()
+        clock["now"] += timeout_seconds
+        raise TimeoutError
+
+    monkeypatch.setattr(pending_approvals, "wait_for_server_reconnect", reconnect)
+    calls: list[dict[str, Any]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        calls.append(json.loads(request.content))
+        if lost_by == "transport_error":
+            raise httpx.ReadError("response lost", request=request)
+        return httpx.Response(lost_by)
+
+    pending_approvals.reset_for_tests()
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(respond),
+            base_url="http://ap-server",
+        ) as client:
+            manager = ProxyMcpManager("conv_test", client, execution_registry=registry)
+            with pytest.raises(RuntimeError, match=r"no replacement.*120s"):
+                await manager.call_tool(None, "github__deploy", {})
+        assert waits == ([120.0, 40.0] if repeated else [120.0])
+        assert clock["now"] == 120.0
+        assert len(calls) == (2 if repeated else 1)
+        assert all(call["params"] == calls[0]["params"] for call in calls)
+        assert not registry._operation_leases
+    finally:
+        pending_approvals.reset_for_tests()
 
 
 # ── dispatch timeout nesting ────────────────────────────────────────────────

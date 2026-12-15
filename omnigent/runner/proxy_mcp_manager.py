@@ -69,6 +69,18 @@ def _response_json_object(response: httpx.Response) -> _JsonObject:
     return result
 
 
+def _is_gateway_transport_loss(response: httpx.Response) -> bool:
+    """Recognize gateway failures without a server JSON-RPC response."""
+    if response.status_code not in {502, 503, 504}:
+        return False
+    try:
+        data = _response_json_object(response)
+    except ValueError:
+        return True
+    # Preserve server responses, including malformed RPC errors, as application failures.
+    return not any(key in data for key in ("jsonrpc", "error", "result"))
+
+
 def _input_response(
     verdict: pending_approvals.Verdict,
     input_request: _JsonObject | None,
@@ -458,6 +470,7 @@ class ProxyMcpManager:
             }
 
         reattaching = False
+        reconnect_deadline: float | None = None
 
         async def _wait_to_reattach(
             request_generation: int,
@@ -465,8 +478,11 @@ class ProxyMcpManager:
             *,
             response: httpx.Response | None = None,
         ) -> None:
-            nonlocal reattaching
+            nonlocal reattaching, reconnect_deadline
             started = monotonic()
+            if reconnect_deadline is None:
+                reconnect_deadline = started + _SERVER_RECONNECT_WAIT_S
+            remaining = max(0.0, reconnect_deadline - started)
             trigger = type(cause).__name__ if cause is not None else "detached_response"
             registry = self._execution_registry
             if registry is None or not registry.has_operation(self._session_id, operation_id):
@@ -484,9 +500,11 @@ class ProxyMcpManager:
                     "runner operation"
                 ) from cause
             try:
+                if remaining <= 0:
+                    raise TimeoutError
                 await pending_approvals.wait_for_server_reconnect(
                     request_generation,
-                    timeout_seconds=_SERVER_RECONNECT_WAIT_S,
+                    timeout_seconds=remaining,
                 )
             except TimeoutError as reconnect_exc:
                 _record_failure(
@@ -545,26 +563,31 @@ class ProxyMcpManager:
                 resp.raise_for_status()
                 failure_phase = "response_decode"
                 data = _response_json_object(resp)
-            except httpx.TransportError as exc:
-                if managed:
-                    _record_failure(
-                        exc,
-                        phase=failure_phase,
-                        request_generation=request_generation,
-                        started=started,
-                    )
-                    raise RuntimeError(
-                        "MCP gateway transport failed; completion is unknown. "
-                        "Call was not retried."
-                    ) from exc
-                await _wait_to_reattach(request_generation, exc)
-                # Reattach the new server generation to the same runner-owned
-                # operation. A fresh JSON-RPC id distinguishes this transport
-                # attempt; the operation id prevents external work from replaying.
-                request_id += 1
-                payload = cast("_JsonObject", {**payload, "id": request_id})
-                continue
             except Exception as exc:
+                transport_loss = isinstance(exc, httpx.TransportError) or (
+                    not managed
+                    and self._execution_registry is not None
+                    and isinstance(exc, httpx.HTTPStatusError)
+                    and _is_gateway_transport_loss(exc.response)
+                )
+                if transport_loss:
+                    if managed:
+                        _record_failure(
+                            exc,
+                            phase=failure_phase,
+                            request_generation=request_generation,
+                            started=started,
+                        )
+                        raise RuntimeError(
+                            "MCP gateway transport failed; completion is unknown. "
+                            "Call was not retried."
+                        ) from exc
+                    await _wait_to_reattach(request_generation, exc, response=resp)
+                    # Only the JSON-RPC id changes; the leased runner operation
+                    # reuses its in-flight task or retained result.
+                    request_id += 1
+                    payload = cast("_JsonObject", {**payload, "id": request_id})
+                    continue
                 _record_failure(
                     exc,
                     phase=failure_phase,

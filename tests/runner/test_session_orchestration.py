@@ -499,7 +499,7 @@ async def test_managed_creation_respects_current_host_policy_before_posting():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "failure", ["timeout", "non_json", "null", "list", "empty", "non_bool", 408, 503]
+    "failure", ["timeout", "non_json", "null", "list", "empty", "non_bool", 408, 502, 503, 504]
 )
 @pytest.mark.parametrize("after_routing", [False, True])
 async def test_message_timeout_is_not_retried(failure, after_routing):
