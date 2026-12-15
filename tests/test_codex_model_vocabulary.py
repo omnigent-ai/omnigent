@@ -52,9 +52,13 @@ _CATALOG: list[dict[str, object]] = [
         ("system.ai.glm-5-2", "system.ai.glm-5-2"),
         ("glm-5-2", "system.ai.glm-5-2"),
         # No slug at all: the caller falls open rather than sending a value
-        # codex rejects client-side.
+        # codex rejects client-side. A custom-catalog service is one of
+        # these: translation declines, so a launch pin keeps the exact
+        # spelling the profile resolved instead of rewriting it onto the
+        # route.
         ("databricks-claude-sonnet-5", None),
         ("databricks-kimi-k2-6", None),
+        ("my_catalog.default.glm-5-2", None),
         ("", None),
     ],
 )

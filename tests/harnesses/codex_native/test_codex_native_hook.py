@@ -1229,6 +1229,8 @@ _LIVE_CATALOG: list[dict[str, object]] = [
     {"id": "gpt-5.6-sol", "model": "gpt-5.6-sol", "isDefault": True},
     {"id": "gpt-5.6-luna", "model": "gpt-5.6-luna"},
     {"id": "system.ai.glm-5-2", "model": "system.ai.glm-5-2"},
+    {"id": "alpha.models.glm-5-3", "model": "alpha.models.glm-5-3"},
+    {"id": "beta.default.glm-5-3", "model": "beta.default.glm-5-3"},
 ]
 
 
@@ -1241,6 +1243,10 @@ _LIVE_CATALOG: list[dict[str, object]] = [
         # Extended-catalog rows are listed under the catalog spelling, which
         # IS codex's id for them — translating must not mangle it.
         ("system.ai.glm-5-2", "system.ai.glm-5-2", "medium"),
+        # Two catalogs sharing a leaf are distinct services, and a route
+        # between them switches for real: the thread and its config.toml
+        # mirror both end up on the routed service's own row.
+        ("beta.default.glm-5-3", "beta.default.glm-5-3", None),
     ],
 )
 def test_apply_thread_model_switches_in_codex_spelling(
@@ -1433,34 +1439,6 @@ def test_apply_thread_model_declines_a_model_this_pane_cannot_serve(
     assert client.requests == [("model/list", {"includeHidden": True})]
     assert client.closed is True
     assert read_codex_config_model(bridge_dir) is None
-
-
-def test_apply_thread_model_switches_between_distinct_qualified_services(
-    bridge_dir: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """
-    Two catalogs sharing a leaf are distinct services, and a route between them applies.
-
-    The running service's row and the routed service's row both exist, so the
-    resolved slugs differ and the thread is switched for real.
-    """
-    codex_home_for_bridge_dir(bridge_dir).mkdir(parents=True, exist_ok=True)
-    catalog: list[dict[str, object]] = [
-        {"id": "alpha.models.glm-5-3", "model": "alpha.models.glm-5-3"},
-        {"id": "beta.default.glm-5-3", "model": "beta.default.glm-5-3"},
-    ]
-    client = _install_fake_client(monkeypatch, _FakeAppServerClient(catalog))
-
-    switched = codex_native_hook._apply_thread_model(
-        bridge_dir, "beta.default.glm-5-3", current_model="alpha.models.glm-5-3"
-    )
-
-    assert switched is None
-    assert client.requests[-1] == (
-        "thread/settings/update",
-        {"threadId": "thread_abc", "model": "beta.default.glm-5-3"},
-    )
 
 
 def test_apply_thread_model_declines_when_the_catalog_cannot_be_read(

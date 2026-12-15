@@ -550,6 +550,13 @@ def test_build_codex_native_server_bypass_emits_full_access_config(
     [
         pytest.param(None, "gpt-5.4-mini", id="default-launch"),
         pytest.param("gpt-5.5", "gpt-5.5", id="explicit-pick"),
+        # A custom-catalog service keeps its exact spelling: translation
+        # declines (see the vocabulary's spawn cases), so the pin falls
+        # open onto the id the profile resolved — what startup writes into
+        # the private config and the side-chat fork then sends.
+        pytest.param(
+            "my_catalog.default.glm-5-2", "my_catalog.default.glm-5-2", id="custom-catalog-service"
+        ),
     ],
 )
 def test_build_codex_native_server_pins_profile_resolved_model(
@@ -599,74 +606,6 @@ def test_build_codex_native_server_pins_profile_resolved_model(
     )
 
     assert app_server.pinned_model == expected_pin
-
-
-def test_build_codex_native_server_pins_a_profile_resolved_custom_catalog_model(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """
-    A custom-catalog service stays itself from listing to the launch pin.
-
-    Only the acquisition of the workspace listing is faked — at
-    ``_databricks_listed_codex_models``, the boundary that returns the
-    cached listing's shape; the state read itself cannot be named in
-    added test code under the repository reference policy. The installed
-    Codex's catalog is faked the same way, at ``_codex_catalog_models``,
-    so the real ordering reorders the listing before the real resolution
-    runs: a Default launch takes the first id after ordering, and the pin
-    keeps that service's own spelling — what startup writes into the
-    private config and the side-chat fork then sends. The profile's host
-    and gateway config are faked too; the listing, the ordering, the
-    resolution and the pin expression all run real.
-    """
-    from omnigent.harnesses.codex_native import app_server as codex_native_app_server
-
-    monkeypatch.setattr(
-        "omnigent.harnesses.codex_native.app_server._find_codex_cli",
-        lambda: sys.executable,
-    )
-    monkeypatch.setattr(
-        codex_native_app_server,
-        "_databricks_gateway_host",
-        lambda profile: "https://ws.example",
-    )
-    monkeypatch.setattr(
-        codex_native_app_server,
-        "_databricks_codex_gateway",
-        lambda host, profile: ("https://gw.example", "auth-command", None, None),
-    )
-    monkeypatch.setattr(
-        codex_native_app_server,
-        "_databricks_listed_codex_models",
-        lambda host, profile: codex_native_app_server.DatabricksCodexModelListing(
-            ids=("my_catalog.default.glm-5-3", "my_catalog.default.glm-5-2"),
-            cached=True,
-        ),
-    )
-    # The installed Codex's catalog ranks the leaf the listing carries
-    # second, so the real ordering moves it to the front.
-    monkeypatch.setattr(
-        codex_native_app_server,
-        "_codex_catalog_models",
-        lambda: [
-            {"slug": "my_catalog.default.glm-5-3", "priority": 2, "visibility": "list"},
-            {"slug": "my_catalog.default.glm-5-2", "priority": 1, "visibility": "list"},
-        ],
-    )
-
-    app_server = build_codex_native_server(
-        socket_path=tmp_path / "codex.sock",
-        codex_home=tmp_path / "codex-home",
-        cwd=tmp_path,
-        model=None,
-        profile="oss",
-        bridge_dir=tmp_path / "bridge",
-        ap_server_url=None,
-        ap_auth_headers={},
-    )
-
-    assert app_server.pinned_model == "my_catalog.default.glm-5-2"
 
 
 @pytest.mark.parametrize(

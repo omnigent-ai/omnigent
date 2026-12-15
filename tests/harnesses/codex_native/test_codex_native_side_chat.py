@@ -69,7 +69,6 @@ _CATALOG: _JsonObject = {
             for model, efforts in (
                 ("gpt-5.5", ["low", "medium", "high", "xhigh"]),
                 ("gpt-6-sol", ["low", "medium", "high", "xhigh", "max", "ultra"]),
-                ("my_catalog.default.glm-5-2", ["low", "medium", "high"]),
             )
         ],
         "nextCursor": None,
