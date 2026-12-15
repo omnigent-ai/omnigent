@@ -2441,7 +2441,6 @@ def build_native_controls(
                     "type": "message",
                     "role": "user",
                     "content": compact_body["content"],
-                    "id": compact_body.get("persisted_item_id"),
                 }
                 if conv_id in _session_histories:
                     _session_histories[conv_id].append(new_item)

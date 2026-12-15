@@ -100,7 +100,9 @@ def unseen_catch_up_items(
     fetched items. The runner records a turn's assistant text as one message,
     while the server stores the text before each tool call separately, so a
     fetched assistant message matches the unmatched part of a held one that
-    contains its text. A held message matched to a fetched one takes that
+    contains its text, and only when both follow the same persisted user
+    message, so an earlier attempt's partial reply is not matched to a later
+    reply that repeats its text. A held message matched to a fetched one takes that
     item's server ID, so the next scan treats it as already reconciled.
 
     Live items have no server ID to match by: the server stores the runner's
@@ -117,38 +119,54 @@ def unseen_catch_up_items(
     for index, item in enumerate(history):
         if item.get("id") in held_ids and item["id"] not in fetched_ids:
             since_cursor = index + 1
+    # The turn the server cursor sits in: the last persisted user message before it.
+    cursor_turn = _last_user_id(history[:since_cursor])
     held: dict[tuple[str, str, str], list[_JsonObject]] = {}
-    held_assistant: list[_JsonObject] = []
+    held_assistant: list[tuple[int, _JsonObject]] = []
     held_assistant_text: list[str] = []
-    for item in history[since_cursor:]:
+    for position, item in enumerate(history[since_cursor:], since_cursor):
         key = None if item.get("id") in held_ids else _held_key(item)
         if key is None:
             continue
         if key[:2] == ("message", "assistant") and key[2]:
-            held_assistant.append(item)
+            held_assistant.append((position, item))
             held_assistant_text.append(key[2])
         else:
             held.setdefault(key, []).append(item)
     unseen: list[_JsonObject] = []
-    for item in fetched:
+    for position, item in enumerate(fetched):
         if item.get("type") == "message" and item.get("id") in held_ids:
             continue
         key = _held_key(item)
         if key is not None and key[:2] == ("message", "assistant") and key[2]:
             text = key[2]
+            turn = _last_user_id(fetched[:position]) or cursor_turn
             index = next(
-                (i for i, held_text in enumerate(held_assistant_text) if text in held_text), None
+                (
+                    i
+                    for i, held_text in enumerate(held_assistant_text)
+                    if text in held_text and _last_user_id(history[: held_assistant[i][0]]) == turn
+                ),
+                None,
             )
             if index is not None:
                 held_assistant_text[index] = held_assistant_text[index].replace(text, "", 1)
                 if not held_assistant_text[index].strip():
-                    _adopt_server_id(held_assistant[index], item)
+                    _adopt_server_id(held_assistant[index][1], item)
                 continue
         elif key is not None and held.get(key):
             _adopt_server_id(held[key].pop(), item)
             continue
         unseen.append(item)
     return unseen
+
+
+def _last_user_id(items: list[_JsonObject]) -> str | None:
+    """The server ID of the last persisted user message in *items*, if any."""
+    for item in reversed(items):
+        if item.get("type") == "message" and item.get("role") == "user" and item.get("id"):
+            return str(item["id"])
+    return None
 
 
 def _adopt_server_id(held_item: _JsonObject, fetched_item: _JsonObject) -> None:

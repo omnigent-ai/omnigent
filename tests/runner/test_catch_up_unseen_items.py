@@ -113,3 +113,21 @@ def test_items_matched_by_an_earlier_scan_are_not_matched_again() -> None:
         _message("assistant", "Done.", "item_5"),
     ]
     assert unseen_catch_up_items(history, second_scan) == second_scan
+
+
+def test_a_failed_attempts_partial_reply_is_not_matched_to_a_later_reply() -> None:
+    # The first attempt streamed "Checking" and failed; its partial text is on the server.
+    # The retry's reply, held without an ID, repeats that text.
+    history = [
+        _message("user", "first", "u2"),
+        _message("user", "retry", "u3"),
+        _message("assistant", "Checking the logs. Done."),
+    ]
+    fetched = [
+        _message("assistant", "Checking", "a2"),
+        {"type": "error", "message": "boom"},
+        _message("user", "retry", "u3"),
+        _message("assistant", "Checking the logs. Done.", "a3"),
+    ]
+
+    assert unseen_catch_up_items(history, fetched) == fetched[:2]
