@@ -5653,14 +5653,12 @@ class _ChildInteractions:
     """A sub-agent interaction factory whose handlers park like a card's long-poll."""
 
     def __init__(self) -> None:
-        self.surfaces: list[tuple[str, str | None]] = []
+        self.surfaces: list[str] = []
         self.handled: list[tuple[str, int, PendingInteraction]] = []
         self.cancelled: list[str] = []
 
-    def __call__(
-        self, child_session_id: str, fallback_session_id: str | None
-    ) -> reader.OnPendingInteraction:
-        self.surfaces.append((child_session_id, fallback_session_id))
+    def __call__(self, child_session_id: str) -> reader.OnPendingInteraction:
+        self.surfaces.append(child_session_id)
 
         async def _handle(cascade_id: str, port: int, pending: PendingInteraction) -> None:
             self.handled.append((cascade_id, port, pending))
@@ -5689,6 +5687,23 @@ def _path_client(
     return client, posts
 
 
+def _withdrawals(posts: list[tuple[str, dict[str, Any]]]) -> list[tuple[str, object]]:
+    """Return ``(path, elicitation_id)`` for every card withdrawal posted, in order."""
+    return [
+        (path, body["data"]["elicitation_id"])
+        for path, body in posts
+        if body.get("type") == "external_elicitation_resolved"
+    ]
+
+
+def _child_card_id(cascade_id: str) -> str:
+    """The card id a cascade parked on the recorded command confirmation surfaces."""
+    from omnigent.harnesses.antigravity_native.interactions import agy_elicitation_id
+
+    step_info = _permission_waiting()["metadata"]["sourceTrajectoryStepInfo"]
+    return agy_elicitation_id(cascade_id, step_info["trajectoryId"], step_info["stepIndex"])
+
+
 async def test_a_child_confirmation_is_surfaced_in_the_child_session(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -5698,15 +5713,12 @@ async def test_a_child_confirmation_is_surfaced_in_the_child_session(
     Answering it in agy's TUI moves the step on, which withdraws the child's card;
     once the child finishes, the handler still parked on that card is cancelled.
     """
-    from omnigent.harnesses.antigravity_native.interactions import agy_elicitation_id
-
-    waiting = _permission_waiting()
     interactions = _ChildInteractions()
 
     def _steps(_port: int, cascade: str) -> list[dict[str, Any]]:
         assert cascade == "child-aaa"
         if not interactions.handled:
-            return [_load("user_input"), waiting]
+            return [_load("user_input"), _permission_waiting()]
         return [_load("user_input"), _permission_done(), _done_planner("Read it.", step_index=9)]
 
     def _status(_port: int) -> dict[str, Any]:
@@ -5728,23 +5740,19 @@ async def test_a_child_confirmation_is_surfaced_in_the_child_session(
                 child_cascade_id="child-aaa",
                 client=client,
                 child_session_id="conv_child_a",
-                parent_session_id=_SESSION_ID,
                 subagent_interactions=interactions,
             ),
             timeout=_MIRROR_HANG_GUARD_S,
         )
 
-    step_info = waiting["metadata"]["sourceTrajectoryStepInfo"]
-    assert interactions.surfaces == [("conv_child_a", _SESSION_ID)]
+    step_index = _permission_waiting()["metadata"]["sourceTrajectoryStepInfo"]["stepIndex"]
+    assert interactions.surfaces == ["conv_child_a"]
     assert [
         (cascade, port, pending["step_index"]) for cascade, port, pending in interactions.handled
-    ] == [("child-aaa", 4242, step_info["stepIndex"])]
-    withdrawn = agy_elicitation_id("child-aaa", step_info["trajectoryId"], step_info["stepIndex"])
-    assert [
-        (path, body["data"])
-        for path, body in posts
-        if body.get("type") == "external_elicitation_resolved"
-    ] == [("/v1/sessions/conv_child_a/events", {"elicitation_id": withdrawn})]
+    ] == [("child-aaa", 4242, step_index)]
+    assert _withdrawals(posts) == [
+        ("/v1/sessions/conv_child_a/events", _child_card_id("child-aaa"))
+    ]
     assert interactions.cancelled == ["child-aaa"]
 
 
@@ -5789,10 +5797,7 @@ async def test_sibling_children_each_surface_their_own_confirmation(
         finally:
             await _cancel_mirrors(state)
 
-    assert sorted(interactions.surfaces) == [
-        ("conv_child_a", _SESSION_ID),
-        ("conv_child_b", _SESSION_ID),
-    ]
+    assert sorted(interactions.surfaces) == ["conv_child_a", "conv_child_b"]
     assert sorted(cascade for cascade, _port, _pending in interactions.handled) == [
         "child-aaa",
         "child-bbb",
@@ -5800,24 +5805,168 @@ async def test_sibling_children_each_surface_their_own_confirmation(
     assert sorted(interactions.cancelled) == ["child-aaa", "child-bbb"]
 
 
-async def test_a_child_card_hosted_by_the_parent_is_withdrawn_there() -> None:
-    """A card the child session rejected lives on the parent, so it is withdrawn there."""
-    state = reader._ReaderState(
-        seen=set(), interacted=set(), port=4242, fallback_session_id=_SESSION_ID
+async def test_supervise_reader_hands_nested_sub_agents_their_own_cards(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    patched_discovery: None,
+) -> None:
+    """
+    A child named on the parent's poll, and the grandchild it spawns, both get cards.
+
+    Each waits on a confirmation under its own session; the parent waits on none.
+    """
+    interactions = _ChildInteractions()
+    child_steps = {
+        "child-aaa": [
+            _load("user_input"),
+            _invoke_subagent_step(results=[{"conversationId": "grand-ccc"}]),
+            _permission_waiting(),
+        ],
+        "grand-ccc": [_load("user_input"), _permission_waiting()],
+    }
+    parent_steps = [
+        _load("user_input"),
+        _invoke_subagent_step(results=[{"conversationId": "child-aaa"}]),
+    ]
+    parent_pending: list[PendingInteraction] = []
+
+    async def _on_parent_pending(_cascade: str, _port: int, pending: PendingInteraction) -> None:
+        parent_pending.append(pending)
+
+    monkeypatch.setattr(
+        reader, "stream_agent_state_updates", _RaisingStream(httpx.ConnectError("poll path"))
     )
-    done = _permission_done()
-    key = reader._step_key(done)
-    state.surfaced_elicitations[key] = "elicit_agy_child"
-    client, posts = _path_client(rejecting="/v1/sessions/conv_child_a/")
+    monkeypatch.setattr(
+        reader,
+        "get_trajectory_steps",
+        lambda _port, cascade: child_steps.get(cascade, parent_steps),
+    )
+    monkeypatch.setattr(reader, "_sleep", _no_sleep)
+    monkeypatch.setattr(reader, "post_session_event_with_retry", _PostSink())
+    client, captured = _subagent_client(child_ids=["conv_child_a", "conv_grandchild"])
 
     async with client:
-        await reader._maybe_withdraw_interaction(
-            done, key=key, client=client, session_id="conv_child_a", state=state
+        await asyncio.wait_for(
+            reader.supervise_reader(
+                _bridge_dir(tmp_path),
+                _SESSION_ID,
+                client=client,
+                on_pending_interaction=_on_parent_pending,
+                poll_interval_s=0.0,
+                stop=lambda: len(interactions.handled) >= 2,
+                subagent_interactions=interactions,
+            ),
+            timeout=_MIRROR_HANG_GUARD_S,
         )
 
-    assert [path for path, _body in posts] == [
-        "/v1/sessions/conv_child_a/events",
-        f"/v1/sessions/{_SESSION_ID}/events",
+    assert [r["cascade_id"] for r in _registrations(captured)] == ["child-aaa", "grand-ccc"]
+    assert interactions.surfaces == ["conv_child_a", "conv_grandchild"]
+    assert sorted(cascade for cascade, _port, _pending in interactions.handled) == [
+        "child-aaa",
+        "grand-ccc",
+    ]
+    assert sorted(interactions.cancelled) == ["child-aaa", "grand-ccc"]
+    assert parent_pending == []
+
+
+async def test_a_child_is_not_finished_while_its_card_is_open(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    agy can report a sub-agent idle while it waits on a confirmation; it is not done yet.
+
+    The child closes only once the step is answered and its reply arrives.
+    """
+    polls = 0
+    answered_at = 20
+
+    def _steps(_port: int, _cascade: str) -> list[dict[str, Any]]:
+        nonlocal polls
+        polls += 1
+        if polls < answered_at:
+            return [_load("user_input"), _permission_waiting()]
+        return [_load("user_input"), _permission_done(), _done_planner("Read it.", step_index=9)]
+
+    monkeypatch.setattr(reader, "get_trajectory_steps", _steps)
+    monkeypatch.setattr(reader, "_sleep", _no_sleep)
+    monkeypatch.setattr(reader, "_SUBAGENT_QUIESCENT_POLLS", 2)
+    monkeypatch.setattr(
+        reader,
+        "get_all_cascade_trajectories",
+        lambda _port: {
+            "trajectorySummaries": {"child-aaa": {"status": "CASCADE_RUN_STATUS_IDLE"}}
+        },
+    )
+    sink = _PostSink()
+    monkeypatch.setattr(reader, "post_session_event_with_retry", sink)
+    interactions = _ChildInteractions()
+    client, _posts = _path_client()
+
+    async with client:
+        await asyncio.wait_for(
+            reader._mirror_subagent_cascade(
+                port=4242,
+                parent_cascade_id="parent",
+                child_cascade_id="child-aaa",
+                client=client,
+                child_session_id="conv_child_a",
+                subagent_interactions=interactions,
+            ),
+            timeout=_MIRROR_HANG_GUARD_S,
+        )
+
+    assert polls >= answered_at, f"the child was closed while still waiting (poll {polls})"
+    assert sink.statuses() == ["running", "idle"]
+    assert sink.item_types()[-1] == "message"
+
+
+@pytest.mark.parametrize("ending", ["planner-error", "torn-down"])
+async def test_a_child_mirror_that_stops_withdraws_its_open_card(
+    monkeypatch: pytest.MonkeyPatch,
+    ending: str,
+) -> None:
+    """
+    Once a child stops being mirrored nobody can answer its card, so the card is withdrawn.
+
+    That covers a child whose turn fails while it waits and one torn down with its parent.
+    """
+    from tests._helpers.polling import poll_until_async
+
+    waiting_steps = [_load("user_input"), _permission_waiting()]
+    if ending == "planner-error":
+        failed = _load("planner_response_text")
+        failed["status"] = "CORTEX_STEP_STATUS_ERROR"
+        failed["plannerResponse"] = {}
+        waiting_steps.append(failed)
+    monkeypatch.setattr(reader, "get_trajectory_steps", lambda _port, _cascade: waiting_steps)
+    # No status, so only the failed turn or teardown can end the mirror.
+    monkeypatch.setattr(reader, "get_all_cascade_trajectories", lambda _port: {})
+    monkeypatch.setattr(reader, "_sleep", _no_sleep)
+    monkeypatch.setattr(reader, "post_session_event_with_retry", _PostSink())
+    interactions = _ChildInteractions()
+    client, posts = _path_client()
+
+    async with client:
+        mirror = asyncio.create_task(
+            reader._mirror_subagent_cascade(
+                port=4242,
+                parent_cascade_id="parent",
+                child_cascade_id="child-aaa",
+                client=client,
+                child_session_id="conv_child_a",
+                subagent_interactions=interactions,
+            )
+        )
+        if ending == "torn-down":
+            await poll_until_async(
+                lambda: bool(interactions.handled), timeout_s=_MIRROR_HANG_GUARD_S
+            )
+            mirror.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.wait_for(mirror, timeout=_MIRROR_HANG_GUARD_S)
+
+    assert _withdrawals(posts) == [
+        ("/v1/sessions/conv_child_a/events", _child_card_id("child-aaa"))
     ]
 
 
@@ -5827,23 +5976,22 @@ async def test_a_child_card_hosted_by_the_parent_is_withdrawn_there() -> None:
         ({"action": "accept"}, True, False),
         ({"action": "decline"}, False, False),
         ({"action": "cancel"}, False, False),
-        ({"action": "accept"}, True, True),
+        ({"action": "accept"}, None, True),
     ],
-    ids=["approve", "deny", "cancel", "parent-when-child-rejects"],
+    ids=["approve", "deny", "cancel", "child-session-rejects-the-card"],
 )
 async def test_run_reader_with_bridge_answers_a_child_confirmation_over_rpc(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     verdict: dict[str, Any],
-    allow: bool,
+    allow: bool | None,
     child_rejects: bool,
 ) -> None:
     """
     A sub-agent's verdict settles its own cascade over RPC, never with keystrokes.
 
-    The card goes to the child session, or to the parent when the child session
-    rejects it. The answer targets the child cascade either way: the only pane is
-    the parent's, where typed keys would answer the wrong conversation.
+    The card lives only in the child session: re-asking in the parent would make a
+    Reject there stop the parent's own turn. Typed keys would reach the parent's pane.
     """
     from omnigent import cli_auth
     from omnigent.harnesses.antigravity_native import interactions as agy_interactions
@@ -5865,7 +6013,7 @@ async def test_run_reader_with_bridge_answers_a_child_confirmation_over_rpc(
         subagent_interactions: reader.SubagentInteractions,
         **_kwargs: object,
     ) -> None:
-        await subagent_interactions("conv_child_a", _SESSION_ID)("child-aaa", 4242, pending)
+        await subagent_interactions("conv_child_a")("child-aaa", 4242, pending)
 
     def _deliver(
         port: int,
@@ -5895,12 +6043,12 @@ async def test_run_reader_with_bridge_answers_a_child_confirmation_over_rpc(
         bridge_dir=_bridge_dir(tmp_path),
     )
 
-    child_hook = "/v1/sessions/conv_child_a/hooks/antigravity-elicitation-request"
-    parent_hook = f"/v1/sessions/{_SESSION_ID}/hooks/antigravity-elicitation-request"
-    assert [path for path, _body in posts] == (
-        [child_hook, parent_hook] if child_rejects else [child_hook]
-    )
-    assert delivered == [
-        (4242, "child-aaa", pending["step_index"], {"permission": {"allow": allow}})
+    assert [path for path, _body in posts] == [
+        "/v1/sessions/conv_child_a/hooks/antigravity-elicitation-request"
     ]
+    assert delivered == (
+        []
+        if allow is None
+        else [(4242, "child-aaa", pending["step_index"], {"permission": {"allow": allow}})]
+    )
     assert typed == []
