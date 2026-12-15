@@ -13,7 +13,9 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import threading
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -866,3 +868,145 @@ def test_listing_and_reading_never_start_the_change_registry(
     reader.changes("s1")
     reader.changes("s1")
     assert started == [tmp_path.resolve()]
+
+
+@pytest.fixture
+def branch_lookup_repositories(tmp_path: Path) -> tuple[Path, Path, Path]:
+    checkout = tmp_path / "repo"
+    checkout.mkdir()
+    _git_branch_repo(checkout)
+    remote = tmp_path / "remote.git"
+    other = tmp_path / "other.git"
+    for path in (remote, other):
+        subprocess.run(["git", "init", "--bare", str(path)], check=True, capture_output=True)
+    for path, branches in ((remote, ["main"]), (other, ["main", "feature"])):
+        subprocess.run(
+            ["git", "push", str(path), *branches],
+            cwd=checkout,
+            env=_git_env(),
+            check=True,
+            capture_output=True,
+        )
+    return checkout, remote, other
+
+
+def test_branch_lookup_uses_neutral_directory_and_repository_environment(
+    branch_lookup_repositories: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    checkout, remote, other = branch_lookup_repositories
+    subprocess.run(
+        ["git", "config", f"url.{other}.insteadOf", str(remote)],
+        cwd=checkout,
+        check=True,
+    )
+    monkeypatch.setenv("GIT_DIR", str(checkout / ".git"))
+    calls: list[tuple[list[str], dict[str, Any]]] = []
+    original_run = subprocess.run
+
+    def run(args, **kwargs):
+        calls.append((list(args), kwargs))
+        return original_run(args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    result = read_repository_branches(
+        checkout.parent, [{"url": str(remote), "path": checkout.name}]
+    )
+
+    assert result == {"repositories": [{"url": str(remote), "branch": "feature", "pushed": False}]}
+    [(args, options)] = calls
+    assert args[1] == "ls-remote"
+    assert args[-1] == "refs/heads/feature"
+    assert not Path(str(options["cwd"])).is_relative_to(checkout)
+    assert "GIT_DIR" not in options["env"]
+    assert options["env"]["GIT_ALLOW_PROTOCOL"] == "https:ssh:file"
+
+
+def test_branch_lookup_reads_linked_worktree_head(
+    branch_lookup_repositories: tuple[Path, Path, Path],
+) -> None:
+    checkout, _, remote = branch_lookup_repositories
+    linked = checkout.parent / "linked"
+    subprocess.run(["git", "branch", "linked"], cwd=checkout, check=True, env=_git_env())
+    subprocess.run(
+        ["git", "worktree", "add", str(linked), "linked"],
+        cwd=checkout,
+        check=True,
+        capture_output=True,
+        env=_git_env(),
+    )
+    assert read_repository_branches(
+        linked.parent, [{"url": str(remote), "path": linked.name}]
+    ) == {"repositories": [{"url": str(remote), "branch": "linked", "pushed": False}]}
+
+
+def _reftable_supported() -> bool:
+    probe = subprocess.run(
+        ["git", "init", "--help"], capture_output=True, text=True, check=False, env=_git_env()
+    )
+    return probe.returncode == 0 and "ref-format" in probe.stdout
+
+
+@pytest.mark.skipif(not _reftable_supported(), reason="git lacks the reftable backend")
+def test_branch_lookup_reads_a_reftable_head(tmp_path: Path) -> None:
+    """A reftable repository's placeholder HEAD resolves to its real branch."""
+    env = _git_env()
+    checkout = tmp_path / "repo"
+    subprocess.run(
+        ["git", "init", "--ref-format=reftable", "-b", "feature", str(checkout)],
+        check=True,
+        capture_output=True,
+        env=env,
+    )
+    (checkout / "app.txt").write_text("base\n")
+    subprocess.run(["git", "add", "."], cwd=checkout, check=True, env=env)
+    subprocess.run(
+        ["git", "commit", "-qm", "base"], cwd=checkout, check=True, capture_output=True, env=env
+    )
+    linked = tmp_path / "linked"
+    subprocess.run(
+        ["git", "worktree", "add", "-q", "-b", "linked", str(linked)],
+        cwd=checkout,
+        check=True,
+        capture_output=True,
+        env=env,
+    )
+    remote = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "--bare", str(remote)], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "push", "-q", str(remote), "feature"], cwd=checkout, check=True, env=env
+    )
+    assert (checkout / ".git" / "HEAD").read_text().strip() == "ref: refs/heads/.invalid"
+
+    assert read_repository_branches(
+        tmp_path, [{"url": str(remote), "path": "repo"}, {"url": str(remote), "path": "linked"}]
+    ) == {
+        "repositories": [
+            {"url": str(remote), "branch": "feature", "pushed": True},
+            {"url": str(remote), "branch": "linked", "pushed": False},
+        ]
+    }
+
+
+@pytest.mark.parametrize("head", ["ref: refs/heads/.invalid\n", "ref: refs/tags/v1\n", ""])
+def test_branch_lookup_ignores_unusable_heads(tmp_path: Path, head: str) -> None:
+    git_dir = tmp_path / ".git"
+    git_dir.mkdir()
+    (git_dir / "HEAD").write_text(head)
+    assert workspace_fs._checkout_branch(tmp_path) is None
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="requires a FIFO")
+def test_branch_lookup_does_not_block_on_non_regular_head(tmp_path: Path) -> None:
+    git_dir = tmp_path / ".git"
+    git_dir.mkdir()
+    os.mkfifo(git_dir / "HEAD")
+    finished = threading.Event()
+    results: list[str | None] = []
+
+    def read() -> None:
+        results.append(workspace_fs._checkout_branch(tmp_path))
+        finished.set()
+
+    threading.Thread(target=read, daemon=True).start()
+    assert finished.wait(10)
+    assert results == [None]
