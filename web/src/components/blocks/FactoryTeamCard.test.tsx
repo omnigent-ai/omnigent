@@ -304,6 +304,19 @@ describe("a factory-team block in a Lead's reply", () => {
     expect(within(card).queryByRole("link", { name: /^Edit / })).toBeNull();
   });
 
+  it("stays code while the project's read is paused offline, then shows the card", async () => {
+    serve();
+    onlineManager.setOnline(false);
+    try {
+      const { container } = renderReply({ title: BLOCK.title, roles: BLOCK.roles });
+      expect(codeBlocks(container)).toHaveLength(1);
+      expect(screen.queryByTestId("factory-team-card")).toBeNull();
+    } finally {
+      onlineManager.setOnline(true);
+    }
+    expect(await screen.findByRole("region", { name: BLOCK.title })).toBeVisible();
+  });
+
   it("offers Edit to a Manager", async () => {
     serve({ level: LEVEL_MANAGE });
     renderReply({ roles: [BLOCK.roles[1]] });
