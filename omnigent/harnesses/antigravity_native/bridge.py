@@ -2014,6 +2014,14 @@ _UNREADABLE_AFTER_PASTE = (
 _UNREADABLE_AFTER_SUBMIT = (
     "agy's screen couldn't be read after sending; check the Terminal before resending"
 )
+# Why a submit key was held back from a screen without agy's input box, e.g. a tool menu.
+_NO_INPUT_BOX_AFTER_PASTE = (
+    "agy's input box is not showing after the paste, so the message was not sent; "
+    "check the Terminal, clear agy's input box, then resend"
+)
+_NO_INPUT_BOX_AFTER_SUBMIT = (
+    "agy's input box is not showing after sending; check the Terminal before resending"
+)
 
 
 def _pane_before_typing(
@@ -2302,6 +2310,11 @@ def _agy_composer_ready(pane: str) -> bool:
     return False
 
 
+def _agy_input_box_showing(pane: str) -> bool:
+    """Return whether agy's composer is ready and its input box is on screen to type into."""
+    return _agy_composer_ready(pane) and _agy_input_box_rows(pane) is not None
+
+
 def _agy_separator_line(line: str) -> bool:
     """Return whether *line* is one of agy's composer separator rules.
 
@@ -2574,6 +2587,28 @@ def _type_first_submit_key(bridge_dir: Path, socket_path: str, tmux_target: str,
     _type_into_agy(bridge_dir, socket_path, "send-keys", "-t", tmux_target, key)
 
 
+def _pane_for_submit_key(
+    bridge_dir: Path, socket_path: str, tmux_target: str, *, unreadable: str, no_input_box: str
+) -> str:
+    """
+    Capture agy's pane for a submit key, which a menu shown instead of the input box would take.
+
+    :param bridge_dir: Native Antigravity bridge directory.
+    :param socket_path: tmux server socket path.
+    :param tmux_target: tmux pane target.
+    :param unreadable: Error when the capture fails, e.g. :data:`_UNREADABLE_AFTER_PASTE`.
+    :param no_input_box: Error when agy's input box is not on screen,
+        e.g. :data:`_NO_INPUT_BOX_AFTER_PASTE`.
+    :returns: The pane text, which shows agy's input box.
+    :raises RuntimeError: When the capture fails, or agy shows its trust menu or another
+        screen without its input box, such as a tool-approval menu.
+    """
+    pane = _pane_before_typing(bridge_dir, socket_path, tmux_target, unreadable=unreadable)
+    if not _agy_input_box_showing(pane):
+        raise RuntimeError(f"{no_input_box}; pane_tail:\n{_format_pane_debug_tail(pane)}")
+    return pane
+
+
 def _submit_and_verify(
     bridge_dir: Path,
     socket_path: str,
@@ -2605,13 +2640,19 @@ def _submit_and_verify(
     re-sends beyond that or hard-fails — the forwarder is the system-of-record for
     whether the message registered as a ``USER_INPUT``.
 
+    **Menus.** Every submit key needs agy's input box on screen, since a tool-approval
+    menu in its place would take Enter as its highlighted choice. Enter also needs the
+    draft on screen; a steer whose paste never showed gets only Alt+M.
+
     :param bridge_dir: Native Antigravity bridge directory.
     :param socket_path: tmux server socket path.
     :param tmux_target: tmux pane target.
     :returns: None.
-    :raises RuntimeError: When agy's trust menu is up or the pane cannot be read before
-        a key, the agy TUI exits mid-submit, or the visible draft remains in the
-        composer after :data:`_MAX_SUBMIT_ATTEMPTS` attempts.
+    :raises AgyMessageNotSentError: When delivery stops before the first submit key.
+    :raises RuntimeError: When agy's trust menu or another screen without its input box
+        is up or the pane cannot be read before a key, the agy TUI exits mid-submit, or
+        the visible draft remains in the composer after :data:`_MAX_SUBMIT_ATTEMPTS`
+        attempts.
     """
     with _before_submit():
         if not _session_alive(socket_path, tmux_target):
@@ -2619,14 +2660,28 @@ def _submit_and_verify(
                 "the agy terminal exited before the message could be submitted; "
                 "restart the session"
             )
-        # A submit key on agy's trust menu would answer its highlighted "Yes".
-        pane = _pane_before_typing(
-            bridge_dir, socket_path, tmux_target, unreadable=_UNREADABLE_AFTER_PASTE
+        # A submit key on agy's trust menu or a tool menu would answer its highlighted "Yes".
+        pane = _pane_for_submit_key(
+            bridge_dir,
+            socket_path,
+            tmux_target,
+            unreadable=_UNREADABLE_AFTER_PASTE,
+            no_input_box=_NO_INPUT_BOX_AFTER_PASTE,
         )
+        running = _agy_turn_running(pane)
+        if not running and not draft_seen:
+            # A steer's paste never showed and the turn has ended; Enter needs the draft on screen.
+            if not _draft_in_input_region(
+                pane, needle, baseline_region, extra_needles=extra_needles
+            ):
+                raise RuntimeError(
+                    "agy never showed the pasted message in its input box, so it was not sent; "
+                    "check the Terminal, clear agy's input box, then resend"
+                )
     # Mid-turn steer: send the draft into the running turn with Alt+M (see the docstring).
-    if _agy_turn_running(pane):
+    if running:
         _type_first_submit_key(bridge_dir, socket_path, tmux_target, _AGY_STEER_KEY)
-        if draft_seen and not _draft_left_composer(
+        if not draft_seen or _draft_left_composer(
             socket_path,
             tmux_target,
             needle=needle,
@@ -2634,14 +2689,17 @@ def _submit_and_verify(
             extra_needles=extra_needles,
             timeout_s=_STEER_VERIFY_TIMEOUT_S,
         ):
-            # An agy build without Alt+M leaves the draft in place; Enter at least queues it.
-            _pane_before_typing(
-                bridge_dir, socket_path, tmux_target, unreadable=_UNREADABLE_AFTER_SUBMIT
-            )
+            return
+        # An agy build without Alt+M leaves the draft in place; Enter at least queues it.
+        pane = _pane_for_submit_key(
+            bridge_dir,
+            socket_path,
+            tmux_target,
+            unreadable=_UNREADABLE_AFTER_SUBMIT,
+            no_input_box=_NO_INPUT_BOX_AFTER_SUBMIT,
+        )
+        if _draft_in_input_region(pane, needle, baseline_region, extra_needles=extra_needles):
             _type_into_agy(bridge_dir, socket_path, "send-keys", "-t", tmux_target, "Enter")
-        return
-    if not draft_seen:
-        _type_first_submit_key(bridge_dir, socket_path, tmux_target, "Enter")
         return
     last_pane = pane
     for attempt in range(_MAX_SUBMIT_ATTEMPTS):
@@ -2657,9 +2715,17 @@ def _submit_and_verify(
                 "restart the session"
             )
         if attempt:
-            last_pane = _pane_before_typing(
-                bridge_dir, socket_path, tmux_target, unreadable=_UNREADABLE_AFTER_SUBMIT
+            last_pane = _pane_for_submit_key(
+                bridge_dir,
+                socket_path,
+                tmux_target,
+                unreadable=_UNREADABLE_AFTER_SUBMIT,
+                no_input_box=_NO_INPUT_BOX_AFTER_SUBMIT,
             )
+            if not _draft_in_input_region(
+                last_pane, needle, baseline_region, extra_needles=extra_needles
+            ):
+                return  # agy took the earlier Enter just after the last look
             _type_into_agy(bridge_dir, socket_path, "send-keys", "-t", tmux_target, "Enter")
         else:
             _type_first_submit_key(bridge_dir, socket_path, tmux_target, "Enter")
