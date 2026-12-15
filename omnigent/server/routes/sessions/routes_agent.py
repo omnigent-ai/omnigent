@@ -780,6 +780,7 @@ def register_agent_routes(
                 credential_user=user_id,
                 request=request,
                 ancestry=ancestry,
+                authorized_caller=user_id,
             )
 
         return _mcp_error_response(rpc_id, -32601, f"Method not found: {method!r}")

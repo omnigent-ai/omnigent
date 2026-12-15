@@ -378,4 +378,5 @@ class McpPolicyAdapter:
             request=request,
             execute_tool=execute,
             ancestry=context.ancestry,
+            authorized_caller=context.authorized_caller,
         )

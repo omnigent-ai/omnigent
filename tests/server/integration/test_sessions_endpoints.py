@@ -9600,9 +9600,9 @@ async def test_relay_tool_call_ask_decline_does_not_record_checkpoint(
 
 
 @pytest.mark.parametrize(
-    ("actor_access_revoked", "has_turn_actor"),
-    [(False, True), (True, True), (False, False)],
-    ids=["actor-authorized", "actor-revoked", "no-turn-actor"],
+    ("actor_access_revoked", "has_turn_actor", "different_caller"),
+    [(False, True, False), (False, True, True), (True, True, True), (False, False, False)],
+    ids=["actor-authorized", "different-actor", "actor-revoked", "no-turn-actor"],
 )
 async def test_mcp_relay_tool_call_ask_approval_persists_checkpoint(
     auth_client: httpx.AsyncClient,
@@ -9610,6 +9610,7 @@ async def test_mcp_relay_tool_call_ask_approval_persists_checkpoint(
     monkeypatch: pytest.MonkeyPatch,
     actor_access_revoked: bool,
     has_turn_actor: bool,
+    different_caller: bool,
 ) -> None:
     """A shared-session approval retains its stored actor and executes only once."""
     from omnigent.policies.builtins.cost import _ASK_APPROVED_KEY
@@ -9631,7 +9632,7 @@ async def test_mcp_relay_tool_call_ask_approval_persists_checkpoint(
     stored_actor = alice if has_turn_actor else None
     if not has_turn_actor:
         monkeypatch.setattr("omnigent.server.mcp_identity.mcp_policy_actor", lambda *_args: None)
-    credential_user = bob if actor_access_revoked else alice
+    credential_user = bob if different_caller else alice
     auth_client.headers["X-Forwarded-Email"] = alice
     agent = await create_test_agent(
         auth_client, user=alice, guardrails=_COST_GUARD_SOFT_GUARDRAILS
@@ -9639,6 +9640,7 @@ async def test_mcp_relay_tool_call_ask_approval_persists_checkpoint(
     parent_session_id = agent["_session_id"]
     await _share_editor(auth_client, parent_session_id, alice, bob)
     other_session = await _create_session(auth_client, agent["id"])
+    await _share_editor(auth_client, other_session["id"], alice, bob)
     store = SqlAlchemyConversationStore(db_uri)
     sid = store.create_conversation(
         kind="sub_agent", parent_conversation_id=parent_session_id, agent_id=agent["id"]
@@ -9764,7 +9766,7 @@ async def test_mcp_relay_tool_call_ask_approval_persists_checkpoint(
                 assert _pending_policy_ask_writes.get(elicitation_id) is pending
                 assert not executions
 
-            refused = await call(retry, caller=bob)
+            refused = await call(retry, caller=alice if different_caller else bob)
             assert refused["error"]["message"] == "Approval does not match this call"
             assert _pending_policy_ask_writes.get(elicitation_id) is pending
             assert not executions
@@ -9788,7 +9790,9 @@ async def test_mcp_relay_tool_call_ask_approval_persists_checkpoint(
             replay = await call(retry)
             assert replay["error"]["message"] == "Elicitation not found or already resolved"
             assert len(executions) == 1
-            assert actor_access_checks == ([(alice, sid, LEVEL_EDIT)] if has_turn_actor else [])
+            assert actor_access_checks == (
+                [(alice, sid, LEVEL_EDIT)] if has_turn_actor and different_caller else []
+            )
             assert not actor_access_parent_reads, actor_access_parent_reads
         finally:
             if elicitation_id is not None:
