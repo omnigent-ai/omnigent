@@ -20,6 +20,7 @@ from omnigent.server.auth import LEVEL_MANAGE, LEVEL_OWNER, effective_admin
 from omnigent.server.sharing_settings import effective_public_level
 from omnigent.stores.conversation_store import ConversationStore
 from omnigent.stores.permission_store import PermissionStore
+from omnigent.util.uuid import uuid_to_bytes
 
 
 def session_owner_id(
@@ -141,7 +142,7 @@ def check_session_access(
         delegation. Grants and admin status are still checked live.
     :returns: ``True`` if access is allowed, ``False`` otherwise.
     """
-    if conversation is not None and conversation.id != conversation_id:
+    if conversation is not None and not _same_session_id(conversation.id, conversation_id):
         return False
 
     if user_id is not None and effective_admin(permission_store.is_admin(user_id)):
@@ -167,10 +168,20 @@ def check_session_access(
         conversation_id = conv.parent_conversation_id
         conversation = None
 
-    if permission_store.check_access(user_id, conversation_id, required_level):
+    if permission_store.check_access(user_id, conv.id, required_level):
         return True
     via_project = project_level(user_id, conv, None)
     return via_project is not None and via_project >= required_level
+
+
+def _same_session_id(stored_id: str, requested_id: str) -> bool:
+    """Compare session IDs using the same UUID representation as the store."""
+    if stored_id == requested_id:
+        return True
+    try:
+        return uuid_to_bytes(stored_id) == uuid_to_bytes(requested_id)
+    except ValueError:
+        return False
 
 
 def resolved_allows(access: ResolvedAccess, required_level: int) -> bool:

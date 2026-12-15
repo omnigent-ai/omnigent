@@ -4,6 +4,7 @@ import asyncio
 import io
 import json
 import tarfile
+import uuid
 from pathlib import Path
 
 import httpx
@@ -14,6 +15,7 @@ from fastapi.testclient import TestClient
 
 from omnigent.db.utils import clear_engine_cache
 from omnigent.errors import OmnigentError
+from omnigent.runner._entry import _AgentSpecCache, _resolve_agent_spec_from_server
 from omnigent.runner.tool_dispatch import _execute_agent_tool
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ, UnifiedAuthProvider
 from omnigent.server.bundles import copy_agent_bundle, redacted_agent_bundle, validate_agent_bundle
@@ -148,6 +150,45 @@ def test_read_only_agent_bundle_is_redacted(
         else:
             assert response.headers["x-agent-bundle-redacted"] == "false"
             assert response.content == bundle
+
+        async def check_spellings() -> None:
+            dashed = str(uuid.UUID(conversation.id))
+            spellings = (
+                conversation.id,
+                conversation.id.upper(),
+                dashed,
+                dashed.upper(),
+                f"conv_{conversation.id}",
+            )
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://testserver",
+                headers={"X-Forwarded-Email": "collaborator@example.com"},
+            ) as client:
+                for spelling in spellings:
+                    fetched = await client.get(f"/v1/sessions/{spelling}/agent/contents")
+                    assert fetched.status_code == 200
+                    assert fetched.headers["x-agent-bundle-redacted"] == (
+                        "true" if level == LEVEL_READ else "false"
+                    )
+                    cache = _AgentSpecCache(tmp_path / "spelling-cache")
+                    if level == LEVEL_READ:
+                        with pytest.raises(RuntimeError, match="redacted agent bundle"):
+                            await _resolve_agent_spec_from_server(
+                                client, cache, agent.id, spelling
+                            )
+                    else:
+                        assert fetched.content == bundle
+                        resolved = await _resolve_agent_spec_from_server(
+                            client, cache, agent.id, spelling
+                        )
+                        assert resolved is not None and resolved.spec.name == agent.name
+                other = uuid.uuid4().hex
+                for spelling in (other, other.upper(), f"conv_{other}"):
+                    fetched = await client.get(f"/v1/sessions/{spelling}/agent/contents")
+                    assert fetched.status_code == 404
+
+        asyncio.run(check_spellings())
 
         workspace = tmp_path / "runner"
 
