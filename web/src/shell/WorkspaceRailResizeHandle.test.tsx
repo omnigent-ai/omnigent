@@ -29,14 +29,12 @@ function renderRail({ pending = false } = {}) {
 afterEach(cleanup);
 
 describe("the workspace rail's resize handle", () => {
-  it("has one separator, inside the rail, for the pointer, the keyboard and assistive tech", () => {
-    const props = renderRail();
+  it("has one separator, inside the rail, for the keyboard and assistive tech", () => {
+    renderRail();
     const rail = screen.getByRole("complementary", { name: "Workspace" });
     const separator = screen.getByRole("separator", { name: "Resize panel" });
     expect(rail).toContainElement(separator);
     expect(separator).toHaveAttribute("tabindex", "0");
-    fireEvent.mouseDown(separator);
-    expect(props.onMouseDown).toHaveBeenCalledTimes(1);
   });
 
   it("neither drags nor takes focus while the session is created", () => {

@@ -56,18 +56,15 @@ afterEach(() => {
 });
 
 describe("useWideTabsSidebar", () => {
-  it("applies with sidebar v2 on a pointer client 48rem or wider", () => {
-    expect(wideWith(true).result.current).toBe(true);
-    expect(wideWith(false).result.current).toBe(false);
-    coarsePointer = true;
-    expect(wideWith(true).result.current).toBe(false);
-  });
-
-  it("follows the window across 48rem", () => {
+  it("applies with sidebar v2 on a pointer client, following the window across 48rem", () => {
     const { result } = wideWith(true);
+    expect(result.current).toBe(true);
     resizeTo(767);
     expect(result.current).toBe(false);
     resizeTo(768);
     expect(result.current).toBe(true);
+    expect(wideWith(false).result.current).toBe(false);
+    coarsePointer = true;
+    expect(wideWith(true).result.current).toBe(false);
   });
 });

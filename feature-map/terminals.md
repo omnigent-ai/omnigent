@@ -239,8 +239,7 @@ verify-env run -- python -m pytest <test> --ui-skip-build --video=on \
   and closes the split's strip entry whole; it checks the entry leaves the strip, not
   that the runner deleted both shells.
   `tests/e2e_ui/shells/test_sidebar_tab_as_pane.py` opens a sidebar shell as a pane from its
-  tab menu, and drags a shell's tab over a split and over a lone chat, where it previews and
-  opens beside them.
+  tab menu, and drags a shell's tab over a split, where it previews and opens beside it.
 - **`file-input`:** `tests/e2e_ui/shells/test_terminal_file_input.py` pastes a
   file with its name as text, pastes cells beside an image, and drops a file on a
   real shell with the flag on and off, and reads what the shell received: with

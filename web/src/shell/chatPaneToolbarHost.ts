@@ -41,9 +41,9 @@ export const setChatPaneBodyHost = (conversationId: string, element: HTMLElement
 export const useChatPaneBodyHost = (conversationId: string | null | undefined) =>
   useHost("body", conversationId);
 
-// The switch's spot, and the task preview's beside it, can be claimed by two strips at once, as
-// the view changes: the chat's own strip mounting while the Terminal view's lets go. Each releases
-// only its own claim, and the latest claim still held is the host.
+// The switch's spot, and the task preview's beside it, can be claimed by two strips at once while
+// the pane views change. Each releases only its own claim, and the latest claim still held is the
+// host.
 type ClaimedSlot = "viewToggle" | "tasks";
 
 const slotClaims = new Map<string, HTMLElement[]>();
