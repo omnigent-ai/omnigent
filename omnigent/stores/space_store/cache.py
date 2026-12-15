@@ -86,8 +86,9 @@ def _ancestors(path: str) -> list[str]:
 
 
 def _size_of(value: object) -> int:
-    """The retained size of a cached value: files are held as encoded bytes and listings as
-    tuples of names, so their size is measured, not estimated from a nested structure."""
+    """The retained size of a cached value: files are held as the bytes they were read from
+    and listings as tuples of names, so their size is measured, not estimated from a nested
+    structure."""
     if isinstance(value, tuple):
         return sys.getsizeof(value) + sum(sys.getsizeof(name) for name in value)
     if isinstance(value, bytes):
@@ -522,7 +523,9 @@ class SpaceCache:
         self.put_document(_record_key(space_id), record, fill)
 
     def put_document(self, key: EntryKey, value: dict, fill: _Fill) -> None:
-        """Cache the JSON document *value* under *key*, held as its encoded bytes."""
+        """Cache the small JSON document *value* under *key*, such as a space's record, held as
+        its encoded bytes. A file is cached as the bytes it was read from instead, so a large
+        one is never encoded again."""
         encoded = _encoded(value)
         if encoded is not None:
             self.put(key, encoded, fill)
@@ -623,7 +626,8 @@ class CachedSpaceFiles(SpaceFiles):
                     directory, name = _split(paths[index])
                     key = self._key(directory, _FILE, name)
                     if outcome.error is None:
-                        self._cache.put_document(key, outcome.value, fill)
+                        if outcome.raw is not None:
+                            self._cache.put(key, outcome.raw, fill)
                     elif isinstance(outcome.error, NotFound):
                         self._cache.put(key, _ABSENT, fill)
         return [result for result in results if result is not None]
@@ -687,11 +691,13 @@ class CachedSpaceFiles(SpaceFiles):
         with self._cache.filling(self._space_id):
             fill = self._cache.begin_fill(self._space_id)
             try:
-                value = self._inner.read_json(path)
+                value, raw = self._inner.read_json_raw(path)
             except NotFound:
                 self._cache.put(key, _ABSENT, fill)
                 raise
-            self._cache.put_document(key, value, fill)
+            if raw is not None:
+                # The bytes the store validated: held as they are, never encoded again.
+                self._cache.put(key, raw, fill)
             return value
 
     def create_json(self, path: str, value: dict) -> None:

@@ -89,6 +89,9 @@ class HookedFiles(SpaceFiles):
     def read_json(self, path: str) -> dict:
         return self.inner.read_json(path)
 
+    def read_json_raw(self, path: str) -> tuple[dict, bytes | None]:
+        return self.inner.read_json_raw(path)
+
     def create_json(self, path: str, value: dict) -> None:
         if self.store.before_create is not None:
             self.store.before_create(path)
