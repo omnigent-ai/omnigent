@@ -1750,15 +1750,19 @@ def _auto_pause_enabled(deps: FireDeps) -> bool:
 def _earlier_runs_unreachable(deps: FireDeps, task: ScheduledTask, run_id: str) -> bool:
     """Whether the task's runs before *run_id* end in enough failed launches to pause it.
 
-    Only ``launch_failed`` runs count. Any other outcome breaks the streak: a run that
-    delivered its prompt, a rate-limited start that was deferred, or the run that
-    paused the task before.
+    Only ``launch_failed`` runs into the session the task continues now count. Any
+    other outcome breaks the streak: a run that delivered its prompt, a rate-limited
+    start that was deferred, the run that paused the task before, or a run into a
+    session the task continued before the owner pointed it at this one.
     """
     needed = UNREACHABLE_PAUSE_AFTER - 1
     runs, _ = deps.scheduled_task_store.list_runs(task.id, limit=needed + 1)
     earlier = [run for run in runs if run.id != run_id][:needed]
     return len(earlier) == needed and all(
-        run.status == "failed" and run.error_code == "launch_failed" for run in earlier
+        run.status == "failed"
+        and run.error_code == "launch_failed"
+        and run.conversation_id == task.session_id
+        for run in earlier
     )
 
 

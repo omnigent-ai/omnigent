@@ -283,6 +283,7 @@ class FakeScheduledTaskStore:
                 status=run["status"],
                 scheduled_at=run["scheduled_at"],
                 error_code=run.get("error_code"),
+                conversation_id=run.get("conversation_id"),
             )
             for run in reversed(self.runs)
             if run["scheduled_task_id"] == scheduled_task_id
@@ -4550,8 +4551,13 @@ async def test_continue_dispatch_failure_records_a_failed_run(
     assert (records[0].exc_info is not None) == logged_exception
 
 
-def _seed_runs(store: FakeScheduledTaskStore, *error_codes: str | None) -> None:
-    """Record earlier runs of ``task_1``, oldest first; ``None`` is a run that succeeded."""
+def _seed_runs(
+    store: FakeScheduledTaskStore, *error_codes: str | None, session_id: str = "conv_prev"
+) -> None:
+    """Record earlier runs of ``task_1`` into *session_id*, oldest first.
+
+    ``None`` is a run that succeeded.
+    """
     for index, error_code in enumerate(error_codes):
         store.create_run(
             f"earlier_{index}",
@@ -4559,6 +4565,7 @@ def _seed_runs(store: FakeScheduledTaskStore, *error_codes: str | None) -> None:
             "succeeded" if error_code is None else "failed",
             index,
             error_code=error_code,
+            conversation_id=session_id,
         )
 
 
@@ -4637,6 +4644,30 @@ async def test_continue_pauses_after_ten_runs_in_a_row_cannot_reach_the_session(
     else:
         assert run["error_code"] == "launch_failed"
         assert pauses == []
+
+
+@pytest.mark.asyncio
+async def test_auto_pause_counts_only_runs_into_the_session_it_continues_now() -> None:
+    """Failures into a session the automation continued before don't count toward a pause."""
+    conv_store = _ExistingConversationStore(_continued_session())
+    store = FakeScheduledTaskStore(rows={"task_1": _continuing_task()})
+    _seed_runs(store, *_NINE_FAILED[:4], session_id="conv_old")
+    _seed_runs(store, *_NINE_FAILED[4:])
+
+    async def _launch(conv: Any, task: Any) -> None:
+        raise fire_mod._SessionUnreachableError("no runner can be reached or woken")
+
+    deps = _deps(
+        store,
+        conversation_store=conv_store,
+        host_registry=FakeHostRegistry(online=set()),
+        app_state=_scheduler_state("serving_capacity", False),
+    )
+    await build_on_fire(deps, launch_dispatch=_launch)(0, "task_1")
+    await _drain()
+
+    assert (store.runs[-1]["status"], store.runs[-1]["error_code"]) == ("failed", "launch_failed")
+    assert not [update for update in store.updates if update.get("state") == "paused"]
 
 
 @pytest.mark.asyncio
