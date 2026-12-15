@@ -553,11 +553,11 @@ async def test_a_failing_probe_yields_no_offer(
 # ─── Codex's own notes ──────────────────────────────
 
 
-def _codex_note(codex_home: Path, name: str, text: str = "v1\nNotes.\n") -> None:
-    """Write one file into *codex_home*'s memory directory."""
-    memories = codex_home / "memories"
-    memories.mkdir(parents=True, exist_ok=True)
-    (memories / name).write_text(text)
+def _codex_note(codex_home: Path, path: str, text: str = "v1\nNotes.\n") -> None:
+    """Write a memory fixture at a path relative to the Codex home."""
+    note = codex_home / path
+    note.parent.mkdir(parents=True, exist_ok=True)
+    note.write_text(text)
 
 
 @pytest.fixture
@@ -567,23 +567,34 @@ def codex_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return tmp_path / "codex-home"
 
 
-async def test_codex_offer_names_the_notes_directory_and_is_made_once_per_home(
-    codex_home: Path, tmp_path: Path
+@pytest.mark.parametrize(
+    "notes",
+    [
+        ["memories/MEMORY.md"],
+        ["memories_v2/memory_summary.md"],
+        ["memories_v2/extensions/ad_hoc/notes/preference.md"],
+        ["memories/memory_summary.md", "memories_v2/memory_summary.md"],
+    ],
+)
+async def test_codex_offer_names_the_note_directories_and_is_made_once_per_home(
+    codex_home: Path, tmp_path: Path, notes: list[str]
 ) -> None:
-    _codex_note(codex_home, "MEMORY.md")
-    _codex_note(codex_home, "memory_summary.md")
+    for path in notes:
+        _codex_note(codex_home, path)
+    assert count_codex_memory_notes(codex_home) == len(notes)
 
     text = await codex_memory_import_note(codex_home)
 
     assert text is not None
     assert "Codex's own memory is off in this session" in text
     assert json.dumps(str(codex_home / "memories")) in text
+    assert json.dumps(str(codex_home / "memories_v2")) in text
     assert "import-memory skill" in text
     assert "do not ask again" in text
     assert await codex_memory_import_note(codex_home) is None
     # The offer is keyed by the Codex home, so another home with notes is offered too.
     other = tmp_path / "other-codex-home"
-    _codex_note(other, "memory_summary.md")
+    _codex_note(other, "memories/memory_summary.md")
     assert await codex_memory_import_note(other) is not None
 
 
@@ -594,10 +605,13 @@ async def test_no_offer_without_codex_notes_and_no_marker_is_written(
     codex_home: Path, tmp_path: Path, layout: str
 ) -> None:
     if layout == "empty-notes":
-        _codex_note(codex_home, "MEMORY.md", "")
-        _codex_note(codex_home, "memory_summary.md", "")
+        _codex_note(codex_home, "memories/MEMORY.md", "")
+        _codex_note(codex_home, "memories_v2/memory_summary.md", "")
+        _codex_note(codex_home, "memories_v2/extensions/ad_hoc/notes/empty.md", "")
     elif layout == "working-material-only":
-        _codex_note(codex_home, "raw_memories.md")
+        _codex_note(codex_home, "memories/raw_memories.md")
+        _codex_note(codex_home, "memories_v2/rollout_summaries/session.md")
+        _codex_note(codex_home, "memories_v2/extensions/ad_hoc/instructions.md")
         (codex_home / "memories" / "rollout_summaries").mkdir()
         (codex_home / "memories" / "MEMORY.md").mkdir()
     elif layout == "memories-is-a-file":
@@ -616,7 +630,7 @@ async def test_a_failing_codex_probe_yields_no_offer(
         raise PermissionError("unreadable")
 
     monkeypatch.setattr("omnigent.runner.memory_guidance.count_codex_memory_notes", _probe_fails)
-    _codex_note(codex_home, "MEMORY.md")
+    _codex_note(codex_home, "memories/MEMORY.md")
 
     assert await codex_memory_import_note(codex_home) is None
     assert not (tmp_path / "omnigent-data").exists()
@@ -628,7 +642,7 @@ async def test_both_harnesses_record_their_offers_in_one_data_directory(
     """A host keeps one directory to stop both offers repeating; nothing sits beside the notes."""
     codex_home = tmp_path / "codex-home"
     _claude_note(claude_config, "-home-me-repo", "role.md")
-    _codex_note(codex_home, "MEMORY.md")
+    _codex_note(codex_home, "memories/MEMORY.md")
 
     assert await claude_memory_import_note(tmp_path, _launch_env(claude_config)) is not None
     assert await codex_memory_import_note(codex_home) is not None

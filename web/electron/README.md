@@ -353,12 +353,30 @@ defaults write ai.omnigent.desktop DeveloperMode -bool true
 ```
 
 The packaged app then exposes **Debug → Authentication** session/token
-simulations and **Debug → Developer Tools**. To turn production debugging off
+simulations, **Debug → Custom Request Headers…** and **Debug → Developer Tools**. To turn production debugging off
 again, quit Omnigent and remove the override:
 
 ```bash
 defaults delete ai.omnigent.desktop DeveloperMode
 ```
+
+### Custom request headers
+
+**Debug → Custom Request Headers…** adds headers of your choice to every request
+the app's windows send to the server they are connected to, including WebSocket
+handshakes. Use it when a deployment's ingress reads a header to pick the
+instance that serves a request. The menu item shows how many headers are active.
+
+- Only requests to a connected server carry the headers. Requests to other sites,
+  and requests from the CLI, the host and its runners, do not. To add headers to
+  those, set `OMNIGENT_DATABRICKS_EXTRA_HEADERS` for the CLI.
+- The headers are saved in `settings.json` as `custom_request_headers` and are
+  ignored whenever the Debug menu is off.
+- `Authorization`, `Cookie` and the headers the network stack owns (such as
+  `Host`, `Origin`, `Accept-Encoding`, and any `Sec-` or `Proxy-` header) cannot
+  be used.
+- A change applies to new requests. Reload the window to reconnect connections
+  that are already open.
 
 Development (`pnpm --dir web/electron dev`) builds keep Developer Tools enabled
 without this preference. The override is intentionally macOS-only and does not
@@ -651,6 +669,18 @@ must support this feature; older web apps cannot use the grant.
 The remote app's port must already be forwarded to the desktop; Omnigent does
 not establish or verify forwarding. The URL restrictions described above still
 apply.
+
+### SSH file access
+
+The first time a server suggests an SSH destination for a host with no recorded
+one, the native dialog asks before the desktop reads the host's files over SSH.
+**Allow** covers every host and destination that server suggests from then on;
+another server is asked for itself. Allowed servers are saved in
+`ssh_file_access_servers` in the same `settings.json` as above. Remove a server
+from that list to be asked again on its next new destination, with no restart
+(if saving the Allow failed, it lasts until the app quits). Hosts whose
+destination is already recorded keep it; to forget those too, quit the app and
+delete `ssh-hosts.json` in the same folder.
 
 ### Local network permission
 
@@ -1454,13 +1484,27 @@ the listener trusts nothing in the request body:
   default, or a window's current one). Every other origin gets a bare `403`
   with no CORS headers, so an unknown site can never make the app connect
   somewhere or show the unknown-server prompt, and can't read the answer.
-- The body carries only the conversation id, which must be a plain id. A page
-  can therefore only open conversations on its own server.
+- The body carries the conversation id, which must be a plain id, and, when
+  the page's address names a workspace, that page's origin and workspace id. A
+  page can therefore only open conversations on its own server.
+- A Databricks account can serve its workspaces' pages from one shared host,
+  while the app is connected to each workspace on that workspace's own host.
+  Such a page is accepted only when all of these hold: its `Origin` is an
+  `https` Databricks host; that host's `/.well-known/databricks-config` says it
+  is the shared host of an account; a server the app is connected to says, in
+  its own copy of that document, that it is a workspace of the same account;
+  and the page's address names that workspace (`?o=<workspace id>`). The app
+  then opens the conversation on the connected workspace. A page that names no
+  workspace, or one the app isn't connected to, gets `409` and stays in the
+  browser. The documents are public, are fetched without credentials or
+  redirects, and are only ever requested from Databricks hosts.
 - The `Host` header must be `127.0.0.1:<port>`, which rules out DNS rebinding.
 - At most one request per second is accepted, so a page can't keep raising the
   app's window.
 - The response has no body. Nothing about the user, the app or its sessions
-  leaves the listener.
+  leaves the listener. For a page on a shared host the app says only that it
+  knows the server by another host, never which, so the page drops its own
+  `omnigent://` link.
 - Pages inside the app's own embedded browser panes can't reach the listener:
   the shell cancels their requests to these ports, so a page an agent opens
   never steers the main window.
@@ -1487,7 +1531,8 @@ ask, the page can't look for the app either, so it shows its toast and lets the
 user's click bring the prompt up. A server running on this machine isn't subject to that permission. A browser
 that blocks loopback requests from `https` pages keeps today's behaviour.
 
-The listener is in `src/desktopOpenServer.js` (unit-tested without Electron);
+The listener is in `src/desktopOpenServer.js` and the shared-host check in
+`src/databricksFrontDoor.js` (both unit-tested without Electron);
 the page's side is `web/src/lib/desktopAppHandoff.ts`.
 
 ## Implementation notes

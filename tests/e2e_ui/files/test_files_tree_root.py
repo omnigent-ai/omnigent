@@ -97,7 +97,7 @@ def test_a_breadcrumb_folder_becomes_the_tree_root_and_the_tree_returns(
     expect(header.get_by_role("button", name="Back to working folder")).to_have_count(0)
 
     # ⌘K roots the tree at the viewed file's folder, and returns it.
-    run_palette(page, "Show Active File’s Folder as Tree Root")
+    run_palette(page, "Show active file’s folder as tree root")
     expect(_row(place, "OWNERS")).to_be_visible(timeout=30_000)
     expect(_row(place, "README.md")).to_have_count(0)
     run_palette(page, "Back to working folder")

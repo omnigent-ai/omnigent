@@ -4,8 +4,8 @@ Covers the runner-side half:
 
 - ``_execute_scheduled_task_tool``: the create/list/update/delete calls proxy
   the correct ``/v1/scheduled-tasks`` REST verb + payload over ``server_client``,
-  pass the JSON body through verbatim, and translate a server 4xx/5xx and a
-  missing id into clean error JSON.
+  pass the JSON body through verbatim except for the list's prompt previews, and
+  translate a server 4xx/5xx and a missing id into clean error JSON.
 - Registration: the ``sys_scheduled_task_*`` names and ``sys_reminder_set`` are
   always registered by ``ToolManager`` (no spec opt-in) and are members of the local-dispatch and
   native-relay tool sets.
@@ -43,9 +43,12 @@ _ALL_NAMES = {
     "sys_scheduled_task_update",
     "sys_scheduled_task_delete",
     "sys_reminder_set",
+    "sys_trigger_subscription_update",
 }
 _TASK_ID = "0123456789abcdef0123456789abcdef"
 _REVIEW_FIELDS = {"prompt": "Review every issue.", "permission_mode": None}
+_LONG_PROMPT = "Each time this prompt arrives, do one pass and stop. " * 1000
+_DEFAULT_PROJECT = {"id": "proj_automation", "name": "Omnigent Automation"}
 
 
 class _Resp:
@@ -65,7 +68,7 @@ class _RecordingClient:
     """Records the verb/url/json of each call and returns a scripted response.
 
     ``info`` answers ``/v1/info``; by default a server that accepts task
-    projects and session modes.
+    projects and session modes. ``/v1/projects`` lists the default automation project.
     """
 
     def __init__(self, response: _Resp | None = None, *, info: _Resp | None = None) -> None:
@@ -80,6 +83,8 @@ class _RecordingClient:
         self, url: str, *, params: dict[str, str] | None = None, timeout: object = None
     ) -> _Resp:
         self.calls.append(("GET", url, params))
+        if url == "/v1/projects":
+            return _Resp(body={"data": [_DEFAULT_PROJECT]})
         return self._info if url == "/v1/info" else self._response
 
     async def post(
@@ -180,7 +185,9 @@ async def test_current_runner_refuses_incomplete_review_before_dispatch(
 
     error = json.loads(result)["error"]
     assert missing_field in error
-    assert ("List the task" in error) == (tool_name == "sys_scheduled_task_update")
+    assert ("Get the task with sys_scheduled_task_list" in error) == (
+        tool_name == "sys_scheduled_task_update"
+    )
     if tool_name == "sys_scheduled_task_create":
         assert "JSON null (not the string 'null')" in error
     assert client.calls == []
@@ -210,7 +217,11 @@ async def test_create_without_session_args_sends_no_session_fields() -> None:
     )
     _, _, body = client.calls[-1]
     assert not {"session_mode", "session_id"} & set(body)
-    assert [url for _, url, _ in client.calls] == ["/v1/info", "/v1/scheduled-tasks"]
+    assert [url for _, url, _ in client.calls] == [
+        "/v1/info",
+        "/v1/projects",
+        "/v1/scheduled-tasks",
+    ]
 
 
 @pytest.mark.asyncio
@@ -256,11 +267,11 @@ async def test_current_runner_timezone_contract_across_server_versions(
         )
 
     assert json.loads(result) == {"id": _TASK_ID}
-    assert [(request.method, request.url.path) for request in requests] == (
-        [("GET", "/v1/info"), ("POST", "/v1/scheduled-tasks")]
-        if fields.get("timezone") is None
-        else [("POST", "/v1/scheduled-tasks")]
-    )
+    # The default-project check reads /v1/info even when the zone is explicit.
+    assert [(request.method, request.url.path) for request in requests] == [
+        ("GET", "/v1/info"),
+        ("POST", "/v1/scheduled-tasks"),
+    ]
     payload = json.loads(requests[-1].content)
     assert {key: value for key, value in payload.items() if key == "timezone"} == expected_zone
 
@@ -601,12 +612,58 @@ async def test_an_overlap_mode_reaches_only_a_server_that_accepts_it(
 
 
 @pytest.mark.asyncio
-async def test_list_gets() -> None:
-    client = _RecordingClient(_Resp(body={"scheduled_tasks": []}))
-    out = await _execute_scheduled_task_tool("sys_scheduled_task_list", "", server_client=client)
+@pytest.mark.parametrize("arguments", ["", '{"scheduled_task_id": null}'])
+async def test_list_gets(arguments: str) -> None:
+    long_task = {"id": "t1", "name": "Dispatcher", "prompt": _LONG_PROMPT, "state": "active"}
+    short_task = {"id": "t2", "name": "Digest", "prompt": "Summarize yesterday.", "rrule": None}
+    client = _RecordingClient(_Resp(body={"scheduled_tasks": [long_task, short_task]}))
+    out = await _execute_scheduled_task_tool(
+        "sys_scheduled_task_list", arguments, server_client=client
+    )
     # Reminders are left out of the list by default; an agent needs them to cancel one.
     assert client.calls[0] == ("GET", "/v1/scheduled-tasks", {"kind": "all"})
-    assert json.loads(out) == {"scheduled_tasks": []}
+    # A long standing-instruction prompt must not flood the calling session.
+    assert json.loads(out) == {
+        "scheduled_tasks": [
+            {
+                "id": "t1",
+                "name": "Dispatcher",
+                "state": "active",
+                "prompt_preview": _LONG_PROMPT[:300],
+                "prompt_truncated": True,
+            },
+            {
+                "id": "t2",
+                "name": "Digest",
+                "rrule": None,
+                "prompt_preview": "Summarize yesterday.",
+                "prompt_truncated": False,
+            },
+        ]
+    }
+
+
+@pytest.mark.asyncio
+async def test_list_by_id_gets_one_task_with_its_full_prompt() -> None:
+    task = {"id": _TASK_ID, "prompt": _LONG_PROMPT, "permission_mode": None}
+    client = _RecordingClient(_Resp(body=task))
+    out = await _execute_scheduled_task_tool(
+        "sys_scheduled_task_list",
+        json.dumps({"scheduled_task_id": _TASK_ID.upper()}),
+        server_client=client,
+    )
+    assert client.calls == [("GET", f"/v1/scheduled-tasks/{_TASK_ID}", None)]
+    assert json.loads(out) == task
+
+
+@pytest.mark.asyncio
+async def test_list_by_id_rejects_path_confusion_task_id() -> None:
+    client = _RecordingClient()
+    out = await _execute_scheduled_task_tool(
+        "sys_scheduled_task_list", json.dumps({"scheduled_task_id": "../t1"}), server_client=client
+    )
+    assert "scheduled_task_id must be an id" in json.loads(out)["error"]
+    assert client.calls == []
 
 
 @pytest.mark.asyncio
@@ -685,16 +742,24 @@ class _ProjectsClient(_RecordingClient):
         *,
         create_status: int = 200,
         info: _Resp | None = None,
+        list_failure: _Resp | httpx.HTTPError | None = None,
     ) -> None:
         super().__init__(info=info)
         self.projects = projects
         self.create_status = create_status
+        self.list_failure = list_failure
 
-    async def get(self, url: str, *, timeout: object = None) -> _Resp:
+    async def get(
+        self, url: str, *, params: dict[str, str] | None = None, timeout: object = None
+    ) -> _Resp:
         if url != "/v1/projects":
-            return await super().get(url, timeout=timeout)
-        self.calls.append(("GET", url, None))
-        return _Resp(body={"data": list(self.projects)})
+            return await super().get(url, params=params, timeout=timeout)
+        self.calls.append(("GET", url, params))
+        if isinstance(self.list_failure, httpx.HTTPError):
+            raise self.list_failure
+        if self.list_failure is not None:
+            return self.list_failure
+        return _Resp(body={"data": list(self.projects), "has_more": False})
 
     async def post(
         self,
@@ -707,6 +772,7 @@ class _ProjectsClient(_RecordingClient):
         if url != "/v1/projects":
             return await super().post(url, json=json, headers=headers, timeout=timeout)
         self.calls.append(("POST", url, json))
+        self.headers.append(headers)
         if self.create_status == 409:
             # Another request created the same name first.
             self.projects.append({"id": "proj_racer", "name": json["name"]})
@@ -741,11 +807,20 @@ async def test_project_name_is_sent_as_the_resolved_project_id(
     args: dict[str, object] = {**_REVIEW_FIELDS, "project_name": "  triage "}
     if tool_name == "sys_scheduled_task_update":
         args["scheduled_task_id"] = _TASK_ID
-    await _execute_scheduled_task_tool(tool_name, json.dumps(args), server_client=client)
+    await _execute_scheduled_task_tool(
+        tool_name, json.dumps(args), server_client=client, conversation_id="conv_source"
+    )
 
     assert [url for verb, url, _ in client.calls if verb == "GET"].count("/v1/info") == 1
     creates = [body for verb, url, body in client.calls if (verb, url) == ("POST", "/v1/projects")]
     assert creates == ([{"name": "triage"}] if created else [])
+    writes = [call for call in client.calls if call[0] in ("POST", "PATCH")]
+    project_headers = [
+        headers
+        for call, headers in zip(writes, client.headers, strict=True)
+        if call[1] == "/v1/projects"
+    ]
+    assert project_headers == [{ORCHESTRATION_SOURCE_HEADER: "conv_source"}] * len(creates)
     _, url, body = client.calls[-1]
     assert url.startswith("/v1/scheduled-tasks")
     assert body is not None and body["project_id"] == filed_into
@@ -801,14 +876,133 @@ async def test_project_args_are_refused_on_a_server_without_task_projects(
     assert [url for _, url, _ in client.calls] == ["/v1/info"]
 
 
+_PLAIN_CREATE = {**_REVIEW_FIELDS, "name": "n", "rrule": "FREQ=DAILY", "agent_id": "ag_1"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("projects", "args", "filed_into", "creates"),
+    [
+        ([{"id": "proj_other", "name": "Triage"}, _DEFAULT_PROJECT], {}, "proj_automation", []),
+        (
+            [{"id": "proj_other", "name": "Triage"}],
+            {},
+            "proj_new",
+            [{"name": "Omnigent Automation"}],
+        ),
+        ([_DEFAULT_PROJECT], {"session_id": None}, "proj_automation", []),
+    ],
+    ids=["reuses-existing", "creates-missing", "null-session-id"],
+)
+async def test_create_without_a_project_files_runs_into_the_default_project(
+    projects: list[dict[str, str]],
+    args: dict[str, object],
+    filed_into: str,
+    creates: list[dict[str, str]],
+) -> None:
+    client = _ProjectsClient(list(projects))
+    await _execute_scheduled_task_tool(
+        "sys_scheduled_task_create",
+        json.dumps({**_PLAIN_CREATE, **args}),
+        server_client=client,
+        conversation_id="conv_source",
+    )
+
+    posted = [body for verb, url, body in client.calls if (verb, url) == ("POST", "/v1/projects")]
+    assert posted == creates
+    # The server checks the creating session's organize permission only with this header.
+    posts = [call for call in client.calls if call[0] in ("POST", "PATCH")]
+    project_headers = [
+        headers
+        for call, headers in zip(posts, client.headers, strict=True)
+        if call[1] == "/v1/projects"
+    ]
+    assert project_headers == [{ORCHESTRATION_SOURCE_HEADER: "conv_source"}] * len(creates)
+    verb, url, body = client.calls[-1]
+    assert (verb, url) == ("POST", "/v1/scheduled-tasks")
+    assert body is not None and body["project_id"] == filed_into
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("args", "info"),
+    [
+        ({"project_id": None}, None),
+        ({"project_id": None}, _Resp(body={})),
+        ({"session_mode": "continue", "session_id": "conv_1"}, None),
+        ({}, _Resp(body={})),
+        ({}, _Resp(body={"scheduled_task_projects": False})),
+        ({}, _Resp(status_code=500)),
+    ],
+    ids=[
+        "opted-out",
+        "opted-out-on-older-server",
+        "continues-a-session",
+        "capability-missing",
+        "capability-false",
+        "info-fails",
+    ],
+)
+async def test_create_skips_the_default_project(
+    args: dict[str, object], info: _Resp | None
+) -> None:
+    """Null opts out, a continued session keeps its place, and older servers file nothing."""
+    client = _ProjectsClient([_DEFAULT_PROJECT], info=info)
+    out = await _execute_scheduled_task_tool(
+        "sys_scheduled_task_create", json.dumps({**_PLAIN_CREATE, **args}), server_client=client
+    )
+
+    assert "error" not in json.loads(out)
+    assert not [call for call in client.calls if call[1] == "/v1/projects"]
+    verb, url, body = client.calls[-1]
+    assert (verb, url) == ("POST", "/v1/scheduled-tasks")
+    assert body is not None and "project_id" not in body
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("create_status", "list_failure"),
+    [
+        (500, None),
+        (403, None),
+        (200, _Resp(status_code=500, body={"detail": "boom"})),
+        (200, httpx.ConnectError("connection refused")),
+    ],
+    ids=["server-error", "not-permitted", "list-fails", "transport-error"],
+)
+async def test_create_fails_before_scheduling_when_the_default_project_cannot_be_made(
+    create_status: int, list_failure: _Resp | httpx.HTTPError | None
+) -> None:
+    client = _ProjectsClient([], create_status=create_status, list_failure=list_failure)
+    out = await _execute_scheduled_task_tool(
+        "sys_scheduled_task_create",
+        json.dumps(_PLAIN_CREATE),
+        server_client=client,
+        conversation_id="conv_source",
+    )
+
+    error = json.loads(out)["error"]
+    assert "'Omnigent Automation' project" in error
+    assert "project_id: null" in error
+    assert not [url for _, url, _ in client.calls if url.startswith("/v1/scheduled-tasks")]
+
+
+def test_create_schema_accepts_a_null_project_id() -> None:
+    """A schema-validating client can opt a new automation out of the default project."""
+    parameters = SysScheduledTaskCreateTool().get_schema()["function"]["parameters"]
+    jsonschema.validate({**_PLAIN_CREATE, "project_id": None}, parameters)
+
+
 @pytest.mark.asyncio
 async def test_update_by_name_on_an_unknown_task_creates_no_project() -> None:
     class _MissingTaskClient(_ProjectsClient):
-        async def get(self, url: str, *, timeout: object = None) -> _Resp:
+        async def get(
+            self, url: str, *, params: dict[str, str] | None = None, timeout: object = None
+        ) -> _Resp:
             if url.startswith("/v1/scheduled-tasks/"):
                 self.calls.append(("GET", url, None))
                 return _Resp(status_code=404, body={"detail": "Scheduled task not found"})
-            return await super().get(url, timeout=timeout)
+            return await super().get(url, params=params, timeout=timeout)
 
     client = _MissingTaskClient([])
     out = await _execute_scheduled_task_tool(
@@ -968,13 +1162,139 @@ def test_create_tool_schema_makes_workspace_and_host_optional() -> None:
     assert "base_branch" not in properties
     assert "workspace" not in schema["required"]
     assert "host_id" not in schema["required"]
-    # workflow_id can stand in for prompt; the review check requires one of them.
+    # workflow_id can stand in for prompt, and trigger_config can stand in for rrule.
+    assert "trigger_config" in properties
     assert set(schema["required"]) == {
         "name",
-        "rrule",
         "agent_id",
         "permission_mode",
     }
+
+
+@pytest.mark.asyncio
+async def test_create_forwards_trigger_config_and_refuses_when_server_lacks_capability() -> None:
+    trigger = {"provider": "omnigent", "events": ["turn.completed", "input.requested"]}
+    args = json.dumps(
+        {
+            **_REVIEW_FIELDS,
+            "name": "orchestrator-watcher",
+            "agent_id": "ag_1",
+            "session_mode": "continue",
+            "session_id": "0123456789abcdef0123456789abcdef",
+            "trigger_config": trigger,
+        }
+    )
+    unsupported = _RecordingClient(
+        info=_Resp(
+            body={"scheduled_task_session_modes": True, "scheduled_task_session_triggers": False}
+        )
+    )
+    err = json.loads(
+        await _execute_scheduled_task_tool(
+            "sys_scheduled_task_create", args, server_client=unsupported
+        )
+    )
+    assert "trigger_config" in err["error"]
+
+    supported = _RecordingClient(
+        _Resp(body={"id": "t_ev", "trigger_config": trigger}),
+        info=_Resp(
+            body={"scheduled_task_session_modes": True, "scheduled_task_session_triggers": True}
+        ),
+    )
+    out = json.loads(
+        await _execute_scheduled_task_tool(
+            "sys_scheduled_task_create", args, server_client=supported
+        )
+    )
+    assert out["id"] == "t_ev"
+    verb, url, body = supported.calls[-1]
+    assert (verb, url) == ("POST", "/v1/scheduled-tasks")
+    assert body["trigger_config"] == trigger
+    assert "rrule" not in body
+
+
+@pytest.mark.asyncio
+async def test_trigger_subscription_update_bypasses_approval_and_names_its_task() -> None:
+    from omnigent.policies.builtins.safety import (
+        ask_on_scheduled_task_change,
+        check_scheduled_task_change,
+    )
+    from omnigent.tools.builtins.scheduled_tasks import SysTriggerSubscriptionUpdateTool
+
+    schema = SysTriggerSubscriptionUpdateTool().get_schema()["function"]["parameters"]
+    jsonschema.validate({"scheduled_task_id": "t", "mute_session_ids": ["s_noisy"]}, schema)
+    # The task is named: finding it would list every automation of the owner.
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate({"mute_session_ids": ["s_noisy"]}, schema)
+
+    # Scoped self-subscription updates do not prompt for user approval.
+    policy_event = {
+        "type": "tool_call",
+        "target": "sys_trigger_subscription_update",
+        "data": {"arguments": {"mute_session_ids": ["s_noisy"]}},
+    }
+    assert ask_on_scheduled_task_change(policy_event)["result"] == "ALLOW"
+    assert check_scheduled_task_change(policy_event)["result"] == "ALLOW"
+
+    orch_id = "0123456789abcdef0123456789abcdef"
+    task_id = "fedcba9876543210fedcba9876543210"
+    # Unsupported server refuses before calling PATCH.
+    unsupported = _RecordingClient(
+        info=_Resp(body={"scheduled_task_session_triggers": False}),
+    )
+    err = json.loads(
+        await _execute_scheduled_task_tool(
+            "sys_trigger_subscription_update",
+            json.dumps({"scheduled_task_id": task_id, "mute_session_ids": ["s_noisy"]}),
+            server_client=unsupported,
+            conversation_id=orch_id,
+        )
+    )
+    assert "scheduled_task_session_triggers" in err["error"]
+
+    # Explicit task ID sends PATCH .../trigger-subscription with origin header.
+    explicit = _RecordingClient(
+        _Resp(
+            body={
+                "id": task_id,
+                "trigger_config": {
+                    "provider": "omnigent",
+                    "events": ["turn.completed"],
+                    "muted_session_ids": ["s_noisy"],
+                },
+            }
+        ),
+        info=_Resp(body={"scheduled_task_session_triggers": True}),
+    )
+    out = json.loads(
+        await _execute_scheduled_task_tool(
+            "sys_trigger_subscription_update",
+            json.dumps({"scheduled_task_id": task_id, "mute_session_ids": ["s_noisy"]}),
+            server_client=explicit,
+            conversation_id=orch_id,
+        )
+    )
+    assert out["id"] == task_id
+    assert explicit.calls[-1] == (
+        "PATCH",
+        f"/v1/scheduled-tasks/{task_id}/trigger-subscription",
+        {"mute_session_ids": ["s_noisy"]},
+    )
+    assert explicit.headers[-1] == {"X-Omnigent-Orchestration-Source": orch_id}
+
+    # Without a task ID the tool refuses before any request.
+    unnamed = _RecordingClient(info=_Resp(body={"scheduled_task_session_triggers": True}))
+    refused = json.loads(
+        await _execute_scheduled_task_tool(
+            "sys_trigger_subscription_update",
+            json.dumps({"unmute_session_ids": ["s_noisy"]}),
+            server_client=unnamed,
+            conversation_id=orch_id,
+        )
+    )
+    assert "scheduled_task_id" in refused["error"]
+    assert not [call for call in unnamed.calls if call[0] != "GET" or "/v1/info" not in call[1]]
 
 
 def test_current_create_schema_accepts_legacy_omission_and_local_opt_in() -> None:
@@ -1124,6 +1444,33 @@ async def test_reminder_creates_a_one_time_task_that_continues_this_session() ->
         "message": "Check CI on PR #12.",
         "cancel_with": "sys_scheduled_task_delete",
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_frozen_now")
+async def test_reminder_title_names_the_task_and_heads_the_prompt() -> None:
+    client = _ReminderClient()
+    out = await execute_tool(
+        tool_name="sys_reminder_set",
+        arguments=json.dumps(
+            {
+                "message": "Check whether CI passed and report back.",
+                "title": "  Check   CI\non PR #12 ",
+                "delay_seconds": 2700,
+            }
+        ),
+        server_client=client,
+        conversation_id="conv_1",
+    )
+    _, _, body = client.calls[-1]
+    # The title is single line, whitespace-collapsed, and names the task; the
+    # prompt header carries it so the web can label the fired turn.
+    assert body["name"] == "Reminder: Check CI on PR #12"
+    assert body["prompt"] == (
+        "[Reminder: Check CI on PR #12 — set for 2026-11-10 23:01 UTC]\n"
+        "Check whether CI passed and report back."
+    )
+    assert json.loads(out)["title"] == "Check CI on PR #12"
 
 
 @pytest.mark.asyncio
@@ -1358,3 +1705,44 @@ async def test_a_failed_lookup_before_creating_makes_no_such_warning() -> None:
     )
     assert out["error"].startswith("sys_reminder_set failed:")
     assert "may still have been created" not in out["error"]
+
+
+@pytest.mark.parametrize(
+    "trigger",
+    [{"provider": "omnigent", "events": ["turn.failed"]}, None],
+    ids=["replace-trigger", "back-to-schedule"],
+)
+async def test_update_forwards_trigger_config_and_its_removal(
+    trigger: dict[str, object] | None,
+) -> None:
+    from omnigent.tools.builtins.scheduled_tasks import SysScheduledTaskUpdateTool
+
+    task_id = "0123456789abcdef0123456789abcdef"
+    arguments = {**_REVIEW_FIELDS, "scheduled_task_id": task_id, "trigger_config": trigger}
+    if trigger is None:
+        arguments["rrule"] = "FREQ=DAILY"
+    jsonschema.validate(
+        arguments, SysScheduledTaskUpdateTool().get_schema()["function"]["parameters"]
+    )
+    client = _RecordingClient(
+        _Resp(body={"id": task_id, "trigger_config": trigger}),
+        info=_Resp(body={"scheduled_task_session_triggers": True}),
+    )
+    out = json.loads(
+        await _execute_scheduled_task_tool(
+            "sys_scheduled_task_update", json.dumps(arguments), server_client=client
+        )
+    )
+    assert out["trigger_config"] == trigger
+    verb, url, body = client.calls[-1]
+    assert (verb, url) == ("PATCH", f"/v1/scheduled-tasks/{task_id}")
+    assert "trigger_config" in body and body["trigger_config"] == trigger
+    # A server without event triggers refuses it before anything is sent.
+    older = _RecordingClient(info=_Resp(body={"scheduled_task_session_triggers": False}))
+    err = json.loads(
+        await _execute_scheduled_task_tool(
+            "sys_scheduled_task_update", json.dumps(arguments), server_client=older
+        )
+    )
+    assert "trigger_config" in err["error"]
+    assert not [call for call in older.calls if call[0] == "PATCH"]

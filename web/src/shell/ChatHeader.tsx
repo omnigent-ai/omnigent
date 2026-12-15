@@ -53,6 +53,9 @@ import { HeaderConversationMenu } from "./HeaderConversationMenu";
 import { SessionActionMenuItem } from "@/components/SessionActionMenuItem";
 import { HeaderProjectTag } from "./HeaderProjectTag";
 import { HeaderTitle } from "./HeaderTitle";
+import { SessionFamilySwitcher } from "./SessionFamilySwitcher";
+import { useSessionFamilyRows } from "@/hooks/useSessionFamilyRows";
+import { useNestedAgentsPlacement } from "@/lib/nestedAgentsPlacementPreferences";
 import { UNTITLED_CONVERSATION_LABEL } from "./sidebarNav";
 import { PresenceAvatars } from "@/components/PresenceAvatars";
 import type { Agent } from "@/hooks/useAgents";
@@ -172,8 +175,10 @@ interface ChatHeaderProps {
   subAgentName?: string | null;
   /** Active session id, or undefined on the landing composer. */
   conversationId: string | undefined;
-  /** The URL-owned workspace can lag a warm header switch. */
+  /** The session the main column shows, whose chat pane row holds the Chat/Terminal switch. */
   workspaceConversationId?: string | null;
+  /** Hide the Chat/Terminal switch, as while the column shows a session the route hasn't reached. */
+  viewToggleHidden?: boolean;
   workingDirectory?: string | null;
   /** Effective access to the active session. */
   permissionLevel?: number | null;
@@ -197,6 +202,10 @@ interface ChatHeaderProps {
    * for the default folder glyph. Shown as the breadcrumb's leading segment.
    */
   projectIcon?: string | null;
+  /** Show the authorized Factory name before its Lead's session title. */
+  showProjectName?: boolean;
+  /** Hide project controls for the currently gated role row. */
+  projectReadOnly?: boolean;
   /**
    * Route the title links to (the parent session, when inside a sub-agent),
    * making the title a way back out. ``undefined`` renders it as plain text.
@@ -381,6 +390,8 @@ export function ChatHeader({
   conversationTitle,
   projectName,
   projectIcon,
+  showProjectName = false,
+  projectReadOnly = false,
   titleLinkTo,
   pageTitle,
   pageActions,
@@ -402,9 +413,12 @@ export function ChatHeader({
   onToggleRightPanel,
   rightPanelCollapsesItself = false,
   pending = false,
+  viewToggleHidden = false,
   mobileMenu,
 }: ChatHeaderProps) {
   const isMobile = useIsMobileViewport();
+  // Phones hide the title, so their sidebar keeps listing nested agents instead.
+  const nestedAgentsInTitle = useNestedAgentsPlacement() === "title" && !isMobile;
   // Floating panes give the switch to the chat pane's own strip.
   const viewToggleHost = useChatPaneViewToggleHost(workspaceConversationId ?? undefined);
   const info = useServerInfo();
@@ -571,6 +585,7 @@ export function ChatHeader({
         conversation={actionConversation}
         workingDirectory={workingDirectory}
         currentProject={projectName}
+        projectReadOnly={projectReadOnly}
         canShare={canShare}
         canFork={canFork}
         forkDisabledReason={forkDisabledReason}
@@ -608,6 +623,7 @@ export function ChatHeader({
       </div>
     ) : !pending &&
       !isMobile &&
+      !projectReadOnly &&
       actionConversation &&
       !isChildSession &&
       !isIndentedSibling(actionConversation) ? (
@@ -621,23 +637,40 @@ export function ChatHeader({
   // desktop, owner-managed top-level row. A sub-agent's title stays a
   // back-to-parent link (titleLinkTo wins over titleSlot in the breadcrumb),
   // and mobile keeps the Rename item in the kebab.
+  // With nested agents in the title, a family member's title opens the family menu.
+  const familyRows = useSessionFamilyRows(
+    nestedAgentsInTitle && !pending && !isChildSession ? (conversationId ?? null) : null,
+  );
+  const familyMenu =
+    conversationId && familyRows.length > 1 ? (
+      <SessionFamilySwitcher
+        conversationId={conversationId}
+        title={conversationTitle ?? UNTITLED_CONVERSATION_LABEL}
+        members={familyRows}
+        canAddNestedAgent={actionConversation != null && !actionConversation.archived}
+      />
+    ) : null;
   const titleSlot =
     !pending && !isMobile && actionConversation && !isChildSession ? (
       <HeaderTitle
         conversationId={actionConversation.id}
         title={conversationTitle ?? UNTITLED_CONVERSATION_LABEL}
+        idle={familyMenu ?? undefined}
       />
-    ) : null;
+    ) : (
+      familyMenu
+    );
   return (
     <header
       className={cn(
         // Desktop sessions fade scrolling content behind the header.
         // Mobile keeps only the individual glass button surfaces.
-        "chat-header absolute inset-x-0 top-0 z-30 flex h-[76px] md:h-12 items-center justify-between px-4 py-4 md:py-3 md:right-[var(--workspace-panel-offset,0px)]",
+        "chat-header group/project-header absolute inset-x-0 top-0 z-30 flex h-[76px] md:h-12 items-center justify-between px-4 py-4 md:py-3 md:right-[var(--workspace-panel-offset,0px)]",
         (conversationId || hasPageTitle) && !isMobile && "session-header-glass",
-        // On desktop a page title sits below the sidebar controls.
+        // Other desktop page titles sit below the sidebar controls.
         hasPageTitle &&
           "md:h-26 md:translate-y-[var(--project-board-header-offset,0px)] md:pt-8 md:pb-0",
+        "md:has-[[data-factory-project-header]]:h-16 md:has-[[data-factory-project-header]]:translate-y-0 md:has-[[data-factory-project-header]]:py-3",
         // Pages scroll under the header without a background, so only its controls take clicks.
         !conversationId && "pointer-events-none *:pointer-events-auto",
         settingsMode && !sidebarOpen && "settings-mobile-header",
@@ -655,19 +688,23 @@ export function ChatHeader({
           sidebar row — on a phone the sidebar is collapsed and the
           nesting is invisible, so this affordance is the only way
           out of a child session without opening the sidebar. */}
-      {/* Collapsed session titles clear the macOS title-bar controls horizontally.
-          Page titles already sit below that row. */}
+      {/* Collapsed sessions and compact Factory titles clear native controls horizontally.
+          Other page titles sit below that row. */}
       <div
         className={cn(
-          "flex min-w-0 items-center gap-1 md:gap-6",
+          "flex min-w-0 items-center gap-1 md:gap-6 md:has-[[data-factory-project-title]]:flex-1",
           !sidebarOpen && !canvas && !hasPageTitle && "traffic-light-clearance",
+          !sidebarOpen &&
+            hasPageTitle &&
+            "md:group-has-[[data-factory-project-header]]/project-header:pl-[var(--mac-header-actions-clearance,0px)]",
         )}
       >
         {!sidebarOpen && (!canvas || canvas.compact || canvas.focused) && (
           <div
             className={cn(
               "contents",
-              hasPageTitle && "md:absolute md:top-0 md:left-4 md:flex md:h-12 md:items-center",
+              hasPageTitle &&
+                "md:absolute md:top-0 md:left-4 md:flex md:h-12 md:items-center md:group-has-[[data-factory-project-header]]/project-header:static md:group-has-[[data-factory-project-header]]/project-header:h-auto md:group-has-[[data-factory-project-header]]/project-header:contents",
             )}
           >
             <SidebarOpenButton
@@ -701,6 +738,7 @@ export function ChatHeader({
             conversationTitle={conversationTitle ?? UNTITLED_CONVERSATION_LABEL}
             projectName={projectName}
             projectIcon={projectIcon}
+            showProjectName={showProjectName}
             projectTag={projectTag ?? undefined}
             titleSlot={titleSlot ?? undefined}
             titleLinkTo={titleLinkTo}
@@ -754,8 +792,7 @@ export function ChatHeader({
             permissionLevel={permissionLevel}
           />
         )}
-        {/* Split the Terminal view into shell panes — self-gates to null
-            unless the feature is on and the agent terminal is shown. */}
+        {/* The classic Terminal view's split controls; null elsewhere, the panes view included. */}
         {!pending && conversationId && (
           <TerminalSplitControls
             conversationId={conversationId}
@@ -765,6 +802,7 @@ export function ChatHeader({
         {/* Chat/Terminal switcher for terminal-first sessions — self-gates to
             null otherwise. Renders on every shell, iOS included. */}
         {!pending &&
+          !viewToggleHidden &&
           conversationId &&
           (viewToggleHost ? (
             createPortal(<ViewModeToggle variant="pane" alwaysVisible />, viewToggleHost)

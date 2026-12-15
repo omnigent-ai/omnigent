@@ -158,4 +158,123 @@ describe("useResizablePanel persistence", () => {
     push.unmount();
     project.unmount();
   });
+
+  it("bounds a nested panel to its container, retains its preference and cancels pointer drags", () => {
+    let available = 1200;
+    const container = document.createElement("div");
+    vi.spyOn(container, "clientWidth", "get").mockImplementation(() => available);
+    vi.spyOn(container, "getBoundingClientRect").mockImplementation(
+      () => ({ right: 1400 }) as DOMRect,
+    );
+    const bounds = {
+      containerRef: { current: container },
+      minSiblingWidthPx: 320,
+      maxWidthPx: 960,
+      defaultWidthPx: 448,
+      label: "Resize ticket panel",
+    };
+    const { result, rerender, unmount } = renderHook(
+      ({ open }) => useResizablePanel(open, 40, 360, "factoryTicketPanelWidthPx", bounds),
+      { initialProps: { open: true } },
+    );
+    const pressKey = (key: string) =>
+      act(() =>
+        result.current.handleProps.onKeyDown({ key, preventDefault() {} } as React.KeyboardEvent),
+      );
+    expect(result.current.handleProps["aria-valuemax"]).toBe(880);
+    pressKey("End");
+    expect(result.current.panelWidth).toBe(880);
+    expect(readPanelSizePreference("factoryTicketPanelWidthPx")).toBe(880);
+    available = 700;
+    rerender({ open: true });
+    expect(result.current.panelWidth).toBe(380);
+    expect(readPanelSizePreference("factoryTicketPanelWidthPx")).toBe(880);
+    available = 240;
+    rerender({ open: true });
+    expect(result.current.panelWidth).toBe(240);
+    expect(result.current.handleProps["aria-valuemin"]).toBe(240);
+    expect(result.current.handleProps["aria-valuemax"]).toBe(240);
+    expect(readPanelSizePreference("factoryTicketPanelWidthPx")).toBe(880);
+    available = 500;
+    rerender({ open: true });
+    expect(result.current.panelWidth).toBe(360);
+    available = 1200;
+    rerender({ open: true });
+    expect(result.current.panelWidth).toBe(880);
+    pressKey("Home");
+    expect(result.current.panelWidth).toBe(360);
+    const handle = document.createElement("div");
+    const press = () =>
+      act(() =>
+        result.current.handleProps.onPointerDown({
+          pointerId: 7,
+          button: 0,
+          currentTarget: handle,
+          preventDefault() {},
+        } as unknown as React.PointerEvent<HTMLElement>),
+      );
+    const pointer = (type: string, pointerId: number, clientX = 0) =>
+      act(() => {
+        const event = new Event(type);
+        Object.assign(event, { pointerId, clientX, buttons: 1 });
+        document.dispatchEvent(event);
+      });
+    press();
+    pointer("pointermove", 8, 400);
+    expect(result.current.panelWidth).toBe(360);
+    pointer("pointermove", 7, 800);
+    expect(result.current.panelWidth).toBe(600);
+    expect(readPanelSizePreference("factoryTicketPanelWidthPx")).toBe(360);
+    pointer("pointercancel", 7);
+    expect(result.current.panelWidth).toBe(360);
+    press();
+    pointer("pointermove", 7, 700);
+    pointer("pointerup", 7);
+    expect(result.current.panelWidth).toBe(700);
+    expect(readPanelSizePreference("factoryTicketPanelWidthPx")).toBe(700);
+    press();
+    pointer("pointermove", 7, 600);
+    rerender({ open: false });
+    expect(document.body.style.cursor).toBe("");
+    rerender({ open: true });
+    expect(result.current.panelWidth).toBe(700);
+    unmount();
+    resetSharedWidthStoreForTesting();
+    const restored = renderHook(() =>
+      useResizablePanel(true, 40, 360, "factoryTicketPanelWidthPx", bounds),
+    );
+    expect(restored.result.current.panelWidth).toBe(700);
+    expect(readPanelSizePreference("pushPanelWidthPx")).toBeNull();
+    restored.unmount();
+  });
+});
+
+describe("useResizablePanel separator", () => {
+  it("reports its current width as the separator value before its bounds are measured", () => {
+    const { result } = renderHook(() => useResizablePanel(true, 50, 200, "pushPanelWidthPx"));
+
+    const {
+      "aria-valuemin": min,
+      "aria-valuenow": now,
+      "aria-valuemax": max,
+    } = result.current.handleProps;
+    expect(now).toBe(result.current.panelWidth);
+    expect(min).toEqual(expect.any(Number));
+    expect(max).toEqual(expect.any(Number));
+    expect(Number(min)).toBeLessThanOrEqual(Number(now));
+    expect(Number(now)).toBeLessThanOrEqual(Number(max));
+  });
+
+  it("keeps the reported range ordered when the window is narrower than the minimum", () => {
+    setInnerWidth(600);
+    const { result } = renderHook(() => useResizablePanel(true, 50, 720, "pushPanelWidthPx"));
+    const {
+      "aria-valuemin": min,
+      "aria-valuenow": now,
+      "aria-valuemax": max,
+    } = result.current.handleProps;
+
+    expect(Number(min)).toBeLessThanOrEqual(Number(now));
+    expect(Number(now)).toBeLessThanOrEqual(Number(max));
+  });
 });

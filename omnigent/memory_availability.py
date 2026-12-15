@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from typing import TYPE_CHECKING
 
-from omnigent.spec.types import AgentSpec
+if TYPE_CHECKING:
+    from omnigent.spec.types import AgentSpec
+
+MEMORY_READ_TOOL_NAMES = frozenset({"memory_search", "memory_get", "memory_list"})
 
 # Sent on the runner's bundle download. Unlike the automations gate, a missing
 # header means "no memory": servers that predate it have no /v1/memory routes.

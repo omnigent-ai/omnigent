@@ -120,8 +120,11 @@ def test_host_no_server_starts_local_backend(
     monkeypatch.setattr("omnigent.cli._HOST_PID_PATH", tmp_path / "host.pid")
     captured_url: list[str] = []
 
+    captured_chrome_browser: list[object] = []
+
     def _fake_run(server_url: str, **kwargs: object) -> None:
         captured_url.append(server_url)
+        captured_chrome_browser.append(kwargs.get("chrome_browser"))
 
     with (
         # spawned=False: this test only checks URL resolution; reused keeps
@@ -134,10 +137,14 @@ def test_host_no_server_starts_local_backend(
     ):
         runner = CliRunner()
         result = runner.invoke(cli, ["host"])
+        chrome_result = runner.invoke(cli, ["host", "--chrome-browser"])
 
     assert result.exit_code == 0, result.output
+    assert chrome_result.exit_code == 0, chrome_result.output
     # The foreground daemon connects to the spawned local server's URL.
-    assert captured_url == ["http://127.0.0.1:8123"]
+    assert captured_url == ["http://127.0.0.1:8123", "http://127.0.0.1:8123"]
+    # --chrome-browser reaches the host process.
+    assert captured_chrome_browser == [False, True]
 
 
 def test_host_reads_server_from_global_config(
@@ -1052,6 +1059,20 @@ def test_host_background_spawns_detached_daemon(
     # its URL is reported too (the Web UI is otherwise unreachable).
     assert spawned_args and "--local" in spawned_args[0]
     assert "server: http://127.0.0.1:6767" in result.output
+
+
+def test_host_background_rejects_chrome_browser(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A background host takes host-owned Chrome from config.yaml, not the flag."""
+    spawned_args, _log_path = _patch_background_host_spawn(monkeypatch, tmp_path)
+
+    result = CliRunner().invoke(cli, ["host", "--background", "--chrome-browser"])
+
+    assert result.exit_code == 2, result.output
+    assert "chrome_browser: host" in result.output
+    assert spawned_args == []
 
 
 @pytest.mark.parametrize(

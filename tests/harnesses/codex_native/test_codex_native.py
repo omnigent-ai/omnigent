@@ -8295,6 +8295,8 @@ def test_forwarder_retries_transient_external_item_rejection(
     """
     posted: list[dict[str, Any]] = []
     sleep_delays: list[float] = []
+    # The top of the retry jitter is the unjittered first delay.
+    monkeypatch.setattr("omnigent.util.http_retry.random.random", lambda: 1.0)
 
     async def fake_sleep(seconds: float) -> None:
         """

@@ -6,36 +6,47 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Header, Request, Response
 
+from omnigent.mcp_selection import FACTORY_MCP_SERVICE
 from omnigent.server.agent_session_scope import require_session_scope
 from omnigent.server.mcp_policy_adapter import McpPolicyAdapter
 from omnigent.server.mcp_registry import McpUpstreamError
+from omnigent.server.mcp_validation import validate_rpc_header, validate_tool_call
 from omnigent.server.routes._content_type import require_json_content_type
 from omnigent.server.routes._sessions.helpers import _mcp_error_response, _mcp_ok_response
 from omnigent.server.routes.connections_base import ConnectionError
 
+McpSessionId = Annotated[str, Header(alias="X-Omnigent-Session-Id", min_length=1, max_length=128)]
 
-def create_mcp_gateway_router(adapter: McpPolicyAdapter) -> APIRouter:
+
+def create_mcp_gateway_router(
+    adapter: McpPolicyAdapter, *, factory_enabled: bool = False
+) -> APIRouter:
     router = APIRouter()
 
-    @router.post("/mcp/{service_id}", dependencies=[Depends(require_json_content_type)])
-    async def gateway(
+    async def dispatch(
         service_id: str,
         request: Request,
-        session_id: Annotated[
-            str, Header(alias="X-Omnigent-Session-Id", min_length=1, max_length=128)
-        ],
+        session_id: str,
+        *,
+        bound_runner_only: bool = False,
     ) -> Response:
+        early_refusal = await adapter.preflight(
+            request, service_id, bound_runner_only=bound_runner_only
+        )
+        if early_refusal is not None:
+            return early_refusal
         await require_session_scope(request, session_id, "own")
-        context = await adapter.authorize(request, session_id, service_id)
+        context = await adapter.authorize(
+            request, session_id, service_id, bound_runner_only=bound_runner_only
+        )
         try:
             body = await request.json()
         except ValueError:
             return _mcp_error_response(None, -32700, "Parse error: invalid JSON")
-        if not isinstance(body, dict):
-            return _mcp_error_response(None, -32600, "Expected a JSON-RPC object")
+        error = validate_rpc_header(body)
+        if error is not None:
+            return error
         rpc_id = body.get("id")
-        if body.get("jsonrpc") != "2.0" or (rpc_id is not None and type(rpc_id) not in (int, str)):
-            return _mcp_error_response(None, -32600, "Invalid JSON-RPC request")
         method = body.get("method")
         if method == "notifications/initialized":
             return Response(status_code=202)
@@ -60,15 +71,20 @@ def create_mcp_gateway_router(adapter: McpPolicyAdapter) -> APIRouter:
             except Exception:  # noqa: BLE001 — upstream errors may contain credentials
                 return _mcp_error_response(rpc_id, -32000, "MCP discovery failed")
         if method == "tools/call":
-            if not isinstance(params.get("name"), str) or not params["name"]:
-                return _mcp_error_response(rpc_id, -32602, "Expected a tool name")
-            if not isinstance(params.get("arguments", {}), dict):
-                return _mcp_error_response(rpc_id, -32602, "Expected object arguments")
-            if "requestState" in params and not isinstance(params["requestState"], str):
-                return _mcp_error_response(rpc_id, -32602, "Expected string requestState")
-            if not isinstance(params.get("inputResponses", {}), dict):
-                return _mcp_error_response(rpc_id, -32602, "Expected object inputResponses")
+            error = validate_tool_call(params, rpc_id)
+            if error is not None:
+                return error
             return await adapter.call_tool(request, context, rpc_id, params)
         return _mcp_error_response(rpc_id, -32601, "Method not found")
+
+    if factory_enabled:
+
+        @router.post("/factory/mcp", dependencies=[Depends(require_json_content_type)])
+        async def factory_gateway(request: Request, session_id: McpSessionId) -> Response:
+            return await dispatch(FACTORY_MCP_SERVICE, request, session_id, bound_runner_only=True)
+
+    @router.post("/mcp/{service_id}", dependencies=[Depends(require_json_content_type)])
+    async def gateway(service_id: str, request: Request, session_id: McpSessionId) -> Response:
+        return await dispatch(service_id, request, session_id)
 
     return router

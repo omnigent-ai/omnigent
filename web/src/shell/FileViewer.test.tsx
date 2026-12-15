@@ -15,7 +15,16 @@
 //      comments panel is open — never from merely opening the file.
 
 import { type ComponentProps, useMemo } from "react";
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { QueryClient, QueryClientProvider, type UseQueryResult } from "@tanstack/react-query";
 import { MemoryRouter, useSearchParams } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -25,6 +34,9 @@ import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import type { Comment } from "@/hooks/useComments";
 import { isFilePositionPending } from "./filePositionState";
+import { pendingWorkItems } from "@/lib/pendingWork";
+import { registerFindSurface } from "@/lib/findRouting";
+import { unloadBlocked } from "@/test/unloadBlocked";
 
 const codeViewerRenders = vi.hoisted(() => vi.fn());
 
@@ -227,6 +239,8 @@ import { encodePdfAnchor } from "./pdfCommentHelpers";
 import {
   DEFAULT_FILE_VIEW_PREFERENCES,
   readFileViewPreferences,
+  useFileViewPreference,
+  writeFileViewPreference,
   writeFileViewPreferences,
 } from "@/lib/fileViewPreferences";
 import type { ChangedSort } from "./FlatFileList";
@@ -1063,7 +1077,9 @@ describe("FileViewer URL sync — diff param", () => {
       expect(useFileContent).toHaveBeenLastCalledWith("conv_1", "notes.md", { visible: true });
       expect(screen.getByTestId("code-viewer")).toHaveAttribute("data-view-mode", "editor");
       expect(screen.getByRole("textbox", { name: "Draft text" })).toBeInTheDocument();
-      expect(await screen.findByRole("button", { name: "Open in VS Code" })).toBeInTheDocument();
+      fireEvent.pointerDown(screen.getByRole("button", { name: "View settings" }), { button: 0 });
+      expect(await screen.findByRole("menuitem", { name: "Open in VS Code" })).toBeInTheDocument();
+      fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
 
       // The comparison's deletion is a diff to show and leave, not a file that's gone.
       fireEvent.click(screen.getByRole("button", { name: "Show diff" }));
@@ -1579,14 +1595,18 @@ describe("FileViewer Address All", () => {
 });
 
 describe("FileViewer copy-link button", () => {
-  it("renders a Copy link button in the viewer header toolbar", () => {
-    // The button must always be present when the viewer is open so users can
-    // share a link to the current file (with its current diff/view state baked in).
-    // Failure: the button was not added to the toolbar, or its aria-label changed.
+  it("offers Copy link to file in the toolbar's ⋯ menu, not as a button of its own", async () => {
+    // A link to the current file (with its diff/view state baked in) is always one menu away.
+    vi.mocked(copyText).mockReset().mockResolvedValue(undefined);
+    vi.mocked(toast.success).mockClear();
     useCommentsMock.mockReturnValue(makeCommentsQuery([]));
     renderViewer({ open: true });
 
-    expect(screen.getByRole("button", { name: "Copy link to file" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Copy link to file" })).toBeNull();
+    fireEvent.pointerDown(screen.getByRole("button", { name: "View settings" }), { button: 0 });
+    fireEvent.click(screen.getByRole("menuitem", { name: "Copy link to file" }));
+    await waitFor(() => expect(toast.success).toHaveBeenCalledWith("Link copied"));
+    expect(copyText).toHaveBeenCalledWith(window.location.href);
   });
 });
 
@@ -1689,7 +1709,7 @@ describe("FileViewer file sharing", () => {
     useCommentsMock.mockReturnValue(makeCommentsQuery([]));
   });
 
-  it("opens file sharing from the toolbar while preserving copy link", async () => {
+  it("opens file sharing from the toolbar", async () => {
     const onShare = vi.fn();
     renderViewer({ open: true, onShare });
 
@@ -1701,7 +1721,6 @@ describe("FileViewer file sharing", () => {
     fireEvent.click(button);
 
     expect(onShare).toHaveBeenCalledOnce();
-    expect(screen.getByRole("button", { name: "Copy link to file" })).toBeInTheDocument();
   });
 
   it("omits sharing when no share action is available", () => {
@@ -2055,7 +2074,6 @@ describe("FileViewer Escape ownership", () => {
           ]}
           onSubmit={vi.fn()}
           onReject={onReject}
-          keyboardActive
         />
       </>,
     );
@@ -2071,7 +2089,7 @@ describe("FileViewer Escape ownership", () => {
   });
 
   it.each([true, false])(
-    "leaves Escape to a question typed into after the viewer (syncUrl=%s)",
+    "leaves Escape to a question typed into after the viewer without declining it (syncUrl=%s)",
     (syncUrl) => {
       useCommentsMock.mockReturnValue(makeCommentsQuery([]));
       const onClose = vi.fn();
@@ -2086,7 +2104,6 @@ describe("FileViewer Escape ownership", () => {
             ]}
             onSubmit={vi.fn()}
             onReject={onReject}
-            keyboardActive
           />
         </>,
       );
@@ -2094,7 +2111,7 @@ describe("FileViewer Escape ownership", () => {
       fireEvent.focusIn(custom);
       custom.focus();
       fireEvent.keyDown(custom, { key: "Escape" });
-      expect(onReject).toHaveBeenCalledOnce();
+      expect(onReject).not.toHaveBeenCalled();
       expect(onClose).not.toHaveBeenCalled();
     },
   );
@@ -2214,6 +2231,30 @@ describe("FileViewer view-preference persistence across refresh", () => {
     fireEvent.click(screen.getByRole("button", { name: "Show diff" }));
     expect(await screen.findByTestId("diff-viewer")).toBeInTheDocument();
     expect(readFileViewPreferences()).toMatchObject({ diffActive: true, stickyScroll: false });
+  });
+
+  it("keeps the layout, whitespace and wrapping another view chose when it toggles Show diff", async () => {
+    useCommentsMock.mockReturnValue(makeCommentsQuery([]));
+    // Mounted on the defaults, as a viewer left open in another pane.
+    render(viewerTree({ open: true }));
+    const observer = renderHook(() => useFileViewPreference("diffLayout"));
+    // Diffs chooses split, hidden whitespace and wrapping.
+    act(() => {
+      writeFileViewPreference("diffLayout", "split");
+      writeFileViewPreference("hideWhitespace", true);
+      writeFileViewPreference("wrapLines", true);
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Show diff" }));
+    expect(await screen.findByTestId("diff-viewer")).toBeInTheDocument();
+    expect(readFileViewPreferences()).toMatchObject({
+      diffActive: true,
+      diffLayout: "split",
+      hideWhitespace: true,
+      wrapLines: true,
+    });
+    expect(observer.result.current).toBe("split");
+    // The viewer shows the choice too: its toggle offers the other layout.
+    expect(screen.getByRole("button", { name: "Unified view" })).toBeInTheDocument();
   });
 
   it("?diff=1 forces diff on even when the persisted preference is diff-off", async () => {
@@ -2446,6 +2487,18 @@ describe("FileViewer markdown preview/edit/source modes", () => {
     expect(viewModeOf()).toBe("preview");
   });
 
+  it("asks before the page unloads while the editor has unsaved edits, naming the file", () => {
+    const { unmount } = renderViewer({ open: true, path: "docs/notes.md" });
+    selectMode("Edit");
+    expect(unloadBlocked()).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "make dirty" }));
+    expect(unloadBlocked()).toBe(true);
+    expect(pendingWorkItems()).toEqual([{ kind: "file", name: "notes.md" }]);
+    unmount();
+    expect(unloadBlocked()).toBe(false);
+    expect(pendingWorkItems()).toEqual([]);
+  });
+
   it("guards unsaved edits when leaving the markdown editor, switching only after Discard", () => {
     renderViewer({ open: true, path: "notes.md" });
     selectMode("Edit");
@@ -2573,16 +2626,26 @@ describe("FileViewer markdown preview/edit/source modes", () => {
     expect(screen.queryByRole("button", { name: "Edit" })).toBeNull();
   });
 
-  it("restores the chosen markdown mode across a remount (persistence)", () => {
-    // Mirror the diff/layout refresh test for the tri-state previewable mode:
-    // pick Source, tear the tree down, remount with no URL params, and confirm
-    // the seed-on-mount read restores Source rather than the preview default.
+  it("opens Markdown in the editor on every visit, keeping a picked mode only for that visit", () => {
     const first = render(viewerTree({ open: true, path: "notes.md" }));
     selectMode("Source");
     expect(viewModeOf()).toBe("source");
     first.unmount();
-    render(viewerTree({ open: true, path: "notes.md" }));
+    const second = render(viewerTree({ open: true, path: "notes.md" }));
+    expect(viewModeOf()).toBe("editor");
+    selectMode("Preview");
+    second.rerender(viewerTree({ open: true, path: "other.md" }));
+    expect(viewModeOf()).toBe("editor");
+  });
+
+  it("does not let an HTML Source choice open Markdown in source or get overwritten by it", () => {
+    const view = render(viewerTree({ open: true, path: "page.html" }));
+    fireEvent.click(screen.getByRole("button", { name: "View source" }));
     expect(viewModeOf()).toBe("source");
+    view.rerender(viewerTree({ open: true, path: "notes.md" }));
+    expect(viewModeOf()).toBe("editor");
+    selectMode("Preview");
+    expect(readFileViewPreferences().previewableViewMode).toBe("source");
   });
 
   it.each(["preview", "source"] as const)(
@@ -2894,7 +2957,7 @@ describe("FileViewer view-settings menu", () => {
     expect(revealFile).toHaveBeenCalledWith("this-mac", "/repo/file1.py");
   });
 
-  it("opens the selected file directly beside Copy link", async () => {
+  it("opens the file in each editor from the ⋯ menu, after Copy link and Download", async () => {
     const openEditor = vi.fn();
     vi.stubGlobal("open", openEditor);
     vi.stubGlobal("omnigentDesktop", {
@@ -2907,12 +2970,28 @@ describe("FileViewer view-settings menu", () => {
         {viewerTree({ open: true })}
       </FileViewerContext.Provider>,
     );
-    const openIn = await screen.findByRole("button", { name: "Open in VS Code" });
-    const copy = screen.getByRole("button", { name: "Copy link to file" });
-    expect(copy.compareDocumentPosition(openIn) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    fireEvent.click(openIn);
-    expect(openEditor).toHaveBeenCalledWith(
+    openSettingsMenu();
+    // The editors show once the desktop app says this file is on this machine.
+    await screen.findByRole("menuitem", { name: "Open in VS Code" });
+    expect(screen.queryByRole("button", { name: "Open in VS Code" })).toBeNull();
+    const items = screen.getAllByRole("menuitem").map((item) => item.textContent);
+    const at = (label: string) => {
+      expect(items).toContain(label);
+      return items.indexOf(label);
+    };
+    expect(at("Download file")).toBeGreaterThan(at("Copy link to file"));
+    expect(at("Open in VS Code")).toBeGreaterThan(at("Download file"));
+    expect(at("Open in Cursor")).toBeGreaterThan(at("Open in VS Code"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Open in VS Code" }));
+    expect(openEditor).toHaveBeenLastCalledWith(
       "vscode://file/repo/file1.py",
+      "_blank",
+      "noopener,noreferrer",
+    );
+    openSettingsMenu();
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Open in Cursor" }));
+    expect(openEditor).toHaveBeenLastCalledWith(
+      "cursor://file/repo/file1.py",
       "_blank",
       "noopener,noreferrer",
     );
@@ -3265,6 +3344,89 @@ describe("FileViewer Cmd+F opens find on Monaco surfaces", () => {
     expect(searchOpenOf("code-viewer")).toBe("true");
     document.body.removeChild(chatArea);
   });
+
+  describe("beside a focused terminal's find", () => {
+    // A link in a terminal's output opens a file, which makes the viewer the active surface again
+    // while focus stays in the terminal. ⌘F there is the terminal's, whichever listener runs first.
+    let terminal: HTMLDivElement;
+    let unregister: (() => void) | null = null;
+    const openTerminalFind = vi.fn();
+
+    beforeEach(() => {
+      openTerminalFind.mockClear();
+      terminal = document.createElement("div");
+      terminal.dataset.terminalId = "terminal_bash_s1";
+      terminal.append(document.createElement("textarea"));
+      document.body.append(terminal);
+    });
+    afterEach(() => {
+      unregister?.();
+      unregister = null;
+      terminal.remove();
+    });
+
+    const registerTerminalFind = () => {
+      unregister = registerFindSurface({
+        isActive: () => terminal.contains(document.activeElement),
+        openFind: openTerminalFind,
+      });
+    };
+    const focusTerminal = () => terminal.querySelector("textarea")!.focus();
+    const pressFind = (target: EventTarget) => {
+      const event = new KeyboardEvent("keydown", {
+        key: "f",
+        metaKey: true,
+        bubbles: true,
+        cancelable: true,
+      });
+      act(() => {
+        target.dispatchEvent(event);
+      });
+      return event;
+    };
+
+    it("leaves ⌘F to the terminal when its find listened first", () => {
+      registerTerminalFind();
+      focusTerminal();
+      // The terminal's link opens the file while it keeps focus.
+      renderViewer({ open: true, path: "file1.py" });
+      const event = pressFind(document.activeElement!);
+      expect(event.defaultPrevented).toBe(true);
+      expect(openTerminalFind).toHaveBeenCalledTimes(1);
+      expect(searchOpenOf("code-viewer")).toBe("false");
+    });
+
+    it("leaves ⌘F to the terminal when the viewer listened first", () => {
+      const { rerender } = renderViewer({ open: true, path: "file1.py" });
+      focusTerminal();
+      registerTerminalFind();
+      rerender(viewerTree({ open: true, path: "file2.py" }));
+      const event = pressFind(document.activeElement!);
+      expect(event.defaultPrevented).toBe(true);
+      expect(openTerminalFind).toHaveBeenCalledTimes(1);
+      expect(searchOpenOf("code-viewer")).toBe("false");
+    });
+
+    it("leaves the desktop menu's replayed ⌘F to the terminal too", () => {
+      const { rerender } = renderViewer({ open: true, path: "file1.py" });
+      focusTerminal();
+      registerTerminalFind();
+      rerender(viewerTree({ open: true, path: "file2.py" }));
+      expect(pressFind(window).defaultPrevented).toBe(true);
+      expect(openTerminalFind).toHaveBeenCalledTimes(1);
+      expect(searchOpenOf("code-viewer")).toBe("false");
+    });
+
+    it("still opens the file's find once the user works in the viewer", () => {
+      registerTerminalFind();
+      renderViewer({ open: true, path: "file1.py" });
+      fireEvent.mouseDown(insideButton());
+      insideButton().focus();
+      expect(pressFind(insideButton()).defaultPrevented).toBe(true);
+      expect(openTerminalFind).not.toHaveBeenCalled();
+      expect(searchOpenOf("code-viewer")).toBe("true");
+    });
+  });
 });
 
 describe("FileViewer Escape closes the active tab", () => {
@@ -3572,7 +3734,8 @@ describe("file position navigation", () => {
     fireEvent.click(screen.getByRole("menuitem", { name: /Preview/ }));
     unmount();
     renderViewer(props);
-    expect(screen.getByTestId("code-viewer")).toHaveAttribute("data-view-mode", "preview");
+    // The picked mode lasts one visit; the dismissed citation must not force source again.
+    expect(screen.getByTestId("code-viewer")).toHaveAttribute("data-view-mode", "editor");
   });
 
   it("opens source instead of a preferred Markdown preview and allows switching back", () => {
@@ -3772,7 +3935,7 @@ describe("large Markdown file routing", () => {
       wrapLines: false,
       stickyScroll: true,
     });
-  const selectMode = (mode: "Preview" | "Edit") => {
+  const selectMode = (mode: "Preview" | "Edit" | "Source") => {
     fireEvent.pointerDown(screen.getByRole("button", { name: /^View mode/ }), { button: 0 });
     fireEvent.click(screen.getByRole("menuitem", { name: mode }));
   };
@@ -3780,7 +3943,7 @@ describe("large Markdown file routing", () => {
   it.each([
     { preference: "editor", opensIn: "preview" },
     { preference: "preview", opensIn: "preview" },
-    { preference: "source", opensIn: "source" },
+    { preference: "source", opensIn: "preview" },
   ] as const)(
     "opens in $opensIn for a $preference preference without changing it",
     ({ preference, opensIn }) => {
@@ -3791,7 +3954,7 @@ describe("large Markdown file routing", () => {
       expect(screen.getByTestId("code-viewer")).toHaveAttribute("data-markdown-source", "true");
       setContent("# Small");
       view.rerender(viewerTree({ open: true, path: "small.md" }));
-      expect(viewModeOf()).toBe(preference);
+      expect(viewModeOf()).toBe("editor");
       expect(screen.getByTestId("code-viewer")).toHaveAttribute("data-markdown-source", "false");
     },
   );
@@ -3823,6 +3986,21 @@ describe("large Markdown file routing", () => {
     setContent(large);
     view.rerender(viewerTree({ open: true, path: "large.md" }));
     expect(viewModeOf()).toBe("preview");
+  });
+
+  it("guards unsaved edits after Edit was chosen before the file size resolved", () => {
+    setContent(undefined);
+    const view = render(viewerTree({ open: true, path: "late.md" }));
+    selectMode("Source");
+    selectMode("Edit");
+    setContent(large);
+    view.rerender(viewerTree({ open: true, path: "late.md" }));
+    expect(viewModeOf()).toBe("source");
+    fireEvent.click(screen.getByRole("button", { name: "make dirty" }));
+    selectMode("Preview");
+    expect(screen.getByText("Unsaved changes")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Keep editing" }));
+    expect(viewModeOf()).toBe("source");
   });
 
   it("guards unsaved source edits when returning to Preview", () => {
@@ -3878,16 +4056,11 @@ describe("large Markdown file routing", () => {
     { size: "large", content: large, monaco: true },
     { size: "small", content: "# Small", monaco: false },
   ])("offers Wrap lines in $size Markdown source only when it opens in Monaco", (c) => {
-    writeFileViewPreferences({
-      diffActive: false,
-      diffLayout: "unified",
-      previewableViewMode: "source",
-      hideWhitespace: false,
-      wrapLines: false,
-      stickyScroll: true,
-    });
     setContent(c.content);
     render(viewerTree({ open: true, path: `${c.size}.md` }));
+    // Large Markdown's "Edit" opens source; small Markdown has a separate Source option.
+    fireEvent.pointerDown(screen.getByRole("button", { name: /^View mode/ }), { button: 0 });
+    fireEvent.click(screen.getByRole("menuitem", { name: c.monaco ? "Edit" : "Source" }));
     expect(screen.getByTestId("code-viewer")).toHaveAttribute("data-view-mode", "source");
     fireEvent.pointerDown(screen.getByRole("button", { name: "View settings" }), { button: 0 });
     expect(screen.getByRole("menuitem", { name: "Find in file" })).toBeInTheDocument();
@@ -3913,14 +4086,14 @@ describe("large Markdown file routing", () => {
 });
 
 it("keeps grid file viewers independent of shared URL parameters and copies a session link", () => {
-  const writeText = vi.fn().mockResolvedValue(undefined);
-  vi.stubGlobal("navigator", { clipboard: { writeText } });
+  vi.mocked(copyText).mockReset().mockResolvedValue(undefined);
   useCommentsMock.mockReturnValue(makeCommentsQuery([]));
   renderViewer({ open: true, syncUrl: false, initialSearch: "diff=1&comment=other-cell" });
   expect(screen.queryByTestId("diff-viewer")).toBeNull();
   expect(screen.getByTestId("url-params")).toHaveTextContent("diff=1&comment=other-cell");
-  fireEvent.click(screen.getByRole("button", { name: "Copy link to file" }));
-  const copied = new URL(writeText.mock.calls[0][0]);
+  fireEvent.pointerDown(screen.getByRole("button", { name: "View settings" }), { button: 0 });
+  fireEvent.click(screen.getByRole("menuitem", { name: "Copy link to file" }));
+  const copied = new URL(vi.mocked(copyText).mock.calls[0][0]);
   expect(copied.pathname).toBe("/c/conv_1");
   expect(copied.searchParams.get("file")).toBe("file1.py");
   expect(copied.searchParams.has("comment")).toBe(false);

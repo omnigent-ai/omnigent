@@ -5,8 +5,11 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
+import random
 import threading
 import time
+import uuid
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -193,6 +196,185 @@ def test_token_mint_auth_rejection_reruns_client_secret_command(
     assert source.token() == "token"
     assert command_calls == 2
     assert client.auth == [("cid", "old-secret"), ("cid", "new-secret")]
+
+
+def _set_command_credential_env(monkeypatch: pytest.MonkeyPatch, client_id: str | None) -> None:
+    if client_id is not None:
+        monkeypatch.setenv(dl.CLIENT_ID_ENV_VAR, client_id)
+    monkeypatch.setenv(dl.CLIENT_SECRET_COMMAND_ENV_VAR, "credential-helper")
+    monkeypatch.setenv(dl.WORKSPACE_URL_ENV_VAR, "https://workspace.example.com")
+    monkeypatch.setenv(dl.ENDPOINT_ENV_VAR, _INSERT_URL)
+
+
+class _RecordingMintClient:
+    """Accepts every token mint and records the basic-auth pair it was sent."""
+
+    def __init__(self) -> None:
+        self.auth: list[object] = []
+
+    def post(self, url: str, **kwargs: object) -> httpx.Response:
+        self.auth.append(kwargs["auth"])
+        return httpx.Response(200, json={"access_token": "token", "expires_in": 3600})
+
+
+def test_config_accepts_client_secret_command_without_client_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _set_command_credential_env(monkeypatch, client_id=None)
+
+    config = dl.config_from_env()
+
+    assert config is not None
+    assert config.client_id is None
+    assert config.client_secret_command == ("credential-helper",)
+
+
+def test_config_requires_client_id_with_static_secret(
+    monkeypatch: pytest.MonkeyPatch, _configured_env: None
+) -> None:
+    monkeypatch.delenv(dl.CLIENT_ID_ENV_VAR)
+    assert dl.config_from_env() is None
+
+
+@pytest.mark.parametrize(
+    ("env_client_id", "stdout", "expected_auth"),
+    [
+        ("client-env", "secret-a\n", ("client-env", "secret-a")),
+        (
+            "client-env",
+            '{"client_id": "client-a", "client_secret": "secret-a"}\n',
+            ("client-a", "secret-a"),
+        ),
+        (None, '{"client_id": "client-a", "client_secret": "secret-a"}', ("client-a", "secret-a")),
+        ("client-env", '{"client_secret": "secret-a"}', ("client-env", "secret-a")),
+        # JSON-looking output that is not a valid credential object is a bare secret.
+        ("client-env", "{secret-a", ("client-env", "{secret-a")),
+        ("client-env", '{"client_id": "client-a"}', ("client-env", '{"client_id": "client-a"}')),
+        (
+            "client-env",
+            '{"client_id": "", "client_secret": "secret-a"}',
+            ("client-env", '{"client_id": "", "client_secret": "secret-a"}'),
+        ),
+    ],
+    ids=[
+        "bare-secret",
+        "json-client-id-overrides-env",
+        "json-client-id-without-env",
+        "json-without-client-id-uses-env",
+        "invalid-json",
+        "json-without-secret",
+        "json-empty-client-id",
+    ],
+)
+def test_client_secret_command_output_selects_client_credentials(
+    monkeypatch: pytest.MonkeyPatch,
+    env_client_id: str | None,
+    stdout: str,
+    expected_auth: tuple[str, str],
+) -> None:
+    _set_command_credential_env(monkeypatch, env_client_id)
+    config = dl.config_from_env()
+    assert config is not None
+
+    def run(*_: object, **__: object) -> object:
+        return type("Completed", (), {"returncode": 0, "stdout": stdout})()
+
+    monkeypatch.setattr(dl.subprocess, "run", run)
+    client = _RecordingMintClient()
+    source = dl._TokenSource(config, client)  # type: ignore[arg-type]
+
+    assert source.token() == "token"
+    assert client.auth == [expected_auth]
+
+
+_DEEPLY_NESTED_JSON = '{"a": ' + "[" * 100_000 + "]" * 100_000 + "}"
+
+
+@pytest.mark.parametrize(
+    "first_output",
+    [
+        pytest.param("secret-a", id="bare-secret"),
+        # json.loads raises RecursionError here; it must fall back to a bare secret.
+        pytest.param(_DEEPLY_NESTED_JSON, id="deeply-nested-json"),
+    ],
+)
+def test_bare_secret_without_any_client_id_holds_rows_and_retries(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, first_output: str
+) -> None:
+    monkeypatch.setattr(dl, "_diag_last", {})
+    caplog.set_level(logging.WARNING, logger=dl.__name__)
+    _set_command_credential_env(monkeypatch, client_id=None)
+    outputs = iter((first_output, '{"client_id": "client-a", "client_secret": "secret-a"}'))
+    command_calls = 0
+
+    def run(*_: object, **__: object) -> object:
+        nonlocal command_calls
+        command_calls += 1
+        return type("Completed", (), {"returncode": 0, "stdout": next(outputs)})()
+
+    class Client(_RecordingMintClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.inserted: list[object] = []
+
+        def post(self, url: str, **kwargs: object) -> httpx.Response:
+            if url.endswith("/oidc/v1/token"):
+                return super().post(url, **kwargs)
+            self.inserted.append(kwargs["content"])
+            return httpx.Response(200)
+
+    monkeypatch.setattr(dl.subprocess, "run", run)
+    client = Client()
+    sink = _bare_zerobus_sink(client)
+    batch: list[dl.DebugLogRow] = [{"message": "startup"}]
+
+    sink._post(batch)
+
+    assert client.auth == []
+    assert sink._has_held_rows()
+    assert sink._mint_backoff_s == dl._MINT_RETRY_INITIAL_S
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("returned no client id" in message for message in messages)
+    assert not any("secret-a" in message for message in messages)
+
+    sink._mint_retry_at = 0.0  # backoff elapsed
+    sink._post([])
+
+    assert command_calls == 2
+    assert client.auth == [("client-a", "secret-a")]
+    assert client.inserted == [json.dumps(batch)]
+
+
+def test_rerun_client_secret_command_switches_client_id_and_secret_together(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _set_command_credential_env(monkeypatch, client_id="client-env")
+    config = dl.config_from_env()
+    assert config is not None
+    outputs = iter(
+        (
+            '{"client_id": "client-a", "client_secret": "secret-a"}',
+            '{"client_id": "client-b", "client_secret": "secret-b"}',
+            "secret-c",
+        )
+    )
+
+    def run(*_: object, **__: object) -> object:
+        return type("Completed", (), {"returncode": 0, "stdout": next(outputs)})()
+
+    monkeypatch.setattr(dl.subprocess, "run", run)
+    client = _RecordingMintClient()
+    source = dl._TokenSource(config, client)  # type: ignore[arg-type]
+
+    for _ in range(3):
+        assert source.token() == "token"
+        source.invalidate()
+
+    assert client.auth == [
+        ("client-a", "secret-a"),
+        ("client-b", "secret-b"),
+        ("client-env", "secret-c"),
+    ]
 
 
 def test_insert_auth_rejection_refreshes_credentials_and_retries_same_batch(
@@ -623,6 +805,59 @@ def test_record_to_row_shape_and_coercions() -> None:
         "workspace_id",
         "app_name",
     }
+
+
+def test_record_to_row_makes_its_id_without_os_randomness(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``os.urandom`` gives up the interpreter lock, which stalls a busy server's event loop."""
+    record = logging.LogRecord("omnigent.server", logging.INFO, __file__, 10, "hello", (), None)
+
+    def refuse(size: int) -> bytes:
+        raise AssertionError(f"record_to_row read {size} bytes of os randomness")
+
+    monkeypatch.setattr(os, "urandom", refuse)
+    first = dl.record_to_row(record, source="server")["log_id"]
+    second = dl.record_to_row(record, source="server")["log_id"]
+
+    assert first != second
+    assert isinstance(first, str)
+    assert uuid.UUID(first).version == 4 and uuid.UUID(first).hex == first
+
+
+def test_record_to_row_ids_ignore_the_shared_random_state() -> None:
+    """Rows are deduplicated by id, so code that reseeds ``random`` must not repeat ids."""
+    record = logging.LogRecord("omnigent.server", logging.INFO, __file__, 10, "hello", (), None)
+    state = random.getstate()
+    try:
+        random.seed(1234)
+        first = dl.record_to_row(record, source="server")["log_id"]
+        random.seed(1234)
+        second = dl.record_to_row(record, source="server")["log_id"]
+    finally:
+        random.setstate(state)
+
+    assert first != second
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+def test_a_forked_child_does_not_repeat_its_parents_row_ids() -> None:
+    record = logging.LogRecord("omnigent.runner", logging.INFO, __file__, 10, "hello", (), None)
+    read_fd, write_fd = os.pipe()
+    child = os.fork()
+    if child == 0:
+        try:
+            os.write(write_fd, str(dl.record_to_row(record, source="runner")["log_id"]).encode())
+        finally:
+            os._exit(0)
+    os.close(write_fd)
+    os.waitpid(child, 0)
+    with os.fdopen(read_fd) as pipe:
+        child_id = pipe.read()
+
+    # Without a reseed in the child, both draw this id from the state they shared.
+    assert child_id
+    assert child_id != dl.record_to_row(record, source="runner")["log_id"]
 
 
 @pytest.mark.parametrize("captured_stack", [False, True])

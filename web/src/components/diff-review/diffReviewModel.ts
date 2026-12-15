@@ -42,6 +42,8 @@ export type DiffTestFileView = "all" | "skipTests" | "onlyTests";
 export interface DiffReviewFilters {
   testFileView: DiffTestFileView;
   showGeneratedFiles: boolean;
+  /** Whether files marked viewed stay listed. */
+  showViewedFiles: boolean;
   /** Languages to show; null shows every language. */
   selectedLanguages: readonly string[] | null;
   /** Shows only the files the reader owns; applies only while some file is owned. */
@@ -51,6 +53,7 @@ export interface DiffReviewFilters {
 export const DEFAULT_DIFF_REVIEW_FILTERS: DiffReviewFilters = {
   testFileView: "all",
   showGeneratedFiles: true,
+  showViewedFiles: true,
   selectedLanguages: null,
   ownedFilesOnly: false,
 };
@@ -59,6 +62,7 @@ export const DEFAULT_DIFF_REVIEW_FILTERS: DiffReviewFilters = {
 export type DiffFilterAction =
   | { type: "setTestFileView"; value: DiffTestFileView }
   | { type: "setShowGeneratedFiles"; value: boolean }
+  | { type: "setShowViewedFiles"; value: boolean }
   | { type: "setOwnedFilesOnly"; value: boolean }
   | { type: "toggleLanguage"; language: string }
   /** Shows only `language`; when it's the only language there, that's no language filter. */
@@ -138,8 +142,13 @@ export function testFileViewLabel(view: DiffTestFileView): string {
   }
 }
 
-/** Whether the filters show `file`. */
-export function isFileVisible(file: DiffReviewFile, filters: DiffReviewFilters): boolean {
+/** Whether the filters show `file`; `viewedPaths` names the files marked viewed. */
+export function isFileVisible(
+  file: DiffReviewFile,
+  filters: DiffReviewFilters,
+  viewedPaths?: ReadonlySet<string>,
+): boolean {
+  if (!filters.showViewedFiles && viewedPaths?.has(file.path)) return false;
   if (filters.selectedLanguages && !filters.selectedLanguages.includes(file.language)) return false;
   if (filters.testFileView === "skipTests" && file.isTest) return false;
   if (filters.testFileView === "onlyTests" && !file.isTest) return false;
@@ -153,6 +162,7 @@ export function hasActiveFilters(filters: DiffReviewFilters): boolean {
     filters.selectedLanguages !== null ||
     filters.testFileView !== "all" ||
     !filters.showGeneratedFiles ||
+    !filters.showViewedFiles ||
     filters.ownedFilesOnly
   );
 }
@@ -331,6 +341,8 @@ export function applyFilterAction(
       return { ...filters, testFileView: action.value };
     case "setShowGeneratedFiles":
       return { ...filters, showGeneratedFiles: action.value };
+    case "setShowViewedFiles":
+      return { ...filters, showViewedFiles: action.value };
     case "setOwnedFilesOnly":
       return { ...filters, ownedFilesOnly: action.value };
     case "showAllLanguages":
@@ -363,8 +375,11 @@ export function visibleReviewFiles(
   files: readonly DiffReviewFile[],
   filters: DiffReviewFilters,
   linkedPath?: string,
+  viewedPaths?: ReadonlySet<string>,
 ): DiffReviewFile[] {
-  return files.filter((file) => file.path === linkedPath || isFileVisible(file, filters));
+  return files.filter(
+    (file) => file.path === linkedPath || isFileVisible(file, filters, viewedPaths),
+  );
 }
 
 function normalizedTreeSearch(query: string | null | undefined): string {

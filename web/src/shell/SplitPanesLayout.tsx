@@ -11,7 +11,7 @@ import {
   useState,
 } from "react";
 
-import { useTerminalIsDark } from "@/components/theme/useTerminalIsDark";
+import { useTerminalSurfaceColors } from "@/components/theme/useTerminalIsDark";
 import { APP_PANE_HOST, CHAT_PANE_BODY, TERMINAL_SURFACE } from "@/lib/paneSurfaces";
 import { terminalSurfaceStyle } from "@/lib/terminalPalette";
 import {
@@ -242,8 +242,9 @@ export function SplitPanesLayout({
       active: !split || pane.key === split.focusedKey || pane.key === zoomed,
     })),
   });
-  // The row and card take the terminal's colors, whatever the app's appearance.
-  const surfaceStyle = terminalSurfaceStyle(useTerminalIsDark());
+  // The row and card take the terminal's colors, in the terminal's appearance of the theme.
+  const terminalSurface = useTerminalSurfaceColors();
+  const surfaceStyle = terminalSurfaceStyle(terminalSurface.colors, terminalSurface.isDark);
   const rowed = strip !== undefined;
   const carded = rowed && cards;
   const splitShown = split !== undefined && geometry.panes.length > 1;
@@ -262,7 +263,7 @@ export function SplitPanesLayout({
   };
   const paneDrag = usePaneMoveDrag({
     panesRef,
-    // Where ⌘K's Move Pane… is offered too: not while a pane is maximized.
+    // Where ⌘K's Move pane… is offered too: not while a pane is maximized.
     layout: movable ? paneMoveLayout(split?.layout, zoomed) : null,
     destinations: (key) =>
       split
@@ -383,6 +384,13 @@ export function SplitPanesLayout({
                 held && "-translate-y-px shadow-lg ring-2 ring-primary/70",
               )}
               data-pane-held={held ? "" : undefined}
+              // The card showing the active border; the shell's CSS hands it on while another
+              // region, such as the workspace sidebar, has the keyboard.
+              data-pane-focus-shown={carded && focusShown ? "" : undefined}
+              // A split's other panes, which the shell's CSS darkens beside the focused one.
+              data-pane-unfocused={
+                rowed && splitShown && !isZoomed && !zoomedAway && !focused ? "" : undefined
+              }
             >
               {paneStrip ? (
                 <PaneTitleStrip

@@ -1,0 +1,36 @@
+diff --git a/dist/index.js b/dist/index.js
+index 13a6aa58c769c24eede88fc9ac6c32f5f3f9884e..3ac2b0a6ebd0555d537d37390d535809316b2152 100644
+--- a/dist/index.js
++++ b/dist/index.js
+@@ -90,11 +90,13 @@ var HoverCard = /* @__PURE__ */ __name((props) => {
+   });
+   const handleOpen = React.useCallback(() => {
+     clearTimeout(closeTimerRef.current);
++    clearTimeout(openTimerRef.current);
+     openTimerRef.current = window.setTimeout(() => setOpen(true), openDelay);
+   }, [openDelay, setOpen]);
+   const handleClose = React.useCallback(() => {
+     clearTimeout(openTimerRef.current);
+     if (!hasSelectionRef.current && !isPointerDownOnContentRef.current) {
++      clearTimeout(closeTimerRef.current);
+       closeTimerRef.current = window.setTimeout(() => setOpen(false), closeDelay);
+     }
+   }, [closeDelay, setOpen]);
+diff --git a/dist/index.mjs b/dist/index.mjs
+index d637bab4a60b7f59183335e4967506873d83b634..58284a7b8e9cfecf3a858638f326ef6f5b4355e8 100644
+--- a/dist/index.mjs
++++ b/dist/index.mjs
+@@ -46,11 +46,13 @@ var HoverCard = /* @__PURE__ */ __name((props) => {
+   });
+   const handleOpen = React.useCallback(() => {
+     clearTimeout(closeTimerRef.current);
++    clearTimeout(openTimerRef.current);
+     openTimerRef.current = window.setTimeout(() => setOpen(true), openDelay);
+   }, [openDelay, setOpen]);
+   const handleClose = React.useCallback(() => {
+     clearTimeout(openTimerRef.current);
+     if (!hasSelectionRef.current && !isPointerDownOnContentRef.current) {
++      clearTimeout(closeTimerRef.current);
+       closeTimerRef.current = window.setTimeout(() => setOpen(false), closeDelay);
+     }
+   }, [closeDelay, setOpen]);

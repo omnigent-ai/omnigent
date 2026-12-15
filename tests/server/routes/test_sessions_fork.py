@@ -45,9 +45,15 @@ from omnigent.server.managed_hosts import (
 )
 from omnigent.server.routes import _session_create_validation as create_validation
 from omnigent.server.routes.sessions import create_sessions_router, routes_core
+from omnigent.server.scheduled import session_triggers
+from omnigent.server.startup_inputs import SENT_AT_LABEL
 from omnigent.stores.conversation_store import (
     _FORK_ONLY_DROPPED_LABEL_KEYS,
+    FACTORY_STARTED_BY_LABEL_KEY,
+    FACTORY_STOPPED_BY_LABEL_KEY,
     FORK_SOURCE_LABEL_KEY,
+    PROJECT_IDENTITY_LABEL_KEY,
+    ROLE_APPROVAL_REQUIRED_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
 )
@@ -650,8 +656,14 @@ def _build_app(
 @pytest.mark.parametrize("nested", [False, True])
 @pytest.mark.parametrize("source_runner", [None, "runner_shared"])
 def test_side_chat_records_its_source_without_a_persisted_workspace(
-    nested: bool, source_runner: str | None
+    nested: bool, source_runner: str | None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    created: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        session_triggers,
+        "notify",
+        lambda event_type, session_id, **_: created.append((event_type, session_id)),
+    )
     source = _make_conversation(
         labels={SIDE_CHAT_LABEL_KEY: "1", SIDE_CHAT_SOURCE_LABEL_KEY: "original"} if nested else {}
     )
@@ -670,6 +682,8 @@ def test_side_chat_records_its_source_without_a_persisted_workspace(
     assert response.json()["kind"] == "default"
     assert response.json()["host_id"] is None
     assert response.json()["parent_session_id"] is None
+    # Hidden from the sidebar, but still a new session for the owner's automations.
+    assert created == [("session.created", response.json()["id"])]
 
 
 def test_normal_fork_does_not_copy_side_chat_routing_source() -> None:
@@ -1280,7 +1294,12 @@ async def test_fork_copies_all_file_rows_without_probing_blobs() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("side_chat", [False, True])
-async def test_fork_session_run_config_overrides_pass_through(side_chat: bool) -> None:
+@pytest.mark.parametrize(
+    "approval_label", [None, PROJECT_IDENTITY_LABEL_KEY, ROLE_APPROVAL_REQUIRED_LABEL_KEY]
+)
+async def test_fork_session_run_config_overrides_pass_through(
+    side_chat: bool, approval_label: str | None
+) -> None:
     """The dialog's model / effort / launch-args picks reach the store as
     explicit overrides with their set-flags on.
 
@@ -1290,6 +1309,8 @@ async def test_fork_session_run_config_overrides_pass_through(side_chat: bool) -
     an inherited value the user never touched.
     """
     conv = _make_conversation()
+    if approval_label:
+        conv.labels[approval_label] = "1"
     conv_store = _ConversationStore(conversations={"e9f8f58523cec9a57d3bdf93be543e8c": conv})
     client = TestClient(_build_app(conv_store))
 
@@ -1302,6 +1323,11 @@ async def test_fork_session_run_config_overrides_pass_through(side_chat: bool) -
             "terminal_launch_args": ["--permission-mode", "auto"],
         },
     )
+
+    if approval_label:
+        assert resp.status_code == 400, resp.text
+        assert conv_store.fork_calls == []
+        return
 
     assert resp.status_code == 201, f"got {resp.status_code}: {resp.text}"
     fork_call = conv_store.fork_calls[0]
@@ -1333,8 +1359,10 @@ async def test_fork_session_run_config_omitted_inherits() -> None:
     assert fork_call["override_model_override_set"] is False
     assert fork_call["override_reasoning_effort_set"] is False
     assert fork_call["override_terminal_launch_args_set"] is False
-    # No run-config pick, so the route asks for no conditional drop at all.
-    assert fork_call["dropped_label_keys"] == frozenset()
+    # Lifecycle attribution and the send time always drop; run-config labels still inherit.
+    assert fork_call["dropped_label_keys"] == frozenset(
+        {FACTORY_STARTED_BY_LABEL_KEY, FACTORY_STOPPED_BY_LABEL_KEY, SENT_AT_LABEL}
+    )
 
 
 @pytest.mark.asyncio
@@ -1816,13 +1844,19 @@ async def test_fork_same_agent_keeps_permission_mode_label() -> None:
     resp = client.post("/v1/sessions/e9f8f58523cec9a57d3bdf93be543e8c/fork", json={})
 
     assert resp.status_code == 201, f"got {resp.status_code}: {resp.text}"
-    # Nothing conditional to drop, so the permission-mode label carries over.
-    assert conv_store.fork_calls[0]["dropped_label_keys"] == frozenset()
+    # Only lifecycle attribution and the send time drop, keeping the permission-mode label.
+    assert conv_store.fork_calls[0]["dropped_label_keys"] == frozenset(
+        {FACTORY_STARTED_BY_LABEL_KEY, FACTORY_STOPPED_BY_LABEL_KEY, SENT_AT_LABEL}
+    )
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "approval_label", [None, PROJECT_IDENTITY_LABEL_KEY, ROLE_APPROVAL_REQUIRED_LABEL_KEY]
+)
 async def test_fork_codex_bypass_stamps_label_on_codex_target(
     monkeypatch: pytest.MonkeyPatch,
+    approval_label: str | None,
 ) -> None:
     """The bypass opt-in stamps the codex label via ``extra_labels``.
 
@@ -1832,6 +1866,8 @@ async def test_fork_codex_bypass_stamps_label_on_codex_target(
     wins. Gated on the target actually being codex-native.
     """
     conv = _make_conversation()
+    if approval_label:
+        conv.labels[approval_label] = "1"
     conv_store = _ConversationStore(
         conversations={"e9f8f58523cec9a57d3bdf93be543e8c": conv},
         items_by_conv={
@@ -1856,6 +1892,11 @@ async def test_fork_codex_bypass_stamps_label_on_codex_target(
         "/v1/sessions/e9f8f58523cec9a57d3bdf93be543e8c/fork",
         json={"agent_id": "44b4151dd6cdfed6ee19430832398e05", "codex_bypass_sandbox": True},
     )
+
+    if approval_label:
+        assert resp.status_code == 400, resp.text
+        assert conv_store.fork_calls == []
+        return
 
     assert resp.status_code == 201, f"got {resp.status_code}: {resp.text}"
     extra = conv_store.fork_calls[0]["extra_labels"]

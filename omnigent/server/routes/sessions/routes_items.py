@@ -10,11 +10,14 @@ from fastapi import (
     APIRouter,
     Query,
     Request,
+    Response,
 )
 
 from omnigent.entities import Conversation
 from omnigent.entities.conversation import ITEM_TYPE_TO_DATA_CLS
 from omnigent.errors import StaleCursorError
+from omnigent.harness_aliases import canonicalize_harness, is_native_harness
+from omnigent.runtime.agent_cache import AgentCache
 from omnigent.runtime.policies.approval import _ELICITATION_MODE
 from omnigent.server._elicitation_registry import (
     _harness_elicitation_owners,
@@ -34,6 +37,7 @@ from omnigent.server.auth import (
     LEVEL_READ,
     AuthProvider,
 )
+from omnigent.server.message_sender import runner_message_content, session_sender_context
 from omnigent.server.permissions import check_session_access
 from omnigent.server.routes._auth_helpers import (
     get_user_id as _get_user_id,
@@ -48,12 +52,13 @@ from omnigent.server.routes._errors import (
     STALE_CURSOR_RESPONSE,
 )
 from omnigent.server.routes._errors import session_not_found as _session_not_found
+from omnigent.server.routes._json_response import json_model_response
 from omnigent.server.routes._sessions.common import (
     _session_status_cache,
     get_server_runner_router,
     set_server_runner_router,
 )
-from omnigent.server.routes._sessions.helpers import SessionLiveness
+from omnigent.server.routes._sessions.helpers import SessionLiveness, _resolve_harness
 from omnigent.server.routes._sessions.orchestration import (
     _agent_costs,
     _child_session_summaries_from_conversations,
@@ -105,6 +110,7 @@ def register_items_routes(
     auth_provider: AuthProvider | None = None,
     permission_store: PermissionStore | None = None,
     liveness_lookup: Callable[[list[str]], dict[str, SessionLiveness]] | None = None,
+    agent_cache: AgentCache | None = None,
 ) -> None:
     """Register the items routes on router."""
 
@@ -191,7 +197,7 @@ def register_items_routes(
         before: str | None = Query(default=None),
         order: str = Query(default="asc", pattern="^(asc|desc)$"),
         type: str | None = Query(default=None, pattern=_ITEM_TYPE_PATTERN),
-    ) -> PaginatedList:
+    ) -> Response:
         """
         List items in a session with cursor-based pagination.
 
@@ -214,11 +220,15 @@ def register_items_routes(
             :class:`SessionItemList`.
         :raises OmnigentError: 404 if no session exists.
         """
+        # An empty cursor (``?after=``) means the same as omitting it.
+        after = after or None
+        before = before or None
         user_id = _get_user_id(request, auth_provider)
         access = await _require_access_and_level(
             user_id, session_id, LEVEL_READ, permission_store, conversation_store
         )
-        if access.conversation is None:
+        conv = access.conversation
+        if conv is None:
             conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
             if conv is None:
                 raise _session_not_found()
@@ -232,11 +242,33 @@ def register_items_routes(
             type=type,
         )
         data = [m.to_api_dict() for m in page.data]
-        return PaginatedList(
-            data=data,
-            first_id=page.first_id,
-            last_id=page.last_id,
-            has_more=page.has_more,
+        if await session_sender_context(request.app, conv):
+            harness = canonicalize_harness(
+                await asyncio.to_thread(
+                    _resolve_harness, conv, agent_store=agent_store, agent_cache=agent_cache
+                )
+            )
+            # Only SDK replay reads this; native transcripts replay what was typed.
+            if harness not in {None, "auto"} and not is_native_harness(harness):
+                for item in data:
+                    content = item.get("content", [])
+                    if item.get("type") != "message" or item.get("role") != "user":
+                        continue
+                    # The same rendering as live delivery: the sender beside the text.
+                    rendered = runner_message_content(content, item.get("created_by"), harness)
+                    if rendered != content:
+                        item["agent_content"] = rendered
+        # Serialize in pydantic's core: returned as a model, a response_model=None
+        # route runs FastAPI's jsonable_encoder, a Python walk of every node on the
+        # event loop. by_alias matches jsonable_encoder's field names.
+        return Response(
+            content=PaginatedList(
+                data=data,
+                first_id=page.first_id,
+                last_id=page.last_id,
+                has_more=page.has_more,
+            ).model_dump_json(by_alias=True),
+            media_type="application/json",
         )
 
     # ── GET /sessions/{session_id}/agent_costs ───────────────────
@@ -342,7 +374,7 @@ def register_items_routes(
         session_name: str | None = Query(default=None),
         descendants: bool = Query(default=False),
         max_depth: int = Query(default=_DEFAULT_DESCENDANT_DEPTH, ge=1, le=_MAX_DESCENDANT_DEPTH),
-    ) -> PaginatedList:
+    ) -> Response:
         """
         List sub-agent (child) sessions under a parent session.
 
@@ -393,6 +425,9 @@ def register_items_routes(
         :raises OmnigentError: 403 if the caller lacks READ on
             ``session_id``; 404 if no session exists there.
         """
+        # An empty cursor (``?after=``) means the same as omitting it.
+        after = after or None
+        before = before or None
         user_id = _get_user_id(request, auth_provider)
         # Require READ on the parent before listing its children (no cross-user enumeration).
         access = await _require_access_and_level(
@@ -409,7 +444,7 @@ def register_items_routes(
                 request, parent, may_settle, limit=limit, after=after, max_depth=max_depth
             )
             if subtree is not None:
-                return subtree
+                return json_model_response(subtree)
         title_filter: str | None = None
         if tool and session_name:
             title_filter = f"{tool}:{session_name}"
@@ -431,11 +466,13 @@ def register_items_routes(
             session_id,
             conversation_store,
         )
-        return PaginatedList(
-            data=data,
-            first_id=page.first_id,
-            last_id=page.last_id,
-            has_more=page.has_more,
+        return json_model_response(
+            PaginatedList(
+                data=data,
+                first_id=page.first_id,
+                last_id=page.last_id,
+                has_more=page.has_more,
+            )
         )
 
     async def _list_descendant_sessions(
@@ -550,6 +587,8 @@ def register_items_routes(
         :raises OmnigentError: 403 if the caller lacks READ on
             ``session_id``; 404 if no session exists there.
         """
+        # An empty cursor (``?after=``) means the same as omitting it.
+        after = after or None
         user_id = _get_user_id(request, auth_provider)
         access = await _require_access_and_level(
             user_id, session_id, LEVEL_READ, permission_store, conversation_store

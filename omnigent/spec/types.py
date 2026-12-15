@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 from omnigent.inner.datamodel import OSEnvSpec, TerminalEnvSpec
+from omnigent.memory_availability import MEMORY_READ_TOOL_NAMES
 
 if TYPE_CHECKING:
     # EvaluationContext is a runtime evaluation artifact (see
@@ -880,9 +881,7 @@ class ToolsConfig:
 
 # The tools behind ``ToolGroupsConfig.memory``. The runner routes calls with
 # these names to the memory server only for an agent whose memory group is on.
-MEMORY_TOOL_NAMES: frozenset[str] = frozenset(
-    {"memory_search", "memory_get", "memory_list", "memory_write", "memory_delete"}
-)
+MEMORY_TOOL_NAMES = MEMORY_READ_TOOL_NAMES | {"memory_write", "memory_delete"}
 
 
 @dataclass
