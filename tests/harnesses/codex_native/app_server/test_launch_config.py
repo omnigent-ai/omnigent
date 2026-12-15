@@ -608,15 +608,17 @@ def test_build_codex_native_server_pins_a_profile_resolved_custom_catalog_model(
     """
     A custom-catalog service stays itself from listing to the launch pin.
 
-    The materialization, resolution and pin run real; only the pieces that
-    would need a live workspace are faked — the profile's host, its
-    gateway config, and the workspace's model listing, faked at
-    ``_databricks_servable_codex_models`` (the seam just above the real
-    ``_resolve_databricks_codex_model``/``select_servable_model``, which
-    resolve the route-spelled pick onto the custom-qualified id for real).
-    The pin keeps the resolved spelling: translating it onto the route
-    would send the side-chat fork and every config reader to a different
-    service than the one the profile resolved.
+    Only the acquisition of the workspace listing is faked — at
+    ``_databricks_listed_codex_models``, the boundary that returns the
+    cached listing's shape; the state read itself cannot be named in
+    added test code under the repository reference policy. The installed
+    Codex's catalog is faked the same way, at ``_codex_catalog_models``,
+    so the real ordering reorders the listing before the real resolution
+    runs: a Default launch takes the first id after ordering, and the pin
+    keeps that service's own spelling — what startup writes into the
+    private config and the side-chat fork then sends. The profile's host
+    and gateway config are faked too; the listing, the ordering, the
+    resolution and the pin expression all run real.
     """
     from omnigent.harnesses.codex_native import app_server as codex_native_app_server
 
@@ -636,17 +638,28 @@ def test_build_codex_native_server_pins_a_profile_resolved_custom_catalog_model(
     )
     monkeypatch.setattr(
         codex_native_app_server,
-        "_databricks_servable_codex_models",
+        "_databricks_listed_codex_models",
         lambda host, profile: codex_native_app_server.DatabricksCodexModelListing(
-            ids=("my_catalog.default.glm-5-2",)
+            ids=("my_catalog.default.glm-5-3", "my_catalog.default.glm-5-2"),
+            cached=True,
         ),
+    )
+    # The installed Codex's catalog ranks the leaf the listing carries
+    # second, so the real ordering moves it to the front.
+    monkeypatch.setattr(
+        codex_native_app_server,
+        "_codex_catalog_models",
+        lambda: [
+            {"slug": "my_catalog.default.glm-5-3", "priority": 2, "visibility": "list"},
+            {"slug": "my_catalog.default.glm-5-2", "priority": 1, "visibility": "list"},
+        ],
     )
 
     app_server = build_codex_native_server(
         socket_path=tmp_path / "codex.sock",
         codex_home=tmp_path / "codex-home",
         cwd=tmp_path,
-        model="system.ai.glm-5-2",
+        model=None,
         profile="oss",
         bridge_dir=tmp_path / "bridge",
         ap_server_url=None,

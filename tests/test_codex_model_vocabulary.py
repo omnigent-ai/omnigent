@@ -138,16 +138,13 @@ def test_an_extended_catalog_id_is_already_the_slug() -> None:
     assert codex_reachable_model_slug("glm-5-2", _CATALOG) == "system.ai.glm-5-2"
 
 
-def test_row_selection_resolves_exact_before_fold_before_leaf() -> None:
+def test_selection_prefers_exact_then_comparable_then_leaf() -> None:
     """A pick spelled like a listed row selects that row, whichever fold competes.
 
-    One model can be listed under several spellings — its route, an endpoint
-    prefix, or a full Unity Catalog name — and the pick names the service it
-    wants. An exact (case-insensitive) match on either of a row's spellings
-    outranks every folded alias, the prefix/dot fold outranks the
-    catalog-leaf fold, and the leaf tier decides qualification per row:
-    a row's bare alias does not un-qualify it, and a leaf shared by two
-    different catalog qualifications names no single service.
+    An exact (case-insensitive) match — on either of a row's spellings —
+    outranks every folded alias, and the prefix/dot fold outranks the
+    catalog-leaf fold. A pick naming one of two listed services selects it,
+    whichever order the rows carry.
     """
     # An exact match wins over an earlier row with the SAME folded key, so
     # only the exact tier can tell these apart.
@@ -184,7 +181,7 @@ def test_row_selection_resolves_exact_before_fold_before_leaf() -> None:
         {"id": "system.ai.glm-5-3", "model": "system.ai.glm-5-3"},
     ]
     assert codex_reachable_model_slug("databricks-glm-5-3", alias_first) == "system.ai.glm-5-3"
-    # Two custom schemas sharing a leaf id stay distinct services, whichever
+    # A pick naming one of two listed services selects it exactly, whichever
     # order the rows carry.
     schemas: list[dict[str, object]] = [
         {"id": "alpha.models.glm-5-3", "model": "alpha.models.glm-5-3"},
@@ -194,9 +191,16 @@ def test_row_selection_resolves_exact_before_fold_before_leaf() -> None:
     assert codex_reachable_model_slug("beta.default.glm-5-3", reversed(schemas)) == (
         "beta.default.glm-5-3"
     )
-    # A pick the deployment spells (route, endpoint, or bare) folds onto the
-    # custom-qualified row listing that leaf — one leaf row still matches,
-    # as do several sharing one qualification.
+
+
+def test_a_leaf_fallback_matches_every_spelling_of_one_service() -> None:
+    """A pick the deployment itself spells folds onto the row listing that leaf.
+
+    Route, endpoint, and bare spellings resolve onto a custom-qualified
+    row; several rows sharing one qualification — including one known only
+    through a secondary ``model`` spelling — still match; and a qualified
+    pick folds onto a row whose spellings are all unqualified.
+    """
     only_alpha = [{"id": "alpha.models.glm-5-3", "model": "alpha.models.glm-5-3"}]
     for pick in ("SYSTEM.AI.GLM-5-3", "databricks-glm-5-3", "glm-5-3"):
         assert codex_reachable_model_slug(pick, only_alpha) == "alpha.models.glm-5-3"
@@ -207,12 +211,31 @@ def test_row_selection_resolves_exact_before_fold_before_leaf() -> None:
     assert codex_reachable_model_slug("system.ai.glm-5-3", same_qualification) == (
         "alpha.models.glm-5-3"
     )
+    # The reverse direction: a qualified pick folds onto a row whose
+    # spellings are all unqualified.
+    unqualified_only: list[dict[str, object]] = [{"id": "glm-5-3", "model": "databricks-glm-5-3"}]
+    assert codex_reachable_model_slug("beta.default.glm-5-3", unqualified_only) == "glm-5-3"
+
+
+def test_selection_refuses_conflating_differently_qualified_services() -> None:
+    """The leaf tier never stands one custom service in for another.
+
+    A pick naming an unlisted custom service declines, a leaf shared by two
+    different catalog qualifications names no single service, a bare alias
+    does not un-qualify a row whose other spelling names a different
+    custom service, and a two-segment id names no schema-qualified service.
+    """
+    only_alpha = [{"id": "alpha.models.glm-5-3", "model": "alpha.models.glm-5-3"}]
+    assert codex_reachable_model_slug("beta.default.glm-5-3", only_alpha) is None
     # A leaf shared by two different catalog qualifications names no single
     # service, so a pick spelled by neither declines, whichever row comes
-    # first; a pick naming an unlisted custom service declines the same way.
+    # first.
+    schemas: list[dict[str, object]] = [
+        {"id": "alpha.models.glm-5-3", "model": "alpha.models.glm-5-3"},
+        {"id": "beta.default.glm-5-3", "model": "beta.default.glm-5-3"},
+    ]
     assert codex_reachable_model_slug("system.ai.glm-5-3", schemas) is None
     assert codex_reachable_model_slug("system.ai.glm-5-3", reversed(schemas)) is None
-    assert codex_reachable_model_slug("beta.default.glm-5-3", only_alpha) is None
     # Qualification is decided per row: a bare alias spelling does not
     # un-qualify a row whose other spelling names a different custom
     # service, so a qualified pick matches neither arrangement of it.
@@ -222,10 +245,6 @@ def test_row_selection_resolves_exact_before_fold_before_leaf() -> None:
     ]
     for alias_row in mixed_alias_rows:
         assert codex_reachable_model_slug("beta.default.glm-5-3", alias_row) is None
-    # The reverse still resolves: a qualified pick folds onto a row whose
-    # spellings are all unqualified.
-    unqualified_only: list[dict[str, object]] = [{"id": "glm-5-3", "model": "databricks-glm-5-3"}]
-    assert codex_reachable_model_slug("beta.default.glm-5-3", unqualified_only) == "glm-5-3"
     # Two segments name no schema-qualified service, so nothing strips.
     assert codex_reachable_model_slug("my_catalog.glm-5-3", only_alpha) is None
 

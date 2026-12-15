@@ -64,8 +64,7 @@ _CATALOG_PREFIXES: tuple[str, ...] = ("databricks-", _MODEL_ROUTE_PREFIX)
 #: One leading segment of a Unity Catalog three-part name: catalog and schema
 #: identifiers are plain (letters, digits, underscore — no hyphen, no dot), so
 #: codex's own slugs (``gpt-5.6-luna``) and vendor ids (``openai/gpt-4o``)
-#: never qualify. Catalog/schema segments are plain identifiers; model leaves
-#: retain punctuation.
+#: never qualify. Model leaves may contain punctuation.
 _CATALOG_SCHEMA_SEGMENT_RE = re.compile(r"[a-z0-9_]+")
 
 
