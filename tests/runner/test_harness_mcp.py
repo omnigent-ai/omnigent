@@ -14,6 +14,7 @@ import pytest
 
 from omnigent.host.mcp_inventory import ClaudeLaunchSelection
 from omnigent.runner import harness_mcp
+from tests._helpers.claude_plugins import install_claude_plugin
 from tests._helpers.live_server import reserve_port
 from tests._helpers.polling import poll_until, poll_until_async
 from tests.runner.harness_mcp_stub import (
@@ -560,18 +561,9 @@ async def test_an_inheritance_allowlist_admits_only_named_identities(
     # canonical identity is not on the allowlist, so its process never starts.
     github, plugin = stubs.make("github"), stubs.make("plugin-github")
     _write_claude_servers(home, {"github": github.stdio_entry()})
-    plugins = home / ".claude" / "plugins"
-    install = plugins / "tools-at-local"
-    (install / ".claude-plugin").mkdir(parents=True)
-    (install / ".claude-plugin" / "plugin.json").write_text(
-        json.dumps({"mcpServers": {"github": plugin.stdio_entry()}})
-    )
-    (home / ".claude").mkdir(parents=True, exist_ok=True)
+    install_claude_plugin(home, "tools@local", {"github": plugin.stdio_entry()})
     (home / ".claude" / "settings.json").write_text(
         json.dumps({"enabledPlugins": {"tools@local": True}})
-    )
-    (plugins / "installed_plugins.json").write_text(
-        json.dumps({"plugins": {"tools@local": [{"scope": "user", "installPath": str(install)}]}})
     )
     config_home = Path(os.environ["OMNIGENT_CONFIG_HOME"])
     config_home.mkdir(parents=True, exist_ok=True)
@@ -1133,18 +1125,9 @@ async def test_a_strict_launch_excludes_user_project_and_plugin_servers(
     (project / ".mcp.json").write_text(
         json.dumps({"mcpServers": {"project-github": project_server.stdio_entry()}})
     )
-    plugins = home / ".claude" / "plugins"
-    install = plugins / "tools-at-local"
-    (install / ".claude-plugin").mkdir(parents=True)
-    (install / ".claude-plugin" / "plugin.json").write_text(
-        json.dumps({"mcpServers": {"github": plugin_server.stdio_entry()}})
-    )
-    (home / ".claude").mkdir(parents=True, exist_ok=True)
+    install_claude_plugin(home, "tools@local", {"github": plugin_server.stdio_entry()})
     (home / ".claude" / "settings.json").write_text(
         json.dumps({"enabledPlugins": {"tools@local": True}})
-    )
-    (plugins / "installed_plugins.json").write_text(
-        json.dumps({"plugins": {"tools@local": [{"scope": "user", "installPath": str(install)}]}})
     )
     config_home = Path(os.environ["OMNIGENT_CONFIG_HOME"])
     config_home.mkdir(parents=True, exist_ok=True)

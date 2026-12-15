@@ -452,7 +452,7 @@ session's own, and the harness's only when the session's listing serves no usabl
 tool), five `tools/call`s, and one conditional label write. Each request names what the
 runner may send back (the adapter's search tools for a listing, the reply fields it reads
 for a call); the runner sends only that and marks the reply, and a reply without the mark,
-over 256 KiB, or over the tool caps is no answer. Through the harness, the listing
+over 32 KiB, or over the tool caps is no answer. Through the harness, the listing
 starts each matching server (at most 8) and each call starts its server again, so one
 check can start up to 13 server processes or connections; with a 30-second cadence that
 is up to twice a minute per trigger. A deployment's hook registers or

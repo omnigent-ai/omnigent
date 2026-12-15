@@ -60,9 +60,10 @@ TRIGGER_CHECK_MAX_SKIP_MAX_SECONDS = 86400
 # Bounds the whole check: identity entry, its runner calls and the adapter, and identity exit.
 TRIGGER_CHECK_TIMEOUT_SECONDS = 20.0
 # A runner reply larger than this is never parsed; the check takes it as no answer. The
-# runner sends only the source's search tools and the reply fields an adapter reads, so a
-# real reply is a few kilobytes and one server-side decode stays small.
-TRIGGER_CHECK_RESPONSE_MAX_BYTES = 256 * 1024
+# runner sends only the source's search tools and the reply fields an adapter reads, as
+# one JSON value the server decodes once: a page of item identities and times is a few
+# kilobytes, so the bound keeps that one decode small.
+TRIGGER_CHECK_RESPONSE_MAX_BYTES = 32 * 1024
 # The request field naming what the runner may send back, and the header a runner sets on
 # a reply it cut down that way. A reply without the header is never decoded.
 TRIGGER_CHECK_REQUEST_FIELD = "trigger_check"
@@ -323,19 +324,20 @@ def project_reply(value: Any, fields: Mapping[str, Any]) -> Any:
 
 
 def project_tool_output(output: Any, fields: Mapping[str, Any]) -> Any:
-    """A tool output cut down to ``fields``: JSON text stays text, other JSON stays as is.
+    """A tool output cut down to ``fields``, as a JSON value rather than JSON text.
 
-    Text that is not JSON has no fields to select and is kept as it is; the server still
-    reads no more of a reply than ``TRIGGER_CHECK_RESPONSE_MAX_BYTES``.
+    The runner decodes JSON text once, so the server decodes the reply once and an
+    adapter never decodes the output again. Text that is not JSON has no fields to
+    select and is kept as it is; the server reads no more of a reply than
+    ``TRIGGER_CHECK_RESPONSE_MAX_BYTES`` either way.
     """
-    if not isinstance(output, str):
+    if isinstance(output, str):
+        try:
+            output = json.loads(output)
+        except ValueError:
+            return output
+    try:
         return project_reply(output, fields)
-    try:
-        parsed = json.loads(output)
-    except ValueError:
-        return output
-    try:
-        return json.dumps(project_reply(parsed, fields), separators=(",", ":"))
     except RecursionError:
         return None
 

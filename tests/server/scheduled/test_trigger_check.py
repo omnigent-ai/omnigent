@@ -54,6 +54,7 @@ from omnigent.server.scheduled.trigger_check import (
     TRIGGER_CHECK_MAX_RECORDED_KEYS,
     TRIGGER_CHECK_MAX_SKIP_SECONDS,
     TRIGGER_CHECK_OVERLAP,
+    TRIGGER_CHECK_PAGE_SIZE,
     TRIGGER_CHECK_PROJECTED_HEADER,
     TRIGGER_CHECK_REQUEST_FIELD,
     TRIGGER_CHECK_TIMEOUT_SECONDS,
@@ -4033,6 +4034,44 @@ async def test_an_oversized_reply_is_never_parsed_and_writes_no_labels(
         if not ("anchor-seed" in value and key.startswith("omnigent.trigger_check.accepted."))
     }
     assert written == {}
+
+
+async def test_an_accepted_reply_near_the_cap_is_decoded_once(
+    store, monkeypatch, github_builtin, db_uri: str
+) -> None:
+    # The runner sends a call's projection as one JSON value, so a reply just under the
+    # cap is decoded once on the server and the adapter reads the value as it is: no
+    # second decode of nested output text. The answer is still definite.
+    from omnigent.server.scheduled.trigger_check import TRIGGER_CHECK_RESPONSE_MAX_BYTES
+
+    conversation_store, conversation_id = _real_conversation(db_uri)
+    items = [
+        {"html_url": f"https://example.test/owner/repo/issues/{n}?{'p' * 500}"}
+        for n in range(TRIGGER_CHECK_PAGE_SIZE)
+    ]
+    reply = {"result": {"output": {"total_count": len(items), "items": items}}}
+    size = len(json.dumps(reply))
+    assert TRIGGER_CHECK_RESPONSE_MAX_BYTES // 4 < size < TRIGGER_CHECK_RESPONSE_MAX_BYTES
+    runner = _Runner(
+        session_id=conversation_id,
+        schemas=[_github_search_schema("github__search_issues")],
+        reply=reply,
+    )
+    _connect(monkeypatch, runner)
+    task_id = _task(store, prompt=GITHUB_PROMPT, session_id=conversation_id).id
+    check = anchored_trigger_check(_deps(conversation_store, task_store=store))
+    large_decodes: list[int] = []
+    real_loads = json.loads
+
+    def counting_loads(value, *args, **kwargs):
+        if len(value) > TRIGGER_CHECK_RESPONSE_MAX_BYTES // 4:
+            large_decodes.append(len(value))
+        return real_loads(value, *args, **kwargs)
+
+    monkeypatch.setattr(json, "loads", counting_loads)
+
+    assert await check(store.get(task_id), NOW) is False
+    assert large_decodes == [size], "the reply is decoded once, its output never again"
 
 
 async def test_a_runner_without_the_check_projection_is_never_read(

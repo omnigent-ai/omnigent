@@ -364,10 +364,8 @@ async def test_a_check_request_gets_only_its_tools_and_reply_fields() -> None:
     assert listed.headers[TRIGGER_CHECK_PROJECTED_HEADER] == "1"
     assert listed.json()["result"]["tool_names"] == ["jira__search"]
     assert called.headers[TRIGGER_CHECK_PROJECTED_HEADER] == "1"
-    assert json.loads(called.json()["result"]["output"]) == {
-        "total": 1,
-        "issues": [{"key": "ES-1"}],
-    }
+    # The projection is one JSON value, so the server decodes the reply once.
+    assert called.json()["result"]["output"] == {"total": 1, "issues": [{"key": "ES-1"}]}
 
     # Text that is not JSON has no fields to select, so it is sent as it is.
     manager.output = "plain text reply"
@@ -880,7 +878,7 @@ async def test_a_codex_session_journey_serves_its_private_home(
     assert checked_listing.headers[TRIGGER_CHECK_PROJECTED_HEADER] == "1"
     assert checked_listing.json()["result"]["tool_names"] == ["harness_mcp__github__search_issues"]
     assert checked_call.headers[TRIGGER_CHECK_PROJECTED_HEADER] == "1"
-    assert json.loads(checked_call.json()["result"]["output"]) == {"total_count": 0, "items": []}
+    assert checked_call.json()["result"]["output"] == {"total_count": 0, "items": []}
     server.terminate()
     server.wait(timeout=10)
 

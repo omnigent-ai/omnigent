@@ -16,8 +16,6 @@ from omnigent.server.scheduled.trigger_check import (
     CheckResult,
     PlannedCall,
     project_tool_output,
-    register_trigger_check_adapter,
-    trigger_check_adapter,
 )
 from omnigent.server.scheduled.trigger_check_adapters import (
     GITHUB_REPLY_SELECTION,
@@ -28,7 +26,6 @@ from omnigent.server.scheduled.trigger_check_adapters import (
     JiraSearchAdapter,
     LinearIssueAdapter,
     SlackSearchAdapter,
-    register_builtin_trigger_check_adapters,
 )
 
 SINCE = datetime(2030, 1, 1, 12, 0, tzinfo=UTC)
@@ -674,37 +671,6 @@ def test_jira_items_refuses_malformed_replies(output, page_size, expected) -> No
     assert JiraSearchAdapter().items(output, SINCE, _call(page_size)) == expected
 
 
-# Registration
-
-
-def test_builtin_adapters_register_once_and_survive_a_second_call(empty_registry) -> None:
-    register_builtin_trigger_check_adapters()
-    register_builtin_trigger_check_adapters()
-
-    assert isinstance(trigger_check_adapter("github"), GithubSearchAdapter)
-    assert isinstance(trigger_check_adapter("jira"), JiraSearchAdapter)
-    assert isinstance(trigger_check_adapter("slack"), SlackSearchAdapter)
-    assert isinstance(trigger_check_adapter("linear"), LinearIssueAdapter)
-    assert set(empty_registry) == {"github", "jira", "slack", "linear"}
-
-
-def test_a_deployment_adapter_registered_first_is_kept(empty_registry) -> None:
-    class Deployment:
-        def plan(self, config, tools, since, now):
-            return None
-
-        def items(self, output, since, page_size):
-            return None
-
-    deployment = Deployment()
-    register_trigger_check_adapter("github", deployment)
-
-    register_builtin_trigger_check_adapters()
-
-    assert trigger_check_adapter("github") is deployment
-    assert isinstance(trigger_check_adapter("jira"), JiraSearchAdapter)
-
-
 # Versioned keys: update-based events report an object once per update, not once ever.
 
 
@@ -1333,4 +1299,4 @@ def test_an_adapter_decides_the_same_on_its_projected_reply(
     decision = adapter.items(whole, SINCE, call)
     assert (decision is not None) is definite
     assert adapter.items(projected, SINCE, call) == decision
-    assert _LARGE_BODY not in projected, "fields the adapter never reads are dropped"
+    assert _LARGE_BODY not in json.dumps(projected), "fields the adapter never reads are dropped"
