@@ -185,11 +185,16 @@ def probe(
     for endpoint, answer in zip(endpoints, answers, strict=True):
         if answer.status != "unchanged" or endpoint not in kept_etags:
             unchanged = False
-        # A failed probe keeps its old ETag: it describes a state no newer than the read.
-        etag = answer.etag if answer.status != "failed" else kept_etags.get(endpoint)
+        # A 304 matched the ETag sent, which GitHub needn't echo; a failed probe keeps its old
+        # one, which describes a state no newer than the read.
+        etag = answer.etag if answer.status == "changed" else kept_etags.get(endpoint)
         if etag:
             etags[endpoint] = etag
-        if answer.status == "changed" and "/check-runs?" in endpoint and endpoint.endswith("=1"):
+        if (
+            answer.status == "changed"
+            and "/check-runs?" in endpoint
+            and endpoint.endswith("&page=1")
+        ):
             pages = _pages(answer.total_count)
     fresh = kept is not None and _clock() - kept.read_at < REUSE_SECONDS
     data = copy.deepcopy(kept.data) if unchanged and fresh and kept is not None else None

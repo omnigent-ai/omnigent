@@ -39,6 +39,7 @@ class FakeGitHub:
     failures: dict[str, tuple[int | None, str, str]] = field(default_factory=dict)
     calls: list[tuple[list[str], dict[str, str] | None]] = field(default_factory=list)
     pr_reads: int = 0
+    echo_etags: bool = True
 
     def change(self, endpoint: str) -> None:
         self.etags[endpoint] = f'W/"{endpoint}-{len(self.calls)}"'
@@ -64,7 +65,8 @@ class FakeGitHub:
         etag = self.etag(endpoint)
         sent = [argv[i + 1] for i, word in enumerate(argv) if word == "-H"]
         if f"If-None-Match: {etag}" in sent:
-            return 1, f"HTTP/1.1 304 Not Modified\r\nEtag: {etag}\r\n\r\n", "gh: HTTP 304"
+            echoed = f"Etag: {etag}\r\n" if self.echo_etags else ""
+            return 1, f"HTTP/1.1 304 Not Modified\r\n{echoed}\r\n", "gh: HTTP 304"
         total = f"{self.check_runs}\n" if "/check-runs?" in endpoint else ""
         return 0, f"HTTP/2.0 200 OK\r\nEtag: {etag}\r\nX-Ratelimit-Used: 1\r\n\r\n{total}", ""
 
@@ -291,3 +293,10 @@ def test_probe_answers(
 ) -> None:
     probed = github_resource._probe_answer(answer)
     assert (probed.status, probed.etag if probed.status != "failed" else None) == expected
+
+
+def test_a_304_that_doesnt_echo_its_etag_still_stands_in(github: FakeGitHub) -> None:
+    github.echo_etags = False
+    _warm(github)
+
+    assert [_read()["read"] for _ in range(3)] == [2, 2, 2]
