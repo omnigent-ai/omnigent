@@ -58,7 +58,6 @@ function setup({
   paneOf = null as PaneStripSource["paneOf"] | null,
   bodyPaneKey = null as string | null,
   bodyRef = undefined as RefCallback<HTMLElement> | undefined,
-  cards = false,
 } = {}) {
   const commands = new Map<string, PaneStripCommands>();
   const focus = new Map<string, () => void>();
@@ -103,7 +102,6 @@ function setup({
         bodySlot={
           bodyPaneKey === null ? undefined : { paneKey: bodyPaneKey, ref: bodyRef ?? (() => {}) }
         }
-        cards={cards}
       />
     </TooltipProvider>
   );
@@ -966,21 +964,9 @@ describe("SplitPanesLayout: every pane's strip row", () => {
     expect(card.style.getPropertyValue("--border")).not.toBe("");
   });
 
-  it("draws the floating card showing the chat in the app's colors, and the shell beside it in the terminal's", () => {
-    setup({ bodyPaneKey: "a", cards: true });
-    const chatCard = row("a").parentElement!;
-    expect(chatCard).toHaveAttribute("data-chat-pane-surface");
-    expect(chatCard.style.getPropertyValue("--background")).toBe("");
-    expect(chatCard.style.getPropertyValue("--foreground")).toBe("");
-    const shellCard = row("b").parentElement!;
-    expect(shellCard).not.toHaveAttribute("data-chat-pane-surface");
-    expect(shellCard.style.getPropertyValue("--background")).not.toBe("");
-  });
-
-  it("keeps the terminal's colors on the chat's pane without floating cards", () => {
+  it("keeps the terminal's colors on the chat's pane", () => {
     setup({ bodyPaneKey: "a" });
     const chatCard = row("a").parentElement!;
-    expect(chatCard).not.toHaveAttribute("data-chat-pane-surface");
     expect(chatCard.style.getPropertyValue("--background")).not.toBe("");
   });
 });

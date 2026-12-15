@@ -856,6 +856,7 @@ class GitRepository:
         stdin: bytes | None = None,
         stdout_bytes: int = SMALL_OUTPUT_BYTES,
         background: bool = False,
+        configuration: Sequence[str] = (),
     ) -> bytes:
         """Run a command, failing unless Git exits successfully."""
         output = await self.run_unchecked(
@@ -864,6 +865,7 @@ class GitRepository:
             stdin=stdin,
             stdout_bytes=stdout_bytes,
             background=background,
+            configuration=configuration,
         )
         if not output.success:
             raise failure(output, arguments[0])

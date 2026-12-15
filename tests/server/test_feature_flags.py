@@ -79,7 +79,6 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
         "sidebar_saved_views": False,
         "chrome_browser": False,
         "chrome_browser_agent_tools": False,
-        "floating_panes": False,
         "shared_session_updates_socket": False,
         "reduced_ui_polling": True,
         "pull_requests_v2": False,
@@ -216,6 +215,8 @@ def test_default_off_features_can_also_be_explicitly_disabled(feature: str) -> N
     [
         "custom_agents_settings_ui",
         "-custom_agents_settings_ui",
+        "floating_panes",
+        "-floating_panes",
         "gadgets",
         "-gadgets",
     ],
@@ -363,27 +364,6 @@ def test_sidebar_saved_views_is_an_opt_in_frontend_feature() -> None:
 
 
 @pytest.mark.parametrize(
-    ("override", "enabled", "intent"),
-    [
-        ("", False, FeatureIntent.AUTOMATIC),
-        ("workspace_sidebar_v2", False, FeatureIntent.AUTOMATIC),
-        ("floating_panes", True, FeatureIntent.ON),
-        ("workspace_sidebar_v2,floating_panes", True, FeatureIntent.ON),
-        ("floating_panes,-floating_panes", False, FeatureIntent.OFF),
-    ],
-)
-def test_floating_panes_is_off_unless_named_even_with_workspace_sidebar_v2(
-    override: str, enabled: bool, intent: FeatureIntent
-) -> None:
-    """Sidebar v2 keeps sharp corners; a deployment that wants floating panes names them."""
-    flags = resolve_feature_flags({FEATURES_ENV_VAR: override})
-
-    assert flags.enabled(Feature.FLOATING_PANES) is enabled
-    assert flags.frontend_dict()["floating_panes"] is enabled
-    assert flags.intent(Feature.FLOATING_PANES) is intent
-
-
-@pytest.mark.parametrize(
     ("override", "enabled"),
     [
         ("", False),
@@ -466,17 +446,17 @@ def test_a_followed_feature_needs_a_definition_and_no_cycle() -> None:
         )
 
     with pytest.raises(ValueError, match="has no definition"):
-        resolve_effective_features((definition(Feature.FLOATING_PANES, Feature.CANVAS),), {})
+        resolve_effective_features((definition(Feature.SIDEBAR_SAVED_VIEWS, Feature.CANVAS),), {})
     cycle = (
-        definition(Feature.FLOATING_PANES, Feature.WORKSPACE_SIDEBAR_V2),
-        definition(Feature.WORKSPACE_SIDEBAR_V2, Feature.FLOATING_PANES),
+        definition(Feature.SIDEBAR_SAVED_VIEWS, Feature.WORKSPACE_SIDEBAR_V2),
+        definition(Feature.WORKSPACE_SIDEBAR_V2, Feature.SIDEBAR_SAVED_VIEWS),
     )
     with pytest.raises(ValueError, match="follows itself"):
         resolve_effective_features(cycle, {})
     # An explicit intent doesn't read what the feature follows, so it settles either case.
-    on = {Feature.FLOATING_PANES: FeatureIntent.ON}
-    missing = (definition(Feature.FLOATING_PANES, Feature.CANVAS),)
-    assert resolve_effective_features(missing, on) == {Feature.FLOATING_PANES}
+    on = {Feature.SIDEBAR_SAVED_VIEWS: FeatureIntent.ON}
+    missing = (definition(Feature.SIDEBAR_SAVED_VIEWS, Feature.CANVAS),)
+    assert resolve_effective_features(missing, on) == {Feature.SIDEBAR_SAVED_VIEWS}
     off = {Feature.WORKSPACE_SIDEBAR_V2: FeatureIntent.OFF}
     assert resolve_effective_features(cycle, off) == frozenset()
 
