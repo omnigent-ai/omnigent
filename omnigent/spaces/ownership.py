@@ -91,6 +91,10 @@ class SpaceOwnership(ABC):
     arrived before it. :meth:`owns`, :meth:`routing_key`, :meth:`cache_epoch` and
     :meth:`writers_fenced` are called on the event loop and must not block (no I/O); they must
     also be safe to call from any thread.
+
+    Lifetime: the app subscribes its listeners once, when it is built, and keeps them, so a
+    provider serves one app for as long as that app runs. A provider kept for a later app would
+    keep the earlier app's router and cache alive through those listeners.
     """
 
     def _listeners(self, name: str) -> list[Callable[[str], None]]:
