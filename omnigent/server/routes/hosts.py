@@ -103,7 +103,7 @@ from omnigent.server.routes._workspace_validation import (
 )
 from omnigent.server.schemas import SessionGitOptions
 from omnigent.stores import AgentStore, ConversationStore
-from omnigent.stores.host_store import HOST_LIVENESS_TTL_S, Host, HostStore, host_is_live
+from omnigent.stores.host_store import Host, HostStore, host_is_live
 from omnigent.stores.permission_store import PermissionStore
 
 _logger = logging.getLogger(__name__)
@@ -1038,20 +1038,13 @@ def create_hosts_router(
         return conn.hello.configured_harnesses, conn.hello.harness_accounts
 
     @router.get("/hosts", responses={200: {"model": HostListDiskStatusResponse}})
-    async def list_hosts(
-        request: Request,
-        status: Literal["online"] | None = Query(default=None),
-    ) -> dict[str, list[dict[str, Any]]]:
-        """List the hosts owned by the authenticated user.
+    async def list_hosts(request: Request) -> dict[str, list[dict[str, Any]]]:
+        """List all hosts owned by the authenticated user.
 
-        Returns both online and offline hosts by default, with live runner
+        Returns both online and offline hosts, with live runner
         information for online hosts.
 
         :param request: The incoming request (for auth).
-        :param status: ``"online"`` to return only live hosts (online and
-            seen within the liveness window), filtered in the database so a
-            user with many stored offline hosts gets a small response.
-            Omitted returns every host.
         :returns: ``{"hosts": [...]}`` with host details — ``host_id``,
             ``name``, ``owner``, ``status``, ``sandbox_provider``,
             ``configured_harnesses``, and ``gateway_inference`` (``None`` when
@@ -1061,19 +1054,14 @@ def create_hosts_router(
         # only when auth is disabled entirely — there the single-user
         # server's hosts are owned by the reserved "local" user.
         user_id = require_user(request, auth_provider)
-        # The filter's cutoff is taken before the read; the filtered path
-        # classifies against that same clock so every row it returns reads
-        # "online".
-        filter_now = now_epoch() if status == "online" else None
-        hosts = await asyncio.to_thread(
-            host_store.list_hosts,
-            "local" if user_id is None else user_id,
-            online_since=None if filter_now is None else filter_now - HOST_LIVENESS_TTL_S,
-        )
+        if user_id is None:
+            hosts = await asyncio.to_thread(host_store.list_hosts, "local")
+        else:
+            hosts = await asyncio.to_thread(host_store.list_hosts, user_id)
+
         # One clock for the whole batch so every host is classified
         # against a consistent "now" (host_is_live's documented idiom).
-        # The default path samples it after the read, as it always has.
-        now = now_epoch() if filter_now is None else filter_now
+        now = now_epoch()
         harness_setup_enabled = harness_install_enabled(harness_install_gate)
         result: list[dict[str, Any]] = []
         for host in hosts:

@@ -958,9 +958,9 @@ class HostStore:
             if row.status == online_code and row.updated_at >= ref - HOST_LIVENESS_TTL_S
         }
 
-    def list_hosts(self, user_id: str, *, online_since: int | None = None) -> list[Host]:
+    def list_hosts(self, user_id: str) -> list[Host]:
         """
-        List the hosts owned by a specific user.
+        List all hosts owned by a specific user.
 
         Returns both online and offline hosts, ordered by
         ``updated_at`` descending (most recently active first).
@@ -971,10 +971,6 @@ class HostStore:
 
         :param user_id: User ID to filter by, e.g.
             ``"corey.zumar@databricks.com"``.
-        :param online_since: When set, return only rows whose stored
-            status is ``"online"`` and whose ``updated_at`` is at or after
-            this Unix epoch second, e.g. ``now - HOST_LIVENESS_TTL_S``.
-            ``None`` (default) returns every non-deleted row.
         :returns: List of :class:`Host` entities.
         """
         stmt = (
@@ -989,11 +985,6 @@ class HostStore:
             )
             .order_by(SqlHost.updated_at.desc())
         )
-        if online_since is not None:
-            stmt = stmt.where(
-                SqlHost.status == encode_host_status("online"),
-                SqlHost.updated_at >= online_since,
-            )
         with self._session("list_hosts") as session:
             # Core execution on the session's connection: no ORM result processing.
             rows = session.connection().execute(stmt).all()

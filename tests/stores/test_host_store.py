@@ -1378,41 +1378,34 @@ def test_list_hosts_empty_for_unknown_owner(
     assert result == []
 
 
-def test_list_hosts_online_since_returns_only_live_rows(
+def test_list_hosts_returns_every_live_row_as_get_host_does(
     host_store: HostStore, db_uri: str
 ) -> None:
-    """``online_since`` keeps online, fresh rows and drops every other stored row.
+    """``list_hosts`` returns each non-deleted row of the owner, newest first.
 
-    A stale ``online`` row is what a crashed host leaves behind (it never ran
-    ``set_offline``), so the cutoff must apply to ``updated_at`` as well as the
-    status. The default call still returns every non-deleted row, newest first,
-    with each host's own harness map.
+    Every entity equals what :meth:`HostStore.get_host` builds for the same
+    row, and hosts reporting the same readiness map each get their own copy.
     """
     owner = "alice@example.com"
     harnesses = {"claude-sdk": True, "codex": False}
-    ids = {name: uuid.uuid4().hex for name in ("fresh", "fresher", "offline", "stale", "deleted")}
+    ids = {name: uuid.uuid4().hex for name in ("newest", "offline", "oldest", "deleted")}
     for name, host_id in ids.items():
         host_store.upsert_on_connect(host_id, name, owner, configured_harnesses=harnesses)
     host_store.upsert_on_connect(uuid.uuid4().hex, "bob-laptop", "bob@example.com")
     now = now_epoch()
-    cutoff = now - HOST_LIVENESS_TTL_S
-    _set_updated_at(db_uri, ids["fresh"], cutoff)
-    _set_updated_at(db_uri, ids["fresher"], now)
+    _set_updated_at(db_uri, ids["newest"], now)
     host_store.set_offline(ids["offline"])
     _set_updated_at(db_uri, ids["offline"], now - 1)
-    _set_updated_at(db_uri, ids["stale"], cutoff - 1)
+    _set_updated_at(db_uri, ids["oldest"], now - 2)
     with Session(get_or_create_engine(db_uri)) as session:
         session.execute(
             update(SqlHost).where(SqlHost.host_id == ids["deleted"]).values(deleted_at=now)
         )
         session.commit()
 
-    live = host_store.list_hosts(owner, online_since=cutoff)
-
-    assert [h.name for h in live] == ["fresher", "fresh"]
-    assert all(host_is_live(h, now=now) for h in live)
     every = host_store.list_hosts(owner)
-    assert [h.name for h in every] == ["fresher", "offline", "fresh", "stale"]
+
+    assert [h.name for h in every] == ["newest", "offline", "oldest"]
     assert every == [host_store.get_host(h.host_id) for h in every]
     assert every[0].configured_harnesses == harnesses
     assert every[0].configured_harnesses is not every[1].configured_harnesses
