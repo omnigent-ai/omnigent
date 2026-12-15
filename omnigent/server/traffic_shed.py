@@ -29,7 +29,8 @@ Nothing is shed unless configured. In the server config::
     traffic_shed:
       classes: [background]         # shed from startup
       override_file: /path/to/shed  # optional: one class per line, re-read on change
-      retry_after_s: 30
+      retry_after_s: 30             # optional: the hint for every class; by default
+                                    # 10 for the interactive classes, 30 for the rest
 
 An operator can shed at runtime by writing class names to the override file
 (checked at most once a second) and stop by emptying it. Embedders may instead
@@ -73,6 +74,10 @@ TRAFFIC_CLASSES: tuple[str, ...] = (
 
 WS_CLOSE_TRY_AGAIN_LATER = 1013
 DEFAULT_RETRY_AFTER_S = 30
+#: Default hint for people's interactive traffic. A user action waits out about a
+#: minute, so this leaves it several tries, the last soon after a shed lifts.
+DEFAULT_INTERACTIVE_RETRY_AFTER_S = 10
+_INTERACTIVE_CLASSES = frozenset({"interactive_write", "interactive_read"})
 _MAX_RETRY_AFTER_S = 3600
 # Seconds between checks of an override file, and between shed log lines per class.
 _OVERRIDE_CHECK_INTERVAL_S = 1.0
@@ -163,18 +168,28 @@ class TrafficShedPolicy:
 
     :param classes: Class names from :data:`TRAFFIC_CLASSES` to shed, e.g.
         ``frozenset({"background", "automated"})``.
-    :param retry_after_s: ``Retry-After`` seconds sent with a shed response.
+    :param retry_after_s: ``Retry-After`` seconds sent with every shed response.
+        ``None`` sends :data:`DEFAULT_INTERACTIVE_RETRY_AFTER_S` for the interactive
+        classes and :data:`DEFAULT_RETRY_AFTER_S` for the rest.
     """
 
     classes: frozenset[str] = frozenset()
-    retry_after_s: int = DEFAULT_RETRY_AFTER_S
+    retry_after_s: int | None = None
 
     def __post_init__(self) -> None:
         unknown = sorted(self.classes - set(TRAFFIC_CLASSES))
         if unknown:
             raise ValueError(f"unknown traffic class(es) {unknown}; expected {TRAFFIC_CLASSES}")
-        if not 1 <= self.retry_after_s <= _MAX_RETRY_AFTER_S:
+        if self.retry_after_s is not None and not 1 <= self.retry_after_s <= _MAX_RETRY_AFTER_S:
             raise ValueError(f"retry_after_s must be between 1 and {_MAX_RETRY_AFTER_S}")
+
+    def retry_after_for(self, traffic: str) -> int:
+        """``Retry-After`` seconds for a shed request of class ``traffic``."""
+        if self.retry_after_s is not None:
+            return self.retry_after_s
+        if traffic in _INTERACTIVE_CLASSES:
+            return DEFAULT_INTERACTIVE_RETRY_AFTER_S
+        return DEFAULT_RETRY_AFTER_S
 
 
 NO_SHEDDING = TrafficShedPolicy()
@@ -296,9 +311,11 @@ def traffic_shed_from_config(config: Mapping[str, Any]) -> TrafficShedSource | N
     raw_classes = section.get("classes", [])
     if not isinstance(raw_classes, list) or not all(isinstance(c, str) for c in raw_classes):
         raise ValueError(f"{TRAFFIC_SHED_CONFIG_KEY}.classes must be a list of class names")
-    retry_after = section.get("retry_after_s", DEFAULT_RETRY_AFTER_S)
-    if isinstance(retry_after, bool) or not isinstance(retry_after, int):
-        raise ValueError(f"{TRAFFIC_SHED_CONFIG_KEY}.retry_after_s must be a whole number")
+    retry_after: int | None = None
+    if "retry_after_s" in section:
+        retry_after = section["retry_after_s"]
+        if isinstance(retry_after, bool) or not isinstance(retry_after, int):
+            raise ValueError(f"{TRAFFIC_SHED_CONFIG_KEY}.retry_after_s must be a whole number")
     policy = TrafficShedPolicy(
         classes=frozenset(c.strip().lower() for c in raw_classes), retry_after_s=retry_after
     )
@@ -364,7 +381,7 @@ class TrafficShedMiddleware:
             await self._app(scope, receive, send)
             return
         self._note_shed(traffic)
-        retry_after = policy.retry_after_s
+        retry_after = policy.retry_after_for(traffic)
         if scope["type"] == "websocket":
             await receive()  # websocket.connect
             await send({"type": "websocket.accept"})

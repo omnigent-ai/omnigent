@@ -19,6 +19,7 @@ from starlette.websockets import WebSocket, WebSocketDisconnect
 import omnigent.server.traffic_shed as traffic_shed
 from omnigent.server.traffic_shed import (
     NO_SHEDDING,
+    TRAFFIC_CLASSES,
     TrafficShedMiddleware,
     TrafficShedPolicy,
     traffic_class,
@@ -147,6 +148,29 @@ def test_config_static_classes() -> None:
 
 
 @pytest.mark.parametrize(
+    ("block", "hints"),
+    [
+        pytest.param(
+            {},
+            {
+                "control": 30,
+                "interactive_write": 10,
+                "interactive_read": 10,
+                "automated": 30,
+                "background": 30,
+            },
+            id="default",
+        ),
+        pytest.param({"retry_after_s": 45}, dict.fromkeys(TRAFFIC_CLASSES, 45), id="explicit"),
+    ],
+)
+def test_config_hint_per_class(block: dict[str, object], hints: dict[str, int]) -> None:
+    policy = traffic_shed_from_config({"traffic_shed": block})
+    assert isinstance(policy, TrafficShedPolicy)
+    assert {traffic: policy.retry_after_for(traffic) for traffic in TRAFFIC_CLASSES} == hints
+
+
+@pytest.mark.parametrize(
     "block",
     [
         None,
@@ -155,6 +179,7 @@ def test_config_static_classes() -> None:
         {"classes": False},
         {"classes": "background"},
         {"classes": ["everything"]},
+        {"retry_after_s": None},
         {"retry_after_s": 0},
         {"retry_after_s": 2.5},
         {"retry_after_s": True},
@@ -378,6 +403,15 @@ def test_shed_http_request_gets_429_with_retry_after() -> None:
     assert error["code"] == "load_shed"
     assert error["limit"] == {"name": "automated", "scope": "class", "retry_after_s": 12}
     assert client.get("/v1/sessions/s1", headers={"User-Agent": BROWSER}).text == "served"
+
+
+def test_default_hint_is_shorter_for_people_than_for_scripts() -> None:
+    client = _client(TrafficShedPolicy(classes=frozenset({"interactive_write", "automated"})))
+    write = client.patch("/v1/sessions/s1", headers={"User-Agent": BROWSER})
+    assert (write.status_code, write.headers["retry-after"]) == (429, "10")
+    assert write.json()["error"]["limit"]["retry_after_s"] == 10
+    script = client.get("/v1/sessions/s1", headers={"User-Agent": SDK})
+    assert (script.status_code, script.headers["retry-after"]) == (429, "30")
 
 
 def test_shed_websocket_is_closed_with_try_again_later() -> None:
