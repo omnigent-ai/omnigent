@@ -632,6 +632,8 @@ export const factoryKeys = {
   lineStats: (projectId: string) => ["factory", projectId, "line-stats"] as const,
   kpis: (projectId: string) => ["factory", projectId, "kpis"] as const,
   mandateProposals: (projectId: string) => ["factory", projectId, "mandate-proposals"] as const,
+  mandateProposalState: (projectId: string, proposalId: string) =>
+    ["factory", projectId, "mandate-proposal-state", proposalId] as const,
   kpisRefusal: (projectId: string) => ["factory", projectId, "kpis-refusal"] as const,
   board: (projectId: string) => ["factory", projectId, "board"] as const,
   ownerFilterCandidates: (projectId: string, viewer: string) =>
@@ -1539,12 +1541,29 @@ function mandateProposalPath(projectId: string, proposalId: string, action: stri
   );
 }
 
-/** Make a proposal the mandate (Manager or owner, in person). */
+/** Make a proposal the mandate, or *edited* text in its place (Manager or owner, in person). */
 export function acceptMandateProposal(
   projectId: string,
   proposalId: string,
+  edited?: string,
 ): Promise<{ accepted: boolean }> {
-  return request(mandateProposalPath(projectId, proposalId, "accept"), { method: "POST" });
+  const path = mandateProposalPath(projectId, proposalId, "accept");
+  return edited === undefined
+    ? request(path, { method: "POST" })
+    : send(path, "POST", { text: edited });
+}
+
+/** Where a proposal stands; `unknown` once a resolved one's record has expired. */
+export type MandateProposalState = "pending" | "accepted" | "edited" | "dismissed" | "unknown";
+
+/** One proposal's state, for a card whose proposal has left the pending list. */
+export function getMandateProposalState(
+  projectId: string,
+  proposalId: string,
+): Promise<{ id: string; state: MandateProposalState }> {
+  return request(
+    projectPath(projectId, `/factory/mandate-proposals/${encodeURIComponent(proposalId)}`),
+  );
 }
 
 /** Drop a proposal, leaving the mandate as it is (Manager or owner, in person). */

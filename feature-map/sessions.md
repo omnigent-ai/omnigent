@@ -907,6 +907,8 @@ the header menu), and each place is a separate entry point.
   While proposals wait, the owner and Managers see their count on the menu's
   **Edit mandate** and on Rules → Mandate's **Edit mandate**, and a dot on ⋯; the
   count re-reads every minute and clears as each one is accepted or dismissed.
+  The Lead's own proposal also shows in its chat as a **Mandate proposal** card
+  (see `tool-calls.md`), and resolving it in either place updates both.
   Lane headers show each stage's color, icon and, on hover, its instructions. Editors
   drag a card to another lane to move it (the ticket's Stage picker stays the
   keyboard way). **Collapse** shrinks a lane to a strip, remembered per project;

@@ -38,6 +38,11 @@ import { ReasoningView } from "./ReasoningView";
 import { OutboundSessionMessageCard } from "./SessionMessageCard";
 import { SlashCommandCard } from "./SlashCommandCard";
 import { SmartRoutingCard } from "./SmartRoutingCard";
+import {
+  MandateProposalCard,
+  isMandateProposeTool,
+  mandateProposalId,
+} from "./MandateProposalCard";
 import { readTaskActivity, showsTaskActivity } from "@/lib/taskActivity";
 import { ActivityNotice } from "./TaskActivityMessage";
 import { TerminalCommandCard } from "./TerminalCommandCard";
@@ -901,7 +906,9 @@ function isPersistentToolCard(item: RenderItem): boolean {
     item.kind === "tool" &&
     (ADVISE_MODELS_NAMES.has(item.execution.name) ||
       SESSION_SEND_NAMES.has(item.execution.name) ||
-      outboundSessionMessage(item) !== null)
+      outboundSessionMessage(item) !== null ||
+      // A proposal waits on a person, so it never folds away with finished work.
+      (isMandateProposeTool(item.execution.name) && mandateProposalId(item.output) !== null))
   );
 }
 
@@ -996,6 +1003,21 @@ function renderItem(
       if (ADVISE_MODELS_NAMES.has(item.execution.name)) {
         return (
           <SmartRoutingCard
+            key={key}
+            arguments={item.execution.arguments}
+            output={item.output}
+            state={item.state}
+          />
+        );
+      }
+      // A proposed mandate is reviewed in place. A failed call keeps the generic row, which
+      // shows its error.
+      if (
+        isMandateProposeTool(item.execution.name) &&
+        (item.state === "input-available" || mandateProposalId(item.output) !== null)
+      ) {
+        return (
+          <MandateProposalCard
             key={key}
             arguments={item.execution.arguments}
             output={item.output}
