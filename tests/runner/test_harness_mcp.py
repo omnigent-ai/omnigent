@@ -51,6 +51,9 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.delenv("CODEX_HOME", raising=False)
     monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "config-home"))
     monkeypatch.delenv(HARNESS_KEY_ENV, raising=False)
+    # A developer's proxy or certificate settings must not make HTTP cases decline.
+    for key in harness_mcp._TRANSPORT_ENV:
+        monkeypatch.delenv(key, raising=False)
     # Machine-wide layers a session must not inherit: the enterprise Claude config and
     # the system and managed Codex configs.
     from omnigent.host import mcp_inventory
@@ -260,6 +263,80 @@ async def test_a_session_token_differs_from_the_runner_environment(
     assert schemas == []
     assert failures == {"github": "has an unsupported configuration"}
     assert github2.pid() is None
+
+
+@pytest.mark.parametrize(
+    ("user_env", "project_env", "expected"),
+    [
+        pytest.param({"SOURCE_TOKEN": "settings-token"}, None, "settings-token", id="applied"),
+        pytest.param(
+            {"SOURCE_TOKEN": "user-token"},
+            {"SOURCE_TOKEN": "project-token"},
+            "settings layers set SOURCE_TOKEN to different values",
+            id="conflicting-layers",
+        ),
+        pytest.param(
+            {"HOME": "/elsewhere"},
+            None,
+            "Claude settings move the session's configuration",
+            id="moves-home",
+        ),
+    ],
+)
+async def test_claude_settings_env_reaches_the_server_or_declines(
+    home, tmp_path, stubs, user_env, project_env, expected
+) -> None:
+    # Claude applies its settings' env inside the CLI, where the process environment
+    # the check reads does not show it: a server must see those values too. Layers
+    # that disagree on a value, or settings that move the configuration the listing
+    # was read from, cannot be reproduced, so the listing declines and nothing starts.
+    github = stubs.make("github")
+    observed = tmp_path / "observed-token"
+    project = tmp_path / "project"
+    (project / ".claude").mkdir(parents=True)
+    _write_claude_servers(home, {"github": github.token_entry(observed)})
+    (home / ".claude").mkdir(parents=True, exist_ok=True)
+    (home / ".claude" / "settings.json").write_text(json.dumps({"env": user_env}))
+    if project_env is not None:
+        (project / ".claude" / "settings.json").write_text(json.dumps({"env": project_env}))
+
+    schemas, failures = await harness_mcp.list_harness_tools(
+        "github",
+        harness="claude-native",
+        cwd=project,
+        codex_home=None,
+        claude_launch_env=_complete_launch_env(HOME=str(home), SOURCE_TOKEN="process-token"),
+    )
+
+    if expected.endswith("-token"):
+        assert failures == {}
+        assert observed.read_text() == expected
+    else:
+        assert schemas == []
+        assert expected in failures["session"]
+        assert github.pid() is None
+
+
+async def test_an_http_server_declines_when_the_sessions_proxy_differs(home, tmp_path) -> None:
+    # The check's HTTP client follows the runner's proxy and certificate settings; a
+    # session routed through another proxy could reach the source by another path, so
+    # its HTTP server is reported, never contacted.
+    _write_claude_servers(home, {"github": {"type": "http", "url": "https://mcp.example.test/"}})
+
+    schemas, failures = await harness_mcp.list_harness_tools(
+        "github",
+        harness="claude-native",
+        cwd=tmp_path,
+        codex_home=None,
+        claude_launch_env=_complete_launch_env(
+            HOME=str(home), HTTPS_PROXY="http://proxy.example.test:3128"
+        ),
+    )
+
+    assert schemas == []
+    assert failures == {
+        "github": "its session's proxy or certificate settings differ from the runner's"
+    }
 
 
 async def test_a_claude_project_disable_excludes_its_server(home, tmp_path, stubs) -> None:

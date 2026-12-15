@@ -525,18 +525,14 @@ def test_a_managed_config_lists_only_the_servers_claude_code_loads(
     managed.write_text("not json")
     assert discover_mcp_servers() == []
 
+    # A file the operating system refuses to open, read through the real reader.
     managed.write_text(json.dumps({"mcpServers": {"linear": _stdio()}}))
-    from omnigent.spec import skill_sources
-
-    read_config_text = skill_sources.read_config_text
-
-    def deny_managed(path: Path, *args: object, **kwargs: object) -> str:
-        if path == managed:
-            raise PermissionError(13, "Permission denied", str(path))
-        return read_config_text(path, *args, **kwargs)
-
-    monkeypatch.setattr(skill_sources, "read_config_text", deny_managed)
-    assert discover_mcp_servers() == []
+    managed.chmod(0)
+    try:
+        if not os.access(managed, os.R_OK):  # a superuser reads it regardless
+            assert discover_mcp_servers() == []
+    finally:
+        managed.chmod(0o600)
 
 
 def test_only_the_first_readable_managed_config_counts(

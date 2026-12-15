@@ -70,6 +70,10 @@ TRIGGER_CHECK_REQUEST_FIELD = "trigger_check"
 TRIGGER_CHECK_PROJECTED_HEADER = "x-omnigent-trigger-check"
 # Bounds on one request's tool names and reply-field selection.
 TRIGGER_CHECK_MAX_REQUEST_TOOLS = 16
+# Bounds on the runner's own work for one projection: the tool output text it decodes
+# and the values it walks. Past either, the reply is no answer, never a partial one.
+TRIGGER_CHECK_MAX_TOOL_OUTPUT_CHARS = 4 * 1024 * 1024
+TRIGGER_CHECK_MAX_PROJECTED_VALUES = 20_000
 TRIGGER_CHECK_MAX_REPLY_FIELDS = 64
 TRIGGER_CHECK_MAX_REPLY_DEPTH = 4
 # A reply with more records than this, or with keys beyond this many bytes, is refused
@@ -304,6 +308,10 @@ def reply_fields_valid(fields: object) -> bool:
     return valid(fields, 1)
 
 
+class ReplyTooLarge(ValueError):
+    """A projection that would walk more values than ``TRIGGER_CHECK_MAX_PROJECTED_VALUES``."""
+
+
 def project_reply(value: Any, fields: Mapping[str, Any]) -> Any:
     """``value`` with only the selected fields of each object, applied through lists.
 
@@ -311,16 +319,26 @@ def project_reply(value: Any, fields: Mapping[str, Any]) -> Any:
     to it; a list applies the selection to each element, and any other value is kept,
     so an adapter reads the same shape, types and completeness fields as in the full
     reply. Pure Python, so a worker thread running it yields the interpreter.
+
+    :raises ReplyTooLarge: When the walk passes ``TRIGGER_CHECK_MAX_PROJECTED_VALUES``.
     """
-    if isinstance(value, list):
-        return [project_reply(element, fields) for element in value]
-    if isinstance(value, Mapping):
-        return {
-            name: value[name] if nested is True else project_reply(value[name], nested)
-            for name, nested in fields.items()
-            if name in value
-        }
-    return value
+    remaining = [TRIGGER_CHECK_MAX_PROJECTED_VALUES]
+
+    def walk(node: Any, selection: Mapping[str, Any]) -> Any:
+        remaining[0] -= 1
+        if remaining[0] < 0:
+            raise ReplyTooLarge
+        if isinstance(node, list):
+            return [walk(element, selection) for element in node]
+        if isinstance(node, Mapping):
+            return {
+                name: node[name] if nested is True else walk(node[name], nested)
+                for name, nested in selection.items()
+                if name in node
+            }
+        return node
+
+    return walk(value, fields)
 
 
 def project_tool_output(output: Any, fields: Mapping[str, Any]) -> Any:
@@ -332,14 +350,38 @@ def project_tool_output(output: Any, fields: Mapping[str, Any]) -> Any:
     ``TRIGGER_CHECK_RESPONSE_MAX_BYTES`` either way.
     """
     if isinstance(output, str):
+        if len(output) > TRIGGER_CHECK_MAX_TOOL_OUTPUT_CHARS:
+            return None
         try:
             output = json.loads(output)
         except ValueError:
             return output
     try:
         return project_reply(output, fields)
-    except RecursionError:
+    except (ReplyTooLarge, RecursionError):
         return None
+
+
+def render_check_output(output: Any, fields: Mapping[str, Any] | None) -> bytes:
+    """The runner's whole reply to a check's call: its projected output, encoded.
+
+    Encoded here, off the runner's loop; a reply the server would not read (over
+    ``TRIGGER_CHECK_RESPONSE_MAX_BYTES``, or not JSON-encodable) carries no output, so
+    the check is inconclusive instead of reading a truncated answer.
+    """
+    projected = None if fields is None else project_tool_output(output, fields)
+    try:
+        body = json.dumps(
+            {"result": {"output": projected}},
+            ensure_ascii=False,
+            allow_nan=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    except (TypeError, ValueError):
+        body = b""
+    if not body or len(body) > TRIGGER_CHECK_RESPONSE_MAX_BYTES:
+        return b'{"result":{"output":null}}'
+    return body
 
 
 def _names_ending_with(tools: Sequence[Mapping[str, Any]], bare_name: str) -> list[str]:

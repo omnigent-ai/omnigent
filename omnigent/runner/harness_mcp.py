@@ -54,6 +54,33 @@ MAX_SERVERS_PER_SOURCE = 8
 MAX_LISTING_BYTES = 2 * 1024 * 1024
 
 
+# Variables that choose where an HTTP connection goes and which certificates it trusts.
+# The check's client reads them from the runner, so a session with other values declines.
+_TRANSPORT_ENV = (
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+    "NODE_EXTRA_CA_CERTS",
+)
+# Variables that locate the Claude configuration a listing reads.
+_CONFIG_LOCATION_ENV = ("HOME", "CLAUDE_CONFIG_DIR")
+
+
+def _transport_env_differs(launch_env: Mapping[str, str] | None) -> bool:
+    """Whether the session's HTTP routing or trust settings differ from the runner's."""
+    if launch_env is None:
+        return False
+    return any(launch_env.get(key) != os.environ.get(key) for key in _TRANSPORT_ENV)
+
+
 def harness_tool_name(server_name: str, tool_name: str) -> str:
     """The listed name of one harness tool: ``harness_mcp__<server>__<tool>``."""
     return f"{HARNESS_MCP_TOOL_PREFIX}{server_name}__{tool_name}"
@@ -136,14 +163,23 @@ def _resolve_source(
         # without the launch environment the whole listing declines.
         return [], {"session": "launch environment of the session is unknown"}
     try:
-        allow_entries, deny_entries, gated_rules = (
+        allow_entries, deny_entries, gated_rules, settings_env = (
             _claude_mcp_admission(cwd, claude_launch_env, claude_selection)
             if SESSION_MCP_HARNESSES.get(harness or "", "") == "claude"
-            else ([], [], [])
+            else ([], [], [], {})
         )
     except ValueError as exc:
         # An unevaluable restriction cannot be guessed; the whole listing declines.
         return [], {"session": str(exc)}
+    if settings_env and effective_launch_env is not None:
+        if any(
+            settings_env.get(key, effective_launch_env.get(key)) != effective_launch_env.get(key)
+            for key in _CONFIG_LOCATION_ENV
+        ):
+            # The configuration above was read where the process environment points.
+            return [], {"session": "Claude settings move the session's configuration"}
+        # Claude applies its settings' env inside the CLI, so its servers see them.
+        effective_launch_env = {**effective_launch_env, **settings_env}
     harness_key = SESSION_MCP_HARNESSES.get(harness or "", "")
     inheritance = resolve_mcp_inheritance(harness or "")
     excluded = active_disabled_entries(harness_key, runner_mcp_disabled_servers_active_harnesses())
@@ -200,6 +236,11 @@ def _resolve_source(
         except (ValueError, TypeError):
             skipped[name] = "has an unsupported configuration"
             continue
+        if config.transport == "http" and _transport_env_differs(effective_launch_env):
+            # The check's HTTP client follows the runner's proxy and certificate
+            # settings, so a session with others could reach the source another way.
+            skipped[name] = "its session's proxy or certificate settings differ from the runner's"
+            continue
         # A session's harness launches its stdio servers in the session's own working
         # directory; an entry that declares its own directory (Codex) keeps that one.
         launch_cwd = (
@@ -227,19 +268,21 @@ def _claude_mcp_admission(
     cwd: Path | None,
     launch_env: Mapping[str, str] | None,
     selection: ClaudeLaunchSelection | None = None,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
-    """The (allow, deny) MCP entries the session's Claude launch applies, merged, and its
-    ``permissions.deny``/``permissions.ask`` rules that name MCP tools.
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str], dict[str, str]]:
+    """The (allow, deny) MCP entries the session's Claude launch applies, merged, its
+    ``permissions.deny``/``permissions.ask`` rules that name MCP tools, and the ``env``
+    its settings apply inside the CLI (which the process environment does not show).
 
     ``allowedMcpServers`` and ``deniedMcpServers`` are read from the user, project and
     managed settings files that launch reads. A file that exists but is malformed, or an
     entry whose kind is not one Claude defines, raises: which servers the session loads
     is the launch's decision, and an unevaluable restriction cannot be guessed.
 
-    :raises ValueError: When a restriction cannot be evaluated.
+    :raises ValueError: When a restriction cannot be evaluated, or settings layers set
+        one environment variable to different values (the winner is not established).
     """
     if cwd is None or launch_env is None:
-        return [], [], []
+        return [], [], [], {}
     from omnigent.mcp_disabled_servers import _claude_inherited_settings_paths
 
     # The launch's own traversal: user, project, local and managed settings, including
@@ -250,8 +293,18 @@ def _claude_mcp_admission(
     allow: list[dict[str, Any]] = []
     deny: list[dict[str, Any]] = []
     gated: list[str] = []
+    settings_env: dict[str, str] = {}
 
     def collect(layer: Mapping[str, Any], origin: object) -> None:
+        env = layer.get("env")
+        if env is not None:
+            if not isinstance(env, dict) or not all(
+                isinstance(key, str) and isinstance(value, str) for key, value in env.items()
+            ):
+                raise ValueError(f"malformed env in {origin}")
+            for key, value in env.items():
+                if settings_env.setdefault(key, value) != value:
+                    raise ValueError(f"settings layers set {key} to different values")
         permissions = layer.get("permissions")
         if permissions is not None:
             if not isinstance(permissions, dict):
@@ -295,7 +348,7 @@ def _claude_mcp_admission(
         # The launch's effective inline --settings value applies after the files.
         for layer in selection.settings_layers:
             collect(layer, "an inline --settings value")
-    return allow, deny, gated
+    return allow, deny, gated, settings_env
 
 
 def _claude_tool_server_name(name: str) -> str:

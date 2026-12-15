@@ -663,6 +663,34 @@ def test_a_check_request_round_trips_within_its_bounds() -> None:
     }
 
 
+def test_the_runner_reply_to_a_call_is_bounded_before_the_server_reads_it(monkeypatch) -> None:
+    # The runner decodes and walks only so much of a tool output, and a reply the
+    # server would refuse carries no output: the check is inconclusive, never handed a
+    # truncated answer that looks complete.
+    from omnigent.server.scheduled import trigger_check as module
+
+    fields = {"items": {"id": True}}
+    answer = json.dumps({"items": [{"id": "a", "body": "x"}]})
+    assert json.loads(module.render_check_output(answer, fields)) == {
+        "result": {"output": {"items": [{"id": "a"}]}}
+    }
+    assert json.loads(module.render_check_output("plain text", fields)) == {
+        "result": {"output": "plain text"}
+    }
+    assert json.loads(module.render_check_output(answer, None)) == {"result": {"output": None}}
+
+    monkeypatch.setattr(module, "TRIGGER_CHECK_MAX_TOOL_OUTPUT_CHARS", len(answer) - 1)
+    assert json.loads(module.render_check_output(answer, fields)) == {"result": {"output": None}}
+    monkeypatch.undo()
+
+    monkeypatch.setattr(module, "TRIGGER_CHECK_MAX_PROJECTED_VALUES", 2)
+    assert json.loads(module.render_check_output(answer, fields)) == {"result": {"output": None}}
+    monkeypatch.undo()
+
+    monkeypatch.setattr(module, "TRIGGER_CHECK_RESPONSE_MAX_BYTES", 16)
+    assert module.render_check_output(answer, fields) == b'{"result":{"output":null}}'
+
+
 def test_only_tools_of_a_server_named_for_the_source_serve_it() -> None:
     # A tool's name alone never says which source answers it: a bare name, or the same
     # name on a server named for another source, is not the source's tool.

@@ -503,25 +503,23 @@ def _listing_response(
     )
 
 
-async def _output_response(output: Any, check: TriggerCheckRequest | None) -> JSONResponse:
+async def _output_response(output: Any, check: TriggerCheckRequest | None) -> Response:
     """A tool call's output; for a check, only the reply fields its adapter reads.
 
-    The selection runs off the loop, so a large tool output never reaches the server.
+    The selection and its encoding run off the loop, so a large tool output never
+    reaches the server and the runner's loop never encodes it.
     """
     if check is None:
         return JSONResponse(content={"result": {"output": output}})
     from omnigent.server.scheduled.trigger_check import (
         TRIGGER_CHECK_PROJECTED_HEADER,
-        project_tool_output,
+        render_check_output,
     )
 
-    projected = (
-        None
-        if check.reply_fields is None
-        else await asyncio.to_thread(project_tool_output, output, check.reply_fields)
-    )
-    return JSONResponse(
-        content={"result": {"output": projected}},
+    body = await asyncio.to_thread(render_check_output, output, check.reply_fields)
+    return Response(
+        content=body,
+        media_type="application/json",
         headers={TRIGGER_CHECK_PROJECTED_HEADER: "1"},
     )
 
@@ -537,7 +535,7 @@ async def _harness_mcp_execute(
     ],
     terminal_registry: Any,
     check: TriggerCheckRequest | None = None,
-) -> JSONResponse:
+) -> Response:
     """List or call the session's harness-configured MCP servers, for a check only.
 
     The session's own harness and explicit workspace select the configuration, so a
@@ -736,7 +734,7 @@ def register_mcp_routes(
     """
 
     @app.post("/v1/sessions/{session_id}/mcp/execute")
-    async def mcp_execute(session_id: str, request: Request) -> JSONResponse:
+    async def mcp_execute(session_id: str, request: Request) -> Response:
         try:
             body = await request.json()
         except Exception:  # noqa: BLE001
