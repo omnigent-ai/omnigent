@@ -9,7 +9,7 @@ import json
 import logging
 import threading
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, Mock
@@ -2697,6 +2697,54 @@ async def test_withheld_echo_on_a_managed_host_releases_later_inputs_after_one_h
     assert submitted == [_TEXT, "Second message"]
 
 
+async def test_host_worker_wakes_at_a_withheld_echo_hold_end_not_the_idle_backoff(
+    startup_env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The idle wait stops at a withheld echo's hold end, so the input behind it goes out then."""
+    env = startup_env
+    env.app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "saved_message_delivery"}
+    )
+    hold_s = 0.25
+    monkeypatch.setattr("omnigent.server.startup_inputs._RECEIPT_HOLD_S", hold_s)
+    start = time.time()
+    # The first idle wait would be 0.5 s; only the hold end wakes the worker at 0.25 s.
+    clock = _VirtualDrainClock(start, end=start + 1.0)
+    monkeypatch.setattr("omnigent.server.startup_inputs.time", clock.time_module())
+    monkeypatch.setattr("omnigent.server.startup_inputs.asyncio", clock.asyncio_module())
+    session_id = await _create(env)
+    _bind(env, session_id)
+    host_id = env.conv_store.get_conversation(session_id).host_id
+    connection = _connect_host(env, host_id)
+    startup = env.app.state.startup_inputs
+    clock.settle = lambda: asyncio.gather(*startup._deliveries.values(), return_exceptions=True)
+    submitted: list[str] = []
+    dispatched_at: dict[str, float] = {}
+    withholding = _withholding_dispatch(env, submitted)
+
+    async def dispatch(context: StartupInputContext, session_id: str, event: SessionEventInput):
+        dispatched_at[event.data["content"][-1]["text"]] = clock.now
+        return await withholding(context, session_id, event)
+
+    startup.dispatch = dispatch
+    await startup.enqueue(
+        session_id, _message_event("Second message"), user_id=None, headers=Headers(), first=False
+    )
+    await startup._recover_session(env.app, session_id, connection)
+    await asyncio.gather(*startup._deliveries.values())
+    assert submitted == [_TEXT]
+
+    startup.host_changed(env.app, host_id)
+    [(_, worker, _)] = startup._workers.values()
+    try:
+        await asyncio.wait_for(asyncio.gather(worker, return_exceptions=True), timeout=10)
+        assert submitted == [_TEXT, "Second message"]
+        # Released at the hold end, not after the 0.5 s idle wait.
+        assert dispatched_at["Second message"] - start == pytest.approx(hold_s)
+    finally:
+        await startup.shutdown()
+
+
 async def test_restart_keeps_a_withheld_echo_holding_later_inputs(
     startup_env: _Env, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2891,6 +2939,8 @@ class _VirtualDrainClock:
         self.now = start
         self.end = end
         self.waits: list[float] = []
+        # Awaited before each wait advances the clock, so work already started runs first.
+        self.settle: Callable[[], Awaitable[object]] | None = None
 
     def time_module(self) -> Any:
         from types import SimpleNamespace
@@ -2906,6 +2956,8 @@ class _VirtualDrainClock:
 
     async def wait_for(self, awaitable: Any, *, timeout: float) -> Any:
         awaitable.close()
+        if self.settle is not None:
+            await self.settle()
         self.waits.append(timeout)
         self.now += timeout
         if self.now >= self.end:

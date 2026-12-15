@@ -4901,9 +4901,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                         seen_stable_ids.add(item.stable_id)
                 append_rows.append((item, prepared, search))
 
-            # A delivered saved input keeps its send time but is filed where the agent
-            # received it, after whatever the session wrote while it waited.
-            replacements: dict[str, int] = {}
+            replacements: dict[str, tuple[int, int]] = {}
             for item, prepared, _ in prepared_rows:
                 if item.replaces_pending_id is None or item.stable_id in existing_by_id:
                     continue
@@ -4918,7 +4916,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     .limit(1)
                 )
                 if row is not None:
-                    replacements[cast(str, prepared["id"])] = row.created_at
+                    replacements[cast(str, prepared["id"])] = (row.position, row.created_at)
                     session.execute(
                         delete(SqlConversationItem).where(
                             SqlConversationItem.workspace_id == workspace_id,
@@ -5003,11 +5001,12 @@ class SqlAlchemyConversationStore(ConversationStore):
                         )
                         continue
                 position = next_pos
-                next_pos += 1
                 values = dict(prepared)
-                sent_at = replacements.get(cast(str, values["id"]))
-                if sent_at is not None:
-                    values["created_at"] = sent_at
+                replacement = replacements.get(cast(str, values["id"]))
+                if replacement is not None:
+                    position, values["created_at"] = replacement
+                else:
+                    next_pos += 1
                 values["position"] = position
                 fresh_items.append((position, item))
                 item_id = cast(str, values["id"])
