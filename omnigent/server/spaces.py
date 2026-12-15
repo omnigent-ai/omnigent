@@ -902,9 +902,7 @@ def create_spaces_router(
             request.state.admitted_generation, request.state.admitted_stamp = admitted
             if request.state.write_fenced and is_space_id(space_id):
                 request.state.space_admission = _admitted(space_id)
-        # Counted even with the feature off: a write still running when the feature turns on must
-        # bar cached serving until it ends. The count is an in-memory dictionary entry, taken
-        # here, in the step that admits the request, before it awaits anything.
+        # Count writes even while disabled: an in-flight write bars cached serving after enable.
         if decision.cache is None and decision.routing_key is None and space_id:
             decision = replace(decision, track=_track_uncached)
             _reserve(request, decision.track, space_id)
