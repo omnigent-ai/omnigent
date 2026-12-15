@@ -14,12 +14,17 @@ import re
 import uuid
 
 import pytest
-from sqlalchemy import event, insert
+from sqlalchemy import event, insert, update
 from sqlalchemy.orm import Session
 
 from omnigent.db.account_authority import account_checks_scope
-from omnigent.db.db_models import SqlWorkflowShare, workspace_scope
-from omnigent.entities import ScheduledTaskPermission, SessionPermission, WorkflowPermission
+from omnigent.db.db_models import SqlUser, SqlWorkflowShare, current_workspace_id, workspace_scope
+from omnigent.entities import (
+    ResolvedAccess,
+    ScheduledTaskPermission,
+    SessionPermission,
+    WorkflowPermission,
+)
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server import session_sharing
 from omnigent.server.auth import (
@@ -1134,6 +1139,79 @@ def test_resolve_access_none_user(store: SqlAlchemyPermissionStore, db_uri: str)
     assert resolved.is_admin is False
     assert resolved.user_grant_level is None
     assert resolved.public_grant_level is None
+
+
+@pytest.mark.parametrize(
+    ("registered", "admin", "deleted"),
+    [(False, False, False), (True, False, False), (True, True, False), (True, True, True)],
+    ids=["external", "registered", "admin", "deleted-admin"],
+)
+def test_resolve_access_reads_only_three_scalars_in_one_statement(
+    store: SqlAlchemyPermissionStore,
+    db_uri: str,
+    registered: bool,
+    admin: bool,
+    deleted: bool,
+) -> None:
+    principal = "reader@example.test"
+    if registered:
+        store.ensure_user(principal, is_admin=admin)
+    conv_id = _create_conversation(db_uri)
+    store.grant(principal, conv_id, LEVEL_EDIT)
+    store.grant(RESERVED_USER_PUBLIC, conv_id, LEVEL_READ)
+    if deleted:
+        with Session(store._engine) as session:
+            session.execute(
+                update(SqlUser)
+                .where(
+                    SqlUser.workspace_id == current_workspace_id(),
+                    SqlUser.id == principal,
+                )
+                .values(deleted_at=1)
+            )
+            session.commit()
+
+    with recorded_statements(engines=[store._engine]) as statements:
+        resolved = store.resolve_access(principal, conv_id)
+        assert store.resolve_access(principal, conv_id) == resolved
+    assert resolved == ResolvedAccess(
+        is_admin=admin and not deleted,
+        user_grant_level=LEVEL_EDIT,
+        public_grant_level=LEVEL_READ,
+    )
+    reads = [statement for statement in statements if statement.startswith("SELECT ")]
+    assert len(reads) == 1, reads
+    assert "users.password_hash" not in reads[0]
+    assert "users.account_generation" not in reads[0]
+
+    store._resolve_cache_ttl_s = 0
+    with workspace_scope(current_workspace_id() + 1):
+        with recorded_statements(engines=[store._engine]) as statements:
+            assert store.resolve_access(principal, conv_id) == ResolvedAccess(False, None, None)
+    assert len([statement for statement in statements if statement.startswith("SELECT ")]) == 1
+
+
+def test_resolve_access_keeps_database_principal_comparison(
+    store: SqlAlchemyPermissionStore, db_uri: str
+) -> None:
+    principal = "reader@example.test"
+    store.ensure_user(principal, is_admin=True)
+    conv_id = _create_conversation(db_uri)
+    store.grant(principal, conv_id, LEVEL_EDIT)
+    store.grant(RESERVED_USER_PUBLIC, conv_id, LEVEL_READ)
+
+    case_insensitive = store._engine.dialect.name == "mysql"
+    assert store.resolve_access(principal.upper(), conv_id) == ResolvedAccess(
+        is_admin=case_insensitive,
+        user_grant_level=LEVEL_EDIT if case_insensitive else None,
+        public_grant_level=LEVEL_READ,
+    )
+    assert store.resolve_access(RESERVED_USER_PUBLIC, conv_id) == ResolvedAccess(
+        False, LEVEL_READ, LEVEL_READ
+    )
+    with recorded_statements(engines=[store._engine]) as statements:
+        assert store.resolve_access(None, conv_id) == ResolvedAccess(False, None, None)
+    assert statements == []
 
 
 # ── reassign_user_grants (local→admin migration on first-run accounts setup) ──
