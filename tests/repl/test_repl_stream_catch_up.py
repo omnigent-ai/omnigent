@@ -366,6 +366,8 @@ async def test_held_text_of_every_recovered_reply_is_dropped_up_to_the_first_new
         assert opened is not None
         opened.set()
         # Queued behind the catch-up read: both replies it renders, then new text.
+        # A transient tool state isn't stored, so it doesn't end the overlap.
+        yield _done({**_tool("fc_live", "function_call"), "status": "in_progress"})
         yield delta("reply A")
         yield _done(_reply("a_live", "reply A"))
         yield delta("reply B")
@@ -377,9 +379,15 @@ async def test_held_text_of_every_recovered_reply_is_dropped_up_to_the_first_new
 
     stored = _page(_reply("a_st", "reply A"), _reply("b_st", "reply B"))
     list_items = AsyncMock(return_value=stored)
-    events = await _pump(stream, list_items, monkeypatch, expect=4, at_start=True)
+    events = await _pump(stream, list_items, monkeypatch, expect=5, at_start=True)
 
-    assert _shown(events) == ["input:msg_user", "message:a_st", "message:b_st", "message:f_live"]
+    assert _shown(events) == [
+        "input:msg_user",
+        "message:a_st",
+        "message:b_st",
+        "function_call:fc_live",
+        "message:f_live",
+    ]
     assert [e.delta for e in events if isinstance(e, OutputTextDeltaEvent)] == ["after"]
 
 

@@ -2672,7 +2672,8 @@ class _SessionsChatReplAdapter:
                         # show; a message the stream completes arrives whole.
                         if isinstance(event, _TextDeltaEv):
                             continue
-                        if item is not None:
+                        if item is not None and _item_keys(item):
+                            # A transient tool state isn't a new item yet.
                             self._gap.drop_live_text = False
                     if item is not None:
                         self._gap.note_live(item, stored_id=not isinstance(event, _OIDE))
