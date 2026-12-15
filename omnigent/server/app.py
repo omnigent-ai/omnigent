@@ -2407,18 +2407,11 @@ _GIL_SWITCH_INTERVAL_RANGE_MS = (0.1, 5.0)
 
 
 def _apply_gil_switch_interval() -> float | None:
-    """Shorten the interpreter's thread switch interval for this process, when configured.
+    """Apply the optional interpreter switch interval, in milliseconds.
 
-    A thread that wants the interpreter lock waits one switch interval, 5 ms by default,
-    before the holder is asked to give it up. The event loop needs the lock back after
-    every wait on a socket, so while a worker thread is busy in Python each step of the
-    loop can cost a full interval. A shorter interval keeps the loop responsive, at a
-    small cost in throughput for threads that are busy in Python.
-
-    ``OMNIGENT_SERVER_GIL_SWITCH_INTERVAL_MS`` sets the interval in milliseconds, e.g.
-    ``1``. Unset or blank leaves Python's default alone. So does a value that is not a
-    number from 0.1 to 5, which is logged as an error: a mistyped tuning value must not
-    stop every server that reads it from starting.
+    A shorter interval keeps the event loop responsive while worker threads are busy in
+    Python. Unset or blank leaves Python's default alone. So does a value outside 0.1 to
+    5, which is logged as an error: a mistyped value must not stop the server starting.
 
     :returns: The interval to restore at shutdown, in seconds, or ``None`` when unchanged.
     """
