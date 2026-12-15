@@ -1818,8 +1818,10 @@ _AGY_NO_TURN_COMMANDS = frozenset(
         "voice",
     }
 )
-# agy's own commands only when bare; with arguments, agy's skill of the same name runs.
-_AGY_BARE_NO_TURN_COMMANDS = frozenset({"plugin", "theme"})
+# ``/plugin``'s own subcommands; other text after ``/plugin`` runs agy's plugin skill.
+_AGY_PLUGIN_SUBCOMMANDS = frozenset(
+    {"disable", "disconnect", "enable", "install", "list", "uninstall"}
+)
 # ``/btw <question>`` answers a side question outside the conversation, so runs no turn.
 _AGY_SIDE_QUESTION_COMMAND = "btw"
 # agy collapses a paste carrying many line breaks into a single placeholder row
@@ -2198,14 +2200,16 @@ def agy_no_turn_command(text: str) -> bool:
     :param text: The message typed into agy, e.g. ``"/clear"`` or ``"/btw why?"``.
     :returns: ``False`` for anything else, including a skill or a path such as
         ``"/path/to/file is broken"``, or ``"/theme make it blue"``, which runs agy's
-        theme skill.
+        theme skill. ``/theme <scheme>`` takes one word.
     """
-    words = text.split(maxsplit=1)
+    words = text.split()
     if not words or not words[0].startswith("/"):
         return False
     name = words[0][1:]
-    if name in _AGY_BARE_NO_TURN_COMMANDS:
-        return len(words) == 1
+    if name == "plugin":
+        return len(words) == 1 or words[1] in _AGY_PLUGIN_SUBCOMMANDS
+    if name == "theme":
+        return len(words) <= 2
     return name in _AGY_NO_TURN_COMMANDS or name == _AGY_SIDE_QUESTION_COMMAND
 
 
