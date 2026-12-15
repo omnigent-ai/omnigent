@@ -6,7 +6,7 @@ import asyncio
 import functools
 import logging
 import time
-from collections.abc import Callable, Coroutine
+from collections.abc import Coroutine
 from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
@@ -17,8 +17,11 @@ from omnigent.debug_logging import debug_event, runner_log_scope
 from omnigent.entities import Conversation
 from omnigent.errors import SESSION_AGENT_MISSING_MESSAGE, ErrorCategory, ErrorCode, ErrorImpact
 from omnigent.mcp_selection import mcp_selection_revision
-from omnigent.runner.session_init_protocol import build_runner_session_init_payload
-from omnigent.server.session_instructions import with_session_instructions
+from omnigent.runner.session_init_protocol import (
+    build_runner_session_init_payload,
+    with_launch_window,
+)
+from omnigent.server.session_instructions import SessionInitLaunch, with_session_instructions
 from omnigent.server.session_provenance import with_execution_source
 from omnigent.update_check import _read_build_info
 
@@ -127,12 +130,8 @@ class RunnerSessionInitializer:
         file_store: FileStore | None = None,
         agent_store: AgentStore | None = None,
         agent_cache: AgentCache | None = None,
-        launch_window: Callable[[Conversation], int | None] | None = None,
-        launch_window_enabled: Callable[[], bool] | None = None,
     ) -> None:
         self._registry = registry
-        self._launch_window = launch_window
-        self._launch_window_enabled = launch_window_enabled
         self._server_version = server_version
         build_info = _read_build_info()
         self._diagnostic_context = {
@@ -148,31 +147,6 @@ class RunnerSessionInitializer:
             asyncio.Task[httpx.Response],
         ] = {}
         self._recovery_ids: dict[tuple[str, int, str, str, str | None, bool], str] = {}
-
-    async def _launch_window_for(
-        self, conversation: Conversation, store_slots: asyncio.Semaphore | None
-    ) -> int | None:
-        """The identity session's launch window, or ``None`` when it can't be read.
-
-        The read holds the same store slot as the init's other store reads. A failed
-        read is logged and leaves the stored launch labels in place, so it never fails
-        the init.
-        """
-        # The deployment gate is read live, before any slot or thread hop.
-        if self._launch_window is None or (
-            self._launch_window_enabled is not None and not self._launch_window_enabled()
-        ):
-            return None
-        try:
-            async with store_slots or nullcontext():
-                return await asyncio.to_thread(self._launch_window, conversation)
-        except Exception:
-            _logger.warning(
-                "Could not resolve the launch window for session %s; using its stored labels",
-                conversation.id,
-                exc_info=True,
-            )
-            return None
 
     def log_decision(
         self,
@@ -397,12 +371,9 @@ class RunnerSessionInitializer:
             )
 
             async def post_session_init() -> httpx.Response:
-                # Inside the shared task: concurrent callers join one lookup and one POST.
-                launch_window = await self._launch_window_for(conversation, store_slots)
                 payload = build_runner_session_init_payload(
                     conversation,
                     server_version=self._server_version,
-                    auto_compact_window=launch_window,
                     suppress_recovery_turn=suppress_recovery_turn,
                     resume_interrupted_turn=resume_interrupted_turn,
                     recovery_id=recovery_id,
@@ -436,9 +407,13 @@ class RunnerSessionInitializer:
                             host_registry=None,
                             tunnel_registry=self._registry,
                         )
+                launch = SessionInitLaunch()
                 session_payload = await with_execution_source(
-                    await with_session_instructions(
-                        payload, conversation, store_slots=store_slots
+                    with_launch_window(
+                        await with_session_instructions(
+                            payload, conversation, store_slots=store_slots, launch=launch
+                        ),
+                        launch.auto_compact_window,
                     ),
                     conversation,
                     conversations=self._conversation_store,

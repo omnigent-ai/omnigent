@@ -28,6 +28,10 @@ from omnigent.runtime import _globals
 from omnigent.runtime.caps import RuntimeCaps
 from omnigent.server.routing_backend import RoutingBackends
 from omnigent.server.runner_session_init import RunnerSessionInitializer
+from omnigent.server.session_instructions import (
+    register_session_instructions_provider,
+    session_init_launch,
+)
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.conversation_store import (
     AUTO_COMPACT_WINDOW_LABEL_KEY,
@@ -760,32 +764,39 @@ async def test_callers_arriving_during_the_agent_check_share_one_init() -> None:
 
 @pytest.mark.asyncio
 async def test_callers_arriving_during_the_window_lookup_share_one_init() -> None:
-    """A suspended launch-window lookup must not let a second caller send its own init."""
+    """A suspended launch-window read must not let a second caller send its own init."""
     client = _Client()
     client.release.set()
     conversation = _conversation()
     entered = threading.Event()
     release = threading.Event()
 
-    def suspended_window(_: Conversation) -> int:
-        entered.set()
-        release.wait(5)
-        return 250_000
+    class SuspendedWindow:
+        def current_instructions(self, _: Conversation) -> str | None:
+            entered.set()
+            release.wait(5)
+            launch = session_init_launch()
+            if launch is not None:
+                launch.auto_compact_window = 250_000
+            return None
 
-    initializer = RunnerSessionInitializer(  # type: ignore[arg-type]
-        _Registry(),
-        server_version="test",
-        agent_store=_Agents(conversation.agent_id),
-        launch_window=suspended_window,
-    )
-    first = asyncio.create_task(initializer.initialize(conversation, client, timeout=1))  # type: ignore[arg-type]
-    await asyncio.to_thread(entered.wait, 5)
-    second = asyncio.create_task(initializer.initialize(conversation, client, timeout=1))  # type: ignore[arg-type]
-    await asyncio.sleep(0)
-    release.set()
-    responses = await asyncio.gather(first, second)
+    unregister = register_session_instructions_provider(SuspendedWindow())
+    try:
+        initializer = RunnerSessionInitializer(  # type: ignore[arg-type]
+            _Registry(), server_version="test", agent_store=_Agents(conversation.agent_id)
+        )
+        first = asyncio.create_task(initializer.initialize(conversation, client, timeout=1))  # type: ignore[arg-type]
+        await asyncio.to_thread(entered.wait, 5)
+        second = asyncio.create_task(initializer.initialize(conversation, client, timeout=1))  # type: ignore[arg-type]
+        await asyncio.sleep(0)
+        release.set()
+        responses = await asyncio.gather(first, second)
+    finally:
+        unregister()
     assert [response.status_code for response in responses] == [201, 201]
     assert len(client.calls) == 1
+    labels = client.calls[0]["session_init"]["snapshot"]["labels"]
+    assert labels[AUTO_COMPACT_WINDOW_LABEL_KEY] == "250000"
 
 
 @pytest.mark.asyncio

@@ -134,6 +134,30 @@ def _launch_labels(conversation: Conversation, auto_compact_window: int | None) 
     return labels
 
 
+def with_launch_window(
+    payload: dict[str, object], auto_compact_window: int | None
+) -> dict[str, object]:
+    """*payload* with its snapshot labels carrying the session's resolved launch window.
+
+    Applied after the providers' read, which resolves the window alongside the
+    instructions. ``None`` keeps the labels the payload was built with.
+    """
+    envelope = payload.get(SESSION_INIT_PAYLOAD_KEY)
+    if auto_compact_window is None or not isinstance(envelope, dict):
+        return payload
+    snapshot = envelope.get("snapshot")
+    if not isinstance(snapshot, dict):
+        return payload
+    labels = {
+        **snapshot.get("labels", {}),
+        AUTO_COMPACT_WINDOW_LABEL_KEY: str(auto_compact_window),
+    }
+    return {
+        **payload,
+        SESSION_INIT_PAYLOAD_KEY: {**envelope, "snapshot": {**snapshot, "labels": labels}},
+    }
+
+
 def build_runner_session_init_payload(
     conversation: Conversation,
     *,
@@ -146,12 +170,9 @@ def build_runner_session_init_payload(
     smart_routing_available: bool | None = None,
     agent_revision: str | None = None,
     chrome_browser_agent_tools: bool | None = None,
-    auto_compact_window: int | None = None,
 ) -> dict[str, object]:
     """Build the versioned initialization fields appended to the legacy body.
 
-    :param auto_compact_window: The current launch window for an identity session, e.g.
-        ``250000``; it replaces the stored label in the snapshot. ``None`` keeps the stored labels.
     :param agent_revision: The revision the session's turns carry, e.g. the
         value of ``mcp_selection_revision``. ``None`` leaves the field out.
 
@@ -193,7 +214,7 @@ def build_runner_session_init_payload(
             created_at=conversation.created_at,
             updated_at=conversation.updated_at,
             workspace=conversation.workspace,
-            labels=_launch_labels(conversation, auto_compact_window),
+            labels=_launch_labels(conversation, None),
             reasoning_effort=conversation.reasoning_effort,
             model_override=conversation.model_override,
             harness_override=conversation.harness_override,

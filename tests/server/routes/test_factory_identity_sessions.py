@@ -23,6 +23,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from omnigent.entities.conversation import MessageData
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjectIdentityStore
+from omnigent.factory.instructions import FactoryInstructionsProvider
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.session_overlay import (
@@ -329,19 +330,18 @@ async def test_role_creation_off_path_matches_mains_statement_count(
     assert len(statements) == {"flag-off": 0, "project-off": 3}[state], statements
 
 
-LAUNCH_WINDOW_ROLE_BUDGET = 9
-LAUNCH_WINDOW_LEAD_BUDGET = 6
+# Complete-init statements, the same as main's instructions-only init for each case.
+LAUNCH_WINDOW_ROLE_BUDGET = 15
+LAUNCH_WINDOW_LEAD_BUDGET = 12
 
 
 @pytest.mark.parametrize(
     ("client_flag", "factory_on", "label_source", "expected"),
     [
-        # Factory off on the deployment reads nothing; the identity read is the last row.
+        # Factory off on the deployment reads nothing.
         ("", True, "role", 0),
-        ("factory", True, "none", 0),  # a session that isn't an identity's
-        # Three reads (project, Lead witness, identity), each with its connection PRAGMAs.
+        ("factory", True, "none", 9),  # a session that isn't an identity's
         ("factory", True, "role", LAUNCH_WINDOW_ROLE_BUDGET),
-        # The Lead's own row is its witness, so one read fewer.
         ("factory", True, "lead", LAUNCH_WINDOW_LEAD_BUDGET),
         # Deployment on, project off: one project read, with its connection PRAGMAs.
         ("factory", False, "role", 3),
@@ -365,8 +365,10 @@ async def test_launch_window_statement_budget(
     )
     session = SimpleNamespace(id="launch-window-probe", project_id=project_id, labels=labels)
     factory = client._transport.app.state.factory
+    provider = FactoryInstructionsProvider(factory)
+    # The complete Factory init read: the instructions and the window come from one read.
     with recorded_statements(db_uri) as statements:
-        factory.identity_launch_window(session)
+        provider.current_launch(session)
     assert len(statements) == expected, statements
 
 
@@ -413,7 +415,7 @@ async def test_launch_window_is_none_only_for_a_closed_gate(
         project_id=project_id,
         labels={PROJECT_IDENTITY_LABEL_KEY: identity_id},
     )
-    assert factory.identity_launch_window(session) == expected
+    assert FactoryInstructionsProvider(factory).launch_window(session) == expected
 
 
 async def test_a_session_started_as_an_identity_takes_its_overrides_label_and_binding(

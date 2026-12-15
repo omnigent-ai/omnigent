@@ -22,6 +22,8 @@ import threading
 import time
 from collections.abc import Callable, Iterable
 from contextlib import nullcontext
+from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol, TypeVar
 
 from sqlalchemy.exc import DBAPIError, DisconnectionError
@@ -132,6 +134,23 @@ class SessionInstructionsProvider(Protocol):
 
 
 _providers: list[SessionInstructionsProvider] = []
+
+
+@dataclass
+class SessionInitLaunch:
+    """Launch settings a provider resolves in the same read as its instructions."""
+
+    auto_compact_window: int | None = None
+
+
+# Set for the provider reads of one init, which run in a copied context of that worker.
+_init_launch: ContextVar[SessionInitLaunch | None]
+_init_launch = ContextVar("session_init_launch", default=None)
+
+
+def session_init_launch() -> SessionInitLaunch | None:
+    """The launch object of the init whose providers are being read, or ``None``."""
+    return _init_launch.get()
 
 
 def register_session_instructions_provider(
@@ -275,6 +294,7 @@ async def with_session_instructions(
     conversation: Conversation,
     *,
     store_slots: asyncio.Semaphore | None = None,
+    launch: SessionInitLaunch | None = None,
 ) -> dict[str, object]:
     """Add the providers' text for *conversation* to a session-init *payload*.
 
@@ -292,6 +312,8 @@ async def with_session_instructions(
         :func:`~omnigent.runner.session_init_protocol.build_runner_session_init_payload`.
     :param conversation: The session being initialized.
     :param store_slots: The caller's limit on concurrent store reads, if it has one.
+    :param launch: Filled by the providers during the same read, e.g. the window a
+        Factory session launches with. Not touched when no provider applies.
     :returns: *payload*, or a copy whose envelope carries ``session_instructions`` and
         ``session_skills``, the providers' offered skills, kept and cleared alike.
     """
@@ -304,6 +326,7 @@ async def with_session_instructions(
     if applying:
         async with store_slots or nullcontext():
             cancelled = threading.Event()
+            token = _init_launch.set(launch)
             try:
                 text, failed, skills = await asyncio.to_thread(
                     _read_providers,
@@ -313,6 +336,7 @@ async def with_session_instructions(
                     cancelled=cancelled,
                 )
             finally:
+                _init_launch.reset(token)
                 cancelled.set()
         if failed:
             return payload

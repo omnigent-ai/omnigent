@@ -51,7 +51,10 @@ from omnigent.server.fork_environment_instructions import ForkEnvironmentInstruc
 from omnigent.spec.types import AgentSpec, ExecutorSpec
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
-from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+from omnigent.stores.conversation_store import (
+    AUTO_COMPACT_WINDOW_LABEL_KEY,
+    PROJECT_IDENTITY_LABEL_KEY,
+)
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.project_store.factory_seal import clear_opened_settings_cache
@@ -170,12 +173,14 @@ async def test_session_init_reads_sealed_settings_only_under_the_workspace_princ
                 if isinstance(p, FactoryInstructionsProvider)
             ]
             # Session init reads providers in a worker thread, never on the event loop.
-            text = await asyncio.to_thread(provider.current_instructions, conversation)
+            text, window = await asyncio.to_thread(provider.current_launch, conversation)
     finally:
         set_background_scope(None)
         set_envelope_cipher(None, domain=FACTORY_ENVELOPE_DOMAIN)
         clear_opened_settings_cache()
     assert text is not None and mandate_block("Ship weekly.") in text
+    # The role's window is the default, read in the same principal-scoped read.
+    assert window == 250_000
     assert cipher.decrypt_principals
     assert set(cipher.decrypt_principals) == {DEFAULT_WORKSPACE_ID}
 
@@ -256,7 +261,15 @@ async def test_the_server_registers_the_provider_for_its_lifetime(
     text = envelope.pop("session_instructions", None)
     # Only the Lead's session of an active project is offered its setup skill.
     assert envelope.pop("session_skills", None) == (["setup-project"] if empty_lead else [])
-    assert envelope == json.loads(unregistered)[SESSION_INIT_PAYLOAD_KEY]
+    unregistered_envelope = json.loads(unregistered)[SESSION_INIT_PAYLOAD_KEY]
+    # The window comes from the same Factory read; only a Factory identity session gets it.
+    window = envelope["snapshot"]["labels"].pop(AUTO_COMPACT_WINDOW_LABEL_KEY, None)
+    unregistered_labels = unregistered_envelope["snapshot"]["labels"]
+    assert unregistered_labels.pop(AUTO_COMPACT_WINDOW_LABEL_KEY, None) is None
+    assert window == (
+        "250000" if server in {"factory", "allowlisted-owner", "factory-empty-lead"} else None
+    )
+    assert envelope == unregistered_envelope
     expected = "\n\n".join(
         (
             UNTRUSTED_INPUT_NOTICE,
