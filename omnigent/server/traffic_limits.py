@@ -290,18 +290,29 @@ def _close_reason(code: str, limit: str, **extra: int) -> str:
     return json.dumps({"code": code, "limit": limit, **extra}, separators=(",", ":"))
 
 
-# Non-ASCII frames up to this many characters are measured on the event loop
-# (at most 4x this in bytes); longer ones are measured in a worker thread.
-_MEASURE_ON_LOOP_MAX_CHARS = 16_384
+# Non-ASCII text is measured this many characters at a time (at most 4x this in
+# bytes per slice): one slice on the event loop, longer frames in a worker thread
+# that stops at the first slice over the limit, so no step holds the GIL for long.
+_MEASURE_SLICE_CHARS = 16_384
 
 
-async def _utf8_length(text: str) -> int:
-    """UTF-8 length of *text*, measured off the event loop when that would be large."""
+def _utf8_exceeds(text: str, limit: int) -> bool:
+    """Whether *text* is over *limit* UTF-8 bytes, measured slice by slice."""
+    total = 0
+    for start in range(0, len(text), _MEASURE_SLICE_CHARS):
+        total += len(text[start : start + _MEASURE_SLICE_CHARS].encode("utf-8"))
+        if total > limit:
+            return True
+    return False
+
+
+async def _text_exceeds(text: str, limit: int) -> bool:
+    """Whether *text* is over *limit* UTF-8 bytes, without large work on the loop."""
     if text.isascii():  # a flag on the string, so no scan
-        return len(text)
-    if len(text) <= _MEASURE_ON_LOOP_MAX_CHARS:
-        return len(text.encode("utf-8"))
-    return await asyncio.to_thread(lambda: len(text.encode("utf-8")))
+        return len(text) > limit
+    if len(text) <= _MEASURE_SLICE_CHARS:
+        return _utf8_exceeds(text, limit)
+    return await asyncio.to_thread(_utf8_exceeds, text, limit)
 
 
 class _ConnectionBudget:
@@ -324,7 +335,7 @@ class _ConnectionBudget:
                 # string is refused without encoding it.
                 oversized = len(text) > limit.max_message_bytes or (
                     len(text) * 4 > limit.max_message_bytes
-                    and await _utf8_length(text) > limit.max_message_bytes
+                    and await _text_exceeds(text, limit.max_message_bytes)
                 )
             else:
                 oversized = len(message.get("bytes") or b"") > limit.max_message_bytes

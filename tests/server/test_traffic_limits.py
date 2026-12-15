@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from types import MappingProxyType
+from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
@@ -348,26 +349,52 @@ def test_oversized_text_closes_with_message_too_big(clock: _Clock) -> None:
     }
 
 
-def test_frame_size_is_measured_without_encoding_large_text_on_the_loop(
+@pytest.mark.parametrize(
+    ("text", "limit", "exceeds"),
+    [
+        ("é" * 5, 10, False),  # exactly the limit
+        ("é" * 5, 9, True),
+        ("aé" * 4 + "€", 15, False),  # slices split between 1-, 2- and 3-byte characters
+        ("aé" * 4 + "€", 14, True),
+        ("€" * 9, 27, False),
+        ("€" * 9, 26, True),
+    ],
+)
+def test_text_size_is_exact_across_measuring_slices(
+    monkeypatch: pytest.MonkeyPatch, text: str, limit: int, exceeds: bool
+) -> None:
+    monkeypatch.setattr(traffic_limits, "_MEASURE_SLICE_CHARS", 4)
+    assert (len(text.encode("utf-8")) > limit) is exceeds
+    assert asyncio.run(traffic_limits._text_exceeds(text, limit)) is exceeds
+
+
+def test_large_text_is_measured_off_the_loop_and_stops_once_over(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    offloaded: list[int] = []
-    original = asyncio.to_thread
+    monkeypatch.setattr(traffic_limits, "_MEASURE_SLICE_CHARS", 4)
+    offloaded: list[object] = []
+    original_to_thread = asyncio.to_thread
 
-    async def recording_to_thread(func: object, /, *args: object) -> object:
-        offloaded.append(1)
-        return await original(func, *args)  # type: ignore[arg-type]
+    async def recording_to_thread(func: Any, /, *args: Any) -> Any:
+        offloaded.append(func)
+        return await original_to_thread(func, *args)
 
     monkeypatch.setattr(traffic_limits.asyncio, "to_thread", recording_to_thread)
-    measure = traffic_limits._utf8_length
-    on_loop_max = traffic_limits._MEASURE_ON_LOOP_MAX_CHARS
-    # ASCII is measured from the string's flag; short non-ASCII on the loop.
-    assert asyncio.run(measure("x" * (on_loop_max * 8))) == on_loop_max * 8
-    assert asyncio.run(measure("é" * on_loop_max)) == on_loop_max * 2
+    measured: list[int] = []
+
+    class CountingStr(str):
+        def __getitem__(self, key: Any) -> Any:
+            measured.append(1)
+            return str.__getitem__(self, key)
+
+    exceeds = traffic_limits._text_exceeds
+    assert asyncio.run(exceeds("x" * 1_000, 999)) is True  # ASCII: from the flag
+    assert asyncio.run(exceeds("é" * 4, 8)) is False  # one slice, on the loop
     assert offloaded == []
-    # Longer non-ASCII text is measured in a worker thread.
-    assert asyncio.run(measure("é" * (on_loop_max + 1))) == (on_loop_max + 1) * 2
-    assert offloaded == [1]
+    # 1,000 characters is 250 slices; it's over the limit after the second.
+    assert asyncio.run(exceeds(CountingStr("é" * 1_000), 12)) is True
+    assert offloaded == [traffic_limits._utf8_exceeds]
+    assert len(measured) == 2
 
 
 def test_oversized_bytes_close_with_message_too_big(clock: _Clock) -> None:
