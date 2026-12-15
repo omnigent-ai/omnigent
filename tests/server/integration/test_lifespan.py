@@ -217,16 +217,9 @@ async def test_lifespan_freezes_startup_heap_until_shutdown(
         assert after > before // 2, "shutdown unfroze the deployment's own freeze"
 
 
-@pytest.mark.parametrize(
-    ("setting", "found", "running_ms"),
-    [(None, 0.002, None), ("0.5", 0.002, 0.5), ("0.5", 5e-7, 0.5)],
-)
+@pytest.mark.parametrize("found", [0.002, 5e-7])
 async def test_lifespan_applies_the_configured_switch_interval_until_shutdown(
-    app: FastAPI,
-    monkeypatch: pytest.MonkeyPatch,
-    setting: str | None,
-    found: float,
-    running_ms: float | None,
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch, found: float
 ) -> None:
     """The interpreter's thread switch interval follows the setting while the server runs.
 
@@ -234,10 +227,7 @@ async def test_lifespan_applies_the_configured_switch_interval_until_shutdown(
     so putting it back differs from resetting it. One under a microsecond reads back as
     0, which the interpreter will not take: shutdown must still finish.
     """
-    if setting is None:
-        monkeypatch.delenv("OMNIGENT_SERVER_GIL_SWITCH_INTERVAL_MS", raising=False)
-    else:
-        monkeypatch.setenv("OMNIGENT_SERVER_GIL_SWITCH_INTERVAL_MS", setting)
+    monkeypatch.setenv("OMNIGENT_SERVER_GIL_SWITCH_INTERVAL_MS", "0.5")
     original = sys.getswitchinterval()
     sys.setswitchinterval(found)
     before = sys.getswitchinterval()
@@ -248,28 +238,15 @@ async def test_lifespan_applies_the_configured_switch_interval_until_shutdown(
     finally:
         sys.setswitchinterval(original)
 
-    assert running == pytest.approx(before if running_ms is None else running_ms / 1000)
+    assert running == pytest.approx(0.0005)
     assert after == pytest.approx(max(before, 1e-6))
-
-
-async def test_lifespan_starts_despite_a_switch_interval_it_cannot_use(
-    app: FastAPI, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A bad setting does not stop startup; the server runs on the interval it found."""
-    monkeypatch.setenv("OMNIGENT_SERVER_GIL_SWITCH_INTERVAL_MS", "5000")
-    before = sys.getswitchinterval()
-
-    async with app.router.lifespan_context(app):
-        running = sys.getswitchinterval()
-
-    assert running == pytest.approx(before)
-    assert sys.getswitchinterval() == pytest.approx(before)
 
 
 @pytest.mark.parametrize("failure", ["serving", "shutdown"])
 async def test_lifespan_releases_startup_heap_when_it_fails_after_freezing(
     app: FastAPI,
     monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
     failure: str,
 ) -> None:
     """A server that fails while serving, or partway through shutdown, still unfreezes.
@@ -282,6 +259,8 @@ async def test_lifespan_releases_startup_heap_when_it_fails_after_freezing(
     if failure == "serving":
         monkeypatch.setenv("OMNIGENT_SERVER_GIL_SWITCH_INTERVAL_MS", "0.5")
     switch_interval_before = sys.getswitchinterval()
+    # Put it back even if the server does not, so a regression cannot leak into later tests.
+    request.addfinalizer(lambda: sys.setswitchinterval(switch_interval_before))
     registry = get_terminal_registry()
     real_shutdown = registry.shutdown
 

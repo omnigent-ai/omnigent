@@ -99,11 +99,15 @@ def test_switch_interval_setting_outside_its_range_is_reported_and_ignored(
     assert repr(setting) in message
 
 
-def test_blank_switch_interval_setting_is_treated_as_unset(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+@pytest.mark.parametrize("setting", [None, " "])
+def test_unset_or_blank_switch_interval_setting_changes_nothing(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, setting: str | None
 ) -> None:
-    """A setting of only whitespace changes nothing and is not reported as a bad value."""
-    monkeypatch.setenv("OMNIGENT_SERVER_GIL_SWITCH_INTERVAL_MS", " ")
+    """With the setting unset or only whitespace, nothing changes and nothing is reported."""
+    if setting is None:
+        monkeypatch.delenv("OMNIGENT_SERVER_GIL_SWITCH_INTERVAL_MS", raising=False)
+    else:
+        monkeypatch.setenv("OMNIGENT_SERVER_GIL_SWITCH_INTERVAL_MS", setting)
     before = sys.getswitchinterval()
 
     with caplog.at_level(logging.ERROR, logger=server_app.__name__):
