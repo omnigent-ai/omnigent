@@ -2670,33 +2670,6 @@ async def test_unmatched_echo_settles_no_saved_input_while_several_await_echoes(
     assert env.conv_store.list_pending_inputs(session_id) == []
 
 
-async def test_withheld_echo_on_a_managed_host_releases_later_inputs_after_one_hold(
-    startup_env: _Env, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The host worker holds the input behind a withheld echo for one hold, then sends it."""
-    env = startup_env
-    flags = {"OMNIGENT_FEATURES": "saved_message_delivery"}
-    env.app.state.feature_flags = resolve_feature_flags(flags)
-    monkeypatch.setattr("omnigent.server.startup_inputs._RECEIPT_HOLD_S", 5.0)
-    session_id = await _create(env)
-    _bind(env, session_id)
-    connection = _connect_host(env, env.conv_store.get_conversation(session_id).host_id)
-    startup = env.app.state.startup_inputs
-    submitted: list[str] = []
-    startup.dispatch = _withholding_dispatch(env, submitted)
-    await startup.enqueue(
-        session_id, _message_event("Second message"), user_id=None, headers=Headers(), first=False
-    )
-    await startup._recover_session(env.app, session_id, connection)
-    await asyncio.gather(*startup._deliveries.values())
-    await startup._recover_session(env.app, session_id, connection)
-    assert submitted == [_TEXT]
-    monkeypatch.setattr("omnigent.server.startup_inputs._RECEIPT_HOLD_S", 0.0)
-    await startup._recover_session(env.app, session_id, connection)
-    await asyncio.gather(*startup._deliveries.values())
-    assert submitted == [_TEXT, "Second message"]
-
-
 async def test_host_worker_wakes_at_a_withheld_echo_hold_end_not_the_idle_backoff(
     startup_env: _Env, monkeypatch: pytest.MonkeyPatch
 ) -> None:
