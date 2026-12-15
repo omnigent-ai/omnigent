@@ -1309,6 +1309,37 @@ async def test_queued_sessions_resume_up_to_the_host_cap_and_are_each_sent_once(
 
 
 @pytest.mark.asyncio
+async def test_consumers_cancelled_before_their_first_step_free_their_slots(
+    recovery: Any,
+) -> None:
+    # A gate-off cancel lands on the tick each consumer is spawned, so none runs its body.
+    queue_input(recovery.store, recovery.conv.id)
+    for _ in range(4):
+        add_session_with_queued_input(recovery)
+    restarted = restart_after_outage(recovery)
+    service = restarted.service
+    enqueue = service._deliver_queued_input
+    cancelled: list[asyncio.Task[None]] = []
+
+    async def enqueue_then_cancel(*args: Any) -> None:
+        await enqueue(*args)
+        cancelled.extend(service._cancel_deliveries())
+
+    service._deliver_queued_input = enqueue_then_cancel
+    try:
+        await asyncio.wait_for(service.recover(recovery.connection, []), timeout=5)
+        await asyncio.gather(*cancelled, return_exceptions=True)
+        assert cancelled and all(task.cancelled() for task in cancelled)
+        assert not service._deliveries
+        service._deliver_queued_input = enqueue
+        await recover_and_settle(restarted, recovery.connection)
+        assert restarted.submitted == [QUEUED_TEXT] * 5
+    finally:
+        await service.shutdown()
+        await restarted.inputs.shutdown()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "stop", ["retire", "teardown", "successor", "overlap", "flag_off", "claimed", "stale", "late"]
 )

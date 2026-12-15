@@ -671,6 +671,20 @@ class HostSessionRecoverer:
                 name=f"host-recovery-deliver-{connection.host_id}",
             )
             state.consumers.add(consumer)
+            # A consumer cancelled before its first step never runs its finally.
+            consumer.add_done_callback(lambda done: self._release_consumer(state, done))
+
+    def _release_consumer(
+        self, state: _HostDeliveries, consumer: asyncio.Task[Any] | None
+    ) -> None:
+        """Free a consumer's slot; forget the connection once it has no consumers or input."""
+        state.consumers.discard(consumer)
+        if (
+            not state.consumers
+            and not state.pending
+            and self._deliveries.get(id(state.connection)) is state
+        ):
+            del self._deliveries[id(state.connection)]
 
     async def _consume(self, state: _HostDeliveries, startup: ManagedStartupInputs) -> None:
         """Deliver this connection's queued sessions one at a time until none are left."""
@@ -693,13 +707,7 @@ class HostSessionRecoverer:
                 finally:
                     self._queued.discard(key)
         finally:
-            state.consumers.discard(consumer)
-            if (
-                not state.consumers
-                and not state.pending
-                and self._deliveries.get(id(state.connection)) is state
-            ):
-                del self._deliveries[id(state.connection)]
+            self._release_consumer(state, consumer)
 
     async def _continue(
         self, connection: HostConnection, conv: Conversation, attempt: SessionRecovery
