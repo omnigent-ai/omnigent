@@ -6,9 +6,9 @@ import { type ComponentProps, lazy, Suspense } from "react";
 import { RenderErrorBoundary } from "@/components/RenderErrorBoundary";
 
 import { MainTerminalView } from "./MainTerminalView";
-import { usePanesView } from "./panesViewGate";
+import { useMarkPanesViewFallback, usePanesView } from "./panesViewGate";
 import { PublishedTerminalView } from "./PublishedTerminalView";
-import { useFloatingPanesShown } from "./useFloatingPanes";
+import { useFloatingLayoutShown, useFloatingPanesShown } from "./useFloatingPanes";
 
 // The panes view loads only where it shows, so its code stays out of the session page's bundle
 // with workspace_sidebar_v2 off.
@@ -25,6 +25,7 @@ export function MainTerminalSurface({ chatShown, splittable, ...props }: MainTer
   const panesView = usePanesView();
   // With floating panes the session's panes are cards on the sidebar's color.
   const floatingPanes = useFloatingPanesShown();
+  const floatingLayout = useFloatingLayoutShown();
   if (panesView) {
     // Nothing shows while it loads, so no terminal attaches here before the panes take it. If
     // the panes view fails to render, the session keeps its chat and gets the Terminal view.
@@ -32,13 +33,24 @@ export function MainTerminalSurface({ chatShown, splittable, ...props }: MainTer
       <RenderErrorBoundary
         name="the terminal panes"
         resetKey={props.conversationId}
-        fallback={<PublishedTerminalView {...props} splittable={splittable} />}
+        fallback={<PanesViewFallback {...props} splittable={splittable} />}
       >
         <Suspense fallback={null}>
-          <SplitPanesMainView {...props} chatShown={chatShown} cards={floatingPanes} />
+          <SplitPanesMainView
+            {...props}
+            chatShown={chatShown}
+            cards={floatingPanes}
+            floatingLayout={floatingLayout}
+          />
         </Suspense>
       </RenderErrorBoundary>
     );
   }
   return <MainTerminalView {...props} splittable={splittable} />;
+}
+
+/** The classic Terminal view in a failed panes view's place, marked so its header splits show. */
+function PanesViewFallback(props: ComponentProps<typeof PublishedTerminalView>) {
+  useMarkPanesViewFallback(props.conversationId);
+  return <PublishedTerminalView {...props} />;
 }

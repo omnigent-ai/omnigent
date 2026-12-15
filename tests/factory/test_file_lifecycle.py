@@ -40,6 +40,7 @@ def lifecycle(
 def test_cleanup_retains_retry_key_after_storage_failure(
     lifecycle: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Critical data safety: cleanup retains retry key after storage failure."""
     service, files, blobs, project = lifecycle
     pending = register_file(service, project)
     assert files.get(pending.id, session_id=scope(project)) is None
@@ -64,6 +65,7 @@ def test_cleanup_retains_retry_key_after_storage_failure(
 def test_drain_winning_before_put_cannot_be_followed_by_publication(
     lifecycle: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Critical data safety: drain winning before put cannot be followed by publication."""
     service, files, blobs, project = lifecycle
     pending = register_file(service, project)
     assert service.drain(project, blobs, max_batches=3, batch_size=1)
@@ -81,6 +83,7 @@ def test_drain_winning_before_put_cannot_be_followed_by_publication(
 def test_recovery_is_bounded_and_preserves_recent_pending_and_active_files(
     lifecycle: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Critical data safety: recovery is bounded and preserves recent pending and active files."""
     service, files, blobs, project = lifecycle
     now = file_lifecycle.now_epoch()
     with monkeypatch.context() as old_clock:
@@ -122,6 +125,7 @@ def test_recovery_is_bounded_and_preserves_recent_pending_and_active_files(
 def test_settings_cannot_reset_deletion_marker_after_lead_cleanup(
     lifecycle: Any, db_uri: str
 ) -> None:
+    """Critical data safety: settings cannot clear the deletion fence after lead cleanup."""
     service, _files, _blobs, project = lifecycle
     service.mark_project_deleting(project)
     SqlAlchemyProjectIdentityStore(db_uri).delete_project_identities(project)
@@ -137,6 +141,7 @@ def test_settings_cannot_reset_deletion_marker_after_lead_cleanup(
 def test_cleanup_deletes_only_owned_bytes_without_reference_scan(
     lifecycle: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, ownership: str
 ) -> None:
+    """Critical privacy: cleanup deletes owned blobs without scanning unrelated references."""
     service, files, blobs, project = lifecycle
     source = register_file(service, project)
     assert source.blob_key == source.id
@@ -171,6 +176,7 @@ def test_cleanup_deletes_only_owned_bytes_without_reference_scan(
 def test_failed_commit_retains_durable_recovery_state(
     lifecycle: Any, monkeypatch: pytest.MonkeyPatch, operation: str
 ) -> None:
+    """Critical data safety: a failed commit preserves durable recovery state."""
     service, files, blobs, project = lifecycle
     pending = register_file(service, project)
     if operation == "delete":
@@ -216,6 +222,7 @@ def test_failed_commit_retains_durable_recovery_state(
 def test_registration_rejects_a_project_deleted_after_authorization(
     lifecycle: Any, db_uri: str
 ) -> None:
+    """Critical data safety: registration rejects a project deleted after authorization."""
     service, files, blobs, project = lifecycle
     assert service.drain(project, blobs, max_batches=1, batch_size=1)
     assert SqlAlchemyProjectStore(db_uri).delete(project, user_id=FILE_OWNER)
@@ -225,6 +232,7 @@ def test_registration_rejects_a_project_deleted_after_authorization(
 
 
 def test_upload_admission_fails_without_waiting_or_writing(lifecycle: Any) -> None:
+    """Critical data safety: upload admission fails without waiting or writing."""
     service, files, blobs, project = lifecycle
     pending = register_file(service, project)
     held = 0
@@ -247,6 +255,7 @@ def test_upload_admission_fails_without_waiting_or_writing(lifecycle: Any) -> No
 def test_deletion_marker_requires_room_without_clobbering_other_metadata(
     lifecycle: Any, db_uri: str, readiness_generation: int | None
 ) -> None:
+    """Critical data safety: deletion marker requires room without clobbering other metadata."""
     service, files, blobs, project = lifecycle
     pending = register_file(service, project)
     service.publish(project, pending.id, b"notes", blobs)
@@ -296,6 +305,7 @@ def test_deletion_marker_requires_room_without_clobbering_other_metadata(
 
 
 def test_store_support_uses_engine_identity_not_uri_spelling(lifecycle: Any, db_uri: str) -> None:
+    """Storage support follows engine identity even when URI spellings differ."""
     _service, files, _blobs, _project = lifecycle
     files.storage_location = "a different display spelling"
     assert file_lifecycle.supported(files, db_uri)
@@ -303,3 +313,128 @@ def test_store_support_uses_engine_identity_not_uri_spelling(lifecycle: Any, db_
     assert not file_lifecycle.supported(SimpleNamespace(_engine=files._engine), db_uri)
     assert not file_lifecycle.supported(SimpleNamespace(transaction_engine=None), db_uri)
     assert not file_lifecycle.supported(SimpleNamespace(transaction_engine=object()), db_uri)
+
+
+@pytest.mark.parametrize("state", ["pending", "active", "deleting", "foreign"])
+def test_finish_delete_only_removes_queued_files(lifecycle: Any, state: str) -> None:
+    """Deletion preserves unqueued rows and bytes, including files in another project."""
+    import uuid
+
+    service, files, blobs, project = lifecycle
+    pending = register_file(service, project)
+    blobs.put(pending.id, b"before")
+    with files._session("seed_transition_state") as session:
+        row = session.get(SqlFile, (current_workspace_id(), pending.id))
+        row.session_id = (
+            scope(uuid.uuid4().hex, "pending") if state == "foreign" else scope(project, state)
+        )
+    before = files.get(pending.id)
+    assert service.finish_delete(project, pending.id, blobs) is (state == "deleting")
+    if state == "deleting":
+        assert files.get(pending.id) is None and not blobs.exists(pending.id)
+    else:
+        assert files.get(pending.id) == before and blobs.get(pending.id) == b"before"
+
+
+def test_blobless_links_use_deletion_fence_and_bounded_project_cleanup(
+    lifecycle: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Critical data safety: links drain without blob I/O and cannot escape project deletion."""
+    service, files, blobs, project = lifecycle
+    fields = {
+        "filename": "link",
+        "content_type": "application/x.omnigent-link",
+        "size": 0,
+        "metadata": {"factory": {"type": "link", "kind": "upload"}},
+        "has_content": False,
+    }
+    saved = [service.register(project, **fields) for _ in range(2)]
+
+    def no_delete(_key: str) -> None:
+        raise AssertionError("Link cleanup must not delete blobs")
+
+    monkeypatch.setattr(blobs, "delete", no_delete)
+    assert not service.drain(project, blobs, max_batches=1, batch_size=1)
+    with pytest.raises(OmnigentError, match="being removed"):
+        service.register(project, **fields)
+    assert service.drain(project, blobs, max_batches=2, batch_size=1)
+    assert all(files.get(item.id) is None for item in saved)
+
+
+@pytest.mark.parametrize("failure", ["put", "commit", "cleanup"])
+def test_replacement_storage_failure_keeps_old_or_new_file_and_recovery_key(
+    lifecycle: Any, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    """A fault grid guards the non-obvious blob ownership swap and failed commit window."""
+    service, files, blobs, project = lifecycle
+    original = register_file(service, project)
+    service.publish(project, original.id, b"notes", blobs)
+
+    def fail(*_args: Any, **_kwargs: Any) -> None:
+        raise OSError("Storage unavailable")
+
+    original_put = blobs.put
+
+    # SQLAlchemy's commit event is a database fault, after the external blob write.
+    def reject_replacement_commit(session: Session) -> None:
+        raise OSError("Commit unavailable")
+
+    def arm_commit_failure(key: str, data: bytes) -> None:
+        original_put(key, data)
+        event.listen(Session, "before_commit", reject_replacement_commit)
+
+    try:
+        with monkeypatch.context() as fault:
+            if failure == "put":
+                fault.setattr(blobs, "put", fail)
+            elif failure == "commit":
+                fault.setattr(blobs, "put", arm_commit_failure)
+            else:
+                fault.setattr(blobs, "delete", fail)
+            if failure == "cleanup":
+                result = service.replace(
+                    project,
+                    original.id,
+                    filename="final.md",
+                    content_type="text/markdown",
+                    content=b"final",
+                    changes={},
+                    check=lambda _stored: None,
+                    artifacts=blobs,
+                )
+                assert result.id == original.id
+            else:
+                with pytest.raises(OSError, match="unavailable"):
+                    service.replace(
+                        project,
+                        original.id,
+                        filename="final.md",
+                        content_type="text/markdown",
+                        content=b"final",
+                        changes={},
+                        check=lambda _stored: None,
+                        artifacts=blobs,
+                    )
+    finally:
+        if event.contains(Session, "before_commit", reject_replacement_commit):
+            event.remove(Session, "before_commit", reject_replacement_commit)
+    stored = files.get(original.id, session_id=scope(project))
+    assert stored is not None
+    assert blobs.get(stored.blob_key or stored.id) == (
+        b"final" if failure == "cleanup" else b"notes"
+    )
+    # Stale pending publication and deferred cleanup are both durably recoverable.
+    now = file_lifecycle.now_epoch()
+    monkeypatch.setattr(
+        file_lifecycle, "now_epoch", lambda: now + file_lifecycle.PENDING_TTL_SECONDS + 1
+    )
+    service.recover(project, blobs)
+    assert service._page(project, "pending", limit=10) == []
+    assert service._page(project, "deleting", limit=10) == []
+    if failure == "cleanup":
+        assert not blobs.exists(original.id)
+    assert blobs.get(stored.blob_key or stored.id) == (
+        b"final" if failure == "cleanup" else b"notes"
+    )
+    service.remove(project, original.id, blobs)
+    assert not blobs.exists(stored.blob_key or stored.id)

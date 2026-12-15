@@ -2190,6 +2190,111 @@ describe("chatStore — switchTo", () => {
     expect(useChatStore.getState().sessionStatus).toBe("running");
   });
 
+  it("stays idle when a whole turn runs while the bind snapshot is in flight", async () => {
+    // The snapshot was read mid-turn; the live edges that followed it end idle.
+    seedSession("conv_turn_in_fetch");
+    const sink = pushableStream();
+    const normalFetch = fetchMock.getMockImplementation()!;
+    let answerSnapshot: (() => void) | null = null;
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/v1/sessions/conv_turn_in_fetch/stream") {
+        return mockResponse(null, { bodyStream: sink.stream });
+      }
+      if (
+        url.split("?")[0] === "/v1/sessions/conv_turn_in_fetch" &&
+        (init?.method ?? "GET") === "GET"
+      ) {
+        return new Promise<Response>((resolve) => {
+          answerSnapshot = () =>
+            resolve(
+              mockResponse({
+                id: "conv_turn_in_fetch",
+                agent_id: "agent_xyz",
+                status: "running",
+                active_response_id: "resp_mid",
+                created_at: 0,
+                items: [],
+                labels: {},
+              }),
+            );
+        });
+      }
+      return normalFetch(input, init);
+    });
+
+    const bind = useChatStore.getState().switchTo("conv_turn_in_fetch");
+    await vi.waitFor(() => expect(answerSnapshot).not.toBeNull());
+    const statusEdge = (status: string) =>
+      sse("session.status", {
+        conversation_id: "conv_turn_in_fetch",
+        status,
+        response_id: "resp_mid",
+      });
+    sink.push(statusEdge("running"));
+    await vi.waitFor(() => expect(useChatStore.getState().sessionStatus).toBe("running"));
+    sink.push(statusEdge("idle"));
+    await vi.waitFor(() => expect(useChatStore.getState().sessionStatus).toBe("idle"));
+    answerSnapshot!();
+    await bind;
+
+    expect(useChatStore.getState().sessionStatus).toBe("idle");
+    expect(useChatStore.getState().status).not.toBe("streaming");
+    expect(useChatStore.getState().activeResponse?.state).not.toBe("streaming");
+  });
+
+  it("keeps a live turn that starts while a waiting bind snapshot is in flight", async () => {
+    // The snapshot still names the turn that finished; the live edge names the new one.
+    seedSession("conv_new_turn_in_fetch");
+    const sink = pushableStream();
+    const normalFetch = fetchMock.getMockImplementation()!;
+    let answerSnapshot: (() => void) | null = null;
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/v1/sessions/conv_new_turn_in_fetch/stream") {
+        return mockResponse(null, { bodyStream: sink.stream });
+      }
+      if (
+        url.split("?")[0] === "/v1/sessions/conv_new_turn_in_fetch" &&
+        (init?.method ?? "GET") === "GET"
+      ) {
+        return new Promise<Response>((resolve) => {
+          answerSnapshot = () =>
+            resolve(
+              mockResponse({
+                id: "conv_new_turn_in_fetch",
+                agent_id: "agent_xyz",
+                status: "waiting",
+                active_response_id: "resp_finished",
+                created_at: 0,
+                items: [],
+                labels: {},
+              }),
+            );
+        });
+      }
+      return normalFetch(input, init);
+    });
+
+    const bind = useChatStore.getState().switchTo("conv_new_turn_in_fetch");
+    await vi.waitFor(() => expect(answerSnapshot).not.toBeNull());
+    sink.push(
+      sse("session.status", {
+        conversation_id: "conv_new_turn_in_fetch",
+        status: "running",
+        response_id: "resp_live",
+      }),
+    );
+    await vi.waitFor(() =>
+      expect(useChatStore.getState().activeResponse?.responseId).toBe("resp_live"),
+    );
+    answerSnapshot!();
+    await bind;
+
+    expect(useChatStore.getState().sessionStatus).toBe("running");
+    expect(useChatStore.getState().activeResponse?.responseId).toBe("resp_live");
+  });
+
   it("opens the session SSE stream during bind", async () => {
     seedSession("conv_abc");
 

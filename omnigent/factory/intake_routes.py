@@ -40,10 +40,21 @@ def create_intake_router(access: FactoryAccess) -> APIRouter:
             source = access.conversation_store.get_conversation(source_id) if source_id else None
             if source is None:
                 raise not_found()
+            from omnigent.factory.notifications import LEVEL_CAP_ACTOR_KEY
+            from omnigent.server.factory_turn_cap import effective_level_cap, enabled
+
+            factory = available_factory(request)
+            actor = mcp_policy_actor(request, source, user_id)
+            own_project = board_reads.core_project(factory, source.project_id)
+            if enabled(request.app, own_project.user_id):
+                # An outstanding forwarded input caps this route as it caps the tools.
+                cap = effective_level_cap(source.labels, forwarded=True, actor=actor)
+                if cap is not None:
+                    actor = {**(actor or {}), LEVEL_CAP_ACTOR_KEY: str(cap)}
             return intake.file_ticket(
-                available_factory(request),
+                factory,
                 source,
-                mcp_policy_actor(request, source, user_id),
+                actor,
                 intake.FileTicket(project_id=project_id, **body.model_dump()),
             )
 

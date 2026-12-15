@@ -416,6 +416,7 @@ def test_pre_tool_use_fails_closed_when_verdict_unavailable(
     so a server outage / non-2xx / empty / malformed response must fail
     CLOSED (deny) instead of "no opinion" — the bypass reported in #536.
     """
+    monkeypatch.delenv(native_policy_hook.POLICY_UNAVAILABLE_ACTION_ENV, raising=False)
     write_policy_hook_config(bridge_dir, ap_server_url="http://127.0.0.1:8787", ap_auth_headers={})
     monkeypatch.setattr(native_policy_hook, "_EVALUATE_POLICY_RETRY_BUDGET_S", 0.0)
     monkeypatch.setattr(native_policy_hook.httpx, "Client", make_failing_client(mode))

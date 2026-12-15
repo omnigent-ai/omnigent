@@ -30,7 +30,7 @@ from __future__ import annotations
 import logging
 import os
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import jwt
 
@@ -59,8 +59,8 @@ class GitHubTokenSet:
         (usually empty for Apps — permissions are set on the App).
     """
 
-    access_token: str
-    refresh_token: str | None
+    access_token: str = field(repr=False)
+    refresh_token: str | None = field(repr=False)
     expires_at: int | None
     refresh_token_expires_at: int | None
     scopes: str
@@ -90,8 +90,8 @@ class GitHubAppConfig:
 
     app_id: str | None
     client_id: str
-    client_secret: str
-    private_key: str | None
+    client_secret: str = field(repr=False)
+    private_key: str | None = field(repr=False)
     redirect_uri: str
     slug: str | None
 

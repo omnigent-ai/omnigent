@@ -1,9 +1,11 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter, useLocation } from "react-router-dom";
+import { toast } from "sonner";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 import type * as ConversationsModule from "@/hooks/useConversations";
+import type * as ClipboardModule from "@/lib/clipboard";
 import type { Conversation } from "@/hooks/useConversations";
 import type * as SessionModule from "@/hooks/useSession";
 import type * as UnseenModule from "@/hooks/useUnseenConversations";
@@ -19,10 +21,13 @@ import { useRecentSessionSwitchStore } from "@/hooks/useRecentSessionSwitch";
 
 import { resetArchiveNavigationForTests } from "./archiveNavigation";
 import { usePublishOpenSession } from "../openSession";
+import type * as MoveToProjectPickerModule from "./MoveToProjectPicker";
+import type * as MoveToNestPickerModule from "./MoveToNestPicker";
 import { SessionActionHost } from "./SessionActionHost";
 import { requestSessionAction, useSessionActionStore } from "./sessionActionStore";
 
 const writes = vi.hoisted(() => ({
+  realMoves: false,
   pin: vi.fn(),
   mute: vi.fn(),
   move: vi.fn(),
@@ -43,13 +48,43 @@ vi.mock("@/hooks/useConversations", async (importOriginal) => {
     useProjects: () => ({ data: [{ id: "p1", name: "Payments", icon: null }] }),
     useTogglePinnedConversation: mutation(writes.pin),
     useSetConversationMuted: mutation(writes.mute),
-    useMoveToProject: mutation(writes.move),
-    useMoveToNest: mutation(writes.nest),
+    useMoveToProject: () => {
+      const real = actual.useMoveToProject();
+      return writes.realMoves ? real : mutation(writes.move)();
+    },
+    useMoveToNest: () => {
+      const real = actual.useMoveToNest();
+      return writes.realMoves ? real : mutation(writes.nest)();
+    },
     // The viewer's other nest, which the nest picker finds by searching.
     useSessionSearch: () => ({ data: { pages: [{ data: [OTHER_NEST] }] } }),
     useRenameConversation: mutation(writes.rename),
     useArchiveConversation: mutation(writes.archive),
     useStopAndDeleteConversation: mutation(writes.delete),
+  };
+});
+const retainedPick = vi.hoisted(() => ({
+  project: null as ((project: string) => void) | null,
+  nest: null as ((destination: Conversation | null) => void) | null,
+}));
+vi.mock("./MoveToProjectPicker", async (importOriginal) => {
+  const actual = await importOriginal<typeof MoveToProjectPickerModule>();
+  return {
+    ...actual,
+    MoveToProjectPicker: (props: Parameters<typeof actual.MoveToProjectPicker>[0]) => {
+      retainedPick.project = props.onPick;
+      return <actual.MoveToProjectPicker {...props} />;
+    },
+  };
+});
+vi.mock("./MoveToNestPicker", async (importOriginal) => {
+  const actual = await importOriginal<typeof MoveToNestPickerModule>();
+  return {
+    ...actual,
+    MoveToNestPicker: (props: Parameters<typeof actual.MoveToNestPicker>[0]) => {
+      retainedPick.nest = props.onPick;
+      return <actual.MoveToNestPicker {...props} />;
+    },
   };
 });
 // The server's answers to Stop, Leave and an automation's delete, which each test settles.
@@ -71,6 +106,11 @@ vi.mock("@/lib/permissionsApi", async (importOriginal) => ({
   revokePermission: server.revokePermission,
 }));
 const ui = vi.hoisted(() => ({ toast: vi.fn(), viewing: null as string | null }));
+const clipboard = vi.hoisted(() => ({ copyText: vi.fn((_text: string) => Promise.resolve()) }));
+vi.mock("@/lib/clipboard", async (importOriginal) => ({
+  ...(await importOriginal<typeof ClipboardModule>()),
+  copyText: clipboard.copyText,
+}));
 vi.mock("@/components/ui/toast", () => ({ showToast: ui.toast }));
 vi.mock("@/hooks/useSession", async (importOriginal) => ({
   ...(await importOriginal<typeof SessionModule>()),
@@ -128,8 +168,9 @@ function OpenSessionShell() {
 
 /** On the open session's page; `remountHost` mounts the host again in the same app. */
 function renderHost(queryClient = new QueryClient(), info: ServerInfo | "loading" = "loading") {
+  let currentInfo = info;
   const app = (hostMounted: boolean) => (
-    <CapabilitiesProvider info={info}>
+    <CapabilitiesProvider info={currentInfo}>
       <QueryClientProvider client={queryClient}>
         <MemoryRouter initialEntries={["/c/c1"]}>
           <OpenSessionShell />
@@ -141,6 +182,10 @@ function renderHost(queryClient = new QueryClient(), info: ServerInfo | "loading
   );
   const { rerender } = render(app(true));
   return {
+    updateInfo: (nextInfo: ServerInfo) => {
+      currentInfo = nextInfo;
+      rerender(app(true));
+    },
     remountHost: () => {
       rerender(app(false));
       rerender(app(true));
@@ -152,6 +197,9 @@ const location = () => screen.getByTestId("location").textContent;
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
+  writes.realMoves = false;
+  retainedPick.project = null;
+  retainedPick.nest = null;
   useSessionActionStore.setState({ request: null });
   ui.viewing = null;
 });
@@ -197,6 +245,14 @@ describe("SessionActionHost", () => {
     expect(open).toHaveBeenCalledWith("c1");
   });
 
+  it("copies the session's absolute link, as its row does", async () => {
+    const success = vi.spyOn(toast, "success");
+    renderHost();
+    act(() => requestSessionAction(SESSION, "copy-link"));
+    expect(clipboard.copyText).toHaveBeenCalledWith(`${window.location.origin}/c/c1`);
+    await waitFor(() => expect(success).toHaveBeenCalledWith("Link copied"));
+  });
+
   it("asks nothing of the server for a session still being created", () => {
     renderHost();
     const draft: Conversation = { ...SESSION, id: "temp:example", provisional: true };
@@ -221,7 +277,10 @@ describe("SessionActionHost", () => {
   it("renames from its dialog", async () => {
     renderHost();
     act(() => requestSessionAction(SESSION, "rename"));
-    const field = await screen.findByTestId("rename-session-input");
+    const field = await screen.findByTestId<HTMLInputElement>("rename-session-input");
+    // ⌘K's Rename opens with the name selected, ready to replace.
+    await waitFor(() => expect(field).toHaveFocus());
+    expect([field.selectionStart, field.selectionEnd]).toEqual([0, "Fix the parser".length]);
     fireEvent.change(field, { target: { value: "Parser rewrite" } });
     fireEvent.submit(field.closest("form")!);
     expect(writes.rename).toHaveBeenCalledWith({ id: "c1", title: "Parser rewrite" });
@@ -236,6 +295,91 @@ describe("SessionActionHost", () => {
     fireEvent.keyDown(input, { key: "Enter" });
     expect(writes.move).toHaveBeenCalledWith({ id: "c1", project: "Payments" });
   });
+
+  it.each(
+    (["project", "join", "remove"] as const).flatMap((action) =>
+      [false, true].map((activateFactory) => ({ action, activateFactory })),
+    ),
+  )(
+    "checks retained move acceptance against live availability: %j",
+    async ({ action, activateFactory }) => {
+      writes.realMoves = true;
+      const session: Conversation = {
+        ...SESSION,
+        labels: { "omnigent.project_identity_id": "reviewer-role" },
+        ...(action === "remove"
+          ? { family: { id: "f1", representative_id: "c0", pinned: false } }
+          : {}),
+      };
+      const patches: unknown[] = [];
+      const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+        const path = new URL(
+          input instanceof Request ? input.url : String(input),
+          window.location.origin,
+        ).pathname;
+        if (path === "/v1/projects")
+          return Promise.resolve(
+            Response.json({ object: "list", data: [{ id: "p1", name: "Payments" }] }),
+          );
+        if (path === "/v1/sessions/c1" && init?.method === "PATCH") {
+          patches.push(JSON.parse(String(init.body)));
+          return Promise.resolve(Response.json(session));
+        }
+        throw new Error(`Unexpected request: ${init?.method ?? "GET"} ${path}`);
+      });
+      onTestFinished(() => fetchSpy.mockRestore());
+      const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const info = {
+        ...FALLBACK_SERVER_INFO,
+        factory_available: false,
+        session_nest_moves: true,
+        sibling_sessions: true,
+      };
+      const host = renderHost(queryClient, info);
+      act(() =>
+        requestSessionAction(session, action === "project" ? "move-to-project" : "move-to-nest"),
+      );
+      let input = await screen.findByRole("combobox");
+      const search = action === "project" ? "payments" : action === "join" ? "release" : "remove";
+      fireEvent.change(input, {
+        target: {
+          value: search,
+        },
+      });
+      await screen.findByRole("option", {
+        name:
+          action === "project"
+            ? /Payments/
+            : action === "join"
+              ? /Release prep/
+              : /Remove from nest/,
+      });
+      const acceptProject = retainedPick.project;
+      const acceptNest = retainedPick.nest;
+      if (activateFactory) {
+        host.updateInfo({ ...info, factory_available: true });
+        expect(screen.queryByRole("combobox")).toBeNull();
+        await act(async () => {
+          if (action === "project") acceptProject!("Payments");
+          else acceptNest!(action === "join" ? OTHER_NEST : null);
+        });
+        await waitFor(() => expect(queryClient.isMutating()).toBe(0));
+        expect(patches).toEqual([]);
+        host.updateInfo(info);
+        input = await screen.findByRole("combobox");
+        fireEvent.change(input, { target: { value: search } });
+        await screen.findByRole("option");
+      }
+      fireEvent.keyDown(input, { key: "Enter" });
+      await waitFor(() => expect(patches).toHaveLength(1));
+      await waitFor(() => expect(queryClient.isMutating()).toBe(0));
+      const expected =
+        action === "project"
+          ? { project_id: "p1", labels: { omni_project: "" } }
+          : { nest_source_id: action === "join" ? "c2" : null };
+      expect(patches).toEqual([expected]);
+    },
+  );
 
   describe("on a server that moves nests", () => {
     const nests = {

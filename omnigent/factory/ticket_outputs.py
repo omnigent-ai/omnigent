@@ -20,9 +20,10 @@ OUTPUT_TYPES = (PULL_REQUEST_OUTPUT,)
 #: Most outputs one comment or edit adds.
 OUTPUTS_MAX = 10
 OUTPUT_URL_MAX_CHARS = 2_048
+PULL_REQUEST_PATH_ALIASES = ("pull", "pull-requests", "merge_requests")
 # Another code host's pull request, up to its number.
 _PULL_REQUEST_PATH = re.compile(
-    r"(.+?/(?:pull|pull-requests|merge_requests)/[1-9][0-9]*)(?:/.*)?$"
+    rf"(.+?/(?:{'|'.join(PULL_REQUEST_PATH_ALIASES)})/[1-9][0-9]*)(?:/.*)?$"
 )
 
 

@@ -26,11 +26,12 @@ function renderTree(
     folderActions?: (path: string) => readonly DiffReviewFileAction[];
     appearance?: "default" | "reference";
     files?: readonly DiffReviewFile[];
+    activePath?: string | null;
   } = {},
 ) {
   const navigate = vi.fn();
   const { files = [file(FIRST), file(SECOND)], ...rest } = extra;
-  render(
+  const tree = (activePath: string | null | undefined) => (
     <DiffReviewTree
       files={files}
       navigate={navigate}
@@ -39,9 +40,13 @@ function renderTree(
       searchFocusRequest={0}
       dark={false}
       {...rest}
-    />,
+      activePath={activePath}
+    />
   );
-  return { navigate };
+  const view = render(tree(extra.activePath));
+  /** The review now shows `path` at its top, as when the reader scrolls to it. */
+  const show = (path: string | null) => view.rerender(tree(path));
+  return { navigate, show };
 }
 
 /** A key on a row, composed so it reaches the tree's host as a real keypress does. */
@@ -367,5 +372,41 @@ describe("picking a file in the tree", () => {
     fireEvent.click(await findTreeRow(FIRST), modifier());
     await act(async () => {});
     expect(navigate).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("the file the review shows", () => {
+  it("marks the file at the review's top in the tree, as the reader scrolls, going nowhere", async () => {
+    const { navigate, show } = renderTree({ activePath: FIRST });
+    await findTreeRow(FIRST);
+    await waitFor(() => expect(selectedPaths()).toEqual([FIRST]));
+    show(SECOND);
+    await waitFor(() => expect(selectedPaths()).toEqual([SECOND]));
+    // Following the review moves neither it nor the keyboard.
+    expect(navigate).not.toHaveBeenCalled();
+    expect(focusedRowPath()).toBeUndefined();
+  });
+
+  it("moves the mark off a picked file once the reader scrolls past it", async () => {
+    const { navigate, show } = renderTree({ activePath: FIRST });
+    fireEvent.click(await findTreeRow(SECOND));
+    await waitFor(() => expect(navigate.mock.calls).toEqual([[SECOND]]));
+    show(SECOND);
+    // The reader scrolls on, past the file they picked.
+    show(FIRST);
+    await waitFor(() => expect(selectedPaths()).toEqual([FIRST]));
+    expect(navigate.mock.calls).toEqual([[SECOND]]);
+    // The marked file's row, clicked, goes back to its start as a picked file's does.
+    fireEvent.click(await findTreeRow(FIRST));
+    await waitFor(() => expect(navigate.mock.calls).toEqual([[SECOND], [FIRST]]));
+  });
+
+  it("leaves the selection alone while the review names no file the tree lists", async () => {
+    const { show } = renderTree({ activePath: FIRST });
+    await waitFor(() => expect(selectedPaths()).toEqual([FIRST]));
+    show("src/hidden-by-a-filter.ts");
+    show(null);
+    await act(async () => {});
+    expect(selectedPaths()).toEqual([FIRST]);
   });
 });

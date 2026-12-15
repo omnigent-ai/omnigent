@@ -12,9 +12,11 @@ import pytest
 
 from omnigent.harnesses.codex_native import forwarder as fwd
 from omnigent.inner.databricks_executor import DatabricksAuthError
+from omnigent.util import http_retry
 from tests.harnesses.codex_native.forwarder._support import (
     _RaisingPostClient,
     _RecordingClient,
+    _usage_event,
 )
 
 
@@ -704,3 +706,180 @@ async def test_post_session_event_records_connectivity_failure_for_watchdog(
         assert "No route to host" in detail
     finally:
         health.clear()
+
+
+def test_post_retry_delay_waits_for_retry_after_and_spreads_out() -> None:
+    """A 429's Retry-After sets the wait; every wait is jittered so sessions don't sync."""
+    limited = httpx.Response(429, headers={"Retry-After": "6"})
+    waits = [fwd._post_retry_delay(1, limited) for _ in range(20)]
+    assert all(6.0 <= wait_s <= 7.2 for wait_s in waits)
+    assert len(set(waits)) > 1
+    backoff = [fwd._post_retry_delay(3) for _ in range(20)]
+    assert all(0.2 <= wait_s <= 0.4 for wait_s in backoff)
+    assert len(set(backoff)) > 1
+    # A short hint is a floor: the eighth attempt still waits half to all of 12.8 s.
+    short_hint = httpx.Response(429, headers={"Retry-After": "1"})
+    assert all(6.4 <= fwd._post_retry_delay(8, short_hint) <= 12.8 for _ in range(20))
+
+
+def _rate_limited_client(
+    monkeypatch: pytest.MonkeyPatch, statuses: list[int], headers: dict[str, str] | None = None
+) -> tuple[httpx.AsyncClient, list[str], list[float]]:
+    """Return a client answering *statuses* in order, the posted event types, and the sleeps.
+
+    Sleeps advance the rate-limit gate's clock instead of waiting, and jitter is pinned so
+    each wait equals its backoff step.
+    """
+    monkeypatch.setattr(http_retry.random, "random", lambda: 1.0)
+    now = [100.0]
+    monkeypatch.setattr(http_retry, "_clock", lambda: now[0])
+    slept: list[float] = []
+    posted: list[str] = []
+    replies = iter(statuses)
+
+    async def _advance(delay: float) -> None:
+        slept.append(round(delay, 3))
+        now[0] += delay
+
+    def _handle(request: httpx.Request) -> httpx.Response:
+        posted.append(json.loads(request.content)["type"])
+        return httpx.Response(next(replies), headers=headers, json={})
+
+    monkeypatch.setattr(fwd, "_sleep", _advance)
+    client = httpx.AsyncClient(transport=httpx.MockTransport(_handle), base_url="http://test")
+    return client, posted, slept
+
+
+@pytest.mark.asyncio
+async def test_a_rate_limit_is_one_backoff_for_every_post_on_the_client(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A 429 holds back the client's next post too, whose own 429 keeps doubling the wait."""
+    client, posted, slept = _rate_limited_client(monkeypatch, [429, 429, 202])
+    async with client:
+        delta = await fwd._post_session_event_inner(
+            client, "conv_x", event_type="external_output_text_delta", data={}, max_attempts=1
+        )
+        # A one-shot post isn't sent while the gate is closed.
+        skipped = await fwd._post_session_event_inner(
+            client, "conv_x", event_type="external_output_text_delta", data={}, max_attempts=1
+        )
+        status = await fwd._post_session_event_inner(
+            client, "conv_x", event_type="external_session_status", data={"status": "running"}
+        )
+
+    assert delta.response is not None and delta.response.status_code == 429
+    assert skipped.response is None
+    assert status.response is not None and status.response.status_code == 202
+    assert posted == [
+        "external_output_text_delta",
+        "external_session_status",
+        "external_session_status",
+    ]
+    assert slept == [1.0, 2.0]
+
+
+@pytest.mark.asyncio
+async def test_a_bounded_event_outlasts_its_attempts_while_rate_limited(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """429s don't use up a status event's three attempts, so a rate limit can't drop it."""
+    client, posted, slept = _rate_limited_client(monkeypatch, [429, 429, 429, 429, 202])
+    async with client:
+        result = await fwd._post_session_event_inner(
+            client, "conv_x", event_type="external_session_status", data={"status": "running"}
+        )
+
+    assert result.response is not None and result.response.status_code == 202
+    assert len(posted) == 5
+    assert slept == [1.0, 2.0, 4.0, 8.0]
+
+
+@pytest.mark.asyncio
+async def test_a_post_waits_again_when_another_post_extends_the_rate_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A post sleeping at the gate re-checks it, so a 429 that lands meanwhile holds it too."""
+    client, posted, slept = _rate_limited_client(monkeypatch, [202])
+    now = [100.0]
+    monkeypatch.setattr(http_retry, "_clock", lambda: now[0])
+    gate = fwd._rate_limit_gate(client)
+    gate.record_rate_limit(httpx.Response(429))  # closed until 101
+
+    async def _advance(delay: float) -> None:
+        slept.append(round(delay, 3))
+        if len(slept) == 1:
+            # Halfway through the wait, another post on this client gets a 429.
+            now[0] += 0.5
+            gate.record_rate_limit(httpx.Response(429))  # now closed until 102.5
+            delay -= 0.5
+        now[0] += delay
+
+    monkeypatch.setattr(fwd, "_sleep", _advance)
+    async with client:
+        result = await fwd._post_session_event_inner(
+            client, "conv_x", event_type="external_session_status", data={"status": "idle"}
+        )
+
+    assert result.response is not None and result.response.status_code == 202
+    assert slept == [1.0, 1.5]
+    assert posted == ["external_session_status"]
+
+
+@pytest.mark.asyncio
+async def test_a_shutting_down_forwarder_does_not_wait_out_a_rate_limit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The final usage flush gives up under a sustained 429 and leaves the usage for replay."""
+    client, posted, slept = _rate_limited_client(
+        monkeypatch, [429] * 10, headers={"Retry-After": "120"}
+    )
+    coalescer = fwd._SessionUsageCoalescer(client, "conv_x", model="gpt-5.5")
+    coalescer.record(_usage_event("thread_123", (10, 0, 5), (10, 0, 5))["params"])
+    fwd._mark_closing(client)
+    token = fwd._dead_letter_dir.set(tmp_path)
+    try:
+        async with client:
+            await asyncio.wait_for(coalescer.close(), timeout=5)
+    finally:
+        fwd._dead_letter_dir.reset(token)
+        fwd._reset_forward_health()
+
+    assert posted == ["external_session_usage"]
+    # Not even the server's 120 s hint holds up shutdown.
+    assert slept == []
+    dead_letters = (tmp_path / "dead_letter.jsonl").read_text().splitlines()
+    assert [json.loads(line)["event_type"] for line in dead_letters] == ["external_session_usage"]
+
+
+@pytest.mark.asyncio
+async def test_shutdown_wakes_a_post_already_waiting_out_a_rate_limit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A usage flush waiting at the gate when shutdown begins leaves the usage for replay."""
+    client, posted, _slept = _rate_limited_client(
+        monkeypatch, [429] * 10, headers={"Retry-After": "120"}
+    )
+    waiting = asyncio.Event()
+
+    async def _wait_until_cancelled(delay: float) -> None:
+        waiting.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(fwd, "_sleep", _wait_until_cancelled)
+    coalescer = fwd._SessionUsageCoalescer(client, "conv_x", model="gpt-5.5")
+    coalescer.record(_usage_event("thread_123", (10, 0, 5), (10, 0, 5))["params"])
+    token = fwd._dead_letter_dir.set(tmp_path)
+    try:
+        async with client:
+            flush = asyncio.create_task(coalescer.close())
+            await asyncio.wait_for(waiting.wait(), timeout=5)
+            fwd._mark_closing(client)
+            await asyncio.wait_for(flush, timeout=5)
+    finally:
+        fwd._dead_letter_dir.reset(token)
+        fwd._reset_forward_health()
+
+    assert posted == ["external_session_usage"]
+    dead_letters = (tmp_path / "dead_letter.jsonl").read_text().splitlines()
+    assert [json.loads(line)["event_type"] for line in dead_letters] == ["external_session_usage"]

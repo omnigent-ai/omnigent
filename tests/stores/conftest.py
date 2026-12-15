@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -55,3 +56,13 @@ def artifact_store(tmp_path: Path) -> LocalArtifactStore:
     :returns: A LocalArtifactStore in a temp directory.
     """
     return LocalArtifactStore(str(tmp_path / "artifacts"))
+
+
+@pytest.fixture(autouse=True)
+def _close_volume_stores() -> Iterator[None]:
+    """Close every volume space store a test made through the fake's factory."""
+    yield
+    from tests.stores import fake_databricks_files as fake_module
+
+    while fake_module.OPEN_STORES:
+        fake_module.OPEN_STORES.pop().close()

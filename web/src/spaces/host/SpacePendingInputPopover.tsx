@@ -12,6 +12,7 @@ import { XIcon } from "lucide-react";
 
 import { PendingApprovalCard, useApprovalVerdicts } from "@/components/approvals/pendingApprovals";
 import { Button } from "@/components/ui/button";
+import { useIOSNativeKeyboardInset } from "@/hooks/useIOSNativeKeyboardInset";
 import { OWNS_COMMAND_ENTER_ATTRIBUTE } from "@/hooks/useApproveHotkey";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import type { InboxItem } from "@/lib/inbox";
@@ -21,8 +22,9 @@ import { cn } from "@/lib/utils";
 const WIDTH = 480;
 // The space chooses where the popover opens, so it could place an answer under a click the viewer
 // meant for the space. A pointer press reaches a control only when the popover hasn't changed for
-// this long: no DOM change, resize, move or held press since it was armed.
-export const SPACE_PENDING_INPUT_ARM_DELAY_MS = 600;
+// this long: no DOM change, resize, move or held press since it was armed. The popover shows this
+// wait as "Ready in a moment". A rejected press restarts it, so a stream of clicks never answers.
+export const SPACE_PENDING_INPUT_ARM_DELAY_MS = 250;
 
 // What a press can activate inside the cards.
 const CONTROLS =
@@ -32,12 +34,20 @@ function controlOf(target: EventTarget | null): Element | null {
   return target instanceof Element ? target.closest(CONTROLS) : null;
 }
 
+// A press on a label's text is pressed on the label, but its click is passed on to the input
+// inside it, so that click counts for the label's press too.
+function pressesControl(control: Element, target: EventTarget | null): boolean {
+  if (controlOf(target) === control) return true;
+  return control instanceof HTMLLabelElement && target instanceof Node && control.contains(target);
+}
+
 // Menus and dialogs a card opens render outside the popover; a click there stays in it.
 const CARD_LAYERS =
   '[data-radix-popper-content-wrapper], [role="menu"], [role="listbox"], [role="dialog"]';
 
 /** Host-owned approval UI for a space's pending session, beside the element the space named. */
 export function SpacePendingInputPopover({
+  spaceName,
   title,
   items,
   failed = false,
@@ -46,6 +56,8 @@ export function SpacePendingInputPopover({
   areaRef,
   onClose,
 }: {
+  /** The space that asked, named first so the viewer knows what needs them. */
+  spaceName: string;
   /** The session's name, as the sidebar shows it. */
   title: string;
   /** The session's waiting prompts. */
@@ -58,10 +70,14 @@ export function SpacePendingInputPopover({
   anchor: SpaceSelectionRect;
   /** The space's area, which the popover stays inside. */
   areaRef: RefObject<HTMLElement | null>;
-  onClose: () => void;
+  /** Closes the popover; `returnFocus` says whether focus should go back to the space's element. */
+  onClose: (returnFocus: boolean) => void;
 }) {
+  const holdsFocusRef = useRef(false);
   const isMobile = useIsMobileViewport();
-  const { verdictFor, makeSubmit } = useApprovalVerdicts(items, snapshotVersionKey);
+  // On iOS the docked keyboard covers the sheet's bottom, so the sheet sits above it.
+  const keyboardInset = useIOSNativeKeyboardInset(isMobile);
+  const { verdictFor, failureFor, makeSubmit } = useApprovalVerdicts(items, snapshotVersionKey);
   const frameRef = useRef<HTMLDivElement>(null);
   const cardsRef = useRef<HTMLDivElement>(null);
   const [area, setArea] = useState({ width: 0, height: 0 });
@@ -90,21 +106,48 @@ export function SpacePendingInputPopover({
       const clicked = event.target;
       if (clicked instanceof Node && frameRef.current?.contains(clicked)) return;
       if (clicked instanceof Element && clicked.closest(CARD_LAYERS)) return;
-      onCloseRef.current();
+      // A click elsewhere keeps focus where the viewer put it.
+      holdsFocusRef.current = false;
+      onCloseRef.current(false);
     };
     const closeOnFrameFocus = () => {
       // The window blurs when focus moves into the space's frame.
       window.setTimeout(() => {
-        if (document.activeElement?.tagName === "IFRAME") onCloseRef.current();
+        if (document.activeElement?.tagName === "IFRAME") onCloseRef.current(false);
       }, 0);
     };
+    const trackFocus = (event: FocusEvent) => {
+      if (event.target instanceof Node && !frameRef.current?.contains(event.target)) {
+        holdsFocusRef.current = false;
+      }
+    };
     document.addEventListener("pointerdown", closeOutside, true);
+    document.addEventListener("focusin", trackFocus, true);
     window.addEventListener("blur", closeOnFrameFocus);
     return () => {
       document.removeEventListener("pointerdown", closeOutside, true);
+      document.removeEventListener("focusin", trackFocus, true);
       window.removeEventListener("blur", closeOnFrameFocus);
     };
-  }, []);
+  }, [holdsFocusRef]);
+
+  // Focus inside the popover is lost when an answer removes it. Place it on the space's frame
+  // container (not the iframe itself) so Tab enters the space without granting gesture eligibility.
+  useEffect(
+    () => () => {
+      const active = document.activeElement;
+      const stillOwnsFocus =
+        holdsFocusRef.current &&
+        (active === null ||
+          active === document.body ||
+          active === document.documentElement ||
+          frameRef.current?.contains(active) === true);
+      if (stillOwnsFocus) {
+        areaRef.current?.focus({ preventScroll: true });
+      }
+    },
+    [areaRef, holdsFocusRef],
+  );
 
   // It takes focus, so Escape closes it from wherever the click that opened it left focus.
   useEffect(() => {
@@ -151,6 +194,12 @@ export function SpacePendingInputPopover({
       window.clearTimeout(armTimerRef.current);
     };
   }, [rearm]);
+  // Escape and Close return focus to the space's frame.
+  // A click outside keeps focus where the viewer put it.
+  const closeToSpace = () => {
+    areaRef.current?.querySelector("iframe")?.focus({ preventScroll: true });
+    onCloseRef.current(true);
+  };
   const placement = isMobile ? "sheet" : `${position.left},${position.top}`;
   useLayoutEffect(rearm, [placement, rearm]);
 
@@ -178,10 +227,8 @@ export function SpacePendingInputPopover({
     if (!press.quiet) event.preventDefault();
   };
   const onClick = (event: MouseEvent) => {
-    const press = pressRef.current;
-    pressRef.current = null;
     if (event.detail === 0) return;
-    if (press?.quiet && controlOf(event.target) === press.control) return;
+    if (pressRef.current?.quiet && pressesControl(pressRef.current.control, event.target)) return;
     event.preventDefault();
     event.stopPropagation();
   };
@@ -190,18 +237,33 @@ export function SpacePendingInputPopover({
       ref={frameRef}
       role="dialog"
       tabIndex={-1}
+      onFocus={() => {
+        holdsFocusRef.current = true;
+      }}
+      onBlur={(event) => {
+        // Focus moving to an element outside the popover (not a blur to nothing) releases it.
+        const next = event.relatedTarget;
+        if (next instanceof Node && !frameRef.current?.contains(next))
+          holdsFocusRef.current = false;
+      }}
       // The shell's Cmd/Ctrl+Enter would answer the open chat's prompt while this is open.
       {...{ [OWNS_COMMAND_ENTER_ATTRIBUTE]: "" }}
-      aria-label={`Answer ${title}`}
+      aria-label={`${spaceName} needs you`}
       data-testid="space-pending-input-popover"
       onKeyDown={(event) => {
         if (event.key !== "Escape" || event.defaultPrevented) return;
         event.preventDefault();
-        onClose();
+        closeToSpace();
       }}
       style={
         isMobile
-          ? undefined
+          ? keyboardInset > 0
+            ? {
+                bottom: keyboardInset,
+                // The keyboard covers the bottom, so the sheet's header must stay above it.
+                maxHeight: `calc(100vh - ${keyboardInset}px - env(safe-area-inset-top, 0px))`,
+              }
+            : undefined
           : {
               left: position.left,
               top: position.top,
@@ -212,20 +274,24 @@ export function SpacePendingInputPopover({
       className={cn(
         "z-30 flex flex-col overflow-y-auto rounded-xl border border-border bg-background shadow-lg outline-none",
         isMobile
-          ? "fixed inset-x-0 bottom-0 max-h-[80vh] rounded-b-none border-x-0 border-b-0"
+          ? "fixed inset-x-0 bottom-0 max-h-[80vh] rounded-b-none border-x-0 border-b-0 pb-[var(--omnigent-safe-bottom)]"
           : "absolute",
       )}
     >
       <div className="flex items-center gap-2 px-3 pt-2 text-sm text-muted-foreground">
-        <span className="min-w-0 flex-1 truncate">{title}</span>
+        <span className="min-w-0 flex-1">
+          <span className="block truncate font-medium text-foreground">{spaceName} needs you</span>
+          <span className="block truncate text-xs">{title}</span>
+        </span>
         <Button
           type="button"
           variant="ghost"
           size="icon-xs"
           aria-label="Close"
           title="Close"
+          className="mobile-touch-target"
           componentId="spaces.pending_input_popover.close"
-          onClick={onClose}
+          onClick={closeToSpace}
         >
           <XIcon className="size-3.5" />
         </Button>
@@ -237,8 +303,13 @@ export function SpacePendingInputPopover({
         onPointerDownCapture={onPointerDown}
         onPointerUpCapture={onPointerUp}
         onClickCapture={onClick}
-        className="flex flex-col gap-3 p-3"
+        className="group flex flex-col gap-3 p-3 not-data-[armed]:opacity-50"
       >
+        {items.length > 0 && (
+          <p className="text-sm text-muted-foreground group-data-[armed]:invisible">
+            Ready in a moment
+          </p>
+        )}
         {items.length === 0 ? (
           failed ? (
             <p role="alert" className="text-sm text-destructive">
@@ -253,6 +324,7 @@ export function SpacePendingInputPopover({
               key={item.elicitation.elicitationId}
               item={item}
               verdict={verdictFor(item)}
+              sendFailure={failureFor(item)}
               onSubmit={makeSubmit(item)}
             />
           ))

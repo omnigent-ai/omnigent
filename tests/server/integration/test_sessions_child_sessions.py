@@ -483,7 +483,8 @@ async def test_session_snapshot_replays_only_visible_descendant_pending_elicitat
     hides its subtree, sessions beside or above the snapshotted one are not
     its descendants, and neither are sessions in another tree. An
     intermediate sub-agent with no prompt of its own still links its
-    descendants to the snapshotted session.
+    descendants to the snapshotted session. Recording the pending sessions'
+    roots, as the ancestor mirror does, changes none of these snapshots.
 
     :param client: The test HTTP client.
     :param db_uri: Per-test SQLite database URI.
@@ -516,7 +517,7 @@ async def test_session_snapshot_replays_only_visible_descendant_pending_elicitat
         title="researcher:other-task",
         agent_id=other["agent_id"],
     )
-    for prompted in (
+    prompted_sessions = (
         worker,
         worker_task,
         archived,
@@ -524,7 +525,8 @@ async def test_session_snapshot_replays_only_visible_descendant_pending_elicitat
         sibling,
         quiet_task,
         other_task,
-    ):
+    )
+    for prompted in prompted_sessions:
         pending_elicitations.record_publish(
             prompted.id,
             {
@@ -534,12 +536,15 @@ async def test_session_snapshot_replays_only_visible_descendant_pending_elicitat
             },
         )
 
-    async def replayed(session_id: str) -> set[str]:
+    async def pending_prompts(session_id: str) -> list[dict[str, Any]]:
         resp = await client.get(f"/v1/sessions/{session_id}")
         assert resp.status_code == 200, resp.text
+        return resp.json()["pending_elicitations"]
+
+    async def replayed(session_id: str) -> set[str]:
         return {
             prompt["params"]["target_session_id"]
-            for prompt in resp.json()["pending_elicitations"]
+            for prompt in await pending_prompts(session_id)
             if "target_session_id" in prompt["params"]
         }
 
@@ -549,6 +554,97 @@ async def test_session_snapshot_replays_only_visible_descendant_pending_elicitat
     assert await replayed(worker_task.id) == set()
     assert await replayed(quiet.id) == {quiet_task.id}
     assert await replayed(other["id"]) == {other_task.id}
+
+    snapshotted = (session["id"], worker.id, sibling.id, worker_task.id, quiet.id, other["id"])
+    unrecorded = [await pending_prompts(session_id) for session_id in snapshotted]
+    for prompted in prompted_sessions:
+        pending_elicitations.record_root(prompted.id, prompted.root_conversation_id)
+    assert [await pending_prompts(session_id) for session_id in snapshotted] == unrecorded
+
+
+async def test_session_snapshot_skips_other_trees_pending_sessions_unread(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A snapshot doesn't read another tree's pending sessions once their roots are recorded.
+
+    Publishing a prompt records the root of its session and of every ancestor
+    the mirror reads, so a snapshot drops other trees' pending sessions before
+    its batch reads, however many sessions on the server are waiting. Nested
+    prompts in the snapshotted tree still replay, and a session whose root
+    isn't recorded yet is read as before.
+
+    :param client: The test HTTP client.
+    :param db_uri: Per-test SQLite database URI.
+    :param monkeypatch: Records the ids each batch read asks for.
+    """
+    session = await _create_parent_session(client, agent_name="snapshot-own-tree")
+    other = await _create_parent_session(client, agent_name="snapshot-unread-tree")
+    conv_store = SqlAlchemyConversationStore(db_uri)
+
+    def seed(title: str, parent_id: str) -> Conversation:
+        return _seed_child(
+            conv_store=conv_store,
+            parent_id=parent_id,
+            title=title,
+            agent_id=session["agent_id"],
+        )
+
+    worker = seed("researcher:worker", session["id"])
+    worker_task = seed("researcher:worker-task", worker.id)
+    other_worker = seed("researcher:other-worker", other["id"])
+    other_task = seed("researcher:other-task", other_worker.id)
+    unrecorded = seed("researcher:unrecorded", other["id"])
+
+    def park(prompted_id: str) -> dict[str, Any]:
+        event = {
+            "type": "response.elicitation_request",
+            "elicitation_id": f"elicit_{prompted_id}",
+            "params": {"mode": "form", "message": "Approve"},
+        }
+        session_stream.publish(prompted_id, event)
+        return event
+
+    # As every publisher does: the session's own stream, then the ancestor mirror.
+    # The other root waits on a prompt of its own.
+    for prompted_id in (worker_task.id, other_task.id, other["id"]):
+        sessions_module._publish_elicitation_request_to_ancestors(
+            conv_store, prompted_id, park(prompted_id)
+        )
+    # Parked, but its mirror hasn't recorded a root yet.
+    park(unrecorded.id)
+
+    read_ids: list[str] = []
+    get_conversations = SqlAlchemyConversationStore.get_conversations
+
+    def recording_get_conversations(
+        store: SqlAlchemyConversationStore, conversation_ids: list[str], **kwargs: Any
+    ) -> dict[str, Conversation]:
+        read_ids.extend(conversation_ids)
+        return get_conversations(store, conversation_ids, **kwargs)
+
+    monkeypatch.setattr(
+        SqlAlchemyConversationStore, "get_conversations", recording_get_conversations
+    )
+
+    async def replayed(session_id: str) -> set[str]:
+        read_ids.clear()
+        resp = await client.get(f"/v1/sessions/{session_id}")
+        assert resp.status_code == 200, resp.text
+        return {
+            prompt["params"]["target_session_id"]
+            for prompt in resp.json()["pending_elicitations"]
+            if "target_session_id" in prompt["params"]
+        }
+
+    assert await replayed(session["id"]) == {worker_task.id}
+    assert not {other["id"], other_worker.id, other_task.id} & set(read_ids)
+    assert unrecorded.id in read_ids
+
+    assert await replayed(other["id"]) == {other_task.id, unrecorded.id}
+    assert not {session["id"], worker.id, worker_task.id} & set(read_ids)
 
 
 async def test_late_ancestor_mirror_keeps_child_current_elicitation(
@@ -1917,6 +2013,8 @@ async def test_native_subagent_message_uses_native_terminal_forward(
                 "harness": harness,
                 "agent_id": parent["agent_id"],
                 "agent_revision": parent_agent.bundle_location,
+                # The server's live host-Chrome answer (off here).
+                "chrome_browser_agent_tools": False,
                 "pending_id": message_body["pending_id"],
                 "delivery_attempt_id": forwarded_event["delivery_attempt_id"],
                 "input_enqueued_at_ms": forwarded_event["input_enqueued_at_ms"],
@@ -2533,16 +2631,19 @@ async def test_subagent_message_heals_stale_runner_binding_via_parent(
     assert healed_for == [child["id"]], "heal was not invoked for the stale child"
 
 
-async def test_subagent_message_503s_when_heal_finds_no_live_ancestor(
+async def test_subagent_message_is_rejected_when_heal_finds_no_live_ancestor(
     client: httpx.AsyncClient,
+    db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
     When both the child's runner and the parent runner are unavailable, the
-    message-send path still returns 503 — recovery must not silently pick an
-    unrelated runner.
+    message is recorded once as a rejected turn — recovery must not silently
+    pick an unrelated runner.
     """
     child = await _create_native_child(client, name="msg-heal-no-ancestor")
+    store = SqlAlchemyConversationStore(db_uri)
+    runner_before = store.get_conversation(child["id"]).runner_id
 
     async def _runner_none(*_args: Any, **_kwargs: Any) -> None:
         return None
@@ -2563,7 +2664,14 @@ async def test_subagent_message_503s_when_heal_finds_no_live_ancestor(
         },
     )
 
-    assert resp.status_code == 503, resp.text
+    assert resp.status_code == 202, resp.text
+    reply = resp.json()
+    assert reply["rejected"] is True, reply
+    items = (await client.get(f"/v1/sessions/{child['id']}/items")).json()["data"]
+    assert [i["id"] for i in items if i["type"] == "message"] == [reply["item_id"]], items
+    assert [i["code"] for i in items if i["type"] == "error"] == ["runner_failed_to_start"], items
+    # Nothing was dispatched elsewhere: the child stays bound to its own runner.
+    assert store.get_conversation(child["id"]).runner_id == runner_before
 
 
 @pytest.mark.parametrize("event_type", ["message", "retry_session"])
@@ -3237,3 +3345,61 @@ async def test_child_sessions_descendants_breaks_timestamp_ties_like_a_walk(
     kept = _limit_children_per_parent(body["data"], session["id"], 1)
     walked = await _walk_levels(client, session["id"], 3, limit=1)
     assert [(row["id"], row["parent_id"]) for row in kept] == walked
+
+
+# ── Empty pagination cursors ─────────────────────────────
+
+
+@pytest.mark.parametrize("empty_cursor", ["after", "before"])
+async def test_child_sessions_empty_cursor_behaves_like_omitted(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    empty_cursor: str,
+) -> None:
+    """``?after=`` / ``?before=`` (empty string) is the same as omitting the cursor.
+
+    Clients that build query strings from an unset cursor send an empty
+    value. That must not reach the store as a malformed session id.
+
+    :param client: The test HTTP client.
+    :param db_uri: Per-test SQLite database URI.
+    :param empty_cursor: Which cursor parameter to send empty.
+    """
+    session = await _create_parent_session(client)
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    for suffix in ("a", "b", "c"):
+        _seed_child(
+            conv_store=conv_store,
+            parent_id=session["id"],
+            title=f"researcher:{suffix}",
+            agent_id=session["agent_id"],
+        )
+    url = f"/v1/sessions/{session['id']}/child_sessions"
+
+    omitted = await client.get(url, params={"limit": 2})
+    with_empty = await client.get(url, params={"limit": 2, empty_cursor: ""})
+
+    assert with_empty.status_code == 200, with_empty.text
+    assert with_empty.json()["data"] == omitted.json()["data"]
+    assert len(with_empty.json()["data"]) == 2
+    assert with_empty.json()["has_more"] is True
+
+
+async def test_child_sessions_empty_cursor_with_descendants_behaves_like_omitted(
+    client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """An empty ``after`` on the ``descendants`` walk starts from the first page.
+
+    :param client: The test HTTP client.
+    :param db_uri: Per-test SQLite database URI.
+    """
+    session = await _create_parent_session(client)
+    _seed_tree(SqlAlchemyConversationStore(db_uri), session["id"])
+    url = f"/v1/sessions/{session['id']}/child_sessions"
+
+    omitted = await client.get(url, params={"descendants": "true"})
+    with_empty = await client.get(url, params={"descendants": "true", "after": ""})
+
+    assert with_empty.status_code == 200, with_empty.text
+    assert with_empty.json()["data"] == omitted.json()["data"]

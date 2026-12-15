@@ -13,11 +13,13 @@ from omnigent.db.db_models import SqlFile, Uuid16, current_workspace_id, normali
 from omnigent.db.keyset import keyset_after
 from omnigent.db.query_context import query_name_scope
 from omnigent.db.utils import (
+    SchemaPolicy,
     generate_file_id,
     get_or_create_engine,
     make_named_managed_session_maker,
     now_epoch,
     run_write_transaction,
+    schema_options,
 )
 from omnigent.entities import PagedList, StoredFile
 from omnigent.stores.file_store import FileStore
@@ -116,7 +118,7 @@ class SqlAlchemyFileStore(FileStore):
     SQLAlchemy ORM.
     """
 
-    def __init__(self, storage_location: str) -> None:
+    def __init__(self, storage_location: str, *, schema_policy: SchemaPolicy = "create") -> None:
         """
         Initialize the SQLAlchemy file store.
 
@@ -124,7 +126,7 @@ class SqlAlchemyFileStore(FileStore):
             e.g. ``"sqlite:///files.db"``.
         """
         super().__init__(storage_location)
-        self._engine = get_or_create_engine(storage_location)
+        self._engine = get_or_create_engine(storage_location, **schema_options(schema_policy))
         self._session = make_named_managed_session_maker(
             self._engine,
             query_name_prefix="omnigent.file_store",

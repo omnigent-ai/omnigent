@@ -20,6 +20,7 @@ from omnigent.server.auth import LEVEL_MANAGE, LEVEL_OWNER, effective_admin
 from omnigent.server.sharing_settings import effective_public_level
 from omnigent.stores.conversation_store import ConversationStore
 from omnigent.stores.permission_store import PermissionStore
+from omnigent.util.uuid import uuid_to_bytes
 
 
 def session_owner_id(
@@ -113,6 +114,7 @@ def check_session_access(
     conversation: Conversation | None = None,
     *,
     label_keys: tuple[str, ...] | None = None,
+    ancestry: dict[str, Conversation | None] | None = None,
 ) -> bool:
     """Check whether *user_id* may perform an action on a session.
 
@@ -135,37 +137,51 @@ def check_session_access(
         (needed for sub-agent parent delegation).
     :param conversation: Optional authoritative row already loaded for
         ``conversation_id``. A mismatched row is rejected rather than used for
-        authorization. Parent delegation still loads the parent normally.
+        authorization.
+    :param ancestry: Request-scoped rows to reuse and populate during parent
+        delegation. Grants and admin status are still checked live.
     :returns: ``True`` if access is allowed, ``False`` otherwise.
     """
-    if conversation is not None and conversation.id != conversation_id:
+    if conversation is not None and not _same_session_id(conversation.id, conversation_id):
         return False
 
     if user_id is not None and effective_admin(permission_store.is_admin(user_id)):
         return True
 
-    conv = conversation or (
-        conversation_store.get_conversation(conversation_id)
-        if label_keys is None
-        else conversation_store.get_conversation(conversation_id, label_keys=label_keys)
-    )
-    if conv is None:
-        return False
+    while True:
+        if conversation is not None:
+            conv = conversation
+        elif ancestry is not None and conversation_id in ancestry:
+            conv = ancestry[conversation_id]
+        else:
+            conv = (
+                conversation_store.get_conversation(conversation_id)
+                if label_keys is None
+                else conversation_store.get_conversation(conversation_id, label_keys=label_keys)
+            )
+        if ancestry is not None:
+            ancestry[conversation_id] = conv
+        if conv is None:
+            return False
+        if conv.parent_conversation_id is None:
+            break
+        conversation_id = conv.parent_conversation_id
+        conversation = None
 
-    if conv.parent_conversation_id is not None:
-        return check_session_access(
-            user_id,
-            conv.parent_conversation_id,
-            required_level,
-            permission_store,
-            conversation_store,
-            label_keys=label_keys,
-        )
-
-    if permission_store.check_access(user_id, conversation_id, required_level):
+    if permission_store.check_access(user_id, conv.id, required_level):
         return True
     via_project = project_level(user_id, conv, None)
     return via_project is not None and via_project >= required_level
+
+
+def _same_session_id(stored_id: str, requested_id: str) -> bool:
+    """Compare session IDs using the same UUID representation as the store."""
+    if stored_id == requested_id:
+        return True
+    try:
+        return uuid_to_bytes(stored_id) == uuid_to_bytes(requested_id)
+    except ValueError:
+        return False
 
 
 def resolved_allows(access: ResolvedAccess, required_level: int) -> bool:

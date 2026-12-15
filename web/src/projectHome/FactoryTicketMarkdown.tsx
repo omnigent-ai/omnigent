@@ -1,9 +1,24 @@
 // Ticket text as Markdown. File paths in it open in the given session's file viewer;
 // callers pass a session only once the viewer can read it, else paths stay plain text.
 
-import { useId, useMemo, useState, type ReactNode } from "react";
+import {
+  createContext,
+  useContext,
+  useId,
+  useMemo,
+  useState,
+  type ReactNode,
+  type ComponentProps,
+} from "react";
+import { parsePullRequestRefHref } from "@/components/ai-elements/pullRequestRefs";
+import { parseHttpUrl } from "@/lib/openLinkInApp";
+import { ticketPullRequestParts } from "./TicketPullRequestLink";
 import { parseMarkdownIntoBlocks } from "streamdown";
-import { ProseMarkdown } from "@/components/blocks/ChatMarkdown";
+import { MarkdownLink, ProseMarkdown } from "@/components/blocks/ChatMarkdown";
+import {
+  WORKSPACE_FILE_LINK_ATTR,
+  WORKSPACE_IMAGE_ATTR,
+} from "@/components/ai-elements/streamdown-security";
 import { Button } from "@/components/ui/button";
 import { useWorkspaceEnvironment } from "@/hooks/useWorkspaceChangedFiles";
 import { markdownPreviewText } from "@/lib/markdownPreviewText";
@@ -12,6 +27,12 @@ import { getSessionSharePath } from "@/lib/shareLink";
 import { cn } from "@/lib/utils";
 import { FileViewerContext, type OpenFileOptions } from "@/shell/FileViewerContext";
 import { citedFilePosition } from "@/shell/filePositionState";
+import type { PersonMentionForm, RoleMentionForm } from "@/lib/mentionPills";
+
+import type { LoadedTicketPullRequests } from "./FactoryTicketPullRequests";
+import { FactoryTicketFileLink } from "./FactoryTicketFileLink";
+import { FactoryTicketMedia } from "./FactoryTicketMedia";
+import { TEXT_ATTACHMENT_TITLE, ticketMediaDocuments } from "./factoryTicketMediaFormat";
 
 const NEVER_CHANGED = () => false;
 /** Text longer than either bound folds to an excerpt behind "Show more". */
@@ -60,20 +81,143 @@ function TicketFileLinks({
   return <FileViewerContext.Provider value={value}>{children}</FileViewerContext.Provider>;
 }
 
+const TicketPullRequestsContext = createContext<ReadonlyMap<string, string | null> | undefined>(
+  undefined,
+);
+const TicketMediaProjectContext = createContext<string | undefined>(undefined);
+function TicketMarkdownImage({
+  alt,
+  [WORKSPACE_IMAGE_ATTR]: path,
+}: ComponentProps<"img"> & { [WORKSPACE_IMAGE_ATTR]?: string }) {
+  const projectId = useContext(TicketMediaProjectContext);
+  const match = /^\/v1\/projects\/([0-9a-f]{32})\/files\/([0-9a-f]{32})\/content$/.exec(path ?? "");
+  return projectId && match?.[1] === projectId ? (
+    <FactoryTicketMedia projectId={projectId} fileId={match[2]} alt={alt || "Attachment"} />
+  ) : (
+    <span>{alt || "Attachment unavailable"}</span>
+  );
+}
+function TicketMarkdownLink(props: ComponentProps<"a">) {
+  const projectId = useContext(TicketMediaProjectContext);
+  const pullRequests = useContext(TicketPullRequestsContext);
+  const reference = pullRequests && parsePullRequestRefHref(props.href);
+  if (reference) {
+    const key = reference.repo
+      ? `${reference.repo.toLowerCase()}#${reference.number}`
+      : reference.afterWord
+        ? `pr-${reference.number}`
+        : reference.number;
+    const url = pullRequests?.get(key);
+    return url ? (
+      <MarkdownLink
+        {...props}
+        href={url}
+        target="_blank"
+        rel="noopener noreferrer"
+        onClick={(event) => event.stopPropagation()}
+      />
+    ) : (
+      <span>{props.children}</span>
+    );
+  }
+  // File-path links park their href and keep the path on the marked attribute.
+  const marked = (props as Record<string, unknown>)[WORKSPACE_FILE_LINK_ATTR];
+  const match = /^\/v1\/projects\/([0-9a-f]{32})\/files\/([0-9a-f]{32})\/content$/.exec(
+    typeof marked === "string" ? marked : (props.href ?? ""),
+  );
+  return projectId && match?.[1] === projectId && props.title === TEXT_ATTACHMENT_TITLE ? (
+    <FactoryTicketFileLink projectId={projectId} fileId={match[2]}>
+      {props.children}
+    </FactoryTicketFileLink>
+  ) : (
+    <MarkdownLink
+      {...props}
+      onClick={pullRequests ? (event) => event.stopPropagation() : props.onClick}
+    />
+  );
+}
+const TICKET_MEDIA_COMPONENTS = { img: TicketMarkdownImage, a: TicketMarkdownLink };
+// Without a project, only links change, so ordinary images render as before.
+const TICKET_LINK_COMPONENTS = { a: TicketMarkdownLink };
+
 /** Ticket Markdown whose file paths open in *sessionId*'s file viewer. */
 export function TicketMarkdown({
   children,
   sessionId,
+  projectId,
   className,
+  personMentions,
+  roleMentions,
+  linkComponent,
+  linkedPullRequests,
+  incompleteAt,
 }: {
   children: string;
   sessionId?: string | null;
+  projectId?: string;
   className?: string;
+  personMentions?: readonly PersonMentionForm[];
+  roleMentions?: readonly RoleMentionForm[];
+  linkComponent?: NonNullable<ComponentProps<typeof ProseMarkdown>["components"]>["a"];
+  linkedPullRequests?: LoadedTicketPullRequests;
+  incompleteAt?: number;
 }) {
+  const pullRequests = useMemo(() => {
+    if (!linkedPullRequests) return undefined;
+    const byReference = new Map<string, string | null>();
+    if (!linkedPullRequests.complete) return byReference;
+    for (const url of linkedPullRequests.urls) {
+      const parsed = parseHttpUrl(url);
+      const parts = parsed && ticketPullRequestParts(parsed);
+      if (!parts) continue;
+      const keys = [parts.number];
+      if (parts.repository) {
+        keys.push(`${parts.repository.toLowerCase()}#${parts.number}`);
+        keys.push(`pr-${parts.number}`);
+      }
+      for (const key of keys) {
+        const previous = byReference.get(key);
+        byReference.set(key, previous === undefined || previous === url ? url : null);
+      }
+    }
+    return byReference;
+  }, [linkedPullRequests]);
   return (
-    <TicketFileLinks sessionId={sessionId}>
-      <ProseMarkdown className={cn("text-sm wrap-anywhere", className)}>{children}</ProseMarkdown>
-    </TicketFileLinks>
+    <TicketPullRequestsContext.Provider value={pullRequests}>
+      <TicketMediaProjectContext.Provider value={projectId}>
+        <TicketFileLinks sessionId={sessionId}>
+          {(projectId ? ticketMediaDocuments(children, projectId) : [children]).map(
+            (document, index) => (
+              <ProseMarkdown
+                key={`${index === 0 ? "prose" : "attachments"}:${incompleteAt ?? "complete"}`}
+                className={cn("text-sm wrap-anywhere", className)}
+                components={
+                  projectId
+                    ? TICKET_MEDIA_COMPONENTS
+                    : linkComponent
+                      ? { a: linkComponent }
+                      : linkedPullRequests
+                        ? TICKET_LINK_COMPONENTS
+                        : undefined
+                }
+                // References resolve only through the ticket link component; a caller's own
+                // link component gets them as plain text.
+                linkPullRequestRefs={
+                  linkedPullRequests !== undefined && (Boolean(projectId) || !linkComponent)
+                    ? { allowRepositoryPaths: true, incompleteAt }
+                    : false
+                }
+                allowWorkspaceImages={Boolean(projectId)}
+                personMentions={personMentions}
+                roleMentions={roleMentions}
+              >
+                {document}
+              </ProseMarkdown>
+            ),
+          )}
+        </TicketFileLinks>
+      </TicketMediaProjectContext.Provider>
+    </TicketPullRequestsContext.Provider>
   );
 }
 
@@ -162,11 +306,17 @@ export function markdownExcerpt(body: string): { text: string; markdown: boolean
 export function FoldedTicketMarkdown({
   children,
   sessionId,
+  projectId,
   className,
+  personMentions,
+  roleMentions,
 }: {
   children: string;
   sessionId?: string | null;
+  projectId?: string;
   className?: string;
+  personMentions?: readonly PersonMentionForm[];
+  roleMentions?: readonly RoleMentionForm[];
 }) {
   const [expanded, setExpanded] = useState(false);
   const contentId = useId();
@@ -180,7 +330,10 @@ export function FoldedTicketMarkdown({
           <TicketMarkdown
             key={expanded ? "whole" : "excerpt"}
             sessionId={sessionId}
+            projectId={projectId}
             className={className}
+            personMentions={personMentions}
+            roleMentions={roleMentions}
           >
             {shown.text}
           </TicketMarkdown>

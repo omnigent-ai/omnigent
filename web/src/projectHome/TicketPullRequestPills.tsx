@@ -57,6 +57,18 @@ export function ticketPullRequestPills(status: TicketPullRequestStatus): Pill[] 
     pills.push({ label: "Merge conflicts", className: RED, Icon: GitCompareArrowsIcon });
   const checks = checksPill(status);
   if (checks) pills.push(checks);
+  if (status.pipeline !== undefined) {
+    const state = status.pipeline?.status;
+    pills.push({
+      label: !state
+        ? "No pipeline available"
+        : state === "unknown"
+          ? "Pipeline status unavailable"
+          : `Pipeline ${state.replaceAll("_", " ")}`,
+      className: state === "success" ? GREEN : state === "failed" ? RED : NEUTRAL,
+      Icon: null,
+    });
+  }
   return pills;
 }
 
