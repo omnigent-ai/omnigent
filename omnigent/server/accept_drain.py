@@ -71,11 +71,15 @@ class _ListenQueueDrain:
         # never touches the descriptor uvloop's server owns, and closing ours
         # leaves that listener open.
         self._sock = socket.socket(fileno=os.dup(listener_fd))
-        self._sock.setblocking(False)
         self._pending: set[asyncio.Task[Any]] = set()
         self._retry: asyncio.TimerHandle | None = None
         self._closed = False
-        loop.add_reader(self._sock.fileno(), self._on_readable)
+        try:
+            self._sock.setblocking(False)
+            loop.add_reader(self._sock.fileno(), self._on_readable)
+        except BaseException:
+            self._sock.close()
+            raise
 
     def _on_readable(self) -> None:
         if not serving_feature_enabled(Feature.ACCEPT_DRAIN):
@@ -91,11 +95,8 @@ class _ListenQueueDrain:
             except OSError as exc:
                 if exc.errno not in _RESOURCE_ERRNOS:
                     raise
-                # Out of descriptors: stop watching for a moment rather than
-                # failing accept() every iteration, as asyncio does. uvloop's
-                # own listener keeps its one-per-wake accept with libuv's
-                # EMFILE handling. The timer is armed only after such an
-                # error, at most once per second, and cancelled on close.
+                # Out of descriptors: pause like asyncio (uvloop's listener
+                # keeps libuv's EMFILE handling). One timer, cancelled on close.
                 logger.warning("accept drain paused for %.0f s: %s", _RESOURCE_RETRY_DELAY_S, exc)
                 self._loop.remove_reader(self._sock.fileno())
                 self._retry = self._loop.call_later(_RESOURCE_RETRY_DELAY_S, self._resume)
@@ -167,17 +168,25 @@ class AcceptDrainingServer(uvicorn.server.Server):
                 _loop=loop,
             )
 
-        for server in self.servers:
-            for listener in server.sockets or ():
-                self._accept_drains.append(
-                    _ListenQueueDrain(loop, listener.fileno(), create_protocol, config.backlog)
-                )
+        try:
+            for server in self.servers:
+                for listener in server.sockets or ():
+                    self._accept_drains.append(
+                        _ListenQueueDrain(loop, listener.fileno(), create_protocol, config.backlog)
+                    )
+        except Exception:
+            # uvicorn is already serving; an attach failure (e.g. no descriptor
+            # left for the dup) must not fail startup. Serve without the drain.
+            logger.warning(
+                "accept drain unavailable; using uvicorn's listener only", exc_info=True
+            )
+            for drain in self._accept_drains:
+                drain.close()
+            self._accept_drains = []
 
     async def shutdown(self, sockets: list[socket.socket] | None = None) -> None:
-        # Stop accepting first: the duplicate descriptor would otherwise keep
-        # the listening socket open after uvicorn closes its servers. Then let
-        # handoffs already in flight register their connections, so uvicorn's
-        # shutdown closes them with the rest.
+        # Close the dups first (they'd keep the listener open), then let
+        # in-flight handoffs register so uvicorn's shutdown closes them too.
         pending = [task for drain in getattr(self, "_accept_drains", ()) for task in drain.close()]
         self._accept_drains = []
         if pending:

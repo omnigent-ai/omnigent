@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 import socket
 import time
 from collections.abc import Awaitable, Callable, Iterator
@@ -49,12 +50,13 @@ def gate(monkeypatch: pytest.MonkeyPatch) -> _Gate:
 
 
 class _CountingSocket:
-    """Wraps the drain's descriptor to count its accept() calls."""
+    """Wraps the drain's descriptor to count its accept() calls and accepted connections."""
 
     def __init__(self, real: socket.socket, fail_first_with: int | None = None) -> None:
         self._real = real
         self._fail_first_with = fail_first_with
         self.calls = 0
+        self.accepted = 0
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._real, name)
@@ -63,7 +65,9 @@ class _CountingSocket:
         self.calls += 1
         if self._fail_first_with is not None and self.calls == 1:
             raise OSError(self._fail_first_with, "simulated")
-        return self._real.accept()
+        conn = self._real.accept()
+        self.accepted += 1
+        return conn
 
 
 def _spy(drain: _ListenQueueDrain, fail_first_with: int | None = None) -> _CountingSocket:
@@ -119,6 +123,15 @@ async def _serving(
     return server
 
 
+async def _burst(port: int, count: int) -> list[bytes]:
+    """Queue *count* connections behind a held loop, then serve them all."""
+    clients = [asyncio.create_task(_get(port)) for _ in range(count)]
+    await asyncio.sleep(0)
+    # custom-lint: disable-next=sleep-then-assert -- blocks the loop on purpose
+    time.sleep(0.2)
+    return await asyncio.wait_for(asyncio.gather(*clients), timeout=10)
+
+
 async def _get(port: int) -> bytes:
     reader, writer = await asyncio.open_connection("127.0.0.1", port)
     writer.write(b"GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
@@ -141,17 +154,12 @@ def test_drained_connections_are_served_and_shutdown_releases_the_port(gate: _Ga
         # Keep the drain referenced past shutdown, so only close() can release it.
         held.append(drain)
         spy = _spy(drain)
-        clients = [asyncio.create_task(_get(port)) for _ in range(50)]
-        await asyncio.sleep(0)
-        # Hold the loop so the burst queues up, then let one wake take it all.
-        # custom-lint: disable-next=sleep-then-assert -- blocks the loop on purpose
-        time.sleep(0.2)
-        responses = await asyncio.wait_for(asyncio.gather(*clients), timeout=10)
+        responses = await _burst(port, 50)
         assert all(_served(r) for r in responses)
         # Each connection was accepted once (by the drain or uvloop's own
-        # listener) and served once; the drain did the accepting.
+        # listener, which takes one per wake) and served once.
         assert server.server_state.total_requests == 50
-        assert spy.calls >= 1
+        assert spy.accepted >= 40
 
     async def port_is_released() -> None:
         # The drain's duplicate descriptor must not keep the listener open.
@@ -209,8 +217,8 @@ def test_running_out_of_descriptors_pauses_the_drain_then_resumes(
         assert drain._retry is not None
         # After the delay the drain watches again and accepts.
         await poll_until_async(lambda: drain._retry is None, timeout_s=5)
-        assert _served(await _get(port))
-        await poll_until_async(lambda: spy.calls > 1, timeout_s=5)
+        assert all(_served(r) for r in await _burst(port, 10))
+        assert spy.accepted >= 5
 
     asyncio.run(_serving(sock, body), loop_factory=uvloop.new_event_loop)
 
@@ -248,6 +256,53 @@ def test_shutdown_lets_in_flight_handoffs_register_first(
     asyncio.run(scenario(), loop_factory=uvloop.new_event_loop)
     # uvicorn's own shutdown saw the drained connection and closed it.
     assert seen == [1]
+
+
+def test_attach_failure_serves_with_uvicorns_listener_and_shuts_down(
+    gate: _Gate, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    events: list[str] = []
+
+    async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope["type"] == "lifespan":
+            while True:
+                message = await receive()
+                if message["type"] == "lifespan.startup":
+                    events.append("startup")
+                    await send({"type": "lifespan.startup.complete"})
+                elif message["type"] == "lifespan.shutdown":
+                    events.append("shutdown")
+                    await send({"type": "lifespan.shutdown.complete"})
+                    return
+        await _ok_app(scope, receive, send)
+
+    # The second listener's dup fails, after the first drain is attached.
+    real_dup, dups = accept_drain.os.dup, []
+
+    def dup(fd: int) -> int:
+        if dups:
+            raise OSError(24, "simulated")
+        dups.append(real_dup(fd))
+        return dups[-1]
+
+    monkeypatch.setattr(accept_drain.os, "dup", dup)
+    first, second = _listener(), _listener()
+
+    async def scenario() -> None:
+        server = _Server(uvicorn.Config(app, lifespan="on", log_config=None, http="h11"))
+        task = asyncio.create_task(server.serve(sockets=[first, second]))
+        await poll_until_async(lambda: server.started, timeout_s=10)
+        assert server._accept_drains == []
+        # The attached drain's duplicate was closed with the rest.
+        with pytest.raises(OSError):
+            os.fstat(dups[0])
+        for listener in (first, second):
+            assert _served(await _get(listener.getsockname()[1]))
+        server.should_exit = True
+        await task
+
+    asyncio.run(scenario(), loop_factory=uvloop.new_event_loop)
+    assert events == ["startup", "shutdown"]
 
 
 def test_stdlib_loop_already_drains_so_nothing_is_added(gate: _Gate) -> None:
