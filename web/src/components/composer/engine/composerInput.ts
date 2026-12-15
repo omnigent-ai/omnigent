@@ -17,6 +17,8 @@ export interface ComposerEditorSurface {
   readonly value: string;
   readonly selectionStart: number;
   readonly selectionEnd: number;
+  /** Whether edits are refused: the draft is read-only or disabled. */
+  readonly readOnly: boolean;
   scrollTop: number;
   scrollLeft: number;
   setSelectionRange: (start: number, end: number) => void;
@@ -78,6 +80,11 @@ export function registerComposerSurface(surface: ComposerEditorSurface): () => v
 
 export function isComposerTextarea(target: ComposerTextTarget): target is HTMLTextAreaElement {
   return target instanceof HTMLTextAreaElement;
+}
+
+/** Whether `target` refuses edits, as a read-only or disabled draft does. */
+export function isComposerTargetLocked(target: ComposerTextTarget): boolean {
+  return isComposerTextarea(target) ? target.readOnly || target.disabled : target.readOnly;
 }
 
 /** The DOM node that holds focus for `target`. */

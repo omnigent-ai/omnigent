@@ -164,7 +164,7 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
 - `permission-mode-hotkey`: Shift+Tab in the in-session composer for Claude,
   Codex, and Devin native sessions steps through every mode in the chip's menu,
   including Full Access and Dangerous, wrapping while the chip is clickable. States:
-  slash/mention menu acting on Tab, chip disabled, session in a mode the chip can't switch back to
+  slash/mention menu acting on Tab, nested list item (Shift+Tab outdents it), chip disabled, session in a mode the chip can't switch back to
   (Codex read-only, Claude Don't ask; menu only), change in flight (Shift+Tab
   holds focus without sending another request; Tab still moves focus forward), change
   refused or failed (next press moves past it, or retries it when it is the only
@@ -429,9 +429,23 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   dismissed or the missing setup is completed.
 - `sandbox-profiles`: participating providers add a [profile picker](sandbox-profiles.md)
   to New session; Start waits for an authorized, current selection.
-- `list-formatting`: typing `-`, `*`, `1.` or `1)` then Space at the start of a
-  line indents it as a list item; the newline gesture continues the list
-  (numbers increment) and ends it after an empty item.
+- `list-formatting`: typing `-`, `*`, `+`, `1.` or `1)` then Space at the start of a
+  line indents it as a list item; typed as an empty item's only text, it swaps
+  that item's marker in place (a nested `1.` becomes a bullet). The newline
+  gesture continues the list (numbers increment and later items renumber); on an
+  empty nested item it moves the item out a level, and on an empty top-level item
+  it ends the list. Tab on a list item nests it under the item above (a nested
+  numbered item starts at 1), and Shift+Tab moves a nested item back to its
+  parent's level, continuing that list. With a selection, both keys move every
+  selected item. The item's own nested lines move with it, numbered lists it
+  leaves or joins renumber (lists numbered all alike, `1.` `1.`, stay as they
+  are), and the caret and focus stay put. Tab on a list's first item, Shift+Tab
+  on a top-level item, and either key outside a list (including list-like lines
+  in code) keep their usual meaning (focus, or the permission-mode step). An open
+  slash or "@" menu takes Tab first. The sent message keeps the indented Markdown,
+  so the agent gets the hierarchy and the bubble renders it nested. A question
+  card's custom answer shares the composer's list handling, including
+  indentation.
 - `focus-hotkey`: Ctrl+Shift+L focuses the in-session message box from anywhere
   in the session view (not on mobile).
 - `run-in-background-hotkey`: while a Claude Code native turn runs, Ctrl+B in
@@ -888,7 +902,8 @@ and show as plain `@name` text, not as pills. It also shows the session's host,
 permission mode (switchable by the owner), and the same model and effort picker as
 the full-screen composer, which changes only that session (Smart Routing too, where
 eligible). Shift+Tab in the cell's composer steps that session's mode too, even with
-the "@" picker open; side chats and subagent tabs keep Shift+Tab for focus.
+the "@" picker open, unless it outdents a nested list item; side chats and subagent
+tabs keep Shift+Tab for focus.
 Switch the host from the cell's host menu when you can edit the session. The model picker
 is hidden along with the composer for a viewer who can't edit the session. It is
 inert while the session is unreachable or structurally read-only, such as a Claude
@@ -1341,13 +1356,25 @@ node --test e2e/desktop_dictation_availability.e2e.js`): no mic against a
 - **`send-shortcut`:**
   `tests/e2e_ui/chat/test_composer_submit_shortcut.py::test_submit_with_mod_enter_persists_and_is_the_only_send_gesture`,
   `tests/e2e_ui/chat/test_composer_submit_shortcut.py::test_alt_enter_inserts_newline_in_both_composers`
-- **`list-formatting`, both composers:** no browser-level coverage; the list
-  cases in `web/src/components/composer/ChatComposer.test.tsx`
+- **`list-formatting`, both composers:** browser-level coverage for
+  indentation in the existing-session chat composer only, in
+  `tests/browser_ui/chat/test_composer_list_indent.py` (Tab off a list moves
+  focus; Tab nests, Shift+Tab outdents, and the sent text keeps the nesting).
+  Otherwise the list cases in `web/src/components/composer/ChatComposer.test.tsx`
   (`pnpm --dir web test`). Manually: type `1.` then Space and expect ` 1.`;
   type an item, press Shift+Enter and expect ` 2.` on the next line; press
   Shift+Enter on the empty item and expect the marker removed. With Enter as
   the send gesture, plain Enter still sends a list; with Mod+Enter chosen,
-  plain Enter continues it.
+  plain Enter continues it. Indentation, renumbering and marker swaps:
+  `web/src/components/composer/composerListEdits.test.ts`, the list cases in
+  `composerEngine.test.tsx` (both engines), and the Tab cases in
+  `ChatComposer.test.tsx`, `ChatPage.composer.test.tsx` and `SideChatPane.test.tsx`.
+  Manually: type `- blah`, Shift+Enter, press Tab and expect the new bullet nested
+  under `blah`; Shift+Tab brings it back. Type `1. Step`, Shift+Enter, Tab, then
+  `-` and Space: the nested `1.` becomes a bullet. Shift+Enter twice on it returns
+  to `2.`. In
+  a Claude or Codex native session, Shift+Tab on the nested bullet outdents it
+  without changing the permission chip.
 - **`model-picker` and `focus-hotkey`, keyboard:** no browser-level coverage;
   component tests `web/src/hooks/useModelPickerHotkey.test.tsx` and
   `web/src/hooks/useFocusComposerHotkey.test.tsx`. Manually: in a session and on

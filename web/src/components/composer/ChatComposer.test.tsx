@@ -103,6 +103,65 @@ describe("ChatComposer", () => {
     expect(input).toHaveValue("- First item");
   });
 
+  it("builds a numbered list with bullets under its steps from the keyboard", () => {
+    const { input, onKeyDown } = renderEditor("");
+    const type = (text: string) => {
+      fireEvent.change(input, { target: { value: input.value + text } });
+      caretToEnd(input);
+    };
+    // Each key below is one the composer handles itself, so it inserts no text of its own.
+    const press = (key: string, shiftKey = false) => {
+      expect(fireEvent.keyDown(input, { key, shiftKey })).toBe(false);
+    };
+    type("1.");
+    press(" ");
+    type("Prep my 1:1s");
+    press("Enter", true);
+    press("Tab");
+    expect(input).toHaveValue("  1. Prep my 1:1s\n     1. ");
+    expect(onKeyDown).toHaveBeenLastCalledWith(
+      expect.anything(),
+      expect.objectContaining({ takesListIndentKey: true }),
+    );
+    // Typing a bullet as the item's only text makes it a bullet at the same level.
+    type("-");
+    press(" ");
+    expect(input).toHaveValue("  1. Prep my 1:1s\n     - ");
+    type("Pull notes");
+    press("Enter", true);
+    type("Flag action items");
+    press("Enter", true);
+    // A newline on the empty nested bullet moves it back out to the next step.
+    press("Enter", true);
+    expect(input).toHaveValue(
+      "  1. Prep my 1:1s\n     - Pull notes\n     - Flag action items\n  2. ",
+    );
+    expect(input.selectionStart).toBe(input.value.length);
+  });
+
+  it.each([
+    ["plain text", "draft", false],
+    ["the first item of a list", "  - first", false],
+    ["a top-level item", "  - a\n  - b", true],
+  ])("leaves Tab to the browser on %s", (_case, draft, shiftKey) => {
+    const { input, onKeyDown } = renderEditor(draft);
+    caretToEnd(input);
+    expect(fireEvent.keyDown(input, { key: "Tab", shiftKey })).toBe(true);
+    expect(input).toHaveValue(draft);
+    expect(onKeyDown).toHaveBeenLastCalledWith(
+      expect.anything(),
+      expect.objectContaining({ takesListIndentKey: false }),
+    );
+  });
+
+  it("leaves a list item's Tab to a route handler that prevents it, as a completion menu does", () => {
+    const { input, onKeyDown } = renderEditor("  - a\n  - b");
+    onKeyDown.mockImplementation((event) => event.preventDefault());
+    caretToEnd(input);
+    fireEvent.keyDown(input, { key: "Tab" });
+    expect(input).toHaveValue("  - a\n  - b");
+  });
+
   it("ignores Enter and Space while an IME composition is active", () => {
     const { input } = renderEditor("  1. 日本", true);
     caretToEnd(input);
@@ -317,18 +376,21 @@ describe("ChatComposer", () => {
       shouldSubmitFromKeyboard: false,
       shouldPreferSendOverCompletion: false,
       shouldSteerAllFromKeyboard: false,
+      takesListIndentKey: false,
     });
     fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
     expect(onKeyDown).toHaveBeenLastCalledWith(expect.anything(), {
       shouldSubmitFromKeyboard: true,
       shouldPreferSendOverCompletion: true,
       shouldSteerAllFromKeyboard: false,
+      takesListIndentKey: false,
     });
     fireEvent.keyDown(input, { key: "Enter", ctrlKey: true, shiftKey: true });
     expect(onKeyDown).toHaveBeenLastCalledWith(expect.anything(), {
       shouldSubmitFromKeyboard: false,
       shouldPreferSendOverCompletion: false,
       shouldSteerAllFromKeyboard: true,
+      takesListIndentKey: false,
     });
     onKeyDown.mockClear();
     rerender(
@@ -342,6 +404,7 @@ describe("ChatComposer", () => {
       shouldSubmitFromKeyboard: true,
       shouldPreferSendOverCompletion: false,
       shouldSteerAllFromKeyboard: true,
+      takesListIndentKey: false,
     });
     onKeyDown.mockClear();
     rerender(

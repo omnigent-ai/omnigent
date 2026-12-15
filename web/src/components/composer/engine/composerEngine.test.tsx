@@ -1,3 +1,5 @@
+import { undo } from "@codemirror/commands";
+import { EditorView } from "@codemirror/view";
 import { act, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { useState, type ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -18,6 +20,7 @@ import {
 } from "./composerEnginePolicy";
 import {
   composerTargetOf,
+  type ComposerEditorSurface,
   type ComposerInputEngine,
   type ComposerTextTarget,
 } from "./composerInput";
@@ -47,11 +50,13 @@ function Harness({
   initial = "",
   dictating = false,
   autoFocus = false,
+  lock,
 }: {
   engine: ComposerInputEngine;
   initial?: string;
   dictating?: boolean;
   autoFocus?: boolean;
+  lock?: "readOnly" | "disabled";
 }) {
   const [value, setValue] = useState(initial);
   return (
@@ -63,6 +68,7 @@ function Harness({
         "aria-label": "Message the agent",
         value,
         autoFocus,
+        ...(lock ? { [lock]: true } : {}),
         onChange: (event) => setValue(event.currentTarget.value),
       }}
       actions={{ leading: null, trailing: null }}
@@ -601,5 +607,101 @@ describe("a switch deferred when the session changes", () => {
 
     fireEvent.pointerUp(window);
     expect(engineOf(composerInput())).toBe("codemirror");
+  });
+});
+
+describe("list indentation on each engine", () => {
+  it.each(["textarea", "codemirror"] as const)(
+    "nests a list item on Tab and outdents it on Shift+Tab in the %s",
+    async (engine) => {
+      await loadedCodeMirror();
+      const draft = "  - blah\n  - child";
+      render(<Harness engine={engine} initial={draft} />);
+      const input = composerInput();
+      expect(engineOf(input)).toBe(engine);
+      const target = composerTargetOf(input)!;
+      act(() => target.setSelectionRange(draft.length, draft.length));
+
+      expect(fireEvent.keyDown(input, { key: "Tab" })).toBe(false);
+      expect(target.value).toBe("  - blah\n    - child");
+      expect(target.selectionStart).toBe(target.value.length);
+      expect(fireEvent.keyDown(input, { key: "Tab", shiftKey: true })).toBe(false);
+      expect(target.value).toBe(draft);
+      expect(target.selectionStart).toBe(draft.length);
+    },
+  );
+
+  it.each(["textarea", "codemirror"] as const)(
+    "indents selected numbered items, renumbers the rest, and outdents an empty one in the %s",
+    async (engine) => {
+      await loadedCodeMirror();
+      const draft = "1. a\n2. b\n3. c\n4. d";
+      render(<Harness engine={engine} initial={draft} />);
+      const input = composerInput();
+      expect(engineOf(input)).toBe(engine);
+      const target = composerTargetOf(input)!;
+      act(() => target.setSelectionRange(draft.indexOf("b"), draft.indexOf("c") + 1));
+
+      expect(fireEvent.keyDown(input, { key: "Tab" })).toBe(false);
+      expect(target.value).toBe("1. a\n   1. b\n   2. c\n2. d");
+      expect(target.value.slice(target.selectionStart, target.selectionEnd)).toBe("b\n   2. c");
+
+      const end = target.value.indexOf("\n2. d");
+      act(() => target.setSelectionRange(end, end));
+      expect(fireEvent.keyDown(input, { key: "Enter", shiftKey: true })).toBe(false);
+      expect(target.value).toBe("1. a\n   1. b\n   2. c\n   3. \n2. d");
+      expect(fireEvent.keyDown(input, { key: "Enter", shiftKey: true })).toBe(false);
+      expect(target.value).toBe("1. a\n   1. b\n   2. c\n2. \n3. d");
+      expect(target.selectionStart).toBe(target.value.indexOf("\n3. d"));
+    },
+  );
+
+  it.each([
+    ["textarea", "readOnly"],
+    ["textarea", "disabled"],
+    ["codemirror", "readOnly"],
+    ["codemirror", "disabled"],
+  ] as const)("leaves Tab to the browser in a %s that is %s", async (engine, lock) => {
+    await loadedCodeMirror();
+    const draft = "  - blah\n  - child";
+    render(<Harness engine={engine} initial={draft} lock={lock} />);
+    const input = composerInput();
+    expect(engineOf(input)).toBe(engine);
+    const target = composerTargetOf(input)!;
+    act(() => target.setSelectionRange(draft.length, draft.length));
+
+    expect(fireEvent.keyDown(input, { key: "Tab" })).toBe(true);
+    expect(target.value).toBe(draft);
+    expect(target.selectionStart).toBe(draft.length);
+  });
+
+  it("reveals the restored caret after a CodeMirror list edit", async () => {
+    await loadedCodeMirror();
+    const draft = "- a\n- b\n- c\n- d";
+    render(<Harness engine="codemirror" initial={draft} />);
+    const input = composerInput();
+    const target = composerTargetOf(input) as ComposerEditorSurface;
+    act(() => target.setSelectionRange(draft.indexOf("b"), draft.indexOf("b")));
+    const select = vi.spyOn(target, "setSelectionRange");
+    const reveal = vi.spyOn(target, "revealCaret");
+
+    expect(fireEvent.keyDown(input, { key: "Tab" })).toBe(false);
+    expect(target.value).toBe("- a\n  - b\n- c\n- d");
+    const selected = select.mock.invocationCallOrder.at(-1)!;
+    expect(reveal.mock.invocationCallOrder.at(-1)!).toBeGreaterThan(selected);
+  });
+
+  it("undoes a CodeMirror indent that moves an item's children in one step", async () => {
+    await loadedCodeMirror();
+    const draft = "- a\n- b\n  - c";
+    render(<Harness engine="codemirror" initial={draft} />);
+    const input = composerInput();
+    const target = composerTargetOf(input)!;
+    act(() => target.setSelectionRange(7, 7));
+
+    expect(fireEvent.keyDown(input, { key: "Tab" })).toBe(false);
+    expect(target.value).toBe("- a\n  - b\n    - c");
+    act(() => void undo(EditorView.findFromDOM(input)!));
+    expect(target.value).toBe(draft);
   });
 });

@@ -18,7 +18,13 @@ import { ArrowUpIcon, Loader2Icon, SquareIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { OmniGlassSurface } from "@/components/OmniGlassSurface";
 import { cn } from "@/lib/utils";
-import { insertComposerText } from "@/lib/composerText";
+import { insertComposerText, revealComposerCaret } from "@/lib/composerText";
+import {
+  composerListIndentEdit,
+  composerListNewlineEdit,
+  composerListStartEdit,
+  type ComposerListEdit,
+} from "@/components/composer/composerListEdits";
 import {
   COMPOSER_INPUT_ID_ATTRIBUTE,
   COMPOSER_INPUT_MARKER,
@@ -27,6 +33,7 @@ import {
   type ComposerInputProps,
   type ComposerKeyboardEvent,
   type ComposerTextTarget,
+  isComposerTargetLocked,
 } from "@/components/composer/engine/composerInput";
 import { useCodeMirrorComposerLoad } from "@/components/composer/engine/composerEnginePolicy";
 import { useComposerEngineHandoff } from "@/components/composer/engine/useComposerEngineHandoff";
@@ -85,6 +92,8 @@ export interface ComposerKeyIntent {
   shouldSubmitFromKeyboard: boolean;
   shouldPreferSendOverCompletion: boolean;
   shouldSteerAllFromKeyboard: boolean;
+  /** Tab or Shift+Tab will indent or outdent a list item unless the handler prevents it. */
+  takesListIndentKey: boolean;
 }
 
 /** Input props for a composer that only ever renders today's textarea. */
@@ -463,8 +472,8 @@ export function useCollapsedWorkspaceLabels(barRef: RefObject<HTMLElement | null
 type ComposerKeyboard = ChatComposerBaseProps["keyboard"];
 
 /**
- * The composer's own keys, shared by every engine: ⌥↵ newlines, list continuation, and the
- * send intent handed to `onKeyDown`.
+ * The composer's own keys, shared by every engine: ⌥↵ newlines, list continuation and
+ * indentation, and the send intent handed to `onKeyDown`.
  */
 function handleComposerKeyDown<Event extends ComposerKeyboardEvent>(
   event: Event,
@@ -485,10 +494,22 @@ function handleComposerKeyDown<Event extends ComposerKeyboardEvent>(
     !event.altKey &&
     !event.metaKey &&
     !event.ctrlKey;
-  const listEdit = insertNewline ? composerListEdit(event.currentTarget) : null;
+  const target = event.currentTarget;
+  const { value, selectionStart, selectionEnd } = target;
+  const listEdit = insertNewline
+    ? composerListNewlineEdit(value, selectionStart, selectionEnd)
+    : null;
   const listStartEdit =
     event.key === " " && !event.altKey && !event.shiftKey && !event.metaKey && !event.ctrlKey
-      ? composerListStartEdit(event.currentTarget)
+      ? composerListStartEdit(value, selectionStart, selectionEnd)
+      : null;
+  const listIndentEdit =
+    event.key === "Tab" &&
+    !event.altKey &&
+    !event.metaKey &&
+    !event.ctrlKey &&
+    !isComposerTargetLocked(target)
+      ? composerListIndentEdit(value, selectionStart, selectionEnd, event.shiftKey)
       : null;
   const shouldSubmitFromKeyboard = isComposerSendKey(
     keyEvent,
@@ -504,12 +525,18 @@ function handleComposerKeyDown<Event extends ComposerKeyboardEvent>(
     shouldSubmitFromKeyboard,
     shouldPreferSendOverCompletion: keyboard.submitWithModEnter && shouldSubmitFromKeyboard,
     shouldSteerAllFromKeyboard,
+    takesListIndentKey: listIndentEdit !== null,
   });
   if (event.defaultPrevented) return;
+  if (listIndentEdit) {
+    event.preventDefault();
+    applyComposerListEdit(target, listIndentEdit, true);
+    return;
+  }
   const edit = listStartEdit ?? listEdit;
   if (edit) {
     event.preventDefault();
-    insertComposerText(event.currentTarget, edit.text, edit.start, edit.end);
+    applyComposerListEdit(target, edit, false);
   }
 }
 
@@ -602,39 +629,18 @@ function assignRef<T>(ref: Ref<T> | undefined, value: T | null) {
   else if (ref) (ref as { current: T | null }).current = value;
 }
 
-function composerListStartEdit(target: ComposerTextTarget) {
-  const { value, selectionStart, selectionEnd } = target;
-  if (selectionStart !== selectionEnd) return null;
-  const lineStart = value.lastIndexOf("\n", selectionStart - 1) + 1;
-  const prefix = value.slice(lineStart, selectionStart);
-  const match = prefix.match(/^([ \t]*)([-*]|\d+[.)])$/);
-  if (!match) return null;
-  const [, indent, marker] = match;
-  return {
-    start: lineStart,
-    end: selectionStart,
-    text: `${indent || "  "}${marker} `,
-  };
-}
-
-function composerListEdit(target: ComposerTextTarget) {
-  const { value, selectionStart, selectionEnd } = target;
-  const lineStart = value.lastIndexOf("\n", selectionStart - 1) + 1;
-  const lineEndIndex = value.indexOf("\n", selectionEnd);
-  const lineEnd = lineEndIndex < 0 ? value.length : lineEndIndex;
-  const prefix = value.slice(lineStart, selectionStart);
-  const match = prefix.match(/^([ \t]*)([-*•]|\d+[.)])([ \t]+)(.*)$/);
-  if (!match) return null;
-  const [, indent, marker, spacing, content] = match;
-  const suffix = value.slice(selectionEnd, lineEnd);
-  if (selectionStart === selectionEnd && !content.trim() && !suffix.trim()) {
-    return { start: lineStart, end: lineEnd, text: "" };
+/** Apply *edit* to *target* and place the selection it names. */
+function applyComposerListEdit(
+  target: ComposerTextTarget,
+  edit: ComposerListEdit,
+  separateUndo: boolean,
+) {
+  const { start, end, text, selectionStart, selectionEnd } = edit;
+  if (insertComposerText(target, text, start, end, { separateUndo })) {
+    target.setSelectionRange(selectionStart, selectionEnd);
+    // The insert revealed the end of the replaced text, which can lie lines past the caret.
+    revealComposerCaret(target);
   }
-  // Keep the typed bullet so the draft stays valid Markdown.
-  const nextMarker = /^\d/.test(marker)
-    ? `${Number.parseInt(marker, 10) + 1}${marker.at(-1)}`
-    : marker;
-  return { start: selectionStart, end: selectionEnd, text: `\n${indent}${nextMarker}${spacing}` };
 }
 
 export function ComposerInputArea({ className, ...props }: ComponentPropsWithoutRef<"div">) {

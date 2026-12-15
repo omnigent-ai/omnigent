@@ -1,4 +1,5 @@
 import {
+  isComposerTargetLocked,
   isComposerTextarea,
   type ComposerInsertOptions,
   type ComposerPasteEvent,
@@ -24,8 +25,8 @@ export function insertComposerText(
     if (inserted) target.revealCaret();
     return inserted;
   }
+  if (isComposerTargetLocked(target)) return false;
   const textarea = target;
-  if (textarea.readOnly || textarea.disabled) return false;
   // Chromium merges an insert into the typing around it unless the selection moved since.
   if (options?.separateUndo) breakTypingGroup(textarea);
   textarea.setSelectionRange(start, end);
@@ -41,6 +42,12 @@ export function insertComposerText(
   if (options?.separateUndo) breakTypingGroup(textarea);
   revealCaretLine(textarea);
   return true;
+}
+
+/** Scroll *target*'s caret into view after a script moved the selection. */
+export function revealComposerCaret(target: ComposerTextTarget) {
+  if (isComposerTextarea(target)) revealCaretLine(target);
+  else target.revealCaret();
 }
 
 /** Move the selection away and back, which ends the browser's open typing undo group. */
