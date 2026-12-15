@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import queue
+import re
 import shlex
 import shutil
 import socket
@@ -131,6 +132,16 @@ def _composer_pane(draft: str = "") -> str:
 def _load_invocation_settings(args: list[str]) -> dict[str, Any]:
     settings_path = Path(args[args.index("--settings") + 1])
     return json.loads(settings_path.read_text(encoding="utf-8"))
+
+
+# Hook commands run with a pinned PATH export whose directories may contain
+# "python" in their names; interpreter checks apply to the command body.
+_PATH_EXPORT_RE = re.compile(r"PATH=(?:'[^']*'|[^;])*; export PATH; ")
+
+
+def _command_without_pinned_path(command: str) -> str:
+    """The hook command with its ``PATH=...; export PATH;`` prefixes removed."""
+    return _PATH_EXPORT_RE.sub("", command)
 
 
 @pytest.fixture
@@ -5210,7 +5221,11 @@ def test_augment_claude_args_omits_attachment_rule_for_pattern_cache_path(
         )
     )
 
-    assert settings.get("permissions") == {
+    # This test covers allow rules and the mode.
+    permissions = dict(settings.get("permissions") or {})
+    permissions.pop("ask", None)
+    permissions.pop("deny", None)
+    assert permissions == {
         **(expected_permissions or {}),
         "allow": list(_OMNIGENT_ALLOW_RULES),
     }
@@ -16762,7 +16777,8 @@ def test_message_display_shell_command_round_trips(tmp_path: Path) -> None:
     args = augment_claude_args((), bridge_dir=tmp_path)
     settings = _load_invocation_settings(args)
     command = settings["hooks"]["MessageDisplay"][0]["hooks"][0]["command"]
-    assert "python" not in command, f"per-chunk path must not spawn python: {command}"
+    body = _command_without_pinned_path(command)
+    assert "python" not in body, f"per-chunk path must not spawn python: {command}"
 
     payload = {
         "hook_event_name": "MessageDisplay",
@@ -16807,7 +16823,8 @@ def test_statusline_shell_command_captures_and_chains(
     args = augment_claude_args((), bridge_dir=tmp_path)
     settings = _load_invocation_settings(args)
     command = settings["statusLine"]["command"]
-    assert "python" not in command, f"statusLine path must not spawn python: {command}"
+    body = _command_without_pinned_path(command)
+    assert "python" not in body, f"statusLine path must not spawn python: {command}"
 
     payload = json.dumps(
         {
@@ -17398,6 +17415,8 @@ async def test_curl_evaluate_policy_command_round_trips(
     bridge dir with no relay must replay stdin into the Python hook
     (which owns the direct-server path and fail-closed shaping).
     """
+    # This test injects curl and date through PATH.
+    monkeypatch.setenv("OMNIGENT_CLAUDE_CONFIG_EDIT_GUARD_ENABLED", "0")
     client = _ScriptedPolicyClient({"result": "POLICY_ACTION_DENY", "reason": "curl says no"})
     relay, bridge_dir = _hook_relay(tmp_path, monkeypatch, client)
     try:
@@ -17561,6 +17580,8 @@ async def test_curl_evaluate_policy_command_keeps_the_relay_token_private(
     refusing proxy, the verdict would come from the Python fallback ("ask")
     instead of the relay ("deny").
     """
+    # This test injects curl through PATH.
+    monkeypatch.setenv("OMNIGENT_CLAUDE_CONFIG_EDIT_GUARD_ENABLED", "0")
     client = _ScriptedPolicyClient({"result": "POLICY_ACTION_DENY", "reason": "curl says no"})
     relay, bridge_dir = _hook_relay(tmp_path, monkeypatch, client)
     try:
@@ -17827,7 +17848,12 @@ def test_lifecycle_hook_runs_python_after_a_timeout_that_sent_nothing(
     if shutil.which(shell) is None:
         pytest.skip(f"{shell} is not installed")
     python, runs = _fake_hook_python(tmp_path)
-    settings = claude_native_bridge.build_hook_settings(tmp_path, python_executable=str(python))
+    # This test injects curl through PATH.
+    with pytest.MonkeyPatch.context() as guard_off:
+        guard_off.setenv("OMNIGENT_CLAUDE_CONFIG_EDIT_GUARD_ENABLED", "0")
+        settings = claude_native_bridge.build_hook_settings(
+            tmp_path, python_executable=str(python)
+        )
     command = _unmatched_hook_command(settings, "UserPromptSubmit", "/hook/claude/event")
     payload = json.dumps({"hook_event_name": "UserPromptSubmit"})
     (tmp_path / "tool_relay.env").write_text(
