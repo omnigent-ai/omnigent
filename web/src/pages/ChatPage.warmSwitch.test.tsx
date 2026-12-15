@@ -59,7 +59,6 @@ import * as sessionsApi from "@/lib/sessionsApi";
 import type { Session } from "@/lib/types";
 import { prepareLaunchRoute, receiveLaunchNote } from "@/shell/floatingComposer/floatingLaunch";
 import { resetLaunchNotesForTest } from "@/store/launchNotes";
-import { setSplitOnScreen } from "@/shell/chatPaneToolbarHost";
 import { ChatPage } from "./ChatPage";
 
 /** The panel's note for a launch of conv_c, as the main window receives it. */
@@ -1762,65 +1761,30 @@ describe("warm switch main column with the tabs sidebar", () => {
     return {
       session: main?.dataset.sessionId ?? null,
       view: main?.parentElement?.closest<HTMLElement>("[data-main-view]")?.dataset.mainView ?? null,
-      chatPaneStrip: main?.hasAttribute("data-chat-pane-strip") ?? false,
     };
   };
   const tabsSidebar: Partial<capabilities.ServerInfo> = {
     features: {
       ...FALLBACK_SERVER_INFO.features,
       workspace_sidebar_v2: true,
-      floating_panes: true,
     },
   };
 
-  afterEach(() => {
-    setSplitOnScreen("conv_a", false);
-    setSplitOnScreen("conv_b", false);
-  });
-
-  it("switches the column with the incoming session's panes before the route commits", async () => {
+  it("switches the column to the incoming session before the route commits", async () => {
     stubDesktopWindow();
-    // B's panes view, kept warm, shows its split; A is a lone chat card.
-    setSplitOnScreen("conv_b", true);
     renderHeaderPage(false, [], true, undefined, undefined, undefined, false, tabsSidebar);
     await screen.findByText("alpha transcript");
     expect(column()).toMatchObject({ session: "conv_a", view: "chat" });
 
     fireEvent.click(screen.getByRole("link", { name: "open beta" }));
     expect(commitLog.at(-1)).toMatchObject({ urlConvId: "conv_a", activeConversationId: "conv_b" });
-    // B's split draws its own cards from the first pending frame, not inside A's card.
-    expect(column()).toMatchObject({ session: "conv_b", view: "terminal" });
+    expect(column()).toMatchObject({ session: "conv_b", view: "chat" });
 
     fireEvent.click(screen.getByRole("link", { name: "finish beta navigation" }));
-    expect(column()).toMatchObject({ session: "conv_b", view: "terminal" });
+    expect(column()).toMatchObject({ session: "conv_b", view: "chat" });
   });
 
-  it("gives a terminal-first incoming session its chat pane row while the switch is pending", async () => {
-    stubDesktopWindow();
-    renderHeaderPage(
-      false,
-      [],
-      true,
-      undefined,
-      (client) => {
-        const beta = client.getQueryData<Session>(["session", "conv_b"])!;
-        client.setQueryData(["session", "conv_b"], {
-          ...beta,
-          labels: { "omnigent.ui": "terminal" },
-        });
-      },
-      undefined,
-      false,
-      tabsSidebar,
-    );
-    await screen.findByText("alpha transcript");
-    expect(column()).toMatchObject({ session: "conv_a", chatPaneStrip: false });
-
-    fireEvent.click(screen.getByRole("link", { name: "open beta" }));
-    expect(column()).toMatchObject({ session: "conv_b", chatPaneStrip: true });
-  });
-
-  it("keeps the Chat/Terminal switch in the chat pane row, never the header, through the switch", async () => {
+  it("hides the header's Chat/Terminal switch while the switch is pending", async () => {
     stubDesktopWindow();
     renderHeaderPage(
       false,
@@ -1841,37 +1805,22 @@ describe("warm switch main column with the tabs sidebar", () => {
       tabsSidebar,
     );
     await screen.findByText("alpha transcript");
-    // The row itself, not <main>, which also carries data-chat-pane-strip.
-    const chatPaneRow = () => screen.queryByRole("group", { name: "Chat pane" });
     const switchPlaces = () =>
       [...document.querySelectorAll('[data-testid="view-mode-toggle"]')].map((toggle) =>
-        chatPaneRow()?.contains(toggle)
-          ? "chat pane row"
-          : toggle.closest("header")
-            ? "header"
-            : "elsewhere",
+        toggle.closest("header") ? "header" : "elsewhere",
       );
-    expect(switchPlaces()).toEqual(["chat pane row"]);
+    expect(switchPlaces()).toEqual(["header"]);
 
     fireEvent.click(screen.getByRole("link", { name: "open beta" }));
-    // The switch shows the routed session's view, so it waits for the route; the row keeps its room.
+    // The switch shows the routed session's view, so it waits for the route.
     expect(switchPlaces()).toEqual([]);
-    expect(column()).toMatchObject({ session: "conv_b", chatPaneStrip: true });
-    const pendingRow = chatPaneRow();
-    expect(pendingRow).not.toBeNull();
-    expect(pendingRow).not.toHaveAttribute("hidden");
-    expect(pendingRow!.closest("main[data-session-id]")).toHaveAttribute(
-      "data-session-id",
-      "conv_b",
-    );
 
     fireEvent.click(screen.getByRole("link", { name: "finish beta navigation" }));
-    expect(switchPlaces()).toEqual(["chat pane row"]);
+    expect(switchPlaces()).toEqual(["header"]);
   });
 
   it("keeps the column on the routed session without the tabs sidebar", async () => {
     stubDesktopWindow();
-    setSplitOnScreen("conv_b", true);
     renderHeaderPage(false, [], true);
     await screen.findByText("alpha transcript");
 
