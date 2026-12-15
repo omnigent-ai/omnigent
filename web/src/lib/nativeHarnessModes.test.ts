@@ -5,6 +5,8 @@ import {
   canonicalNativeHarness,
   harnessAccountKey,
   nativeDefaultPermissionMode,
+  GENIE_PERMISSION_MODES,
+  NEW_AUTOMATION_PERMISSION_MODES,
   nativePermissionOptions,
   permissionModeConcept,
 } from "./nativeHarnessModes";
@@ -24,6 +26,7 @@ describe("nativePermissionOptions", () => {
     ["cursor-native", ["default", "auto-review", "plan", "ask", "yolo"], "default"],
     ["antigravity-native", ["default", "skip"], "default"],
     ["devin-native", ["normal", "accept-edits", "smart", "dangerous"], "normal"],
+    ["genie", ["ask-for-approval", "approve-for-me", "full-access"], "ask-for-approval"],
     ["unknown-harness", [], null],
     [null, [], null],
     [undefined, [], null],
@@ -71,5 +74,26 @@ describe("permissionModeConcept", () => {
   it("falls back safely for missing or future values", () => {
     expect(permissionModeConcept(null, "default")).toBe("default");
     expect(permissionModeConcept("codex-native", "future-mode")).toBe("default");
+  });
+});
+
+describe("GENIE_PERMISSION_MODES", () => {
+  it("sends every mode's flag, Full Access included, so an unset mode is never Full Access", () => {
+    const flags = Object.fromEntries(GENIE_PERMISSION_MODES.map((mode) => [mode.value, mode.args]));
+    expect(flags).toEqual({
+      "ask-for-approval": ["--genie-permission-mode", "ask-for-approval"],
+      "approve-for-me": ["--genie-permission-mode", "approve-for-me"],
+      "full-access": ["--genie-permission-mode", "full-access"],
+    });
+  });
+});
+
+describe("NEW_AUTOMATION_PERMISSION_MODES", () => {
+  it("defaults a new Genie automation to Approve for me, like codex-native", () => {
+    expect(NEW_AUTOMATION_PERMISSION_MODES.genie).toBe("approve-for-me");
+  });
+
+  it("labels Ask for approval as Genie's default, the mode an unflagged session runs in", () => {
+    expect(nativeDefaultPermissionMode("genie")).toBe("ask-for-approval");
   });
 });

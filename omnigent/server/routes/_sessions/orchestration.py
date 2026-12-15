@@ -293,6 +293,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _session_terminal_pending_cache,
     _session_turn_end_notifications,
     _unbound_managed_launch_tasks,
+    genie_permission_turn_fields,
     get_caps,
     get_server_runner_router,
     session_stream,
@@ -9658,6 +9659,7 @@ async def _forward_event_to_runner(
     # raw dict (extra keys ignored) and the value never changes after create.
     if conv.reasoning_effort is not None:
         runner_body["reasoning"] = {"effort": conv.reasoning_effort}
+    runner_body.update(genie_permission_turn_fields(conv))
     # Per-session brain-harness override — create-time only, so no
     # per-event value exists; the persisted column is the source.
     # _routed_harness is non-None when the child routing path resolved one

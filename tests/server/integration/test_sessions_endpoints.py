@@ -15229,3 +15229,138 @@ async def test_session_items_empty_cursor_behaves_like_omitted(
     assert omitted.status_code == 200, omitted.text
     assert with_empty.status_code == 200, with_empty.text
     assert with_empty.json()["data"] == omitted.json()["data"]
+
+
+async def test_message_forwards_a_genie_session_mode_from_its_launch_args(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    db_uri: str,
+) -> None:
+    """A Genie turn carries the session's mode, read from its launch args on every turn.
+
+    The runner spawns the harness with the mode it was given, so a session that was
+    created on Ask for approval keeps asking after the runner restarts.
+    """
+    forwarded: list[dict[str, Any]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path.endswith("/events"):
+            forwarded.append(json.loads(request.content))
+        return httpx.Response(202, json={"queued": True})
+
+    _capture_published(monkeypatch, [])
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_handler),
+        base_url="http://runner",
+    ) as fake_runner:
+        _route_to_runner(monkeypatch, fake_runner)
+        agent = await create_test_agent(
+            client,
+            name="genie-forward-agent",
+            executor={"type": "omnigent", "config": {"harness": "genie"}},
+        )
+        session = await _create_session(
+            client,
+            agent["id"],
+            terminal_launch_args=["--genie-permission-mode", "ask-for-approval"],
+        )
+
+        store = SqlAlchemyConversationStore(db_uri)
+        store.set_host_id(session["id"], "a" * 32, workspace="/restored")
+        conv = store.get_conversation(session["id"])
+        intent = SessionRecovery(
+            conv.host_id,
+            conv.runner_id,
+            100,
+            phase="dispatching",
+            attempt_id="attempt",
+            launch_runner_id=conv.runner_id,
+        )
+        assert store.replace_session_recovery(session["id"], None, intent)
+        assert store.admit_session_recovery(session["id"], intent)
+
+        resp = await client.post(
+            f"/v1/sessions/{session['id']}/events",
+            json={
+                "type": "message",
+                "data": {"role": "user", "content": [{"type": "input_text", "text": "hello"}]},
+            },
+        )
+        assert resp.status_code == 202, resp.text
+
+    assert forwarded, "the message reached no runner"
+    assert forwarded[-1]["genie_permission_mode"] == "ask-for-approval"
+
+
+async def test_skill_command_forwards_a_genie_session_mode_from_its_launch_args(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    db_uri: str,
+) -> None:
+    """A skill-command turn carries the mode too, so a respawned harness keeps asking."""
+    forwarded: list[dict[str, Any]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path.endswith("/skills/resolve"):
+            payload = json.loads(request.content)
+            skill = SkillSpec(
+                name="grill-me",
+                description="Stress-test a plan.",
+                content="Ask sharp questions one at a time.",
+            )
+            return httpx.Response(
+                200,
+                json={"meta_text": format_skill_meta_text(skill, payload.get("arguments", ""))},
+            )
+        if request.method == "POST" and request.url.path.endswith("/events"):
+            forwarded.append(json.loads(request.content))
+        return httpx.Response(202, json={"queued": True})
+
+    _capture_published(monkeypatch, [])
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_handler),
+        base_url="http://runner",
+    ) as fake_runner:
+        _route_to_runner(monkeypatch, fake_runner)
+        agent = await create_test_agent(
+            client,
+            name="genie-skill-launch-agent",
+            executor={"type": "omnigent", "config": {"harness": "genie"}},
+            skills=[
+                {
+                    "name": "grill-me",
+                    "description": "Stress-test a plan.",
+                    "content": "Ask sharp questions one at a time.",
+                }
+            ],
+        )
+        session = await _create_session(
+            client,
+            agent["id"],
+            terminal_launch_args=["--genie-permission-mode", "ask-for-approval"],
+        )
+        store = SqlAlchemyConversationStore(db_uri)
+        store.set_host_id(session["id"], "a" * 32, workspace="/restored")
+        conv = store.get_conversation(session["id"])
+        intent = SessionRecovery(
+            conv.host_id,
+            conv.runner_id,
+            100,
+            phase="dispatching",
+            attempt_id="attempt",
+            launch_runner_id=conv.runner_id,
+        )
+        assert store.replace_session_recovery(session["id"], None, intent)
+        assert store.admit_session_recovery(session["id"], intent)
+
+        resp = await client.post(
+            f"/v1/sessions/{session['id']}/events",
+            json={
+                "type": "slash_command",
+                "data": {"kind": "skill", "name": "grill-me", "arguments": "next turn"},
+            },
+        )
+        assert resp.status_code == 202, resp.text
+
+    assert forwarded, "the skill command reached no runner"
+    assert forwarded[-1]["genie_permission_mode"] == "ask-for-approval"

@@ -1179,6 +1179,20 @@ def host_interactive_shells_for_request(
     return normalize_interactive_shells(host_registry.interactive_shells(host_id))
 
 
+def genie_permission_turn_fields(conv: Any) -> dict[str, str]:
+    """Turn-body field with a Genie session's permission mode from its launch args.
+
+    :param conv: The session's conversation, e.g. ``Conversation``.
+    :returns: ``{"genie_permission_mode": mode}`` when the args name a mode, else ``{}``.
+    """
+    from omnigent.server.scheduled.harness_settings import _launch_permission_mode
+
+    if conv is None or conv.harness_override not in (None, "genie"):
+        return {}
+    mode = _launch_permission_mode(conv, "genie")
+    return {"genie_permission_mode": mode} if mode else {}
+
+
 def set_server_host_registry(host_registry: HostRegistry | None) -> None:
     """Stash the live host registry for asleep-session catalog refills.
 

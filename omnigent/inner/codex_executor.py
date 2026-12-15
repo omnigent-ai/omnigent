@@ -3343,6 +3343,19 @@ class _CodexAppServerSession:
         self._tool_executor = tool_executor
         # None leaves app-server approval requests unanswered, as before.
         self.elicitation_handler: CodexElicitationHandler | None = None
+        # Extra ``thread/start`` params, e.g. Genie's picked permission mode. Awaited
+        # at thread start (the app server is up by then), so it can ask the server.
+        self.thread_start_settings: (
+            Callable[[_CodexAppServerSession], Awaitable[dict[str, str]]] | None
+        ) = None
+        # The sandbox policy of the running turn, which a thread's mode can narrow but not widen.
+        self.policy_sandbox: str | None = None
+        # Called once the app server is up; Genie starts its reviewer check here.
+        self.after_start: Callable[[_CodexAppServerSession], object] | None = None
+        # Called when the session closes; Genie cancels a reviewer check still pending.
+        self.on_close: Callable[[_CodexAppServerSession], object] | None = None
+        # Genie's reviewer check, started once per app server and kept for later threads.
+        self.auto_review_check: asyncio.Task[bool] | None = None
         self._base_codex_config_overrides = tuple(codex_config_overrides or ())
         self._codex_config_overrides = list(self._base_codex_config_overrides)
         self._mcp_active_harnesses = active_harnesses
@@ -3448,6 +3461,9 @@ class _CodexAppServerSession:
         except BaseException:
             await self.close()
             raise
+        else:
+            if self.after_start is not None:
+                self.after_start(self)
         finally:
             self._starting = False
             # Startup owns the signer across worker replacement. Hand EOF cleanup
@@ -3834,6 +3850,8 @@ class _CodexAppServerSession:
 
     async def close(self) -> None:
         self._closing = True
+        if self.on_close is not None:
+            self.on_close(self)
         current_loop = asyncio.get_running_loop()
         if self._loop is not None and self._loop is not current_loop:
             self._close_cross_loop()
@@ -4324,6 +4342,7 @@ class _CodexAppServerSession:
         assert self._proc is not None
         if self._containment_confirmed:
             sandbox = "danger-full-access"
+        self.policy_sandbox = sandbox
 
         self._native_progress_observed = self._reader_started_turn != self._reader_completed_turn
 
@@ -4360,6 +4379,8 @@ class _CodexAppServerSession:
                 if self._disable_native_tools:
                     tool_config["features.shell_tool"] = False
                 params["config"] = tool_config
+            if self.thread_start_settings is not None:
+                params.update(await self.thread_start_settings(self))
             response = await self._request("thread/start", params)
             thread = response.get("result", {}).get("thread", {})
             raw_thread_id = thread.get("id")

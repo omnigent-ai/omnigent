@@ -45,6 +45,7 @@ from omnigent.entities import (
     SessionPermission,
     StoredFile,
 )
+from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
 from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, RESERVED_USER_LOCAL, RESERVED_USER_PUBLIC
 from omnigent.server.bundles import bundle_location
 from omnigent.server.feature_flags import resolve_feature_flags
@@ -1338,6 +1339,24 @@ async def test_permission_mode_launch_options(
 
     assert launch_args == args
     assert labels == ({CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY: "1"} if bypass else {})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("harness", "expected"),
+    [
+        # An unset Genie mode asks nothing, as nobody watches an automation's turns.
+        ("genie", (PERMISSION_LAUNCH_ARGS["genie"]["approve-for-me"], {})),
+        ("claude-native", (None, {})),
+    ],
+)
+async def test_an_automation_without_a_saved_mode_uses_the_harness_default(
+    harness: str, expected: tuple[Any, dict[str, str]]
+) -> None:
+    task = _task(permission_mode=None)
+    deps = _claude_agent_deps(FakeScheduledTaskStore(), FakeConversationStore(), harness=harness)
+
+    assert await fire_mod._permission_mode_launch_options(deps, task) == expected
 
 
 @pytest.mark.asyncio
@@ -6662,3 +6681,18 @@ async def test_missing_sandbox_host_keeps_the_existing_session_binding(
     assert [run["error_code"] for run in store.runs] == ["host_not_found"]
     assert store.released == []
     wake.assert_not_awaited()
+
+
+def test_a_continued_full_access_genie_session_refuses_an_ask_automation() -> None:
+    """A Genie session created on Full Access keeps its mode in its launch args."""
+    conv = _FakeConversation(
+        id="conv-full",
+        agent_id="ag_1",
+        terminal_launch_args=["--genie-permission-mode", "full-access"],
+    )
+    task = _task(permission_mode="ask-for-approval")
+
+    problem = fire_mod.check_continued_session(task, conv, host_store=None, permission_store=None)
+
+    assert problem is not None
+    assert problem[1] == "permission_mode_not_allowed"

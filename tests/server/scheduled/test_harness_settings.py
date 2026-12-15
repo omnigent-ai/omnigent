@@ -21,6 +21,7 @@ from omnigent.server.scheduled.harness_settings import (
     forget_unrecorded_legacy_run_session,
     note_unrecorded_legacy_run_session,
     session_permission_mode,
+    session_skips_scheduled_task_review,
     validate_scheduled_permission_mode,
     validate_scheduled_permission_support,
 )
@@ -645,3 +646,25 @@ async def test_tenant_agent_with_custom_handler_is_not_loaded_for_scheduled_harn
     assert not agent.operator_authored
 
     assert await _scheduled_agent_executor(agent, real_agent_cache) == (None, None)
+
+
+@pytest.mark.parametrize(
+    ("launch_args", "reviewed"),
+    [
+        # Approve for me's reviewer never sees Omnigent's tools: the review stays.
+        (["--genie-permission-mode", "approve-for-me"], True),
+        (["--genie-permission-mode", "ask-for-approval"], True),
+        # Full Access is approval-skipping, so the check gives way.
+        (["--genie-permission-mode", "full-access"], False),
+    ],
+)
+def test_genie_modes_keep_the_scheduled_task_review_unless_they_skip_approval(
+    launch_args: list[str], reviewed: bool
+) -> None:
+    session = SimpleNamespace(
+        parent_conversation_id=None,
+        labels={},
+        terminal_launch_args=launch_args,
+    )
+
+    assert session_skips_scheduled_task_review(session, "genie") is (not reviewed)

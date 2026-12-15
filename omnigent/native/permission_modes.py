@@ -43,6 +43,13 @@ PERMISSION_LAUNCH_ARGS: dict[str, dict[str, list[str]]] = {
         "yolo": ["--yolo"],
     },
     "antigravity-native": {"default": [], "skip": ["--dangerously-skip-permissions"]},
+    # Genie is headless: the runner reads this token and starts Genie's thread
+    # with the matching sandbox and approval settings. Without the token, Genie asks.
+    "genie": {
+        "full-access": ["--genie-permission-mode", "full-access"],
+        "ask-for-approval": ["--genie-permission-mode", "ask-for-approval"],
+        "approve-for-me": ["--genie-permission-mode", "approve-for-me"],
+    },
     "devin-native": {
         "normal": [],
         "accept-edits": ["--permission-mode", "accept-edits"],
@@ -188,7 +195,39 @@ PERMISSION_MODE_CONCEPTS: dict[str, dict[str, str]] = {
         "yolo": "full-access",
     },
     "antigravity-native": {"default": "manual", "skip": "full-access"},
+    "genie": {
+        "ask-for-approval": "manual",
+        "approve-for-me": "automatic",
+        "full-access": "full-access",
+    },
 }
+
+GENIE_PERMISSION_MODE_FLAG = "--genie-permission-mode"
+
+
+def genie_permission_mode_from_launch_args(args: list[str] | None) -> str | None:
+    """
+    Read the Genie permission mode a session's launch args select.
+
+    The last ``--genie-permission-mode`` before the ``--`` prompt separator wins, which is
+    the rule Omnigent's other launch-arg readers use.
+
+    :param args: The session's ``terminal_launch_args``, e.g.
+        ``["--genie-permission-mode", "ask-for-approval"]``.
+    :returns: A mode from ``PERMISSION_LAUNCH_ARGS["genie"]``, or ``None``.
+    """
+    options = list(args or ())
+    if "--" in options:
+        options = options[: options.index("--")]
+    flag_indexes = [
+        index for index, arg in enumerate(options) if arg == GENIE_PERMISSION_MODE_FLAG
+    ]
+    if not flag_indexes:
+        return None
+    last = flag_indexes[-1]
+    value = options[last + 1] if last + 1 < len(options) else None
+    return value if value in PERMISSION_LAUNCH_ARGS["genie"] else None
+
 
 # A child spawned to do work inherits these. A planning or read-only parent's
 # child would stop to ask before its first edit, so those modes stay with the parent.

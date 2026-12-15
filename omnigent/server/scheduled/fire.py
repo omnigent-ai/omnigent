@@ -2429,10 +2429,13 @@ async def _permission_mode_launch_options(
                 ) from exc
             if role_options is not None:
                 return role_options
-    if task.permission_mode is None:
-        return None, {}
     agent = await asyncio.to_thread(deps.agent_store.get, task.agent_id)
     harness = await scheduled_agent_harness(agent, deps.agent_cache)
+    if task.permission_mode is None:
+        # Nobody watches an automation's turns, so an unset Genie mode asks nothing.
+        if harness == "genie":
+            return list(PERMISSION_LAUNCH_ARGS["genie"]["approve-for-me"]), {}
+        return None, {}
     if harness is None:
         raise _CannotLaunchScheduledFire(
             "Cannot resolve the agent's harness to apply the saved permission setting. "

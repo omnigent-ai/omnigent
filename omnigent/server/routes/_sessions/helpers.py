@@ -301,6 +301,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _unbound_managed_launch_tasks,
     build_policy_engine,
     deny_sentinel,
+    genie_permission_turn_fields,
     get_agent_cache,
     get_caps,
     get_server_host_registry,
@@ -9731,6 +9732,7 @@ async def _dispatch_skill_slash_command_to_runner(
     # time and never forwarded verbatim.
     if conv.harness_override is not None and conv.harness_override != "auto":
         runner_body["harness_override"] = conv.harness_override
+    runner_body.update(genie_permission_turn_fields(conv))
 
     try:
         await runner_client.post(
@@ -12384,7 +12386,12 @@ def _session_live_permission_mode(conv: Conversation) -> tuple[str, str] | None:
         when the session isn't a Claude Code session with a known mode.
     """
     from omnigent.harnesses.claude_native.bridge import claude_launch_permission_mode
+    from omnigent.native.permission_modes import genie_permission_mode_from_launch_args
 
+    # Only Genie sessions carry the Genie flag, so its presence names the harness.
+    genie_mode = genie_permission_mode_from_launch_args(list(conv.terminal_launch_args or []))
+    if genie_mode is not None:
+        return ("genie", genie_mode)
     native_agent = _native_coding_agent_for_session(conv)
     if native_agent is None or native_agent.harness != _CLAUDE_NATIVE_HARNESS:
         return None

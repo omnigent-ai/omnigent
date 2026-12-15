@@ -84,6 +84,10 @@ from omnigent.native.input_diagnostics import input_attributes
 from omnigent.native.native_coding_agents import (
     native_coding_agent_for_harness,
 )
+from omnigent.native.permission_modes import (
+    PERMISSION_LAUNCH_ARGS,
+    genie_permission_mode_from_launch_args,
+)
 from omnigent.runner import native as _native
 from omnigent.runner import pending_approvals, pr_reports
 from omnigent.runner import subagent_work as _subagent_work
@@ -2981,39 +2985,45 @@ def create_runner_app(
                 _session_workspace_cache[session_id] = snapshot.workspace
         return _session_workspace_cache.get(session_id)
 
-    async def _fetch_session_model_override(session_id: str) -> str | None:
-        """One-shot uncached read of the persisted ``/model`` override.
+    async def _fetch_session_legacy_fields(
+        session_id: str,
+    ) -> tuple[str | None, list[str] | None]:
+        """One uncached session GET for a legacy (no-envelope) init.
 
-        Legacy (no-envelope) init only — current servers ship the override in
-        the init envelope. Deliberately NOT cached in ``_SessionSnapshot``:
-        ``model_override`` is mutable (a ``/model`` switch changes it), so a
-        value stored in the long-lived identity cache would go stale and reseed
-        the old model on a later re-init, forcing a needless respawn. Each init
-        re-reads it fresh.
+        Returns ``model_override`` (mutable, so never cached) and the launch args.
         """
+        model_override: str | None = None
+        launch_args: list[str] | None = None
         try:
             resp = await server_client.get(
                 f"/v1/sessions/{session_id}", params=_SESSION_METADATA_PARAMS
             )
             if resp.status_code == 200:
-                raw = resp.json().get("model_override")
-                if isinstance(raw, str) and raw:
-                    return raw
+                body = resp.json()
+                raw_model = body.get("model_override")
+                if isinstance(raw_model, str) and raw_model:
+                    model_override = raw_model
+                raw_args = body.get("terminal_launch_args")
+                if isinstance(raw_args, list) and all(isinstance(arg, str) for arg in raw_args):
+                    launch_args = raw_args
             else:
                 _logger.warning(
-                    "legacy model_override fallback for %s: session GET returned "
-                    "HTTP %s; a model-pinned first turn may respawn",
+                    "legacy init fields for %s: session GET returned HTTP %s; a model-pinned "
+                    "first turn may respawn",
                     session_id,
                     resp.status_code,
                 )
         except Exception:
             _logger.warning(
-                "legacy model_override fallback for %s failed; a model-pinned "
-                "first turn may respawn",
+                "legacy init fields for %s failed; a model-pinned first turn may respawn",
                 session_id,
                 exc_info=True,
             )
-        return None
+        return model_override, launch_args
+
+    async def _fetch_session_model_override(session_id: str) -> str | None:
+        """The persisted ``/model`` override, read on a legacy (no-envelope) init."""
+        return (await _fetch_session_legacy_fields(session_id))[0]
 
     async def _session_explicit_workspace(
         session_id: str,
@@ -3478,6 +3488,17 @@ def create_runner_app(
         ):
             spec_cache_generation += 1
 
+        legacy_model_override: str | None = None
+        legacy_launch_args: list[str] | None = None
+        if init_context.envelope is None:
+            legacy_model_override, legacy_launch_args = await _fetch_session_legacy_fields(
+                session_id
+            )
+        genie_mode = genie_permission_mode_from_launch_args(
+            init_context.envelope.snapshot.terminal_launch_args
+            if init_context.envelope is not None
+            else legacy_launch_args
+        )
         spec: AgentSpec | None = None
         spec_entry: _SpecEntry | None = None
         if spec_resolver is not None:
@@ -3566,7 +3587,7 @@ def create_runner_app(
             _model_override = (
                 init_context.envelope.snapshot.model_override
                 if init_context.envelope is not None
-                else await _fetch_session_model_override(session_id)
+                else legacy_model_override
             )
             try:
                 spawn_env = _build_spawn_env_from_spec(
@@ -3576,6 +3597,7 @@ def create_runner_app(
                     cwd=await _session_runtime_cwd(session_id),
                     session_id=session_id,
                     model_override=_model_override,
+                    genie_permission_mode=genie_mode,
                     resource_registry=resource_registry,
                 )
             except (OmnigentError, HarnessSandboxValidationError) as exc:
@@ -6844,6 +6866,7 @@ def create_runner_app(
                 model_override=cast(str | None, msg_body.get("model_override")),
                 session_id=conv,
                 resource_registry=resource_registry,
+                genie_permission_mode=cast(str | None, msg_body.get("genie_permission_mode")),
             )
             # Gated harnesses use nullable to avoid the fallback literal.
             _authored_bg = raw_author_instructions(cached_spec) is not None
@@ -6911,6 +6934,10 @@ def create_runner_app(
         _model_override = msg_body.get("model_override")
         if isinstance(_model_override, str) and _model_override:
             harness_body["model_override"] = _model_override
+        # The turn's Genie mode, so the spawn that serves it carries the same mode.
+        _genie_permission = msg_body.get("genie_permission_mode")
+        if isinstance(_genie_permission, str) and _genie_permission:
+            harness_body["genie_permission_mode"] = _genie_permission
         # The web's stable id for this message: stamped on the turn's failure
         # so the server can settle exactly this queued entry, not the oldest.
         _stable_id = msg_body.get("stable_id")
@@ -7306,6 +7333,7 @@ def create_runner_app(
                     sub_agent_name=_sub_agent_name,
                     cwd=await _session_runtime_cwd(conv_id),
                     effective_spec_entry=_gated_session_spec_entry(conv_id, harness_name),
+                    genie_permission_mode=cast(str | None, body.get("genie_permission_mode")),
                 )
                 harness_name, spawn_env = launch.harness, launch.spawn_env
                 selected_spec_entry = launch.spec_entry
@@ -10466,11 +10494,16 @@ def create_runner_app(
                     _begin_turn_slot(session_id)
                     _publish_turn_status(session_id, "running")
                     agent_id = _session_agent_ids.get(session_id)
+                    # Catch-up has no live dispatch, so it reads the session's own mode.
+                    _, catch_up_launch_args = await _fetch_session_legacy_fields(session_id)
                     msg_body: _JsonObject = {
                         "agent_id": agent_id,
                         "model": agent_id or "",
                         # Catch-up has no live server dispatch carrying renderer state.
                         "browser_renderer_available": False,
+                        "genie_permission_mode": genie_permission_mode_from_launch_args(
+                            catch_up_launch_args
+                        ),
                     }
                     _turn_task = asyncio.create_task(
                         _run_turn_bg(msg_body, session_id),
@@ -10769,6 +10802,7 @@ async def _resolve_harness_launch(
     cwd: Path | None = None,
     resource_registry: SessionResourceRegistry | None = None,
     effective_spec_entry: _SpecEntry | None = None,
+    genie_permission_mode: str | None = None,
 ) -> _HarnessLaunch:
     """Resolve harness type + spawn-env from the agent spec.
 
@@ -10839,6 +10873,7 @@ async def _resolve_harness_launch(
                 model_override=model_override,
                 session_id=session_id,
                 resource_registry=resource_registry,
+                genie_permission_mode=genie_permission_mode,
             )
             return _HarnessLaunch(harness, spawn_env, _rewrap_like(spec_entry, spec, workdir))
 
@@ -10970,6 +11005,7 @@ def _build_spawn_env_from_spec(
     model_override: str | None = None,
     session_id: str | None = None,
     resource_registry: SessionResourceRegistry | None = None,
+    genie_permission_mode: str | None = None,
 ) -> dict[str, str] | None:
     """Build spawn-env from spec — mirrors workflow.py's helpers.
 
@@ -11083,6 +11119,20 @@ def _build_spawn_env_from_spec(
             )
         elif harness == "genie":
             env = _build_genie_spawn_env(effective_spec, cwd=cwd, workdir=workdir)
+            known_mode = (
+                genie_permission_mode
+                if genie_permission_mode in PERMISSION_LAUNCH_ARGS["genie"]
+                else None
+            )
+            if genie_permission_mode is not None and known_mode is None:
+                # Genie then starts in its default mode rather than failing every turn.
+                _logger.warning(
+                    "dropping unknown genie permission mode %r; the session starts in "
+                    "its default mode",
+                    genie_permission_mode,
+                )
+            # Set even when empty, so an ambient value in os.environ can't reach the harness.
+            env["HARNESS_GENIE_PERMISSION_MODE"] = known_mode or ""
             env["HARNESS_GENIE_SKILLS_DIR"] = (
                 str(resource_registry.codex_skills_dir(session_id))
                 if resource_registry is not None and session_id is not None
