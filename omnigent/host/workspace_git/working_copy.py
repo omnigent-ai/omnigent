@@ -7,6 +7,7 @@ fetches. Comparisons of revisions a person typed build on these helpers in ``com
 from __future__ import annotations
 
 import asyncio
+import os
 import re
 import stat
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
@@ -92,8 +93,12 @@ MAXIMUM_CHANGED_FILES = 10_000
 # Blob bytes a ReadBaseFile sends when the request names no limit.
 DEFAULT_MAXIMUM_READ_BYTES = 10 * 1024 * 1024
 _READ_CHUNK_BYTES = 64 * 1024
+# New directories expanded by name in one ``ls-files``; beyond this, one listing.
+_MAXIMUM_EXPANDED_DIRECTORIES = 1000
 # Paths per `numstat` call, by total length.
 _ARGUMENT_BATCH_BYTES = 64 * 1024
+# Directory names one expanding ``ls-files`` may carry, by total length.
+_MAXIMUM_EXPANDED_BYTES = _ARGUMENT_BATCH_BYTES
 _MODE_SYMLINK = 0o120000
 _MODE_SUBMODULE = 0o160000
 _STATUS_BY_LETTER = {
@@ -852,11 +857,7 @@ async def list_changes(
             deadline=deadline,
             stdout_bytes=LISTING_OUTPUT_BYTES,
         ),
-        repository.run(
-            ["ls-files", "--others", "--exclude-standard", "-z", "--", "."],
-            deadline=deadline,
-            stdout_bytes=LISTING_OUTPUT_BYTES,
-        ),
+        _untracked_names(repository, deadline),
         repository.run(
             ["ls-files", "--unmerged", "-z", "--", "."],
             deadline=deadline,
@@ -911,6 +912,65 @@ async def list_changes(
     await run_sync_on_thread(_record_working_metadata, repository.working_directory, entries)
     entries.sort(key=lambda entry: entry.path)
     return WorkingCopyChanges(base=base, files=entries, unrepresentable_names=unrepresentable)
+
+
+async def _untracked_names(repository: GitRepository, deadline: Deadline) -> bytes:
+    """Untracked names beneath the workspace, as ``ls-files --others --exclude-standard -z``.
+
+    A workspace below the repository top runs exactly that listing. At the top,
+    git reads its untracked cache only for a whole-tree status in the default
+    untracked mode, so that lists them first; it reports a new directory once,
+    as ``dir/``, and only those directories are then listed file by file.
+    """
+    listing = ["ls-files", "--others", "--exclude-standard", "-z", "--"]
+    if repository.prefix:
+        # A pathspec stops git using the cache, so status would only add tracked-file work.
+        return await repository.run(
+            [*listing, "."], deadline=deadline, stdout_bytes=LISTING_OUTPUT_BYTES
+        )
+    status = await repository.run(
+        [
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=normal",
+            "--no-renames",
+            "--ignore-submodules=all",
+        ],
+        deadline=deadline,
+        stdout_bytes=LISTING_OUTPUT_BYTES,
+        # Read the index's cache as it is; run's --no-optional-locks and the fixed
+        # GIT_OPTIONAL_LOCKS=0 keep it unwritten.
+        configuration=("core.untrackedCache=keep",),
+    )
+    names: list[bytes] = []
+    directories: list[bytes] = []
+    for record in status.split(b"\0"):
+        if not record.startswith(b"?? "):
+            continue
+        name = record[3:]
+        if not name.endswith(b"/"):
+            names.append(name)
+        elif is_inside(os.fsdecode(name[:-1])):
+            directories.append(name)
+    if not directories:
+        return b"".join(name + b"\0" for name in names)
+    if (
+        len(directories) > _MAXIMUM_EXPANDED_DIRECTORIES
+        or sum(len(directory) + 1 for directory in directories) > _MAXIMUM_EXPANDED_BYTES
+        # Such a name stays off the command line; the workspace listing counts it.
+        or not all(_is_utf8(directory) for directory in directories)
+    ):
+        pathspecs = ["."]
+        names = []
+    else:
+        pathspecs = [os.fsdecode(directory) for directory in directories]
+    expanded = await repository.run(
+        [*listing, *pathspecs],
+        deadline=deadline,
+        stdout_bytes=LISTING_OUTPUT_BYTES,
+    )
+    return b"".join(name + b"\0" for name in names) + expanded
 
 
 def _conflicted_paths(output: bytes) -> set[str]:

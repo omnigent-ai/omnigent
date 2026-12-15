@@ -77,8 +77,7 @@ the header menu), and each place is a separate entry point.
   removes all choices for this server and reloads. In the old palette, search
   **Enable feature preview: new QuickPick command palette** to opt in.
   An amber header flag shows active overrides and opens the picker.
-  **Workspace sidebar v2** brings sharp pane corners; floating panes are their
-  own server flag, and **Pane corners** floats them on a device. On touch devices, and for
+  On touch devices, and for
   **Pull Requests v2** without sidebar v2, with Spaces on, or with the server's
   workspace API off, the picker says why the page won't show.
   **Terminal theme colors** (`terminal_theme_colors`) gives terminal panes, split
@@ -137,13 +136,6 @@ the header menu), and each place is a separate entry point.
   sleeps or failed to wake (`web/src/pages/InboxPage.test.tsx`,
   `web/src/shell/markAllReadPaletteCommand.test.tsx`,
   `web/src/shell/resumeSandboxCommand.test.tsx`).
-- `palette-pane-corners`: where floating panes can show (`workspace_sidebar_v2` or
-  `floating_panes` on, and not a touch device), the QuickPick palette lists the
-  **Pane corners** setting. **Automatic** follows the server's `floating_panes`
-  policy and names what it gives now; **Floating panes** and **Sharp corners**
-  override it on this device, and a reload keeps the choice. Settings →
-  Appearance offers the same choice (`web/src/shell/settingsCommands.test.ts`,
-  `tests/e2e_ui/sessions/test_floating_panes.py`).
 - `workspace-full-screen`: with the tabs sidebar (`workspace_sidebar_v2`), ⇧⌘F
   (Ctrl+Shift+F off the Mac) and the ⌘K row **Make the workspace full screen** /
   **Exit workspace full screen** toggle the workspace sidebar's full screen. From
@@ -296,10 +288,10 @@ the header menu), and each place is a separate entry point.
   default. The owner can also enable or disable the board in Project settings
   (`web/src/shell/NewProjectButton.test.tsx`,
   `web/src/projectHome/FactoryTeamDialog.test.tsx`).
-  For every automatic review project, Project settings shows **Reviewer setup**
-  with the configured reviewers or **No reviewer set**. When one is missing, it
-  offers **Choose an existing role**; selecting one writes immediately through
-  the existing reviewer setting.
+  For every automatic review project, **Rules → Agent teams → Routing** starts
+  with **Reviewer setup**: the configured reviewers or **No reviewer set**. When
+  one is missing, it offers the owner **Choose an existing role**; selecting one
+  writes immediately through the existing reviewer setting.
   While a review project has no reviewer, the owner, who alone sets reviewers,
   sees a dot on the rail's **Team** tab (on phones, on the header's ⋯ menu and
   its **Team** item). For that, Board opening reads the project's roles, for the
@@ -422,10 +414,15 @@ the header menu), and each place is a separate entry point.
   uses it (another session on the host, or a side chat or sub-agent of the
   session, keeps it running); the next message after an unarchive resumes it,
   unless the managed sandbox reaper has terminated it by then.
-- `row-quick-actions`: sidebar rows show hover Pin and Archive buttons beside the
-  "…" menu. Settings → Appearance → Sidebar → Show Pin and Archive buttons on
-  session rows (on by default) turns them off, leaving both actions in the row
-  menu and right-click menu. Pin controls, including the session header menu,
+- `row-quick-actions`: on non-touch desktop clients with a sidebar narrower than
+  320px, hovering a row immediately opens Pin, Archive and the "…" menu in a
+  panel beside it. The same panel expands to session details after the usual
+  delay; skimming preserves whether details are expanded. Keyboard focus keeps
+  the actions inline and opens only the delayed details. Wider sidebars and
+  touch clients keep inline hover actions; mobile and editing show no panel.
+  Settings → Appearance → Sidebar → Show Pin and Archive buttons on session
+  rows (on by default) turns off those two buttons, leaving both actions in the
+  row and right-click menus. Pin controls, including the session header menu,
   are available only for standalone sessions and family representatives.
 - `stop`: Stop session on a hosted parent ends its runner, including side chats
   and sub-agents sharing that runner. Conversation histories are kept.
@@ -1089,8 +1086,10 @@ compaction onward and says so.
 Open the imported session and choose a host and working directory to resume it,
 then continue from Chat or Terminal.
 
-**Sidebar row:** hover a row and open its menu, or right-click the row. Both
-offer pin, copy link, fork, rename, mark as unread or read, create automation (when
+**Sidebar row:** hover a row and open its menu, or right-click the row. On a
+non-touch desktop with a sidebar narrower than 320px, hover opens actions in an
+adjacent panel. Keyboard users Tab through the inline actions as usual. Both
+menus offer pin, copy link, fork, rename, mark as unread or read, create automation (when
 automations are on), Move session, archive or unarchive,
 and delete. Copy link copies the session's full link and confirms with a "Link
 copied" toast; if the clipboard refuses, an error toast shows the link to copy by
@@ -1284,8 +1283,8 @@ session?" (or, for bulk, how many of the selected sessions are running) offers
 Cancel and Archive; Archive continues to the worktree prompt when that applies.
 
 **Row quick actions setting:** Settings → Appearance → Sidebar → Show Pin and
-Archive buttons on session rows. Turning it off removes the hover buttons from
-every sidebar row; the session header never had them. On desktop the row menu's
+Archive buttons on session rows. Turning it off removes those buttons from the
+row and its narrow hover panel; the session header never had them. On desktop the row menu's
 Pin item is shown only while the setting is off (mobile always shows it), and
 only for standalone sessions and family representatives.
 
@@ -1700,11 +1699,16 @@ feature overrides cannot enable unavailable ticket routes.
   Session → Archive); `web/src/shell/AppShell.test.tsx` covers a session opened
   outside the loaded sidebar pages. Manually: send a message that keeps the agent busy, hover
   its row, click Archive, and expect the dialog; Cancel leaves the row.
-- **`row-quick-actions`:** component coverage in
-  `web/src/shell/Sidebar.archive.test.tsx` and `web/src/pages/SettingsPage.test.tsx`
-  (Reset to defaults); export and import in `web/src/lib/settingsPortability.test.ts`.
-  Manually: turn the switch off and hover a row; only the "…" button appears,
-  and its menu lists Pin and Archive.
+- **`row-quick-actions`:** `web/src/shell/Sidebar.rowActions.test.tsx` covers the
+  narrow panel, keyboard actions, width boundary, skim, menu and dialog holds,
+  and touch/mobile exclusions (an editing row renders the editor as before).
+  `web/src/shell/Sidebar.archive.test.tsx`
+  covers archive flows; `tests/e2e_ui/sessions/test_sidebar_row_layout.py`
+  checks the flush panel edge and expansion. `web/src/pages/SettingsPage.test.tsx`
+  covers Reset to defaults; export and import are in
+  `web/src/lib/settingsPortability.test.ts`. Manually: resize below and above
+  320px, hover a row and move onto its actions. Turn the setting off; only the
+  "…" action remains and its menu lists Pin and Archive.
 - **`archive`, worktree prompt:**
   `tests/server/integration/test_sessions_archive.py::test_archive_stop_removes_worktree_when_requested`
   and
