@@ -716,6 +716,27 @@ def test_post_evaluate_with_retry_honors_retry_after_on_503(
     assert sleeps == [5.0]
 
 
+def test_post_evaluate_with_retry_keeps_backoff_over_a_shorter_503_hint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A 503's short ``Retry-After`` is a floor, so it can't undercut the grown backoff."""
+    request = httpx.Request("POST", "https://ap/x")
+    responses = [
+        *(httpx.Response(503, request=request) for _ in range(3)),
+        httpx.Response(503, headers={"Retry-After": "1"}, request=request),
+        httpx.Response(200, json={"result": "POLICY_ACTION_ALLOW"}, request=request),
+    ]
+    sleeps: list[float] = []
+    monkeypatch.setattr(native_policy_hook.httpx, "Client", _make_sequence_client(responses, []))
+    monkeypatch.setattr(native_policy_hook.time, "sleep", sleeps.append)
+
+    resp, error = post_evaluate_with_retry("https://ap/x", {}, {"event": {}}, 5.0, "hook")
+
+    assert resp is responses[-1]
+    assert error is None
+    assert sleeps == [1.0, 2.0, 4.0, 8.0]
+
+
 def test_post_evaluate_with_retry_fails_closed_after_repeated_429(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

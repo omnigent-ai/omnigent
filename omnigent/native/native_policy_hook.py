@@ -906,6 +906,9 @@ def post_evaluate_with_retry(
                     fallback=backoff_s,
                     max_delay=_EVALUATE_POLICY_MAX_RETRY_AFTER_S,
                 )
+                if status != 429:
+                    # On a 5xx the hint is a floor: a short one can't undercut the backoff.
+                    retry_delay_s = max(retry_delay_s, backoff_s)
                 print(
                     f"omnigent {hook_label}: Omnigent returned {status}; retrying",
                     file=sys.stderr,
