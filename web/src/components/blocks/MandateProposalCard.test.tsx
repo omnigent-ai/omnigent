@@ -51,6 +51,7 @@ function serve({
   mandate = "## Goals\nShip weekly.",
   sessions = [] as (string | null)[],
   listRefused = false,
+  claimed = false,
   // Proposals the server says their session has replaced; unset, it says nothing, as an
   // older server doesn't.
   replacedIds = undefined as string[] | undefined,
@@ -60,7 +61,7 @@ function serve({
     proposals: pending.map((id, index): Proposal => ({
       id,
       text: id === PROPOSAL ? PROPOSED : "## Goals\nShip hourly.",
-      source_session_id: sessions[index] ?? SESSION,
+      source_session_id: index < sessions.length ? sessions[index]! : SESSION,
       updated_at: index + 1,
     })),
     outcomes: new Map<string, { state: string; text: string }>(),
@@ -112,6 +113,16 @@ function serve({
         }
         // A server from before edited accepts has no such route.
         if (verb === "accept-edited" && !editedAccepts) return json({ detail: "Not Found" }, 404);
+        if (claimed)
+          return json(
+            {
+              error: {
+                code: "conflict",
+                message: "Someone is already resolving this proposal. Try again later.",
+              },
+            },
+            409,
+          );
         if (!listed) return notFound();
         state.proposals = state.proposals.filter((item) => item !== listed);
         const edited = verb === "accept-edited" ? (body as { text: string }).text : undefined;
@@ -363,6 +374,18 @@ describe("the mandate proposal card", () => {
     expect(server.mandate).toBe("## Goals\nShip weekly.");
   });
 
+  it("says plainly when someone else is already resolving it", async () => {
+    const server = serve({ claimed: true });
+    renderTranscript([proposalReply()]);
+    await statusOf("Waiting for review");
+    fireEvent.click(within(card()).getByRole("button", { name: "Accept" }));
+    expect(await within(card()).findByRole("alert")).toHaveTextContent(
+      /^Someone is already resolving this proposal\. Try again later\.$/,
+    );
+    await statusOf("Waiting for review");
+    expect(server.mandate).toBe("## Goals\nShip weekly.");
+  });
+
   it("dismisses the proposal and leaves the mandate", async () => {
     const server = serve();
     renderTranscript([proposalReply()]);
@@ -393,6 +416,13 @@ describe("the mandate proposal card", () => {
     );
     await statusOf("Replaced by a newer proposal");
     expect(within(card()).queryByRole("button", { name: "Accept" })).toBeNull();
+  });
+
+  it("doesn't take two people's proposals for one session's on an older server", async () => {
+    serve({ pending: [PROPOSAL, NEWER], sessions: [null, null] });
+    renderTranscript([proposalReply()]);
+    await statusOf("Waiting for review");
+    expect(within(card()).getByRole("button", { name: "Accept" })).toBeVisible();
   });
 
   it("isn't replaced by another session's newer proposal", async () => {

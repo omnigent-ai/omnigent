@@ -268,25 +268,32 @@ async def test_a_refused_save_leaves_the_proposal_exactly_as_it_was(
 
 
 @pytest.mark.asyncio
-async def test_a_held_proposal_refuses_a_second_resolution_until_its_claim_lapses(
+async def test_a_held_proposal_refuses_another_resolution_in_plain_words(
     make: Any, db_uri: str
 ) -> None:
-    """While one request resolves a proposal, another accept or dismiss gets CONFLICT and
-    changes nothing; a claim left behind lapses after CLAIM_SECONDS."""
-    import time
+    """While one request holds a proposal, another accept or dismiss is refused with words a
+    person can act on and changes nothing. Nothing takes a held claim over, however long
+    it's held, so no stalled request can commit after another resolved it."""
+    from omnigent.factory.beta import mandates
 
     app, client, project, _ = await make("factory", opted_in=True)
     path = _path(project)
     key = (await client.post(path, json={"text": "Ship daily."})).json()["id"]
     beta = app.state.factory.beta
-    beta.put_doc(project, "mandate_claim", key, {"v": 1, "until": time.time() + 60})
-    assert (await client.post(f"{path}/{key}/accept")).status_code == 409
-    assert (await client.post(f"{path}/{key}/dismiss")).status_code == 409
+    beta.put_doc(project, "mandate_claim", key, {"v": 1, "token": "another-request"})
+    for action in ("accept", "dismiss"):
+        response = await client.post(f"{path}/{key}/{action}")
+        assert response.status_code == 409, response.text
+        assert response.json()["error"]["message"] == (
+            "Someone is already resolving this proposal. Try again later."
+        )
     assert (await client.get(f"{path}/{key}")).json()["state"] == "pending"
     stored = SqlAlchemyProjectStore(db_uri).get(project, user_id=None)
     assert stored is not None and stored.config["factory"].get("mandate", "") != "Ship daily."
-    # One that crashed mid-resolution leaves a claim that lapses.
-    beta.put_doc(project, "mandate_claim", key, {"v": 1, "until": time.time() - 1})
+    # A request only ever releases its own claim.
+    mandates._release(app.state.factory, project, key, "this-request")
+    assert beta.get_doc(project, "mandate_claim", key) is not None
+    mandates._release(app.state.factory, project, key, "another-request")
     assert (await client.post(f"{path}/{key}/accept")).json() == {"accepted": True}
     assert beta.get_doc(project, "mandate_claim", key) is None
 
@@ -311,10 +318,12 @@ async def test_a_proposal_stays_replaced_after_the_newer_one_is_accepted(
 
     await tool_propose("Ship weekly.")
     first = (await client.get(path)).json()["items"][0]
-    assert first["replaced"] is False
+    assert first["replaced"] is False and first["v"] == 1
     await tool_propose("Ship daily.")
     items = {item["text"]: item for item in (await client.get(path)).json()["items"]}
     assert items["Ship weekly."]["replaced"] is True
+    # Marking it kept when it was proposed.
+    assert items["Ship weekly."]["updated_at"] == first["updated_at"]
     assert items["Ship daily."]["replaced"] is False
     newer = items["Ship daily."]["id"]
     assert (await client.post(f"{path}/{newer}/accept")).json() == {"accepted": True}
@@ -324,7 +333,7 @@ async def test_a_proposal_stays_replaced_after_the_newer_one_is_accepted(
     assert state["state"] == "pending" and state["replaced"] is True
     # A proposal a person made has no session, so nothing replaces it.
     own = (await client.post(path, json={"text": "Ship hourly."})).json()
-    assert own["replaced"] is False
+    assert own["replaced"] is False and own["v"] == 1
 
 
 @pytest.mark.asyncio
@@ -380,3 +389,25 @@ async def test_a_database_error_writing_the_outcome_still_accepts_and_refreshes(
     stored = SqlAlchemyProjectStore(db_uri).get(project, user_id=None)
     assert stored is not None and stored.config["factory"]["mandate"] == "Ship weekly."
     assert len(refreshed) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_claim_refused_with_factory_turned_off_reads_as_not_found(
+    make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A claim the store refuses because Factory went off mid-request isn't blamed on
+    another person."""
+    app, client, project, _ = await make("factory", opted_in=True)
+    path = _path(project)
+    key = (await client.post(path, json={"text": "Ship daily."})).json()["id"]
+    beta = app.state.factory.beta
+    real_put = beta.put_doc
+
+    def gated_off(project_id: str, kind: str, *args: Any, **kwargs: Any) -> bool:
+        if kind == "mandate_claim":
+            return False
+        return real_put(project_id, kind, *args, **kwargs)
+
+    monkeypatch.setattr(beta, "put_doc", gated_off)
+    assert (await client.post(f"{path}/{key}/accept")).status_code == 404
+    assert (await client.get(f"{path}/{key}")).json()["state"] == "pending"

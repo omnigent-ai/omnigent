@@ -118,12 +118,13 @@ export function MandateProposalCard({
     // compare with the same session's other waiting proposals.
     const newer =
       listed.replaced ??
-      proposals.data!.items.some(
-        (item) =>
-          item.id !== listed.id &&
-          item.source_session_id === listed.source_session_id &&
-          item.updated_at > listed.updated_at,
-      );
+      (listed.source_session_id !== null &&
+        proposals.data!.items.some(
+          (item) =>
+            item.id !== listed.id &&
+            item.source_session_id === listed.source_session_id &&
+            item.updated_at > listed.updated_at,
+        ));
     cardState = newer ? "replaced" : "pending";
     text = listed.text;
   } else if (status.data !== undefined) {
@@ -329,7 +330,10 @@ export function MandateProposalCard({
         <p role="alert" className="text-sm text-destructive">
           {factoryFilesUnsupported(resolve.error)
             ? "This server can’t save an edited proposal yet. Accept it as written, or change the mandate in Edit mandate."
-            : writeErrorMessage(resolve.error)}
+            : // Someone else holds it: the server's own words say to try again later.
+              resolve.error instanceof ApiError && resolve.error.status === 409
+              ? resolve.error.message
+              : writeErrorMessage(resolve.error)}
         </p>
       )}
       {open && canAccept && (
