@@ -1147,21 +1147,29 @@ async def test_a_reply_and_the_handoff_it_settles_are_saved_together(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("review", "stage_ids", "chosen"),
+    ("review", "stage_ids", "chosen", "stage_names"),
     [
         # A project on the default stages, with no setting, uses its review stage.
-        ("review", None, None),
-        ("code_review", ["open", "code_review", "done"], None),
+        ("review", None, None, {}),
+        ("code_review", ["open", "code_review", "done"], None, {}),
+        ("qa", ["open", "qa", "done"], None, {"qa": "Review"}),
+        (
+            "review",
+            ["open", "qa", "review", "done"],
+            None,
+            {"qa": "Review", "review": "QA"},
+        ),
         # The setting wins over a stage called review.
-        ("qa", ["open", "qa", "review", "done"], "qa"),
+        ("qa", ["open", "qa", "review", "done"], "qa", {}),
     ],
-    ids=["default-stages", "code-review", "setting"],
+    ids=["default-stages", "code-review", "renamed-review-id", "id-before-name", "setting"],
 )
 async def test_a_move_into_the_review_stage_hands_the_ticket_to_the_reviewer(
     board: _Board,
     review: str,
     stage_ids: list[str] | None,
     chosen: str | None,
+    stage_names: dict[str, str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Review transitions route work between reviewer and workers within the relay cap."""
@@ -1183,7 +1191,9 @@ async def test_a_move_into_the_review_stage_hands_the_ticket_to_the_reviewer(
                 "stages": [
                     {
                         "id": stage_id,
-                        "name": review_name if stage_id == chosen else stage_id.title(),
+                        "name": review_name
+                        if stage_id == chosen
+                        else stage_names.get(stage_id, stage_id.title()),
                     }
                     for stage_id in stage_ids
                 ]
