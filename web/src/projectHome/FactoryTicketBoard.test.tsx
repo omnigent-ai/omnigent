@@ -60,6 +60,7 @@ import { SidebarDataProvider } from "@/hooks/useSidebarData";
 import { readPanelSizePreference } from "@/lib/panelSizePreferences";
 import { projectTicketChatSearch } from "./projectHomeNavigation";
 import { useStartFactoryLead } from "./useFactoryLead";
+import { useChatStore } from "@/store/chatStore";
 import { SIGNED_OUT_DRAFT_OWNER } from "@/lib/workspaceDraftOwner";
 import { dropFactoryDrafts } from "./factoryTicketDrafts";
 import {
@@ -5784,6 +5785,156 @@ function serveLeadSession(sessionId: string | null) {
       ? [200, { object: "list", data: [lead], next_cursor: null, router_identity_id: null }]
       : undefined;
 }
+
+describe("Set up my project", () => {
+  const chat = useChatStore.getState();
+  const send = vi.fn().mockResolvedValue(undefined);
+  const sendSlashCommand = vi.fn().mockResolvedValue(undefined);
+  beforeEach(() => {
+    send.mockClear();
+    sendSlashCommand.mockClear();
+    useChatStore.setState({ send, sendSlashCommand });
+  });
+  afterEach(() => {
+    useChatStore.setState({ send: chat.send, sendSlashCommand: chat.sendSlashCommand });
+  });
+
+  /** The Lead's session on a host and workspace, offering *skills* to its chat. */
+  function serveLeadChat(skills: string[], harness = "claude-sdk") {
+    return (_method: string, path: string): Reply | undefined => {
+      if (path === "/v1/sessions/lead-1")
+        return [
+          200,
+          {
+            id: "lead-1",
+            agent_id: "agent-lead",
+            host_id: "host-1",
+            workspace: "/work/payments",
+            harness,
+            labels: {},
+            created_at: 1,
+          },
+        ];
+      if (path === "/v1/skills")
+        return [200, { skills: skills.map((name) => ({ name, description: "" })) }];
+      return undefined;
+    };
+  }
+
+  it.each([
+    ["the owner", true, LEVEL_EDIT, true, "", [], true],
+    ["a Manager", false, LEVEL_MANAGE, true, "", [], true],
+    ["an Editor", false, LEVEL_EDIT, true, "", [], false],
+    ["a project with a mandate", true, LEVEL_EDIT, true, "Ship the board.", [], false],
+    ["a team with a role", true, LEVEL_EDIT, true, "", [{ id: "builder", name: "Builder" }], false],
+    ["a project without the beta", true, LEVEL_EDIT, false, "", [], false],
+  ] as const)(
+    "shows it to %s only while the project needs setup",
+    async (_case, owned, level, betaAvailable, mandate, roles, shown) => {
+      serve({
+        owned,
+        level,
+        betaAvailable,
+        extraSettings: () => ({ mandate }),
+        override: serveRoster(...roles),
+      });
+      renderHome(true);
+
+      // The Lead's rail button means the roster has loaded.
+      await screen.findByRole("button", { name: "Lead chat" });
+      expect(screen.queryByRole("button", { name: "Set up my project" }) !== null).toBe(shown);
+    },
+  );
+
+  it.each([
+    ["a skill invocation when the session offers it", ["setup-project"], "claude-sdk", "skill"],
+    ["the text when the session doesn't offer it yet", [], "claude-sdk", "text"],
+    [
+      "the text to a native terminal, which reads it itself",
+      ["setup-project"],
+      "claude-native",
+      "text",
+    ],
+  ] as const)("sends %s and opens the Lead's chat", async (_case, skills, harness, sent) => {
+    const roster = serveRoster();
+    const leadChat = serveLeadChat([...skills], harness);
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      betaAvailable: true,
+      override: (method, path) => roster(method, path) ?? leadChat(method, path),
+    });
+    renderHome(true);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Set up my project" }));
+    expect(await screen.findByRole("complementary", { name: "Lead chat" })).toBeVisible();
+    const pinned = { pinnedConversationId: "lead-1" };
+    if (sent === "skill") {
+      await waitFor(() =>
+        expect(sendSlashCommand).toHaveBeenCalledExactlyOnceWith(
+          "setup-project",
+          "",
+          "agent-lead",
+          pinned,
+        ),
+      );
+      expect(send).not.toHaveBeenCalled();
+    } else {
+      await waitFor(() =>
+        expect(send).toHaveBeenCalledExactlyOnceWith(
+          "/setup-project",
+          "agent-lead",
+          undefined,
+          pinned,
+        ),
+      );
+      expect(sendSlashCommand).not.toHaveBeenCalled();
+    }
+    // The prompt has done its job, so it doesn't offer a second run.
+    expect(screen.queryByRole("region", { name: "Set up this project" })).toBeNull();
+  });
+
+  it("starts a Lead with no session first, then sends to it", async () => {
+    let leadSession: string | null = null;
+    let finishStart: (() => void) | undefined;
+    const leadChat = serveLeadChat(["setup-project"]);
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      betaAvailable: true,
+      override: (method, path) => {
+        if (
+          method === "POST" &&
+          path === `/v1/projects/${PROJECT_ID}/identities/orchestrator/session`
+        )
+          return new Promise<Reply>((resolve) => {
+            finishStart = () => {
+              leadSession = "lead-1";
+              resolve([200, { session_id: "lead-1", started: true }]);
+            };
+          });
+        return serveLeadSession(leadSession)(method, path) ?? leadChat(method, path);
+      },
+    });
+    renderHome(true);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Set up my project" }));
+    await waitFor(() => expect(finishStart).toBeTypeOf("function"));
+    // The button waits on the start rather than dropping the click.
+    const button = screen.getByRole("button", { name: /Set up my project/ });
+    expect(button).toBeDisabled();
+    expect(button).toHaveAttribute("aria-busy", "true");
+    expect(sendSlashCommand).not.toHaveBeenCalled();
+    await act(async () => finishStart!());
+
+    expect(await screen.findByRole("complementary", { name: "Lead chat" })).toBeVisible();
+    await waitFor(() =>
+      expect(sendSlashCommand).toHaveBeenCalledExactlyOnceWith("setup-project", "", "agent-lead", {
+        pinnedConversationId: "lead-1",
+      }),
+    );
+  });
+});
 
 describe("Factory team session panel", () => {
   it("opens the Lead's chat when the page asks for it", async () => {

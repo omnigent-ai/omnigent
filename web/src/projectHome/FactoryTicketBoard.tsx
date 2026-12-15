@@ -108,6 +108,7 @@ import { FactoryProjectSummary } from "./FactoryProjectSummary";
 import { useSpacesEnabled } from "@/spaces/ui/spaceQueries";
 import { FactoryNewTicketTrigger, focusNewTicketTrigger } from "./FactoryProjectActions";
 import { StageBadge, StageIcon } from "./FactoryStageAppearance";
+import { FactorySetupProject } from "./FactorySetupProject";
 import { FactoryTeamDialog, reviewerEmptyStateText, teamAccess } from "./FactoryTeamDialog";
 import { FactoryTeamPanel } from "./FactoryTeamPanel";
 import { FactoryProjectAutomations, useUnavailableProjectTools } from "./FactoryProjectAutomations";
@@ -809,6 +810,12 @@ function FactoryProjectHome({
             <FactoryTicketBoard
               projectId={projectId}
               projectName={projectName}
+              // Its proposals need the beta, and only the owner and Managers can accept them.
+              setupPrompt={
+                settings.data.beta_available === true && teamAccess(owner, level).canManage ? (
+                  <FactorySetupProject projectId={projectId} mandate={settings.data.mandate} />
+                ) : null
+              }
               viewerId={viewerId}
               ownerEligibilityReady={eligibilityViewerId === viewerId}
               ownerCandidatesAvailable={
@@ -1102,6 +1109,7 @@ function usableOwner(
 
 export function FactoryTicketBoard({
   betaViews,
+  setupPrompt = null,
   viewNavigation,
   homeOpen = false,
   homeView = null,
@@ -1125,6 +1133,8 @@ export function FactoryTicketBoard({
   scrollPaused,
   overlayClearance,
 }: {
+  /** A prompt above the lanes for a project that still needs setup. */
+  setupPrompt?: ReactNode;
   projectId: string;
   projectName: string;
   stages: FactoryStage[];
@@ -1606,6 +1616,7 @@ export function FactoryTicketBoard({
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       {toolbar}
+      {!tabOpen && setupPrompt}
       <div
         key={viewId}
         hidden={tabOpen}
