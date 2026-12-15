@@ -1665,6 +1665,10 @@ class AcpExecutor(Executor):
             raise RuntimeError(
                 "ACP session/new response missing sessionId: " + json.dumps(resp)[:200]
             )
+        # A failed mode handshake must not leave a reusable execution session.
+        await self._apply_session_permission_mode(
+            session_id, result.get("modes") if isinstance(result, dict) else None
+        )
         self._session_id = session_id
         self._system_prompt_in_session = session_meta is not None
         # Capture the agent's advertised model from session/new's config options, so a
@@ -1674,36 +1678,43 @@ class AcpExecutor(Executor):
         if isinstance(result, dict):
             self._note_config_options(result.get("configOptions"))
             self._note_session_models(result.get("models"))
-            await self._apply_session_permission_mode(self._session_id, result.get("modes"))
         self._initial_model = self._active_model
         return self._session_id
 
     async def _apply_session_permission_mode(self, session_id: str, modes: object) -> None:
         """Move the agent's own session into the mode the permission stance maps to.
 
-        Best effort, and only when ``session/new`` advertised the target and it is not
-        already current. The client still answers each request, so a refused mode only
-        changes which requests the agent raises.
+        Client-side approvals can implement edit preferences. Planning requires
+        the agent itself to enter plan mode before receiving any prompt.
 
         :param session_id: The session just created.
         :param modes: The ``modes`` value from ``session/new``'s result.
         """
         stance = self._extension.permission_stance
         target = stance.session_modes.get(self._config.permission_mode) if stance else None
-        if target is None or not isinstance(modes, dict):
+        if target is None:
             return
-        advertised = modes.get("availableModes")
+        required = self._config.permission_mode == "plan"
+        if isinstance(modes, dict) and modes.get("currentModeId") == target:
+            return
+        advertised = modes.get("availableModes") if isinstance(modes, dict) else None
         offered = {m.get("id") for m in advertised or [] if isinstance(m, dict)}
-        if target not in offered or modes.get("currentModeId") == target:
+        if target not in offered:
+            if required:
+                raise RuntimeError("ACP plan mode unavailable. No prompt was sent.")
             return
         try:
             response = await self._rpc(
                 _AGENT_METHOD_SET_MODE, {"sessionId": session_id, "modeId": target}
             )
-        except Exception as exc:  # noqa: BLE001 — the stance still answers each request
+        except Exception as exc:
+            if required:
+                raise RuntimeError("ACP plan mode could not be set. No prompt was sent.") from exc
             logger.warning("acp[%s] %s failed: %s", self._config.name, _AGENT_METHOD_SET_MODE, exc)
             return
         if "error" in response:
+            if required:
+                raise RuntimeError("ACP plan mode refused. No prompt was sent.")
             logger.warning(
                 "acp[%s] %s to %s refused (%s); answering permission requests client-side",
                 self._config.name,
