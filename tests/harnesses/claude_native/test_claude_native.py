@@ -7658,7 +7658,7 @@ def test_is_claude_native_conversation_returns_false_on_non_matching_label(
     )
 
 
-@pytest.mark.parametrize("status_code", [401, 403, 404, 500, 502, 503])
+@pytest.mark.parametrize("status_code", [401, 403, 404, 500])
 def test_is_claude_native_conversation_logs_warning_on_non_200(
     monkeypatch: pytest.MonkeyPatch,
     status_code: int,
@@ -7702,6 +7702,35 @@ def test_is_claude_native_conversation_logs_warning_on_non_200(
         f"Expected a WARNING mentioning status {status_code} and conv_abc; "
         f"got {captured_warnings!r}"
     )
+
+
+@pytest.mark.parametrize("status_code", [502, 503, 504])
+def test_is_claude_native_conversation_asks_again_through_a_rollout(
+    monkeypatch: pytest.MonkeyPatch,
+    status_code: int,
+) -> None:
+    """A gateway error during a server rollout is asked again until the server answers."""
+    from omnigent import chat
+
+    responses = [
+        httpx.Response(status_code),
+        httpx.Response(
+            200,
+            json={"labels": {"omnigent.wrapper": "claude-code-native-ui"}},
+        ),
+    ]
+
+    def _fake_get(_url: str, *, headers: dict[str, str], timeout: float) -> httpx.Response:
+        """A gateway error, then the session."""
+        del headers, timeout
+        return responses.pop(0)
+
+    monkeypatch.setattr(chat.httpx, "get", _fake_get)
+    monkeypatch.setattr(chat.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(chat, "_remote_headers", lambda server_url=None, **_kw: {})
+
+    assert chat._is_claude_native_conversation(base_url="http://test", conversation_id="conv_abc")
+    assert responses == []
 
 
 def test_is_claude_native_conversation_returns_false_on_transport_error(
