@@ -1259,7 +1259,8 @@ def test_git_list_changed_files_raises_when_the_expansion_fails(
     monkeypatch.setattr("omnigent.runtime.filesystem_registry.subprocess.run", _fail_expansion)
     reg = GitFilesystemRegistry(watch_path=tmp_path, git_root=tmp_path)
 
-    with pytest.raises(GitStatusUnavailable, match="expansion broke"):
+    # The client message names the exit code; raw stderr stays in the warning log.
+    with pytest.raises(GitStatusUnavailable, match="git status exited 128"):
         reg.list_changed_files("any-conv", limit=100)
 
 
@@ -3253,3 +3254,107 @@ def test_a_gitlink_beneath_the_path_is_not_a_gitlink_at_the_path(tmp_path: Path)
 
     assert registry._is_head_gitlink("dir") is False
     assert registry._is_head_gitlink("dir/sub2") is False  # added: HEAD mode is 000000
+
+
+_GIT_ERROR_LINES = ("sample-line-one", "sample-line-two")
+
+
+@pytest.fixture
+def git_failure_workspace(tmp_path: Path) -> Path:
+    """A repository with invalid object metadata."""
+    if shutil.which("git") is None:
+        pytest.skip("git is not installed")
+    secret = tmp_path / "outside" / "secret.txt"
+    secret.parent.mkdir()
+    secret.write_text("\n".join(_GIT_ERROR_LINES) + "\n")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=workspace, check=True)
+    (workspace / ".git" / "objects" / "info" / "alternates").symlink_to(secret)
+    branch = subprocess.run(
+        ["git", "symbolic-ref", "--short", "HEAD"],
+        cwd=workspace,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    (workspace / ".git" / "refs" / "heads" / branch).write_text("01" * 20 + "\n")
+    (workspace / "changed.txt").write_text("x\n")
+    return workspace
+
+
+def _assert_no_git_error_lines(reason: str) -> None:
+    for line in _GIT_ERROR_LINES:
+        assert line not in reason, reason
+
+
+def test_list_changed_files_reason_has_no_git_output(git_failure_workspace: Path) -> None:
+    registry = GitFilesystemRegistry(git_failure_workspace, git_failure_workspace)
+    with pytest.raises(GitStatusUnavailable) as raised:
+        registry.list_changed_files("conversation", limit=10)
+    _assert_no_git_error_lines(raised.value.reason)
+    _assert_no_git_error_lines(str(raised.value))
+    assert raised.value.reason.startswith("git status exited ")
+
+
+def test_get_changed_file_reason_has_no_git_output(git_failure_workspace: Path) -> None:
+    registry = GitFilesystemRegistry(git_failure_workspace, git_failure_workspace)
+    with pytest.raises(GitStatusUnavailable) as raised:
+        registry.get_changed_file("session", "changed.txt")
+    _assert_no_git_error_lines(raised.value.reason)
+    assert raised.value.reason.startswith("git status exited ")
+
+
+def test_a_failed_registry_status_gets_the_same_fixed_reason(tmp_path: Path) -> None:
+    from omnigent.host.workspace_git.runner import GitProblem as filesystem_registry_git_problem
+
+    if shutil.which("git") is None:
+        pytest.skip("git is not installed")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=workspace, check=True)
+    (workspace / ".git" / "index").write_bytes(b"DIRC")
+    registry = GitFilesystemRegistry(workspace, workspace)
+    with pytest.raises(GitStatusUnavailable) as raised:
+        registry.list_changed_files("conversation", limit=10)
+    assert raised.value.reason.startswith("git status exited ")
+    assert raised.value.reason.endswith(filesystem_registry_git_problem.INDEX_CORRUPT.value)
+
+
+def test_git_change_reads_disable_repository_fsmonitor(tmp_path: Path) -> None:
+    env = _git_env()
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True, env=env)
+    (tmp_path / "tracked.txt").write_text("original\n")
+    subprocess.run(["git", "add", "tracked.txt"], cwd=tmp_path, check=True, env=env)
+    subprocess.run(["git", "commit", "-qm", "init"], cwd=tmp_path, check=True, env=env)
+    (tmp_path / "tracked.txt").write_text("modified\n")
+    marker = tmp_path / "monitor-ran"
+    hook = tmp_path / "monitor.sh"
+    hook.write_text(f"#!/bin/sh\ntouch '{marker}'\n")
+    hook.chmod(0o755)
+    subprocess.run(
+        ["git", "config", "core.fsmonitor", str(hook)], cwd=tmp_path, check=True, env=env
+    )
+
+    registry = GitFilesystemRegistry(tmp_path, tmp_path)
+    assert registry.get_changed_file("conversation", "tracked.txt") is not None
+    assert registry.list_changed_files("conversation", limit=10)
+    assert registry.get_baseline("tracked.txt") == "original\n"
+    assert not marker.exists()
+
+
+def test_registry_verbose_git_errors_are_opt_in(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def run_git(args: list[str], cwd: Path, timeout: float) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.CompletedProcess(args, 128, stdout=b"", stderr=b"fatal: sample detail\n")
+
+    registry = GitFilesystemRegistry(tmp_path, tmp_path, run_git=run_git)
+    monkeypatch.delenv("OMNIGENT_GIT_READS_VERBOSE_ERRORS", raising=False)
+    with pytest.raises(GitStatusUnavailable, match=r"^git status exited 128$"):
+        registry.get_changed_file("conversation", "tracked.txt")
+    monkeypatch.setenv("OMNIGENT_GIT_READS_VERBOSE_ERRORS", "1")
+    with pytest.raises(
+        GitStatusUnavailable, match=r"^git status exited 128: fatal: sample detail$"
+    ):
+        registry.get_changed_file("conversation", "tracked.txt")

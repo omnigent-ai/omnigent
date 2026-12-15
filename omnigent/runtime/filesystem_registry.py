@@ -77,7 +77,13 @@ _GIT_DISCOVERY_ENV = frozenset(
 
 # Global options that keep read-only status/diff from refreshing and writing
 # the index. ``--no-optional-locks`` alone does not stop ``git diff`` doing so.
-_LOCK_FREE_GIT_READ_OPTIONS = ("--no-optional-locks", "-c", "diff.autoRefreshIndex=false")
+_LOCK_FREE_GIT_READ_OPTIONS = (
+    "--no-optional-locks",
+    "-c",
+    "diff.autoRefreshIndex=false",
+    "-c",
+    "core.fsmonitor=false",
+)
 
 
 def _anchored_git_env() -> dict[str, str]:
@@ -119,8 +125,7 @@ def _is_missing_object_error(stderr: bytes) -> bool:
 def _no_fetch_git_env() -> dict[str, str]:
     """Return the variables that stop a background git read from fetching.
 
-    Read on each call. A host passes :data:`_ALLOW_FETCH_ENV_VAR` to the runners it spawns
-    afterwards; a running runner keeps the environment it started with.
+    The operator setting is read on each call.
 
     :returns: :data:`_NO_FETCH_GIT_ENV`, or ``{}`` when the operator allowed fetches.
     """
@@ -145,6 +150,24 @@ def _git_timeout_seconds() -> float:
         if value > 0:
             return value
     return _DEFAULT_GIT_TIMEOUT_SECONDS
+
+
+def _verbose_status_reason(returncode: int, stderr: str) -> str:
+    """Return a status failure reason; the caller logs Git's stderr."""
+    from omnigent.host.workspace_git.runner import (
+        GitOutput,
+        GitProblem,
+        _with_verbose_stderr,
+        describe_failure,
+    )
+
+    problem = describe_failure(
+        GitOutput(stdout=b"", returncode=returncode, stderr=stderr), "status"
+    ).problem
+    reason = f"git status exited {returncode}"
+    if problem is not GitProblem.FAILED:
+        reason = f"{reason}: {problem.value}"
+    return _with_verbose_stderr(reason, stderr)
 
 
 # Git roots whose ``core.untrackedCache`` we've already enabled this process, so
@@ -1737,9 +1760,7 @@ class GitFilesystemRegistry(FilesystemRegistry):
                 elapsed,
                 stderr,
             )
-            raise _GitStatusFailed(
-                f"git status exited {result.returncode}" + (f": {stderr}" if stderr else "")
-            )
+            raise _GitStatusFailed(_verbose_status_reason(result.returncode, stderr))
         return result.stdout.decode("utf-8", errors="replace").splitlines()
 
     def _expand_untracked_directories(self, lines: list[str]) -> list[str]:

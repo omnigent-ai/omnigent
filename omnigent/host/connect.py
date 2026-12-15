@@ -943,6 +943,9 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         "OMNIGENT_BWRAP_SINGLE_GRANT_RESOLUTION_ENABLED",
         # The workspace git reads' no-fetch opt-out, read by spawned runners.
         "OMNIGENT_GIT_READS_ALLOW_FETCH",
+        # Opt-in that puts Git's own message back into workspace git failure
+        # details; the runner-side reads honor it too.
+        "OMNIGENT_GIT_READS_VERBOSE_ERRORS",
         # Executable selection must survive CLI -> daemon -> runner. The
         # passthrough list is only applied at the second boundary.
         "OMNIGENT_CLAUDE_PATH",
