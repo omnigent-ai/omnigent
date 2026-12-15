@@ -1611,6 +1611,19 @@ describe("narrow session action panel", () => {
     },
   );
 
+  it("releases the panel after Mark unread closes More away from the row", async () => {
+    renderSidebar();
+    const link = screen.getByRole("link", { name: "My Session" });
+    vi.useFakeTimers();
+    const panel = hoverIntoActionsPanel(link);
+    openActionsPanelMore(panel);
+    fireEvent.click(screen.getByTestId("mark-unread-conversation"));
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    expect(screen.getByText("(unread)")).toBeInTheDocument();
+    expect(screen.queryByTestId("session-actions-panel")).toBeNull();
+    expect(link).toHaveFocus();
+  });
+
   it("keeps a Delete dialog after the panel closes and restores the link on Cancel", async () => {
     renderSidebar();
     const link = screen.getByRole("link", { name: "My Session" });

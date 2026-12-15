@@ -7323,6 +7323,15 @@ function ConversationRowImpl({
     cancelHoverOpen();
     setFlyoutOpen(false);
   }, [cancelHoverOpen]);
+  const setActionsMenuOpen = useCallback(
+    (open: boolean) => {
+      if (menuOpenRef.current === open) return;
+      menuOpenRef.current = open;
+      setMenuOpen(open);
+      if (!open && narrowActions && pointerFlyout) closePointerFlyout();
+    },
+    [narrowActions, pointerFlyout, closePointerFlyout],
+  );
   useEffect(() => {
     if ((!menuOpen && !panelContextMenuOpen) || !pointerFlyout) return;
     const trackPointer = (event: PointerEvent) => {
@@ -8137,13 +8146,10 @@ function ConversationRowImpl({
           <DropdownMenu
             open={menuOpen && inPanel === pointerFlyout}
             onOpenChange={(open) => {
-              menuOpenRef.current = open;
-              setMenuOpen(open);
+              setActionsMenuOpen(open);
               if (open && !inPanel) {
                 cancelHoverOpen();
                 setFlyoutOpen(false);
-              } else if (!open && inPanel) {
-                closePointerFlyout();
               }
             }}
           >
@@ -8175,7 +8181,7 @@ function ConversationRowImpl({
             >
               <ConversationMenuItems
                 components={dropdownBundle}
-                setMenuOpen={setMenuOpen}
+                setMenuOpen={setActionsMenuOpen}
                 {...menuItemProps}
               />
             </DropdownMenuContent>
