@@ -926,6 +926,7 @@ class SqlAlchemyProjectIdentityStore:
         *,
         actor_user_id: str | None,
         by_agent: bool = False,
+        by_router: bool = False,
         name: str | None = None,
         instructions: str | None = None,
         session_overrides: Mapping[str, Any] | None = None,
@@ -934,6 +935,7 @@ class SqlAlchemyProjectIdentityStore:
         """Change the given fields; replace the editable session override overlay.
 
         Managers in person edit protected identities: the Lead, router and Reviewer.
+        The verified current router may also edit their names and instructions.
         An agent (*by_agent*) may edit any unprotected identity, whoever created it,
         but never its owner-only overrides. Omitted owner-only keys are preserved
         unless the owner edits in person. The Lead keeps its name.
@@ -970,7 +972,10 @@ class SqlAlchemyProjectIdentityStore:
                 protected.setdefault(
                     router, "the identity that receives the project's routed events"
                 )
-            if by_agent and (role := protected.get(row.id)) is not None:
+            router_text_edit = (
+                by_router and agent_id is UNCHANGED_AGENT and session_overrides is None
+            )
+            if by_agent and not router_text_edit and (role := protected.get(row.id)) is not None:
                 raise OmnigentError(
                     f"Only a Manager in person can edit {role}", code=ErrorCode.FORBIDDEN
                 )

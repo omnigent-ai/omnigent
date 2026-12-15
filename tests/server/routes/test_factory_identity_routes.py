@@ -321,32 +321,47 @@ def _launch_edits() -> list[dict[str, Any]]:
     return [{"session_overrides": {key: value}} for key, (value, _) in LAUNCH_OVERRIDES.items()]
 
 
+@pytest.mark.parametrize("as_router", [False, True], ids=["non-lead-agent", "lead-agent"])
 async def test_managers_in_person_edit_the_lead_router_and_reviewer(
-    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, as_router: bool
 ) -> None:
     client, _, project_id = board
     assert set(MANAGER_OVERRIDES) == SESSION_OVERRIDE_KEYS - OWNER_ONLY_OVERRIDE_KEYS
     assert set(LAUNCH_OVERRIDES) <= OWNER_ONLY_OVERRIDE_KEYS
     _share(db_uri, project_id, LEVEL_MANAGE)
     agent = _from_agent(db_uri, ALICE)
-    # Agent-made, so without the protection an agent could edit them too.
-    router, reviewer, plain = [
+    router, plain = [
         (await client.post(_url(project_id), json={"name": name}, headers=agent)).json()["id"]
-        for name in ("Router", "Reviewer", "Plain")
+        for name in ("Router", "Plain")
     ]
+    reviewer = await _create(client, project_id, "Reviewer")
     chosen = await client.put(
         _router_url(project_id), json={"identity_id": router}, headers=AS_ALICE
     )
     assert chosen.status_code == 200, chosen.text
     _choose_reviewer(db_uri, project_id, reviewer, monkeypatch)
+    if as_router:
+        source_id = agent[ORCHESTRATION_SOURCE_HEADER]
+        conversations = SqlAlchemyConversationStore(db_uri)
+        conversations.set_conversation_project(source_id, project_id)
+        conversations.set_labels(source_id, {PROJECT_IDENTITY_LABEL_KEY: router})
+        assert SqlAlchemyProjectIdentityStore(db_uri).set_active_session(
+            project_id, router, source_id
+        )
 
-    for identity_id in (LEAD, router, reviewer):
+    for identity_id in (reviewer, LEAD, router):
         for edit in _edits(f"Renamed {identity_id[:8]}"):
-            refused = await client.patch(
+            edited = await client.patch(
                 _url(project_id, f"/{identity_id}"), json=edit, headers=agent
             )
-            assert refused.status_code == 403, (identity_id, edit, refused.text)
-            assert "in person" in refused.text
+            expected = 403
+            if as_router and ("name" in edit or "instructions" in edit):
+                expected = 400 if identity_id == LEAD and "name" in edit else 200
+            assert edited.status_code == expected, (identity_id, edit, edited.text)
+            if expected == 403:
+                assert "Only a Manager in person can edit" in edited.text
+            elif expected == 200:
+                assert all(edited.json()[key] == value for key, value in edit.items())
             managed = await client.patch(
                 _url(project_id, f"/{identity_id}"), json=edit, headers=AS_BOB
             )
@@ -362,6 +377,11 @@ async def test_managers_in_person_edit_the_lead_router_and_reviewer(
                 _url(project_id, f"/{identity_id}"), json=edit, headers=AS_ALICE
             )
             assert owned.status_code == 200, (identity_id, edit, owned.text)
+        for edit in ({"agent_id": None}, {"session_overrides": {"permission_mode": "plan"}}):
+            refused = await client.patch(
+                _url(project_id, f"/{identity_id}"), json=edit, headers=agent
+            )
+            assert refused.status_code == 403, refused.text
 
     # Any other identity keeps the usual levels: a Manager and an agent edit its name and
     # instructions, and owner-only overrides stay the owner's.

@@ -250,7 +250,8 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
         """Rename an identity, or change its project-specific instructions or overrides.
 
         Manager or more. Agent references and owner-only overrides need the owner in
-        person, and edits to the Lead, router and Reviewer need a Manager in person.
+        person. The current router may edit protected roles' names and instructions;
+        other edits to the Lead, router and Reviewer need a Manager in person.
         """
         changes = {
             key: value

@@ -8,8 +8,9 @@ identity's agent; everyone else sees only which of them are set.
 A Manager in person edits protected identities (the Lead, and the chosen router
 and reviewers), deletes, retires and restores identities, and chooses the router
 and reviewers.
-An agent acts at its user's level, may edit only unprotected identities an agent
-created, and never sets owner-only overrides.
+An agent acts at its own principal's level and never sets owner-only overrides.
+The current router may edit protected identities' names and instructions; other
+agents may edit only unprotected identities, whoever created them.
 
 Each function takes a caller that has passed the Factory gate, and re-checks the
 level it needs, so routes and tools share one set of rules.
@@ -336,7 +337,7 @@ def update_identity(
     agent_id: object = UNCHANGED_AGENT,
 ) -> dict[str, Any]:
     """Rename an identity or change its instructions or overrides (Manager or more;
-    a person for protected identities, the owner for credential-bearing overrides).
+    a person or current router for protected text, the owner for credential overrides).
 
     A rename keeps the identity's id, so whatever refers to it by id follows.
     """
@@ -383,11 +384,19 @@ def update_identity(
                 caller.project,
                 checked_agent_id if isinstance(checked_agent_id, str) else None,
             )
+    router = (
+        factory.live_router_session(caller.project)
+        if caller.source_session_id is not None
+        and agent_id is UNCHANGED_AGENT
+        and session_overrides is None
+        else None
+    )
     identity = factory.identities.update_identity(
         caller.project.id,
         identity_id,
         actor_user_id=caller.principal_id,
         by_agent=caller.source_session_id is not None,
+        by_router=router is not None and router.id == caller.source_session_id,
         agent_id=agent_id,
         name=name,
         instructions=instructions,
