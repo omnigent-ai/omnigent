@@ -15,6 +15,7 @@ import {
   withBranchPullRequest,
 } from "@/lib/branchPullRequest";
 import { readPullRequestRpc } from "@/lib/pullRequestRpc";
+import { pacedPollInterval } from "@/lib/pullRequestPolling";
 import { usePullRequestMethodServed } from "@/pullRequestPage/pullRequestPageRoute";
 import { useIsSessionFreePullRequestScope } from "./sessionFreePullRequestScope";
 
@@ -55,16 +56,22 @@ export function useBranchPullRequest(
   const active = findBranch && served && !sessionFree && !!sessionId && !!branch;
   const query = useQuery({
     queryKey: [...branchPullRequestQueryKey(sessionId), branch],
-    queryFn: async () =>
+    queryFn: async ({ signal }) =>
       parseBranchPullRequests(
-        await readPullRequestRpc<unknown>(sessionId!, "listBranchPullRequests", (client) =>
-          client.listBranchPullRequests({ branch: branch! }),
+        await readPullRequestRpc<unknown>(
+          sessionId!,
+          "listBranchPullRequests",
+          (client) => client.listBranchPullRequests({ branch: branch! }),
+          signal,
         ),
       ),
     enabled: active,
     retry: false,
     staleTime: 30_000,
-    refetchInterval: poll ? BRANCH_POLL_MS : false,
+    refetchInterval:
+      active && poll
+        ? (current) => pacedPollInterval(current, BRANCH_POLL_MS, null, { idlePaced: true })
+        : false,
     refetchIntervalInBackground: false,
   });
   const { data, error, isPending: loading } = query;
