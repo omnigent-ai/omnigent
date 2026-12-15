@@ -30,7 +30,7 @@ from sqlalchemy.orm import Session
 from omnigent.db.utils import now_epoch
 from omnigent.entities import Agent, Project
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory.access import LEVEL_NAMES, FactoryCaller, not_found
+from omnigent.factory.access import LEVEL_NAMES, FactoryCaller, agent_caller, not_found
 from omnigent.factory.agent_rules import find_agent, require_identity_agent, resolved_agent_id
 from omnigent.factory.identity_store import (
     IDENTITY_PAGE_MAX,
@@ -341,6 +341,16 @@ def update_identity(
 
     A rename keeps the identity's id, so whatever refers to it by id follows.
     """
+    if caller.source_session_id is not None:
+        caller = agent_caller(
+            factory,
+            caller.project,
+            caller.source_session_id,
+            caller.user_id,
+            caller.level_cap,
+            require_current_role=True,
+            credential_owner=caller.principal_id,
+        )
     _require_level(caller, LEVEL_MANAGE, "Editing an identity")
     factory.require_coordination(caller.source_session_id, "Editing identities")
     current: ProjectIdentity | None = None
@@ -384,19 +394,12 @@ def update_identity(
                 caller.project,
                 checked_agent_id if isinstance(checked_agent_id, str) else None,
             )
-    router = (
-        factory.live_router_session(caller.project)
-        if caller.source_session_id is not None
-        and agent_id is UNCHANGED_AGENT
-        and session_overrides is None
-        else None
-    )
     identity = factory.identities.update_identity(
         caller.project.id,
         identity_id,
         actor_user_id=caller.principal_id,
         by_agent=caller.source_session_id is not None,
-        by_router=router is not None and router.id == caller.source_session_id,
+        caller_session_id=caller.source_session_id,
         agent_id=agent_id,
         name=name,
         instructions=instructions,

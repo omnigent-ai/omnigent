@@ -321,11 +321,20 @@ def _launch_edits() -> list[dict[str, Any]]:
     return [{"session_overrides": {key: value}} for key, (value, _) in LAUNCH_OVERRIDES.items()]
 
 
-@pytest.mark.parametrize("as_router", [False, True], ids=["non-lead-agent", "lead-agent"])
+@pytest.mark.parametrize(
+    ("as_router", "replace_router", "as_child"),
+    [(False, False, False), (True, False, False), (True, True, False), (True, False, True)],
+    ids=["non-lead-agent", "lead-agent", "replaced-lead-agent", "lead-child-worker"],
+)
 async def test_managers_in_person_edit_the_lead_router_and_reviewer(
-    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, as_router: bool
+    board: Any,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    as_router: bool,
+    replace_router: bool,
+    as_child: bool,
 ) -> None:
-    client, _, project_id = board
+    client, app, project_id = board
     assert set(MANAGER_OVERRIDES) == SESSION_OVERRIDE_KEYS - OWNER_ONLY_OVERRIDE_KEYS
     assert set(LAUNCH_OVERRIDES) <= OWNER_ONLY_OVERRIDE_KEYS
     _share(db_uri, project_id, LEVEL_MANAGE)
@@ -348,6 +357,25 @@ async def test_managers_in_person_edit_the_lead_router_and_reviewer(
         assert SqlAlchemyProjectIdentityStore(db_uri).set_active_session(
             project_id, router, source_id
         )
+        if as_child:
+            agent = _agent_in(db_uri, project_id, parent_session_id=source_id)
+            child_id = agent[ORCHESTRATION_SOURCE_HEADER]
+            conversations.set_labels(child_id, {PROJECT_IDENTITY_LABEL_KEY: plain})
+            assert app.state.factory.identities.set_active_session(project_id, plain, child_id)
+    if replace_router:
+        store = app.state.factory.identities
+        update_identity = store.update_identity
+        replacement = _from_agent(db_uri, ALICE)[ORCHESTRATION_SOURCE_HEADER]
+
+        def replace_before_write(*args: Any, **kwargs: Any) -> Any:
+            # Replace the router after route authorization but before the store locks.
+            assert store.set_active_session(project_id, router, replacement)
+            try:
+                return update_identity(*args, **kwargs)
+            finally:
+                assert store.set_active_session(project_id, router, source_id)
+
+        monkeypatch.setattr(store, "update_identity", replace_before_write)
 
     for identity_id in (reviewer, LEAD, router):
         for edit in _edits(f"Renamed {identity_id[:8]}"):
@@ -355,7 +383,12 @@ async def test_managers_in_person_edit_the_lead_router_and_reviewer(
                 _url(project_id, f"/{identity_id}"), json=edit, headers=agent
             )
             expected = 403
-            if as_router and ("name" in edit or "instructions" in edit):
+            if (
+                as_router
+                and not replace_router
+                and not as_child
+                and ("name" in edit or "instructions" in edit)
+            ):
                 expected = 400 if identity_id == LEAD and "name" in edit else 200
             assert edited.status_code == expected, (identity_id, edit, edited.text)
             if expected == 403:
@@ -416,6 +449,13 @@ async def test_managers_in_person_edit_the_lead_router_and_reviewer(
     assert refused.status_code == 403, refused.text
     deleted = await client.delete(_url(project_id, f"/{plain}"), headers=AS_BOB)
     assert deleted.status_code == 200, deleted.text
+    if as_child:
+        # Removing the worker's role also removes its authority to edit other roles.
+        refused = await client.patch(
+            _url(project_id, f"/{reviewer}"), json={"instructions": "Again."}, headers=agent
+        )
+        assert refused.status_code == 403, refused.text
+        assert "source role binding is no longer current" in refused.text
 
 
 async def test_retired_identities_start_no_sessions_and_the_router_has_a_default(
