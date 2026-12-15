@@ -1789,8 +1789,11 @@ _AGY_VERIFYING_MARKER = "verifying your account eligibility"
 # agy's workspace-trust menu, shown until the user answers it. It replaces the composer,
 # so no footer marker is drawn while it is up (see _agy_trust_prompt_shown).
 _AGY_TRUST_PROMPT_MARKER = "Do you trust the contents of this project?"
+# agy's key hints under a menu, and a menu's numbered cursor row such as ``> 1. Yes``.
+_AGY_MENU_KEY_HINTS = ("↑/↓ Navigate", "enter Confirm")
+_AGY_MENU_CURSOR_RE = re.compile(r"^>\s*\d+\.\s")
 # Text under the question on the live menu: its "Yes" choice and agy's menu key hints.
-_AGY_TRUST_MENU_CHOICE_MARKERS = ("Yes, I trust this folder", "↑/↓ Navigate", "enter Confirm")
+_AGY_TRUST_MENU_CHOICE_MARKERS = ("Yes, I trust this folder", *_AGY_MENU_KEY_HINTS)
 # Bottom rows that hold the live menu, with room for a description under the question.
 _AGY_MENU_ROWS = 10
 # How long after a submit to watch for a running turn before reading the pane for
@@ -2323,8 +2326,28 @@ def _agy_composer_ready(pane: str) -> bool:
 
 
 def _agy_input_box_showing(pane: str) -> bool:
-    """Return whether agy's composer is ready and its input box is on screen to type into."""
-    return _agy_composer_ready(pane) and _agy_input_box_rows(pane) is not None
+    """Return whether agy's input box is on screen to type into, with no menu under it.
+
+    A menu drawn under the box would take a submit key as its highlighted choice. Rows
+    above the box are not read, since agy echoes earlier prompts there as ``> …`` rows.
+    """
+    if not _agy_composer_ready(pane) or _agy_input_box_rows(pane) is None:
+        return False
+    lines = pane.splitlines()
+    bounds = _agy_prompt_box_bounds(lines)
+    if bounds is not None:
+        below = lines[bounds[1] + 1 :]
+    else:
+        prompt_rows = [
+            index
+            for index, line in enumerate(lines)
+            if _AGY_UNFRAMED_PROMPT_RE.match(line.strip())
+        ]
+        below = lines[prompt_rows[-1] + 1 :]
+    return not any(
+        _AGY_MENU_CURSOR_RE.match(row.strip()) or any(hint in row for hint in _AGY_MENU_KEY_HINTS)
+        for row in below
+    )
 
 
 def _agy_separator_line(line: str) -> bool:
@@ -2959,7 +2982,7 @@ def _pane_with_empty_input_box(
     deadline = time.monotonic() + _DRAFT_RECHECK_TIMEOUT_S
     while True:
         # Without agy's prompt row, an empty box and a half-written draft look the same.
-        box = _agy_input_box_rows(pane) if _agy_composer_ready(pane) else None
+        box = _agy_input_box_rows(pane) if _agy_input_box_showing(pane) else None
         draft_rows = [] if box is None else _agy_draft_candidate_lines(box)
         if box is not None and not draft_rows:
             return pane
