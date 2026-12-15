@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import pytest
 
+from omnigent.harnesses import codex_egress
 from omnigent.harnesses.codex_egress import (
     CERTIFICATE_REMEDIATION,
+    ConnectionRetryStall,
     certificate_failure_message,
     connection_retry_detail,
+    connection_stall_message,
     detect_certificate_failure,
     is_connection_failure_text,
     is_connection_retry,
@@ -159,6 +162,28 @@ def test_connection_retry_detail_names_codex_reason() -> None:
     )
     assert connection_retry_detail({"willRetry": True}) == (
         "Codex is reconnecting to its model endpoint (no detail reported)"
+    )
+
+
+def test_connection_retry_stall_times_unbroken_retries_of_one_turn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stall = ConnectionRetryStall()
+    assert stall.outlasted("turn_1") is False
+    assert stall.outlasted("turn_1") is False
+
+    monkeypatch.setattr(codex_egress, "CONNECTION_STALL_TIMEOUT_S", 0.0)
+    assert stall.outlasted("turn_1") is True
+    assert stall.outlasted("turn_2") is False
+    stall.reset()
+    assert stall.outlasted("turn_2") is False
+    assert stall.outlasted("turn_2") is True
+
+
+def test_connection_stall_message_names_model_window_and_codex_reason() -> None:
+    assert connection_stall_message(_retry(_CONNECTION_FAILED), model="gpt-5") == (
+        "Codex could not connect to its model endpoint for gpt-5 after retrying for 2 minutes "
+        "(Reconnecting... waiting for network: Connection failed: error sending request)."
     )
 
 

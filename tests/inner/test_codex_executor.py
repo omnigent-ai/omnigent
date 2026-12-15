@@ -20,6 +20,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
+from omnigent.harnesses import codex_egress
 from omnigent.inner.codex_executor import (
     _TURN_EVENT_WARN_SECONDS,
     CodexExecutor,
@@ -7404,6 +7405,70 @@ def test_connection_retry_without_certificate_evidence_keeps_waiting():
             assert detail is not None
             assert "reconnecting to its model endpoint" in detail
             assert "Connection failed: error sending request" in detail
+        finally:
+            native_forwarder_health.clear()
+
+    _run(_t())
+
+
+def test_connection_retries_past_stall_timeout_fail_turn(monkeypatch: pytest.MonkeyPatch):
+    """Codex reconnecting to an unreachable endpoint ends the turn after the stall timeout."""
+    monkeypatch.setattr(codex_egress, "CONNECTION_STALL_TIMEOUT_S", 0.0)
+
+    async def _t():
+        native_forwarder_health.clear()
+        try:
+            session = _session_with_scripted_turn()
+
+            events = await _run_turn_with_events(
+                session, [_connection_retry_event(), _connection_retry_event()]
+            )
+
+            errors = [event for event in events if isinstance(event, ExecutorError)]
+            assert len(errors) == 1, events
+            error = errors[0]
+            assert error.retryable is False
+            assert "could not connect to its model endpoint for gpt-5" in error.message
+            assert "Connection failed: error sending request" in error.message
+            assert error.code == "model_endpoint_unreachable"
+            assert error.title == "Codex can't reach its model endpoint"
+            assert error.remediation is not None and "egress" in error.remediation
+            session._request.assert_any_await(
+                "turn/interrupt", {"threadId": "thread-1", "turnId": "turn-1"}
+            )
+        finally:
+            native_forwarder_health.clear()
+
+    _run(_t())
+
+
+def test_model_output_between_reconnects_restarts_stall_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """An event from the model shows the endpoint answered, so the next reconnect starts over."""
+    monkeypatch.setattr(codex_egress, "CONNECTION_STALL_TIMEOUT_S", 0.0)
+    delta = {
+        "method": "item/agentMessage/delta",
+        "params": {"threadId": "thread-1", "turnId": "turn-1", "itemId": "msg-1", "delta": "Hel"},
+    }
+
+    async def _t():
+        native_forwarder_health.clear()
+        try:
+            session = _session_with_scripted_turn()
+
+            events = await _run_turn_with_events(
+                session,
+                [
+                    _connection_retry_event(),
+                    delta,
+                    _connection_retry_event(),
+                    _completed_turn_event(),
+                ],
+            )
+
+            assert not any(isinstance(event, ExecutorError) for event in events), events
+            assert any(isinstance(event, TurnComplete) for event in events), events
         finally:
             native_forwarder_health.clear()
 

@@ -53,11 +53,15 @@ from omnigent.databricks_ai_gateway import (
 from omnigent.errors import HarnessTransportClosedError, OmnigentError
 from omnigent.harnesses.codex_egress import (
     CERTIFICATE_FAILURE_CODE,
-    CERTIFICATE_FAILURE_TITLE,
     CERTIFICATE_REMEDIATION,
+    MODEL_ENDPOINT_FAILURE_TITLE,
+    UNREACHABLE_FAILURE_CODE,
+    UNREACHABLE_REMEDIATION,
     CertificateFailure,
+    ConnectionRetryStall,
     certificate_failure_message,
     connection_retry_detail,
+    connection_stall_message,
     detect_certificate_failure,
     is_connection_failure_text,
     is_connection_retry,
@@ -3413,6 +3417,7 @@ class _CodexAppServerSession:
         self._certificate_failure: CertificateFailure | None = None
         # Whether this turn saw Codex retry a request that got no HTTP response.
         self._saw_connection_retry = False
+        self._connection_retry_stall = ConnectionRetryStall()
         self._recent_events: list[CodexMessage] = []
         self._process_cwd: Path | None = None
         self._worker_launch: CodexWorkerLaunch | None = None
@@ -4334,6 +4339,7 @@ class _CodexAppServerSession:
         self._saw_retries_exhausted = False
         self._fatal_gateway_error = None
         self._saw_connection_retry = False
+        self._connection_retry_stall.reset()
         native_forwarder_health.note_post_success()
 
         is_new_thread = self.thread_id is None
@@ -4623,6 +4629,10 @@ class _CodexAppServerSession:
                 raw_method = message.get("method")
                 method: str | None = raw_method if isinstance(raw_method, str) else None
                 params = message.get("params", {})
+                if not (
+                    method == "error" and isinstance(params, dict) and is_connection_retry(params)
+                ):
+                    self._connection_retry_stall.reset()
 
                 if method == "item/started":
                     if not _event_turn_matches(params):
@@ -4911,9 +4921,9 @@ class _CodexAppServerSession:
                 if method == "error":
                     if isinstance(params, dict) and params.get("willRetry") is True:
                         if is_connection_retry(params):
-                            # Codex retries a connection failure indefinitely:
-                            # name it for the idle watchdog, and fail fast once
-                            # the launcher has already reported the certificate.
+                            # Codex retries a connection failure indefinitely: name it
+                            # for the idle watchdog, and fail once the launcher reported
+                            # the certificate or the turn has only been reconnecting.
                             self._saw_connection_retry = True
                             native_forwarder_health.record_transport_failure(
                                 connection_retry_detail(params)
@@ -4921,6 +4931,16 @@ class _CodexAppServerSession:
                             if self._certificate_failure is not None:
                                 await self._interrupt_failed_turn("certificate-failure")
                                 yield self._certificate_error(model)
+                                return
+                            if self._connection_retry_stall.outlasted(active_turn_id):
+                                await self._interrupt_failed_turn("unreachable-endpoint")
+                                yield ExecutorError(
+                                    message=connection_stall_message(params, model=model),
+                                    retryable=False,
+                                    code=UNREACHABLE_FAILURE_CODE,
+                                    title=MODEL_ENDPOINT_FAILURE_TITLE,
+                                    remediation=UNREACHABLE_REMEDIATION,
+                                )
                                 return
                         continue
                     # JSON-RPC-shaped error frames from the app server
@@ -5018,7 +5038,7 @@ class _CodexAppServerSession:
             ),
             retryable=False,
             code=CERTIFICATE_FAILURE_CODE,
-            title=CERTIFICATE_FAILURE_TITLE,
+            title=MODEL_ENDPOINT_FAILURE_TITLE,
             remediation=CERTIFICATE_REMEDIATION,
         )
 
