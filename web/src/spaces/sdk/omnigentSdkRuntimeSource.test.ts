@@ -980,7 +980,8 @@ describe("omnigent SDK runtime", () => {
       client.data.collection("notes").watch((snapshot) => notesSeen.push(snapshot));
       answerEveryList([{ id: "a", value: {}, version: "1" }]);
       await vi.advanceTimersByTimeAsync(0);
-      const versions = (seen: OmnigentWatchSnapshot[]) => seen.at(-1)?.items.map((item) => item.version);
+      const versions = (seen: OmnigentWatchSnapshot[]) =>
+        seen.at(-1)?.items.map((item) => item.version);
       const answerReadOf = async (collection: string, version: string) => {
         const request = listsOf(collection).at(-1);
         if (!request) throw new Error(`no ${collection} list request`);
