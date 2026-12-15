@@ -3426,6 +3426,9 @@ def interrupt_turn_via_tui(
     _raise_if_agy_trust_prompt(bridge_dir, socket_path, tmux_target, pane)
     if not _agy_turn_running(pane):
         return _agy_composer_ready(pane)
+    if not _agy_composer_ready(pane):
+        # A tool approval drawn above agy's running footer would take Escape as its answer.
+        return False
     _type_into_agy(bridge_dir, socket_path, "send-keys", "-t", tmux_target, _AGY_CANCEL_KEY)
     deadline = time.monotonic() + timeout_s
     while True:
