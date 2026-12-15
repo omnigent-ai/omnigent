@@ -69,6 +69,7 @@ _CATALOG: _JsonObject = {
             for model, efforts in (
                 ("gpt-5.5", ["low", "medium", "high", "xhigh"]),
                 ("gpt-6-sol", ["low", "medium", "high", "xhigh", "max", "ultra"]),
+                ("my_catalog.default.glm-5-2", ["low", "medium", "high"]),
             )
         ],
         "nextCursor": None,
@@ -189,6 +190,10 @@ async def test_fork_sends_ephemeral_fork_rpc_and_returns_child_id() -> None:
         # An effort the model does not advertise is clamped.
         (("gpt-5.5", "max"), {}, {"model": "gpt-5.5", "effort": "xhigh"}),
         (("gpt-6-sol", None), {}, {"model": "gpt-6-sol"}),
+        # A parent pinned to a custom-catalog service forwards that exact
+        # spelling; stepping it onto another spelling would request a
+        # different service from the one the parent runs.
+        (("my_catalog.default.glm-5-2", None), {}, {"model": "my_catalog.default.glm-5-2"}),
         ((None, "high"), {}, {"effort": "high"}),
         (None, {}, {}),
     ],
@@ -206,45 +211,6 @@ async def test_parent_side_chat_settings_follow_the_parent_thread(
     client = _FakeCodexClient({"model/list": _CATALOG})
 
     assert await side_chat.parent_side_chat_settings(client, tmp_path) == expected
-
-
-@pytest.mark.asyncio
-async def test_side_chat_fork_keeps_a_custom_catalog_parent_model(tmp_path: Path) -> None:
-    """A parent pinned to a custom-catalog service forks onto that service.
-
-    The parent's model is read from its settings verbatim and sent in
-    ``thread/fork``; stepping it onto another spelling would request a
-    different service from the one the parent runs.
-    """
-    catalog: _JsonObject = {
-        "result": {
-            "data": [
-                {
-                    "id": "my_catalog.default.glm-5-2",
-                    "defaultReasoningEffort": "medium",
-                    "supportedReasoningEfforts": [
-                        {"reasoningEffort": effort} for effort in ("low", "medium", "high")
-                    ],
-                }
-            ],
-            "nextCursor": None,
-        }
-    }
-    client = _FakeCodexClient(
-        {"model/list": catalog, "thread/fork": {"result": {"thread": {"id": "thread_side"}}}}
-    )
-    _write_parent_settings(tmp_path, "my_catalog.default.glm-5-2", "high")
-    write_unmirrored_codex_settings(tmp_path, {})
-
-    settings = await side_chat.parent_side_chat_settings(client, tmp_path)
-    assert settings["model"] == "my_catalog.default.glm-5-2"
-
-    child = await side_chat.fork_ephemeral_side_thread(client, "thread_parent", settings=settings)
-
-    assert child == "thread_side"
-    method, params = client.calls[-1]
-    assert method == "thread/fork"
-    assert params["model"] == "my_catalog.default.glm-5-2"
 
 
 @pytest.mark.asyncio

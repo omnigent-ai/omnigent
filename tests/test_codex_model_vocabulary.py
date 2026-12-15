@@ -145,8 +145,9 @@ def test_row_selection_resolves_exact_before_fold_before_leaf() -> None:
     prefix, or a full Unity Catalog name — and the pick names the service it
     wants. An exact (case-insensitive) match on either of a row's spellings
     outranks every folded alias, the prefix/dot fold outranks the
-    catalog-leaf fold, and the leaf tier declines both qualified mismatches
-    and leaves shared by two different catalog qualifications.
+    catalog-leaf fold, and the leaf tier decides qualification per row:
+    a row's bare alias does not un-qualify it, and a leaf shared by two
+    different catalog qualifications names no single service.
     """
     # An exact match wins over an earlier row with the SAME folded key, so
     # only the exact tier can tell these apart.
@@ -212,6 +213,19 @@ def test_row_selection_resolves_exact_before_fold_before_leaf() -> None:
     assert codex_reachable_model_slug("system.ai.glm-5-3", schemas) is None
     assert codex_reachable_model_slug("system.ai.glm-5-3", reversed(schemas)) is None
     assert codex_reachable_model_slug("beta.default.glm-5-3", only_alpha) is None
+    # Qualification is decided per row: a bare alias spelling does not
+    # un-qualify a row whose other spelling names a different custom
+    # service, so a qualified pick matches neither arrangement of it.
+    mixed_alias_rows: list[list[dict[str, object]]] = [
+        [{"id": "glm-5-3", "model": "alpha.models.glm-5-3"}],
+        [{"id": "alpha.models.glm-5-3", "model": "glm-5-3"}],
+    ]
+    for alias_row in mixed_alias_rows:
+        assert codex_reachable_model_slug("beta.default.glm-5-3", alias_row) is None
+    # The reverse still resolves: a qualified pick folds onto a row whose
+    # spellings are all unqualified.
+    unqualified_only: list[dict[str, object]] = [{"id": "glm-5-3", "model": "databricks-glm-5-3"}]
+    assert codex_reachable_model_slug("beta.default.glm-5-3", unqualified_only) == "glm-5-3"
     # Two segments name no schema-qualified service, so nothing strips.
     assert codex_reachable_model_slug("my_catalog.glm-5-3", only_alpha) is None
 

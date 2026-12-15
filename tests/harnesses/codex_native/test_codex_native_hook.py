@@ -1384,8 +1384,7 @@ def test_routed_model_switch_records_an_effort_it_could_not_mirror(
         # run; switching anyway is a silent drop at the next turn.
         (_LIVE_CATALOG, "databricks-claude-opus-5", None),
         # Sharing a leaf does not make one custom service serveable as the
-        # other, so a cross-catalog route is refused the same way — the
-        # outcome a pane predating this vocabulary had.
+        # other. A route naming another custom service is refused.
         (
             [{"id": "alpha.models.glm-5-3", "model": "alpha.models.glm-5-3"}],
             "beta.default.glm-5-3",

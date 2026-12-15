@@ -64,8 +64,8 @@ _CATALOG_PREFIXES: tuple[str, ...] = ("databricks-", _MODEL_ROUTE_PREFIX)
 #: One leading segment of a Unity Catalog three-part name: catalog and schema
 #: identifiers are plain (letters, digits, underscore — no hyphen, no dot), so
 #: codex's own slugs (``gpt-5.6-luna``) and vendor ids (``openai/gpt-4o``)
-#: never qualify. Plain catalog/schema segments; the remaining model id is
-#: preserved as-is.
+#: never qualify. Catalog/schema segments are plain identifiers; model leaves
+#: retain punctuation.
 _CATALOG_SCHEMA_SEGMENT_RE = re.compile(r"[a-z0-9_]+")
 
 
@@ -245,14 +245,15 @@ def select_model_row(
     selects the row it named, whichever order the list carries. Below that,
     the prefix/dot fold (:func:`comparable_model_id`) outranks the
     catalog-leaf fold (:func:`catalog_leaf_model_id`), so a same-service
-    alias beats a different-catalog leaf match. The leaf tier never
-    matches two differently-qualified ids against each other
-    (:func:`is_catalog_qualified`): a request naming a service the list
-    does not carry selects nothing rather than another catalog's row.
-    A request that reaches the leaf tier and finds rows under two or more
-    different catalog qualifications names no single service, so it also
-    selects nothing; one leaf row, or several sharing one qualification,
-    still match.
+    alias beats a different-catalog leaf match. Qualification is decided
+    per row, from every spelling that row is known by: a request that is
+    itself catalog-qualified leaf-matches only rows none of whose
+    spellings is qualified, so a row whose alias column names a different
+    custom service never stands in for the bare leaf, and a request naming
+    a service the list does not carry selects nothing rather than another
+    catalog's row. A leaf shared by rows under two or more different
+    qualifications names no single service, so it also selects nothing;
+    one leaf row, or several sharing one qualification, still match.
 
     :param model: The requested id, in any spelling.
     :param candidates: ``(spellings, result)`` pairs, one per listed row:
@@ -272,26 +273,33 @@ def select_model_row(
     qualified = is_catalog_qualified(model)
     folded: _T | None = None
     leafed: _T | None = None
-    leaf_qualification: str | None = None
+    leaf_qualifications: frozenset[str] | None = None
     leaf_ambiguous = False
     for spellings, result in candidates:
-        for spelling in spellings:
-            if not isinstance(spelling, str) or not spelling.strip():
-                continue
+        row_spellings = [s for s in spellings if isinstance(s, str) and s.strip()]
+        # A row counts as qualified when ANY of its spellings is: the bare
+        # alias a mixed row carries does not un-qualify the custom service
+        # its other spelling names.
+        row_qualifications = frozenset(
+            qualification
+            for qualification in (
+                _split_catalog_schema_prefix(bare_model_id(spelling))[0]
+                for spelling in row_spellings
+            )
+            if qualification is not None
+        )
+        for spelling in row_spellings:
             if spelling.strip().lower() == exact:
                 return result
             if folded is None and comparable_model_id(spelling) == target:
                 folded = result
-            spelling_qualification = _split_catalog_schema_prefix(bare_model_id(spelling))[0]
-            if catalog_leaf_model_id(spelling) == leaf and not (
-                qualified and spelling_qualification is not None
-            ):
+            if catalog_leaf_model_id(spelling) == leaf and not (qualified and row_qualifications):
                 if leafed is None:
                     leafed = result
-                    leaf_qualification = spelling_qualification
-                elif spelling_qualification != leaf_qualification:
-                    # Two differently-qualified rows share the leaf, so
-                    # the request names no single one of them.
+                    leaf_qualifications = row_qualifications
+                elif row_qualifications != leaf_qualifications:
+                    # Rows under different catalog qualifications share the
+                    # leaf, so the request names no single one of them.
                     leaf_ambiguous = True
     if folded is not None:
         return folded

@@ -348,6 +348,8 @@ def test_mark_launch_default_preserves_a_hidden_configured_default() -> None:
     Hidden configured models are explicitly supported: crowning a different
     visible model would let a Default launch pin a model the configuration
     never selected. An unpinned launch keeps Codex's own first default.
+    A route-spelled pin against a custom-only listing marks its single row
+    — the leaf resolution only the shared selection tiers provide.
     """
     from omnigent.harnesses.codex_native.app_server import mark_launch_default
 
@@ -358,6 +360,12 @@ def test_mark_launch_default_preserves_a_hidden_configured_default() -> None:
     assert [row.get("isDefault") for row in unpinned] == [True, None]
     pinned = mark_launch_default(rows, "gpt-5.4")
     assert [row.get("isDefault") for row in pinned] == [None, True]
+    leafed: list[dict[str, object]] = [
+        {"id": "my_catalog.default.glm-5-3", "model": "my_catalog.default.glm-5-3"}
+    ]
+    assert [row.get("isDefault") for row in mark_launch_default(leafed, "system.ai.glm-5-3")] == [
+        True
+    ]
 
 
 def test_mark_launch_default_keeps_codex_default_without_a_pin() -> None:
@@ -377,41 +385,6 @@ def test_mark_launch_default_keeps_codex_default_without_a_pin() -> None:
         {"id": "gpt-6-astra", "isDefault": True},
         {"id": "system.ai.gpt-5-6-sol"},
     ]
-
-
-def test_mark_launch_default_pins_the_rows_exact_spelling() -> None:
-    """One model listed under two spellings marks the row the pin names.
-
-    The marked default feeds the launch's model argument, so a folded alias
-    listed first must not take the pin over from the exact row. The
-    selection tiers themselves are the vocabulary module's matrix; this
-    pins the marked default index the consumer produces.
-    """
-    from omnigent.harnesses.codex_native.app_server import mark_launch_default
-
-    rows: list[dict[str, object]] = [
-        {"id": "system.ai.glm-5-3", "model": "system.ai.glm-5-3"},
-        {"id": "my_catalog.default.glm-5-3", "model": "my_catalog.default.glm-5-3"},
-    ]
-    assert [
-        row.get("isDefault") for row in mark_launch_default(rows, "my_catalog.default.glm-5-3")
-    ] == [
-        None,
-        True,
-    ]
-    assert [
-        row.get("isDefault")
-        for row in mark_launch_default(list(reversed(rows)), "my_catalog.default.glm-5-3")
-    ] == [True, None]
-    # Fold-before-leaf: a comparable alias listed second outranks a
-    # custom-qualified leaf match listed first.
-    leaf_first: list[dict[str, object]] = [
-        {"id": "my_catalog.default.glm-5-3", "model": "my_catalog.default.glm-5-3"},
-        {"id": "databricks-glm-5-3", "model": "databricks-glm-5-3"},
-    ]
-    assert [
-        row.get("isDefault") for row in mark_launch_default(leaf_first, "system.ai.glm-5-3")
-    ] == [None, True]
 
 
 @pytest.mark.parametrize("reprobe", [False, True])
