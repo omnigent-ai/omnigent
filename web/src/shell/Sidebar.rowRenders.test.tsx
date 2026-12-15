@@ -1,5 +1,5 @@
 // A session update re-renders only the row it changed, even while the hosts query is loading.
-import { act, screen } from "@testing-library/react";
+import { act, fireEvent, screen } from "@testing-library/react";
 import { QueryClient } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Conversation } from "@/hooks/useConversations";
@@ -91,5 +91,12 @@ describe("Sidebar row renders on a session update", () => {
     indicatorCalls.count = 0;
     setSidebarWidth(420);
     expect(indicatorCalls.count).toBe(0);
-  });
+    // The rows still work after the resizes: back in the narrow band, the
+    // panel still opens on hover.
+    setSidebarWidth(320);
+    fireEvent.pointerEnter(screen.getByRole("link", { name: "Session 100" }), {
+      pointerType: "mouse",
+    });
+    expect(screen.getByTestId("session-actions-panel")).toBeInTheDocument();
+  }, 20_000);
 });

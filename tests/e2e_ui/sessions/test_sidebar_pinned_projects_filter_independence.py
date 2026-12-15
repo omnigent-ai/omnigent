@@ -102,9 +102,13 @@ def _pin_row(page: Page, session_id: str) -> None:
     pin_button = session_actions_panel(page).get_by_test_id("quick-pin-conversation")
     expect(pin_button).to_have_attribute("aria-label", "Pin conversation")
     pin_button.click()
-    # The toggle flips to unpin once the pin lands — proves it went through the
-    # sidebar's pin state, not a local no-op.
-    _row(page, session_id).hover()
+    # The toggle flips to unpin once the pin lands — prove it went through the
+    # sidebar's pin state, not a local no-op. Pinning moves the row under the
+    # Pinned section, so wait for it there and hover that row before reading
+    # the flipped label.
+    pinned_row = _section(page, "Pinned").locator(f'a[href="/c/{session_id}"]')
+    expect(pinned_row).to_be_visible(timeout=30_000)
+    pinned_row.hover()
     expect(session_actions_panel(page).get_by_test_id("quick-pin-conversation")).to_have_attribute(
         "aria-label", "Unpin conversation", timeout=15_000
     )

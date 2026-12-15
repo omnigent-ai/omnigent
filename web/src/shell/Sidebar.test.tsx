@@ -1,5 +1,5 @@
-import { setSidebarWidth } from "@/test/sidebarTestHelpers";
 // Guard sidebar navigation, ownership filters, shared-project recovery and session actions.
+import { setSidebarWidth } from "@/test/sidebarTestHelpers";
 import genieCodeLogo from "@/assets/genie-code-logo.svg";
 import {
   addNestedSessionDraft,
