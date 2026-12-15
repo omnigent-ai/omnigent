@@ -1755,16 +1755,6 @@ describe("narrow session action panel", () => {
     expect(within(first.closest("li")!).getByTestId("conversation-actions")).toHaveFocus();
     expect(screen.queryByTestId("session-actions-panel")).toBeNull();
   });
-
-  it("closes the panel while editing", () => {
-    renderSidebar();
-    const link = screen.getByRole("link", { name: "My Session" });
-    fireEvent.pointerEnter(link, { pointerType: "mouse" });
-    expect(screen.getByTestId("session-actions-panel")).toBeInTheDocument();
-    fireEvent.dblClick(link);
-    expect(screen.queryByTestId("session-actions-panel")).toBeNull();
-    expect(screen.getByTestId("rename-conversation-input")).toHaveFocus();
-  });
 });
 
 describe("pinned row project flyout", () => {

@@ -8032,17 +8032,17 @@ function ConversationRowImpl({
       setFlyoutOpen(false);
     }
   };
-  const actionVisibility = (inPanel: boolean) =>
-    inPanel
-      ? "inline-flex"
-      : narrowActions
-        ? cn(
-            "hidden md:inline-flex md:opacity-0 md:pointer-events-none md:group-has-[:focus-visible]:opacity-100 md:group-has-[:focus-visible]:pointer-events-auto md:group-has-[[data-testid=conversation-actions][aria-expanded=true]]:opacity-100 md:group-has-[[data-testid=conversation-actions][aria-expanded=true]]:pointer-events-auto md:aria-expanded:opacity-100 md:aria-expanded:pointer-events-auto",
-            pointerFlyout &&
-              flyoutOpen &&
-              "md:group-has-[:focus-visible]:opacity-0 md:group-has-[:focus-visible]:pointer-events-none",
-          )
-        : "hidden md:inline-flex md:opacity-0 md:group-hover:opacity-100 md:group-has-[:focus-visible]:opacity-100 md:group-has-[[data-testid=conversation-actions][aria-expanded=true]]:opacity-100 md:aria-expanded:opacity-100";
+  const actionVisibility = (inPanel: boolean) => {
+    if (inPanel) return "inline-flex";
+    if (!narrowActions)
+      return "hidden md:inline-flex md:opacity-0 md:group-hover:opacity-100 md:group-has-[:focus-visible]:opacity-100 md:group-has-[[data-testid=conversation-actions][aria-expanded=true]]:opacity-100 md:aria-expanded:opacity-100";
+    return cn(
+      "hidden md:inline-flex md:opacity-0 md:pointer-events-none md:group-has-[:focus-visible]:opacity-100 md:group-has-[:focus-visible]:pointer-events-auto md:group-has-[[data-testid=conversation-actions][aria-expanded=true]]:opacity-100 md:group-has-[[data-testid=conversation-actions][aria-expanded=true]]:pointer-events-auto md:aria-expanded:opacity-100 md:aria-expanded:pointer-events-auto",
+      pointerFlyout &&
+        flyoutOpen &&
+        "md:group-has-[:focus-visible]:opacity-0 md:group-has-[:focus-visible]:pointer-events-none",
+    );
+  };
   const renderRowActions = (inPanel: boolean) => (
     <ContextMenu onOpenChange={(open) => handleContextMenuOpenChange(open, inPanel)}>
       <ContextMenuTrigger asChild>
