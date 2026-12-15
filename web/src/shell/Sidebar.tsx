@@ -566,8 +566,7 @@ const EnclosingProjectFolderContext = createContext<{ id: string | null; name: s
 // doesn't run `useIsMobileViewport` (a matchMedia-on-every-render store) or
 // `useViewerId` (an identity-resolve effect) per instance.
 const IsMobileContext = createContext<boolean>(false);
-// Narrow rows move the hover actions into a panel beside the row (see
-// SidebarImpl); keyboard keeps the inline actions everywhere.
+// Whether rows show mouse actions in a panel beside them (see SidebarImpl).
 const NarrowSessionActionsContext = createContext(false);
 const ViewerIdContext = createContext<string | null>(null);
 // The viewer /v1/me resolved. Leave revokes this id, never one inferred from rows.
@@ -1388,8 +1387,7 @@ function SidebarImpl({
   const scrimRef = useRef<HTMLButtonElement>(null);
   const mobileLayout = useIsMobileViewport();
   const touchClient = useTouchClient();
-  // One shared primitive: under 400px a mouse row's actions live in a panel
-  // beside the row instead of revealing inline. Keyboard always stays inline.
+  // Under 400px a mouse row's actions move to a panel; keyboard stays inline.
   const narrowSessionActions =
     sidebarWidth < NARROW_ACTIONS_WIDTH_PX && !touchClient && !mobileLayout && !selectionMode;
   const gestureProgressRef = useRef<number | null>(null);
@@ -7006,8 +7004,7 @@ function SessionFamilyDetail({
   );
 }
 
-// The details card as a plain block when it mounts inside the narrow action
-// panel, and as its own HoverCard surface everywhere else.
+// The details card: a plain block inside the narrow panel, else its own HoverCard.
 function SessionDetailsSurface({
   embedded,
   id,
@@ -7302,9 +7299,8 @@ function ConversationRowImpl({
   // menu after a pick (a plain click inside the submenu wouldn't otherwise).
   const [menuOpen, setMenuOpen] = useState(false);
   const [flyoutOpen, setFlyoutOpen] = useState(false);
-  // Narrow rows swap the hover-revealed inline actions for a pointer-only
-  // panel beside the row; keyboard users keep the inline actions everywhere.
-  // The panel is mouse-only: no focus or pointermove tracking.
+  // The narrow panel is mouse-only: keyboard users get the inline actions, so
+  // focus never holds it and nothing restores focus into or out of it.
   const [pointerFlyout, setPointerFlyout] = useState(false);
   const [flyoutExpanded, setFlyoutExpanded] = useState(false);
   const inlineMenuOpen = menuOpen && !(narrowActions && pointerFlyout);
@@ -7326,9 +7322,8 @@ function ConversationRowImpl({
     setPointerFlyout(false);
     setFlyoutExpanded(false);
   }, [cancelHoverOpen]);
-  // Holds keep the pointer panel up: the pointer over the row or panel, or one
-  // of its non-modal menus open (they let pointer events flow, so the plain
-  // enter/leave refs below stay truthful while a menu is up).
+  // Holds: the pointer over the row or panel, or an open panel menu. The menus
+  // are non-modal, so pointer enter/leave keep firing while they're open.
   const closePointerFlyout = () => {
     if (pointerOnRow.current || pointerOnPanel.current || contextMenuOpen.current) return;
     hideFlyout();
@@ -8004,8 +7999,7 @@ function ConversationRowImpl({
     contextMenuOpen.current = open;
     if (!open && narrowActions && pointerFlyout) closePointerFlyout();
   };
-  // Visibility classes for one copy of the row actions. `inPanel` renders the
-  // narrow pointer panel's always-on copy; otherwise the inline hover/focus copy.
+  // Classes for one copy of the actions: the panel's, or the inline one.
   const rowActionVisibility = (inPanel: boolean) => {
     if (inPanel) return "inline-flex";
     if (!narrowActions)
@@ -8014,13 +8008,11 @@ function ConversationRowImpl({
         "md:opacity-0 md:group-hover:opacity-100",
         "md:group-has-[:focus-visible]:opacity-100 md:group-has-[[data-testid=conversation-actions][aria-expanded=true]]:opacity-100",
       );
-    // While the pointer panel is open the inline set never reveals — not even
-    // to keyboard focus — so two copies of the buttons never show at once.
+    // Never show both copies: the inline set stays hidden while the panel is open.
     if (pointerFlyout) return "hidden md:inline-flex md:opacity-0 md:pointer-events-none";
     return cn(
       "hidden md:inline-flex md:opacity-0",
-      // The invisible wrapper must not swallow clicks on the row's right edge:
-      // the buttons take pointer events only when keyboard-revealed.
+      // Hidden buttons pass clicks through to the row; keyboard focus reveals them.
       "md:pointer-events-none",
       "md:group-has-[:focus-visible]:opacity-100 md:group-has-[:focus-visible]:pointer-events-auto",
       "md:group-has-[[data-testid=conversation-actions][aria-expanded=true]]:opacity-100 md:group-has-[[data-testid=conversation-actions][aria-expanded=true]]:pointer-events-auto",
@@ -8149,11 +8141,8 @@ function ConversationRowImpl({
                 size="icon-xs"
                 aria-label="Conversation actions"
                 data-testid="conversation-actions"
-                // Desktop-only: the chat page's own header menu covers these
-                // per-session actions on mobile, so the row kebab is dropped
-                // there. From `md` up it stays hidden until hover / keyboard
-                // focus, with `aria-expanded` keeping it surfaced while the menu
-                // is open so the trigger doesn't vanish under the cursor.
+                // Desktop-only (the chat header menu covers mobile); `aria-expanded`
+                // keeps the inline copy visible while its menu is open.
                 className={cn(
                   "text-muted-foreground transition-opacity",
                   rowActionVisibility(inPanel),
@@ -8386,11 +8375,8 @@ function ConversationRowImpl({
       ref={setRowRef}
       data-sidebar-session-id={conversation.id}
       onFocusCapture={(event) => {
-        // Keyboard focus entering the row itself yields the pointer panel to
-        // the inline set, cancelling the panel's pending expansion (mouse
-        // clicks are excluded — their focus keeps the panel). The check keeps
-        // the row's own portaled panel and dialogs out: their focus is not a
-        // mode switch.
+        // Keyboard focus (not a click's) in the row itself, not its portaled panel
+        // or dialogs, hands the row from the panel to the inline actions.
         if (
           narrowActions &&
           pointerFlyout &&
