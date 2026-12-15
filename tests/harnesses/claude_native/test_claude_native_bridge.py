@@ -7900,6 +7900,7 @@ def test_inject_slash_command_clears_draft_pastes_literal_then_enter(
     )
 
     captured: list[list[str]] = []
+    submit_started = threading.Event()
 
     class _FakeCompleted:
         """Fake CompletedProcess returned by the patched subprocess.run."""
@@ -7911,6 +7912,8 @@ def test_inject_slash_command_clears_draft_pastes_literal_then_enter(
     def _fake_run(cmd: list[str], **kwargs: object) -> _FakeCompleted:
         """Record one tmux invocation; return rc=0 and an idle composer."""
         del kwargs
+        if "send-keys" in cmd and cmd[-1] == "Enter":
+            assert submit_started.is_set()
         captured.append(cmd)
         result = _FakeCompleted()
         if "capture-pane" in cmd:
@@ -7919,7 +7922,10 @@ def test_inject_slash_command_clears_draft_pastes_literal_then_enter(
 
     monkeypatch.setattr("subprocess.run", _fake_run)
     monkeypatch.setattr(claude_native_bridge, "time", _VirtualClock())
-    claude_native_bridge.inject_slash_command(bridge_dir, command="/effort high")
+    with claude_native_bridge.cancellable_injection(
+        threading.Event(), submit_started=submit_started
+    ):
+        claude_native_bridge.inject_slash_command(bridge_dir, command="/effort high")
 
     # Four keystroke calls in order: Space, composer clear, literal paste,
     # Enter. A missing clear lets the draft concatenate.

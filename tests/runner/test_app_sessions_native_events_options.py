@@ -5,10 +5,11 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import threading
 import time
 import uuid
 from collections.abc import AsyncIterator, Callable, Coroutine
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
@@ -48,6 +49,7 @@ def _isolate_claude_model_config(monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     pins or saved provider config would change the verdict.
     """
     monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
     for var in (
         "ANTHROPIC_DEFAULT_FABLE_MODEL",
         "ANTHROPIC_DEFAULT_OPUS_MODEL",
@@ -191,6 +193,235 @@ async def test_events_effort_change_on_native_session_returns_503_when_bridge_no
     assert body.get("error") == "claude_native_effort_failed", (
         f"503 body must carry the bridge-failure error code; got {body!r}"
     )
+    assert not any(
+        task.get_name() == "keep-effort-default-876bea5691e426b42ecc3cc2c02cbf92"
+        for task in asyncio.all_tasks()
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "guard_case",
+    [
+        "one-watch",
+        "lock-timeout",
+        "watch-retries-lock",
+        "watch-retries-many-locks",
+        "malformed",
+        "submitted-cancel",
+        "model-submitted-failure",
+        "cancel-before-inject",
+        "model-cancel-before-inject",
+        "cancel-preserves-earlier",
+    ],
+)
+async def test_effort_switches_share_a_watch_and_skip_a_blocked_guard(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    guard_case: str,
+) -> None:
+    from filelock import FileLock
+
+    from omnigent.harnesses.claude_native import effort_default
+    from tests._helpers.polling import poll_until_async
+
+    held_lock = guard_case == "lock-timeout"
+    contended_tick = guard_case in ("watch-retries-lock", "watch-retries-many-locks")
+    submitted_failure = guard_case in ("submitted-cancel", "model-submitted-failure")
+    model_switch = guard_case in (
+        "malformed",
+        "model-submitted-failure",
+        "model-cancel-before-inject",
+    )
+    cancelled_before_inject = guard_case in (
+        "cancel-before-inject",
+        "model-cancel-before-inject",
+        "cancel-preserves-earlier",
+    )
+    preserve_earlier = guard_case == "cancel-preserves-earlier"
+    monkeypatch.setattr(effort_default, "data_dir", lambda: tmp_path / "state")
+    monkeypatch.setattr(effort_default, "_LOCK_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(effort_default, "_POLL_SECONDS", 0.01)
+    monkeypatch.setattr(effort_default, "_QUIET_SECONDS", 0)
+    settings_path = effort_default.claude_user_settings_path()
+    settings_path.parent.mkdir()
+    settings_path.write_text('{"effortLevel": "medium"}')
+    record_path, lock_path = effort_default._record_paths(settings_path)
+    submit_lock = FileLock(lock_path, thread_local=False)
+    if guard_case == "malformed":
+        effort_default._atomic_write_user_json(
+            record_path,
+            {
+                "baseline": 42,
+                "switches": {
+                    "old": {"kind": "effort", "level": "high", "until": time.time() + 60}
+                },
+            },
+        )
+    if model_switch:
+        monkeypatch.setattr(
+            claude_native_bridge,
+            "read_model_env",
+            lambda _: {"ANTHROPIC_CUSTOM_MODEL_OPTION": "claude-opus-4-7"},
+        )
+    commands: list[str] = []
+
+    def inject(_bridge_dir: Any, **kwargs: Any) -> None:
+        commands.append(kwargs["command"])
+        if preserve_earlier:
+            marker = claude_native_bridge._INJECTION_SUBMIT_EVENT.get()
+            assert marker is not None
+            marker.set()
+        if submitted_failure:
+            submit_lock.acquire(timeout=5)
+            marker = claude_native_bridge._INJECTION_SUBMIT_EVENT.get()
+            assert marker is not None
+            marker.set()
+            if model_switch:
+                settings_path.write_text('{"effortLevel": "medium", "model": "small"}')
+                raise RuntimeError("model confirmation failed after submit")
+            settings_path.write_text('{"effortLevel": "high"}')
+            raise claude_native_bridge.ClaudeInjectionCancelled("cancelled after submit")
+
+    monkeypatch.setattr(claude_native_bridge, "inject_slash_command", inject)
+    begin_started, finish_begin = threading.Event(), threading.Event()
+    if cancelled_before_inject:
+        begin = effort_default.SavedDefaultGuard.begin
+
+        def delayed_begin(guard: effort_default.SavedDefaultGuard) -> None:
+            begin(guard)
+            if not preserve_earlier or guard.value == "low":
+                begin_started.set()
+                assert finish_begin.wait(5)
+
+        monkeypatch.setattr(effort_default.SavedDefaultGuard, "begin", delayed_begin)
+    app, _ = await _build_app_for_spec(_harness_spec("claude-native"))
+    session_ids = [f"guard-{index}" for index in range(2)]
+    async with _runner_client(app) as client:
+        for session_id in session_ids:
+            response = await client.post(
+                "/v1/sessions", json={"session_id": session_id, "agent_id": "agent"}
+            )
+            assert response.status_code == 201
+        if cancelled_before_inject:
+            if preserve_earlier:
+                response = await client.post(
+                    f"/v1/sessions/{session_ids[0]}/events",
+                    json={"type": "effort_change", "effort": "high"},
+                )
+                assert response.status_code == 204
+            cancelled_session = session_ids[1] if preserve_earlier else session_ids[0]
+            request = asyncio.create_task(
+                client.post(
+                    f"/v1/sessions/{cancelled_session}/events",
+                    json=(
+                        {"type": "model_change", "model": "claude-opus-4-7"}
+                        if model_switch
+                        else {
+                            "type": "effort_change",
+                            "effort": "low" if preserve_earlier else "high",
+                        }
+                    ),
+                )
+            )
+            try:
+                await poll_until_async(begin_started.is_set, timeout_s=5)
+                request.cancel()
+                finish_begin.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await request
+            finally:
+                finish_begin.set()
+                request.cancel()
+                await asyncio.gather(request, return_exceptions=True)
+            assert commands == (["/effort high"] if preserve_earlier else [])
+            watches = [
+                task
+                for task in asyncio.all_tasks()
+                if task.get_name().startswith(
+                    ("keep-effort-default-guard-", "keep-model-default-guard-")
+                )
+            ]
+            if preserve_earlier:
+                assert len(watches) == 1
+                settings_path.write_text('{"effortLevel": "high"}')
+                await asyncio.wait_for(asyncio.shield(watches[0]), timeout=5)
+                assert json.loads(settings_path.read_text()) == {"effortLevel": "medium"}
+            assert not record_path.exists()
+            assert not watches or all(task.done() for task in watches)
+            return
+        switches = (
+            [(session_ids[0], "high")]
+            if submitted_failure
+            else list(zip(session_ids, ("high", "low"), strict=True))
+        )
+        with FileLock(lock_path) if held_lock else nullcontext():
+            responses = await asyncio.gather(
+                *(
+                    client.post(
+                        f"/v1/sessions/{session_id}/events",
+                        json=(
+                            {"type": "model_change", "model": "claude-opus-4-7"}
+                            if model_switch
+                            else {"type": "effort_change", "effort": effort}
+                        ),
+                    )
+                    for session_id, effort in switches
+                )
+            )
+        assert [response.status_code for response in responses] == (
+            [503] if submitted_failure else [204, 204]
+        )
+        assert sorted(commands) == (
+            ["/model claude-opus-4-7"] * len(switches)
+            if model_switch
+            else [f"/effort {effort}" for _, effort in switches]
+        )
+        watches = [
+            task
+            for task in asyncio.all_tasks()
+            if task.get_name().startswith(
+                ("keep-effort-default-guard-", "keep-model-default-guard-")
+            )
+        ]
+        try:
+            assert len(watches) == (0 if held_lock else 1)
+            if held_lock:
+                assert "couldn't keep the saved default" in caplog.text
+                assert not record_path.exists()
+            if guard_case == "malformed":
+                assert caplog.text.count("Ignoring malformed Claude default guard record") == 1
+                assert settings_path.read_text() == '{"effortLevel": "medium"}'
+            if contended_tick:
+                timeout_count = 31 if guard_case == "watch-retries-many-locks" else 2
+                with (
+                    caplog.at_level(logging.DEBUG, logger=effort_default.__name__),
+                    FileLock(lock_path),
+                ):
+                    settings_path.write_text('{"effortLevel": "high"}')
+                    await poll_until_async(
+                        lambda: caplog.text.count("retrying next tick") >= timeout_count,
+                        timeout_s=5,
+                    )
+                    retries = [
+                        record.levelno
+                        for record in caplog.records
+                        if "retrying next tick" in record.message
+                    ]
+                    assert retries == [logging.WARNING] + [logging.DEBUG] * (len(retries) - 1)
+                    assert not watches[0].done()
+            if submitted_failure:
+                submit_lock.release()
+            if contended_tick or submitted_failure:
+                await asyncio.wait_for(asyncio.shield(watches[0]), timeout=5)
+                assert json.loads(settings_path.read_text()) == {"effortLevel": "medium"}
+        finally:
+            submit_lock.release()
+            for task in watches:
+                task.cancel()
+            await asyncio.gather(*watches, return_exceptions=True)
+        assert not record_path.exists()
 
 
 @pytest.mark.asyncio
@@ -2822,6 +3053,9 @@ async def test_events_model_change_reports_a_tmux_failure_as_503(
     assert detail.startswith("Request failed on the runner; see the runner log for details:")
     assert "command not found" not in detail
     assert typed == ([] if stage == "wait" else ["/model claude-opus-4-7"])
+    assert not any(
+        task.get_name() == f"keep-model-default-{_BOOT_SESSION_ID}" for task in asyncio.all_tasks()
+    )
 
 
 _PASSWORD_PANE_TAIL = (
