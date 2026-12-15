@@ -9,6 +9,22 @@ export function projectHomePath(projectName: string, projectId?: string): string
 /** The project home's query parameter naming the session in its side panel. */
 export const PROJECT_PANEL_SESSION_PARAM = "session";
 
+/** The Factory project home's query parameter asking it to open the Lead's chat beside the board. */
+export const PROJECT_OPEN_LEAD_PARAM = "lead";
+
+/** *search* asking the board to open the Lead's chat beside it, once the Lead has a session. */
+export function projectOpenLeadSearch(search: URLSearchParams): URLSearchParams {
+  const next = new URLSearchParams(search);
+  next.set(PROJECT_OPEN_LEAD_PARAM, "open");
+  return next;
+}
+
+/** A project home link whose board opens the Lead's chat once the Lead has a session. */
+export function projectLeadHomePath(projectName: string, projectId?: string): string {
+  const [path, query = ""] = projectHomePath(projectName, projectId).split("?");
+  return `${path}?${projectOpenLeadSearch(new URLSearchParams(query))}`;
+}
+
 /** A relative link that opens a session in the project home's side panel. */
 export function projectSessionPanelSearch(sessionId: string): string {
   return `?${new URLSearchParams({ [PROJECT_PANEL_SESSION_PARAM]: sessionId })}`;

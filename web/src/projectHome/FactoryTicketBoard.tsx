@@ -158,7 +158,7 @@ import {
 } from "./useFactoryProject";
 import { useFinishedFold } from "./useFinishedFold";
 import { useFactoryLead } from "./useFactoryLead";
-import { isProjectSessionPanelOpen } from "./ProjectLeadButton";
+import { isProjectSessionPanelOpen, useProjectLeadRequest } from "./ProjectLeadButton";
 
 const SEARCH_DEBOUNCE_MS = 250;
 
@@ -278,6 +278,7 @@ function FactoryProjectHome({
   const ticketId = searchParams.get(PROJECT_PANEL_TICKET_PARAM);
   const requestedSessionId = searchParams.get(PROJECT_PANEL_SESSION_PARAM);
   const identities = useFactoryLead(projectId, requestedSessionId !== null);
+  useProjectLeadRequest(projectId);
   const sessionPanelIdentity =
     identities.data?.data.find(
       (identity) =>

@@ -111,6 +111,9 @@ CAP_MEMORY_IMPORT_SKILL = "memory_import_skill"
 # The host's runners ship the ``orchestrator`` framework skill and the
 # ``sys_trigger_subscription_update`` tool, so the server may list the skill:
 CAP_ORCHESTRATOR_SKILL = "orchestrator_skill"
+# The host's runners keep the framework skills a session-init offers its session,
+# such as ``setup-project``, so the server may list them for that session:
+CAP_SESSION_SKILLS = "session_skills"
 # The host accepts ``host.chrome_profile_setup_settings`` and passes the setting
 # to its runners' Chrome browser tab:
 CAP_CHROME_PROFILE_SETUP = "chrome_profile_setup"
@@ -154,6 +157,7 @@ HOST_CAPABILITIES: list[str] = [
     CAP_LONG_SESSION_MESSAGES,
     CAP_MEMORY_IMPORT_SKILL,
     CAP_ORCHESTRATOR_SKILL,
+    CAP_SESSION_SKILLS,
     CAP_CHROME_PROFILE_SETUP,
     CAP_CHROME_PROFILE_SETUP_FLOW,
     CAP_CHROME_MANUAL_SIGN_IN,
@@ -1534,6 +1538,9 @@ class HostSkillsFrame:
     skills_filter: str | list[str] = "all"
     workflows_enabled: bool = False
     session_triggers_enabled: bool = False
+    # Framework skills the server offers this session, e.g. ["setup-project"]; sent only
+    # to a host with CAP_SESSION_SKILLS.
+    session_skills: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -2767,6 +2774,7 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "skills_filter": frame.skills_filter,
                 "workflows_enabled": frame.workflows_enabled,
                 "session_triggers_enabled": frame.session_triggers_enabled,
+                "session_skills": frame.session_skills,
             }
         )
     if isinstance(frame, HostSkillsResultFrame):
@@ -3532,6 +3540,7 @@ def _decode_known_host_frame(
                 skills_filter=skills_filter,
                 workflows_enabled=msg.get("workflows_enabled") is True,
                 session_triggers_enabled=msg.get("session_triggers_enabled") is True,
+                session_skills=_optional_str_list(msg, "session_skills"),
             )
         case HostFrameKind.SKILLS_RESULT:
             return _decode_skills_result(msg)
