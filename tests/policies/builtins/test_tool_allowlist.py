@@ -48,6 +48,9 @@ def _decision(tool: str, **policy_arguments: Any) -> str:
         ("slack", "mcp__slack__slack_get_api_info"),
         ("sessions", "sys_session_create"),
         ("sessions", "mcp__omnigent__sys_session_message"),
+        ("workflow", "sys_workflow_load"),
+        ("workflow", "sys_journal_read"),
+        ("workflow", "mcp__omnigent__sys_journal_write_status"),
     ],
 )
 def test_a_group_allows_its_tools_and_no_other_group_does(group: str, tool: str) -> None:
@@ -65,6 +68,9 @@ def test_a_group_allows_its_tools_and_no_other_group_does(group: str, tool: str)
         "mcp__omnigent__browser_navigate",
         "mcp__omnigent__memory_search",
         "sys_scheduled_task_create",
+        # A workflow is run, not saved or browsed, by default.
+        "sys_workflow_save",
+        "sys_workflow_list",
         "ReadMcpResourceTool",
         # A server that names a tool like an allowed one is still another tool.
         "mcp__other__Bash",

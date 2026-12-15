@@ -135,6 +135,12 @@ describe("unlistedServicesWarning", () => {
     expect(unlistedServicesWarning([allowlist], registry, [])).toBeNull();
     expect(unlistedServicesWarning([allowlist], registry, [slack])).toBeNull();
     expect(unlistedServicesWarning([], registry, [github])).toBeNull();
+    // So is one re-added under the default's name with tools of the owner's choosing.
+    const customized = {
+      ...allowlist,
+      factoryParams: { groups: ["agent"], tools: ["mcp__github__*"] },
+    };
+    expect(unlistedServicesWarning([customized], registry, [github])).toBeNull();
     // The owner's own allowlist, under its own name, is theirs to get right.
     const own = { ...allowlist, name: "my_tools" };
     expect(unlistedServicesWarning([own], registry, [github])).toBeNull();

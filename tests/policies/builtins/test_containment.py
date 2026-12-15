@@ -56,6 +56,7 @@ _OTHER_SESSION = "9a8b7c6d5e4f40302010a0b0c0d0e0f0"
             {"conversation_id": _OTHER_SESSION},
             "allow_other_sessions",
         ),
+        ("sys_journal_read", {"conversation_id": _OTHER_SESSION}, "allow_other_sessions"),
         ("sys_session_create", {"placement": "host", "host_id": "h1"}, "allow_host_placement"),
     ],
 )
@@ -74,6 +75,10 @@ def test_each_group_is_denied_until_its_parameter_allows_it(
     [
         ("sys_scheduled_task_list", {}),
         ("sys_timer_cancel", {"timer_id": "t1"}),
+        # With no session named, the journal tool reads the session's own.
+        ("sys_journal_read", {}),
+        ("sys_journal_read", {"kind": "plan"}),
+        ("sys_journal_write_status", {"step": "s1", "status": "done"}),
         ("memory_search", {"query": "x"}),
         ("sys_session_create", {"placement": "same_host", "agent_id": "ag_1"}),
         ("sys_session_create", {"placement": "managed", "agent_id": "ag_1"}),

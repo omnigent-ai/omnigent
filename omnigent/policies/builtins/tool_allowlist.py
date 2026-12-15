@@ -18,6 +18,9 @@ unusable until someone lists it. Tools are listed two ways:
   - ``sessions``: starting a session, messaging one, and reading a session's
     information and history (see :mod:`omnigent.policies.builtins.containment`
     for which sessions).
+  - ``workflow``: the session's journal (its plan, step statuses and notes),
+    loading a saved workflow and asking its owner for input. A session that runs
+    a saved workflow needs them to record its steps.
 
 - ``tools`` lists tool names, each matched against the whole name as the harness
   reports it. ``*`` and ``?`` are wildcards, so ``mcp__github__*`` allows every
@@ -105,6 +108,19 @@ _SESSION_TOOLS = frozenset(
     }
 )
 
+# What a session running a saved workflow calls: its journal, the workflow's
+# definition, and a question for its owner. Saving and listing workflows are not here.
+_WORKFLOW_TOOLS = frozenset(
+    {
+        "sys_journal_read",
+        "sys_journal_write_plan",
+        "sys_journal_write_status",
+        "sys_journal_write_note",
+        "sys_workflow_load",
+        "sys_workflow_request_input",
+    }
+)
+
 # Each group's name with the test for whether a tool belongs to it. The tool is
 # given as the harness reports it and without Omnigent's own server prefix.
 TOOL_GROUPS: dict[str, Callable[[tuple[str, ...]], bool]] = {
@@ -113,12 +129,13 @@ TOOL_GROUPS: dict[str, Callable[[tuple[str, ...]], bool]] = {
     "web": lambda names: not _WEB_TOOLS.isdisjoint(names),
     "slack": lambda names: is_slack_tool(names[0]),
     "sessions": lambda names: not _SESSION_TOOLS.isdisjoint(names),
+    "workflow": lambda names: not _WORKFLOW_TOOLS.isdisjoint(names),
 }
 
 # The policy an automation gets by default: enough to answer in Slack, work in a
 # checkout and hand work to sessions it starts, and no other MCP server.
 AUTOMATION_DEFAULT_NAME = "allowed_tools"
-AUTOMATION_DEFAULT_GROUPS = ["agent", "files_and_shell", "web", "slack", "sessions"]
+AUTOMATION_DEFAULT_GROUPS = ["agent", "files_and_shell", "web", "slack", "sessions", "workflow"]
 
 
 def _unknown_groups(groups: object) -> str | None:
@@ -201,7 +218,8 @@ POLICY_REGISTRY: list[dict[str, Any]] = [  # type: ignore[explicit-any]
         "description": (
             "Denies every tool that is not listed, by group or by name. Groups cover "
             "the agent's own planning tools, files and shell, web search and fetch, "
-            "Slack, and starting and messaging sessions. A name may use * as a "
+            "Slack, starting and messaging sessions, and a workflow's journal. A name "
+            "may use * as a "
             "wildcard, such as mcp__github__* for one MCP server's tools. It limits "
             "tool calls, not what a shell the session may run can reach."
         ),

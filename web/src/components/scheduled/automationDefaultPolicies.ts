@@ -64,6 +64,9 @@ export function unlistedServicesWarning(
     (policy) => policy.handler === TOOL_ALLOWLIST_HANDLER && policy.name === allowlist.name,
   );
   if (!kept) return null;
+  // Names the owner listed may cover a service's tools; only the groups are known here.
+  const tools = kept.factoryParams?.tools;
+  if (Array.isArray(tools) && tools.length > 0) return null;
   // The Slack group lists the tools of a server named "slack" and of no other service.
   const groups = kept.factoryParams?.groups;
   const listsSlack = Array.isArray(groups) && groups.includes("slack");

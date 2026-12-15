@@ -80,7 +80,9 @@ async def test_policy_registry_marks_automation_defaults(client: httpx.AsyncClie
 
     assert defaults["allow_only_tools"] == {
         "name": "allowed_tools",
-        "factory_params": {"groups": ["agent", "files_and_shell", "web", "slack", "sessions"]},
+        "factory_params": {
+            "groups": ["agent", "files_and_shell", "web", "slack", "sessions", "workflow"]
+        },
     }
     assert defaults["contain_session"] == {"name": "session_containment"}
     assert set(defaults) == {"allow_only_tools", "slack_policy", "contain_session"}

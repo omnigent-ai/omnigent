@@ -7,7 +7,7 @@ prompt could outlive its run or reach the rest of its owner's account:
   changing a trigger's subscriptions;
 - adding a policy to the session;
 - writing or deleting long-term memory;
-- messaging a session this one did not create, or reading its history;
+- messaging a session this one did not create, or reading its history or journal;
 - starting a session on a host chosen by ID.
 
 Each group can be allowed again by its own parameter. It suits a session whose
@@ -65,7 +65,9 @@ _POLICY_TOOLS = frozenset({"sys_add_policy"})
 _MEMORY_WRITE_TOOLS = frozenset({"memory_write", "memory_delete"})
 _SESSION_CREATE_TOOL = "sys_session_create"
 _SESSION_MESSAGE_TOOL = "sys_session_message"
-_SESSION_HISTORY_TOOL = "sys_session_get_history"
+# Tools that read a session named by ``conversation_id``: any session its owner can
+# read. With none named, the journal tool reads the session's own.
+_SESSION_READ_TOOLS = frozenset({"sys_session_get_history", "sys_journal_read"})
 # Result fields that carry a created session's ID.
 _CREATED_SESSION_ID_KEYS = ("conversation_id", "session_id")
 # Server prefixes a harness may put before a system tool's name.
@@ -82,7 +84,7 @@ class _ContainmentConfig:
     :param allow_policy_changes: Whether policies may be added to the session.
     :param allow_memory_writes: Whether long-term memory may be written or deleted.
     :param allow_other_sessions: Whether sessions this one did not create may be
-        messaged and have their history read.
+        messaged and have their history and journal read.
     :param allow_host_placement: Whether a session may be started on a host chosen by ID.
     :param deny_reason: Reason prefix for DENY decisions.
     """
@@ -138,13 +140,13 @@ def _decide_tool_call(event: PolicyEvent, config: _ContainmentConfig) -> PolicyR
         and args.get("session_id") not in _created_session_ids(event)
     ):
         return deny(f"{config.deny_reason} Messaging is limited to sessions this session created.")
-    if tool == _SESSION_HISTORY_TOOL and not config.allow_other_sessions:
+    if tool in _SESSION_READ_TOOLS and not config.allow_other_sessions:
         own = (event.get("context") or {}).get("conversation_id")
         target = args.get("conversation_id")
-        if target != own and target not in _created_session_ids(event):
+        if target is not None and target != own and target not in _created_session_ids(event):
             return deny(
-                f"{config.deny_reason} Reading history is limited to this session and "
-                "the sessions it created."
+                f"{config.deny_reason} Reading a session's history or journal is limited "
+                "to this session and the sessions it created."
             )
     return None
 
@@ -204,7 +206,7 @@ def contain_session(
     :param allow_memory_writes: Allow writing and deleting long-term memory.
         Default ``False``.
     :param allow_other_sessions: Allow messaging sessions this session did not
-        create and reading their history. Default ``False``.
+        create and reading their history and journal. Default ``False``.
     :param allow_host_placement: Allow starting a session on a host chosen by ID.
         Default ``False``.
     :param deny_reason: Reason text attached to DENY decisions.
@@ -249,8 +251,8 @@ POLICY_REGISTRY: list[dict[str, Any]] = [  # type: ignore[explicit-any]
         "description": (
             "Denies five groups of system tools: changing scheduled tasks, reminders "
             "and timers; adding policies; writing memory; messaging sessions it did not "
-            "create or reading their history; and starting sessions on a host chosen by "
-            "ID. Each can be allowed "
+            "create or reading their history or journal; and starting sessions on a host "
+            "chosen by ID. Each can be allowed "
             "again. It does not isolate an account: sharing and other session tools "
             "keep their own access checks."
         ),
@@ -266,7 +268,7 @@ POLICY_REGISTRY: list[dict[str, Any]] = [  # type: ignore[explicit-any]
                 ),
                 "allow_other_sessions": _allow_param(
                     "Allow messaging sessions this session did not create and reading "
-                    "their history."
+                    "their history and journal."
                 ),
                 "allow_host_placement": _allow_param(
                     "Allow starting a session on a host chosen by ID."

@@ -569,6 +569,7 @@ Denies every tool that is not listed, so an MCP server or a tool added later sta
 | `web` | Web search and fetch |
 | `slack` | The Slack MCP tools `slack_policy` knows (the API-call tools, their batch forms and the two reference tools), bare or on a server named `slack`. No other name that starts with `slack_` |
 | `sessions` | `sys_session_create`, `sys_session_message`, `sys_session_get_info`, `sys_session_get_history` and `sys_session_list` |
+| `workflow` | The session's journal (`sys_journal_read` and the three `sys_journal_write_*` tools), `sys_workflow_load` and `sys_workflow_request_input`: what a session running a saved workflow calls to record its steps. Not saving or listing workflows |
 
 A name in `tools` is matched against the whole tool name as the harness reports it, with `*` and `?` as wildcards: `mcp__github__*` allows every tool of an MCP server named `github`, and `*__gmail_search` allows that tool on any server. Omnigent's own tools match with or without their `mcp__omnigent__` prefix. An unknown group is refused when the policy is saved.
 
@@ -607,14 +608,14 @@ A channel listed by name becomes readable once a `conversations.info`, `conversa
 
 #### `contain_session`
 
-Denies five groups of system tools, for a session whose prompt includes text its owner did not write. It denies changing scheduled tasks, reminders and timers (`sys_timer_set`) and a trigger's subscriptions (`sys_trigger_subscription_update`), adding policies, writing or deleting memory, messaging a session it did not create (`sys_session_message`) or reading its history (`sys_session_get_history`), and starting a session on a host chosen by ID (`sys_session_create` with `placement: "host"`). It keeps messaging and reading the sessions it created with `sys_session_create`: the 200 it created most recently, so a session that starts a worker per item can no longer reach its oldest ones. It can always read its own history. Other reads, sub-agents, and sessions started beside it or in a sandbox are left alone, and other session tools such as sharing keep their own access checks: it is not an account-isolation boundary.
+Denies five groups of system tools, for a session whose prompt includes text its owner did not write. It denies changing scheduled tasks, reminders and timers (`sys_timer_set`) and a trigger's subscriptions (`sys_trigger_subscription_update`), adding policies, writing or deleting memory, messaging a session it did not create (`sys_session_message`) or reading its history or journal (`sys_session_get_history`, and `sys_journal_read` when it names a session), and starting a session on a host chosen by ID (`sys_session_create` with `placement: "host"`). It keeps messaging and reading the sessions it created with `sys_session_create`: the 200 it created most recently, so a session that starts a worker per item can no longer reach its oldest ones. It can always read its own history. Other reads, sub-agents, and sessions started beside it or in a sandbox are left alone, and other session tools such as sharing keep their own access checks: it is not an account-isolation boundary.
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `allow_scheduled_task_changes` | boolean | `false` | Allow creating, updating and deleting scheduled tasks, reminders and timers |
 | `allow_policy_changes` | boolean | `false` | Allow adding policies to the session |
 | `allow_memory_writes` | boolean | `false` | Allow writing and deleting long-term memory |
-| `allow_other_sessions` | boolean | `false` | Allow messaging sessions this session did not create and reading their history |
+| `allow_other_sessions` | boolean | `false` | Allow messaging sessions this session did not create and reading their history and journal |
 | `allow_host_placement` | boolean | `false` | Allow starting a session on a host chosen by ID |
 
 ### Working directory
