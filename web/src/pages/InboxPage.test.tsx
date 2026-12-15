@@ -16,9 +16,7 @@ import { SidebarDataProvider } from "@/hooks/useSidebarData";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { QueryClient, QueryClientProvider, QueryObserver } from "@tanstack/react-query";
-import { toast } from "sonner";
 import { InboxPage } from "./InboxPage";
-import { Toaster } from "@/components/ui/sonner";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { APP_QUERY_DEFAULTS } from "@/lib/queryRetry";
@@ -1050,10 +1048,6 @@ describe("InboxPage recency groups", () => {
 });
 
 describe("InboxPage bulk actions", () => {
-  afterEach(() => {
-    toast.dismiss();
-  });
-
   // Two prompts, a Done and an Error session, a comment and an automation failure.
   function renderBulkInbox(
     conversationOverrides: Record<string, unknown> = {},
@@ -1111,12 +1105,7 @@ describe("InboxPage bulk actions", () => {
         ],
       }),
     );
-    render(<Toaster />);
     renderPage();
-  }
-
-  function unreadKinds() {
-    return screen.queryAllByTestId("inbox-unread").map((item) => item.dataset.kind);
   }
 
   function openBulkMenu() {
@@ -1125,39 +1114,12 @@ describe("InboxPage bulk actions", () => {
     });
   }
 
-  it("marks only Done sessions read, keeping what needs attention, and Undo restores them", async () => {
-    renderBulkInbox();
-    expect(await screen.findAllByTestId("inbox-item")).toHaveLength(2);
-    expect(unreadKinds()).toEqual(expect.arrayContaining(["done", "error"]));
-
-    openBulkMenu();
-    const markDone = await screen.findByRole("menuitem", { name: /Mark done as read/ });
-    expect(markDone).toHaveTextContent("1 completed session");
-    fireEvent.click(markDone);
-
-    expect(unreadKinds()).toEqual(["error"]);
-    expect(screen.getAllByTestId("inbox-item")).toHaveLength(2);
-    expect(screen.getByTestId("inbox-comment")).toBeInTheDocument();
-    expect(screen.getByTestId("inbox-automation-item")).toBeInTheDocument();
-
-    // No Done session is left, so the menu no longer offers mark-read.
-    openBulkMenu();
-    const decline = await screen.findByRole("menuitem", { name: /Decline awaiting responses/ });
-    expect(screen.queryByRole("menuitem", { name: /Mark done as read/ })).toBeNull();
-    fireEvent.keyDown(decline, { key: "Escape" });
-
-    fireEvent.click(await screen.findByRole("button", { name: "Undo" }));
-    expect(unreadKinds()).toEqual(expect.arrayContaining(["done", "error"]));
-  });
-
   it("offers decline only on tabs that show awaiting responses", async () => {
     renderBulkInbox();
     await screen.findAllByTestId("inbox-item");
-    selectTab("Unread");
+    selectTab("Omni Advisor");
 
-    openBulkMenu();
-    expect(await screen.findByRole("menuitem", { name: /Mark done as read/ })).toBeInTheDocument();
-    expect(screen.queryByRole("menuitem", { name: /Decline/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Inbox bulk actions" })).toBeNull();
   });
 
   it("declines the awaiting responses after confirming, reporting the ones that failed", async () => {
@@ -1217,9 +1179,7 @@ describe("InboxPage bulk actions", () => {
     renderBulkInbox({}, { permission_level: 1 });
     await screen.findAllByTestId("inbox-item");
 
-    openBulkMenu();
-    expect(await screen.findByRole("menuitem", { name: /Mark done as read/ })).toBeInTheDocument();
-    expect(screen.queryByRole("menuitem", { name: /Decline/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Inbox bulk actions" })).toBeNull();
   });
 
   it("says bulk actions cover loaded items only while more are unloaded", async () => {
