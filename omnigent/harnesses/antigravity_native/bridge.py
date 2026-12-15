@@ -2218,20 +2218,30 @@ def _agy_input_region(pane: str) -> str:
     return "\n".join(lines[-8:])
 
 
+def _agy_input_box_marker_row(line: str) -> bool:
+    """Return whether *line* is agy's prompt row, a paste placeholder, or a draft's scroll row.
+
+    A numbered ``> 1. Yes`` row is a menu's cursor, not the prompt.
+    """
+    stripped = line.strip()
+    return bool(
+        _AGY_UNFRAMED_PROMPT_RE.match(stripped)
+        or _AGY_PASTE_PLACEHOLDER_RE.search(line)
+        or _AGY_SCROLL_INDICATOR_RE.match(stripped)
+    )
+
+
 def _agy_prompt_box_bounds(lines: list[str]) -> tuple[int, int] | None:
     """Return the indexes of the rules around the bottom-most box holding agy's ``>`` prompt.
 
+    A tall draft can scroll the prompt row away, leaving its ``↑ 3 more lines`` row.
     ``None`` means no composer is structurally visible (agy still booting, or a
     layout this detector does not know).
     """
     separator_indexes = [index for index, line in enumerate(lines) if _agy_separator_line(line)]
     for index in range(len(separator_indexes) - 2, -1, -1):
         top, bottom = separator_indexes[index], separator_indexes[index + 1]
-        # A numbered ``> 1. Yes`` row is a framed menu's cursor, not the prompt.
-        if any(
-            _AGY_UNFRAMED_PROMPT_RE.match(line.strip()) or _AGY_PASTE_PLACEHOLDER_RE.search(line)
-            for line in lines[top + 1 : bottom]
-        ):
+        if any(_agy_input_box_marker_row(line) for line in lines[top + 1 : bottom]):
             return top, bottom
     return None
 
@@ -2859,6 +2869,14 @@ def _agy_input_box_rows(pane: str) -> str | None:
     return "\n".join(rows)
 
 
+def _no_input_box_before_paste(pane: str) -> str:
+    """Return why nothing was typed into a screen that shows no input box of agy's."""
+    return (
+        "agy's input box is not showing, so the message was not typed; "
+        f"pane_tail:\n{_format_pane_debug_tail(pane)}"
+    )
+
+
 def _pane_with_empty_input_box(
     bridge_dir: Path, socket_path: str, tmux_target: str, pane: str
 ) -> str:
@@ -2868,22 +2886,27 @@ def _pane_with_empty_input_box(
     A draft is never cleared: agy would submit it with the message, and the clearing
     keys are bound to other actions, Ctrl+K to approving a waiting sub-agent's step.
     agy may still be redrawing a box it just emptied, so the box is read again for up
-    to :data:`_DRAFT_RECHECK_TIMEOUT_S` before a draft still in it is refused.
+    to :data:`_DRAFT_RECHECK_TIMEOUT_S` before a draft still in it is refused. A screen
+    without agy's prompt row is refused too, since its box could hold a draft.
 
     :param bridge_dir: Native Antigravity bridge directory.
     :param socket_path: tmux server socket path.
     :param tmux_target: tmux pane target.
     :param pane: The pane just read, which shows agy's composer.
     :returns: The pane with an empty input box.
-    :raises AgyMessageNotSentError: When a draft is still in agy's input box at the deadline.
+    :raises AgyMessageNotSentError: When a draft is still in agy's input box at the
+        deadline, or agy's input box is not recognisable on screen.
     :raises RuntimeError: When the pane cannot be read or shows agy's trust menu.
     """
     deadline = time.monotonic() + _DRAFT_RECHECK_TIMEOUT_S
     while True:
-        box = _agy_input_box_rows(pane)
-        if box is None or not _agy_draft_candidate_lines(box):
+        # Without agy's prompt row, an empty box and a half-written draft look the same.
+        box = _agy_input_box_rows(pane) if _agy_composer_ready(pane) else None
+        if box is not None and not _agy_draft_candidate_lines(box):
             return pane
         if time.monotonic() >= deadline:
+            if box is None:
+                raise AgyMessageNotSentError(_no_input_box_before_paste(pane))
             raise AgyMessageNotSentError(
                 "agy's input box still holds an earlier draft; clear it in the Terminal and resend"
             )
