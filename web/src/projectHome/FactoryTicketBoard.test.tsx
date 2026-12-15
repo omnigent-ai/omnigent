@@ -5918,7 +5918,7 @@ describe("Set up my project", () => {
               {
                 error: {
                   code: "factory_role_agent_required",
-                  message: "Connect a host to start the Lead",
+                  message: "Choose an agent for the Lead",
                 },
               },
             ]
@@ -5928,7 +5928,15 @@ describe("Set up my project", () => {
 
     fireEvent.click(await screen.findByRole("button", { name: "Set up my project" }));
     expect(await screen.findByRole("tabpanel", { name: "Team" })).toBeVisible();
-    expect(error).toHaveBeenCalledWith("Connect a host to start the Lead", expect.anything());
+    // A host wouldn't fix this, so the toast keeps the server's reason and offers no action.
+    expect(error).toHaveBeenCalledWith("Choose an agent for the Lead", {
+      id: `project-lead-request-${PROJECT_ID}`,
+      action: undefined,
+    });
+    expect(error).not.toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ action: expect.anything() }),
+    );
     await waitFor(() =>
       expect(screen.getByRole("button", { name: /Set up my project/ })).toBeEnabled(),
     );
@@ -6213,7 +6221,10 @@ describe("Set up my project", () => {
     await act(async () => failStart!());
 
     await waitFor(() =>
-      expect(error).toHaveBeenCalledWith("Connect a host to start the Lead", expect.anything()),
+      expect(error).toHaveBeenCalledWith(
+        "The Lead needs a host to run on.",
+        expect.objectContaining({ action: expect.objectContaining({ label: "Connect a host" }) }),
+      ),
     );
     // The view the viewer chose stays; Team doesn't open over it.
     expect(screen.getByTestId("location")).toHaveTextContent("tab=summary");
@@ -6263,6 +6274,13 @@ describe("Set up my project", () => {
     );
   });
 });
+
+const ONLINE_HOST = {
+  host_id: "host-laptop",
+  name: "Laptop",
+  owner: "owner@example.com",
+  status: "online",
+};
 
 describe("Factory team session panel", () => {
   it("opens the Lead's chat when the page asks for it", async () => {
@@ -6411,6 +6429,68 @@ describe("Factory team session panel", () => {
 
     expect(await screen.findByRole("tabpanel", { name: "Team" })).toBeVisible();
     expect(error).toHaveBeenCalledWith("Connect a host to start the Lead", expect.anything());
+  });
+
+  it.each([
+    ["Project settings, when a host is online to pick", true, [ONLINE_HOST], "Project settings"],
+    ["how to connect one, when none is online", true, [], "Connect a host"],
+    // Only the owner sets the project's host, so a Manager keeps the server's reason.
+    ["nothing for a Manager, who can't set the host", false, [ONLINE_HOST], null],
+  ])("offers Connect a host when no host can run the Lead, opening %s", async (...cases) => {
+    const [, owned, hosts, dialog] = cases;
+    const error = vi.spyOn(toast, "error");
+    serve({
+      owned,
+      level: LEVEL_MANAGE,
+      betaAvailable: true,
+      override: (method, path) => {
+        if (path === "/v1/hosts") return [200, { hosts }];
+        if (
+          method === "POST" &&
+          path === `/v1/projects/${PROJECT_ID}/identities/orchestrator/session`
+        )
+          return [
+            400,
+            {
+              error: {
+                code: "factory_role_agent_required",
+                message: "Connect a host to start the Lead",
+              },
+            },
+          ];
+        return serveLeadSession(null)(method, path);
+      },
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const start = renderHook(() => useStartFactoryLead(), {
+      wrapper: ({ children }) => (
+        <QueryClientProvider client={client}>{children}</QueryClientProvider>
+      ),
+    });
+    act(() => start.result.current.mutate(PROJECT_ID));
+    // Project settings reads the sidebar's agents.
+    renderHome(true, "/projects/Payments?lead=open", { client, sidebar: true });
+
+    expect(await screen.findByRole("tabpanel", { name: "Team" })).toBeVisible();
+    if (dialog === null) {
+      expect(error).toHaveBeenCalledWith("Connect a host to start the Lead", {
+        id: `project-lead-request-${PROJECT_ID}`,
+        action: undefined,
+      });
+      return;
+    }
+    expect(error).toHaveBeenCalledWith("The Lead needs a host to run on.", {
+      id: `project-lead-request-${PROJECT_ID}`,
+      action: { label: "Connect a host", onClick: expect.any(Function) },
+    });
+    const action = error.mock.lastCall?.[1]?.action as unknown as { onClick: () => void };
+    act(() => action.onClick());
+    const opened = await screen.findByRole("dialog", { name: dialog });
+    expect(
+      dialog === "Project settings"
+        ? within(opened).getByTestId("project-settings-host")
+        : within(opened).getByText(/Run this on the machine you want the Lead to use/),
+    ).toBeVisible();
   });
 
   it("keeps a panel the viewer opens while the Lead's session starts", async () => {

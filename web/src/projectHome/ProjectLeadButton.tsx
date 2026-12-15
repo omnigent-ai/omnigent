@@ -3,6 +3,7 @@ import { toast } from "sonner";
 import { useNavigate, useReplaceSearchParams, useSearchParams } from "@/lib/routing";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { roleStartNeedsHost } from "@/lib/factoryApi";
 import { FactoryAvatar } from "./FactoryAvatar";
 import {
   projectBoardSessionPanelSearch,
@@ -101,12 +102,41 @@ export function useProjectLeadToggle(
 }
 
 /**
+ * Options for the one toast a Lead request and the start behind it show, so the latest replaces
+ * the rest. A toast replacing a live one keeps the fields it doesn't set, so each sets an action.
+ */
+function leadRequestToast(projectId: string, action?: { label: string; onClick: () => void }) {
+  return { id: `project-lead-request-${projectId}`, action };
+}
+
+/**
+ * Says why the Lead couldn't start. When no host is online for it, a viewer who can set the
+ * project's host gets *onConnectHost* as the toast's Connect a host action.
+ */
+export function toastLeadStartError(
+  projectId: string,
+  error: unknown,
+  { name = "Lead", onConnectHost }: { name?: string; onConnectHost?: () => void } = {},
+): void {
+  if (onConnectHost && roleStartNeedsHost(error)) {
+    toast.error(
+      `The ${name} needs a host to run on.`,
+      leadRequestToast(projectId, { label: "Connect a host", onClick: onConnectHost }),
+    );
+  } else {
+    const reason = error instanceof Error ? error.message : `The ${name} couldn’t start.`;
+    toast.error(reason, leadRequestToast(projectId));
+  }
+}
+
+/**
  * Answers a board link that asks for the Lead's chat: it opens beside the board once a fresh
  * roster read names the Lead's session. While the Lead's session starts it waits, unless the
  * viewer opens another panel meanwhile. A Lead with none opens the Team tool, which lists it
- * with the way to start it, and a toast says why it isn't running.
+ * with the way to start it, and a toast says why it isn't running; *onConnectHost* is its
+ * action when no host is online for the Lead.
  */
-export function useProjectLeadRequest(projectId: string) {
+export function useProjectLeadRequest(projectId: string, onConnectHost?: () => void) {
   const [search] = useSearchParams();
   const replaceSearch = useReplaceSearchParams();
   const requested = search.has(PROJECT_OPEN_LEAD_PARAM);
@@ -136,14 +166,14 @@ export function useProjectLeadRequest(projectId: string) {
       return;
     }
     if (start.starting || roster.isFetching || readAt < request.current.at) return;
-    const toastOptions = { id: `project-lead-request-${projectId}` };
+    const toastOptions = leadRequestToast(projectId);
     if (roster.isError) {
       toast.error(`Couldn’t open ${name} chat. Try again.`, toastOptions);
       replaceSearch(next);
     } else if (sessionId !== null) {
       replaceSearch(new URLSearchParams(projectBoardSessionPanelSearch(next, sessionId)));
     } else {
-      if (start.error) toast.error(start.error.message, toastOptions);
+      if (start.error) toastLeadStartError(projectId, start.error, { name, onConnectHost });
       else toast.info(`${name} has no session`, toastOptions);
       replaceSearch(projectToolSearch(next, "team"));
     }
@@ -160,6 +190,7 @@ export function useProjectLeadRequest(projectId: string) {
     sessionId,
     name,
     projectId,
+    onConnectHost,
   ]);
 }
 

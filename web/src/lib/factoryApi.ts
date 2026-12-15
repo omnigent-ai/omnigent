@@ -1703,6 +1703,16 @@ export function startIdentitySession(
   return request(identityPath(projectId, identityId, "/session"), { method: "POST" });
 }
 
+/** Whether a role's start was refused because no host is online for it to run on. */
+export function roleStartNeedsHost(error: unknown): boolean {
+  // The server shares this code with a missing agent, which it words as "Choose an agent".
+  return (
+    error instanceof ApiError &&
+    error.code === "factory_role_agent_required" &&
+    error.message.startsWith("Connect a host")
+  );
+}
+
 export function stopIdentitySession(
   projectId: string,
   identityId: string,

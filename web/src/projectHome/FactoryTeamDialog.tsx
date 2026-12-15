@@ -29,6 +29,7 @@ import {
   listIdentities,
   restoreIdentity,
   retireIdentity,
+  roleStartNeedsHost,
   startIdentitySession,
   stopIdentitySession,
   updateIdentity,
@@ -43,9 +44,8 @@ import {
 import { LEVEL_MANAGE } from "@/lib/permissionsApi";
 import { Link, useNavigate } from "@/lib/routing";
 import { ApiError } from "@/lib/sessionsApi";
-import { getCliServerUrl } from "@/lib/host";
-import { ConnectHostInstructions } from "@/shell/NewChatDialog";
 import { cn } from "@/lib/utils";
+import { ConnectHostDialog } from "./ConnectHostDialog";
 import { FactoryAvatar } from "./FactoryAvatar";
 import { personName } from "./factoryTicketLabels";
 import { FactoryRoleKpiValues, ROLE_KPI_DAYS } from "./FactoryProjectKpiValues";
@@ -1207,10 +1207,7 @@ function IdentitySessionAction({
       void refresh();
     },
   });
-  const needsHost =
-    start.error instanceof ApiError &&
-    start.error.code === "factory_role_agent_required" &&
-    start.error.message.startsWith("Connect a host");
+  const needsHost = roleStartNeedsHost(start.error);
   if (identity.retired) {
     return (
       <p className="text-sm text-muted-foreground">
@@ -1276,14 +1273,7 @@ function IdentitySessionAction({
       )}
       <InlineError error={needsHost ? null : start.error} />
       <InlineError error={stop.error} />
-      <Dialog open={connectOpen} onOpenChange={setConnectOpen}>
-        <DialogContent className="sm:max-w-lg">
-          <DialogHeader>
-            <DialogTitle>Connect a host</DialogTitle>
-          </DialogHeader>
-          <ConnectHostInstructions serverUrl={getCliServerUrl()} />
-        </DialogContent>
-      </Dialog>
+      <ConnectHostDialog open={connectOpen} onOpenChange={setConnectOpen} />
     </div>
   );
 }

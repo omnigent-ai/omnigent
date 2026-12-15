@@ -98,6 +98,8 @@ import {
 import { FactoryShareDialog } from "./FactoryShareDialog";
 import { FactoryProjectSpend } from "./FactoryProjectSpend";
 import { ProjectSettingsDialog } from "@/shell/ProjectSettingsDialog";
+import { fetchHostsNow, withoutSandboxHosts } from "@/hooks/useHosts";
+import { ConnectHostDialog } from "./ConnectHostDialog";
 import { FactoryStagesDialog } from "./FactoryStagesDialog";
 import { FactoryMandateDialog } from "./FactoryMandateDialog";
 import { FactoryHomeSpaceDialog } from "./FactoryHomeSpaceDialog";
@@ -284,7 +286,20 @@ function FactoryProjectHome({
   const ticketId = searchParams.get(PROJECT_PANEL_TICKET_PARAM);
   const requestedSessionId = searchParams.get(PROJECT_PANEL_SESSION_PARAM);
   const identities = useFactoryLead(projectId, requestedSessionId !== null);
-  useProjectLeadRequest(projectId);
+  const queryClient = useQueryClient();
+  const [rulesDialog, setRulesDialog] = useState<
+    "stages" | "settings" | "mandate" | "share" | "connect-host" | null
+  >(null);
+  // The owner sets the Lead's host in Project settings, which lists online hosts only, so with
+  // none online the action shows how to connect one instead.
+  const connectHost = useCallback(() => {
+    void fetchHostsNow(queryClient)
+      .then((hosts) => withoutSandboxHosts(hosts).some((host) => host.status === "online"))
+      .catch(() => true)
+      .then((online) => setRulesDialog(online ? "settings" : "connect-host"));
+  }, [queryClient]);
+  const onConnectHost = owner && settings.data?.beta_available === true ? connectHost : undefined;
+  useProjectLeadRequest(projectId, onConnectHost);
   const sessionPanelIdentity =
     identities.data?.data.find(
       (identity) =>
@@ -384,7 +399,6 @@ function FactoryProjectHome({
       label: "Resize session panel",
     },
   );
-  const queryClient = useQueryClient();
   const spacesEnabled = useSpacesEnabled();
   const homeSpaceId =
     owner && spacesEnabled && settings.data?.beta_available === true
@@ -438,13 +452,10 @@ function FactoryProjectHome({
       toast.error(`Couldn’t remove Home space: ${writeErrorMessage(error)}`);
     },
   });
-  const [rulesDialog, setRulesDialog] = useState<
-    "stages" | "settings" | "mandate" | "share" | null
-  >(null);
   if (
     rulesDialog !== null &&
     (settings.data?.beta_available === false ||
-      (rulesDialog === "settings" && !owner) ||
+      ((rulesDialog === "settings" || rulesDialog === "connect-host") && !owner) ||
       (rulesDialog === "mandate" &&
         settings.data !== undefined &&
         !teamAccess(owner, settings.data.permission_level).canManage) ||
@@ -827,7 +838,11 @@ function FactoryProjectHome({
               // With the Lead's chat open, the prompt moves into it, so one shows at a time.
               setupPrompt={
                 setupVisible && !sessionPanelIdentity?.is_lead ? (
-                  <FactorySetupProject projectId={projectId} placement="board" />
+                  <FactorySetupProject
+                    projectId={projectId}
+                    placement="board"
+                    onConnectHost={onConnectHost}
+                  />
                 ) : null
               }
               viewerId={viewerId}
@@ -960,7 +975,11 @@ function FactoryProjectHome({
             panelTitle={sessionPanelIdentity.name}
             notice={
               setupVisible && sessionPanelIdentity.is_lead && leadTranscriptEmpty ? (
-                <FactorySetupProject projectId={projectId} placement="chat" />
+                <FactorySetupProject
+                  projectId={projectId}
+                  placement="chat"
+                  onConnectHost={onConnectHost}
+                />
               ) : undefined
             }
             onClose={closeSessionPanel}
@@ -1095,6 +1114,15 @@ function FactoryProjectHome({
           open
           projectId={projectId}
           projectName={projectName}
+          onOpenChange={(open) => {
+            if (!open) setRulesDialog(null);
+          }}
+        />
+      )}
+      {rulesDialog === "connect-host" && owner && (
+        <ConnectHostDialog
+          open
+          label="Run this on the machine you want the Lead to use, then try again:"
           onOpenChange={(open) => {
             if (!open) setRulesDialog(null);
           }}
