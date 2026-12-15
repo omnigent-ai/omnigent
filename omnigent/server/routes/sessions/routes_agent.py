@@ -741,7 +741,7 @@ def register_agent_routes(
             return response
 
         if method == "tools/call":
-            from omnigent.server.mcp_identity import mcp_policy_actor, mcp_turn_opener_actor
+            from omnigent.server.mcp_identity import mcp_policy_actor
             from omnigent.tools.builtins.journal import JOURNAL_TOOLS
             from omnigent.tools.builtins.spaces import SPACE_TOOL_NAMES
 
@@ -763,15 +763,6 @@ def register_agent_routes(
 
             conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
             actor = mcp_policy_actor(request, conv, user_id) if conv else _build_actor(user_id)
-            if conv is not None:
-                actor = await mcp_turn_opener_actor(
-                    request,
-                    conv,
-                    actor,
-                    conversation_store,
-                    permission_store,
-                    authorized_caller=user_id,
-                )
             return await _handle_mcp_tools_call(
                 rpc_id,
                 session_id,

@@ -16130,7 +16130,8 @@ async def _handle_mcp_tools_call(
     *,
     actor: dict[str, str] | None = None,
     request: Request | None = None,
-    execute_tool: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
+    execute_tool: Callable[[dict[str, Any], dict[str, str] | None], Awaitable[dict[str, Any]]]
+    | None = None,
     credential_user: str | None = None,
 ) -> Response:
     """
@@ -16253,8 +16254,11 @@ async def _handle_mcp_tools_call(
         pending = _pending_policy_ask_writes.get(elicitation_id_from_state)
         if pending is None:
             return _mcp_error_response(rpc_id, -32000, "Elicitation not found or already resolved")
-        identity = (session_id, namespaced_name, (actor or {}).get("run_as"), credential_user)
-        if not pending.from_mcp or pending.mcp_call_identity != identity:
+        call_identity = pending.mcp_call_identity
+        if not pending.from_mcp or call_identity is None:
+            return _mcp_error_response(rpc_id, -32000, "Approval does not match this call")
+        identity = (session_id, namespaced_name, call_identity[2], credential_user)
+        if call_identity != identity:
             return _mcp_error_response(rpc_id, -32000, "Approval does not match this call")
         if pending.reviewed_arguments is None or arguments != pending.reviewed_arguments:
             return _mcp_error_response(
@@ -16263,6 +16267,13 @@ async def _handle_mcp_tools_call(
         approval = input_responses.get(elicitation_id_from_state) or {}
         if approval.get("action") != "accept":
             return _mcp_error_response(rpc_id, -32000, "Tool call denied by user")
+
+        # Resume the reviewed actor while preserving the retry's current caps.
+        actor = dict(actor or {})
+        actor.pop("run_as", None)
+        if call_identity[2] is not None:
+            actor["run_as"] = call_identity[2]
+        actor = actor or None
 
         # Re-evaluate policy on every retry; approval cannot override a denial.
         retry_ctx = EvaluationContext(
@@ -16412,7 +16423,7 @@ async def _handle_mcp_tools_call(
             None,
         )
     if execute_tool is not None:
-        exec_data = await execute_tool(arguments)
+        exec_data = await execute_tool(arguments, actor)
     elif registry_config is not None:
         from omnigent.server.registry_gateway import execute_registry_tool
 

@@ -187,9 +187,15 @@ async def test_a_stored_factory_selection_is_never_honored(make: Any, db_uri: st
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("needs_approval", [False, True])
 async def test_the_gateway_serves_factory_tools_and_asks_the_gate_on_every_call(
-    make: Any, db_uri: str
+    make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, needs_approval: bool
 ) -> None:
+    from omnigent.policies.types import PolicyResult
+    from omnigent.server.routes._sessions import orchestration
+    from omnigent.server.routes._sessions.common import _pending_policy_ask_writes
+    from omnigent.spec.types import Phase, PolicyAction
+
     app, client, session_id = await make("factory", opted_in=True)
     assert (await _rpc(client, session_id, "tools/list")).status_code == 404
     app.state.factory.register_tool_provider(tools := _Tools())
@@ -197,9 +203,41 @@ async def test_the_gateway_serves_factory_tools_and_asks_the_gate_on_every_call(
     SqlAlchemyConversationStore(db_uri).set_labels(session_id, {_TURN_ACTOR_LABEL: ALICE})
     listed = await _rpc(client, session_id, "tools/list")
     assert [tool["name"] for tool in listed.json()["result"]["tools"]] == ["sys_ticket_list"]
+    if needs_approval:
+        evaluate = orchestration._evaluate_policy_with_fresh_engine
+
+        async def ask(session_id, spec, store, conv, context):
+            engine, result = await evaluate(session_id, spec, store, conv, context)
+            if context.phase == Phase.TOOL_CALL:
+                result = PolicyResult(action=PolicyAction.ASK, reason="Review the call")
+            return engine, result
+
+        monkeypatch.setattr(orchestration, "_evaluate_policy_with_fresh_engine", ask)
     called = await _rpc(
         client, session_id, "tools/call", {"name": "sys_ticket_list", "arguments": {"open": True}}
     )
+    if needs_approval:
+        result = called.json()["result"]
+        assert result["resultType"] == "input_required", result
+        assert not tools.calls
+        elicitation_id = next(iter(result["inputRequests"]))
+        SqlAlchemyConversationStore(db_uri).set_labels(
+            session_id, {_TURN_ACTOR_LABEL: "role@example.test"}
+        )
+        try:
+            called = await _rpc(
+                client,
+                session_id,
+                "tools/call",
+                {
+                    "name": "sys_ticket_list",
+                    "arguments": {"open": True},
+                    "requestState": result["requestState"],
+                    "inputResponses": {elicitation_id: {"action": "accept"}},
+                },
+            )
+        finally:
+            _pending_policy_ask_writes.pop(elicitation_id, None)
     assert called.json()["result"]["content"] == [{"type": "text", "text": "2 tickets"}]
     assert tools.calls == [(session_id, "sys_ticket_list", {"open": True}, {"run_as": ALICE})]
     other_runner = {RUNNER_TUNNEL_TOKEN_HEADER: "another-runner"}

@@ -9599,17 +9599,12 @@ async def test_relay_tool_call_ask_decline_does_not_record_checkpoint(
     assert (await _evaluate_tool(client, sid)).get("verdict") == "pending"
 
 
-@pytest.mark.parametrize(
-    "turn_proof",
-    ["verified", "old-runner", "missing-echo", "wrong-turn", "wrong-item", "missing-item-header"],
-)
 async def test_mcp_relay_tool_call_ask_approval_persists_checkpoint(
     auth_client: httpx.AsyncClient,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
-    turn_proof: str,
 ) -> None:
-    """A shared-session approval retains its turn opener and executes only once."""
+    """A shared-session approval retains its stored actor and executes only once."""
     from omnigent.policies.builtins.cost import _ASK_APPROVED_KEY
     from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
     from omnigent.server.routes import sessions as sessions_mod
@@ -9618,10 +9613,9 @@ async def test_mcp_relay_tool_call_ask_approval_persists_checkpoint(
         _TURN_ACTOR_LABEL,
         _pending_policy_ask_writes,
     )
-    from omnigent.server.routes._sessions.helpers import _publish_status
     from omnigent.spec.types import Phase
     from tests.server.integration.test_session_agent_owner import _share_editor
-    from tests.server.test_factory_turn_actor import _deliver_runner_events, _forward_user_input
+    from tests.server.test_factory_turn_actor import _forward_user_input
 
     monkeypatch.delenv("OMNIGENT_LOCAL_SINGLE_USER", raising=False)
     alice, bob = "alice@example.test", "bob@example.test"
@@ -9635,7 +9629,6 @@ async def test_mcp_relay_tool_call_ask_approval_persists_checkpoint(
     store = SqlAlchemyConversationStore(db_uri)
     binding = "test-approval-turn-runner"
     store.set_runner_id(sid, token_bound_runner_id(binding))
-    turn_id = f"resp_{uuid.uuid4().hex}"
     executions: list[dict[str, Any]] = []
     evaluations = []
     evaluate = orchestration._evaluate_policy_with_fresh_engine
@@ -9660,28 +9653,8 @@ async def test_mcp_relay_tool_call_ask_approval_persists_checkpoint(
             json={"type": "external_session_usage", "data": {"cumulative_cost_usd": 0.1}},
         )
         assert response.status_code == 202, response.text
-        opening_id = await _forward_user_input(store, sid, created_by=alice)
-        await _deliver_runner_events(
-            store,
-            sid,
-            [
-                {
-                    "type": "response.in_progress",
-                    "response": {"id": turn_id, "model": "test"},
-                    **({} if turn_proof == "missing-echo" else {"persisted_item_id": opening_id}),
-                }
-            ],
-        )
+        await _forward_user_input(store, sid, created_by=alice)
         headers = {RUNNER_TUNNEL_TOKEN_HEADER: binding}
-        if turn_proof != "old-runner":
-            headers["X-Omnigent-Turn-Id"] = (
-                "different-response" if turn_proof == "wrong-turn" else turn_id
-            )
-            headers["X-Omnigent-Turn-Item-Id"] = (
-                uuid.uuid4().hex if turn_proof == "wrong-item" else opening_id
-            )
-            if turn_proof == "missing-item-header":
-                headers.pop("X-Omnigent-Turn-Item-Id")
 
         async def call(params, session_id=sid, *, caller=alice):
             response = await auth_client.post(
@@ -9735,14 +9708,6 @@ async def test_mcp_relay_tool_call_ask_approval_persists_checkpoint(
             assert not executions
 
             approved = await call(retry)
-            if turn_proof != "verified":
-                assert approved["error"]["message"] == "Approval does not match this call"
-                assert not executions
-                assert (store.get_conversation(sid).session_state or {}).get(
-                    _ASK_APPROVED_KEY
-                ) is None
-                return
-
             assert "result" in approved, approved
             assert approved["result"]["content"][0]["text"] == "executed"
             assert executions == [
@@ -9761,7 +9726,6 @@ async def test_mcp_relay_tool_call_ask_approval_persists_checkpoint(
         finally:
             if elicitation_id is not None:
                 _pending_policy_ask_writes.pop(elicitation_id, None)
-            _publish_status(sid, "idle", persist_live_status=False)
 
 
 async def test_post_external_model_change_publishes_session_model(
