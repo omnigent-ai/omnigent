@@ -8,13 +8,20 @@ reconnects, WebSocket upgrades, runner and host tunnels after a restart) waits
 N busy iterations to be accepted, seconds under load, even though timer lag
 looks fine. Stdlib asyncio drains up to ``backlog`` connections per wake.
 
-:class:`AcceptDrainingServer` restores that: after uvicorn starts listening it
-watches a duplicate of each listening socket and, when it is readable, accepts
-until the queue is empty, handing each socket to the loop with
-``connect_accepted_socket`` and uvicorn's own protocol, the same transport
-uvicorn's server would create. The listener itself is unchanged: no extra
-sockets, no ``SO_REUSEPORT``, no thread. ``OMNIGENT_ACCEPT_DRAIN=0`` turns it
-off.
+:class:`AcceptDrainingServer` restores that behind the default-off
+``accept_drain`` feature (``follows`` ``serving_capacity``). After uvicorn
+starts listening it watches a duplicate of each listening socket. Each time
+that socket is readable it reads the feature live:
+
+- **on:** accept until the queue is empty (at most ``backlog`` per wake),
+  handing each socket to the loop with ``connect_accepted_socket`` and
+  uvicorn's own protocol, the same transport uvicorn's server would create;
+- **off:** return at once. No accept, task or timer; uvicorn's own listener
+  keeps accepting one connection per wake, exactly as without this class.
+
+Turning the feature on or off takes effect at the next readiness event, with
+no restart. The listener itself is unchanged: no extra sockets, no
+``SO_REUSEPORT``, no thread.
 """
 
 from __future__ import annotations
@@ -28,20 +35,19 @@ from typing import TYPE_CHECKING, Any
 
 import uvicorn.server
 
+from omnigent.server.feature_flags import Feature, serving_feature_enabled
+
 if TYPE_CHECKING:
     from collections.abc import Callable
 
 logger = logging.getLogger(__name__)
 
-ACCEPT_DRAIN_ENV = "OMNIGENT_ACCEPT_DRAIN"
 # asyncio's base_events.ACCEPT_RETRY_DELAY: pause after running out of fds.
 _RESOURCE_RETRY_DELAY_S = 1.0
 _RESOURCE_ERRNOS = frozenset({errno.EMFILE, errno.ENFILE, errno.ENOBUFS, errno.ENOMEM})
-
-
-def accept_drain_enabled() -> bool:
-    """Whether :class:`AcceptDrainingServer` drains listen queues (default on)."""
-    return os.environ.get(ACCEPT_DRAIN_ENV, "1").strip().lower() not in {"0", "false", "no", "off"}
+# Bound on waiting for in-flight handoffs at shutdown; each settles within a
+# loop iteration or two.
+_HANDOFF_SETTLE_TIMEOUT_S = 1.0
 
 
 def _is_uvloop(loop: asyncio.AbstractEventLoop) -> bool:
@@ -72,6 +78,9 @@ class _ListenQueueDrain:
         loop.add_reader(self._sock.fileno(), self._on_readable)
 
     def _on_readable(self) -> None:
+        if not serving_feature_enabled(Feature.ACCEPT_DRAIN):
+            # Off: leave the connection to uvicorn's own listener.
+            return
         for _ in range(self._max_per_wake):
             try:
                 conn, _addr = self._sock.accept()
@@ -83,8 +92,10 @@ class _ListenQueueDrain:
                 if exc.errno not in _RESOURCE_ERRNOS:
                     raise
                 # Out of descriptors: stop watching for a moment rather than
-                # failing accept() every iteration. uvloop's own listener keeps
-                # its one-per-wake accept with libuv's EMFILE handling.
+                # failing accept() every iteration, as asyncio does. uvloop's
+                # own listener keeps its one-per-wake accept with libuv's
+                # EMFILE handling. The timer is armed only after such an
+                # error, at most once per second, and cancelled on close.
                 logger.warning("accept drain paused for %.0f s: %s", _RESOURCE_RETRY_DELAY_S, exc)
                 self._loop.remove_reader(self._sock.fileno())
                 self._retry = self._loop.call_later(_RESOURCE_RETRY_DELAY_S, self._resume)
@@ -113,22 +124,24 @@ class _ListenQueueDrain:
         if not self._closed:
             self._loop.add_reader(self._sock.fileno(), self._on_readable)
 
-    def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        if self._retry is not None:
-            self._retry.cancel()
-        self._loop.remove_reader(self._sock.fileno())
-        self._sock.close()
+    def close(self) -> list[asyncio.Task[Any]]:
+        """Stop accepting; return the handoffs still in flight."""
+        if not self._closed:
+            self._closed = True
+            if self._retry is not None:
+                self._retry.cancel()
+                self._retry = None
+            self._loop.remove_reader(self._sock.fileno())
+            self._sock.close()
+        return list(self._pending)
 
 
 class AcceptDrainingServer(uvicorn.server.Server):
-    """uvicorn.Server whose listeners accept every queued connection per loop wake.
+    """uvicorn.Server whose listeners can accept every queued connection per loop wake.
 
-    Only uvloop needs it (see the module docstring); on other loops, with TLS,
-    or with ``OMNIGENT_ACCEPT_DRAIN=0`` it behaves exactly like uvicorn's
-    server. Connections it accepts run uvicorn's protocol on the same loop, so
+    Only uvloop needs it (see the module docstring); on other loops or with TLS
+    it adds nothing, and with ``accept_drain`` off it does no accept work.
+    Connections it accepts run uvicorn's protocol on the same loop, so
     ``limit_concurrency``, keep-alive and graceful shutdown treat them the same.
     """
 
@@ -137,7 +150,7 @@ class AcceptDrainingServer(uvicorn.server.Server):
     async def startup(self, sockets: list[socket.socket] | None = None) -> None:
         self._accept_drains = []
         await super().startup(sockets=sockets)
-        if not self.started or not accept_drain_enabled() or self.config.ssl is not None:
+        if not self.started or self.config.ssl is not None:
             return
         loop = asyncio.get_running_loop()
         if not _is_uvloop(loop):
@@ -162,8 +175,11 @@ class AcceptDrainingServer(uvicorn.server.Server):
 
     async def shutdown(self, sockets: list[socket.socket] | None = None) -> None:
         # Stop accepting first: the duplicate descriptor would otherwise keep
-        # the listening socket open after uvicorn closes its servers.
-        for drain in getattr(self, "_accept_drains", ()):
-            drain.close()
+        # the listening socket open after uvicorn closes its servers. Then let
+        # handoffs already in flight register their connections, so uvicorn's
+        # shutdown closes them with the rest.
+        pending = [task for drain in getattr(self, "_accept_drains", ()) for task in drain.close()]
         self._accept_drains = []
+        if pending:
+            await asyncio.wait(pending, timeout=_HANDOFF_SETTLE_TIMEOUT_S)
         await super().shutdown(sockets)

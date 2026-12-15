@@ -99,6 +99,7 @@ class Feature(StrEnum):
     SERVING_CAPACITY = "serving_capacity"
     SAVED_MESSAGE_DELIVERY = "saved_message_delivery"
     TRANSIENT_ERROR_RETRIES = "transient_error_retries"
+    ACCEPT_DRAIN = "accept_drain"
 
 
 class FeatureIntent(StrEnum):
@@ -699,6 +700,18 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         frontend_visible=False,
     ),
     FeatureDefinition(
+        feature=Feature.ACCEPT_DRAIN,
+        description=(
+            "Under uvloop, accept every queued connection each time the loop wakes instead "
+            "of one, so a burst of new connections to a busy server isn't left waiting in "
+            "the listen queue. Read live; each server process decides on its own"
+        ),
+        owner="server",
+        review_by_release="0.32.0",
+        frontend_visible=False,
+        follows=Feature.SERVING_CAPACITY,
+    ),
+    FeatureDefinition(
         feature=Feature.COMPARISON_PATCH_DIFFS,
         description=(
             "Show the Changes review's diffs from the host's patch of the comparison, "
@@ -823,6 +836,23 @@ def github_read_budget_stamp() -> bool | None:
     except Exception:  # the default is the safe side: it only removes reads
         _logger.warning("Couldn't read github_read_budget; stamping on", exc_info=True)
         return True
+
+
+def serving_feature_enabled(feature: Feature) -> bool:
+    """
+    Whether *feature* is on right now in this server's live flags.
+
+    For process-wide gates read outside a request (the accept path, background
+    work). Off outside a server, or when the provider fails.
+    """
+    current = _serving_feature_flags
+    if current is None:
+        return False
+    try:
+        return current().enabled(feature)
+    except Exception:  # a live provider fails closed
+        _logger.warning("Couldn't read %s; treating it as off", feature.value, exc_info=True)
+        return False
 
 
 def deployment_gate_enabled(gate: DeploymentGate, name: str) -> bool:
