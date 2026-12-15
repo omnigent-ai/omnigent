@@ -3459,7 +3459,8 @@ async def test_an_outage_s_relays_share_the_host_offline_probe_reads(
     turn for an offline host. The probe must answer from the session's current
     binding as each full row read did: a sub-agent routes through its parent, a
     session moved to another host follows it, an archived session still counts,
-    a deleted one never does, and a runner's sessions can sit on two hosts. They
+    a deleted one never does, a side chat routes through its source, and a runner's
+    sessions can sit on two hosts. They
     share one batched binding read, one row read per sub-agent parent and one host
     lookup per host, instead of each reading its own full row and host. A host
     that recovers interrupted sessions keeps the per-session row and recovery
@@ -3471,6 +3472,10 @@ async def test_an_outage_s_relays_share_the_host_offline_probe_reads(
     from omnigent.server.routes._sessions import orchestration
     from omnigent.server.routes._sessions.common import _RelayHandle, _RelayStatusSnapshot
     from omnigent.session_recovery import SessionRecovery
+    from omnigent.stores.conversation_store import (
+        SIDE_CHAT_LABEL_KEY,
+        SIDE_CHAT_SOURCE_LABEL_KEY,
+    )
 
     stack = tunnel_three_layer_stack
     ap_app = stack.ap_app
@@ -3545,6 +3550,9 @@ async def test_an_outage_s_relays_share_the_host_offline_probe_reads(
     moved = session()
     rehosted = session(host_id=offline_host, workspace="/w")
     hostless = session()
+    side_chat = session(
+        labels={SIDE_CHAT_LABEL_KEY: "1", SIDE_CHAT_SOURCE_LABEL_KEY: offline_root}
+    )
     expected = {
         offline_root: True,
         online_root: False,
@@ -3555,6 +3563,7 @@ async def test_an_outage_s_relays_share_the_host_offline_probe_reads(
         moved: True,
         rehosted: False,
         hostless: False,
+        side_chat: True,
     }
     if recovery_host:
         # The online host now owns its root's turn through recovery. Its sub-agents
@@ -3611,10 +3620,11 @@ async def test_an_outage_s_relays_share_the_host_offline_probe_reads(
         assert sorted(host_rows) == sorted({offline_host, moved_to})
         recovery_sessions = [online_root] if recovery_host else []
         # Full rows: each sub-agent parent once for its children, the deleted session
-        # (no binding), the hostless one (not a sub-agent, so its labels decide its
-        # route) and each session whose host recovers interrupted sessions.
+        # (no binding), the side chat and its source (it routes through them) and each
+        # session whose host recovers interrupted sessions. The hostless session is
+        # neither a sub-agent nor a side chat, so it routes nowhere without a read.
         assert sorted(full_reads) == sorted(
-            [offline_root, online_root, deleted, hostless, *recovery_sessions]
+            [offline_root, online_root, deleted, side_chat, offline_root, *recovery_sessions]
         )
         assert sorted(recovery_reads) == sorted(recovery_sessions)
         reconnect = await _connect_runner_tunnel(ap_app, runner_id)

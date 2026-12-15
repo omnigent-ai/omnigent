@@ -6155,16 +6155,25 @@ def create_app(
         return True, routing_host_id(parent, conversation_store)
 
     async def _relay_routing_host(
-        scope: tuple[object, ...], session_id: str, conv: "Conversation | None"
+        scope: tuple[object, ...],
+        session_id: str,
+        conv: "Conversation | None",
+        side_chat: bool | None,
     ) -> str | None:
-        """The routing host of a relayed session that has no host binding of its own."""
+        """The routing host of a relayed session that has no host binding of its own.
+
+        :param side_chat: Whether the session's binding read found it a side chat;
+            ``None`` when that read did not cover it.
+        """
         from omnigent.server.routes._sessions.common import _runner_relay_tasks
 
         if conv is None:
             handle = _runner_relay_tasks.get(session_id)
             snapshot = handle.status_snapshot if handle is not None else None
-            # A sub-agent routes through its parent, which its siblings share. Kind and
-            # parent never change; other sessions need their own labels to route.
+            # Kind and parent never change. Only sub-agents and side chats route
+            # through other sessions; a sub-agent's parent is shared by its siblings.
+            if snapshot is not None and snapshot.kind != "sub_agent" and side_chat is False:
+                return None
             if (
                 snapshot is not None
                 and snapshot.kind == "sub_agent"
@@ -6194,8 +6203,7 @@ def create_app(
         Reads the session's binding in a batch shared with the outage's other
         relays, not its full permission-checked row. The full row is read only
         when the batch lacks the session, when its host recovers interrupted
-        sessions, or to route a session that is not a sub-agent through its
-        ancestors.
+        sessions, or to route a side chat through its source.
         """
         from omnigent.db.db_models import current_workspace_id
         from omnigent.debug_logging import current_user_id
@@ -6207,6 +6215,7 @@ def create_app(
         # Shared reads never cross a workspace or a caller.
         scope = (current_workspace_id(), current_user_id())
         conv: Conversation | None = None
+        side_chat: bool | None = None
         try:
             try:
                 binding = await _relay_probe_bindings.get(scope, session_id)
@@ -6218,7 +6227,7 @@ def create_app(
                     return False
                 host_id = conv.host_id
             else:
-                host_id = binding.host_id
+                host_id, side_chat = binding.host_id, binding.side_chat
             recoverer = host_session_recoverer
             if (
                 recoverer is not None
@@ -6247,7 +6256,9 @@ def create_app(
         if task is None or task.done():
             return False
         routing = (
-            host_id if host_id is not None else await _relay_routing_host(scope, session_id, conv)
+            host_id
+            if host_id is not None
+            else await _relay_routing_host(scope, session_id, conv, side_chat)
         )
         if routing is None:
             return False

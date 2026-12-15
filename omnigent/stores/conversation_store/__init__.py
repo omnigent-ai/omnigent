@@ -482,6 +482,9 @@ class SessionConnectivity:
         Lets a replica that does NOT hold the tunnel derive
         ``runner_online`` from freshness (see
         :func:`runner_seen_is_fresh`) instead of its own empty registry.
+    :param side_chat: ``True`` when this is a side chat (the
+        ``omnigent.side_chat`` label is ``"1"``). A side chat without a host
+        of its own routes through its source session's host.
     """
 
     runner_id: str | None
@@ -489,6 +492,7 @@ class SessionConnectivity:
     needs_workspace: bool
     imported: bool = False
     runner_last_seen: int | None = None
+    side_chat: bool = False
 
 
 @dataclass(frozen=True)

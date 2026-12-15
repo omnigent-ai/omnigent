@@ -375,7 +375,10 @@ def test_a_runner_outage_shares_the_host_offline_probe_reads(
                             own.post, "/v1/sessions", bundle, metadata={"parent_session_id": root}
                         )
                         response.raise_for_status()
-                        return str(response.json()["session_id"])
+                        child = str(response.json()["session_id"])
+                        # A sub-agent inherits its parent's runner; binding starts its relay.
+                        bind_session_runner(own.patch, "", child, runner_id)
+                        return child
 
                 with ThreadPoolExecutor(8) as pool:
                     children = set(pool.map(sub_agent, range(_SESSIONS - 1)))
