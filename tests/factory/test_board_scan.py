@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import time
 import uuid
 from collections import Counter
@@ -179,9 +178,7 @@ async def test_due_wait_reaches_its_setter_once_across_scanner_restarts(scan_boa
     assert f"T-{ticket['number']}" in delivered[0].text
     assert ticket["title"] in delivered[0].text
     assert role.active_session_id in delivered[0].text
-    wake_text = json.loads(
-        delivered[0].text.split("<<<TICKET_EVENT\n", 1)[1].split("\nTICKET_EVENT>>>", 1)[0]
-    )["text"]
+    wake_text = delivered[0].text
     assert (
         "The project owner did not write this message." in wake_text
         and f'Note from {role.active_session_id}: "Check the import now"' in wake_text
@@ -1880,5 +1877,5 @@ def test_system_reminder_reads_as_system_in_activity_and_digest(scan_board):
 
     assert event_view(reminder, Roles())["system"] is True
     assert "system" not in event_view(person, Roles())
-    assert "Ticket activity from System." in ticket_batch_turn([reminder])
-    assert "Ticket activity from System." not in ticket_batch_turn([person])
+    assert "From System:" in ticket_batch_turn([reminder])
+    assert "From System:" not in ticket_batch_turn([person])
