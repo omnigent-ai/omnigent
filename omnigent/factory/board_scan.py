@@ -26,6 +26,7 @@ from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.stages import project_stages, review_stage
 from omnigent.factory.stall import (
+    UNTIMED_WAIT_QUIET_SECONDS,
     agent_label,
     assignee_person,
     assignee_role,
@@ -56,6 +57,10 @@ MERGED_RECENT_SECONDS = 24 * 3600
 SYSTEM_MESSAGE_PREFIX = (
     "Automatic board check: the board stall scanner wrote this message. "
     "The project owner did not write this message.\n"
+)
+UNTIMED_WAIT_NOTE = (
+    'The "waiting" label has no ISO time with a zone. Replace it with a label that starts with '
+    "an ISO time with a zone, then the note, so the scanner can remind you when it is due."
 )
 
 
@@ -282,6 +287,18 @@ class BoardScan:
                     )
                     for ticket in page.items
                 )
+                # A role's untimed wait past the first stage stays quiet until a day of silence.
+                untimed = (
+                    set()
+                    if finished
+                    else {
+                        ticket.id
+                        for ticket in page.items
+                        if self._untimed_wait_candidate(
+                            ticket, board[0].id, rules.watched, roles.names
+                        )
+                    }
+                )
                 # Without an `agent` label, a person's ticket needs a linked agent session.
                 link_ids = (
                     []
@@ -316,6 +333,7 @@ class BoardScan:
                                 ),
                             )
                             or self._triage_candidate(ticket, initial.id if initial else None)
+                            or ticket.id in untimed
                         )
                     )
                     or ((wait := parse_wait(ticket)) is not None and wait[1] <= self._clock())
@@ -328,7 +346,8 @@ class BoardScan:
                         payload_ticket_ids=[
                             ticket.id
                             for ticket in candidates
-                            if any(label["key"] == "waiting" for label in ticket.labels)
+                            if ticket.id not in untimed
+                            and any(label["key"] == "waiting" for label in ticket.labels)
                         ],
                     )
                     if candidates
@@ -408,7 +427,8 @@ class BoardScan:
                     )
                     genuine = self._triage_created(events) if triage else genuine_activity(events)
                     generation = None
-                    if prose_wait is not None:
+                    quiet = ticket.id in untimed
+                    if prose_wait is not None and not quiet:
                         # Empty labels and unparseable timestamps are prose waits too.
                         genuine = wait_origin(events, prose_wait)
                         if (
@@ -464,6 +484,8 @@ class BoardScan:
                     minutes = triage_minutes if triage else rules.minutes_for(ticket.stage_id)
                     minutes = positive_minutes(minutes, rules.default_minutes)
                     age = self._clock() - genuine.created_at
+                    if quiet and age < UNTIMED_WAIT_QUIET_SECONDS:
+                        continue
                     # Which key the first reminder used says whether a live role got it.
                     first_reminder = next((event for event in events if event.id == role_id), None)
                     reminded = first_reminder is not None or any(
@@ -525,6 +547,8 @@ class BoardScan:
                             f"stage: {rules.watched[ticket.stage_id]}. "
                             "Please check the work and decide the next step."
                         )
+                    if quiet:
+                        text += " " + UNTIMED_WAIT_NOTE
                     await asyncio.to_thread(
                         self._runtime.tickets.append_scan_reminder,
                         ticket,
@@ -811,6 +835,20 @@ class BoardScan:
         if session is None or session.labels.get(PROJECT_IDENTITY_LABEL_KEY) != role_id:
             return None
         return session
+
+    @staticmethod
+    def _untimed_wait_candidate(
+        ticket: Ticket, first_stage: str, watched: Mapping[str, str], role_names: Mapping[str, str]
+    ) -> bool:
+        """A role's wait past the first stage that no ISO time can time; it stays quiet a day."""
+        return (
+            ticket.stage_id != first_stage
+            and ticket.stage_id in watched
+            and assignee_role(ticket.labels) in role_names
+            and any(label["key"] == "waiting" for label in ticket.labels)
+            and parse_wait(ticket) is None
+            and not any(label["key"] == "needs-human" for label in ticket.labels)
+        )
 
     @staticmethod
     def _triage_candidate(ticket: Ticket, initial: str | None) -> bool:

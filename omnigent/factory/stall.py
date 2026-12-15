@@ -16,6 +16,8 @@ from omnigent.factory.assignees import assigned_identity, assigned_person
 DEFAULT_STALL_MINUTES = 30
 WAITING_LABEL = "waiting"
 NEEDS_HUMAN_LABEL = "needs-human"
+#: An untimed wait stays quiet until this long after its ticket's last genuine activity.
+UNTIMED_WAIT_QUIET_SECONDS = 24 * 3600
 
 
 def system_event(event: Any) -> bool:
