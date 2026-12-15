@@ -1672,6 +1672,38 @@ describe("narrow session action panel", () => {
     expect(screen.queryByTestId("session-actions-panel")).toBeNull();
   });
 
+  it("keeps the keyboard details timer when focus follows a pointer exit", () => {
+    renderSidebar();
+    const link = screen.getByRole("link", { name: "My Session" });
+    vi.useFakeTimers();
+    fireEvent.pointerEnter(link, { pointerType: "mouse" });
+    expect(screen.getByTestId("session-actions-panel")).toBeInTheDocument();
+    fireEvent.pointerLeave(link, { pointerType: "mouse", relatedTarget: document.body });
+    act(() => vi.advanceTimersByTime(75));
+    act(() => link.focus());
+    expect(link).toHaveFocus();
+    expect(screen.queryByTestId("session-actions-panel")).toBeNull();
+    act(() => vi.advanceTimersByTime(999));
+    expect(screen.queryByTestId("session-tooltip-content")).toBeNull();
+    act(() => vi.advanceTimersByTime(1));
+    expect(screen.getByTestId("session-tooltip-content")).toBeInTheDocument();
+    expect(screen.queryByTestId("session-actions-panel")).toBeNull();
+  });
+
+  it("restarts the details delay when the pointer enters during keyboard focus", () => {
+    renderSidebar();
+    const link = screen.getByRole("link", { name: "My Session" });
+    vi.useFakeTimers();
+    act(() => link.focus());
+    act(() => vi.advanceTimersByTime(500));
+    fireEvent.pointerEnter(link, { pointerType: "mouse" });
+    const panel = screen.getByTestId("session-actions-panel");
+    act(() => vi.advanceTimersByTime(500));
+    expect(within(panel).queryByTestId("session-tooltip-content")).toBeNull();
+    act(() => vi.advanceTimersByTime(500));
+    expect(within(panel).getByTestId("session-tooltip-content")).toBeInTheDocument();
+  });
+
   it("tabs through inline actions without opening a panel and opens details after the delay", async () => {
     mockConversations([
       { ...CONV, shared_with_others: true, updated_at: CONV.updated_at + 10 },

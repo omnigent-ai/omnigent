@@ -7312,6 +7312,14 @@ function ConversationRowImpl({
     if (closeTimer.current !== null) window.clearTimeout(closeTimer.current);
     closeTimer.current = null;
   }, []);
+  const restoreFocusFromPanel = useCallback(() => {
+    if (!panelRef.current?.contains(document.activeElement)) return;
+    restoringMenuFocus.current = true;
+    rowRef.current?.querySelector("a")?.focus();
+    queueMicrotask(() => {
+      restoringMenuFocus.current = false;
+    });
+  }, []);
   const closePointerFlyout = useCallback(() => {
     if (
       pointerOverRow.current ||
@@ -7320,9 +7328,10 @@ function ConversationRowImpl({
       contextMenuOpen.current
     )
       return;
+    restoreFocusFromPanel();
     cancelHoverOpen();
     setFlyoutOpen(false);
-  }, [cancelHoverOpen]);
+  }, [cancelHoverOpen, restoreFocusFromPanel]);
   const setActionsMenuOpen = useCallback(
     (open: boolean) => {
       if (menuOpenRef.current === open) return;
@@ -8399,6 +8408,7 @@ function ConversationRowImpl({
           !restoringMenuFocus.current &&
           event.currentTarget.contains(event.target as Node)
         ) {
+          cancelClose();
           cancelHoverOpen();
           setFlyoutOpen(false);
           setPointerFlyout(false);
@@ -8428,8 +8438,10 @@ function ConversationRowImpl({
         onOpenChange={(open) => {
           // Only the row's hover timer and link focus open the card.
           if (!open) {
-            if (narrowActions && pointerFlyout && (menuOpenRef.current || contextMenuOpen.current))
-              return;
+            if (narrowActions && pointerFlyout) {
+              if (menuOpenRef.current || contextMenuOpen.current) return;
+              restoreFocusFromPanel();
+            }
             cancelHoverOpen();
             setFlyoutOpen(false);
           }
