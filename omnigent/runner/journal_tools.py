@@ -75,6 +75,7 @@ class _ServerFeatures:
 
 
 _server_features: WeakKeyDictionary[httpx.AsyncClient, _ServerFeatures] = WeakKeyDictionary()
+_server_feature_generations: WeakKeyDictionary[httpx.AsyncClient, int] = WeakKeyDictionary()
 _server_feature_refreshes: WeakKeyDictionary[
     httpx.AsyncClient, asyncio.Task[dict[str, bool] | None]
 ] = WeakKeyDictionary()
@@ -82,7 +83,13 @@ _server_feature_refreshes: WeakKeyDictionary[
 
 def invalidate_server_features(server_client: httpx.AsyncClient | None) -> None:
     """Refresh lazily after reconnect, retaining the last success if the probe fails."""
-    if server_client is not None and (cached := _server_features.get(server_client)):
+    if server_client is None:
+        return
+    _server_feature_generations[server_client] = (
+        _server_feature_generations.get(server_client, 0) + 1
+    )
+    _server_feature_refreshes.pop(server_client, None)
+    if cached := _server_features.get(server_client):
         cached.stale = True
         cached.failed_at = None
 
@@ -155,9 +162,10 @@ async def server_features_all_on(
             on and recheck_on_after_s is not None and now - cached.fetched_at >= recheck_on_after_s
         ):
             return on
+    generation = _server_feature_generations.get(server_client, 0)
     refresh = _server_feature_refreshes.get(server_client)
     if refresh is None:
-        refresh = asyncio.create_task(_refresh_server_features(server_client))
+        refresh = asyncio.create_task(_refresh_server_features(server_client, generation))
         _server_feature_refreshes[server_client] = refresh
 
         def clear_refresh(finished: asyncio.Task[dict[str, bool] | None]) -> None:
@@ -167,11 +175,21 @@ async def server_features_all_on(
         refresh.add_done_callback(clear_refresh)
     flags = await asyncio.shield(refresh)
     if flags is None:
-        return _read_failed(server_client, cached, features, keep=keep, space=retry_failed_after_s)
+        return _read_failed(
+            server_client,
+            cached,
+            features,
+            keep=keep,
+            space=retry_failed_after_s
+            if _server_feature_generations.get(server_client, 0) == generation
+            else None,
+        )
     return all(flags.get(feature) is True for feature in features)
 
 
-async def _refresh_server_features(server_client: httpx.AsyncClient) -> dict[str, bool] | None:
+async def _refresh_server_features(
+    server_client: httpx.AsyncClient, generation: int
+) -> dict[str, bool] | None:
     """Fetch a shared feature answer; a failed read leaves fallback to each caller."""
     try:
         # Capability discovery must not inherit a streaming client's unlimited read timeout.
@@ -187,7 +205,8 @@ async def _refresh_server_features(server_client: httpx.AsyncClient) -> dict[str
         if isinstance(answered, dict)
         else {}
     )
-    _server_features[server_client] = _ServerFeatures(flags)
+    if _server_feature_generations.get(server_client, 0) == generation:
+        _server_features[server_client] = _ServerFeatures(flags)
     return flags
 
 

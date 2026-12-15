@@ -283,6 +283,45 @@ async def test_concurrent_stale_feature_reads_share_one_refresh() -> None:
             await asyncio.gather(*callers, return_exceptions=True)
 
 
+async def test_invalidation_detaches_an_older_feature_refresh() -> None:
+    requests: list[httpx.Request] = []
+    old_started = asyncio.Event()
+    release_old = asyncio.Event()
+    fresh_answered = asyncio.Event()
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        assert request.url.path == "/v1/info"
+        if len(requests) == 1:
+            old_started.set()
+            await release_old.wait()
+            enabled = True
+        else:
+            fresh_answered.set()
+            enabled = False
+        return httpx.Response(200, json={"features": {"mcp_operation_reattach": enabled}})
+
+    async with _client(respond) as client:
+        old_caller = asyncio.create_task(server_feature_enabled(client, "mcp_operation_reattach"))
+        callers = [old_caller]
+        try:
+            await asyncio.wait_for(old_started.wait(), 1)
+            invalidate_server_features(client)
+            fresh_caller = asyncio.create_task(
+                server_feature_enabled(client, "mcp_operation_reattach")
+            )
+            callers.append(fresh_caller)
+            await asyncio.wait_for(fresh_answered.wait(), 1)
+            assert await fresh_caller is False
+            release_old.set()
+            assert await old_caller is True
+            assert await server_feature_enabled(client, "mcp_operation_reattach") is False
+            assert len(requests) == 2
+        finally:
+            release_old.set()
+            await asyncio.gather(*callers, return_exceptions=True)
+
+
 @pytest.mark.parametrize("failure", ["unavailable", "invalid_json", "offline", "read_timeout"])
 async def test_failed_workflow_flag_probes_retry_and_preserve_last_success(failure: str) -> None:
     unavailable, enabled = True, True
