@@ -419,7 +419,7 @@ export function ChatHeader({
   const isMobile = useIsMobileViewport();
   // Phones hide the title, so their sidebar keeps listing nested agents instead.
   const nestedAgentsInTitle = useNestedAgentsPlacement() === "title" && !isMobile;
-  // Floating panes give the switch to the chat pane's own strip.
+  // A split beside the chat gives the switch to the agent pane's strip.
   const viewToggleHost = useChatPaneViewToggleHost(workspaceConversationId ?? undefined);
   const info = useServerInfo();
   const overrides = activeUiFeatureOverrides(info);
@@ -675,12 +675,6 @@ export function ChatHeader({
         !conversationId && "pointer-events-none *:pointer-events-auto",
         settingsMode && !sidebarOpen && "settings-mobile-header",
       )}
-      // Collapsed, the sidebar's toggle ends the row where its own Collapse button sits open.
-      data-corner-toggle={
-        conversationId && hasRailContent && rightPanelCollapsesItself && !rightPanelOpen && !canvas
-          ? ""
-          : undefined
-      }
     >
       {/* Left slot: sidebar toggle (when sidebar is closed) and a
           back-to-parent link (when this is a sub-agent session). The

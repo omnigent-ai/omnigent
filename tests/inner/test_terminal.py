@@ -54,7 +54,6 @@ from omnigent.runner.identity import RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR
 from omnigent.runner.resource_registry import trim_terminal_output
 from tests._helpers.egress_ca import prepare_isolated_egress_ca
 from tests._helpers.live_server import terminate_process
-from tests._helpers.polling import poll_until
 from tests._helpers.stdio_jsonrpc import read_json_line
 
 
@@ -1599,55 +1598,48 @@ def test_threaded_watcher_wakes_promptly_from_backoff(
 def test_threaded_idle_watcher_confirms_exit_at_base_cadence_after_backoff(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A backed-off watcher drops to the base cadence to confirm an exit.
-
-    Each failure-confirmation retry must run at the base interval, not the
-    grown backoff ceiling, so a lost terminal is reported within the base
-    window instead of several ceiling-length sleeps.
-    """
+    """A backed-off watcher drops to the base cadence to confirm an exit."""
     monkeypatch.setattr(terminal_mod, "_IDLE_POLL_BACKOFF_AFTER_SECONDS", 0.03)
     monkeypatch.setattr(terminal_mod, "_IDLE_POLL_BACKOFF_MAX_MULTIPLE", 1000.0)
     monkeypatch.setattr(terminal_mod, "_IDLE_POLL_MAX_INTERVAL_SECONDS", 0.5)
     monkeypatch.setenv(terminal_mod._IDLE_POLL_BACKOFF_ENV_VAR, "1")
+    now = 1000.0
+    monkeypatch.setattr(terminal_mod, "time", SimpleNamespace(monotonic=lambda: now))
+    stop = threading.Event()
+
+    def wait(timeout: float) -> bool:
+        nonlocal now
+        now += timeout
+        return False
+
+    # Measure the requested cadence, independent of OS thread scheduling.
+    monkeypatch.setattr(stop, "wait", wait)
     instance = _idle_watch_instance(tmp_path)
     instance._tmux_session_exists_sync = lambda: False  # type: ignore[method-assign]
     quiet_capture_times: list[float] = []
-    failing = {"on": False}
-    first_fail = {"at": 0.0}
+    failed_capture_times: list[float] = []
 
     def _capture() -> tuple[bool, str] | None:
-        if not failing["on"]:
-            quiet_capture_times.append(time.monotonic())
-            return (False, "steady")
-        if first_fail["at"] == 0.0:
-            first_fail["at"] = time.monotonic()
-        return None
+        assert len(quiet_capture_times) + len(failed_capture_times) < 20
+        if failed_capture_times or (
+            len(quiet_capture_times) >= 2
+            and quiet_capture_times[-1] - quiet_capture_times[-2] >= 0.4
+        ):
+            failed_capture_times.append(now)
+            return None
+        quiet_capture_times.append(now)
+        return (False, "steady")
 
     instance._capture_pane_state_or_none = _capture  # type: ignore[method-assign]
     exited = threading.Event()
-    instance.start_idle_watcher_thread(on_exit=exited.set, poll_interval_s=0.01)
-    try:
-        # Let the quiet pane grow the interval to the 0.5s ceiling, then fail
-        # so the exit is confirmed from a fully backed-off state.
-        poll_until(
-            lambda: (
-                len(quiet_capture_times) >= 2
-                and quiet_capture_times[-1] - quiet_capture_times[-2] >= 0.4
-            ),
-            timeout_s=5.0,
-            interval_s=0.05,
-        )
-        quiet_captures = len(quiet_capture_times)
-        failing["on"] = True
-        assert exited.wait(timeout=2.0)
-        exit_latency = time.monotonic() - first_fail["at"]
-    finally:
-        instance._stop_idle_watcher_thread()
-    # Backoff engaged: far fewer than the ~100 base-cadence ticks the ~1s it
-    # takes to reach the ceiling would otherwise produce.
-    assert quiet_captures <= 15
-    # Exit confirmed within the base window, not three ceiling-length sleeps.
-    assert exit_latency < 0.4
+    instance._idle_watch_loop_threaded(stop, on_exit=exited.set, poll_interval_s=0.01)
+
+    assert quiet_capture_times[-1] - quiet_capture_times[-2] == pytest.approx(0.5)
+    assert len(quiet_capture_times) <= 15
+    assert len(failed_capture_times) == 3
+    assert failed_capture_times[1] - failed_capture_times[0] == pytest.approx(0.01)
+    assert failed_capture_times[2] - failed_capture_times[1] == pytest.approx(0.01)
+    assert exited.is_set()
     assert instance.running is False
 
 
