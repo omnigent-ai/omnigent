@@ -34,8 +34,8 @@ out of date.
 ## 2. Ask the owner
 
 Ask in one short message, and keep each question to a line. Under each
-question, give the answer you'd pick from what you read, so the owner can
-reply "looks good" or change only one answer:
+question, give the answer you'd pick from what you read, in a line or two, so
+the owner can reply "looks good" or change only one answer:
 
 1. **Goal:** what the project should achieve, and for whom.
 2. **Scope:** what's in, and what agents should leave alone.
@@ -64,16 +64,20 @@ and private links the owner didn't give you. Keep it well under the 32 KB
 limit; a page or two is usually enough.
 
 Call `omnigent_factory__mandate_propose` with the full text. If the owner asks
-for changes, propose a revised mandate. Then tell them the earlier proposal is
-still listed, so they can dismiss it.
+for changes, propose a revised mandate. Each proposal replaces the whole
+mandate, so tell them to accept the newest one (marked "Proposed just now")
+and dismiss the earlier one.
 
 ## 4. Tell the owner
 
 In a few lines, tell the owner:
 
+- that nothing has changed yet: the mandate stays as it is until the owner or
+  a Manager accepts the proposal;
 - what the proposal changes, or that it's a first mandate;
-- where to review it: in the project's menu, **Edit mandate** lists it under
-  the proposed changes, with Accept and Dismiss;
+- where to review it: the ⋯ menu at the top of the board (it shows a dot while
+  a proposal waits) → **Edit mandate**, under **Proposed changes**, with Accept
+  and Dismiss;
 - that accepting replaces the whole mandate, and that running sessions get
   the new text.
 
