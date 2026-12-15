@@ -51,7 +51,12 @@ import {
   toolErrorMessage,
 } from "@/lib/toolValue";
 import { resolveChatFilePath } from "@/hooks/useWorkspaceChangedFiles";
+import { absoluteWorkspacePath } from "@/lib/composerContext";
 import { useFileViewer, useWorkspacePaths } from "@/shell/FileViewerContext";
+import {
+  FilePathContextMenu,
+  useOutputFilePathMenu,
+} from "@/shell/fileCommands/FilePathContextMenu";
 import {
   DIFF_TONE_CLASS,
   CodePanel,
@@ -185,11 +190,13 @@ export function ToolCard({
   const onBodyClick = openFile && linkPath ? () => openFile(linkPath) : undefined;
 
   const [bodyMounted, handleOpenChange, bodyRef] = useMountOnFirstOpen();
+  const outputPathMenu = useOutputFilePathMenu();
   return (
     <Collapsible
       defaultOpen={false}
       onOpenChange={handleOpenChange}
       className="group not-prose w-full"
+      onContextMenu={outputPathMenu.onContextMenu}
     >
       <ToolTriggerRow
         title={title}
@@ -211,6 +218,7 @@ export function ToolCard({
           <DefaultToolBody call={call} duration={displayDuration} view={view} />
         </CollapsibleContent>
       )}
+      {outputPathMenu.menu}
     </Collapsible>
   );
 }
@@ -651,9 +659,9 @@ function ToolTitleBody({
   displayPath: string | null;
   onBodyClick?: () => void;
 }) {
+  const { root } = useWorkspacePaths();
   if (title.isShellCommand === true) return <ShellCommandLine command={title.body} />;
-  if (!onBodyClick) return displayPath ?? title.body;
-  return (
+  const body = onBodyClick ? (
     // Use <span role="link"> instead of <button> to avoid nesting
     // interactive elements — CollapsibleTrigger already renders as
     // a <button>, and nested buttons are invalid HTML.
@@ -675,6 +683,23 @@ function ToolTitleBody({
     >
       <span className="mobile-app:truncate">{displayPath ?? title.body}</span>
     </span>
+  ) : (
+    <span>{displayPath ?? title.body}</span>
+  );
+  if (title.filePath === undefined) return body;
+  return (
+    <FilePathContextMenu
+      copyPath={
+        displayPath === null
+          ? title.filePath
+          : (absoluteWorkspacePath(displayPath, root) ?? displayPath)
+      }
+      targetPath={displayPath}
+      directory={false}
+      onOpen={onBodyClick ?? null}
+    >
+      {body}
+    </FilePathContextMenu>
   );
 }
 

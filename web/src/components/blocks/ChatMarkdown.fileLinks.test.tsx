@@ -28,6 +28,22 @@ import {
 } from "@/lib/mentionPills";
 import { userColor } from "@/lib/userBadge";
 import { FilePathAwareMessageResponse } from "./ChatMarkdown";
+import { ToolCard } from "./ToolCard";
+import { CODE_EDITORS } from "@/lib/editorLinks";
+import type * as EditorLinksModule from "@/lib/editorLinks";
+
+const { launchEditorLinkMock, editorHost } = vi.hoisted(() => ({
+  launchEditorLinkMock: vi.fn(),
+  editorHost: { local: null as string | null, ssh: null as string | null },
+}));
+vi.mock("@/lib/editorLinks", async (importOriginal) => ({
+  ...(await importOriginal<typeof EditorLinksModule>()),
+  launchEditorLink: launchEditorLinkMock,
+}));
+vi.mock("@/lib/desktopHostId", () => ({ useDesktopHostId: () => editorHost.local }));
+vi.mock("@/hooks/useHostSshTarget", () => ({
+  useHostSshTarget: (hostId: string | null) => (hostId ? editorHost.ssh : null),
+}));
 
 vi.mock("@/components/ui/toast", () => ({ showToast: vi.fn() }));
 import { showToast } from "@/components/ui/toast";
@@ -59,6 +75,9 @@ const toastMock = vi.mocked(showToast);
 const fetchMock = vi.fn();
 
 beforeEach(() => {
+  launchEditorLinkMock.mockReset();
+  editorHost.local = null;
+  editorHost.ssh = null;
   fetchMock.mockReset();
   toastMock.mockReset();
   copyTextMock.mockReset().mockResolvedValue(undefined);
@@ -119,6 +138,7 @@ const FILE_VIEWER = {
   workspaceRoot: WORKSPACE as string | null,
   workspaceHome: "/home/u" as string | null,
   sandboxResumable: false,
+  sessionHostId: null as string | null,
 };
 
 // Same shape, but with a live conversation id so the existence check can run
@@ -143,11 +163,13 @@ function renderMarkdown(
     personMentions = [],
     roleMentions = [],
     folded = false,
+    content,
   }: {
     host?: boolean;
     personMentions?: readonly PersonMentionForm[];
     roleMentions?: readonly RoleMentionForm[];
     folded?: boolean;
+    content?: React.ReactNode;
   } = {},
 ): void {
   changedPaths = changed;
@@ -160,20 +182,21 @@ function renderMarkdown(
       <CapabilitiesContext.Provider value={serverInfo}>
         <FileViewerContext.Provider value={viewer}>
           {host && <FileActionHost />}
-          {folded ? (
-            <MemoryRouter>
-              <FoldedTicketMarkdown personMentions={personMentions} roleMentions={roleMentions}>
+          {content ??
+            (folded ? (
+              <MemoryRouter>
+                <FoldedTicketMarkdown personMentions={personMentions} roleMentions={roleMentions}>
+                  {markdown}
+                </FoldedTicketMarkdown>
+              </MemoryRouter>
+            ) : (
+              <FilePathAwareMessageResponse
+                personMentions={personMentions}
+                roleMentions={roleMentions}
+              >
                 {markdown}
-              </FoldedTicketMarkdown>
-            </MemoryRouter>
-          ) : (
-            <FilePathAwareMessageResponse
-              personMentions={personMentions}
-              roleMentions={roleMentions}
-            >
-              {markdown}
-            </FilePathAwareMessageResponse>
-          )}
+              </FilePathAwareMessageResponse>
+            ))}
         </FileViewerContext.Provider>
       </CapabilitiesContext.Provider>
     </QueryClientProvider>,
@@ -1233,4 +1256,156 @@ describe("a file link's menu with the tabs sidebar", () => {
     await screen.findByRole("menuitem", { name: "Copy path" });
     expect(menuItems()).toEqual(["Copy path"]);
   });
+});
+
+describe("file path menus across chat output", () => {
+  beforeEach(() => {
+    // jsdom has no layout; the simulated text hit occupies these pointer coordinates.
+    vi.spyOn(Range.prototype, "getClientRects").mockReturnValue([
+      new DOMRect(20, 30, 20, 20),
+    ] as unknown as DOMRectList);
+  });
+
+  it("resolves a path across rendered text nodes with the range-based caret API", async () => {
+    renderMarkdown("Created docs/**notes.md** successfully");
+    const output = screen.getByText("notes.md");
+    const caret = document.createRange();
+    caret.setStart(output.firstChild!, 3);
+    Object.defineProperty(document, "caretRangeFromPoint", {
+      configurable: true,
+      value: () => caret,
+    });
+    try {
+      expect(fireEvent.contextMenu(output, { clientX: 30, clientY: 40 })).toBe(false);
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Copy path" }));
+      await waitFor(() => expect(copyTextMock).toHaveBeenCalledWith(`${WORKSPACE}/docs/notes.md`));
+    } finally {
+      Reflect.deleteProperty(document, "caretRangeFromPoint");
+    }
+  });
+
+  it("keeps the native menu when the pointer is outside the text", () => {
+    renderMarkdown("Created docs/notes.md");
+    const output = screen.getByText("Created docs/notes.md");
+    Object.defineProperty(document, "caretPositionFromPoint", {
+      configurable: true,
+      value: () => ({ offsetNode: output.firstChild!, offset: 15 }),
+    });
+    try {
+      expect(fireEvent.contextMenu(output, { clientX: 500, clientY: 40 })).toBe(true);
+      expect(screen.queryByRole("menu")).toBeNull();
+    } finally {
+      Reflect.deleteProperty(document, "caretPositionFromPoint");
+    }
+  });
+
+  it("offers the existing SSH editor actions without the tabs sidebar", async () => {
+    editorHost.ssh = "dev-host.ssh";
+    renderMarkdown("`docs/notes.md`", ["docs/notes.md"], {
+      ...FILE_VIEWER,
+      sessionHostId: "remote-host",
+    });
+    fireEvent.contextMenu(screen.getByRole("button", { name: "docs/notes.md" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Open in VS Code" }));
+    expect(launchEditorLinkMock).toHaveBeenCalledWith(
+      `vscode://vscode-remote/ssh-remote+dev-host.ssh${WORKSPACE}/docs/notes.md:1:1`,
+    );
+  });
+  it.each(["vscode", "cursor"] as const)(
+    "copies an inline citation and opens it in %s without the tabs sidebar",
+    async (editor) => {
+      editorHost.local = "local-host";
+      renderMarkdown("`docs/notes.md:12`", ["docs/notes.md"], {
+        ...FILE_VIEWER,
+        sessionHostId: "local-host",
+      });
+      const path = screen.getByRole("button", { name: "docs/notes.md:12" });
+      fireEvent.contextMenu(path);
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Copy path" }));
+      await waitFor(() => expect(copyTextMock).toHaveBeenCalledWith(`${WORKSPACE}/docs/notes.md`));
+      expect(openFile).not.toHaveBeenCalled();
+      fireEvent.contextMenu(path);
+      fireEvent.click(
+        await screen.findByRole("menuitem", {
+          name: `Open in ${CODE_EDITORS.find(({ id }) => id === editor)!.label}`,
+        }),
+      );
+      expect(launchEditorLinkMock).toHaveBeenCalledWith(
+        `${editor}://file${WORKSPACE}/docs/notes.md`,
+      );
+      expect(openFile).not.toHaveBeenCalled();
+    },
+  );
+
+  it("opens an inline citation at its line through the hosted menu", async () => {
+    renderMarkdown("`docs/notes.md:12`", ["docs/notes.md"], FILE_VIEWER, TABS_SIDEBAR_SERVER);
+    fireEvent.contextMenu(screen.getByRole("button", { name: "docs/notes.md:12" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Open file" }));
+    expect(openFile).toHaveBeenCalledWith("docs/notes.md", { line: 12 });
+  });
+
+  it("copies an unverified inline path while leaving non-path code alone", async () => {
+    renderMarkdown("`docs/missing.md` and `git status` and `https://example.test/docs`");
+    expect(fireEvent.contextMenu(screen.getByText("git status"))).toBe(true);
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(fireEvent.contextMenu(screen.getByText("https://example.test/docs"))).toBe(true);
+    fireEvent.contextMenu(screen.getByText("docs/missing.md"));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Copy path" }));
+    await waitFor(() => expect(copyTextMock).toHaveBeenCalledWith(`${WORKSPACE}/docs/missing.md`));
+  });
+
+  it("offers editors on a file-tool heading without expanding or opening it", async () => {
+    editorHost.local = "local-host";
+    renderMarkdown("", [], { ...FILE_VIEWER, sessionHostId: "local-host" }, "loading", {
+      content: (
+        <ToolCard
+          name="Read"
+          arguments={{ file_path: `${WORKSPACE}/docs/notes.md` }}
+          output="file contents"
+          state="output-available"
+        />
+      ),
+    });
+    const heading = screen.getByRole("link", { name: "docs/notes.md" });
+    const trigger = screen.getByRole("button", { name: /Read/ });
+    fireEvent.contextMenu(heading);
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Open in Cursor" }));
+    expect(launchEditorLinkMock).toHaveBeenCalledWith(`cursor://file${WORKSPACE}/docs/notes.md`);
+    expect(trigger).toHaveAttribute("data-state", "closed");
+    expect(openFile).not.toHaveBeenCalled();
+  });
+
+  it.each(["chat", "tool result", "raw tool result"])(
+    "copies the path under the pointer in %s",
+    async (surface) => {
+      const text = "Created docs/notes.md successfully";
+      renderMarkdown(surface === "chat" ? text : "", [], FILE_VIEWER, "loading", {
+        content:
+          surface === "chat" ? undefined : (
+            <ToolCard
+              name="lookup"
+              arguments={{}}
+              output={surface === "tool result" ? JSON.stringify({ summary: text }) : text}
+              state="output-available"
+            />
+          ),
+      });
+      if (surface !== "chat") fireEvent.click(screen.getByRole("button", { name: "Lookup" }));
+      const output = await screen.findByText(text);
+      const node = output.firstChild!;
+      Object.defineProperty(document, "caretPositionFromPoint", {
+        configurable: true,
+        value: () => ({ offsetNode: node, offset: text.indexOf("notes") }),
+      });
+      try {
+        expect(fireEvent.contextMenu(output, { clientX: 30, clientY: 40 })).toBe(false);
+        fireEvent.click(await screen.findByRole("menuitem", { name: "Copy path" }));
+        await waitFor(() =>
+          expect(copyTextMock).toHaveBeenCalledWith(`${WORKSPACE}/docs/notes.md`),
+        );
+      } finally {
+        Reflect.deleteProperty(document, "caretPositionFromPoint");
+      }
+    },
+  );
 });
