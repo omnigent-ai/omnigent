@@ -5436,15 +5436,19 @@ def codex_model_window_overrides(terminal_launch_args: Sequence[str] | None) -> 
 def _sets_auto_compact_limit(args: Sequence[str]) -> bool:
     """Whether *args* carry an explicit ``model_auto_compact_token_limit`` assignment.
 
-    Scans every element, including past a ``--`` separator, since a configured wrapper's
-    own ``-c`` can follow one.
+    Uses the app server's own argument canonicalization, so every spelling Codex accepts
+    counts. Scans past a ``--`` separator too, since a configured wrapper's own ``-c`` can
+    follow one.
     """
-    key = "model_auto_compact_token_limit="
-    for index, arg in enumerate(args):
-        if arg in ("-c", "--config") and index + 1 < len(args):
-            if args[index + 1].startswith(key):
-                return True
-        elif arg.startswith(("--config=", "-c=")) and arg.split("=", 1)[1].startswith(key):
+    tokens = canonical_codex_launch_args(args)
+    for index, token in enumerate(tokens):
+        if token in ("-c", "--config") and index + 1 < len(tokens):
+            assignment = tokens[index + 1]
+        elif token.startswith(("--config=", "-c=")):
+            assignment = token.split("=", 1)[1]
+        else:
+            continue
+        if assignment.partition("=")[0].strip() == "model_auto_compact_token_limit":
             return True
     return False
 

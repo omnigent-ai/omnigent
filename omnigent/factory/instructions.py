@@ -37,6 +37,7 @@ from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
 from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.session_overlay import identity_session_launch_window
 from omnigent.factory.work_rules import WORK_RULES_SETTING, project_work_rules
+from omnigent.runner.session_init_protocol import LaunchWindowState
 from omnigent.server.session_instructions import session_init_launch
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 
@@ -246,10 +247,12 @@ class FactoryInstructionsProvider:
             return None, None
         # Session-init reads run with no principal, so the sealed settings need the scope.
         with background_scope(current_workspace_id()):
-            text, window = self._instructions_in_scope(conversation, project_id)
+            text, window, disabled = self._instructions_in_scope(conversation, project_id)
+        window = None if disabled else window
         # Published only after the whole read, so a failed read leaves the stored window.
         launch = session_init_launch()
         if launch is not None:
+            launch.state = LaunchWindowState.DISABLED if disabled else LaunchWindowState.RESOLVED
             launch.auto_compact_window = window
         return text, window
 
@@ -259,10 +262,10 @@ class FactoryInstructionsProvider:
 
     def _instructions_in_scope(
         self, conversation: Conversation, project_id: str
-    ) -> tuple[str | None, int | None]:
+    ) -> tuple[str | None, int | None, bool]:
         project = self._runtime.project(project_id)
         if project is None or not self._runtime.project_active(project):
-            return None, None
+            return None, None, True
         blocks = []
         settings = factory_settings(project.config)
         mandate = settings.get("mandate")
@@ -321,4 +324,4 @@ class FactoryInstructionsProvider:
                 project_shared=project_shared,
             )
         )
-        return "\n\n".join((UNTRUSTED_INPUT_NOTICE, *blocks)), window
+        return "\n\n".join((UNTRUSTED_INPUT_NOTICE, *blocks)), window, False

@@ -23,13 +23,14 @@ import time
 from collections.abc import Callable, Iterable
 from contextlib import nullcontext
 from contextvars import ContextVar
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol, TypeVar
 
 from sqlalchemy.exc import DBAPIError, DisconnectionError
 
 from omnigent.runner.session_init_protocol import (
     SESSION_INIT_PAYLOAD_KEY,
+    LaunchWindowState,
+    SessionInitLaunch,
     with_launch_window,
 )
 from omnigent.util.http_retry import jittered_retry_delay
@@ -137,13 +138,6 @@ class SessionInstructionsProvider(Protocol):
 
 
 _providers: list[SessionInstructionsProvider] = []
-
-
-@dataclass
-class SessionInitLaunch:
-    """Launch settings a provider resolves in the same read as its instructions."""
-
-    auto_compact_window: int | None = None
 
 
 # Set for the provider reads of one init, which run in a copied context of that worker.
@@ -307,20 +301,20 @@ async def session_init_payload_with_window(
     body = await with_session_instructions(
         payload, conversation, store_slots=store_slots, launch=launch
     )
-    return with_launch_window(body, launch.auto_compact_window)
+    return with_launch_window(body, launch)
 
 
 async def session_init_launch_window(
     conversation: Conversation,
     *,
     store_slots: asyncio.Semaphore | None = None,
-) -> int | None:
-    """The window a launch of *conversation* uses now, read by the providers as its init is."""
+) -> SessionInitLaunch:
+    """The launch state of *conversation* now, read by the providers as its init is."""
     launch = SessionInitLaunch()
     await with_session_instructions(
         {SESSION_INIT_PAYLOAD_KEY: {}}, conversation, store_slots=store_slots, launch=launch
     )
-    return launch.auto_compact_window
+    return launch
 
 
 async def with_session_instructions(
@@ -355,6 +349,9 @@ async def with_session_instructions(
     if not _providers or not isinstance(envelope, dict):
         return payload
     applying = _applying(conversation)
+    if launch is not None and not applying:
+        # No provider reads this session, so the Factory window is off for it.
+        launch.state = LaunchWindowState.DISABLED
     text: str | None = None
     skills: frozenset[str] | None = frozenset()
     if applying:
@@ -374,6 +371,9 @@ async def with_session_instructions(
                 cancelled.set()
         if failed:
             return payload
+    if launch is not None and launch.state is LaunchWindowState.UNREAD:
+        # The Factory provider didn't read this session, so its window is off.
+        launch.state = LaunchWindowState.DISABLED
     instructions = text or ""
     # A failed skills read leaves only that field out, so the runner keeps its skills.
     offered = {} if skills is None else {"session_skills": sorted(skills)}

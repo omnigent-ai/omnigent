@@ -435,9 +435,9 @@ async def test_a_role_start_posts_the_current_window_to_its_runner(
         assert labels[AUTO_COMPACT_WINDOW_LABEL_KEY] == "120000"
 
 
-@pytest.mark.parametrize("identity", [True, False])
+@pytest.mark.parametrize("case", ["role", "ordinary", "factory-off"])
 async def test_a_terminal_ensure_forwards_only_the_servers_window(
-    client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, identity: bool
+    client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
     """The terminal ensure proxies the server's window, never a client's, only for a role."""
     from omnigent.server.routes.sessions import routes_resources
@@ -454,9 +454,14 @@ async def test_a_terminal_ensure_forwards_only_the_servers_window(
     created = await client.post("/v1/sessions", json={"project_id": project_id}, headers=HEADERS)
     assert created.status_code == 201, created.text
     session_id = created.json()["id"]
+    identity = case != "ordinary"
     if identity:
         SqlAlchemyConversationStore(db_uri).set_labels(
             session_id, {PROJECT_IDENTITY_LABEL_KEY: identity_id}
+        )
+    if case == "factory-off":
+        SqlAlchemyFactorySettingsStore(db_uri).update(
+            project_id, actor_user_id=ALICE, changes={"enabled": False}
         )
     proxied: list[dict[str, Any]] = []
 
@@ -501,7 +506,11 @@ async def test_a_terminal_ensure_forwards_only_the_servers_window(
         unregister()
     assert response.status_code < 400, response.text
     [body] = proxied
-    if identity:
+    if case == "factory-off":
+        # An explicit null: the runner must not fall back to the stored label.
+        assert body["auto_compact_window"] is None
+        assert window_reads == [session_id]
+    elif identity:
         assert body["auto_compact_window"] == 120_000
         assert window_reads == [session_id]
     else:

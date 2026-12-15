@@ -18,6 +18,7 @@ from omnigent.entities import Conversation, MessageData, NewConversationItem
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.inner.native_attachments import CAP_FILESYSTEM_ATTACHMENTS
 from omnigent.runner.session_init_protocol import (
+    LaunchWindowState,
     build_runner_session_init_payload,
     parse_runner_session_init_envelope,
 )
@@ -779,6 +780,7 @@ async def test_callers_arriving_during_the_window_lookup_share_one_init() -> Non
             release.wait(5)
             launch = session_init_launch()
             if launch is not None:
+                launch.state = LaunchWindowState.RESOLVED
                 launch.auto_compact_window = 250_000
             return None
 

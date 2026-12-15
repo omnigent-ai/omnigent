@@ -401,7 +401,8 @@ async def test_a_terminal_ensure_resolves_the_window_after_an_override_change(
     )
     app = _app(db_uri, tmp_path, "factory")
     async with app.router.lifespan_context(app):
-        assert await session_instructions.session_init_launch_window(conversation) == 120_000
+        launch = await session_instructions.session_init_launch_window(conversation)
+        assert launch.auto_compact_window == 120_000
 
 
 @pytest.mark.asyncio
@@ -442,3 +443,24 @@ async def test_a_failed_late_read_keeps_the_stored_window(
     labels = body[SESSION_INIT_PAYLOAD_KEY]["snapshot"]["labels"]
     assert labels[AUTO_COMPACT_WINDOW_LABEL_KEY] == "90000"
     assert any("failed" in record.getMessage() for record in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_switching_factory_off_clears_the_persisted_window_on_restart(
+    runtime_init: None, db_uri: str, tmp_path: Path
+) -> None:
+    """A role with a window persisted while Factory was on launches with none once it is off."""
+    conversation = _reviewer_session(db_uri)
+    conversation = replace(
+        conversation, labels={**conversation.labels, AUTO_COMPACT_WINDOW_LABEL_KEY: "120000"}
+    )
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        conversation.project_id, actor_user_id=None, changes={"enabled": False}
+    )
+    app = _app(db_uri, tmp_path, "factory")
+    async with app.router.lifespan_context(app):
+        payload = build_runner_session_init_payload(conversation, server_version="test")
+        body = await session_init_payload_with_window(payload, conversation)
+    assert (
+        AUTO_COMPACT_WINDOW_LABEL_KEY not in body[SESSION_INIT_PAYLOAD_KEY]["snapshot"]["labels"]
+    )

@@ -50,6 +50,7 @@ from omnigent.native.native_coding_agents import (
     native_coding_agent_for_terminal_name,
 )
 from omnigent.runner.routing import RunnerRouter, routing_host_id, routing_host_session
+from omnigent.runner.session_init_protocol import LaunchWindowState
 from omnigent.runner.session_prs import ASSOCIATION_REPLY
 from omnigent.runner.transports.ws_tunnel.frames import (
     BODY_CHUNK_MAX_BYTES,
@@ -2243,7 +2244,7 @@ def register_resources_routes(
             await asyncio.to_thread(router.require_runtime_support, conv)
         # The window comes from the server's own read, so a client's value never reaches the runner.
         # Only an identity session has a window, so other sessions skip the read.
-        window = (
+        launch = (
             await session_init_launch_window(conv)
             if PROJECT_IDENTITY_LABEL_KEY in (conv.labels or {})
             else None
@@ -2251,8 +2252,11 @@ def register_resources_routes(
         forwarded = {
             key: value for key, value in body.items() if key != AUTO_COMPACT_WINDOW_REQUEST_KEY
         }
-        if window is not None:
-            forwarded[AUTO_COMPACT_WINDOW_REQUEST_KEY] = window
+        if launch is not None and launch.state is LaunchWindowState.DISABLED:
+            # An explicit null tells the runner the window is off, not merely unknown.
+            forwarded[AUTO_COMPACT_WINDOW_REQUEST_KEY] = None
+        elif launch is not None and launch.auto_compact_window is not None:
+            forwarded[AUTO_COMPACT_WINDOW_REQUEST_KEY] = launch.auto_compact_window
         status, payload = await _proxy_post_to_runner(
             session_id,
             path,

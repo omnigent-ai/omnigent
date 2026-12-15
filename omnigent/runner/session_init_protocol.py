@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
+from enum import Enum
 from typing import Literal, TypeAlias
 from uuid import uuid4
 
@@ -134,24 +136,39 @@ def _launch_labels(conversation: Conversation, auto_compact_window: int | None) 
     return labels
 
 
-def with_launch_window(
-    payload: dict[str, object], auto_compact_window: int | None
-) -> dict[str, object]:
-    """*payload* with its snapshot labels carrying the session's resolved launch window.
+class LaunchWindowState(Enum):
+    """How a session's launch window was read: not read, resolved, or explicitly off."""
 
-    Applied after the providers' read, which resolves the window alongside the
-    instructions. ``None`` keeps the labels the payload was built with.
+    UNREAD = "unread"
+    RESOLVED = "resolved"
+    DISABLED = "disabled"
+
+
+@dataclass
+class SessionInitLaunch:
+    """Launch settings a provider resolves in the same read as its instructions."""
+
+    state: LaunchWindowState = LaunchWindowState.UNREAD
+    auto_compact_window: int | None = None
+
+
+def with_launch_window(payload: dict[str, object], launch: SessionInitLaunch) -> dict[str, object]:
+    """*payload* with its snapshot labels set to the launch's window, or stripped when off.
+
+    A launch that wasn't read keeps the labels the payload was built with, so a failed
+    lookup falls back to the stored window.
     """
     envelope = payload.get(SESSION_INIT_PAYLOAD_KEY)
-    if auto_compact_window is None or not isinstance(envelope, dict):
+    if launch.state is LaunchWindowState.UNREAD or not isinstance(envelope, dict):
         return payload
     snapshot = envelope.get("snapshot")
     if not isinstance(snapshot, dict):
         return payload
-    labels = {
-        **snapshot.get("labels", {}),
-        AUTO_COMPACT_WINDOW_LABEL_KEY: str(auto_compact_window),
-    }
+    labels = dict(snapshot.get("labels", {}))
+    if launch.state is LaunchWindowState.DISABLED or launch.auto_compact_window is None:
+        labels.pop(AUTO_COMPACT_WINDOW_LABEL_KEY, None)
+    else:
+        labels[AUTO_COMPACT_WINDOW_LABEL_KEY] = str(launch.auto_compact_window)
     return {
         **payload,
         SESSION_INIT_PAYLOAD_KEY: {**envelope, "snapshot": {**snapshot, "labels": labels}},
