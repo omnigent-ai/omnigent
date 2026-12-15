@@ -141,7 +141,7 @@ def _add_stale_subscriber(conversation_id: str) -> Any:
     stale_loop = asyncio.new_event_loop()
     stale_subscriber = session_stream._Subscriber(stale_loop, topic)
     stale_loop.close()
-    topic.subscribers = frozenset({stale_subscriber})
+    topic.subscribers.add(stale_subscriber)
     return stale_subscriber
 
 
@@ -189,7 +189,7 @@ def test_schedule_delivery_does_not_count_already_removed_subscriber() -> None:
     loop = asyncio.new_event_loop()
     topic = session_stream._Topic()
     subscriber = session_stream._Subscriber(loop, topic)
-    topic.subscribers = frozenset({subscriber})
+    topic.subscribers.add(subscriber)
     try:
         claimed = session_stream._claim(topic, positioned=True)
         assert claimed is not None
@@ -698,6 +698,24 @@ async def test_publishes_wait_only_on_their_own_conversations_lock() -> None:
     finally:
         await busy.aclose()
         await quiet.aclose()
+
+
+@pytest.mark.asyncio
+async def test_joining_and_leaving_change_the_subscriber_set_in_place() -> None:
+    """Joins and leaves add or discard one slot; neither copies the subscriber set."""
+    conv_id = "conv_in_place_membership"
+    first = session_stream.subscribe(conv_id, ready_event={"type": "test.ready"})
+    await anext(first)
+    topic = session_stream._subscribers[conv_id]
+    members = topic.subscribers
+    second = session_stream.subscribe(conv_id, ready_event={"type": "test.ready"})
+    await anext(second)
+    assert topic.subscribers is members and len(members) == 2
+    await second.aclose()
+    assert topic.subscribers is members and len(members) == 1
+    await first.aclose()
+    assert topic.subscribers is members and not members
+    assert conv_id not in session_stream._subscribers
 
 
 @pytest.mark.asyncio

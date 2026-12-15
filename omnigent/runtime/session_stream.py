@@ -101,8 +101,8 @@ class _Topic:
     """
     One conversation's live subscribers, and how many events they have been sent.
 
-    A publisher holds ``lock`` only to number its item and take the subscriber
-    set, and delivers into each subscriber's own mailbox after releasing it, so
+    A publisher holds ``lock`` only to number its item and snapshot the
+    subscriber set, and delivers into each subscriber's own mailbox after releasing it, so
     the event loop never waits on a broadcast to join, leave or consume. Items
     are numbered in one order for every subscriber, and each consumer takes its
     items in that order, so concurrent broadcasts can't reorder a subscriber's
@@ -111,8 +111,8 @@ class _Topic:
     :param token: Random per topic, so positions from different topics never
         compare: a conversation whose last subscriber left starts a new topic.
     :param lock: Guards ``subscribers``, ``seq``, ``ticket`` and ``closed``.
-    :param subscribers: The subscribers' mailboxes. Replaced, never changed in
-        place, so a publisher takes it without copying.
+    :param subscribers: The subscribers' mailboxes. Joining and leaving add or
+        discard one, so neither copies the set.
     :param seq: Sequence number of the last event sent to them; ``0`` before any.
     :param ticket: Number of the last item handed out, positioned or not,
         including end-of-stream sentinels; ``0`` before any.
@@ -122,7 +122,7 @@ class _Topic:
 
     token: str = field(default_factory=lambda: secrets.token_hex(8))
     lock: threading.Lock = field(default_factory=threading.Lock)
-    subscribers: frozenset[_Subscriber] = frozenset()
+    subscribers: set[_Subscriber] = field(default_factory=set)
     seq: int = 0
     ticket: int = 0
     closed: bool = False
@@ -217,22 +217,22 @@ _subscribers: WorkspaceScopedCache[str, _Topic] = WorkspaceScopedCache()
 def _discard(topic: _Topic, subscriber: _Subscriber) -> None:
     """Drop a slot; the topic's last one retires it. Takes ``topic.lock``."""
     with topic.lock:
-        if subscriber in topic.subscribers:
-            topic.subscribers = topic.subscribers - {subscriber}
-            if not topic.subscribers:
-                topic.closed = True
+        topic.subscribers.discard(subscriber)
+        if not topic.subscribers:
+            topic.closed = True
     subscriber.leave()
 
 
 def _claim(
     topic: _Topic, *, positioned: bool
-) -> tuple[int, int | None, frozenset[_Subscriber]] | None:
+) -> tuple[int, int | None, tuple[_Subscriber, ...]] | None:
     """
     Number the next item for *topic*'s subscribers, under ``topic.lock``.
 
     :param positioned: Whether the item takes the next stream position.
     :returns: Its ticket, its sequence number (``None`` when not positioned) and
-        the subscribers to deliver it to; ``None`` when the topic has retired.
+        a snapshot of the subscribers to deliver it to; ``None`` when the topic
+        has retired.
     """
     with topic.lock:
         if topic.closed:
@@ -242,7 +242,7 @@ def _claim(
         if positioned:
             topic.seq += 1
             seq = topic.seq
-        return topic.ticket, seq, topic.subscribers
+        return topic.ticket, seq, tuple(topic.subscribers)
 
 
 def _deliver(topic: _Topic, subscribers: Iterable[_Subscriber], ticket: int, item: _Item) -> int:
@@ -855,7 +855,7 @@ def _join(conversation_id: str, loop: asyncio.AbstractEventLoop) -> tuple[_Subsc
         with topic.lock:
             if not topic.closed:
                 entry = _Subscriber(loop, topic, next_ticket=topic.ticket + 1)
-                topic.subscribers = topic.subscribers | {entry}
+                topic.subscribers.add(entry)
                 return entry, topic.seq
 
 
