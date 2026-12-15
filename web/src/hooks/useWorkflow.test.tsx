@@ -167,7 +167,6 @@ describe("useWorkflowRuns live refresh", () => {
   it.each([
     { name: "empty", history: [] },
     { name: "completed", history: [COMPLETED_RUN] },
-    { name: "historical", history: [{ ...RUNNING_RUN, is_current: false }] },
   ])(
     "discovers new runs with $name history and follows progress without remounting",
     async ({ history }) => {
@@ -260,6 +259,22 @@ describe("useWorkflowRuns live refresh", () => {
       name: "a running descendant from an older server",
       activity: { descendant_runs: [RUNNING_RUN] },
     },
+    {
+      name: "a historical run whose session is running",
+      activity: { is_current: false, session_status: "running" },
+    },
+    {
+      name: "a running session without a current-run marker",
+      activity: { is_current: undefined, session_status: "running" },
+    },
+    {
+      name: "background work without a current-run marker",
+      activity: { is_current: undefined, background_work_running: true },
+    },
+    {
+      name: "a sandbox launch without a current-run marker",
+      activity: { is_current: undefined, sandbox_launching: true },
+    },
   ])("keeps the active cadence for $name", async ({ activity }) => {
     vi.mocked(authenticatedFetch).mockImplementation(async () =>
       Response.json({ data: [{ ...COMPLETED_RUN, ...activity }], next_cursor: null }),
@@ -269,6 +284,34 @@ describe("useWorkflowRuns live refresh", () => {
     expect(result.current.isSuccess).toBe(true);
     await act(() => vi.advanceTimersByTimeAsync(10_000));
     expect(authenticatedFetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps older loaded pages current while a run on them is active", async () => {
+    let completedSteps = 0;
+    vi.mocked(authenticatedFetch).mockImplementation(async (path) => {
+      const olderPage = new URL(String(path), "https://example.test").searchParams.has("before");
+      return Response.json({
+        data: olderPage
+          ? [{ ...RUNNING_RUN, progress: { ...RUNNING_RUN.progress, done: completedSteps } }]
+          : [COMPLETED_RUN],
+        next_cursor: olderPage ? null : "older",
+      });
+    });
+    const { result } = renderRuns();
+    await act(() => vi.advanceTimersByTimeAsync(1));
+    expect(result.current.isSuccess).toBe(true);
+    expect(result.current.hasNextPage).toBe(true);
+    await act(async () => {
+      await result.current.fetchNextPage();
+    });
+    await act(() => vi.advanceTimersByTimeAsync(1));
+    expect(result.current.data?.pages).toHaveLength(2);
+    expect(authenticatedFetch).toHaveBeenCalledTimes(2);
+
+    completedSteps = 1;
+    await act(() => vi.advanceTimersByTimeAsync(10_000));
+    expect(authenticatedFetch).toHaveBeenCalledTimes(4);
+    expect(result.current.data?.pages[1].runs[0].progress.done).toBe(1);
   });
 });
 

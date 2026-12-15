@@ -3,7 +3,7 @@ import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tansta
 import type { SavedWorkflow } from "@/hooks/useSavedWorkflows";
 import { authenticatedFetch } from "@/lib/identity";
 import type { JournalEntry, JournalPlanStep } from "@/lib/sessionJournal";
-import { isWorkflowRunWorking, type WorkflowRun } from "@/lib/workflowRuns";
+import type { WorkflowRun } from "@/lib/workflowRuns";
 import type { WorkflowStep } from "@/lib/workflowGraphLayout";
 import { ApiError, apiErrorFromResponse } from "@/lib/sessionsApi";
 
@@ -195,8 +195,11 @@ interface RunsPage {
 }
 
 function hasActiveWorkflowRun(run: WorkflowRun): boolean {
+  // Historical runs can belong to busy sessions; older servers omit is_current.
   return (
-    isWorkflowRunWorking(run) ||
+    run.sessionStatus === "running" ||
+    run.backgroundWorkRunning === true ||
+    run.sandboxLaunching === true ||
     (run.isCurrent && run.progress.needsInput > 0) ||
     run.descendantRunsActive === true ||
     (run.descendantRuns?.some(hasActiveWorkflowRun) ?? false)
