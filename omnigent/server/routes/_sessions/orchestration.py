@@ -179,6 +179,7 @@ from omnigent.server.bundles import (
     bundle_location,
     uploaded_agent_for,
     validate_agent_bundle,
+    validate_cross_user_agent,
 )
 from omnigent.server.creation_logging import creation_metadata, creation_stage, session_created
 from omnigent.server.failed_status_diagnostics import failed_status_intake_attributes
@@ -14451,6 +14452,8 @@ async def _create_session_from_existing_agent(
             permission_store=permission_store,
             conversation_store=conversation_store,
         )
+
+    await asyncio.to_thread(validate_cross_user_agent, agent, user_id, artifact_store)
 
     # Routing on a native pane whose CLI is not AI-Gateway-backed can never
     # apply, so an explicit request for it is an error rather than a session
