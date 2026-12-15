@@ -268,6 +268,16 @@ async def restore_pending_inputs(
 
 
 @dataclass
+class _SoonestHoldEnd:
+    """The earliest hold end one host scan has seen, so a scan keeps one deadline, not a list."""
+
+    end: float | None = None
+
+    def record(self, hold_end: float) -> None:
+        self.end = hold_end if self.end is None else min(self.end, hold_end)
+
+
+@dataclass
 class StartupInputContext:
     """The accepted sender's identity, independent of the browser's lifetime."""
 
@@ -1093,7 +1103,7 @@ class ManagedStartupInputs:
             after = None
             idle_delay = 0.25
             scan_busy = False
-            scan_hold_ends: list[float] = []
+            scan_hold = _SoonestHoldEnd()
             while self.hosts.get(host_id) is connection:
                 if not _feature_enabled(app, Feature.HOST_SAVED_INPUT_SCAN):
                     return
@@ -1112,7 +1122,7 @@ class ManagedStartupInputs:
                             session_id,
                             connection,
                             housekeeping_enabled=housekeeping_enabled,
-                            hold_ends=scan_hold_ends,
+                            hold=scan_hold,
                         )
                     after = next_after
                 except Exception:
@@ -1125,9 +1135,9 @@ class ManagedStartupInputs:
                     scan_busy = False
                     wait = idle_delay
                     # Wake when the earliest withheld echo's hold ends, if that is sooner.
-                    if scan_hold_ends:
-                        wait = max(0.0, min(wait, min(scan_hold_ends) - time.time()))
-                    scan_hold_ends = []
+                    if scan_hold.end is not None:
+                        wait = max(0.0, min(wait, scan_hold.end - time.time()))
+                    scan_hold = _SoonestHoldEnd()
                 woken = False
                 with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(wake.wait(), timeout=wait)
@@ -1447,11 +1457,11 @@ class ManagedStartupInputs:
         connection: HostConnection,
         *,
         housekeeping_enabled: bool | None = None,
-        hold_ends: list[float] | None = None,
+        hold: _SoonestHoldEnd | None = None,
     ) -> bool:
         """Advance one session's startup here; return whether work is in flight.
 
-        A withheld echo's hold end is appended to ``hold_ends`` when one holds back the next input.
+        A withheld echo's hold end is recorded on ``hold`` when one holds back the next input.
         """
         conv = await asyncio.to_thread(self.conversations.get_conversation, session_id)
         if conv is None or conv.host_id != connection.host_id:
@@ -1477,11 +1487,11 @@ class ManagedStartupInputs:
                 return False
             await self._finish(session_id)
         # Same order as the drain: a refused input is skipped, and a submitted one
-        # holds back the inputs behind it for its hold. Its end goes to hold_ends.
+        # holds back the inputs behind it for its hold. Its end is recorded on hold.
         if any(item.status != "failed" for item in items):
             deliver, hold_end = self._next_input(app, session_id, conv, items)
-            if hold_end is not None and hold_ends is not None:
-                hold_ends.append(hold_end)
+            if hold_end is not None and hold is not None:
+                hold.record(hold_end)
             if deliver is None:
                 return False
             # Delivered even without the label: a message saved while the label

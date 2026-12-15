@@ -2644,6 +2644,37 @@ async def test_withheld_echo_holds_later_inputs_for_one_hold_period(
         await startup.shutdown()
 
 
+@pytest.mark.parametrize("saved_message_delivery", [True, False], ids=["flag_on", "flag_off"])
+async def test_live_sends_settle_fifo_when_no_saved_input_awaits_an_echo(
+    startup_env: _Env, saved_message_delivery: bool
+) -> None:
+    """A failed saved row leaves the label ready; two live sends settle without a duplicate."""
+    env = startup_env
+    flags = {"OMNIGENT_FEATURES": "saved_message_delivery"} if saved_message_delivery else {}
+    env.app.state.feature_flags = resolve_feature_flags(flags)
+    session_id = await _create(env, name=CLAUDE_NATIVE_CODING_AGENT.agent_name, initial_input=None)
+    _tunnel_runner(env, session_id)
+    _saved_input(env.conv_store, session_id, "failed")
+    env.conv_store.set_labels(session_id, {STARTUP_LABEL: "ready"})
+    first_text, second_text = "First live message", "Second live message"
+    reformatted = "First live message, reformatted"
+    live_texts = {first_text, reformatted, second_text}
+    for text in (first_text, second_text):
+        pending_inputs.record(session_id, [{"type": "input_text", "text": text}])
+    await _forwarder_echo(env.client, session_id, reformatted, "echo-first")
+    await _forwarder_echo(env.client, session_id, second_text, "echo-second")
+    items = (await env.client.get(f"/v1/sessions/{session_id}/items")).json()["data"]
+    assert [item for item in items if item.get("type") == "error"] == []
+    transcript = [
+        block["text"]
+        for item in items
+        if item.get("type") == "message"
+        for block in item.get("content", [])
+        if block.get("type") == "input_text" and block["text"] in live_texts
+    ]
+    assert transcript == [reformatted, second_text]
+
+
 async def test_unmatched_echo_settles_no_saved_input_while_several_await_echoes(
     startup_env: _Env, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2685,37 +2716,45 @@ async def test_host_worker_wakes_at_a_withheld_echo_hold_end_not_the_idle_backof
     clock = _VirtualDrainClock(start, end=start + 1.0)
     monkeypatch.setattr("omnigent.server.startup_inputs.time", clock.time_module())
     monkeypatch.setattr("omnigent.server.startup_inputs.asyncio", clock.asyncio_module())
-    session_id = await _create(env)
+    session_id = await _create(env, name=CLAUDE_NATIVE_CODING_AGENT.agent_name)
     _bind(env, session_id)
+    _tunnel_runner(env, session_id)
     host_id = env.conv_store.get_conversation(session_id).host_id
     connection = _connect_host(env, host_id)
     startup = env.app.state.startup_inputs
     clock.settle = lambda: asyncio.gather(*startup._deliveries.values(), return_exceptions=True)
-    submitted: list[str] = []
-    dispatched_at: dict[str, float] = {}
-    withholding = _withholding_dispatch(env, submitted)
+    # The fake runner answers every turn and records when it arrived; no echo is ever posted.
+    forwarded: list[tuple[str, float]] = []
 
-    async def dispatch(context: StartupInputContext, session_id: str, event: SessionEventInput):
-        dispatched_at[event.data["content"][-1]["text"]] = clock.now
-        return await withholding(context, session_id, event)
+    def accept(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if body.get("type") == "message":
+            forwarded.append((body["content"][-1]["text"], clock.now))
+        return httpx.Response(202, json={"queued": True})
 
-    startup.dispatch = dispatch
+    runner = httpx.AsyncClient(transport=httpx.MockTransport(accept), base_url="http://runner")
+
+    async def get_runner_client(*_: Any, **__: Any) -> httpx.AsyncClient:
+        return runner
+
+    monkeypatch.setattr("omnigent.server.routes.sessions._get_runner_client", get_runner_client)
     await startup.enqueue(
         session_id, _message_event("Second message"), user_id=None, headers=Headers(), first=False
     )
     await startup._recover_session(env.app, session_id, connection)
     await asyncio.gather(*startup._deliveries.values())
-    assert submitted == [_TEXT]
+    assert [text for text, _ in forwarded] == [_TEXT]
 
     startup.host_changed(env.app, host_id)
     [(_, worker, _)] = startup._workers.values()
     try:
         await asyncio.wait_for(asyncio.gather(worker, return_exceptions=True), timeout=10)
-        assert submitted == [_TEXT, "Second message"]
+        assert [text for text, _ in forwarded] == [_TEXT, "Second message"]
         # Released at the hold end, not after the 0.5 s idle wait.
-        assert dispatched_at["Second message"] - start == pytest.approx(hold_s)
+        assert forwarded[1][1] - start == pytest.approx(hold_s)
     finally:
         await startup.shutdown()
+        await runner.aclose()
 
 
 async def test_restart_keeps_a_withheld_echo_holding_later_inputs(
