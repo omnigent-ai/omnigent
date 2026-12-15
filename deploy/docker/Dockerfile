@@ -97,7 +97,9 @@ RUN pnpm install --frozen-lockfile --filter web
 
 COPY web/ ./web/
 ARG VITE_OMNIGENT_HOST_ROUTING=false
-RUN pnpm --filter web run build
+# pnpm 11's default verify-deps-before-run=install re-checks after COPY web/
+# refreshes manifest mtimes and runs an unfiltered install that pulls Electron.
+RUN pnpm --config.verify-deps-before-run=false --filter web run build
 
 # ── Python builder (shared: server + host) ──────────────
 # Installs the package (and its transitive native-extension deps) into
