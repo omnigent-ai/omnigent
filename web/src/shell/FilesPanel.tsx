@@ -22,6 +22,7 @@ import {
   relativizeToWorkspace,
   useWorkspaceChangedFiles,
   useWorkspaceAllFiles,
+  useFilesTreeAutoRefresh,
   useWorkspaceAsleep,
   useWorkspaceEnvironment,
   useWorkspaceFileSearch,
@@ -79,6 +80,11 @@ interface FilesPanelProps {
    * split layout rather than a drawer.
    */
   frameless?: boolean;
+  /**
+   * Whether the panel is on screen. A panel kept mounted behind another view
+   * passes false so its tree stops refreshing itself.
+   */
+  visible?: boolean;
 }
 
 interface QueryStatus {
@@ -264,6 +270,7 @@ export const FilesPanel = memo(function FilesPanel({
   onSortChange,
   onClose,
   frameless,
+  visible = true,
 }: FilesPanelProps) {
   const { conversationId: routeId } = useParams<{ conversationId: string }>();
   const conversationId = sessionId ?? routeId;
@@ -379,7 +386,15 @@ export const FilesPanel = memo(function FilesPanel({
     [onFileSelect, locationParam],
   );
 
-  const allFilesQuery = useWorkspaceAllFiles(conversationId, { enabled: !flatView }, locationParam);
+  // Search results replace the tree, so only the browsed tree refreshes itself.
+  const autoRefresh = useFilesTreeAutoRefresh(
+    visible && !flatView && debouncedTreeSearch.trim() === "",
+  );
+  const allFilesQuery = useWorkspaceAllFiles(
+    conversationId,
+    { enabled: !flatView, autoRefresh },
+    locationParam,
+  );
   // A refused location must say so on the bar. Rendering an empty tree instead
   // would read as "this directory is empty", which is a different fact.
   const unreachable =
@@ -730,6 +745,7 @@ export const FilesPanel = memo(function FilesPanel({
             onExitSearch={exitTreeSearch}
             scrollParentRef={scrollRef}
             refreshToken={directoryRefreshToken}
+            autoRefresh={autoRefresh}
           />
         )}
       </section>

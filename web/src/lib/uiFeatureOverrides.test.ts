@@ -165,6 +165,24 @@ describe("UI feature overrides", () => {
     },
   );
 
+  it.each([
+    { served: false, override: true },
+    { served: true, override: false },
+  ])(
+    "overrides Files tree auto-refresh from $served to $override and back to the server's value",
+    ({ served, override }) => {
+      const reported = info({ quick_pick_palette: true, files_tree_auto_refresh: served });
+      expect(isFeatureEnabled(reported, "files_tree_auto_refresh")).toBe(served);
+      expect(writeUiFeatureOverride("files_tree_auto_refresh", override)).toBe(true);
+      expect(isFeatureEnabled(reported, "files_tree_auto_refresh")).toBe(override);
+      expect(
+        activeUiFeatureOverrides(reported).map(({ feature, value }) => [feature, value]),
+      ).toEqual([["files_tree_auto_refresh", override]]);
+      expect(writeUiFeatureOverride("files_tree_auto_refresh", null)).toBe(true);
+      expect(isFeatureEnabled(reported, "files_tree_auto_refresh")).toBe(served);
+    },
+  );
+
   it("gives floating panes no override of its own", () => {
     localStorage.setItem(key, JSON.stringify({ floating_panes: true }));
     expect(readUiFeatureOverrides()).toEqual({});

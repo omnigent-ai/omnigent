@@ -29,7 +29,11 @@ import { useChatStore } from "@/store/chatStore";
 import type { Session } from "@/lib/types";
 import {
   type WorkspaceEnvironment,
+  FILES_TREE_FAILING_POLL_MS,
+  FILES_TREE_POLL_MS,
   LISTING_ENTRY_LIMIT,
+  filesTreePollInterval,
+  useFilesTreeAutoRefresh,
   MAX_RUNNER_OFFLINE_RETRIES,
   RunnerOfflineError,
   browseLocationBase,
@@ -672,6 +676,148 @@ describe("useWorkspaceAllFiles gating", () => {
 
     expect(fetchMock).not.toHaveBeenCalled();
   });
+});
+
+describe("Files tree auto-refresh", () => {
+  const ROOT_LISTING = "/v1/sessions/conv_poll/resources/environments/default/filesystem?";
+  const SRC_LISTING = "/v1/sessions/conv_poll/resources/environments/default/filesystem/src?";
+
+  function TreeProbe({ autoRefresh }: { autoRefresh: boolean }) {
+    useWorkspaceAllFiles("conv_poll", { autoRefresh });
+    useWorkspaceDirectories("conv_poll", ["src"], "", 0, false, autoRefresh);
+    return null;
+  }
+
+  function listingCalls(prefix: string): number {
+    return fetchMock.mock.calls.filter(([url]) => String(url).startsWith(prefix)).length;
+  }
+
+  function serveWorkspace(listing: (url: string) => Response = filesystemListResponse) {
+    fetchMock.mockImplementation(async (url: string) =>
+      url.includes("/filesystem") ? listing(url) : environmentResponse(),
+    );
+  }
+
+  async function renderTree(autoRefresh: boolean) {
+    onlineMock.mockReturnValue(true);
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const view = render(
+      <Wrap>
+        <TreeProbe autoRefresh={autoRefresh} />
+      </Wrap>,
+    );
+    await waitFor(() => {
+      expect(listingCalls(ROOT_LISTING)).toBe(1);
+      expect(listingCalls(SRC_LISTING)).toBe(1);
+    });
+    return view;
+  }
+
+  it("re-reads the root and expanded folder listings while it is on", async () => {
+    serveWorkspace();
+    await renderTree(true);
+
+    await vi.advanceTimersByTimeAsync(FILES_TREE_POLL_MS * 2 + 100);
+
+    expect(listingCalls(ROOT_LISTING)).toBe(3);
+    expect(listingCalls(SRC_LISTING)).toBe(3);
+  });
+
+  it("reads each listing once while it is off", async () => {
+    serveWorkspace();
+    await renderTree(false);
+
+    await vi.advanceTimersByTimeAsync(FILES_TREE_POLL_MS * 3);
+
+    expect(listingCalls(ROOT_LISTING)).toBe(1);
+    expect(listingCalls(SRC_LISTING)).toBe(1);
+  });
+
+  it("stops re-reading once the tree leaves the screen", async () => {
+    serveWorkspace();
+    const view = await renderTree(true);
+    await vi.advanceTimersByTimeAsync(FILES_TREE_POLL_MS + 100);
+    expect(listingCalls(ROOT_LISTING)).toBe(2);
+
+    view.rerender(
+      <Wrap>
+        <TreeProbe autoRefresh={false} />
+      </Wrap>,
+    );
+    const rootReads = listingCalls(ROOT_LISTING);
+    const folderReads = listingCalls(SRC_LISTING);
+    await vi.advanceTimersByTimeAsync(FILES_TREE_POLL_MS * 3);
+
+    expect(listingCalls(ROOT_LISTING)).toBe(rootReads);
+    expect(listingCalls(SRC_LISTING)).toBe(folderReads);
+  });
+
+  it("slows down after a failed read", async () => {
+    serveWorkspace((url) =>
+      url.startsWith(SRC_LISTING)
+        ? jsonResponse({ code: "internal", message: "listing failed" }, 500)
+        : filesystemListResponse(),
+    );
+    await renderTree(true);
+
+    await vi.advanceTimersByTimeAsync(FILES_TREE_FAILING_POLL_MS - 1_000);
+    expect(listingCalls(SRC_LISTING)).toBe(1);
+    expect(listingCalls(ROOT_LISTING)).toBeGreaterThan(1);
+
+    await vi.advanceTimersByTimeAsync(1_100);
+    expect(listingCalls(SRC_LISTING)).toBe(2);
+  });
+});
+
+describe("filesTreePollInterval", () => {
+  const entries = (count: number) =>
+    Array.from({ length: count }, (_, index) => ({
+      path: `file-${index}`,
+      name: `file-${index}`,
+      type: "file" as const,
+      bytes: 0,
+      modified_at: null,
+    }));
+
+  it("re-reads a listing of up to one page every few seconds", () => {
+    expect(filesTreePollInterval(undefined, false)).toBe(FILES_TREE_POLL_MS);
+    expect(filesTreePollInterval(entries(1000), false)).toBe(FILES_TREE_POLL_MS);
+  });
+
+  it("waits longer after a failure", () => {
+    expect(filesTreePollInterval(entries(3), true)).toBe(FILES_TREE_FAILING_POLL_MS);
+  });
+
+  it("leaves a listing of more than one page to manual refresh", () => {
+    expect(filesTreePollInterval(entries(1001), false)).toBe(false);
+    expect(filesTreePollInterval(entries(1001), true)).toBe(false);
+  });
+});
+
+describe("useFilesTreeAutoRefresh", () => {
+  function withFlag(enabled: boolean) {
+    return ({ children }: { children: ReactNode }) => (
+      <CapabilitiesProvider
+        info={{ ...FALLBACK_SERVER_INFO, features: { files_tree_auto_refresh: enabled } }}
+      >
+        {children}
+      </CapabilitiesProvider>
+    );
+  }
+
+  it.each([
+    { flag: true, onScreen: true, expected: true },
+    { flag: true, onScreen: false, expected: false },
+    { flag: false, onScreen: true, expected: false },
+  ])(
+    "is $expected with the flag $flag and the tree on screen $onScreen",
+    ({ flag, onScreen, expected }) => {
+      const { result } = renderHook(() => useFilesTreeAutoRefresh(onScreen), {
+        wrapper: withFlag(flag),
+      });
+      expect(result.current).toBe(expected);
+    },
+  );
 });
 
 describe("useWorkspaceAllFiles while ignored files are toggled", () => {

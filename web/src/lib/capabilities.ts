@@ -100,6 +100,7 @@ export type FeatureKey =
   | "terminal_theme_colors"
   | "terminal_file_upload"
   | "comparison_patch_diffs"
+  | "files_tree_auto_refresh"
   | "github_read_budget";
 
 /** Deployment-wide release-feature values advertised by the server. */

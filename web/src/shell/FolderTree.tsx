@@ -444,6 +444,7 @@ function FolderTreeInner({
   onExitSearch,
   scrollParentRef,
   refreshToken = 0,
+  autoRefresh = false,
 }: {
   files: WorkspaceFile[] | undefined;
   isLoading: boolean;
@@ -502,6 +503,8 @@ function FolderTreeInner({
   scrollParentRef?: RefObject<HTMLElement | null>;
   /** Changes when the user explicitly refreshes expanded directory listings. */
   refreshToken?: number;
+  /** Re-read expanded directory listings on a timer while the tree is on screen. */
+  autoRefresh?: boolean;
 }) {
   // Initialise from the module-level cache so expanded state survives
   // unmount/remount (e.g. opening the FileViewer and navigating back).
@@ -717,7 +720,14 @@ function FolderTreeInner({
   // all the way down, and it converges the same whether listings arrive async
   // or are already cached.
   const [lazyPaths, setLazyPaths] = useState<string[]>([]);
-  const dirData = useWorkspaceDirectories(conversationId, lazyPaths, browseLocation, refreshToken);
+  const dirData = useWorkspaceDirectories(
+    conversationId,
+    lazyPaths,
+    browseLocation,
+    refreshToken,
+    false,
+    autoRefresh,
+  );
   useEffect(() => {
     const next = visibleTree
       ? expandedLazyPaths(visibleTree, expandedPaths, showHidden, sort, dirData)

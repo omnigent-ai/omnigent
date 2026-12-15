@@ -122,6 +122,8 @@ interface WorkspaceQueryOptions {
   hideIgnored?: boolean;
   /** Search only Git's index, never walking the disk; see `FileSearchOptions.indexedOnly`. */
   indexedOnly?: boolean;
+  /** Re-read the listing on a timer; see {@link filesTreePollInterval}. */
+  autoRefresh?: boolean;
 }
 
 /** The end of a listing's query key: listings that hide ignored files are cached apart. */
@@ -482,6 +484,32 @@ const LISTING_PAGE_SIZE = 1000;
 /** Where a folder listing stops, so a runaway folder can't stall the tree. */
 export const LISTING_ENTRY_LIMIT = 50_000;
 
+/** How often the Files tree re-reads a listing while it is on screen. */
+export const FILES_TREE_POLL_MS = 5_000;
+/** The slower pace after a failed read, so an unreachable runner isn't asked every few seconds. */
+export const FILES_TREE_FAILING_POLL_MS = 30_000;
+
+/**
+ * When to re-read a Files tree listing next, or `false` to stop: a folder of more than one
+ * page costs several requests per pass, so it refreshes only on demand.
+ */
+export function filesTreePollInterval(
+  entries: readonly WorkspaceFile[] | undefined,
+  failing: boolean,
+): number | false {
+  if (entries && entries.length > LISTING_PAGE_SIZE) return false;
+  return failing ? FILES_TREE_FAILING_POLL_MS : FILES_TREE_POLL_MS;
+}
+
+/**
+ * Whether the Files tree should re-read its listings on a timer: only while it is
+ * `onScreen` and the `files_tree_auto_refresh` flag is on.
+ */
+export function useFilesTreeAutoRefresh(onScreen: boolean): boolean {
+  const enabled = isFeatureEnabled(useServerInfo(), "files_tree_auto_refresh");
+  return onScreen && enabled;
+}
+
 /** A folder's entries; `cutOff` marks a listing that stopped with more entries past it. */
 export type WorkspaceListing = WorkspaceFile[] & { readonly cutOff?: true };
 
@@ -662,6 +690,7 @@ export function useWorkspaceAllFiles(
 ) {
   const queryEnabled = options.enabled ?? true;
   const hideIgnored = options.hideIgnored ?? false;
+  const autoRefresh = options.autoRefresh ?? false;
   const serveable = useWorkspaceServeable(conversationId);
   const retry = useRunnerOfflineRetry(useRunnerRecovering(conversationId));
   const environmentQuery = useWorkspaceEnvironment(conversationId, {
@@ -690,6 +719,12 @@ export function useWorkspaceAllFiles(
         ? previous
         : undefined,
     staleTime: 30_000,
+    refetchInterval: autoRefresh
+      ? (query) =>
+          query.state.data?.available === false
+            ? false
+            : filesTreePollInterval(query.state.data?.data, query.state.status === "error")
+      : false,
   });
 }
 
@@ -1523,6 +1558,7 @@ export function useWorkspaceDirectories(
   location = "",
   refreshToken = 0,
   hideIgnored = false,
+  autoRefresh = false,
 ): Map<string, DirectoryResult> {
   const serveable = useWorkspaceServeable(conversationId);
   const enabled = !!conversationId && serveable !== false;
@@ -1579,6 +1615,10 @@ export function useWorkspaceDirectories(
         ),
       retry,
       enabled,
+      refetchInterval: autoRefresh
+        ? (query: { state: { data?: WorkspaceFile[]; status: string } }) =>
+            filesTreePollInterval(query.state.data, query.state.status === "error")
+        : false,
     })),
     combine,
   });
