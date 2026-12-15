@@ -2093,6 +2093,32 @@ async def test_session_mode_is_not_sent_when_unneeded(modes: object) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["unavailable", "error-reply", "transport"])
+async def test_plan_mode_must_be_active_before_any_prompt(failure: str) -> None:
+    """A retry after failed setup must not reuse an ordinary execution session."""
+    ex = _stance_executor("plan")
+    ex._proc = Mock(returncode=None)
+    ex._initialized = True
+    ex._send = AsyncMock(side_effect=AssertionError("prompt sent outside plan mode"))
+    session: dict[str, object] = {"sessionId": "s-1"}
+    replies: list[object] = [{"result": session}]
+    if failure != "unavailable":
+        session["modes"] = {"currentModeId": "default", "availableModes": [{"id": "plan"}]}
+        replies.append(
+            OSError("pipe closed") if failure == "transport" else {"error": {"message": "no mode"}}
+        )
+    ex._rpc = AsyncMock(side_effect=replies * 2)
+    for _ in range(2):
+        events = [
+            event async for event in ex.run_turn([{"role": "user", "content": "plan"}], [], "")
+        ]
+        assert isinstance(events[-1], ExecutorError)
+        assert "plan" in events[-1].message
+        assert ex._session_id is None
+    ex._send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["error-reply", "transport"])
 async def test_refused_session_mode_does_not_fail_the_session(
     tmp_path: Path, failure: str
