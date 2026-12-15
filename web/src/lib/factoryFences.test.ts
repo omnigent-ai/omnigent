@@ -76,23 +76,38 @@ describe("a factory-team block", () => {
         { id: engineer, summary: "Builds the feature 🚀" },
       ],
     });
-    expect(team({ roles: [{ id: reviewer, summary: "x" }] })).toEqual({
-      kind: "team",
-      roles: [{ id: reviewer, summary: "x" }],
-    });
+    for (const title of [undefined, null]) {
+      expect(team({ title, roles: [{ id: reviewer, summary: "x" }] })).toEqual({
+        kind: "team",
+        roles: [{ id: reviewer, summary: "x" }],
+      });
+    }
   });
 
+  // Each emoji is two UTF-16 units, so this only fits if characters are what's counted.
   it("counts a summary's characters, so the limit itself still fits", () => {
-    const longest = "é".repeat(TEAM_FENCE_SUMMARY_MAX_CHARS);
+    const longest = "🚀".repeat(TEAM_FENCE_SUMMARY_MAX_CHARS);
     expect(team({ roles: [{ id: engineer, summary: longest }] })).not.toBeNull();
+    expect(team({ roles: [{ id: engineer, summary: `${longest}🚀` }] })).toBeNull();
   });
 
   const role = { id: engineer, summary: "Builds the feature" };
+  const roles = (count: number) =>
+    Array.from({ length: count }, (_, index) => ({
+      ...role,
+      id: index.toString(16).padStart(32, "0"),
+    }));
+
+  it("takes up to its limit of roles", () => {
+    const most = roles(TEAM_FENCE_MAX_ROLES);
+    expect(team({ roles: most })).toEqual({ kind: "team", roles: most });
+  });
+
   it.each([
     ["invalid JSON", "roles: []"],
     ["a list", JSON.stringify([role])],
     ["no roles", JSON.stringify({ roles: [] })],
-    ["too many roles", JSON.stringify({ roles: Array.from({ length: 21 }, () => role) })],
+    ["too many roles", JSON.stringify({ roles: roles(TEAM_FENCE_MAX_ROLES + 1) })],
     ["a short id", JSON.stringify({ roles: [{ ...role, id: "abc" }] })],
     ["an uppercase id", JSON.stringify({ roles: [{ ...role, id: "A".repeat(32) }] })],
     ["the same role twice", JSON.stringify({ roles: [role, role] })],
@@ -100,6 +115,8 @@ describe("a factory-team block", () => {
     ["a blank summary", JSON.stringify({ roles: [{ ...role, summary: "  " }] })],
     ["a long summary", JSON.stringify({ roles: [{ ...role, summary: "x".repeat(121) }] })],
     ["a summary on two lines", JSON.stringify({ roles: [{ ...role, summary: "One\nTwo" }] })],
+    ["a line separator", JSON.stringify({ roles: [{ ...role, summary: "One\u2028Two" }] })],
+    ["a paragraph separator", JSON.stringify({ roles: [{ ...role, summary: "One\u2029Two" }] })],
     ["a title that isn't text", JSON.stringify({ title: 3, roles: [role] })],
     ["a long title", JSON.stringify({ title: "x".repeat(81), roles: [role] })],
   ])("keeps a block with %s as code", (_case, body) => {

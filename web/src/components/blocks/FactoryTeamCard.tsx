@@ -9,6 +9,7 @@ import { sessionQueryOptions } from "@/hooks/useSession";
 import { factoryKeys, listIdentities, type ProjectIdentity } from "@/lib/factoryApi";
 import type { TeamFence } from "@/lib/factoryFences";
 import { Link } from "@/lib/routing";
+import { getSessionSlim } from "@/lib/sessionsApi";
 import { cn } from "@/lib/utils";
 import { FactoryAvatar } from "@/projectHome/FactoryAvatar";
 import { agentTeamsSearch } from "@/projectHome/FactoryProjectRules";
@@ -88,17 +89,23 @@ export function FactoryTeamCardView({
     const identity = byId.get(id);
     return identity ? [{ identity, summary }] : [];
   });
-  // Each badge shows the harness the role's session runs on.
+  // Each badge shows the harness the role's session runs on. That's all the card needs, so
+  // the read doesn't ask the server to refresh the session's runner-backed state.
   const sessions = useQueries({
-    queries: rows.map(({ identity }) => sessionQueryOptions(identity.active_session_id)),
+    queries: rows.map(({ identity: { active_session_id: sessionId } }) => ({
+      ...sessionQueryOptions(sessionId),
+      queryFn: () => getSessionSlim(sessionId as string),
+    })),
   });
   const title = fence.title ?? DEFAULT_TEAM_TITLE;
-  // As the mandate card does: a read only counts as loading while it fetches, so a failed
-  // or disabled one never leaves the card loading.
-  const loading = project === "loading" || (team.isPending && team.fetchStatus !== "idle");
+  // A read only counts as loading while a request is out: a failed or disabled one, or one
+  // paused while the browser is offline, never leaves the card loading.
+  const loading = project === "loading" || (team.isPending && team.fetchStatus === "fetching");
   if (loading) return <TeamCardFrame title={title} status="Loading…" />;
   // A role the block names but the team doesn't have, such as another project's, isn't shown.
-  if (ready === null || !team.isSuccess || rows.length !== fence.roles.length) return fallback;
+  // A failed refetch keeps the last team read, so a shown card stays a card.
+  if (ready === null || team.data === undefined || rows.length !== fence.roles.length)
+    return fallback;
   return (
     <TeamCardFrame title={title} status={rows.length === 1 ? "1 role" : `${rows.length} roles`}>
       {/* Not ul/li: the chat's markdown list styles would indent each row. */}
@@ -191,7 +198,10 @@ function TeamRow({
           className={cn("size-8 [&_[data-slot=avatar-fallback]]:text-xs", retired && "opacity-50")}
         />
         {harness && (
-          <span className="absolute -right-1 -bottom-1 grid size-4 place-items-center rounded-full border border-border/70 bg-background">
+          <span
+            data-testid="factory-team-harness"
+            className="absolute -right-1 -bottom-1 grid size-4 place-items-center rounded-full border border-border/70 bg-background"
+          >
             <ComposerAgentIcon agent={harness} className="size-2.5" />
           </span>
         )}
@@ -207,22 +217,24 @@ function TeamRow({
             {identity.name}
           </Link>
         ) : (
-          <span
-            className={cn(
-              "truncate text-sm font-medium",
-              retired ? "text-muted-foreground" : "text-foreground",
-            )}
-          >
-            {identity.name}
+          // The status sits on the name's line, so the summary below keeps the row's width.
+          <span className="flex min-w-0 items-baseline gap-1.5">
+            <span
+              className={cn(
+                "truncate text-sm font-medium",
+                retired ? "text-muted-foreground" : "text-foreground",
+              )}
+            >
+              {identity.name}
+            </span>
+            <span className="shrink-0 text-xs text-muted-foreground">
+              · {retired ? "Retired" : "No session yet"}
+            </span>
           </span>
         )}
-        <span className="truncate text-xs text-muted-foreground">{summary}</span>
+        {/* Wraps in full: the format's length cap keeps it to a few lines in the side panel. */}
+        <span className="text-xs break-words text-muted-foreground">{summary}</span>
       </span>
-      {(retired || sessionId === null) && (
-        <span className="shrink-0 text-xs text-muted-foreground">
-          {retired ? "Retired" : "No session yet"}
-        </span>
-      )}
       {project.canManage && (
         <Button
           asChild

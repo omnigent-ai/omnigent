@@ -63,12 +63,15 @@ function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-/** *value* as one trimmed plain line of 1 to *max* characters, counted as code points. */
+/**
+ * *value* as one trimmed plain line of 1 to *max* characters, counted as code points: no
+ * control characters, and no Unicode line or paragraph separators.
+ */
 function line(value: unknown, max: number): string | null {
   if (typeof value !== "string") return null;
   const text = value.trim();
   const length = [...text].length;
-  return length > 0 && length <= max && !/\p{Cc}/u.test(text) ? text : null;
+  return length > 0 && length <= max && !/[\p{Cc}\p{Zl}\p{Zp}]/u.test(text) ? text : null;
 }
 
 /**
@@ -91,7 +94,8 @@ function teamFence(value: Record<string, unknown>): TeamFence | null {
     seen.add(id);
     parsed.push({ id, summary });
   }
-  if (value.title === undefined) return { kind: "team", roles: parsed };
+  // A null title, as a model may write for one it left out, is no title.
+  if (value.title === undefined || value.title === null) return { kind: "team", roles: parsed };
   const title = line(value.title, TEAM_FENCE_TITLE_MAX_CHARS);
   return title === null ? null : { kind: "team", title, roles: parsed };
 }

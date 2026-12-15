@@ -1,4 +1,5 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+// Guards the chat's team card: when a factory-team block becomes one, what it reads, and its rows.
+import { onlineManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { MemoryRouter } from "react-router-dom";
@@ -98,7 +99,7 @@ describe("the team card", () => {
     expect(rows.map((row) => row.textContent)).toEqual([
       expect.stringContaining("OttoCoordinates the project"),
       expect.stringContaining("Frontend EngineerBuilds the interface"),
-      expect.stringContaining("QA EngineerTests the feature"),
+      expect.stringContaining("QA Engineer· No session yetTests the feature"),
     ]);
     // Each row opens the role's chat in the project's side panel.
     const engineer = within(rows[1]!).getByRole("link", { name: "Frontend Engineer" });
@@ -111,7 +112,19 @@ describe("the team card", () => {
     // A role with no session has nothing to open yet.
     expect(within(rows[2]!).queryByRole("link", { name: "QA Engineer" })).toBeNull();
     expect(rows[2]).toHaveTextContent("No session yet");
+    // A session's harness badges its role's avatar.
+    const badged = rows.map((row) => within(row).queryByTestId("factory-team-harness") !== null);
+    expect(badged).toEqual([true, true, false]);
     expect(requests).toEqual([]);
+  });
+
+  it("reads a badge's session without refreshing its runner state", async () => {
+    client.removeQueries({ queryKey: ["session", "engineer-1"] });
+    show();
+    await waitFor(() => expect(requests).toHaveLength(1));
+    const url = new URL(requests[0]!, "http://localhost");
+    expect(url.pathname).toBe("/v1/sessions/engineer-1");
+    expect(url.searchParams.has("refresh_state")).toBe(false);
   });
 
   it("offers Edit to owners and Managers only, in the team editor", () => {
@@ -171,6 +184,30 @@ describe("the team card", () => {
     show();
     expect(await screen.findByText("the block as code")).toBeVisible();
     expect(requests).toEqual([expect.stringContaining(`/projects/${PROJECT_ID}/identities`)]);
+  });
+
+  it("shows its loading frame while the team's read is out, and code while it's paused", async () => {
+    vi.stubGlobal("fetch", () => new Promise<Response>(() => {}));
+    client.removeQueries({ queryKey: factoryKeys.identities(PROJECT_ID) });
+    onlineManager.setOnline(false);
+    try {
+      show();
+      expect(screen.getByText("the block as code")).toBeVisible();
+    } finally {
+      onlineManager.setOnline(true);
+    }
+    expect(await screen.findByText("· Loading…")).toBeVisible();
+    expect(screen.queryByText("the block as code")).toBeNull();
+  });
+
+  it("stays a card when a later read of the team fails", async () => {
+    show();
+    await client.refetchQueries({ queryKey: factoryKeys.identities(PROJECT_ID) });
+    await waitFor(() =>
+      expect(client.getQueryState(factoryKeys.identities(PROJECT_ID))?.status).toBe("error"),
+    );
+    expect(screen.getByTestId("factory-team-card")).toBeVisible();
+    expect(screen.queryByText("the block as code")).toBeNull();
   });
 });
 
