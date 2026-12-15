@@ -401,6 +401,40 @@ describe("sub-agent timeline events", () => {
     ]);
   });
 
+  it.each(["parent_turn", "wake_turn", null])(
+    "groups a long activity burst before %s with bounded block inspections",
+    (responseId) => {
+      const notices = Array.from({ length: 512 }, (_, index) => notice(`notice_${index}`));
+      let inspections = 0;
+      const blocks = [
+        work,
+        ...notices,
+        ...(responseId === null ? [] : [text("reply", responseId, "Complete.")]),
+      ].map(
+        (block) =>
+          new Proxy(block, {
+            get(target, property, receiver) {
+              if (property === "type") inspections += 1;
+              return Reflect.get(target, property, receiver);
+            },
+          }),
+      );
+      const bubbles = buildBubbles(blocks, null);
+      // A generous per-block budget catches repeated scans without depending on machine speed.
+      expect(inspections).toBeLessThan(blocks.length * 128);
+      expect(bubbles).toHaveLength(responseId === "wake_turn" ? 2 : 1);
+      expect(bubbles.at(-1)).toMatchObject({
+        kind: "assistant",
+        responseId: responseId ?? "parent_turn",
+        items: [
+          ...(responseId === "wake_turn" ? [] : [{ kind: "tool" }]),
+          ...notices.map((block) => ({ kind: "subagent_activity", itemId: block.ctx.itemId })),
+          ...(responseId === null ? [] : [{ kind: "text", text: "Complete." }]),
+        ],
+      });
+    },
+  );
+
   it("keeps a late notice out of the turn's timing", () => {
     const stamped = (block: AnyBlock, createdAtS: number): AnyBlock => ({
       ...block,
@@ -1179,6 +1213,59 @@ describe("buildBubbles — bubble grouping", () => {
         message: "Native Codex requires the 'codex' CLI on PATH.",
       },
     ]);
+  });
+
+  it("retry block reaches the render item with its tool and error", () => {
+    const blocks: AnyBlock[] = [
+      {
+        type: "retry",
+        ctx: ctx({ itemId: null, responseId: "resp_retry" }),
+        source: "tool",
+        attempt: 2,
+        maxAttempts: 4,
+        delaySeconds: 1.5,
+        toolName: "web_search",
+        errorCode: "transient",
+        errorMessage: "rate limited",
+      },
+    ];
+
+    const asst = buildBubbles(blocks, null)[0] as Extract<Bubble, { kind: "assistant" }>;
+
+    expect(asst.items).toEqual([
+      {
+        kind: "retry",
+        itemId: null,
+        source: "tool",
+        attempt: 2,
+        maxAttempts: 4,
+        delaySeconds: 1.5,
+        toolName: "web_search",
+        errorCode: "transient",
+        errorMessage: "rate limited",
+      },
+    ]);
+  });
+
+  it("retry block without a tool or error leaves those render item fields absent", () => {
+    const blocks: AnyBlock[] = [
+      {
+        type: "retry",
+        ctx: ctx({ itemId: null, responseId: "resp_retry" }),
+        source: "llm",
+        attempt: 2,
+        maxAttempts: 3,
+        delaySeconds: 1,
+      },
+    ];
+
+    const asst = buildBubbles(blocks, null)[0] as Extract<Bubble, { kind: "assistant" }>;
+
+    expect(asst.items).toHaveLength(1);
+    expect(asst.items[0]).toMatchObject({ kind: "retry", source: "llm", attempt: 2 });
+    expect(asst.items[0]).not.toHaveProperty("toolName");
+    expect(asst.items[0]).not.toHaveProperty("errorCode");
+    expect(asst.items[0]).not.toHaveProperty("errorMessage");
   });
 
   it("error block level reaches the render item", () => {

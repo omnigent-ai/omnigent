@@ -7221,6 +7221,18 @@
             "default": null,
             "title": "Agent Id"
           },
+          "automatic_approval": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Automatic Approval"
+          },
           "cost_control_mode_override": {
             "anyOf": [
               {
@@ -9244,6 +9256,11 @@
             "title": "Single User",
             "type": "boolean"
           },
+          "smart_routing_automatic_approval": {
+            "default": true,
+            "title": "Smart Routing Automatic Approval",
+            "type": "boolean"
+          },
           "smart_routing_enabled": {
             "title": "Smart Routing Enabled",
             "type": "boolean"
@@ -10342,6 +10359,18 @@
           "agent_id": {
             "title": "Agent Id",
             "type": "string"
+          },
+          "automatic_approval": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Automatic Approval"
           },
           "cost_control_mode_override": {
             "anyOf": [
@@ -15864,6 +15893,17 @@
             "default": "project",
             "title": "Object",
             "type": "string"
+          },
+          "owner_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Owner Id"
           },
           "permission_level": {
             "format": "int64",

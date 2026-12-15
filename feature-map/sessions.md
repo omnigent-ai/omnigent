@@ -197,7 +197,11 @@ the header menu), and each place is a separate entry point.
   linked sessions. Details render the description as Markdown and show labels,
   the assignee, the open question (one-click answers for the person it waits on,
   a "Waiting on" line for others), each role's session status and related
-  tickets. **Edit title**, **Edit description** and **Add description** enter the
+  tickets. Both question cards render Markdown with clickable links. A bare `#N`
+  or `owner/repo#N` links to the ticket's own linked pull request when it matches
+  unambiguously, ignoring repository case. Azure DevOps PRs match bare numbers
+  only. Unknown numbers and non-matching repositories stay plain text.
+  **Edit title**, **Edit description** and **Add description** enter the
   chosen field; **Save** keeps refused input for retry. Press **Escape** or choose
   **Cancel** to discard inline edits and keep the comment draft. Inline edits
   resume after closing/reopening the ticket,
@@ -211,8 +215,10 @@ the header menu), and each place is a separate entry point.
   final and work updates, renders comments as Markdown with **Show more** for
   long ones, and folds runs of agent notes until opened or linked to. A long
   question on the ask card folds behind **Show more** and **Show less**, and
-  expands to the whole comment that raised it once that has loaded; **See the
-  full ask** links to, scrolls to and highlights that comment. The comment
+  expands to the whole comment that raised it once that has loaded. Markdown
+  formatting and links work both folded and expanded; following a question link
+  leaves its choices and folding alone. **See the full ask** links to, scrolls
+  to and highlights the comment. The comment
   box suggests the project's roles after "@" (a mention sends the comment to that
   role) and follows the normal composer send-key setting: Enter posts by default,
   Shift+Enter adds a line, and the alternate setting uses Ctrl/Cmd+Enter to post.
@@ -349,7 +355,7 @@ the header menu), and each place is a separate entry point.
   preview raster images, PDFs, Markdown and text or download files; Editors
   upload, move, delete and review them. HTML and SVG offer download only.
   Markdown uses hardened Factory prose: remote images are blocked and raw HTML
-  stays text. **Show source** exposes literal Markdown for text selection and
+  stays text. **View mode → Source** exposes literal Markdown for text selection and
   comments. Ticket → Attachments → **Upload file** accepts the server-supported
   image, PDF, text and code extensions. Large files stay download-only instead
   of allocating a browser preview.
@@ -849,8 +855,15 @@ the header menu), and each place is a separate entry point.
   page at every screen size through **Open chat** or **Respond**; browser Back
   returns to the selected ticket. A `?ticket=<ticket-id>&chat=<session-id>` URL opens
   the project side pane; Escape or **Close** returns to the ticket. The link button
-  copies the ticket's URL. Editors use **Edit labels** to add, replace or remove labels and
-  pick the role from **Assignee**. The person an open question waits on answers it
+  copies the ticket's URL. Long labels stay on one line, with the full text on hover or
+  focus. Editors use **+** after the labels to open a checklist with separate key
+  and value columns; long values show their full text on hover. Checking or
+  unchecking adds or removes a label. Arrow keys move between rows; Enter or Space
+  toggles them. **+ New label** opens a required **Key** and optional **Value**,
+  with **Add** and **Cancel**. Enter in either field adds the label; an existing
+  key shows a replacement note. Escape cancels the form first, then closes the
+  picker. The 20-label limit and server permissions for protected labels still
+  apply. They pick the role from **Assignee**. The person an open question waits on answers it
   with one of its choice buttons. Related tickets open in the panel, and file paths
   in the description open in the Lead's session when the viewer can read it.
   Under **Pull requests**, each linked PR opens on its code host and shows its
@@ -1260,7 +1273,7 @@ Projects header holds Grouping, Owner, Ordering, Property visibility and a separ
 Status, Harness, Created or Updated grouping, Projects is hidden and the funnel sits in the same spot on the
 first group's header. The Select sessions button sits beside it and selects
 project, Shared and Sessions rows together; the Sessions header keeps only New
-session. Owner defaults to Me; Others shows shared projects and sessions, and selecting both lists all accessible work. Owned folders keep their own management actions; shared projects are read-only links. Hovering a row opens
+session. Owner defaults to Me, which lists only owned projects; a picked Owner is remembered. While someone else's shared Factory project is open, the Projects list shows it temporarily with its owner's name and a trailing people icon button. Its tooltip and accessible name are Show projects shared with you; clicking it selects and remembers both Me and Others without opening the project. Others shows shared projects and sessions, and selecting both lists all accessible work. Owned folders keep their own management actions; shared projects are read-only links. Hovering a row opens
 its tooltip; the repo and PR rows load from the session's GitHub info only once
 the tooltip opens, and fall back to the PR the server stored for the session
 when the live lookup has none, with its age once that state is over five

@@ -112,6 +112,10 @@ class _RejectingProxy:
                 payload = json.dumps(rejection.body).encode()
                 self._respond(handler, rejection.status, rejection.headers, payload)
                 return
+        self._forward(handler, body)
+
+    def _forward(self, handler: BaseHTTPRequestHandler, body: bytes) -> None:
+        """Send *handler*'s request, whose *body* was already read, on and relay the answer."""
         headers = {k: v for k, v in handler.headers.items() if k.lower() not in _HOP_HEADERS}
         # Always the test's own server: the request path is appended to its fixed origin.
         upstream = self._backend.request(

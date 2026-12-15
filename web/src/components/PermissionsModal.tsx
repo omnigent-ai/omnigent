@@ -70,6 +70,7 @@ import type { Session } from "@/lib/types";
 import type { Space } from "@/spaces/api/spaceApi";
 import { spaceLink, spaceTemplateLink } from "@/spaces/ui/spaceNavigation";
 import { cn } from "@/lib/utils";
+import { isSupersededWrite } from "@/lib/supersededWrite";
 
 const PUBLIC_USER = "__public__";
 
@@ -319,7 +320,10 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
       );
       void queryClient.invalidateQueries({ queryKey: ["session", sessionId] });
     },
-    onError: (err: Error) => setError(err.message),
+    // A newer toggle replaced this one while it waited out a rate limit; it reports for itself.
+    onError: (err: Error) => {
+      if (!isSupersededWrite(err)) setError(err.message);
+    },
   });
   // Only a session with a workspace on disk has files to share; a plain
   // chat agent has none, so the toggle would be inert — hide it there.

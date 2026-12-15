@@ -126,10 +126,8 @@ def _build_app(
     db_uri: str,
     tmp_path: Path,
     *,
-    conversation_store: SqlAlchemyConversationStore | None = None,
     persistent: bool = False,
     one_time: bool = False,
-    retention: bool = False,
     retries: bool = False,
     overlap: bool = False,
     queue: bool = False,
@@ -142,15 +140,17 @@ def _build_app(
     workflows: bool = False,
     policies: bool = False,
     policy_store: bool | None = None,
+    sandbox_config: ManagedSandboxDeployment | None = None,
 ) -> FastAPI:
     from omnigent.server.auth import UnifiedAuthProvider
     from omnigent.stores.host_store import HostStore
 
     artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
     return create_app(
+        sandbox_config=sandbox_config,
         agent_store=SqlAlchemyAgentStore(db_uri),
         file_store=SqlAlchemyFileStore(db_uri),
-        conversation_store=conversation_store or SqlAlchemyConversationStore(db_uri),
+        conversation_store=SqlAlchemyConversationStore(db_uri),
         artifact_store=artifact_store,
         agent_cache=AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache"),
         permission_store=SqlAlchemyPermissionStore(db_uri),
@@ -174,7 +174,6 @@ def _build_app(
                     ("automations_v2" if persistent else "-automations_v2")
                     + ("" if automations_feature else ",-automations")
                     + (",one_time_automations" if one_time else "")
-                    + (",automation_idle_archive" if retention else "")
                     + (",automation_retries" if retries else "")
                     + (",automation_overlap_mode" if overlap else "")
                     + (",automation_overlap_queue" if queue else "")
@@ -185,14 +184,7 @@ def _build_app(
                 )
             }
         ),
-        server_config={
-            "scheduled_task_scheduler": {
-                "startup_retry_seconds": 0.01,
-                # Retention tests exercise the marker and lock coordination,
-                # which the wiring turns on only with a positive window.
-                **({"automation_idle_archive_seconds": 60} if retention else {}),
-            }
-        },
+        server_config={"scheduled_task_scheduler": {"startup_retry_seconds": 0.01}},
         scheduled_task_dispatch=(
             ScheduledTaskDispatchHooks(AsyncMock(), AsyncMock(return_value=None))
             if persistent
@@ -215,6 +207,9 @@ def auth_app(
     app = _build_app(
         db_uri,
         tmp_path,
+        sandbox_config=dataclasses.replace(_sandbox_deployment(), factory_allowed_providers=())
+        if param == "factory-provider"
+        else None,
         persistent=param
         in (
             True,
@@ -1247,7 +1242,7 @@ async def test_create_managed_sandbox_requires_configured_sandboxes(
 
 
 @pytest.mark.parametrize("enabled", [False, True])
-@pytest.mark.parametrize("managed", [False, True])
+@pytest.mark.parametrize("managed", [False, True, "factory"])
 @pytest.mark.parametrize("operation", ["create", "patch"])
 async def test_profile_schedules_are_rejected_before_persistence(
     auth_app, auth_client, db_uri, enabled, managed, operation
@@ -1258,6 +1253,36 @@ async def test_profile_schedules_are_rejected_before_persistence(
     deployment = _sandbox_deployment(manages_profiles=managed)
     factory = Mock(side_effect=AssertionError("Schedule validation must not construct providers"))
     deployment.default.launcher_factory = factory
+    project_id = None
+    if managed == "factory":
+        # Guards effective schedule placement; missed because admission checked the default.
+        from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+
+        auth_app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
+        project = SqlAlchemyProjectStore(db_uri).create(
+            uuid.uuid4().hex, "Schedule project", "alice@example.com"
+        )
+        project_id = project.id
+        SqlAlchemyFactorySettingsStore(db_uri).update(
+            project_id, actor_user_id="alice@example.com", changes={"enabled": True}
+        )
+        project = SqlAlchemyProjectStore(db_uri).get(project_id, user_id="alice@example.com")
+        deployment = dataclasses.replace(
+            deployment,
+            configs=(
+                dataclasses.replace(deployment.default, provider="provider-b"),
+                dataclasses.replace(
+                    deployment.default,
+                    provider="provider-a",
+                    manages_profiles=False,
+                    launcher_factory=FakeSandboxLauncher,
+                ),
+            ),
+            factory_allowed_providers=("provider-a",),
+            factory_project_enabled=lambda identifier: (
+                identifier == project_id and auth_app.state.factory.project_active(project)
+            ),
+        )
     auth_app.state.sandbox_config = deployment
     auth_app.state.sandbox_profiles = (
         None
@@ -1266,7 +1291,7 @@ async def test_profile_schedules_are_rejected_before_persistence(
     )
     if operation == "patch":
         created = await auth_client.post(
-            "/v1/scheduled-tasks", json=_create_body(), headers=_headers()
+            "/v1/scheduled-tasks", json=_create_body(project_id=project_id), headers=_headers()
         )
         assert created.status_code == 200, created.text
         task_id = created.json()["id"]
@@ -1276,12 +1301,12 @@ async def test_profile_schedules_are_rejected_before_persistence(
             headers=_headers(),
         )
     else:
-        body = _create_body(execution_target="managed_sandbox")
+        body = _create_body(execution_target="managed_sandbox", project_id=project_id)
         del body["host_id"], body["workspace"]
         response = await auth_client.post("/v1/scheduled-tasks", json=body, headers=_headers())
-    assert response.status_code == (400 if managed else 200), response.text
+    assert response.status_code == (400 if managed is True else 200), response.text
     factory.assert_not_called()
-    if managed:
+    if managed is True:
         assert "cannot select a profile yet" in response.text
         tasks = (await auth_client.get("/v1/scheduled-tasks", headers=_headers())).json()[
             "scheduled_tasks"
@@ -1290,6 +1315,79 @@ async def test_profile_schedules_are_rejected_before_persistence(
             assert tasks == []
         else:
             assert tasks[0]["execution_target"] == "connected_host"
+
+
+@pytest.mark.parametrize("auth_app", ["factory-provider"], indirect=True)
+@pytest.mark.parametrize("operation", ["create", "patch"])
+async def test_factory_schedule_project_authorization(
+    auth_app, auth_client, db_uri, operation, monkeypatch
+):
+    # Guards project privacy; missed because policy ran before ownership authorization.
+    from omnigent.factory.board_scan import BoardScan
+    from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+
+    async def no_board_scan(*_args, **_kwargs):
+        return None
+
+    # The background board scan reads every project, which would blur the read count below.
+    monkeypatch.setattr(BoardScan, "maybe_scan", no_board_scan)
+
+    auth_app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
+    _make_user(db_uri, "other@example.test")
+    projects = SqlAlchemyProjectStore(db_uri)
+    foreign = projects.create(uuid.uuid4().hex, "Private project", "other@example.test")
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        foreign.id, actor_user_id="other@example.test", changes={"enabled": True}
+    )
+    assert auth_app.state.sandbox_config.factory_project_enabled is not None
+    body = _create_body(execution_target="managed_sandbox")
+    del body["host_id"], body["workspace"]
+    if operation == "patch":
+        created = await auth_client.post("/v1/scheduled-tasks", json=body, headers=_headers())
+        assert created.status_code == 200, created.text
+        task_id = created.json()["id"]
+    before = auth_app.state.scheduled_task_store.list(owner_user_id="alice@example.com")
+    responses = []
+    for project_id in (uuid.uuid4().hex, foreign.id):
+        if operation == "create":
+            response = await auth_client.post(
+                "/v1/scheduled-tasks", json={**body, "project_id": project_id}, headers=_headers()
+            )
+        else:
+            response = await auth_client.patch(
+                f"/v1/scheduled-tasks/{task_id}",
+                json={"project_id": project_id},
+                headers=_headers(),
+            )
+        responses.append((response.status_code, response.json()))
+        assert response.status_code == 404, response.text
+        assert (
+            auth_app.state.scheduled_task_store.list(owner_user_id="alice@example.com") == before
+        )
+    assert responses[0] == responses[1]
+    owned = projects.create(uuid.uuid4().hex, "Owned project", "alice@example.com")
+    with recorded_statements(db_uri) as statements:
+        if operation == "create":
+            response = await auth_client.post(
+                "/v1/scheduled-tasks", json={**body, "project_id": owned.id}, headers=_headers()
+            )
+        else:
+            response = await auth_client.patch(
+                f"/v1/scheduled-tasks/{task_id}", json={"project_id": owned.id}, headers=_headers()
+            )
+    assert response.status_code == 200, response.text
+    project_reads = [sql for sql in statements if "from projects" in sql.lower()]
+    assert len(project_reads) == 1, project_reads
+    if operation == "patch":
+        # A task whose project was deleted stays editable when the edit leaves its project alone.
+        assert projects.delete(owned.id, user_id="alice@example.com")
+        response = await auth_client.patch(
+            f"/v1/scheduled-tasks/{task_id}",
+            json={"execution_target": "managed_sandbox", "model_override": "example-model"},
+            headers=_headers(),
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["model_override"] == "example-model"
 
 
 async def test_profile_schedules_with_a_default_profile_are_saved(auth_app, auth_client, db_uri):
@@ -4993,37 +5091,12 @@ def _owned_session(
     return conv.id
 
 
-@pytest.mark.parametrize("retention", [False, True])
 async def test_picking_a_session_pins_the_host_it_runs_on(
-    auth_app: FastAPI,
-    auth_client: httpx.AsyncClient,
-    db_uri: str,
-    tmp_path: Path,
-    mock_llm: ControllableMockClient,
-    retention: bool,
+    auth_client: httpx.AsyncClient, db_uri: str
 ) -> None:
-    """The session cannot move, so an unpinned task routes every run to its host.
-
-    With retention coordination on, the save's activity refresh must not
-    replace the picked session's hydrated row: the host the session runs on
-    still pins the task.
-    """
-    client = auth_client
-    if retention:
-        # Retention needs the wiring — window, gate, archiver — that the
-        # fixture app does not have; a dedicated app turns it on through the
-        # same create_app path the server uses.
-        app = _build_app(
-            db_uri,
-            tmp_path,
-            persistent=True,
-            retention=True,
-        )
-        _register_host(app, _HOST_ID, "alice@example.com")
-        cm = _serve(app, mock_llm, tmp_path)
-        client = await cm.__aenter__()
+    """The session cannot move, so an unpinned task routes every run to its host."""
     session_id = _owned_session(db_uri)
-    created = await client.post(
+    created = await auth_client.post(
         "/v1/scheduled-tasks",
         json=_create_body(
             session_mode="continue", session_id=session_id, host_id=None, workspace=None
@@ -5034,22 +5107,20 @@ async def test_picking_a_session_pins_the_host_it_runs_on(
     assert created.json()["host_id"] == _HOST_ID
 
     unpinned = (
-        await client.post(
+        await auth_client.post(
             "/v1/scheduled-tasks",
             json=_create_body(session_mode="continue", host_id=None, workspace=None),
             headers=_headers(),
         )
     ).json()
     assert unpinned["host_id"] is None
-    picked = await client.patch(
+    picked = await auth_client.patch(
         f"/v1/scheduled-tasks/{unpinned['id']}",
         json={"session_id": _owned_session(db_uri)},
         headers=_headers(),
     )
     assert picked.status_code == 200, picked.text
     assert picked.json()["host_id"] == _HOST_ID
-    if retention:
-        await cm.__aexit__(None, None, None)
 
 
 async def test_session_mode_round_trips_and_a_null_session_starts_a_new_one(
@@ -5197,26 +5268,11 @@ async def test_only_a_task_without_a_session_inherits_its_agents_mode(
     assert cleared.status_code == 200, cleared.text
 
 
-@pytest.mark.parametrize("retention", [False, True])
 async def test_a_picked_session_must_run_the_saved_mcp_services(
-    auth_app: FastAPI,
-    auth_client: httpx.AsyncClient,
-    db_uri: str,
-    tmp_path: Path,
-    mock_llm: ControllableMockClient,
-    retention: bool,
+    auth_app: FastAPI, auth_client: httpx.AsyncClient, db_uri: str
 ) -> None:
-    # Continuing reuses the session as it is, so a run could not add services
-    # to it. The MCP labels come from the picked session's hydrated read, which
-    # the save's retention refresh must leave in place.
-    client = auth_client
-    if retention:
-        app = _build_app(db_uri, tmp_path, persistent=True, retention=True)
-        _mcp_registry(app)
-        cm = _serve(app, mock_llm, tmp_path)
-        client = await cm.__aenter__()
-    else:
-        _mcp_registry(auth_app)
+    # Continuing reuses the session as it is, so a run could not add services to it.
+    _mcp_registry(auth_app)
     plain = _owned_session(db_uri)
     with_github = _owned_session(db_uri, labels={"omnigent.mcp_service.github": "1"})
     for session_id, services, status in (
@@ -5226,7 +5282,7 @@ async def test_a_picked_session_must_run_the_saved_mcp_services(
         (plain, [], 200),
         (with_github, [], 200),
     ):
-        resp = await client.post(
+        resp = await auth_client.post(
             "/v1/scheduled-tasks",
             json=_create_body(
                 session_mode="continue", session_id=session_id, mcp_services=services
@@ -5238,7 +5294,7 @@ async def test_a_picked_session_must_run_the_saved_mcp_services(
             assert "runs different MCP services" in resp.json()["error"]["message"]
 
     task = (
-        await client.post(
+        await auth_client.post(
             "/v1/scheduled-tasks",
             json=_create_body(
                 session_mode="continue", session_id=with_github, mcp_services=["github"]
@@ -5252,141 +5308,16 @@ async def test_a_picked_session_must_run_the_saved_mcp_services(
         {"session_id": plain},
         {"session_id": with_github, "mcp_services": ["linear"]},
     ):
-        rejected = await client.patch(url, json=edit, headers=_headers())
+        rejected = await auth_client.patch(url, json=edit, headers=_headers())
         assert rejected.status_code == 400, (edit, rejected.text)
-        kept = (await client.get(url, headers=_headers())).json()
+        kept = (await auth_client.get(url, headers=_headers())).json()
         assert (kept["session_id"], kept["mcp_services"]) == (with_github, ["github"])
 
-    moved = await client.patch(
+    moved = await auth_client.patch(
         url, json={"session_id": plain, "mcp_services": []}, headers=_headers()
     )
     assert moved.status_code == 200, moved.text
     assert (moved.json()["session_id"], moved.json()["mcp_services"]) == (plain, [])
-    if retention:
-        await cm.__aexit__(None, None, None)
-
-
-async def test_a_continue_save_refreshes_its_session_for_idle_retention(
-    runtime_init: None,
-    db_uri: str,
-    tmp_path: Path,
-    mock_llm: ControllableMockClient,
-) -> None:
-    """The task save marks the continued session while retention runs.
-
-    The marker is the save's coordination with the idle archive: it lands
-    under the session's own conversation lock, which the archive re-reads, so
-    a session an automation was just pointed at is never archived afterwards.
-    """
-    from omnigent.stores.conversation_store import CONTINUED_BY_AUTOMATION_LABEL_KEY
-
-    store = SqlAlchemyConversationStore(db_uri)
-    app = _build_app(
-        db_uri,
-        tmp_path,
-        conversation_store=store,
-        persistent=True,
-        retention=True,
-    )
-    _register_host(app, _HOST_ID, "alice@example.com")
-    session_id = _owned_session(db_uri)
-    before = store.get_conversation(session_id)
-    assert before is not None
-    assert CONTINUED_BY_AUTOMATION_LABEL_KEY not in before.labels
-
-    async with _serve(app, mock_llm, tmp_path) as client:
-        resp = await client.post(
-            "/v1/scheduled-tasks",
-            json=_create_body(session_mode="continue", session_id=session_id),
-            headers=_headers(),
-        )
-
-    assert resp.status_code == 200, resp.text
-    refreshed = store.get_conversation(session_id)
-    assert refreshed is not None
-    assert CONTINUED_BY_AUTOMATION_LABEL_KEY in refreshed.labels
-
-
-async def test_retention_coordination_follows_the_live_flag_off_on_off(
-    runtime_init: None,
-    db_uri: str,
-    tmp_path: Path,
-    mock_llm: ControllableMockClient,
-) -> None:
-    """Store coordination follows the live flag through the real app wiring.
-
-    With the flag closed, a continue save and a pin write keep main's
-    statements and persist no marker; opening the flag turns both on without
-    restarting; closing it turns them off again.
-    """
-    from omnigent.stores.conversation_store import (
-        CONTINUED_BY_AUTOMATION_LABEL_KEY,
-    )
-
-    app = _build_app(db_uri, tmp_path, persistent=True, retention=True)
-    _register_host(app, _HOST_ID, "alice@example.com")
-
-    def flip(on: bool) -> None:
-        features = "automations_v2" + (",automation_idle_archive" if on else "")
-        app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": features})
-
-    session_id = _owned_session(db_uri)
-    flip(False)
-
-    async with _serve(app, mock_llm, tmp_path) as client:
-        # The lifespan wired the live gate when it started retention.
-        store = app.state.runner_router._conversation_store
-        assert store.idle_archive_gate is not None
-        # Flag off: the save persists no marker, and a pin write adds no
-        # conversation-row lock statement.
-        with recorded_statements(engines=[store._conv_engine]) as off_statements:
-            saved = await client.post(
-                "/v1/scheduled-tasks",
-                json=_create_body(session_mode="continue", session_id=session_id),
-                headers=_headers(),
-            )
-            assert saved.status_code == 200, saved.text
-            await client.patch(
-                f"/v1/sessions/{session_id}",
-                json={"labels": {"omnigent.pinned": "1"}},
-                headers=_headers(),
-            )
-        assert CONTINUED_BY_AUTOMATION_LABEL_KEY not in store.get_conversation(session_id).labels
-        assert not any("UPDATE conversations" in s for s in off_statements), off_statements
-        await client.delete(f"/v1/scheduled-tasks/{saved.json()['id']}", headers=_headers())
-
-        # Flag on: the same save persists the marker, and the pin write takes
-        # the conversation-row lock.
-        flip(True)
-        session_on = _owned_session(db_uri)
-        with recorded_statements(engines=[store._conv_engine]) as on_statements:
-            saved_on = await client.post(
-                "/v1/scheduled-tasks",
-                json=_create_body(session_mode="continue", session_id=session_on),
-                headers=_headers(),
-            )
-            assert saved_on.status_code == 200, saved_on.text
-            await client.patch(
-                f"/v1/sessions/{session_on}",
-                json={"labels": {"omnigent.pinned": "1"}},
-                headers=_headers(),
-            )
-        assert CONTINUED_BY_AUTOMATION_LABEL_KEY in store.get_conversation(session_on).labels
-        assert any("UPDATE conversations" in s for s in on_statements), on_statements
-        await client.delete(f"/v1/scheduled-tasks/{saved_on.json()['id']}", headers=_headers())
-
-        # Flag off again: back to main's statements.
-        flip(False)
-        session_off = _owned_session(db_uri)
-        with recorded_statements(engines=[store._conv_engine]) as off_again:
-            saved_off = await client.post(
-                "/v1/scheduled-tasks",
-                json=_create_body(session_mode="continue", session_id=session_off),
-                headers=_headers(),
-            )
-            assert saved_off.status_code == 200, saved_off.text
-        assert CONTINUED_BY_AUTOMATION_LABEL_KEY not in store.get_conversation(session_off).labels
-        assert not any("UPDATE conversations" in s for s in off_again), off_again
 
 
 async def test_a_picked_session_must_be_the_owners_and_fit_the_task(
@@ -10404,48 +10335,6 @@ async def test_a_clones_routing_host_must_be_the_originals(
 
 
 # ── Agent timers ─────────────────────────────────────────────────────────────
-
-
-async def test_a_timer_scheduled_beyond_the_idle_window_keeps_its_session(
-    runtime_init: None,
-    db_uri: str,
-    tmp_path: Path,
-    mock_llm: ControllableMockClient,
-) -> None:
-    """A durable timer past the idle window marks its session at save.
-
-    The timer's wake is scheduled farther out than the window, so retention
-    would take the session before the wake; the save's marker keeps it.
-    """
-    from omnigent.server.scheduled.idle_archive import AutomationIdleArchiver
-    from omnigent.stores.conversation_store import CONTINUED_BY_AUTOMATION_LABEL_KEY
-
-    app = _build_app(db_uri, tmp_path, persistent=True, timers=True, retention=True)
-    _register_host(app, _HOST_ID, "alice@example.com")
-    async with _serve(app, mock_llm, tmp_path) as client:
-        store = app.state.runner_router._conversation_store
-        session_id = _owned_session(db_uri)
-        created = await client.post(
-            f"/v1/sessions/{session_id}/timers",
-            json={"seconds": 86400, "repeat": True, "note": "poll workers"},
-            headers=_headers(),
-        )
-        assert created.status_code == 201, created.text
-        assert CONTINUED_BY_AUTOMATION_LABEL_KEY in store.get_conversation(session_id).labels
-
-        # A sweep over the marked session keeps it, window far shorter than
-        # the timer's wake.
-        archiver = AutomationIdleArchiver(
-            conversations=store,
-            scheduled_tasks=SqlAlchemyScheduledTaskStore(db_uri),
-            idle_seconds=60,
-            sweep_interval_s=30,
-            enabled=lambda: True,
-            clock=lambda: int(time.time()),
-        )
-        store.idle_archive_gate = lambda: True
-        assert await archiver.sweep_once() == 0
-        assert not store.get_conversation(session_id).archived
 
 
 @pytest.mark.parametrize("auth_app", [True], indirect=True)

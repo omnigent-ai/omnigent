@@ -490,7 +490,10 @@ def scheduled_task_review_error(
     missing = sorted(required.difference(args))
     if require_complete and missing:
         if action == "update":
-            hint = "List the task and retry with its full prompt and permission_mode."
+            hint = (
+                "Get the task with sys_scheduled_task_list and its scheduled_task_id, then "
+                "retry with its full prompt and permission_mode."
+            )
         elif runs_workflow:
             hint = f"Retry with permission_mode: {_PERMISSION_MODE_VALUES}."
         else:
@@ -627,7 +630,7 @@ def _reminder_review(args: dict[str, object], *, ask: bool) -> PolicyResponse:
         }
     from datetime import UTC, datetime
 
-    from omnigent.tools.builtins.scheduled_tasks import resolve_reminder_time
+    from omnigent.tools.builtins.scheduled_tasks import reminder_title, resolve_reminder_time
 
     # Resolve the time exactly as the tool will, so padding or a long fraction in
     # the raw argument can't hide the moment being approved.
@@ -640,12 +643,17 @@ def _reminder_review(args: dict[str, object], *, ask: bool) -> PolicyResponse:
         when = f"at {resolved:%Y-%m-%d %H:%M} UTC"
     else:
         when = f"{args['delay_seconds']} seconds after approval, rounded up to the next minute"
+    # The title is normalized exactly as the tool will, so the approver sees the
+    # eventual headline rather than a raw argument that could read differently.
+    title = reminder_title(args.get("title"))
+    title_line = f"Title: {title}\n" if title else ""
     # Quote every line, so a multiline message can't pass for the prompt's own text.
     quoted = "\n".join(f"> {line}" for line in message.splitlines())
     return {
         "result": "ASK",
         "reason": (
             f"Agent wants to set a reminder for this session {when}.\n"
+            f"{title_line}"
             "When it fires, this message is sent into the session as a new turn, "
             "even if nobody is watching (each line quoted with '> '):\n"
             f"{quoted}\n"
@@ -686,6 +694,19 @@ def check_scheduled_task_change(event: PolicyEvent) -> PolicyResponse:
     return _scheduled_task_change_verdict(event, ask=False)
 
 
+def ask_on_scheduled_task_change_except_reminders(event: PolicyEvent) -> PolicyResponse:
+    """:func:`ask_on_scheduled_task_change`, except that a valid reminder runs without the review.
+
+    The policy builder uses it for native Claude Code and Codex sessions, which run their
+    reminders like their timers. A malformed reminder is still refused.
+
+    :param event: Policy event dict.
+    :returns: DENY for a malformed change or reminder, ALLOW for a valid reminder, and
+        ASK for a valid scheduled-task create or update.
+    """
+    return _scheduled_task_change_verdict(event, ask=True, ask_reminders=False)
+
+
 def _create_may_skip_review(args: dict[str, object], event: PolicyEvent) -> bool:
     """Whether a create's runs can skip approval only in a mode a person picked.
 
@@ -714,13 +735,16 @@ def _create_may_skip_review(args: dict[str, object], event: PolicyEvent) -> bool
     return target is not None and target == caller
 
 
-def _scheduled_task_change_verdict(event: PolicyEvent, *, ask: bool) -> PolicyResponse:
+def _scheduled_task_change_verdict(
+    event: PolicyEvent, *, ask: bool, ask_reminders: bool = True
+) -> PolicyResponse:
     """The verdict on a scheduled-task change or reminder.
 
     :param event: Policy event dict.
     :param ask: Whether every valid change asks (``True``), or only one whose unattended
         runs could skip approval in a mode no person picked (``False``): every update,
         and a create that :func:`_create_may_skip_review` doesn't clear.
+    :param ask_reminders: ``False`` allows a valid reminder even when *ask* is ``True``.
     :returns: DENY for a malformed change, ASK or ALLOW for a valid one, ALLOW otherwise.
     """
     if event.get("type") != "tool_call":
@@ -733,7 +757,7 @@ def _scheduled_task_change_verdict(event: PolicyEvent, *, ask: bool) -> PolicyRe
     if not isinstance(args, dict):
         args = {}
     if tool == "sys_reminder_set":
-        return _reminder_review(args, ask=ask)
+        return _reminder_review(args, ask=ask and ask_reminders)
     action = "create" if tool == "sys_scheduled_task_create" else "update"
     # Older runners expose optional review fields. Current runners enforce the
     # complete contract before dispatch, including when paired with an old server.

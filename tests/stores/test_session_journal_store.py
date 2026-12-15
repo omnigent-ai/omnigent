@@ -271,12 +271,23 @@ def test_the_stored_content_limit_counts_compressed_bytes(
     assert journal.list_entries(SESSION).entries == []
 
 
-def test_pages_follow_cursors_in_both_directions_and_filter(journal: SessionJournalStore) -> None:
+def test_pages_follow_cursors_in_both_directions_and_filter(
+    journal: SessionJournalStore, request: pytest.FixtureRequest
+) -> None:
     journal.append(SESSION, "plan", _plan("a", "b"), idempotency_key="k0")
     for index in range(1, 7):
         _note(journal, f"k{index}", step="a" if index % 2 else "b")
     journal.append(
         SESSION, "status", {"status": "done", "text": "ok"}, idempotency_key="k7", step="a"
+    )
+    loaded_entries: list[SqlSessionJournalEntry] = []
+
+    def record_loaded_entry(entry: SqlSessionJournalEntry, _context: object) -> None:
+        loaded_entries.append(entry)
+
+    sa.event.listen(SqlSessionJournalEntry, "load", record_loaded_entry)
+    request.addfinalizer(
+        lambda: sa.event.remove(SqlSessionJournalEntry, "load", record_loaded_entry)
     )
     everything = journal.list_entries(SESSION, limit=100).entries
     assert [entry.position for entry in everything] == list(range(8))
@@ -299,6 +310,7 @@ def test_pages_follow_cursors_in_both_directions_and_filter(journal: SessionJour
     assert [entry.position for entry in notes_a.entries] == [5, 3] and notes_a.has_more
     plans = journal.list_entries(SESSION, kind="plan", order="desc", limit=1)
     assert [entry.content["version"] for entry in plans.entries] == [1] and not plans.has_more
+    assert loaded_entries == []
 
 
 def test_page_arguments_are_checked(journal: SessionJournalStore) -> None:
@@ -1096,6 +1108,11 @@ def test_a_deployment_encrypts_content_a_batch_at_a_time(
         "b": "started",
     }
     assert sealed.calls == [("decrypt", 3), ("decrypt", 2)]
+
+    sealed.calls.clear()
+    first_page = sealed.list_entries(SESSION, limit=2)
+    assert first_page.entries == entries[:2] and first_page.has_more
+    assert sealed.calls == [("decrypt", 2)]
 
     # Stored values say they're encrypted, so a store without the key fails closed.
     with sa.create_engine(db_uri).connect() as conn:

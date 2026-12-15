@@ -5,7 +5,7 @@ import logging
 import math
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
@@ -39,6 +39,18 @@ class DailyCostDelta:
     user_id: str
     day_utc: str
     delta_usd: float
+
+
+class ConcurrentLabelInsert(Exception):
+    """A concurrent writer created the label after the input transaction read its absence."""
+
+
+@dataclass(frozen=True)
+class LabelChange:
+    """Transform a label in the same transaction as an input save or claim."""
+
+    key: str
+    apply: Callable[[str | None], str | None]
 
 
 @dataclass(frozen=True)
@@ -246,10 +258,6 @@ SCHEDULED_TASK_WORKTREE_SOURCE_LABEL_KEY = "omnigent.scheduled_task_worktree_sou
 # Server-owned: the automation run this session serves, set before each run's
 # prompt is sent. Journal entries the session records are attributed to it.
 SCHEDULED_TASK_RUN_LABEL_KEY = "omnigent.scheduled_task_run"
-# Server-owned: an automation has continued (or been saved to continue) this
-# session, exempting it from idle retention. Presence is the whole signal; any
-# automation, ever.
-CONTINUED_BY_AUTOMATION_LABEL_KEY = "omnigent.continued_by_automation"
 SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY = "omnigent.scheduled_task_initial_run"
 SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX = "omnigent.pending_scheduled_run."
 # Server-owned: the session's current loop, shared by all editors.
@@ -380,8 +388,6 @@ _FORK_ONLY_DROPPED_LABEL_KEYS = IMPORT_PROVENANCE_LABEL_KEYS | {
     ARCHIVED_AT_LABEL_KEY,
     # A fork of an automation's copy isn't what the automation runs from.
     SCHEDULED_TASK_SOURCE_LABEL_KEY,
-    # Nor is a fork of a continued session the session an automation continues.
-    CONTINUED_BY_AUTOMATION_LABEL_KEY,
     # Nor is a fork of a session a run launched; the automation doesn't share it.
     SCHEDULED_TASK_LAUNCH_LABEL_KEY,
     # Nor does the automation keep policies on a fork, or on what a fork launches.
@@ -659,6 +665,20 @@ class ProfileHostBinding:
     profile_host_id: str | None
 
 
+@dataclass(frozen=True)
+class ProjectTextRefreshPage:
+    """One bounded page of a project's text-refresh candidates.
+
+    :param candidates: Matching session ids in id order, from the examined rows.
+    :param examined: Project metadata rows read to produce the page, at most its budget.
+    :param next_after: Cursor for the next page, or ``None`` when the project is exhausted.
+    """
+
+    candidates: list[str]
+    examined: int
+    next_after: str | None
+
+
 class ConversationStore(ABC):
     """
     Abstract base for conversation persistence.
@@ -667,16 +687,6 @@ class ConversationStore(ABC):
     paginated listing, appending items, full-text search,
     updates, and deletion.
     """
-
-    # The live gate for idle-retention coordination, set once the retention
-    # loop is wired: it is evaluated at each use, so pin writes and
-    # continuation saves take their extra coordination only while retention
-    # actually runs — flipped live with the feature flag — and a deployment
-    # with retention off keeps its previous statements. ``None`` never
-    # coordinates. Coordination ordering is safe under a flip: the conditional
-    # archive re-reads protections under its row locks, so closing the gate
-    # cannot undermine an archive transaction already running.
-    idle_archive_gate: Callable[[], bool] | None = None
 
     def sessions_with_pending_inputs(self, session_ids: list[str]) -> list[str]:
         """Find saved inputs among at most 200 sessions in the current workspace."""
@@ -718,9 +728,13 @@ class ConversationStore(ABC):
         status: str | None,
         expired_since: int | None = None,
         created_at: int | None = None,
+        label_change: LabelChange | None = None,
     ) -> bool:
         """
         Compare-and-set delivery state; None discards a canceled, unsent input.
+
+        A winning transition applies ``label_change`` under the conversation lock; an
+        exception from the transform rolls back the transition.
 
         With ``expired_since``, a discard also counts the input in the automatic
         expiry ledger in the same write, so a failed count leaves the input in place.
@@ -1130,28 +1144,74 @@ class ConversationStore(ABC):
         """
         ...
 
-    def scan_sessions_page(
+    def find_sub_agent_children_by_label_page(
         self,
+        parent_conversation_id: str,
+        label_values: Mapping[str, Collection[str]],
         *,
-        after: tuple[int, str] | None = None,
-        limit: int = 100,
-    ) -> list[tuple[int, Conversation]]:
-        """Page every session across every workspace in primary-key batches.
+        after: str | None = None,
+    ) -> PagedList[Conversation]:
+        """
+        Examine the next window of a parent's sub-agent children for a label value.
 
-        A privileged retention scan, like the reaper's host scan: fixed-size
-        batches walk the ``(workspace_id, id)`` primary-key index with no other
-        SQL predicate, so one query seeks to the cursor and examines only the
-        rows it returns on every dialect. The caller filters the batches;
-        archive state, idle age and parent absence are application-side rules,
-        because any of them as a SQL filter would be residual and could force
-        one page to scan past an unbounded run of excluded rows.
+        Walks the children in ``list_conversations(kind="sub_agent",
+        parent_conversation_id=...)`` order, so archived children are left out
+        and the store's usual visibility rules apply. Each call covers the next
+        stretch of children and returns the ones that match; a caller that needs
+        every match, or the first one, pages until ``has_more`` is false.
 
-        :param after: Keyset cursor ``(workspace_id, id)`` from the previous
-            page's last row.
-        :param limit: Most sessions to return, 1 to 500.
-        :returns: ``(workspace_id, conversation)`` rows in cursor order, with
-            labels and live state hydrated. Stores without this operation must
-            fail closed.
+        What a call bounds depends on the store. This default is one listing
+        page: it bounds the children returned, as the listing always has, not
+        the rows the listing reads to produce them. A store that matches labels
+        without hydrating every child overrides it; the SQL store's window bounds
+        the rows examined.
+
+        :param parent_conversation_id: Parent conversation id, e.g. ``"conv_parent987"``.
+        :param label_values: Accepted values per label key, e.g.
+            ``{"omnigent.codex_native.subagent_thread_id": ["019e8720"]}``. A child
+            matches when any one of its labels has an accepted value. Keys with
+            no values are ignored, and with no values at all nothing is read.
+        :param after: ``last_id`` of the previous page, or ``None`` for the first.
+        :returns: The window's matching children, newest first. ``data`` may be
+            empty while ``has_more`` is true. ``last_id`` is the last child
+            examined, not the last match: pass it back as *after*.
+        :raises omnigent.errors.StaleCursorError: If *after* names a vanished
+            conversation.
+        """
+        wanted = {key: frozenset(values) for key, values in label_values.items() if values}
+        if not wanted:
+            return PagedList()
+        page = self.list_conversations(
+            kind="sub_agent",
+            parent_conversation_id=parent_conversation_id,
+            limit=100,
+            after=after,
+        )
+        data = [
+            child
+            for child in page.data
+            if any(child.labels.get(key) in values for key, values in wanted.items())
+        ]
+        return PagedList(
+            data=data,
+            first_id=data[0].id if data else None,
+            last_id=page.last_id,
+            has_more=page.has_more,
+        )
+
+    def project_text_refresh_page(
+        self,
+        project_id: str,
+        *,
+        identity_id: str | None,
+        after: str | None,
+        examined_budget: int,
+    ) -> ProjectTextRefreshPage:
+        """Examine up to *examined_budget* of a project's rows, in id order, after *after*.
+
+        Runner, agent, archive and persona checks apply to those rows only, so the rows read
+        are bounded by the budget whatever the matches. Each read runs on the database that
+        holds its table.
         """
         raise NotImplementedError
 
@@ -1287,6 +1347,7 @@ class ConversationStore(ABC):
         items: list[NewConversationItem],
         *,
         delivery_claim: DeliveryClaim | None = None,
+        label_change: LabelChange | None = None,
     ) -> list[ConversationItem]:
         """
         Append items to a conversation. Assigns a globally unique
@@ -1297,6 +1358,9 @@ class ConversationStore(ABC):
         item is returned in its place — flagged ``deduplicated`` — instead
         of inserting a duplicate. The existence check rides the append's
         own transaction, so idempotency costs no extra query.
+
+        For a single stable pending input, ``label_change`` is applied in the same
+        transaction as the initial insert. A duplicate leaves the label untouched.
 
         Implementations should fold the inserted items into the
         ``LATEST_ACTIVITY_ERROR_LABEL_KEY`` label with
@@ -1596,53 +1660,6 @@ class ConversationStore(ABC):
         """
         raise NotImplementedError
 
-    def archive_conversation_if_idle(
-        self,
-        conversation_id: str,
-        *,
-        idle_before: int,
-        chain_ids: tuple[str, ...] = (),
-    ) -> Conversation | None:
-        """Archive only while the session and its creator chain stayed archivable.
-
-        Rechecks the protection rules under the session's and any *chain_ids*
-        creators' row locks — busy live state under the metadata locks, then
-        activity, archive state and any user's pin under the conversation
-        locks — and archives only when all pass, so a resume, pin or new
-        activity that lands while the caller's snapshot was stale keeps the
-        session and its descendants. An already archived creator passes. Stores
-        without this operation must fail closed: the caller keeps the session.
-
-        :param conversation_id: Session to archive, e.g. ``"conv_abc123"``.
-        :param idle_before: Epoch seconds; a newer ``updated_at`` counts as
-            activity and refuses the archive.
-        :param chain_ids: The session's unarchived-at-snapshot creators, root
-            first; a protected creator refuses the descendant's archive.
-        :returns: The archived :class:`Conversation`, or ``None`` when the
-            session is missing, protected or already archived.
-        """
-        raise NotImplementedError
-
-    def note_continuation_target(self, session_id: str, observed: Conversation | None) -> bool:
-        """Mark a session a scheduled task is saved to continue.
-
-        With idle retention off this is a pure ``observed is not None`` — a
-        deployment without archiving adds no statements to the save, and the
-        session is marked at its task's next firing once retention is on. With
-        it on, the write locks the conversation row, refuses an archived session
-        (the task must be saved onto a live one), and stamps the
-        continued-by-automation marker: the conditional idle archive re-reads
-        that marker under the same lock, so a session an automation was just
-        pointed at is never archived afterwards.
-
-        :param session_id: The continued session, e.g. ``"conv_abc123"``.
-        :param observed: The session as the caller just read it, used only
-            while retention is off.
-        :returns: Whether the session exists.
-        """
-        del session_id  # The default implementation cannot mark anything.
-        return observed is not None
-
     @abstractmethod
     def update_conversation_with_changes(
         self,
@@ -1902,16 +1919,12 @@ class ConversationStore(ABC):
         run_id: str,
         *,
         action: Literal["begin", "commit", "rollback"],
-        note_continuation: bool = False,
     ) -> None:
         """Begin or settle a continued run's tentative session attribution.
 
         A rollback removes this attempt from the pending chain even if another
         attempt replaced it. A commit retains it as a valid predecessor once
         sending may have begun. Each operation must be atomic across replicas.
-        ``note_continuation`` also stamps the continued-by-automation marker,
-        exempting the session from idle retention, but only while retention
-        runs.
         """
         raise NotImplementedError
 
@@ -2018,6 +2031,15 @@ class ConversationStore(ABC):
     ) -> None:
         """Join the source's family, detaching its oldest archived workers if full."""
         raise NotImplementedError
+
+    def check_sibling_room(self, source_id: str) -> None:
+        """Refuse a new sibling early when the source's family has no room for one.
+
+        A fast path for creates: :meth:`add_new_sibling` decides admission under the
+        family lock, so a store may leave this a no-op. It raises only the error that
+        call would raise for a family that stays as it is now.
+        """
+        del source_id
 
     def set_session_nest(
         self, session_id: str, source_id: str | None, *, user_id: str | None

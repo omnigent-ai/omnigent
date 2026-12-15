@@ -1480,6 +1480,36 @@ describe("startSpaceBridge", () => {
     expect(themeEvents()).toHaveLength(2);
   });
 
+  it("reports a watch's first page with its limit, and not one-shot or later reads", async () => {
+    const onWatchRead = vi.fn();
+    const callRpc = vi.fn<CallRpc>().mockResolvedValue({ items: [], next_cursor: null });
+    const { port } = start({ callRpc, onWatchRead });
+
+    port.fromFrame({
+      ...request("w1", "data.v1.list", { collection: "cards", limit: 25 }),
+      watch: true,
+    });
+    port.fromFrame(request("r1", "data.v1.list", { collection: "notes", limit: 10 }));
+    port.fromFrame({
+      ...request("w2", "data.v1.list", { collection: "cards", limit: 25, cursor: "c1" }),
+      watch: true,
+    });
+    await waitFor(() => expect(port.responseFor("w2")).toMatchObject({ ok: true }));
+
+    expect(onWatchRead).toHaveBeenCalledTimes(1);
+    expect(onWatchRead).toHaveBeenCalledWith("cards", 25);
+  });
+
+  it("delivers a push snapshot to the frame as its own event", () => {
+    const { port, bridge } = start();
+    bridge.deliverSnapshot({ cards: [{ id: "a", version: "1" }] });
+    expect(port.posted.at(-1)).toMatchObject({
+      kind: "event",
+      event: "space.snapshot",
+      collections: { cards: [{ id: "a", version: "1" }] },
+    });
+  });
+
   describe("watch cache", () => {
     const listPage = { items: [serverDocument], next_cursor: null };
     const watchList = (id: string, extra: Record<string, unknown> = {}) => ({
