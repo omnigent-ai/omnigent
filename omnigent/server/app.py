@@ -276,6 +276,9 @@ if TYPE_CHECKING:
 
 _logger = logging.getLogger(__name__)
 
+# The message of every unexpected-error 500 this app returns.
+INTERNAL_ERROR_MESSAGE = "An internal error occurred."
+
 _RECONNECT_BINDING_BATCH_SIZE = 128
 _HOST_HOLD_SNAPSHOT_BATCH_SIZE = 128
 # The ``Retry-After`` a ``RATE_LIMITED`` error sends when the limit gave no hint, and
@@ -1024,6 +1027,17 @@ def _wrong_replica_error_body(request: Request, exc: WrongReplicaError) -> dict[
         "slice_key": resend_slice_key,
         **({"replay_safe": True} if exc.replay_safe else {}),
     }
+
+
+def _bulk_update_size_error(error: Any) -> bool:
+    """Whether a validation error is bulk-update's item-count or session-id length bound."""
+    loc = tuple(error.get("loc", ()))
+    return (error.get("type") == "too_long" and loc == ("body", "items")) or (
+        error.get("type") == "string_too_long"
+        and len(loc) == 4
+        and loc[:2] == ("body", "items")
+        and loc[3] == "session_id"
+    )
 
 
 def omnigent_error_body(request: Request, exc: OmnigentError) -> dict[str, Any]:
@@ -4286,11 +4300,10 @@ def create_app(
         """
         from omnigent.server.schemas import BULK_UPDATE_SESSIONS_TOO_MANY_ITEMS
 
-        # bulk-update documents an oversized item list as a whole-request 400. The schema
-        # bounds the list so validation stops early; only that one error is remapped.
+        # bulk-update documents an oversized item list or session id as a whole-request
+        # 400. The schema bounds both so validation stops early, and the 400 echoes neither.
         if request.url.path.endswith("/sessions/bulk-update") and any(
-            error.get("type") == "too_long" and tuple(error.get("loc", ())) == ("body", "items")
-            for error in exc.errors()
+            _bulk_update_size_error(error) for error in exc.errors()
         ):
             add_audit_attrs(
                 code=str(ErrorCode.INVALID_INPUT),
@@ -4442,7 +4455,7 @@ def create_app(
             content={
                 "error": {
                     "code": ErrorCode.INTERNAL_ERROR,
-                    "message": "An internal error occurred.",
+                    "message": INTERNAL_ERROR_MESSAGE,
                 },
             },
         )
@@ -4537,7 +4550,7 @@ def create_app(
             content={
                 "error": {
                     "code": ErrorCode.INTERNAL_ERROR,
-                    "message": "An internal error occurred.",
+                    "message": INTERNAL_ERROR_MESSAGE,
                 },
             },
         )

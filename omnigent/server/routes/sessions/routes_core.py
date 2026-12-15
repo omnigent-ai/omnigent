@@ -4677,7 +4677,7 @@ def register_core_routes(
 
         Every failure stays on this item, so the other items still run and report.
         """
-        from omnigent.server.app import omnigent_error_body
+        from omnigent.server.app import INTERNAL_ERROR_MESSAGE, omnigent_error_body
 
         fields = {key: getattr(item, key) for key in item.model_fields_set if key != "session_id"}
         try:
@@ -4723,7 +4723,7 @@ def register_core_routes(
             return {
                 "session_id": item.session_id,
                 "status": 500,
-                "error": {"code": ErrorCode.INTERNAL_ERROR, "message": "Internal error"},
+                "error": {"code": ErrorCode.INTERNAL_ERROR, "message": INTERNAL_ERROR_MESSAGE},
             }
         return {
             "session_id": item.session_id,
@@ -4756,7 +4756,8 @@ def register_core_routes(
             status and ``error`` object the single PATCH would have returned, including a
             ``wrong_replica`` error's slice key.
         :raises OmnigentError: 400 for the whole request if it repeats a session id. More
-            than :data:`BULK_UPDATE_SESSIONS_MAX_ITEMS` items is also a whole-request 400,
+            than :data:`BULK_UPDATE_SESSIONS_MAX_ITEMS` items, or a ``session_id`` longer
+            than :data:`BULK_UPDATE_SESSION_ID_MAX_LENGTH`, is also a whole-request 400,
             raised during validation before any item is built.
         """
         keys = [normalize_uuid(item.session_id) or item.session_id for item in body.items]

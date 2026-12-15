@@ -9,8 +9,9 @@ ordered by arrival whether they come from bulk requests or single PATCHes.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -360,6 +361,18 @@ async def test_an_oversized_item_list_stops_validating_at_the_bound() -> None:
     assert [error["type"] for error in caught.value.errors()] == ["too_long"]
 
 
+async def test_an_oversized_session_id_is_a_whole_request_400_without_an_echo(
+    auth_client: httpx.AsyncClient, arrivals: list[list[str]]
+) -> None:
+    """A megabyte session id is refused at validation: no write place, and not echoed."""
+    huge = "a" * 1_000_000
+    resp = await _bulk(auth_client, [{"session_id": huge, "archived": True}], user=OWNER)
+    assert resp.status_code == 400, resp.text[:200]
+    assert resp.json()["error"]["code"] == "invalid_input"
+    assert len(resp.content) < 1_000
+    assert arrivals == []
+
+
 async def test_duplicate_session_is_a_whole_request_400(
     auth_client: httpx.AsyncClient,
 ) -> None:
@@ -438,28 +451,52 @@ async def test_malformed_and_provisional_ids_are_item_404s_beside_a_committed_ar
     assert (await _get(auth_client, valid, user=OWNER))["archived"] is True
 
 
+@contextlib.contextmanager
+def _driver_fails_archive_writes_for(session_ids: set[str]) -> Iterator[None]:
+    """Make the DB driver fail any UPDATE statement whose parameters name one of the ids."""
+    import sqlite3
+
+    from sqlalchemy import event
+    from sqlalchemy.engine import Engine
+
+    targets = {bytes.fromhex(session_id) for session_id in session_ids}
+
+    def do_execute(cursor: Any, statement: str, parameters: Any, context: Any) -> None:
+        values = parameters.values() if isinstance(parameters, dict) else parameters or ()
+        if statement.lstrip().upper().startswith("UPDATE") and targets & set(values):
+            raise sqlite3.OperationalError("disk I/O error")
+
+    event.listen(Engine, "do_execute", do_execute)
+    try:
+        yield
+    finally:
+        event.remove(Engine, "do_execute", do_execute)
+
+
 async def test_a_database_error_on_one_item_leaves_the_items_around_it_committed(
-    auth_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+    auth_client: httpx.AsyncClient,
 ) -> None:
-    """A driver failure on the middle item is that item's 500; both neighbours commit."""
-    from sqlalchemy.exc import OperationalError
-
+    """A driver failure on the middle item is that item's 500, with the single PATCH's
+    error object; both neighbours commit."""
     ids = [(await _create_session_as(auth_client, "", OWNER))["id"] for _ in range(3)]
-    real = SqlAlchemyConversationStore.update_conversation
+    single_id = (await _create_session_as(auth_client, "", OWNER))["id"]
 
-    def failing(self: Any, session_id: str, *args: Any, **kwargs: Any) -> Any:
-        if session_id == ids[1] and kwargs.get("archived") is True:
-            raise OperationalError("UPDATE conversations", {}, Exception("connection lost"))
-        return real(self, session_id, *args, **kwargs)
+    with _driver_fails_archive_writes_for({ids[1], single_id}):
+        single = await auth_client.patch(
+            f"/v1/sessions/{single_id}",
+            json={"archived": True},
+            headers={"X-Forwarded-Email": OWNER},
+        )
+        resp = await _bulk(
+            auth_client, [{"session_id": s, "archived": True} for s in ids], user=OWNER
+        )
 
-    monkeypatch.setattr(SqlAlchemyConversationStore, "update_conversation", failing)
-    resp = await _bulk(auth_client, [{"session_id": s, "archived": True} for s in ids], user=OWNER)
-
+    assert single.status_code == 500, single.text
     assert resp.status_code == 200, resp.text
     results = resp.json()["results"]
     assert [r["session_id"] for r in results] == ids
     assert [r["status"] for r in results] == [200, 500, 200], results
-    assert results[1]["error"]["code"] == "internal_error"
+    assert results[1]["error"] == single.json()["error"]
     archived = [(await _get(auth_client, s, user=OWNER))["archived"] for s in ids]
     assert archived == [True, False, True]
 

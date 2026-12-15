@@ -197,6 +197,8 @@ def test_archiving_many_sessions_fits_the_per_session_sql_budget(
     for name, value in measured.items():
         record_property(name, value)
     print(f"bulk archive budget: {measured}")
+    # Missing telemetry must fail the test, not satisfy the upper bounds.
+    assert statements > 0 and checkouts > 0, f"no SQL spans were recorded; {measured}"
     assert per_statements <= SQL_STATEMENTS_PER_SESSION_BUDGET, (
         f"{per_statements:.1f} SQL statements per archived session (budget "
         f"{SQL_STATEMENTS_PER_SESSION_BUDGET}); {measured}"

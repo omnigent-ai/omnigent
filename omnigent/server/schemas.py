@@ -2883,8 +2883,12 @@ class UpdateSessionRequest(BaseModel):
 BULK_UPDATE_SESSIONS_MAX_ITEMS = 100
 """Most items one ``POST /v1/sessions/bulk-update`` request may carry."""
 
+BULK_UPDATE_SESSION_ID_MAX_LENGTH = 64
+"""Longest ``session_id`` a bulk item may carry; every supported spelling fits."""
+
 BULK_UPDATE_SESSIONS_TOO_MANY_ITEMS = (
-    f"bulk-update accepts at most {BULK_UPDATE_SESSIONS_MAX_ITEMS} items"
+    f"bulk-update accepts at most {BULK_UPDATE_SESSIONS_MAX_ITEMS} items, each session_id "
+    f"at most {BULK_UPDATE_SESSION_ID_MAX_LENGTH} characters"
 )
 
 
@@ -2904,7 +2908,8 @@ class BulkUpdateSessionItem(BaseModel):
         unchanged.
     """
 
-    session_id: str
+    # Bounded at validation, so an oversized id never reaches normalization or a result.
+    session_id: str = Field(max_length=BULK_UPDATE_SESSION_ID_MAX_LENGTH)
     archived: bool | None = None
     delete_worktree: bool = False
     project_id: str | None = None
