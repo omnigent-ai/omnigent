@@ -8,7 +8,7 @@ import { isNativeTerminalSession } from "@/lib/nativeCodingAgents";
 import { useNavigate, useSearchParams } from "@/lib/routing";
 import { useChatStore } from "@/store/chatStore";
 import { projectOpenLeadSearch } from "./projectHomeNavigation";
-import { useFactoryLead, useStartFactoryLead } from "./useFactoryLead";
+import { useFactoryLead, useFactoryLeadSession } from "./useFactoryLead";
 import { usePendingMandateProposals } from "./usePendingMandateProposals";
 
 /** The Lead skill that drafts a new project's mandate with its owner. */
@@ -39,7 +39,7 @@ export function FactorySetupProject({
   mandate: string;
 }) {
   const { data } = useFactoryLead(projectId);
-  const startLead = useStartFactoryLead();
+  const leadSession = useFactoryLeadSession();
   const navigate = useNavigate();
   const [search] = useSearchParams();
   // The Lead session the command goes to, once known; then the prompt has done its job.
@@ -53,24 +53,19 @@ export function FactorySetupProject({
   }, []);
   const identities = data?.data;
   if (sent || proposalsWaiting || !projectNeedsSetup(mandate, identities)) return null;
-  const leadSession = identities?.find((identity) => identity.is_lead)?.active_session_id ?? null;
 
   async function setUp() {
-    // The Lead request waits out the start below, and yields to a panel the viewer opens meanwhile.
+    // The Lead request waits out the read and start below, and yields to a panel the viewer
+    // opens meanwhile; both then name the session that fresh read or start returns.
     void navigate(`?${projectOpenLeadSearch(search)}`);
-    let sessionId = leadSession;
-    if (sessionId === null) {
-      try {
-        sessionId = (await startLead.mutateAsync(projectId)).session_id;
-      } catch {
-        // The Lead request says why the Lead didn't start and opens Team, where it starts.
-        return;
-      }
+    try {
+      setTarget((await leadSession.mutateAsync(projectId)).session_id);
+    } catch {
+      // The Lead request says why the Lead didn't start and opens Team, where it starts.
     }
-    setTarget(sessionId);
   }
 
-  const busy = startLead.isPending || target !== null;
+  const busy = leadSession.isPending || target !== null;
   return (
     <section
       aria-label="Set up this project"

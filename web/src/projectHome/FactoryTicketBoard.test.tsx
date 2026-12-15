@@ -6009,6 +6009,45 @@ describe("Set up my project", () => {
     expect(screen.queryByRole("complementary", { name: "Lead chat" })).toBeNull();
   });
 
+  it("sends to the session a fresh roster read names, not a replaced one cached earlier", async () => {
+    let leadSession: string | null = null;
+    let starts = 0;
+    const leadChat = serveLeadChat(["setup-project"]);
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      betaAvailable: true,
+      override: (method, path) => {
+        if (
+          method === "POST" &&
+          path === `/v1/projects/${PROJECT_ID}/identities/orchestrator/session`
+        ) {
+          starts += 1;
+          leadSession = "lead-1";
+          return [200, { identity_id: "orchestrator", session_id: "lead-1", created: true }];
+        }
+        return serveLeadSession(leadSession)(method, path) ?? leadChat(method, path);
+      },
+    });
+    // The board read the roster while the Lead's old session still existed.
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: 60_000 } },
+    });
+    const cached = serveLeadSession("lead-old")("GET", `/v1/projects/${PROJECT_ID}/identities`)!;
+    client.setQueryData(factoryKeys.identities(PROJECT_ID), cached[1]);
+    renderHome(true, "/projects/Payments", { client });
+
+    fireEvent.click(await screen.findByRole("button", { name: "Set up my project" }));
+    expect(await screen.findByRole("complementary", { name: "Lead chat" })).toBeVisible();
+    await waitFor(() =>
+      expect(sendSlashCommand).toHaveBeenCalledExactlyOnceWith("setup-project", "", "agent-lead", {
+        pinnedConversationId: "lead-1",
+      }),
+    );
+    expect(starts).toBe(1);
+    expect(screen.getByTestId("location")).toHaveTextContent("session=lead-1");
+  });
+
   it("starts a Lead with no session first, then sends to it", async () => {
     let leadSession: string | null = null;
     let finishStart: (() => void) | undefined;
