@@ -1207,24 +1207,34 @@ def is_active_writer_error(exc: BaseException) -> bool:
     )
 
 
-def codex_resume_current_model_provider(exc: BaseException) -> str | None:
+#: Provider refusals naming the provider Codex requires, keyed by ``data.type``.
+_CODEX_REQUIRED_MODEL_PROVIDER_FIELDS = {
+    "modelProviderMismatch": "currentModelProvider",
+    "modelProviderPolicyConflict": "requiredModelProvider",
+}
+
+
+def codex_resume_required_model_provider(exc: BaseException) -> str | None:
     """
-    Return the provider Codex requires after a ``thread/resume`` provider mismatch.
+    Return the provider Codex requires after a ``thread/resume`` provider refusal.
 
     Codex 0.166+ resumes a thread only under its effective provider, and a
     managed config layer can outrank the launch's ``-c model_provider`` pin.
+    Codex 0.177+ also refuses a thread whose provider an organization policy
+    does not allow.
 
     :param exc: The exception raised by the resume request.
-    :returns: Codex's current provider, e.g. ``"Databricks"``, or ``None`` for
-        any other failure.
+    :returns: The provider Codex requires, e.g. ``"Databricks"``, or ``None``
+        for any other failure.
     """
     if not isinstance(exc, CodexAppServerResponseError) or exc.code != _CODEX_INVALID_REQUEST_CODE:
         return None
     data = exc.error.get("data") if isinstance(exc.error, dict) else None
-    if not isinstance(data, dict) or data.get("type") != "modelProviderMismatch":
+    if not isinstance(data, dict):
         return None
-    current = data.get("currentModelProvider")
-    return current if isinstance(current, str) and current else None
+    field = _CODEX_REQUIRED_MODEL_PROVIDER_FIELDS.get(str(data.get("type")))
+    required = data.get(field) if field is not None else None
+    return required if isinstance(required, str) and required else None
 
 
 def codex_resume_unconfigured_model_provider(exc: BaseException) -> str | None:
@@ -5629,8 +5639,9 @@ async def preload_codex_thread_for_resume(
     :param model_provider: Launch-selected provider to apply over persisted thread settings.
         None preserves Codex's default resume behavior.
     :param rollout_path: Thread rollout to restamp when Codex refuses the resume
-        because its effective provider differs, e.g. under a managed config, or
-        because the thread's recorded provider is no longer configured.
+        because its effective provider differs, e.g. under a managed config,
+        because an organization policy requires another provider, or because
+        the thread's recorded provider is no longer configured.
         None surfaces that refusal.
     :returns: The subscribed client when retained, otherwise None.
     :raises RuntimeError: If the app-server rejects the resume.
@@ -5689,7 +5700,7 @@ async def preload_codex_thread_for_resume(
         except CodexAppServerResponseError as exc:
             if rollout_path is None:
                 raise
-            current_provider = codex_resume_current_model_provider(exc)
+            current_provider = codex_resume_required_model_provider(exc)
             unconfigured_provider = codex_resume_unconfigured_model_provider(exc)
             if unconfigured_provider is not None:
                 # The refusal names only the thread's missing provider; move the
@@ -5702,8 +5713,7 @@ async def preload_codex_thread_for_resume(
             if current_provider is None:
                 raise
             _logger.warning(
-                "Codex resumes thread %s only under its effective provider %r "
-                "(requested %r); restamping %s",
+                "Codex resumes thread %s only under provider %r (requested %r); restamping %s",
                 thread_id,
                 current_provider,
                 model_provider,
