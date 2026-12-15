@@ -2076,6 +2076,66 @@ def test_no_delivery_path_types_agy_line_clearing_keys(
     assert not {"C-a", "C-k"} & typed_args
 
 
+_TOOL_MENU = "Run `rm -rf build`?\n> 1. Yes\n  2. Yes, and don't ask again\n  3. No\n"
+
+
+@pytest.mark.parametrize(
+    ("start", "pasted", "menu", "menu_after", "submit_keys"),
+    [
+        (_RUNNING, _RUNNING, _TOOL_MENU, "paste-buffer", []),
+        (_IDLE, _IDLE_DRAFT, _TOOL_MENU, "paste-buffer", []),
+        (_RUNNING, _RUNNING_DRAFT, f"{_TOOL_MENU}esc to cancel", "paste-buffer", []),
+        (_RUNNING, _RUNNING_DRAFT, f"{_TOOL_MENU}esc to cancel", "M-m", ["M-m"]),
+        (_IDLE, _IDLE_DRAFT, _TOOL_MENU, "Enter", ["Enter"]),
+    ],
+    ids=[
+        "steer-never-shown",
+        "after-paste",
+        "over-running-footer",
+        "before-enter-after-alt-m",
+        "before-resent-enter",
+    ],
+)
+def test_submit_key_is_never_typed_into_a_menu_shown_after_the_paste(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    agy_pane: _FakeAgyPane,
+    _fast_tmux_timeouts: None,
+    start: str,
+    pasted: str,
+    menu: str,
+    menu_after: str,
+    submit_keys: list[str],
+) -> None:
+    """A tool-approval menu in place of agy's input box would take Enter as its "1. Yes"."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    # agy has not taken a submit key yet when the bridge next looks.
+    monkeypatch.setattr(_mod, "_SUBMIT_VERIFY_TIMEOUT_S", 0.0)
+    monkeypatch.setattr(_mod, "_STEER_VERIFY_TIMEOUT_S", 0.0)
+    agy_pane.screen = start
+    agy_pane.reactions = {"paste-buffer": pasted}
+    if menu_after != "paste-buffer":
+        agy_pane.reactions[menu_after] = menu
+
+    def _run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        """Show the menu once the submit starts, after the paste."""
+        if (
+            menu_after == "paste-buffer"
+            and "has-session" in cmd
+            and any("paste-buffer" in typed for typed in agy_pane.typed)
+        ):
+            agy_pane.screen = menu
+        return agy_pane.run(cmd, **kwargs)
+
+    monkeypatch.setattr("subprocess.run", _run)
+    with pytest.raises(RuntimeError, match="input box is not showing") as raised:
+        inject_user_message_via_tui(bridge_dir, content="do the thing", timeout_s=0.5)
+
+    assert [typed[-1] for typed in agy_pane.typed if "send-keys" in typed] == submit_keys
+    assert isinstance(raised.value, AgyMessageNotSentError) is not submit_keys
+
+
 def test_inject_user_message_via_tui_does_not_redeliver_an_accepted_turn(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
