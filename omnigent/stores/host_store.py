@@ -882,8 +882,21 @@ class HostStore:
         :returns: ``True`` when the host is online and its last-seen is
             fresh; ``False`` if unknown, offline, or stale.
         """
-        row = self.get_host(host_id)
-        return row is not None and host_is_live(row)
+        with self._session("is_host_online") as session:
+            row = session.execute(
+                select(SqlHost.status, SqlHost.updated_at)
+                .prefix_with("/*+ MAX_EXECUTION_TIME(1000) */", dialect="mysql")
+                .where(
+                    SqlHost.workspace_id == current_workspace_id(),
+                    SqlHost.host_id == host_id,
+                    SqlHost.deleted_at.is_(None),
+                )
+            ).one_or_none()
+        return (
+            row is not None
+            and row.status == encode_host_status("online")
+            and row.updated_at >= now_epoch() - HOST_LIVENESS_TTL_S
+        )
 
     def owner_may_have_online_host(self, owner_id: str) -> bool:
         """Refuse only when a bounded owner scan proves no host is live.
@@ -891,8 +904,10 @@ class HostStore:
         More than twenty rows leaves liveness unknown, preserving ordinary creation.
         """
         with self._session("owner_may_have_online_host") as session:
-            rows = session.scalars(
-                select(SqlHost)
+            rows = session.execute(
+                select(SqlHost.status, SqlHost.updated_at, SqlHost.deleted_at)
+                .prefix_with("/*+ MAX_EXECUTION_TIME(1000) */", dialect="mysql")
+                .with_hint(SqlHost, "FORCE INDEX (uq_hosts_workspace_user_id_name)", "mysql")
                 .where(
                     SqlHost.workspace_id == current_workspace_id(),
                     SqlHost.user_id == owner_id,
@@ -902,7 +917,10 @@ class HostStore:
             ).all()
             now = now_epoch()
             return len(rows) > 20 or any(
-                row.deleted_at is None and host_is_live(_row_to_host(row), now) for row in rows
+                row.deleted_at is None
+                and row.status == encode_host_status("online")
+                and row.updated_at >= now - HOST_LIVENESS_TTL_S
+                for row in rows
             )
 
     def online_host_ids(self, host_ids: list[str]) -> set[str]:
