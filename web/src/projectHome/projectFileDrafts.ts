@@ -23,6 +23,7 @@ const drafts = createWindowDrafts({ namespace: "project-file-comments", schema }
 const memoryDrafts = new Map<string, ProjectFileDraft | null>();
 // Only these cached revisions still need to be written after storage recovers.
 const unstoredDrafts = new Set<string>();
+const submissions = new Map<string, Promise<boolean>>();
 const acknowledgements = new Map<
   string,
   Set<(revision: string | undefined, draft: ProjectFileDraft, commentId?: string) => boolean>
@@ -30,6 +31,33 @@ const acknowledgements = new Map<
 
 function key(projectId: string, fileId: string, owner: string) {
   return JSON.stringify([owner, projectId, fileId]);
+}
+
+export function getProjectFileDraftSubmission(
+  projectId: string,
+  fileId: string,
+  owner: string,
+  revision: string | undefined,
+) {
+  return submissions.get(JSON.stringify([key(projectId, fileId, owner), revision]));
+}
+
+/** Share one revision's POST across viewer remounts until its acknowledgement settles. */
+export function submitProjectFileDraft(
+  projectId: string,
+  fileId: string,
+  owner: string,
+  revision: string | undefined,
+  submit: () => Promise<boolean>,
+) {
+  const id = JSON.stringify([key(projectId, fileId, owner), revision]);
+  const pending = submissions.get(id);
+  if (pending) return pending;
+  const submission = Promise.resolve()
+    .then(submit)
+    .finally(() => submissions.delete(id));
+  submissions.set(id, submission);
+  return submission;
 }
 
 export function readProjectFileDraft(

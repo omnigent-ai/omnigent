@@ -10,6 +10,8 @@ import {
   acknowledgeProjectFileDraft,
   acknowledgeProjectFileEditDraft,
   subscribeProjectFileDraftAcknowledgement,
+  getProjectFileDraftSubmission,
+  submitProjectFileDraft,
   type ProjectFileDraft,
 } from "@/projectHome/projectFileDrafts";
 import { anchorStartIn } from "./commentAnchoring";
@@ -708,6 +710,26 @@ function FileViewerBody({
   const [savedDraft, setSavedDraft] = useState(() =>
     project ? readProjectFileDraft(project.projectId, project.file.id, project.owner) : null,
   );
+  const [, refreshDraftSubmission] = useState(0);
+  const draftSubmission = project
+    ? getProjectFileDraftSubmission(
+        project.projectId,
+        project.file.id,
+        project.owner,
+        savedDraft?.revision,
+      )
+    : undefined;
+  useEffect(() => {
+    if (!draftSubmission) return;
+    let mounted = true;
+    const settled = () => {
+      if (mounted) refreshDraftSubmission((version) => version + 1);
+    };
+    void draftSubmission.then(settled, settled);
+    return () => {
+      mounted = false;
+    };
+  }, [draftSubmission]);
   const saveDraft = useCallback(
     (
       patch: Partial<ProjectFileDraft> | ((current: ProjectFileDraft) => Partial<ProjectFileDraft>),
@@ -2986,6 +3008,7 @@ function FileViewerBody({
                       onClearSelection: () => handleSetActiveSelection(null, true),
                       unanchoredIds,
                       draftBody: savedDraft?.body ?? "",
+                      draftSending: !!draftSubmission,
                       editDrafts: savedDraft?.edits ?? {},
                       onEditDraftChange: (id, text) => {
                         saveDraft((current) => {
@@ -3036,43 +3059,52 @@ function FileViewerBody({
                   const submittedPdfGeneration = pdfAnchorPending
                     ? undefined
                     : pdfAnchorVersion?.generation;
-                  return writeProjectComment(() =>
-                    addComment
-                      .mutateAsync({
-                        path,
-                        body,
-                        start_index: selection?.start_index ?? 0,
-                        end_index: selection?.end_index ?? 0,
-                        anchor_content: selection?.anchor_content || null,
-                      })
-                      .then((created) => {
-                        if (
-                          selection &&
-                          isPdfAnchor(selection.anchor_content) &&
-                          submittedPdfGeneration !== undefined
-                        )
-                          setPdfAnchorVersion((current) =>
-                            current?.generation === submittedPdfGeneration
-                              ? {
-                                  ...current,
-                                  currentIds: new Set([...current.currentIds, created.id]),
-                                }
-                              : current,
-                          );
-                        return true;
+                  const submission = submitProjectFileDraft(
+                    project.projectId,
+                    project.file.id,
+                    project.owner,
+                    submittedRevision,
+                    () =>
+                      writeProjectComment(() =>
+                        addComment
+                          .mutateAsync({
+                            path,
+                            body,
+                            start_index: selection?.start_index ?? 0,
+                            end_index: selection?.end_index ?? 0,
+                            anchor_content: selection?.anchor_content || null,
+                          })
+                          .then((created) => {
+                            if (
+                              selection &&
+                              isPdfAnchor(selection.anchor_content) &&
+                              submittedPdfGeneration !== undefined
+                            )
+                              setPdfAnchorVersion((current) =>
+                                current?.generation === submittedPdfGeneration
+                                  ? {
+                                      ...current,
+                                      currentIds: new Set([...current.currentIds, created.id]),
+                                    }
+                                  : current,
+                              );
+                            return true;
+                          }),
+                      ).then((saved) => {
+                        return (
+                          saved &&
+                          acknowledgeProjectFileDraft(
+                            project.projectId,
+                            project.file.id,
+                            project.owner,
+                            submittedRevision,
+                            body,
+                          )
+                        );
                       }),
-                  ).then((saved) => {
-                    return (
-                      saved &&
-                      acknowledgeProjectFileDraft(
-                        project.projectId,
-                        project.file.id,
-                        project.owner,
-                        submittedRevision,
-                        body,
-                      )
-                    );
-                  });
+                  );
+                  refreshDraftSubmission((version) => version + 1);
+                  return submission;
                 }
                 if (activeSelection == null) return undefined;
                 addComment.mutate(

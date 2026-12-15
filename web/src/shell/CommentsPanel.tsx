@@ -50,6 +50,7 @@ export interface CommentsPanelProps {
     };
     unanchoredIds: ReadonlySet<string>;
     draftBody: string;
+    draftSending?: boolean;
     editDrafts: Record<string, string>;
     onEditDraftChange: (id: string, text: string | null) => void;
     onDraftChange: (body: string) => void;
@@ -183,7 +184,8 @@ export function CommentsPanel({
     if (projectComment && pendingBodyRef) pendingBodyRef.current = body;
   }, [projectComment, pendingBodyRef, body]);
   // While a save is in flight the draft is read-only, so its completion can't erase newer text.
-  const [saving, setSaving] = useState(false);
+  const [localSaving, setSaving] = useState(false);
+  const saving = projectOptions?.draftSending ?? localSaving;
 
   useEffect(() => {
     selectionGeneration.current += 1;

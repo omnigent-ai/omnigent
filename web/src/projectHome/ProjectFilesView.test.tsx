@@ -1858,6 +1858,7 @@ describe("project comment draft lifetimes", () => {
     "panel",
     "closed",
     "reopened",
+    "reopened-refused",
     "new-body",
     "new-range",
     "refused",
@@ -1867,7 +1868,7 @@ describe("project comment draft lifetimes", () => {
     const draftBody = lifetime === "new-body" ? "Newer" : "First";
     const state = await serve();
     if (["panel", "unreadable", "unwritable"].includes(lifetime)) state.comments = [{ ...comment }];
-    state.writeStatus = lifetime === "refused" ? 403 : 200;
+    state.writeStatus = lifetime === "refused" || lifetime === "reopened-refused" ? 403 : 200;
     const finish = holdRequest(state, "POST", "/comments");
     const client = mount();
     if (lifetime === "panel" || lifetime === "unreadable") {
@@ -1915,6 +1916,18 @@ describe("project comment draft lifetimes", () => {
       }
     }
     let submitted = readProjectFileDraft("project", "file", OWNER);
+    if (lifetime.startsWith("reopened")) {
+      const composer = screen.getByLabelText("File comment");
+      expect.soft(composer).toHaveAttribute("aria-busy", "true");
+      const submit = button(/Post comment|Saving…/);
+      expect.soft(submit).toBeDisabled();
+      await act(async () => {
+        fireEvent.click(submit);
+        fireEvent.submit(composer.closest("form")!);
+        fireEvent.keyDown(composer, { key: "Enter" });
+      });
+      expect.soft(writes(state)).toHaveLength(1);
+    }
     const nativeRead = Storage.prototype.getItem;
     const refuseRead = function (this: Storage, entryKey: string) {
       if (entryKey === storageKey) throw new Error("Storage read refused");
@@ -1973,10 +1986,23 @@ describe("project comment draft lifetimes", () => {
     expect(await screen.findByLabelText("File comment")).toHaveValue(
       lifetime === "unreadable"
         ? "Still typing more"
-        : lifetime.startsWith("new") || lifetime === "refused"
+        : lifetime.startsWith("new") || lifetime.endsWith("refused")
           ? draftBody
           : "",
     );
+    if (lifetime.startsWith("reopened")) {
+      expect(writes(state)).toHaveLength(1);
+      if (lifetime === "reopened-refused") {
+        expect(button("Post comment")).toBeEnabled();
+        expect(screen.getByLabelText("File comment")).not.toHaveAttribute("readonly");
+        state.writeStatus = 200;
+        click("Post comment");
+        await waitFor(() => expect(screen.getByLabelText("File comment")).toHaveValue(""));
+        expect(writes(state)).toHaveLength(2);
+      }
+      expect(state.posted).toHaveLength(1);
+      expect(readProjectFileDraft("project", "file", OWNER)).toBeNull();
+    }
     if (lifetime === "new-body") {
       click("Post comment");
       await waitFor(() =>
