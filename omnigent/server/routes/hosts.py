@@ -38,7 +38,7 @@ from omnigent.debug_logging import (
     set_current_runner_id,
     set_current_session_id,
 )
-from omnigent.entities import Conversation
+from omnigent.entities import Agent, Conversation
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.harness_aliases import canonicalize_harness, harness_account_key
 from omnigent.host.disk_status import DISK_STATUS_INTERVAL_S, disk_level
@@ -912,6 +912,8 @@ async def _resolve_agent_spec_cwd(
     conv: Conversation,
     agent_store: AgentStore,
     agent_cache: AgentCache,
+    *,
+    agent: Agent | None = None,
 ) -> str | None:
     """
     Read the bound agent's ``os_env.cwd`` for workspace-boundary checks.
@@ -919,13 +921,15 @@ async def _resolve_agent_spec_cwd(
     :param conv: The session/conversation a runner is launching for.
     :param agent_store: Store to resolve ``conv.agent_id`` to an agent.
     :param agent_cache: Cache to load the agent's parsed spec.
+    :param agent: The session's agent row when the caller already holds it.
     :returns: The agent's ``os_env.cwd`` (absolute or relative), or
         ``None`` when the session has no agent, no bundle, or no
         ``os_env`` block (headless / unconstrained boundary).
     """
     if conv.agent_id is None:
         return None
-    agent = await asyncio.to_thread(agent_store.get, conv.agent_id)
+    if agent is None or agent.id != conv.agent_id:
+        agent = await asyncio.to_thread(agent_store.get, conv.agent_id)
     if agent is None or agent.bundle_location is None:
         return None
     loaded = await asyncio.to_thread(
@@ -939,6 +943,8 @@ async def _resolve_agent_harness(
     conv: Conversation,
     agent_store: AgentStore,
     agent_cache: AgentCache,
+    *,
+    agent: Agent | None = None,
 ) -> str | None:
     """
     Read the bound agent's canonical harness for the launch frame.
@@ -951,13 +957,15 @@ async def _resolve_agent_harness(
     :param conv: The session/conversation a runner is launching for.
     :param agent_store: Store to resolve ``conv.agent_id`` to an agent.
     :param agent_cache: Cache to load the agent's parsed spec.
+    :param agent: The session's agent row when the caller already holds it.
     :returns: The canonical harness id, e.g. ``"claude-sdk"``, or
         ``None`` when the session has no agent or no bundle (the host
         then skips the configuration check — fail open).
     """
     if conv.agent_id is None:
         return None
-    agent = await asyncio.to_thread(agent_store.get, conv.agent_id)
+    if agent is None or agent.id != conv.agent_id:
+        agent = await asyncio.to_thread(agent_store.get, conv.agent_id)
     if agent is None or agent.bundle_location is None:
         return None
     loaded = await asyncio.to_thread(
@@ -1309,7 +1317,8 @@ def create_hosts_router(
         # declared harness before any host command or binding write.
         from omnigent.server.routes._sessions.helpers import require_session_harness_admitted
 
-        await require_session_harness_admitted(
+        # The agent row admission reads is reused by the launch-frame lookups below.
+        launch_agent = await require_session_harness_admitted(
             request, target.conv, agent_store=agent_store, agent_cache=agent_cache
         )
         if agent_store is not None and agent_cache is not None:
@@ -1341,7 +1350,9 @@ def create_hosts_router(
                 validate_workspace,
             )
 
-            spec_cwd = await _resolve_agent_spec_cwd(target.conv, agent_store, agent_cache)
+            spec_cwd = await _resolve_agent_spec_cwd(
+                target.conv, agent_store, agent_cache, agent=launch_agent
+            )
             try:
                 workspace = await validate_workspace(
                     host_registry=host_registry,
@@ -1370,7 +1381,9 @@ def create_hosts_router(
         # Resolve the harness before creating host-side state.
         harness: str | None = None
         if agent_store is not None and agent_cache is not None:
-            harness = await _resolve_agent_harness(target.conv, agent_store, agent_cache)
+            harness = await _resolve_agent_harness(
+                target.conv, agent_store, agent_cache, agent=launch_agent
+            )
 
         git_branch: str | None = None
         worktree = None

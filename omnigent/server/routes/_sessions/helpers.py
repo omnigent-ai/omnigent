@@ -2444,7 +2444,7 @@ async def require_session_harness_admitted(
     agent_store: AgentStore | None = None,
     agent_cache: AgentCache | None = None,
     agent: Agent | None = None,
-) -> None:
+) -> Agent | None:
     """Refuse a launch of *conv*'s harness unless the server's allowlist admits it.
 
     Call after authorization and before any side effect of starting the
@@ -2455,12 +2455,16 @@ async def require_session_harness_admitted(
     at least one allowed candidate.
 
     With no allowlist active this returns before reading the agent or the session.
+    When the harness must come from the agent row, the row is read once here and
+    returned, so the caller can pass it to later launch steps instead of reading
+    it again.
 
     :param request: The incoming request, which carries the allowlist.
     :param conv: The session being launched. Its labels and override are used as loaded.
     :param agent_store: Store used to resolve the session's agent.
     :param agent_cache: Cache used to load the agent's spec.
     :param agent: The session's agent row when the caller already holds it.
+    :returns: The session's agent row when it was passed in or read here, else ``None``.
     :raises OmnigentError: ``INVALID_INPUT`` (HTTP 400) if the harness is not allowed
         or cannot be determined while an allowlist is active.
     """
@@ -2475,7 +2479,7 @@ async def require_session_harness_admitted(
 
     allowed = resolve_allowed_harnesses(request)
     if allowed is None:
-        return
+        return agent
     require_wrapper_label_allowed(allowed, conv.labels)
     routes_auto = conv.harness_override == "auto"
     if routes_auto:
@@ -2486,6 +2490,12 @@ async def require_session_harness_admitted(
                 "No harness allowed on this server is available for auto harness selection",
                 code=ErrorCode.INVALID_INPUT,
             )
+    # A harness override short-circuits the resolver, so the agent row is needed
+    # only when the harness comes from the agent (no override, or an auto override
+    # that resolves through the declared harness).
+    needs_agent_row = (routes_auto or not conv.harness_override) and conv.agent_id is not None
+    if agent is None and needs_agent_row and agent_store is not None:
+        agent = await asyncio.to_thread(agent_store.get, conv.agent_id)
     launch_harness = await asyncio.to_thread(
         _resolve_harness,
         replace(conv, harness_override=None) if routes_auto else conv,
@@ -2494,6 +2504,7 @@ async def require_session_harness_admitted(
         agent=agent,
     )
     require_harness_in_allowlist(allowed, launch_harness)
+    return agent
 
 
 def _resolve_harness_impl(

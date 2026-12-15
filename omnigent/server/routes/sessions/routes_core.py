@@ -4845,8 +4845,11 @@ def register_core_routes(
         launches_harness = (bool(body.runner_id and body.runner_id.strip())) or (
             not body.silent and body.model_override is not None
         )
+        # The agent row admission reads is handed to the response snapshot below,
+        # so the PATCH reads it once.
+        launch_agent: Agent | None = None
         if launches_harness and pre_write_conv is not None:
-            await require_session_harness_admitted(
+            launch_agent = await require_session_harness_admitted(
                 request, pre_write_conv, agent_store=agent_store, agent_cache=agent_cache
             )
         # An agent in a Factory project never switches any session to a mode that skips
@@ -5188,6 +5191,7 @@ def register_core_routes(
                 agent_store,
                 agent_cache,
                 conversation=access.conversation,
+                agent=launch_agent,
                 liveness_lookup=liveness_lookup,
                 include_items=False,
                 include_live_status=False,
@@ -6029,6 +6033,7 @@ def register_core_routes(
             agent_store,
             agent_cache,
             conversation=access.conversation,
+            agent=launch_agent,
             liveness_lookup=liveness_lookup,
             include_items=False,
             include_usage=include_usage,

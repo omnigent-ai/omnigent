@@ -2815,7 +2815,9 @@ async def test_allowed_codex_side_chat_recovery_reads_parent_no_more_than_unrest
         return runner_client, conv
 
     monkeypatch.setattr(orchestration, "ensure_runner_connected", _source_connected)
-    monkeypatch.setattr(sessions_module, "_get_runner_client", AsyncMock(return_value=runner_client))
+    monkeypatch.setattr(
+        sessions_module, "_get_runner_client", AsyncMock(return_value=runner_client)
+    )
     monkeypatch.setattr(routes_events, "_get_runner_client", AsyncMock(return_value=runner_client))
     monkeypatch.setattr(
         routes_events, "_ensure_runner_session_initialized", AsyncMock(return_value=False)
@@ -3712,7 +3714,8 @@ async def test_unrestricted_runner_launch_does_no_harness_admission(
 ) -> None:
     """With no allowlist active, a runner launch performs no harness admission.
 
-    An active allowlist may add at most the one agent-row read the admission needs.
+    An active allowlist reuses the one agent row its admission reads for the launch
+    frame's lookups, so it never reads the agent more often than an unrestricted launch.
     """
     from omnigent.server.routes._sessions import helpers as helpers_module
     from tests.server.integration.test_host_session_binding import _HOST_ID, _connect_host
@@ -3753,7 +3756,7 @@ async def test_unrestricted_runner_launch_does_no_harness_admission(
         state["allowed"] = ["claude-sdk"]
         restricted = await _reads_for_one_launch("restricted")
     assert len(admissions) == 1
-    assert restricted - unrestricted <= 1, (unrestricted, restricted)
+    assert restricted <= unrestricted, (unrestricted, restricted)
 
 
 async def test_routing_waits_for_the_startup_claim_and_releases_it_on_refusal(
