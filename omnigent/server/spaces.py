@@ -20,6 +20,7 @@ import contextlib
 import itertools
 import json
 import logging
+import math
 import os
 import random
 import time
@@ -863,7 +864,9 @@ SPACE_MAX_SOCKETS_PER_SPACE_DEFAULT = 1024
 
 
 def _socket_lifetime_seconds(configured: float | None) -> float:
-    """The longest a push socket may stay open: the given value, else the environment's."""
+    """The longest a push socket may stay open: the given value, else the environment's. A
+    finite positive number; a longer lifetime also lengthens how long a socket on another
+    process outlives its user's account deletion or password change."""
     if configured is not None:
         value: object = configured
     else:
@@ -874,8 +877,13 @@ def _socket_lifetime_seconds(configured: float | None) -> float:
             value = float(raw)
         except ValueError:
             raise ValueError(f"{SPACE_MAX_LIFETIME_ENV} must be a number of seconds") from None
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
-        raise ValueError("the socket lifetime must be a positive number of seconds")
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value <= 0
+    ):
+        raise ValueError("the socket lifetime must be a finite positive number of seconds")
     return float(value)
 
 
@@ -1246,7 +1254,9 @@ def create_spaces_router(
 
     def _hold_snapshots(request: Request, space_id: str) -> None:
         """Count a write admitted with no commit publisher until it ends: its change is never
-        pushed, so a socket's snapshot waits for it rather than miss it. On the loop."""
+        pushed, so a socket's snapshot waits for it rather than miss it, and a socket already
+        live, if the feature came back before it noticed, reconnects for a fresh snapshot.
+        On the loop."""
         release = getattr(request.state, "space_release", None)
         if release is None:
             return
@@ -1262,6 +1272,8 @@ def create_spaces_router(
                 else:
                     unpublished_requests.pop(space_id, None)
                     readiness.signal(space_id)  # a socket waiting on it may go on
+                if dropping and hub.has_sockets(space_id):
+                    hub.reconnect_space(space_id)
 
         request.state.space_release = released
 
@@ -1576,9 +1588,12 @@ def create_spaces_router(
             _bind_agent_source_session(request)
 
             def push(space_id: str, scope: str, change: dict[str, Any], viewer_key: str) -> None:
-                # Re-read per push: a write that outlives the flag turning off pushes nothing.
+                # Re-read per push: a write that outlives the flag turning off pushes nothing,
+                # and a socket that has not noticed the flag yet reconnects instead of missing it.
                 if space_owner_cache_enabled(request.app.state):
                     hub.publish(space_id, scope, change, viewer_key)
+                else:
+                    hub.reconnect_space(space_id)
 
             def deny(space_id: str) -> None:
                 if space_owner_cache_enabled(request.app.state):

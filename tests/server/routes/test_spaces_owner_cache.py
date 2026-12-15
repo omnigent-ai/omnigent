@@ -12,7 +12,6 @@ import os
 import re
 import threading
 import time
-from collections import Counter
 from collections.abc import Awaitable, Callable, Iterable, Iterator
 from pathlib import Path
 from types import SimpleNamespace
@@ -3078,6 +3077,63 @@ def test_a_socket_s_snapshot_waits_only_for_a_write_that_cannot_push_its_change(
         ]
 
 
+@pytest.mark.parametrize("admitted", ["with-the-feature-off", "with-the-feature-on"])
+def test_a_commit_made_while_the_flag_flickers_off_reaches_a_live_socket_by_a_reconnect(
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, admitted: str
+) -> None:
+    # The flag goes off and back on before a live socket's heartbeat, so the socket never sees
+    # it off. A commit made meanwhile is never pushed: the socket is closed with 4409 instead,
+    # and its next snapshot lists the change. Also for a write admitted with the flag on whose
+    # commit lands while it is off.
+    on = resolve_feature_flags({"OMNIGENT_FEATURES": "spaces,space_owner_cache"})
+    off = resolve_feature_flags({"OMNIGENT_FEATURES": "spaces"})
+    real_link = os.link
+    armed = {"on": False}
+    entered, resume = threading.Event(), threading.Event()
+
+    def held_link(source: Any, target: Any, *args: Any, **keywords: Any) -> None:
+        # The record's commit is held at the filesystem once armed.
+        path = os.fspath(target)
+        if armed["on"] and "/data/cards/" in path and "/.creates/" not in path:
+            armed["on"] = False
+            entered.set()
+            resume.wait(10)
+        real_link(source, target, *args, **keywords)
+
+    monkeypatch.setattr(os, "link", held_link)
+    with _one_loop_client(stores, tmp_path, features="spaces,space_owner_cache") as client:
+        space = _published_sync(client)
+        with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
+            socket.send_json(_subscribe(space))
+            assert socket.receive_json()["collections"]["cards"] == []
+            if admitted == "with-the-feature-off":
+                client.app.state.feature_flags = off
+                record = _create(client, space, "During", "c1")
+            else:
+                armed["on"] = True
+                answers: list[dict] = []
+                writer = threading.Thread(
+                    target=lambda: answers.append(_create(client, space, "During", "c1"))
+                )
+                writer.start()
+                try:
+                    assert entered.wait(10)  # admitted with the flag on; its commit is held
+                    client.app.state.feature_flags = off
+                finally:
+                    resume.set()
+                    writer.join(10)
+                record = answers[0]
+            client.app.state.feature_flags = on  # back before the socket's heartbeat
+            with pytest.raises(WebSocketDisconnect) as closed:
+                receive_json_before(socket, time.monotonic() + 10)
+        assert closed.value.code == 4409
+        with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as again:
+            again.send_json(_subscribe(space))
+            snapshot = again.receive_json()
+
+    assert snapshot["collections"]["cards"] == [{"id": record["id"], "version": record["version"]}]
+
+
 def test_a_socket_disconnect_while_its_catch_up_is_queued_releases_the_reservation(
     stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -4031,14 +4087,6 @@ def test_a_republish_without_read_ends_the_old_sockets(
         assert published.status_code == 200, published.text
         return published.json()
 
-    reconnects: list[str] = []
-    original_reconnect = SpaceUpdateHub.reconnect_space
-
-    def reconnecting(self: SpaceUpdateHub, space_id: str) -> None:
-        reconnects.append(space_id)
-        original_reconnect(self, space_id)
-
-    monkeypatch.setattr(SpaceUpdateHub, "reconnect_space", reconnecting)
     with _one_loop_client(stores, tmp_path, features="spaces,space_owner_cache") as client:
         created = client.post("/v1/spaces", json={"name": "Board"}, headers=_as(ALICE))
         assert created.status_code == 201, created.text
@@ -4082,13 +4130,9 @@ def test_a_republish_without_read_ends_the_old_sockets(
             else:
                 assert socket.receive_json()["type"] == "snapshot"
 
-            reconnects.clear()
             r2 = publish_revision(
                 client, space, write_only, r1["version"], republish, while_held=while_held
             )
-            # The commit reconnects the sockets once; only the retry, a replay, does so again.
-            retried = republish == "fails-after-its-commit-then-is-retried"
-            assert reconnects == [space["id"]] * (2 if retried else 1)
             if republish == "succeeds-while-a-snapshot-load-is-held":
                 # Another socket of the viewer asks for the same R1 set after the republish: it
                 # is refused, rather than joining the load still held from before it.
@@ -4174,6 +4218,40 @@ def test_an_agent_connection_is_refused_while_the_owner_s_own_socket_works(
     assert read.json()["result"]["value"] == {"title": "Ship"}
 
 
+@pytest.mark.parametrize(
+    ("configured", "environment", "expected"),
+    [
+        (None, None, 600.0),
+        (None, "120", 120.0),
+        (45.0, "120", 45.0),
+        (None, "inf", None),
+        (None, "nan", None),
+        (None, "0", None),
+        (None, "ten", None),
+        (float("inf"), None, None),
+    ],
+)
+def test_a_socket_lifetime_is_a_finite_positive_number_of_seconds(
+    monkeypatch: pytest.MonkeyPatch,
+    configured: float | None,
+    environment: str | None,
+    expected: float | None,
+) -> None:
+    # The lifetime bounds how long a socket outlives an access change it is never told of, so
+    # one that never ends, or that no timer can schedule, is refused before the router is built.
+    from omnigent.server.spaces import SPACE_MAX_LIFETIME_ENV, _socket_lifetime_seconds
+
+    if environment is None:
+        monkeypatch.delenv(SPACE_MAX_LIFETIME_ENV, raising=False)
+    else:
+        monkeypatch.setenv(SPACE_MAX_LIFETIME_ENV, environment)
+    if expected is None:
+        with pytest.raises(ValueError):
+            _socket_lifetime_seconds(configured)
+    else:
+        assert _socket_lifetime_seconds(configured) == expected
+
+
 @pytest.mark.parametrize("single_process", [True, False], ids=["attested", "unattested"])
 def test_a_socket_admission_reads_the_viewers_registration_once(
     stores: SimpleNamespace,
@@ -4184,23 +4262,23 @@ def test_a_socket_admission_reads_the_viewers_registration_once(
     # The identity check and the access check of one admission share one registration read;
     # the checks around a snapshot stay fresh, run only after the subscribe, and the socket
     # admitted this way gets its snapshot. Each check (admission, before the load and after it)
-    # resolves the space once, also when the provider leaves the space uncached.
-    from omnigent.spaces.service import SpaceService
-
+    # reads the space's record from storage at most once, and the two after admission read it
+    # from the owner cache when the provider attests.
     registered = threading.Event()
     at_registration: list[int] = []
-    resolving: list[SpaceService] = []  # held, so each service keeps a distinct id
+    record_reads: list[str] = []
     original_subscribe = SpaceUpdateHub.subscribe
-    original_resolve = SpaceService._resolve_uncached
+    real_open = io.open
 
     def registering(self: SpaceUpdateHub, *args: Any, **keywords: Any) -> Any:
         at_registration.append(len(statements))
         registered.set()
         return original_subscribe(self, *args, **keywords)
 
-    def resolved(self: SpaceService, app_id: str) -> Any:
-        resolving.append(self)
-        return original_resolve(self, app_id)
+    def reading(file: Any, *args: Any, **keywords: Any) -> Any:
+        if os.fspath(file).endswith(f"/{space['id']}/space.json"):
+            record_reads.append(os.fspath(file))
+        return real_open(file, *args, **keywords)
 
     monkeypatch.setattr(SpaceUpdateHub, "subscribe", registering)
     with _one_loop_client(
@@ -4208,7 +4286,7 @@ def test_a_socket_admission_reads_the_viewers_registration_once(
     ) as client:
         space = _published_sync(client)
         record = _create(client, space, "Ship", "c1")
-        monkeypatch.setattr(SpaceService, "_resolve_uncached", resolved)
+        monkeypatch.setattr(io, "open", reading)
         with (
             recorded_statements(stores.db_uri) as statements,
             client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket,
@@ -4222,8 +4300,7 @@ def test_a_socket_admission_reads_the_viewers_registration_once(
     admission = statements[: at_registration[0]]
     registration_reads = [sql for sql in admission if "users.created_at" in sql]
     assert len(registration_reads) == 1, admission
-    per_check = Counter(id(service) for service in resolving)
-    assert sorted(per_check.values()) == [1, 1, 1], per_check
+    assert len(record_reads) == (1 if single_process else 3), record_reads
 
 
 def test_a_socket_being_denied_pins_no_stream_capacity(
