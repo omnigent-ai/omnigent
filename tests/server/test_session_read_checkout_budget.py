@@ -17,8 +17,10 @@ import httpx
 import pytest
 from sqlalchemy import Engine, event
 
+from omnigent._wrapper_labels import CODEX_NATIVE_WRAPPER_VALUE, WRAPPER_LABEL_KEY
 from omnigent.db.utils import get_or_create_engine
 from omnigent.server.session_pull_requests import PullRequestRefresher
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from tests._helpers.session import post_session_bundle
 from tests.server.helpers import build_agent_bundle
@@ -176,6 +178,36 @@ async def test_child_sessions_read_costs_one_checkout(
 
     assert response.status_code == 200, response.text
     assert response.json()["data"] == []
+    _assert_one_checkout(meter, f"GET {request}")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("caller", [OWNER, ADMIN], ids=["owner", "admin"])
+async def test_codex_goal_read_costs_one_checkout(
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caller: dict[str, str],
+) -> None:
+    """The access check and the session row share one worker hop."""
+    from omnigent.server.routes.codex import sessions as codex
+
+    async def _no_runner(**_kwargs: object) -> None:
+        return None
+
+    session_id = await _create_session(auth_client)
+    SqlAlchemyConversationStore(db_uri).set_labels(
+        session_id, {WRAPPER_LABEL_KEY: CODEX_NATIVE_WRAPPER_VALUE}
+    )
+    SqlAlchemyPermissionStore(db_uri).ensure_user(ADMIN["X-Forwarded-Email"], is_admin=True)
+    monkeypatch.setattr(codex, "_forward_codex_goal_event", _no_runner)
+    request = f"/v1/sessions/{session_id}/codex_goal"
+
+    with meter_engine(get_or_create_engine(db_uri), monkeypatch) as meter:
+        response = await auth_client.get(request, headers=caller)
+
+    assert response.status_code == 200, response.text
+    assert response.json() == {"goal": None, "available": False}
     _assert_one_checkout(meter, f"GET {request}")
 
 
