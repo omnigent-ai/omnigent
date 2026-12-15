@@ -304,6 +304,55 @@ function serveAgentCatalog(url: string) {
   );
 }
 
+it("refreshes clean session defaults on reopen without replacing a draft", async () => {
+  let reads = 0;
+  let current = { model: "example-model", effort: "medium" };
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+    const url = String(input);
+    const catalog = serveAgentCatalog(url);
+    if (catalog) return catalog;
+    if (url.endsWith("/factory/session-defaults")) {
+      reads++;
+      return new Response(JSON.stringify({ ...sessionDefaults, ...current }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ data: [], next_cursor: null }), { status: 200 });
+  });
+  const { client } = renderRules("rules_section=mandate", LEVEL_MANAGE);
+
+  fireEvent.click(screen.getByRole("link", { name: "Advanced" }));
+  expect(await screen.findByRole("combobox", { name: "Default model" })).toHaveTextContent(
+    "example-model",
+  );
+  expect(reads).toBe(1);
+
+  fireEvent.click(screen.getByRole("link", { name: "Mandate" }));
+  current = { model: "remote-model", effort: "high" };
+  expect(reads).toBe(1);
+  fireEvent.click(screen.getByRole("link", { name: "Advanced" }));
+  await waitFor(() =>
+    expect(screen.getByRole("combobox", { name: "Default model" })).toHaveTextContent(
+      "remote-model",
+    ),
+  );
+  expect(reads).toBe(2);
+
+  await pick("Default model", "Agent default");
+  fireEvent.click(screen.getByRole("link", { name: "Mandate" }));
+  current = { model: "newer-remote-model", effort: "low" };
+  expect(reads).toBe(2);
+  fireEvent.click(screen.getByRole("link", { name: "Advanced" }));
+  await waitFor(() => expect(reads).toBe(3));
+  await waitFor(() =>
+    expect(client.getQueryState(["factory", projectId, "session-defaults"])?.fetchStatus).toBe(
+      "idle",
+    ),
+  );
+  expect(screen.getByRole("combobox", { name: "Default model" })).toHaveTextContent(
+    "Agent default",
+  );
+  expect(screen.getByRole("combobox", { name: "Default effort" })).toHaveTextContent("High");
+});
+
 it("loads Manager session defaults only in Advanced, keeps owner fields read-only, and reloads conflicts", async () => {
   let reads = 0;
   const writes: unknown[] = [];
@@ -368,7 +417,9 @@ it("loads Manager session defaults only in Advanced, keeps owner fields read-onl
   expect(writes).toEqual([
     { model: "opus", effort: "high", expected: { model: "example-model", effort: "medium" } },
   ]);
-  fireEvent.click(screen.getByRole("button", { name: "Reload session defaults" }));
+  fireEvent.click(screen.getByRole("link", { name: "Mandate" }));
+  expect(reads).toBe(1);
+  fireEvent.click(screen.getByRole("link", { name: "Advanced" }));
   await waitFor(() => expect(reads).toBe(2));
   await waitFor(() =>
     expect(client.getQueryState(["factory", projectId, "session-defaults"])?.fetchStatus).toBe(
@@ -376,7 +427,11 @@ it("loads Manager session defaults only in Advanced, keeps owner fields read-onl
     ),
   );
   expect(screen.getByRole("button", { name: "Reload session defaults" })).toBeVisible();
-  expect(screen.getByText("Couldn't reload session defaults. Try again.")).toBeVisible();
+  expect(
+    screen.getByText("Session defaults changed. Reload the current values before saving again."),
+  ).toBeVisible();
+  expect(screen.getByRole("combobox", { name: "Default model" })).toHaveTextContent("Opus");
+  expect(screen.getByRole("combobox", { name: "Default effort" })).toHaveTextContent("High");
   fireEvent.click(screen.getByRole("button", { name: "Reload session defaults" }));
   await waitFor(() =>
     expect(screen.getByRole("combobox", { name: "Default model" }).textContent).toContain(

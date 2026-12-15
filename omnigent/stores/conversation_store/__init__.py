@@ -5,7 +5,7 @@ import logging
 import math
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
@@ -39,6 +39,18 @@ class DailyCostDelta:
     user_id: str
     day_utc: str
     delta_usd: float
+
+
+class ConcurrentLabelInsert(Exception):
+    """A concurrent writer created the label after the input transaction read its absence."""
+
+
+@dataclass(frozen=True)
+class LabelChange:
+    """Transform a label in the same transaction as an input save or claim."""
+
+    key: str
+    apply: Callable[[str | None], str | None]
 
 
 @dataclass(frozen=True)
@@ -646,6 +658,20 @@ class ProfileHostBinding:
     profile_host_id: str | None
 
 
+@dataclass(frozen=True)
+class ProjectTextRefreshPage:
+    """One bounded page of a project's text-refresh candidates.
+
+    :param candidates: Matching session ids in id order, from the examined rows.
+    :param examined: Project metadata rows read to produce the page, at most its budget.
+    :param next_after: Cursor for the next page, or ``None`` when the project is exhausted.
+    """
+
+    candidates: list[str]
+    examined: int
+    next_after: str | None
+
+
 class ConversationStore(ABC):
     """
     Abstract base for conversation persistence.
@@ -695,9 +721,13 @@ class ConversationStore(ABC):
         status: str | None,
         expired_since: int | None = None,
         created_at: int | None = None,
+        label_change: LabelChange | None = None,
     ) -> bool:
         """
         Compare-and-set delivery state; None discards a canceled, unsent input.
+
+        A winning transition applies ``label_change`` under the conversation lock; an
+        exception from the transform rolls back the transition.
 
         With ``expired_since``, a discard also counts the input in the automatic
         expiry ledger in the same write, so a failed count leaves the input in place.
@@ -1125,6 +1155,77 @@ class ConversationStore(ABC):
         """
         ...
 
+    def find_sub_agent_children_by_label_page(
+        self,
+        parent_conversation_id: str,
+        label_values: Mapping[str, Collection[str]],
+        *,
+        after: str | None = None,
+    ) -> PagedList[Conversation]:
+        """
+        Examine the next window of a parent's sub-agent children for a label value.
+
+        Walks the children in ``list_conversations(kind="sub_agent",
+        parent_conversation_id=...)`` order, so archived children are left out
+        and the store's usual visibility rules apply. Each call covers the next
+        stretch of children and returns the ones that match; a caller that needs
+        every match, or the first one, pages until ``has_more`` is false.
+
+        What a call bounds depends on the store. This default is one listing
+        page: it bounds the children returned, as the listing always has, not
+        the rows the listing reads to produce them. A store that matches labels
+        without hydrating every child overrides it; the SQL store's window bounds
+        the rows examined.
+
+        :param parent_conversation_id: Parent conversation id, e.g. ``"conv_parent987"``.
+        :param label_values: Accepted values per label key, e.g.
+            ``{"omnigent.codex_native.subagent_thread_id": ["019e8720"]}``. A child
+            matches when any one of its labels has an accepted value. Keys with
+            no values are ignored, and with no values at all nothing is read.
+        :param after: ``last_id`` of the previous page, or ``None`` for the first.
+        :returns: The window's matching children, newest first. ``data`` may be
+            empty while ``has_more`` is true. ``last_id`` is the last child
+            examined, not the last match: pass it back as *after*.
+        :raises omnigent.errors.StaleCursorError: If *after* names a vanished
+            conversation.
+        """
+        wanted = {key: frozenset(values) for key, values in label_values.items() if values}
+        if not wanted:
+            return PagedList()
+        page = self.list_conversations(
+            kind="sub_agent",
+            parent_conversation_id=parent_conversation_id,
+            limit=100,
+            after=after,
+        )
+        data = [
+            child
+            for child in page.data
+            if any(child.labels.get(key) in values for key, values in wanted.items())
+        ]
+        return PagedList(
+            data=data,
+            first_id=data[0].id if data else None,
+            last_id=page.last_id,
+            has_more=page.has_more,
+        )
+
+    def project_text_refresh_page(
+        self,
+        project_id: str,
+        *,
+        identity_id: str | None,
+        after: str | None,
+        examined_budget: int,
+    ) -> ProjectTextRefreshPage:
+        """Examine up to *examined_budget* of a project's rows, in id order, after *after*.
+
+        Runner, agent, archive and persona checks apply to those rows only, so the rows read
+        are bounded by the budget whatever the matches. Each read runs on the database that
+        holds its table.
+        """
+        raise NotImplementedError
+
     def list_project_conversation_ids_page(
         self,
         project_id: str,
@@ -1257,6 +1358,7 @@ class ConversationStore(ABC):
         items: list[NewConversationItem],
         *,
         delivery_claim: DeliveryClaim | None = None,
+        label_change: LabelChange | None = None,
     ) -> list[ConversationItem]:
         """
         Append items to a conversation. Assigns a globally unique
@@ -1267,6 +1369,9 @@ class ConversationStore(ABC):
         item is returned in its place — flagged ``deduplicated`` — instead
         of inserting a duplicate. The existence check rides the append's
         own transaction, so idempotency costs no extra query.
+
+        For a single stable pending input, ``label_change`` is applied in the same
+        transaction as the initial insert. A duplicate leaves the label untouched.
 
         Implementations should fold the inserted items into the
         ``LATEST_ACTIVITY_ERROR_LABEL_KEY`` label with
@@ -1938,6 +2043,15 @@ class ConversationStore(ABC):
         """Join the source's family, detaching its oldest archived workers if full."""
         raise NotImplementedError
 
+    def check_sibling_room(self, source_id: str) -> None:
+        """Refuse a new sibling early when the source's family has no room for one.
+
+        A fast path for creates: :meth:`add_new_sibling` decides admission under the
+        family lock, so a store may leave this a no-op. It raises only the error that
+        call would raise for a family that stays as it is now.
+        """
+        del source_id
+
     def set_session_nest(
         self, session_id: str, source_id: str | None, *, user_id: str | None
     ) -> None:
@@ -2595,6 +2709,41 @@ class ConversationStore(ABC):
             last_id=page.last_id,
             has_more=page.has_more,
         )
+
+    def list_spawn_tree_for_policy_page(
+        self,
+        root_conversation_id: str,  # noqa: ARG002 — default hook; backends override it
+        *,
+        full_row_ids: frozenset[str],  # noqa: ARG002
+        limit: int,  # noqa: ARG002
+        after: str | None = None,  # noqa: ARG002
+    ) -> PagedList[Conversation | SpawnTreeUsage] | None:
+        """
+        Read one page of a spawn tree for building a policy engine.
+
+        The engine takes labels, session state and the model override from the
+        evaluated conversation and its tree root, and only each other member's
+        place in the tree and usage. So members whose id is in *full_row_ids*
+        come back as full :class:`Conversation` rows, and every other member as a
+        :class:`SpawnTreeUsage`. Pages must hold exactly the members
+        :meth:`list_conversations` returns for ``root_conversation_id`` with
+        ``kind=None`` and ``include_archived=True``, as the same caller sees them:
+        the engine reads in the caller's request context, so a store whose reads
+        depend on the caller applies that caller here too.
+
+        :param root_conversation_id: Root of the spawn tree.
+        :param full_row_ids: Members to return as full rows, e.g. the evaluated
+            conversation and the tree root.
+        :param limit: Maximum members to return.
+        :param after: Id of the previous page's last member, or ``None``.
+        :returns: A page of members in a stable order, its ``last_id`` the cursor
+            for the next page; or ``None`` when the store has no such read, and the
+            engine lists full rows with :meth:`list_conversations`. The default
+            returns ``None``.
+        :raises StaleCursorError: If the store's cursor can go stale and *after* is
+            no longer in the tree; the engine then restarts the walk.
+        """
+        return None
 
     def list_spawn_tree_usage_page(
         self,

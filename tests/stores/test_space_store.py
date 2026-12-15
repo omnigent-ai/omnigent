@@ -1,4 +1,10 @@
-"""LocalSpaceStore: space metadata, owner index, create-only files and path safety."""
+"""SpaceStore: space metadata, owner index, create-only files and path safety.
+
+The store contract's scenarios run against both stores: the local one, and the
+UC-volume one over the fake Files API with in-process locks. Scenarios that
+reach into the local store's on-disk layout (its trash, segments and creation
+notes) stay on the local store alone.
+"""
 
 from __future__ import annotations
 
@@ -6,6 +12,7 @@ import json
 import os
 import shutil
 import threading
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -13,26 +20,79 @@ import pytest
 import omnigent.stores.space_store.local as local_module
 from omnigent.stores.space_store import (
     MAX_FILE_BYTES,
+    Busy,
     CapacityExceeded,
     Conflict,
     CorruptData,
     InvalidInput,
     NotFound,
+    PrefixedFiles,
+    SpaceFiles,
+    SpaceStore,
     is_space_id,
 )
 from omnigent.stores.space_store.local import LocalSpaceStore
+from tests.stores.fake_databricks_files import SpaceStoreCase, make_volume_space_store
 
 ALICE = "alice@example.com"
 BOB = "bob@example.com"
 
 
 @pytest.fixture
-def store(tmp_path: Path) -> LocalSpaceStore:
+def local_store(tmp_path: Path) -> LocalSpaceStore:
     return LocalSpaceStore(str(tmp_path / "spaces"))
 
 
+@pytest.fixture(params=["local", "volume"])
+def case(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[SpaceStoreCase]:
+    """One store of each kind over its own storage, with the hooks its layout needs.
+
+    The volume store coordinates through the in-process lock double, or
+    through real Postgres advisory locks when the test database is one (the
+    stores-postgres lane), so the whole contract runs on the locks production
+    uses wherever the lane provides them.
+    """
+    if request.param == "local":
+        store = LocalSpaceStore(str(tmp_path / "spaces"))
+        local = SpaceStoreCase(kind="local", store=store, root=tmp_path / "spaces")
+        yield local
+        local.close()
+        return
+    # The Databricks extra and a test database are needed only for the volume
+    # cases; local cases collect and run without either.
+    pytest.importorskip("databricks.sdk")
+    # The worker's database chooses the locks, so SQLite runs set up nothing.
+    lock_db = request.getfixturevalue("_worker_db_uri") or None
+    from sqlalchemy.engine import Engine
+
+    store, files, coordinator = make_volume_space_store(db_uri=lock_db)
+    engine = coordinator if isinstance(coordinator, Engine) else None
+    volume = SpaceStoreCase(
+        kind="volume",
+        store=store,
+        fake=files,
+        locks=None if engine is not None else coordinator,
+        engine=engine,
+    )
+    yield volume
+    volume.close()
+    if engine is not None:
+        engine.dispose()
+
+
+@pytest.fixture
+def store(case: SpaceStoreCase) -> SpaceStore:
+    return case.store
+
+
+# Shared validators, decoders and wrappers run once, on the local store; the
+# volume store repeats them unchanged, so its matrix keeps the cases whose
+# outcome depends on the backend's own layout.
+LOCAL_ONLY = pytest.mark.parametrize("case", ["local"], indirect=True)
+
+
 def test_spaces_are_created_listed_renamed_and_deleted_per_owner(
-    store: LocalSpaceStore,
+    store: SpaceStore,
 ) -> None:
     first = store.create(ALICE, "Board")
     second = store.create(ALICE, "Report")
@@ -60,18 +120,20 @@ def test_spaces_are_created_listed_renamed_and_deleted_per_owner(
         store.space_files(first.id).read_json("data/cards/one.json")
 
 
+@LOCAL_ONLY
 @pytest.mark.parametrize("space_id", ["", "../x", "A" * 32, "-a", "a" * 65, 7])
-def test_malformed_ids_name_no_space(store: LocalSpaceStore, space_id: object) -> None:
+def test_malformed_ids_name_no_space(store: SpaceStore, space_id: object) -> None:
     assert store.get(space_id) is None  # type: ignore[arg-type]
 
 
-def test_a_store_reopened_on_the_same_directory_sees_the_same_spaces(tmp_path: Path) -> None:
-    created = LocalSpaceStore(str(tmp_path)).create(ALICE, "Board")
-    LocalSpaceStore(str(tmp_path)).space_files(created.id).mkdirs("code")
-    assert LocalSpaceStore(str(tmp_path)).get(created.id) == created
+def test_a_store_reopened_on_the_same_storage_sees_the_same_spaces(case: SpaceStoreCase) -> None:
+    created = case.store.create(ALICE, "Board")
+    reopened = case.reopen()
+    reopened.space_files(created.id).mkdirs("code")
+    assert reopened.get(created.id) == created
 
 
-def test_files_are_create_only_and_read_back(store: LocalSpaceStore) -> None:
+def test_files_are_create_only_and_read_back(case: SpaceStoreCase, store: SpaceStore) -> None:
     files = store.space_files(store.create(ALICE, "Board").id)
     with pytest.raises(NotFound):
         files.create_json("data/x.json", {"n": 1})
@@ -83,6 +145,17 @@ def test_files_are_create_only_and_read_back(store: LocalSpaceStore) -> None:
     assert files.read_json("data/x.json") == {"n": 1}
     files.mkdirs("data/sub")
     assert files.list_paths("data") == ["sub", "x.json"]
+    if case.fake is not None:
+        # The volume store's own pre-existence probe and file/directory
+        # exclusion: the local store's plain create-only already covers
+        # these, so they run where the behavior is new.
+        with pytest.raises(Conflict):
+            files.create_json("data/x.json", {"n": 1})
+        assert files.read_json("data/x.json") == {"n": 1}
+        with pytest.raises(Conflict):
+            files.create_json("data/sub", {"n": 1})
+        with pytest.raises(CorruptData, match="found a directory"):
+            files.read_json("data/sub")
     with pytest.raises(NotFound):
         files.list_paths("missing")
     with pytest.raises(NotFound):
@@ -90,9 +163,9 @@ def test_files_are_create_only_and_read_back(store: LocalSpaceStore) -> None:
 
 
 def test_mkdirs_reports_a_directory_deleted_mid_call_as_not_found(
-    store: LocalSpaceStore, monkeypatch: pytest.MonkeyPatch
+    local_store: LocalSpaceStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    files = store.space_files(store.create(ALICE, "Board").id)
+    files = local_store.space_files(local_store.create(ALICE, "Board").id)
     files.mkdirs("data")
     real_mkdir = Path.mkdir
 
@@ -109,7 +182,7 @@ def test_mkdirs_reports_a_directory_deleted_mid_call_as_not_found(
         files.mkdirs("data/sub")
 
 
-def test_concurrent_creates_of_one_file_have_exactly_one_winner(store: LocalSpaceStore) -> None:
+def test_concurrent_creates_of_one_file_have_exactly_one_winner(store: SpaceStore) -> None:
     files = store.space_files(store.create(ALICE, "Board").id)
     files.mkdirs("slots")
     outcomes: list[str] = []
@@ -133,10 +206,11 @@ def test_concurrent_creates_of_one_file_have_exactly_one_winner(store: LocalSpac
     assert files.list_paths("slots") == ["00000001.json"]
 
 
+@LOCAL_ONLY
 @pytest.mark.parametrize(
     "path", ["/etc/passwd", "../escape.json", "data/../x.json", "data//x.json", "a\\b", "./x", ""]
 )
-def test_unsafe_paths_are_refused(store: LocalSpaceStore, path: str) -> None:
+def test_unsafe_paths_are_refused(store: SpaceStore, path: str) -> None:
     files = store.space_files(store.create(ALICE, "Board").id)
     with pytest.raises(InvalidInput):
         files.read_json(path)
@@ -145,26 +219,26 @@ def test_unsafe_paths_are_refused(store: LocalSpaceStore, path: str) -> None:
 
 
 def test_a_symlink_cannot_lead_a_scope_outside_itself(
-    store: LocalSpaceStore, tmp_path: Path
+    local_store: LocalSpaceStore, tmp_path: Path
 ) -> None:
-    space = store.create(ALICE, "Board")
+    space = local_store.create(ALICE, "Board")
     outside = tmp_path / "outside"
     outside.mkdir()
     (outside / "secret.json").write_text('{"secret": true}')
     root = tmp_path / "spaces" / "spaces" / space.id / "files"
     os.symlink(outside, root / "link")
     with pytest.raises(InvalidInput):
-        store.space_files(space.id).read_json("link/secret.json")
+        local_store.space_files(space.id).read_json("link/secret.json")
 
 
-def test_corrupt_and_oversized_files_fail_closed(store: LocalSpaceStore, tmp_path: Path) -> None:
+@LOCAL_ONLY
+def test_corrupt_and_oversized_files_fail_closed(case: SpaceStoreCase, store: SpaceStore) -> None:
     space = store.create(ALICE, "Board")
     files = store.space_files(space.id)
     files.mkdirs("data")
-    root = tmp_path / "spaces" / "spaces" / space.id / "files" / "data"
-    (root / "bad.json").write_text("{not json")
-    (root / "list.json").write_text("[1, 2]")
-    (root / "nan.json").write_text('{"n": NaN}')
+    case.write_raw(case.space_file_path(space.id, "data/bad.json"), b"{not json")
+    case.write_raw(case.space_file_path(space.id, "data/list.json"), b"[1, 2]")
+    case.write_raw(case.space_file_path(space.id, "data/nan.json"), b'{"n": NaN}')
     for name in ("bad.json", "list.json", "nan.json"):
         with pytest.raises(CorruptData):
             files.read_json(f"data/{name}")
@@ -174,7 +248,7 @@ def test_corrupt_and_oversized_files_fail_closed(store: LocalSpaceStore, tmp_pat
         files.create_json("data/inf.json", {"n": float("inf")})
 
 
-def test_each_user_has_their_own_files(store: LocalSpaceStore) -> None:
+def test_each_user_has_their_own_files(store: SpaceStore) -> None:
     for user in (ALICE, BOB, "../odd/user"):
         store.user_files(user).mkdirs("shelf")
         store.user_files(user).create_json("shelf/pins.json", {"owner": user})
@@ -182,8 +256,9 @@ def test_each_user_has_their_own_files(store: LocalSpaceStore) -> None:
     assert store.user_files("../odd/user").read_json("shelf/pins.json") == {"owner": "../odd/user"}
 
 
+@LOCAL_ONLY
 def test_a_user_id_holding_a_separator_never_names_another_registrations_files(
-    store: LocalSpaceStore,
+    store: SpaceStore,
 ) -> None:
     store.user_files("a", owner_registration="b").mkdirs("shelf")
     store.user_files("a", owner_registration="b").create_json("shelf/pins.json", {"owner": "a"})
@@ -192,34 +267,48 @@ def test_a_user_id_holding_a_separator_never_names_another_registrations_files(
         store.user_files("a\nb").read_json("shelf/pins.json")
 
 
-def test_metadata_with_the_wrong_shape_is_corrupt(store: LocalSpaceStore, tmp_path: Path) -> None:
+@LOCAL_ONLY
+def test_metadata_with_the_wrong_shape_is_corrupt(case: SpaceStoreCase, store: SpaceStore) -> None:
     space = store.create(ALICE, "Board")
-    metadata = tmp_path / "spaces" / "spaces" / space.id / "space.json"
-    metadata.write_text(json.dumps({"kind": "other", "id": space.id}))
+    case.write_raw(
+        case.space_metadata_path(space.id), json.dumps({"kind": "other", "id": space.id}).encode()
+    )
     with pytest.raises(CorruptData):
         store.get(space.id)
 
 
 def test_writes_after_a_deletion_fail_and_never_bring_its_files_back(
-    store: LocalSpaceStore, tmp_path: Path
+    case: SpaceStoreCase, store: SpaceStore
 ) -> None:
     space = store.create(ALICE, "Board")
     files = store.space_files(space.id)
     files.mkdirs("data/cards")
+    files.create_json("data/cards/x.json", {"a": 1})
     assert store.delete(space.id) is True
 
     with pytest.raises(NotFound, match="Space not found"):
         files.mkdirs("data/cards/c1")
     with pytest.raises(NotFound, match="Space not found"):
-        files.create_json("data/cards/x.json", {"a": 1})
+        files.create_json("data/cards/y.json", {"a": 2})
+    if case.fake is not None:
+        # The volume's generations hide the tree before its cleanup runs.
+        with pytest.raises(NotFound):
+            files.read_json("data/cards/x.json")
+        with pytest.raises(NotFound):
+            files.list_paths("data/cards")
     assert store.rename(space.id, "Renamed") is None
-    assert not (tmp_path / "spaces" / "spaces" / space.id).exists()
+    if case.fake is None:
+        # The local store detaches the scope at once: the whole directory goes.
+        assert not (case.root / "spaces" / space.id).exists()
+    else:
+        # The volume store's deferred cleanup empties it.
+        case.drain_to_completion()
+        assert not case.space_scope_files(space.id)
 
 
 def test_deletion_racing_renames_and_writes_leaves_nothing_behind(
-    store: LocalSpaceStore, tmp_path: Path
+    case: SpaceStoreCase, store: SpaceStore
 ) -> None:
-    root = tmp_path / "spaces" / "spaces"
     for trial in range(8):
         space = store.create(ALICE, "Board")
         files = store.space_files(space.id)
@@ -242,6 +331,11 @@ def test_deletion_racing_renames_and_writes_leaves_nothing_behind(
                 scope.create_json(f"data/cards/c{number}/00000001.json", {"n": number})
             except NotFound:
                 pass  # Deleted first: refused, as it should be.
+            except Busy:
+                pass  # A racing deletion's lock on the volume store: retryable.
+            except Conflict as exc:
+                if exc.reason != "busy":  # The same on the local store.
+                    failures.append(exc)
             except BaseException as exc:
                 failures.append(exc)
 
@@ -254,14 +348,18 @@ def test_deletion_racing_renames_and_writes_leaves_nothing_behind(
         for thread in threads:
             thread.join()
         assert failures == [], (trial, failures)
-        assert not (root / space.id).exists(), trial
+        if case.kind == "local":
+            assert not (case.root / "spaces" / space.id).exists(), trial
+        case.drain_to_completion()
+        assert not case.space_scope_files(space.id), trial
         assert store.get(space.id) is None
 
 
-def test_reopening_removes_what_an_interrupted_deletion_left(tmp_path: Path) -> None:
+def test_reopening_removes_what_an_interrupted_deletion_left(
+    local_store: LocalSpaceStore, tmp_path: Path
+) -> None:
     location = tmp_path / "spaces"
-    store = LocalSpaceStore(str(location))
-    kept = store.create(ALICE, "Board")
+    kept = local_store.create(ALICE, "Board")
     (location / ".trash" / "leftover" / "files").mkdir(parents=True)
     # Creates that stopped before their metadata: each left its note.
     old = 1_000_000_000
@@ -284,11 +382,12 @@ def test_reopening_removes_what_an_interrupted_deletion_left(tmp_path: Path) -> 
     assert (location / "spaces" / kept.id / "space.json").exists()
 
 
-def test_reopening_removes_a_create_that_stopped_before_its_owner_marker(tmp_path: Path) -> None:
+def test_reopening_removes_a_create_that_stopped_before_its_owner_marker(
+    local_store: LocalSpaceStore, tmp_path: Path
+) -> None:
     location = tmp_path / "spaces"
-    store = LocalSpaceStore(str(location))
-    stopped = store.create(ALICE, "Half made")
-    finished = store.create(ALICE, "Board")
+    stopped = local_store.create(ALICE, "Half made")
+    finished = local_store.create(ALICE, "Board")
     # One create stopped after its metadata but before its owner marker; the other
     # finished but couldn't clear its note. Both notes are old.
     [marker] = (location / "owners").rglob(stopped.id)
@@ -318,15 +417,14 @@ def _hold_owner_index(store: LocalSpaceStore, location: Path, owner: str):  # ty
 
 
 def test_a_create_succeeds_when_its_cleanup_of_an_old_note_finds_a_busy_index(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    local_store: LocalSpaceStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # After the create commits, its sweep repairs another owner's stopped create, whose
     # index another process holds: that repair waits for a later sweep; the create stands.
     from omnigent.stores.space_store import local
 
     location = tmp_path / "spaces"
-    store = LocalSpaceStore(str(location))
-    stopped = store.create(BOB, "Half made")
+    stopped = local_store.create(BOB, "Half made")
     [marker] = (location / "owners").rglob(stopped.id)
     marker.unlink()
     note = location / ".creating" / stopped.id
@@ -334,43 +432,70 @@ def test_a_create_succeeds_when_its_cleanup_of_an_old_note_finds_a_busy_index(
     os.utime(note, (1_000_000_000, 1_000_000_000))
     monkeypatch.setattr(local, "_OWNER_INDEX_WAIT_S", 0.05)
 
-    with _hold_owner_index(store, location, BOB):
-        board = store.create(ALICE, "Board")
+    with _hold_owner_index(local_store, location, BOB):
+        board = local_store.create(ALICE, "Board")
 
-    assert [space.id for space in store.iter_owned(ALICE)] == [board.id]
+    assert [space.id for space in local_store.iter_owned(ALICE)] == [board.id]
     assert note.exists()  # Left for a later sweep.
     LocalSpaceStore(str(location))
-    assert not note.exists() and store.get(stopped.id) is None
+    assert not note.exists() and local_store.get(stopped.id) is None
 
 
 def test_a_delete_succeeds_when_retiring_its_emptied_segment_finds_a_busy_index(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    case: SpaceStoreCase, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from omnigent.stores.space_store import local
+    # The emptied segment's retirement happens after the deletion commits;
+    # a busy owner index defers it instead of failing the committed answer.
+    if case.fake is None:
+        from omnigent.stores.space_store import local
 
-    monkeypatch.setattr(local, "_OWNER_SEGMENT_SIZE", 1)
-    location = tmp_path / "spaces"
-    store = LocalSpaceStore(str(location))
-    first = store.create(ALICE, "First")
-    second = store.create(ALICE, "Second")
-    monkeypatch.setattr(local, "_OWNER_INDEX_WAIT_S", 0.05)
+        monkeypatch.setattr(local, "_OWNER_SEGMENT_SIZE", 1)
+        first = case.store.create(ALICE, "First")
+        second = case.store.create(ALICE, "Second")
+        monkeypatch.setattr(local, "_OWNER_INDEX_WAIT_S", 0.05)
+        with _hold_owner_index(case.store, case.root, ALICE):
+            assert case.store.delete(first.id) is True
+    else:
+        import threading
 
-    with _hold_owner_index(store, location, ALICE):
-        assert store.delete(first.id) is True
+        import omnigent.stores.space_store.databricks_volume as volume_module
 
-    assert store.get(first.id) is None
-    assert [space.id for space in store.iter_owned(ALICE)] == [second.id]
+        monkeypatch.setattr(volume_module, "_OWNER_SEGMENT_SIZE", 1)
+        monkeypatch.setattr(volume_module, "_LOCK_WAIT_S", 0.05)
+        first = case.store.create(ALICE, "First")
+        second = case.store.create(ALICE, "Second")
+        # Another thread holds Alice's owner index: the same thread's
+        # re-entrant hold must not mask the contention.
+        owner_dir = case.store._owner_dir(ALICE, None)
+        held, release = threading.Event(), threading.Event()
+
+        def holder() -> None:
+            with case.store._name_lock(owner_dir, "index", query_name="hold", timeout_s=10):
+                held.set()
+                release.wait(10)
+
+        thread = threading.Thread(target=holder)
+        thread.start()
+        assert held.wait(10)
+        try:
+            assert case.store.delete(first.id) is True
+        finally:
+            release.set()
+            thread.join(10)
+
+    assert case.store.get(first.id) is None
+    assert [space.id for space in case.store.iter_owned(ALICE)] == [second.id]
 
 
 def test_a_start_cleans_up_a_bounded_amount_and_never_lists_every_space(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    local_store: LocalSpaceStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from omnigent.stores.space_store import local
 
     location = tmp_path / "spaces"
-    store = LocalSpaceStore(str(location))
+    LocalSpaceStore(str(location))
     for _ in range(5):
-        store.create(ALICE, "Board")
+        local_store.create(ALICE, "Board")
     # A large deleted tree, and many creates that stopped long ago.
     for n in range(50):
         (location / ".trash" / "big" / f"d{n}").mkdir(parents=True)
@@ -402,7 +527,7 @@ def test_a_start_cleans_up_a_bounded_amount_and_never_lists_every_space(
     assert list((location / ".creating").iterdir()) == []
 
 
-def test_deleting_a_users_files_empties_their_scope(store: LocalSpaceStore) -> None:
+def test_deleting_a_users_files_empties_their_scope(store: SpaceStore) -> None:
     files = store.user_files(ALICE)
     files.mkdirs("shelf/pins")
     files.create_json("shelf/pins/all.json", {"items": []})
@@ -433,7 +558,9 @@ def test_space_ids_follow_the_store_contract(value: object, valid: bool) -> None
     assert is_space_id(value) is valid
 
 
-def test_delete_tree_removes_a_file_or_a_directory_at_once(store: LocalSpaceStore) -> None:
+def test_delete_tree_removes_a_file_or_a_directory_at_once(
+    case: SpaceStoreCase, store: SpaceStore
+) -> None:
     files = store.space_files(store.create(ALICE, "Board").id)
     assert files.supports_delete
     files.mkdirs("data/cards/c1")
@@ -444,19 +571,78 @@ def test_delete_tree_removes_a_file_or_a_directory_at_once(store: LocalSpaceStor
     files.delete_tree("data/cards/c1")
     assert files.list_paths("data/cards") == []
     files.delete_tree("data/cards/missing")  # nothing to delete is not an error
+    # Deleting an already-deleted directory again, before any cleanup ran,
+    # is a no-op too: the retired tree is not a file, nor live.
+    files.delete_tree("data/cards/c1")
+    assert files.list_paths("data/cards") == []
     # The emptied path can be used again, even while the trash still holds the old tree.
     files.mkdirs("data/cards/c1")
     files.create_json("data/cards/c1/00000001.json", {"n": 2})
     assert files.read_json("data/cards/c1/00000001.json") == {"n": 2}
+    # A deleted directory reads NotFound before any cleanup runs, and a
+    # file replaces it at once: the local store moved the tree away, and
+    # the volume store brings its deferred removal of the retired tree
+    # forward, so neither store reports a collision that is no file.
+    files.mkdirs("data/swap")
+    files.create_json("data/swap/old.json", {"n": 1})
+    files.delete_tree("data/swap")
+    with pytest.raises(NotFound):
+        files.read_json("data/swap")
+    files.create_json("data/swap", {"kind": "file"})
+    assert files.read_json("data/swap") == {"kind": "file"}
+    case.drain_to_completion()
+    # The replacement file survives the cleanup of the tree it replaced.
+    case.drain_to_completion()
+    assert files.read_json("data/swap") == {"kind": "file"}
+    # A deleted directory leaves the path free for a file, and that file
+    # then excludes a directory at the same logical path — whichever
+    # physical representation either kind uses — so one logical path
+    # never holds both, and deleting it removes exactly that kind.
+    files.delete_tree("data/cards/c1")
+    case.drain_to_completion()
+    files.create_json("data/cards/c1", {"kind": "file"})
+    with pytest.raises(InvalidInput, match="in the way"):
+        files.mkdirs("data/cards/c1")
+    files.delete_tree("data/cards/c1")
+    with pytest.raises(NotFound):
+        files.read_json("data/cards/c1")
+    # The reverse: a directory excludes a file at its logical path, and a
+    # successful deletion of either kind leaves the exact path unreadable.
+    files.mkdirs("data/cards/c1")
+    with pytest.raises(Conflict, match="already exists"):
+        files.create_json("data/cards/c1", {"kind": "file"})
+    files.delete_tree("data/cards/c1")
+    with pytest.raises(NotFound):
+        files.read_json("data/cards/c1")
+    with pytest.raises(NotFound):
+        files.list_paths("data/cards/c1")
+    # A file ancestor refuses the whole chain, whichever representation
+    # either side would take, and the file keeps its contents.
+    files.create_json("data/cards/c1", {"kind": "file"})
+    with pytest.raises(InvalidInput, match="in the way"):
+        files.mkdirs("data/cards/c1/deeper/leaf")
+    assert files.read_json("data/cards/c1") == {"kind": "file"}
+    assert files.list_paths("data/cards") == ["c1"]
+    files.delete_tree("data/cards/c1")
+    with pytest.raises(NotFound):
+        files.read_json("data/cards/c1")
+    # The first segment after cleanup: a file at a deleted top-level
+    # directory's path refuses a directory beneath it, whichever store.
+    files.delete_tree("data")
+    case.drain_to_completion()
+    files.create_json("data", {"kind": "file"})
+    with pytest.raises(InvalidInput, match="in the way"):
+        files.mkdirs("data/leaf")
+    assert files.read_json("data") == {"kind": "file"}
 
 
 def test_delete_tree_detaches_at_once_and_removes_files_a_step_at_a_time(
-    store: LocalSpaceStore, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    local_store: LocalSpaceStore, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     from omnigent.stores.space_store import local
 
     monkeypatch.setattr(local, "_TRASH_ENTRIES_PER_CALL", 5)
-    files = store.space_files(store.create(ALICE, "Board").id)
+    files = local_store.space_files(local_store.create(ALICE, "Board").id)
     files.mkdirs("data/big")
     for n in range(40):
         files.create_json(f"data/big/{n:03d}.json", {"n": n})
@@ -476,7 +662,7 @@ def test_delete_tree_detaches_at_once_and_removes_files_a_step_at_a_time(
     assert not any(trash.rglob("*.json"))
 
 
-def _owned_pages(store: LocalSpaceStore, owner: str, limit: int) -> list[list[str]]:
+def _owned_pages(store: SpaceStore, owner: str, limit: int) -> list[list[str]]:
     pages: list[list[str]] = []
     cursor = None
     while True:
@@ -487,17 +673,29 @@ def _owned_pages(store: LocalSpaceStore, owner: str, limit: int) -> list[list[st
 
 
 def test_owned_spaces_page_through_once_and_skip_markers_left_by_a_deletion(
-    store: LocalSpaceStore, tmp_path: Path
+    case: SpaceStoreCase, store: SpaceStore
 ) -> None:
     made = sorted(store.create(ALICE, f"Board {n}").id for n in range(5))
+    # A page that fills on the last item of its read wave keeps a cursor while
+    # unread markers remain: every page but the last is full, and each space
+    # comes once, in order.
+    pages = _owned_pages(store, ALICE, limit=2)
+    assert [len(page) for page in pages] == [2, 2, 1]
+    assert [space_id for page in pages for space_id in page] == made
     # A deletion that stopped before removing its owner marker.
     stale = made[1]
     store.delete(stale)
-    (segment,) = (tmp_path / "spaces" / "owners").glob("*/s00000000")
-    (segment / stale).touch()
+    case.leave_stale_marker(stale, ALICE, None)
     seen = [space_id for page in _owned_pages(store, ALICE, limit=2) for space_id in page]
     assert seen == [space_id for space_id in made if space_id != stale]
     assert sorted(space.id for space in store.iter_owned(ALICE)) == seen
+    # A marker aged past the grace is reclaimed under the owner lock —
+    # removed physically, not only skipped by the page's answer.
+    case.leave_stale_marker(stale, ALICE, None)
+    case.age_stale_marker(stale, ALICE, None)
+    kept = [space_id for space_id in made if space_id != stale]
+    assert [space.id for space in store.list_owned_page(ALICE, limit=10)[0]] == kept
+    assert stale not in case.owner_markers(ALICE)
     with pytest.raises(InvalidInput):
         store.list_owned_page(ALICE, limit=0)
     for cursor in ("../x", "s00000000", "s1/abc", made[0]):
@@ -506,10 +704,10 @@ def test_owned_spaces_page_through_once_and_skip_markers_left_by_a_deletion(
 
 
 def test_a_page_of_owned_spaces_reads_a_bounded_part_of_a_large_account(
-    store: LocalSpaceStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    local_store: LocalSpaceStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(local_module, "_OWNER_SEGMENT_SIZE", 3)
-    made = [store.create(ALICE, f"Board {n}").id for n in range(10)]
+    made = [local_store.create(ALICE, f"Board {n}").id for n in range(10)]
     owner_dir = next((tmp_path / "spaces" / "owners").iterdir())
     assert sorted(path.name for path in owner_dir.iterdir()) == [
         "head.json",
@@ -526,7 +724,7 @@ def test_a_page_of_owned_spaces_reads_a_bounded_part_of_a_large_account(
         return real_listdir(path)
 
     monkeypatch.setattr(local_module.os, "listdir", counting_listdir)
-    page, cursor = store.list_owned_page(ALICE, limit=2)
+    page, cursor = local_store.list_owned_page(ALICE, limit=2)
     # Only the first segment's markers: the head names where the segments start and end.
     assert listed == ["s00000000"] and len(page) == 2 and cursor
     listed.clear()
@@ -534,12 +732,12 @@ def test_a_page_of_owned_spaces_reads_a_bounded_part_of_a_large_account(
     # Deleting every space in the next two segments leaves them empty: a page lists at
     # most two of them, returns short, and still continues.
     for space_id in made[3:9]:
-        store.delete(space_id)
+        local_store.delete(space_id)
     listed.clear()
-    page, cursor = store.list_owned_page(ALICE, limit=2, after=cursor)
+    page, cursor = local_store.list_owned_page(ALICE, limit=2, after=cursor)
     assert len(listed) <= 2 and cursor is not None
     monkeypatch.setattr(local_module.os, "listdir", real_listdir)
-    seen = [space_id for page in _owned_pages(store, ALICE, limit=2) for space_id in page]
+    seen = [space_id for page in _owned_pages(local_store, ALICE, limit=2) for space_id in page]
     assert sorted(seen) == sorted([*made[:3], made[9]])
     # The emptied segments are gone, so later pages don't read them again.
     assert sorted(path.name for path in owner_dir.iterdir()) == [
@@ -550,17 +748,17 @@ def test_a_page_of_owned_spaces_reads_a_bounded_part_of_a_large_account(
 
 
 def test_retiring_a_first_segment_probes_a_bounded_number_of_missing_ones(
-    store: LocalSpaceStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    local_store: LocalSpaceStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # The first segment stays alive while many after it fill and empty; when it finally
     # empties, one request skips at most _HEAD_PROBES_PER_CALL missing segments and records
     # how far it got, and later pages carry on from there.
     monkeypatch.setattr(local_module, "_OWNER_SEGMENT_SIZE", 1)
-    first = store.create(ALICE, "First").id
-    passing = [store.create(ALICE, f"Passing {n}").id for n in range(30)]
-    kept = store.create(ALICE, "Kept").id
+    first = local_store.create(ALICE, "First").id
+    passing = [local_store.create(ALICE, f"Passing {n}").id for n in range(30)]
+    kept = local_store.create(ALICE, "Kept").id
     for space_id in passing:
-        store.delete(space_id)
+        local_store.delete(space_id)
     owner_dir = next((tmp_path / "spaces" / "owners").iterdir())
     probes = 0
     real_exists = Path.exists
@@ -572,12 +770,12 @@ def test_retiring_a_first_segment_probes_a_bounded_number_of_missing_ones(
         return real_exists(self, *args, **kwargs)
 
     monkeypatch.setattr(Path, "exists", counting_exists)
-    store.delete(first)
+    local_store.delete(first)
     assert probes <= local_module._HEAD_PROBES_PER_CALL
-    first_after, last = store._read_head(owner_dir)
+    first_after, last = local_store._read_head(owner_dir)
     assert 0 < first_after < last
     # Each page probes no more than the bound, however many pages it takes.
-    real_page = store.list_owned_page
+    real_page = local_store.list_owned_page
     most = 0
 
     def page(*args: object, **kwargs: object):  # type: ignore[no-untyped-def]
@@ -587,29 +785,29 @@ def test_retiring_a_first_segment_probes_a_bounded_number_of_missing_ones(
         most = max(most, probes)
         return result
 
-    monkeypatch.setattr(store, "list_owned_page", page)
-    seen = [space_id for page in _owned_pages(store, ALICE, limit=10) for space_id in page]
+    monkeypatch.setattr(local_store, "list_owned_page", page)
+    seen = [space_id for page in _owned_pages(local_store, ALICE, limit=10) for space_id in page]
     assert seen == [kept]
     assert most <= local_module._HEAD_PROBES_PER_CALL
 
 
 def test_emptied_segments_and_markers_a_deletion_left_dont_count_as_owned(
-    store: LocalSpaceStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    local_store: LocalSpaceStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(local_module, "_OWNER_SEGMENT_SIZE", 3)
-    made = [store.create(ALICE, f"Board {n}").id for n in range(10)]
+    made = [local_store.create(ALICE, f"Board {n}").id for n in range(10)]
     # Three segments emptied, and in the newest a deletion that stopped after moving the
     # space away, leaving its marker.
     for space_id in made[:9]:
-        store.delete(space_id)
+        local_store.delete(space_id)
     shutil.rmtree(tmp_path / "spaces" / "spaces" / made[9])
-    assert store.owns_any(ALICE) is False
+    assert local_store.owns_any(ALICE) is False
     owner_dir = next((tmp_path / "spaces" / "owners").iterdir())
     assert sorted(path.name for path in owner_dir.iterdir()) == ["head.json", "s00000003"]
     assert list((owner_dir / "s00000003").iterdir()) == []
     # A new space is owned again.
-    store.create(ALICE, "Again")
-    assert store.owns_any(ALICE) is True
+    local_store.create(ALICE, "Again")
+    assert local_store.owns_any(ALICE) is True
 
 
 def test_two_stores_on_one_directory_never_lose_each_others_owner_segments(
@@ -650,7 +848,7 @@ def test_two_stores_on_one_directory_never_lose_each_others_owner_segments(
     assert sorted(seen) == sorted([kept, *created])
 
 
-def test_an_owner_registration_is_its_own_account(store: LocalSpaceStore) -> None:
+def test_an_owner_registration_is_its_own_account(store: SpaceStore) -> None:
     old = store.create(ALICE, "Old", owner_registration="g1")
     store.user_files(ALICE, owner_registration="g1").mkdirs("shelf")
     new = store.create(ALICE, "New", owner_registration="g2")
@@ -664,11 +862,11 @@ def test_an_owner_registration_is_its_own_account(store: LocalSpaceStore) -> Non
 
 
 def test_a_deleted_spaces_files_are_removed_a_bounded_number_at_a_time(
-    store: LocalSpaceStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    local_store: LocalSpaceStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(local_module, "_TRASH_ENTRIES_PER_CALL", 12)
-    big = store.create(ALICE, "Board")
-    files = store.space_files(big.id)
+    big = local_store.create(ALICE, "Board")
+    files = local_store.space_files(big.id)
     files.mkdirs("data")
     for n in range(40):
         files.create_json(f"data/{n:02d}.json", {"n": n})
@@ -678,17 +876,17 @@ def test_a_deleted_spaces_files_are_removed_a_bounded_number_at_a_time(
         return sum(len(names) + len(dirs) for _, dirs, names in os.walk(trash))
 
     # The space is gone at once; its files go a few at a time, with each later deletion.
-    assert store.delete(big.id) is True
-    assert store.get(big.id) is None
+    assert local_store.delete(big.id) is True
+    assert local_store.get(big.id) is None
     assert left() > 0
     while left():
         before = left()
-        store.delete(store.create(ALICE, "Scratch").id)
+        local_store.delete(local_store.create(ALICE, "Scratch").id)
         assert left() < before
 
 
 def test_draining_a_huge_trash_directory_reads_only_its_budget_of_entries(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    local_store: LocalSpaceStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # One detached space with a huge directory (frontend revisions have no lifetime bound):
     # each step looks at no more entries than its budget, wherever they are in the tree.
@@ -733,15 +931,165 @@ def test_draining_a_huge_trash_directory_reads_only_its_budget_of_entries(
     assert list(trash.iterdir()) == []
 
 
-def test_a_store_opened_without_maintenance_touches_nothing_until_written(tmp_path: Path) -> None:
+def test_a_store_opened_without_maintenance_touches_nothing_until_written(
+    tmp_path: Path,
+) -> None:
     location = tmp_path / "spaces"
     (location / ".trash" / "left").mkdir(parents=True)
-    store = LocalSpaceStore(str(location / "absent"), maintain=False)
+    local = LocalSpaceStore(str(location / "absent"), maintain=False)
     assert not (location / "absent").exists()
     LocalSpaceStore(str(location), maintain=False)
     # Its trash is left for a store that maintains it.
     assert (location / ".trash" / "left").exists()
-    files = store.user_files("alice")
+    files = local.user_files("alice")
     files.mkdirs("pending")
     files.create_json("pending/note.json", {"user_id": "alice"})
     assert files.read_json("pending/note.json") == {"user_id": "alice"}
+
+
+def test_batch_reads_answer_each_path_as_reading_it_alone_does(
+    case: SpaceStoreCase, store: SpaceStore
+) -> None:
+    files = store.space_files(store.create(ALICE, "Board").id)
+    files.mkdirs("data/cards")
+    files.create_json("data/cards/one.json", {"n": 1})
+    files.create_json("data/cards/two.json", {"n": 2})
+
+    results = files.read_json_batch(
+        ["data/cards/one.json", "data/cards/missing.json", "data/cards/two.json"]
+    )
+    assert [(result.value, type(result.error)) for result in results] == [
+        ({"n": 1}, type(None)),
+        (None, NotFound),
+        ({"n": 2}, type(None)),
+    ]
+    # A path the one-at-a-time read refuses is refused the same way.
+    results = files.read_json_batch(["../escape.json"])
+    assert isinstance(results[0].error, InvalidInput)
+
+    listings = files.list_paths_batch(["data/cards", "data/missing", "../escape"])
+    assert [(listing.value, type(listing.error)) for listing in listings] == [
+        (["one.json", "two.json"], type(None)),
+        (None, NotFound),
+        (None, InvalidInput),
+    ]
+
+    # A re-created directory — the live generation address — reads back
+    # as corrupt data, matching a directory read on either store.
+    files.mkdirs("data/swap")
+    files.create_json("data/swap/old.json", {"n": 1})
+    files.delete_tree("data/swap")
+    files.mkdirs("data/swap")
+    with pytest.raises(CorruptData, match="found a directory"):
+        files.read_json("data/swap")
+    batched = files.read_json_batch(["data/swap"])[0]
+    assert isinstance(batched.error, CorruptData)
+
+    # A deleted directory answers the same both ways, before the deferred
+    # cleanup removes it and after.
+    files.delete_tree("data/cards")
+    alone_error: Exception | None = None
+    try:
+        files.read_json("data/cards")
+    except Exception as error:  # compared with the batch's below
+        alone_error = error
+    batched = files.read_json_batch(["data/cards"])[0]
+    assert alone_error is not None
+    assert type(batched.error) is type(alone_error)
+    case.drain_to_completion()
+    batched = files.read_json_batch(["data/cards"])[0]
+    assert isinstance(batched.error, NotFound)
+    with pytest.raises(NotFound):
+        files.read_json("data/cards")
+
+    # A malformed pointer under one branch spoils only that branch: a
+    # healthy sibling and an invalid path keep their own answers, in both
+    # batch reads, as reading each alone does.
+    if case.fake is not None:
+        files.mkdirs("data/good")
+        files.create_json("data/good/x.json", {"n": 1})
+        files.mkdirs("data/bad")
+        files.create_json("data/bad/x.json", {"n": 2})
+        files.delete_tree("data/bad")
+        pointer = next(path for path in case.fake.tree() if path.endswith("/.p/data/bad/.ptr"))
+        case.fake.write_raw(f"{pointer}/not-a-number", b"")
+        with pytest.raises(CorruptData):
+            files.read_json("data/bad/x.json")
+        reads = files.read_json_batch(["data/good/x.json", "data/bad/x.json", "../escape"])
+        assert reads[0].value == {"n": 1}
+        assert isinstance(reads[1].error, CorruptData)
+        assert isinstance(reads[2].error, InvalidInput)
+        listings = files.list_paths_batch(["data/good", "data/bad", "../escape"])
+        assert listings[0].value == ["x.json"]
+        assert isinstance(listings[1].error, CorruptData)
+        assert isinstance(listings[2].error, InvalidInput)
+
+
+class _Noting(SpaceFiles):
+    """The local files, noting the batch calls that reach them."""
+
+    def __init__(self, inner: SpaceFiles) -> None:
+        self.inner = inner
+        self.supports_delete = inner.supports_delete
+        self.batches_reads = inner.batches_reads
+        self.batches: list[list[str]] = []
+
+    def exclusive(self, name: str):  # type: ignore[override]
+        return self.inner.exclusive(name)
+
+    def read_json(self, path: str) -> dict:
+        return self.inner.read_json(path)
+
+    def create_json(self, path: str, value: dict) -> None:
+        self.inner.create_json(path, value)
+
+    def read_json_batch(self, paths):
+        self.batches.append(list(paths))
+        return self.inner.read_json_batch(paths)
+
+    def list_paths(self, path: str) -> list[str]:
+        return self.inner.list_paths(path)
+
+    def list_paths_batch(self, paths):
+        self.batches.append(list(paths))
+        return self.inner.list_paths_batch(paths)
+
+    def list_page(self, path: str, *, after: str | None, limit: int) -> tuple[list[str], bool]:
+        return self.inner.list_page(path, after=after, limit=limit)
+
+    def mkdirs(self, path: str) -> None:
+        self.inner.mkdirs(path)
+
+    def delete_tree(self, path: str) -> None:
+        self.inner.delete_tree(path)
+
+
+@LOCAL_ONLY
+def test_batch_reads_forward_through_a_prefix(store: SpaceStore) -> None:
+    files = store.space_files(store.create(ALICE, "Board").id)
+    files.mkdirs("code/data/cards")
+    files.create_json("code/data/cards/one.json", {"n": 1})
+    noted = _Noting(files)
+    noted.batches_reads = True  # the capability propagates to the scoped files
+    scoped = PrefixedFiles(noted, "code")
+
+    results = scoped.read_json_batch(["data/cards/one.json", "data/cards/missing.json"])
+    assert [(result.value, type(result.error)) for result in results] == [
+        ({"n": 1}, type(None)),
+        (None, NotFound),  # missing at code/data/cards/missing.json, not data/cards
+    ]
+    listings = scoped.list_paths_batch(["data/cards"])
+    assert [(listing.value, type(listing.error)) for listing in listings] == [
+        (["one.json"], type(None)),
+    ]
+    # The batches reached the inner scope with the paths it holds, forwarded —
+    # not answered one at a time by the outer scope's own default hooks.
+    assert noted.batches == [
+        ["code/data/cards/one.json", "code/data/cards/missing.json"],
+        ["code/data/cards"],
+    ]
+    assert scoped.batches_reads is True
+    # A path outside the scope is refused per path, as reading it alone is.
+    results = scoped.read_json_batch(["../escape.json", "data/cards/one.json"])
+    assert isinstance(results[0].error, InvalidInput)
+    assert results[1].value == {"n": 1}

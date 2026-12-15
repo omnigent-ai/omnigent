@@ -110,6 +110,8 @@ export interface SplitPanesMainViewProps extends Omit<
   chatShown?: boolean;
   /** Panes float as rounded cards over the view's background. */
   cards?: boolean;
+  /** The floating design's behavior, with either Pane corners: a pane whose shell ends leaves the split. */
+  floatingLayout?: boolean;
 }
 
 export function SplitPanesMainView(props: SplitPanesMainViewProps) {
@@ -136,7 +138,12 @@ export function SplitPanesMainView(props: SplitPanesMainViewProps) {
   // The panes own their shells; in their place, the Terminal view reports the ones it shows.
   usePublishMainTerminalKeys(conversationId, NO_KEYS);
   if (!panes) {
-    const { chatShown: _chatShown, cards: _cards, ...terminalViewProps } = props;
+    const {
+      chatShown: _chatShown,
+      cards: _cards,
+      floatingLayout: _floatingLayout,
+      ...terminalViewProps
+    } = props;
     return <PublishedTerminalView {...terminalViewProps} />;
   }
   return (
@@ -175,6 +182,7 @@ function MainSplitPanes({
   className,
   chatShown = false,
   cards = false,
+  floatingLayout = false,
 }: MainSplitPanesProps) {
   const target = mainSplitTarget(conversationId);
   const savedSplit = usePaneSplit(conversationId);
@@ -182,7 +190,7 @@ function MainSplitPanes({
   const { setTerminalConnectionState, markTerminalActive } = useTerminalStatuses(terminals);
   const panesRef = useRef<HTMLDivElement>(null);
   const keyboardOwner = usePaneKeyboardOwner(panesRef);
-  const observePaneShell = usePaneShellExit(target, cards, keyboardOwner);
+  const observePaneShell = usePaneShellExit(target, floatingLayout, keyboardOwner);
   // One recovery per opening: a healthy agent spends it, so a later reap waits for Resume session.
   const agentRecovery = useRef<AgentRecoveryAllowance>({ attempted: false });
   const agentHealthy =

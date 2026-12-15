@@ -60,6 +60,7 @@ import {
   INITIAL_WINDOW_ITEMS,
   OLDER_HISTORY_PAGE_ITEMS,
   SESSION_HISTORY_PAGE_SIZE,
+  updateSession,
 } from "@/lib/sessionsApi";
 import { SSE_STALL_TIMEOUT_MS } from "@/lib/sse";
 import { noteRateLimited, resetRateLimitWindowForTests } from "@/lib/throttleWindow";
@@ -731,6 +732,85 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
         status: "waiting",
       });
       expect(useChatStore.getState().sessionStatus).toBe("waiting");
+    });
+
+    it("keeps a saved send, labelled waiting, until the agent takes it", () => {
+      const saved = {
+        tempId: "temp_saved",
+        content: [{ type: "input_text" as const, text: "queued" }],
+        posted: true,
+        pendingId: "pending_saved",
+      };
+      const bubbles = (pending: PendingUserMessage[]) =>
+        withUncommittedUserBubbles([], pending, [], null);
+      // A reload replays it from the snapshot's pending inputs, already waiting.
+      expect(bubbles([{ ...saved, posted: undefined, replayed: true }])).toMatchObject([
+        { waiting: true },
+      ]);
+      useChatStore.setState({
+        conversationId: "conv_abc",
+        sessionStatus: "running",
+        status: "streaming",
+        pendingUserMessages: [saved],
+      });
+      expect(bubbles([saved])[0]).not.toMatchObject({ waiting: true });
+      handleSessionEvent({ type: "session_status", conversationId: "conv_abc", status: "idle" });
+      expect(bubbles(useChatStore.getState().pendingUserMessages)).toMatchObject([
+        { waiting: true },
+      ]);
+      handleSessionEvent({
+        type: "session_input_consumed",
+        itemId: "item_saved",
+        itemType: "message",
+        data: { role: "user", content: saved.content },
+        clearedPendingId: "pending_saved",
+      });
+      expect(useChatStore.getState().pendingUserMessages).toEqual([]);
+      expect(useChatStore.getState().blocks.filter((b) => b.type === "user_message")).toHaveLength(
+        1,
+      );
+      // A /loop run's replayed copy: its consumed event names no entry, so it settles by origin and content.
+      useChatStore.setState({
+        pendingUserMessages: [
+          {
+            tempId: "pending_loop",
+            content: [{ type: "input_text" as const, text: "tick" }],
+            replayed: true,
+            origin: "loop",
+          },
+        ],
+      });
+      handleSessionEvent({
+        type: "session_input_consumed",
+        itemId: "item_loop",
+        itemType: "message",
+        data: { role: "user", content: [{ type: "input_text", text: "tick" }], origin: "loop" },
+      });
+      handleSessionEvent({ type: "session_status", conversationId: "conv_abc", status: "idle" });
+      expect(useChatStore.getState().pendingUserMessages).toEqual([]);
+      expect(useChatStore.getState().blocks.filter((b) => b.type === "user_message")).toHaveLength(
+        2,
+      );
+    });
+
+    it("drops a replayed send that Stop cancelled, when idle follows the interrupt", () => {
+      // Tab B reloaded while the send was queued; the snapshot replays it by its server id.
+      useChatStore.setState({
+        conversationId: "conv_abc",
+        sessionStatus: "running",
+        status: "streaming",
+        pendingUserMessages: [
+          {
+            tempId: "pending_cancelled",
+            content: [{ type: "input_text" as const, text: "queued" }],
+            replayed: true,
+          },
+        ],
+      });
+      // Another tab pressed Stop: the server deleted the unsent input and emitted no receipt.
+      handleSessionEvent({ type: "session_interrupted", requestedAt: 0 });
+      handleSessionEvent({ type: "session_status", conversationId: "conv_abc", status: "idle" });
+      expect(useChatStore.getState().pendingUserMessages).toEqual([]);
     });
 
     it.each([
@@ -6688,6 +6768,259 @@ describe("chatStore — session configuration scope", () => {
       sessionReasoningEffort: "low",
       costControlModeOverride: null,
     });
+  });
+
+  it("waits out a rate-limited permission-mode switch and lands it instead of rolling back", async () => {
+    // ChatPage counts a Shift+Tab press as landed when the store holds the asked-for mode
+    // once it settles, so a refused press that lands keeps the next press on course.
+    const id = "conv_mode_rate_limited";
+    seedSession(id, []);
+    withSnapshot(id, { labels: { "omnigent.wrapper": "claude-code-native-ui" } });
+    await useChatStore.getState().switchTo(id);
+    let patches = 0;
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const path = (typeof input === "string" ? input : input.toString()).split("?")[0]!;
+      if (path === `/v1/sessions/${id}` && init?.method === "PATCH" && (patches += 1) === 1)
+        return mockResponse(
+          { error_code: "REQUEST_LIMIT_EXCEEDED", message: "Too many requests." },
+          { ok: false, status: 429 },
+        );
+      return defaultFetchHandler(input, init);
+    });
+    fetchMock.mockClear();
+
+    await useChatStore.getState().setClaudePermissionMode("plan");
+
+    expect(patchCallsFor(id)).toEqual([{ permission_mode: "plan" }, { permission_mode: "plan" }]);
+    expect(useChatStore.getState().claudePermissionMode).toBe("plan");
+  });
+
+  it("drops a model pick a newer one replaced while it waited out a rate limit", async () => {
+    const id = "conv_model_superseded";
+    seedSession(id, []);
+    await useChatStore.getState().switchTo(id);
+    useChatStore.setState({ sessionModelOverride: null });
+    let patches = 0;
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = (typeof input === "string" ? input : input.toString()).split("?")[0]!;
+      if (path !== `/v1/sessions/${id}` || init?.method !== "PATCH")
+        return defaultFetchHandler(input, init);
+      if ((patches += 1) === 1)
+        return mockResponse(
+          { error_code: "REQUEST_LIMIT_EXCEEDED", message: "Too many requests." },
+          { ok: false, status: 429 },
+        );
+      const response = defaultFetchHandler(input, init);
+      const { model_override } = JSON.parse(String(init.body)) as { model_override: string };
+      return mockResponse({ ...(await response.json()), model_override });
+    });
+    fetchMock.mockClear();
+
+    // The older pick waits for the harness to confirm it; the newer one doesn't.
+    const older = useChatStore.getState().setModel("model-a", { expectConfirmation: true });
+    await vi.waitFor(() => expect(patches).toBe(1));
+    await useChatStore.getState().setModel("model-b");
+
+    // The older pick neither fails nor rolls back over the newer one, and its retry never goes out.
+    // It resolves false, so a caller's follow-up steps for it don't run.
+    await expect(older).resolves.toBe(false);
+    expect(useChatStore.getState().pendingModelChange).toBeNull();
+    expect(patchCallsFor(id)).toEqual([
+      { model_override: "model-a" },
+      { model_override: "model-b" },
+    ]);
+    expect(useChatStore.getState().sessionModelOverride).toBe("model-b");
+  });
+
+  it("keeps a model pick made while turning routing on waits out a rate limit, and turns routing back off", async () => {
+    const id = "conv_routing_superseded";
+    seedSession(id, []);
+    await useChatStore.getState().switchTo(id);
+    useChatStore.setState({ sessionModelOverride: "model-a", costControlModeOverride: null });
+    let patches = 0;
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = (typeof input === "string" ? input : input.toString()).split("?")[0]!;
+      if (path !== `/v1/sessions/${id}` || init?.method !== "PATCH")
+        return defaultFetchHandler(input, init);
+      if ((patches += 1) === 1)
+        return mockResponse(
+          { error_code: "REQUEST_LIMIT_EXCEEDED", message: "Too many requests." },
+          { ok: false, status: 429 },
+        );
+      const response = defaultFetchHandler(input, init);
+      const { model_override } = JSON.parse(String(init.body)) as { model_override: string };
+      return mockResponse({ ...(await response.json()), model_override });
+    });
+    fetchMock.mockClear();
+
+    // Turning routing on clears the pinned model in the same PATCH, which is refused.
+    const routing = useChatStore.getState().setCostControlMode("on");
+    await vi.waitFor(() => expect(patches).toBe(1));
+    // The user pins a model before that retry: it replaces the waiting routing change.
+    await expect(useChatStore.getState().setModel("model-x")).resolves.toBe(true);
+    await routing;
+
+    // Routing's retry never goes out to clear model-x, and the routing switch goes back.
+    expect(patchCallsFor(id)).toEqual([
+      { cost_control_mode_override: "on", model_override: "default" },
+      { model_override: "model-x" },
+    ]);
+    expect(useChatStore.getState()).toMatchObject({
+      sessionModelOverride: "model-x",
+      costControlModeOverride: null,
+    });
+  });
+
+  /**
+   * Answer the session's reads and PATCHes from *server*, applying each PATCH it lets
+   * through; *answerPatch* picks a PATCH's answer by its turn (from 1).
+   */
+  function serveSessionSettings(
+    id: string,
+    server: Record<string, unknown>,
+    answerPatch: (turn: number, answer: () => Promise<Response>) => Promise<Response> | undefined,
+  ) {
+    let patches = 0;
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = (typeof input === "string" ? input : input.toString()).split("?")[0]!;
+      if (path !== `/v1/sessions/${id}`) return defaultFetchHandler(input, init);
+      const answer = async () =>
+        mockResponse({
+          ...(await defaultFetchHandler(input, { method: "GET" }).json()),
+          ...server,
+        });
+      if (init?.method !== "PATCH") return answer();
+      patches += 1;
+      const refused = answerPatch(patches, answer);
+      if (refused !== undefined) return refused;
+      const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+      for (const [key, value] of Object.entries(body))
+        server[key] = value === "default" ? null : value;
+      return answer();
+    });
+    return () => patches;
+  }
+
+  const rateLimited = () =>
+    Promise.resolve(
+      mockResponse(
+        { error_code: "REQUEST_LIMIT_EXCEEDED", message: "Too many requests." },
+        { ok: false, status: 429 },
+      ),
+    );
+
+  it("adopts the server's routing when a routing change a model pick replaced landed anyway", async () => {
+    const id = "conv_routing_landed";
+    seedSession(id, []);
+    await useChatStore.getState().switchTo(id);
+    useChatStore.setState({ sessionModelOverride: "model-a", costControlModeOverride: null });
+    const server: Record<string, unknown> = {
+      model_override: "model-a",
+      cost_control_mode_override: null,
+    };
+    let answerRetry: () => void = () => {};
+    const patches = serveSessionSettings(id, server, (turn, answer) => {
+      if (turn === 1) return rateLimited();
+      if (turn !== 2) return undefined;
+      // Routing's retry reaches the server (routing on, model cleared), but its answer is
+      // still on the way back when the model pick goes out.
+      server.cost_control_mode_override = "on";
+      server.model_override = null;
+      return new Promise((resolve) => {
+        answerRetry = () => resolve(answer());
+      });
+    });
+    fetchMock.mockClear();
+
+    const routing = useChatStore.getState().setCostControlMode("on");
+    await vi.waitFor(() => expect(patches()).toBe(2), { timeout: 5_000 });
+    await expect(useChatStore.getState().setModel("model-x")).resolves.toBe(true);
+    answerRetry();
+    await routing;
+
+    // The server holds both: routing turned on, then the newer pick pinned model-x.
+    expect(server).toMatchObject({ cost_control_mode_override: "on", model_override: "model-x" });
+    expect(useChatStore.getState()).toMatchObject({
+      sessionModelOverride: "model-x",
+      costControlModeOverride: "on",
+    });
+  });
+
+  it("puts back the model a routing change cleared when a newer routing pick replaced it", async () => {
+    const id = "conv_routing_off_supersedes";
+    seedSession(id, []);
+    await useChatStore.getState().switchTo(id);
+    useChatStore.setState({ sessionModelOverride: "model-a", costControlModeOverride: null });
+    const server: Record<string, unknown> = {
+      model_override: "model-a",
+      cost_control_mode_override: null,
+    };
+    const patches = serveSessionSettings(id, server, (turn) =>
+      turn === 1 ? rateLimited() : undefined,
+    );
+    fetchMock.mockClear();
+
+    // Routing on clears the pinned model in the same PATCH, which is refused...
+    const routing = useChatStore.getState().setCostControlMode("on");
+    await vi.waitFor(() => expect(patches()).toBe(1));
+    // ...and routing is turned back off before its retry, from a picker that isn't busy.
+    await useChatStore.getState().setCostControlMode("off");
+    await routing;
+
+    // The model was never cleared on the server, so the store shows it again.
+    expect(server).toMatchObject({ cost_control_mode_override: "off", model_override: "model-a" });
+    expect(useChatStore.getState()).toMatchObject({
+      sessionModelOverride: "model-a",
+      costControlModeOverride: "off",
+    });
+  });
+
+  it("shows the server's permission mode when a newer pick fails after replacing a waiting one", async () => {
+    // From two pickers (navigating away and back resets the chat's busy guard).
+    const id = "conv_mode_replaced_then_failed";
+    seedSession(id, []);
+    withSnapshot(id, { labels: { "omnigent.wrapper": "claude-code-native-ui" } });
+    await useChatStore.getState().switchTo(id);
+    const server: Record<string, unknown> = {};
+    serveSessionSettings(id, server, (turn) =>
+      turn === 1
+        ? rateLimited()
+        : turn === 2
+          ? Promise.resolve(
+              mockResponse({ error: { code: "internal_error" } }, { ok: false, status: 500 }),
+            )
+          : undefined,
+    );
+    fetchMock.mockClear();
+
+    // "plan" is refused and waits; "auto" replaces it and then fails outright.
+    const plan = useChatStore.getState().setClaudePermissionMode("plan");
+    await vi.waitFor(() => expect(patchCallsFor(id)).toHaveLength(1));
+    await expect(useChatStore.getState().setClaudePermissionMode("auto")).rejects.toThrow();
+    await plan;
+
+    // Neither reached the server, so the store shows the server's mode, not the unsent "plan".
+    expect(patchCallsFor(id)).toEqual([{ permission_mode: "plan" }, { permission_mode: "auto" }]);
+    expect(useChatStore.getState().claudePermissionMode).toBe("");
+  });
+
+  it("drops a waiting model pick that a host switch's model clear replaced", async () => {
+    const id = "conv_model_cleared_elsewhere";
+    seedSession(id, []);
+    await useChatStore.getState().switchTo(id);
+    useChatStore.setState({ sessionModelOverride: "model-a" });
+    const server: Record<string, unknown> = { model_override: "model-a" };
+    serveSessionSettings(id, server, (turn) => (turn === 1 ? rateLimited() : undefined));
+    fetchMock.mockClear();
+
+    const pick = useChatStore.getState().setModel("model-x");
+    await vi.waitFor(() => expect(patchCallsFor(id)).toHaveLength(1));
+    // The Switch Host dialog clears the model outside the store, replacing the waiting pick.
+    await updateSession(id, { runnerId: "", modelOverride: null, silent: true });
+
+    await expect(pick).resolves.toBe(false);
+    expect(server).toMatchObject({ model_override: null });
+    expect(useChatStore.getState().sessionModelOverride).toBeNull();
   });
 
   it("leaves a session that isn't loaded alone", async () => {

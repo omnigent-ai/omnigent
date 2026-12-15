@@ -21,7 +21,7 @@ export interface FileViewPreferences {
   diffActive: boolean;
   /** How diff hunks render: inline ("unified") or side-by-side ("split"). */
   diffLayout: "unified" | "split";
-  /** Preferred mode for previewable (markdown/html) files. */
+  /** Preferred mode for previewable non-Markdown files (HTML, notebooks, tables); Markdown picks per visit. */
   previewableViewMode: "editor" | "preview" | "source";
   /** Whether whitespace-only changes are hidden in the diff view. */
   hideWhitespace: boolean;

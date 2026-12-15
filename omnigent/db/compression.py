@@ -28,11 +28,16 @@ from __future__ import annotations
 import json
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
 
 import zstandard
 from sqlalchemy import LargeBinary
 from sqlalchemy.dialects.mysql import VARBINARY
 from sqlalchemy.types import TypeDecorator
+
+if TYPE_CHECKING:
+    from sqlalchemy.engine.interfaces import Dialect
+    from sqlalchemy.sql.type_api import _ResultProcessorType
 
 # Leading byte marking a framed (post-migration) value. Legacy text never
 # begins with NUL, so its presence unambiguously distinguishes the two formats.
@@ -234,3 +239,13 @@ class CompressedText(TypeDecorator[str]):
         """Decompress on the way out of the database."""
         del dialect
         return decode(value, decrypt=self.decrypt)
+
+    def result_processor(self, dialect: Dialect, coltype: Any) -> _ResultProcessorType[str]:
+        # Runs once per row for every compressed column, so hand SQLAlchemy the
+        # decoder itself instead of its per-value wrapper around process_result_value.
+        decrypt = self.decrypt
+        convert = decode if decrypt is None else lambda value: decode(value, decrypt=decrypt)
+        to_bytes = self.impl_instance.result_processor(dialect, coltype)
+        if to_bytes is None:  # the driver returns bytes: sqlite, pymysql, psycopg
+            return convert
+        return lambda value: convert(to_bytes(value))

@@ -50,6 +50,7 @@ from omnigent.server.host_registry import HostRegistry
 from omnigent.server.routes._gzip_route import (
     GZIP_COMPRESSLEVEL,
     GZIP_MINIMUM_SIZE,
+    OFF_LOOP_MIN_BYTES,
     SKIP_GZIP_STATE_KEY,
     _StateAwareGZipResponder,
 )
@@ -61,7 +62,11 @@ from omnigent.stores.host_store import HostStore
 from tests._helpers.polling import poll_until_async
 from tests.budgets import budget
 from tests.debug_log_helpers import capture_debug_rows
-from tests.server.helpers import SessionStreamCollector, start_session_stream_collector
+from tests.server.helpers import (
+    SessionStreamCollector,
+    record_calling_threads,
+    start_session_stream_collector,
+)
 from tests.server.routes.test_shell_permission_gate import _StubPermissionStore
 
 
@@ -367,6 +372,8 @@ class _FakeRunnerClient:
         self._text_responses = text_responses or {}
         self.calls: list[tuple[str, str]] = []
         self.post_json_calls: list[tuple[str, Any]] = []
+        # Each PUT's body as sent: ``("json", obj)`` or ``("content", bytes)``.
+        self.put_bodies: list[tuple[str, Any]] = []
         # Query params passed to each GET, in call order. ``None`` when
         # the caller sent no params — lets tests assert that a proxy
         # forwarded (or deliberately dropped) the incoming query string.
@@ -455,10 +462,13 @@ class _FakeRunnerClient:
         url: str,
         *,
         json: Any = None,
+        content: bytes | None = None,
+        headers: dict[str, str] | None = None,
         timeout: float | None = None,
     ) -> httpx.Response:
         """Record and return a PUT response."""
-        del json, timeout
+        del headers, timeout
+        self.put_bodies.append(("content", content) if content is not None else ("json", json))
         return self._make_response("PUT", url)
 
     async def patch(
@@ -485,10 +495,15 @@ class _RoutedRunner:
 
 
 class _FakeRunnerRouter:
-    def __init__(self, client: _FakeRunnerClient) -> None:
+    def __init__(self, client: _FakeRunnerClient, *, capabilities: tuple[str, ...] = ()) -> None:
         self.client = client
         self.resource_calls: list[str] = []
         self.resource_conversations: list[Conversation | None] = []
+        self.capabilities = capabilities
+
+    def runner_has_capability(self, runner_id: str, capability: str) -> bool:
+        del runner_id
+        return capability in self.capabilities
 
     def client_for_session_control(
         self, conversation_id: str, *, conversation: Conversation | None = None
@@ -1828,6 +1843,129 @@ async def test_create_terminal_rejected_for_undeclared_name(
     assert fake_runner.calls == []
 
 
+class _OldCatalogBackend:
+    """A reaped pane's old app-server: a catalog request waits, then answers late."""
+
+    def __init__(self, late_answer: int) -> None:
+        self.answer = asyncio.Event()
+        self.late_answer = late_answer
+
+    async def get(self, url: str, timeout: float = 5.0) -> httpx.Response:
+        await self.answer.wait()
+        if self.late_answer == 200:
+            return httpx.Response(
+                200,
+                json={
+                    "models": [
+                        {"id": "old-model", "model": "databricks-old", "displayName": "Old"}
+                    ]
+                },
+            )
+        return httpx.Response(503, json={"error": "refused"})
+
+
+class _LiveCatalogBackend:
+    """A re-created pane's app-server: a catalog request answers one model."""
+
+    async def get(self, url: str, timeout: float = 5.0) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "models": [{"id": "gpt-5.4", "model": "databricks-gpt-5-4", "displayName": "GPT"}]
+            },
+        )
+
+
+def _codex_conv(session_id: str) -> Conversation:
+    """A codex-native session row, for the snapshot path's catalog fetch."""
+    from omnigent.server.routes import sessions as _mod
+
+    return Conversation(
+        id=session_id,
+        created_at=1,
+        updated_at=1,
+        root_conversation_id=session_id,
+        labels={_mod._CLAUDE_NATIVE_WRAPPER_LABEL_KEY: _mod._CODEX_NATIVE_WRAPPER_LABEL_VALUE},
+    )
+
+
+async def _catalog_fetch_on_the_old_backend(
+    monkeypatch: pytest.MonkeyPatch, session_id: str, late_answer: int
+) -> tuple[_OldCatalogBackend, asyncio.Task[None]]:
+    """
+    A reaped pane's session: a catalog fetch is still waiting on the old app-server,
+    and an earlier failure's hold is still up. The clock doesn't move.
+    """
+    from omnigent.server.routes import sessions as _mod
+    from omnigent.server.routes._sessions import helpers as _helpers
+
+    monkeypatch.setattr(_helpers, "_model_options_hold_clock", lambda: 1000.0)
+    monkeypatch.setattr(_mod, "_MODEL_OPTIONS_RETRY_DELAYS_S", ())
+    _helpers._model_options_failure_hold.clear()
+    _helpers._model_options_inflight.clear()
+    _helpers._model_options_cache.pop(session_id, None)
+    old = _OldCatalogBackend(late_answer)
+    await _mod._fetch_model_options(old, session_id, _codex_conv(session_id))  # type: ignore[arg-type]
+    fetch = _helpers._model_options_inflight[session_id]
+    _helpers._hold_model_options_after_failure(session_id)
+    assert _helpers._model_options_held(session_id)
+    await asyncio.sleep(0)  # its request is now waiting on the old app-server
+    return old, fetch
+
+
+async def _assert_the_new_pane_is_asked_at_once(
+    session_id: str, old: _OldCatalogBackend, old_fetch: asyncio.Task[None]
+) -> None:
+    """The next fetch asks the new pane at once; the old fetch's late answer changes nothing."""
+    from omnigent.server.routes import sessions as _mod
+    from omnigent.server.routes._sessions import helpers as _helpers
+
+    assert not _helpers._model_options_held(session_id)
+    await _mod._fetch_model_options(_LiveCatalogBackend(), session_id, _codex_conv(session_id))  # type: ignore[arg-type]
+    new_fetch = _helpers._model_options_inflight[session_id]
+    assert new_fetch is not old_fetch
+    await new_fetch
+    assert [option["id"] for option in _helpers._model_options_cache[session_id]] == ["gpt-5.4"]
+    old.answer.set()
+    await old_fetch
+    await asyncio.sleep(0)
+    assert not _helpers._model_options_held(session_id)
+    assert [option["id"] for option in _helpers._model_options_cache[session_id]] == ["gpt-5.4"]
+    _helpers._model_options_cache.pop(session_id, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("late_answer", [503, 200])
+async def test_a_recreated_native_pane_clears_the_model_options_hold(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, late_answer: int
+) -> None:
+    """A native pane re-created on the same runner gets its catalog asked for at once.
+
+    A reaped pane's dead app-server left a failure hold, and a catalog fetch may still be
+    waiting on the old app-server. Neither may hold the picker off once the pane is back,
+    and that fetch's late answer mustn't replace the new pane's catalog.
+    """
+    session_id = "79b22ebd2309e48fdeb450c65611d51b"
+    old, old_fetch = await _catalog_fetch_on_the_old_backend(monkeypatch, session_id, late_answer)
+    terminal_resource = {
+        "id": "terminal_codex_main",
+        "object": "session.resource",
+        "type": "terminal",
+        "session_id": session_id,
+        "name": "codex:main",
+        "metadata": {"terminal_name": "codex", "session_key": "main", "running": True},
+    }
+    set_runner_router(_FakeRunnerRouter(_FakeRunnerClient(payload=terminal_resource)))  # type: ignore[arg-type]
+
+    resp = await client.post(
+        f"/v1/sessions/{session_id}/resources/terminals",
+        json={"terminal": "codex", "session_key": "main", "ensure_native_terminal": True},
+    )
+
+    assert resp.status_code == 200
+    await _assert_the_new_pane_is_asked_at_once(session_id, old, old_fetch)
+
+
 @pytest.mark.asyncio
 async def test_create_terminal_native_bootstrap_exempt_from_gate(
     client: httpx.AsyncClient,
@@ -1909,6 +2047,61 @@ async def test_create_terminal_bootstrap_markers_do_not_bypass_gate_for_other_sh
     # Gate fired before the proxy — a recorded call means the marker
     # bypassed the gate and the unauthorized launch reached the runner.
     assert fake_runner.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("runner_hint", "retry_after"),
+    [
+        pytest.param(1, "1", id="short-hint"),
+        pytest.param(None, "60", id="no-hint"),
+    ],
+)
+async def test_create_terminal_passes_a_rate_limited_launchs_wait_on(
+    client: httpx.AsyncClient,
+    bash_terminal_spec: None,
+    monkeypatch: pytest.MonkeyPatch,
+    runner_hint: float | None,
+    retry_after: str,
+) -> None:
+    """A runner's rate-limited launch becomes a 429 carrying the limit's own wait.
+
+    This module's app has a stand-in error handler, so the test checks the error the
+    route raises and what the server's own handler makes of it.
+
+    :param runner_hint: The ``retry_after_s`` in the runner's error, if any.
+    :param retry_after: The ``Retry-After`` the server's handler should send.
+    :returns: None.
+    """
+    from omnigent.errors import RateLimitedError
+    from omnigent.server.app import _rate_limited_retry_after_s
+    from omnigent.server.routes.sessions import routes_resources
+
+    raised: list[RateLimitedError] = []
+
+    class _Recorded(RateLimitedError):
+        def __init__(self, message: str, **kwargs: Any) -> None:
+            super().__init__(message, **kwargs)
+            raised.append(self)
+
+    monkeypatch.setattr(routes_resources, "RateLimitedError", _Recorded)
+    path = "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/terminals"
+    error: dict[str, Any] = {
+        "code": ErrorCode.RATE_LIMITED,
+        "message": "Native Codex terminal couldn't start: rate limited by the server.",
+    }
+    if runner_hint is not None:
+        error["retry_after_s"] = runner_hint
+    fake_runner = _FakeRunnerClient(responses={path: (429, {"error": error})})
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+
+    resp = await client.post(path, json={"terminal": "bash", "session_key": "s1"})
+
+    assert resp.status_code == 429
+    assert resp.json()["error"]["code"] == ErrorCode.RATE_LIMITED
+    (exc,) = raised
+    assert exc.retry_after_s == runner_hint
+    assert str(_rate_limited_retry_after_s(exc)) == retry_after
 
 
 @pytest.mark.asyncio
@@ -2578,6 +2771,8 @@ async def file_client(
 @pytest.mark.asyncio
 async def test_upload_and_list_session_files(
     file_client: httpx.AsyncClient,
+    file_store: Any,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """POST + GET /resources/files round-trips through server."""
     resp = await file_client.post(
@@ -2592,24 +2787,42 @@ async def test_upload_and_list_session_files(
     assert body["name"] == "report.txt"
     file_id = body["id"]
 
-    list_resp = await file_client.get(
-        "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/files",
-    )
+    with monkeypatch.context() as mp:
+        calling_threads = record_calling_threads(mp, file_store, "list")
+        list_resp = await file_client.get(
+            "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/files",
+        )
     assert list_resp.status_code == 200
     ids = [f["id"] for f in list_resp.json()["data"]]
     assert file_id in ids
+    assert calling_threads
+    assert threading.get_ident() not in calling_threads
 
 
 @pytest.mark.asyncio
 async def test_get_session_file_validates_ownership(
     file_client: httpx.AsyncClient,
+    file_store: Any,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """GET /resources/files/{id} 404s for wrong session."""
+    """GET /resources/files/{id} returns metadata for the owner and 404s for another session."""
     upload = await file_client.post(
         "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/files",
         files={"file": ("owned.txt", b"data", "text/plain")},
     )
     file_id = upload.json()["id"]
+
+    with monkeypatch.context() as mp:
+        calling_threads = record_calling_threads(mp, file_store, "get")
+        owner_resp = await file_client.get(
+            f"/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/files/{file_id}",
+        )
+    assert owner_resp.status_code == 200, owner_resp.text
+    owner_body = owner_resp.json()
+    assert owner_body["id"] == file_id
+    assert owner_body["name"] == "owned.txt"
+    assert calling_threads
+    assert threading.get_ident() not in calling_threads
 
     resp = await file_client.get(
         f"/v1/sessions/5d29bee4350489d66feafecfebd94a97/resources/files/{file_id}",
@@ -2796,17 +3009,29 @@ def test_ancestor_session_ids_stops_on_parent_cycle(
 async def test_copy_files_from_direct_parent(
     file_client: httpx.AsyncClient,
     file_store: Any,
+    artifact_store: _InMemoryArtifactStore,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A child copies one parent-owned file into its own namespace."""
     parent_file = await _upload_file(
         file_client, "b460374fc8e697b296708f52dc9d8179", "doc.txt", b"parent bytes"
     )
 
-    resp = await file_client.post(
-        "/v1/sessions/405bfe154d5c0e795a2b87021bc897bf/resources/files:copy",
-        json={"source_session_id": "b460374fc8e697b296708f52dc9d8179", "file_ids": [parent_file]},
-    )
+    with monkeypatch.context() as mp:
+        file_store_threads = record_calling_threads(mp, file_store, "get", "create")
+        artifact_store_threads = record_calling_threads(mp, artifact_store, "exists", "get", "put")
+        resp = await file_client.post(
+            "/v1/sessions/405bfe154d5c0e795a2b87021bc897bf/resources/files:copy",
+            json={
+                "source_session_id": "b460374fc8e697b296708f52dc9d8179",
+                "file_ids": [parent_file],
+            },
+        )
     assert resp.status_code == 200, resp.text
+    loop_thread = threading.get_ident()
+    for calling_threads in (file_store_threads, artifact_store_threads):
+        assert calling_threads
+        assert loop_thread not in calling_threads
     body = resp.json()
     assert body["object"] == "session.files.copied"
     assert body["session_id"] == "405bfe154d5c0e795a2b87021bc897bf"
@@ -3271,6 +3496,91 @@ async def test_copy_files_midbatch_write_failure_persists_no_resource_events(
     # No phantom resource event persisted for the rolled-back first file.
     events = [i for i in file_conv_store.appended_items if i.type == "resource_event"]
     assert events == [], f"rolled-back copy must persist no resource events, got {events}"
+
+
+@pytest.mark.asyncio
+async def test_copy_files_cancelled_mid_write_still_publishes_and_persists_events(
+    file_client: httpx.AsyncClient,
+    file_store: Any,
+    artifact_store: _InMemoryArtifactStore,
+    file_conv_store: _ConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A copy cancelled mid-write still finishes its blobs and emits/persists resource events."""
+    from omnigent.entities.conversation import ResourceEventData
+    from omnigent.runtime import session_stream
+
+    parent_id = "b460374fc8e697b296708f52dc9d8179"
+    child_id = "405bfe154d5c0e795a2b87021bc897bf"
+    f1 = await _upload_file(file_client, parent_id, "a.txt", b"aa")
+    f2 = await _upload_file(file_client, parent_id, "b.txt", b"bb")
+    file_conv_store.appended_items.clear()
+
+    writing, release = threading.Event(), threading.Event()
+    published: list[dict[str, Any]] = []
+    real_publish = session_stream.publish
+
+    def recording_publish(session: str, payload: dict[str, Any]) -> None:
+        if session == child_id:
+            published.append(payload)
+        real_publish(session, payload)
+
+    monkeypatch.setattr(session_stream, "publish", recording_publish)
+
+    real_put = artifact_store.put
+    blocked_once = False
+
+    def blocked_put(key: str, data: bytes) -> None:
+        nonlocal blocked_once
+        if not blocked_once:
+            blocked_once = True
+            writing.set()
+            assert release.wait(10), "test never released the destination blob write"
+        real_put(key, data)
+
+    monkeypatch.setattr(artifact_store, "put", blocked_put)
+
+    try:
+        copy_task = asyncio.create_task(
+            file_client.post(
+                f"/v1/sessions/{child_id}/resources/files:copy",
+                json={"source_session_id": parent_id, "file_ids": [f1, f2]},
+            )
+        )
+        assert await asyncio.to_thread(writing.wait, 10)
+        copy_task.cancel()
+        await asyncio.sleep(0.05)
+        # Joined cancellation waits for the copy and its event publication.
+        assert not copy_task.done()
+    finally:
+        release.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await copy_task
+
+    copied = file_store.list(session_id=child_id).data
+    assert {f.filename for f in copied} == {"a.txt", "b.txt"}
+    copied_ids = {f.id for f in copied}
+    for file_id in copied_ids:
+        assert artifact_store.exists(file_id)
+
+    published_ids = {
+        event["resource"]["id"]
+        for event in published
+        if event.get("type") == "session.resource.created"
+    }
+    assert published_ids == copied_ids
+
+    persisted_events = [
+        item.data
+        for item in file_conv_store.appended_items
+        if item.type == "resource_event" and isinstance(item.data, ResourceEventData)
+    ]
+    assert {
+        event.resource_id
+        for event in persisted_events
+        if event.event_type == "session.resource.created"
+    } == copied_ids
 
 
 @pytest.mark.asyncio
@@ -5948,6 +6258,81 @@ async def test_file_write_and_edit_refuse_a_body_that_is_not_a_json_object(
     assert resp.status_code == 400, resp.text
     assert resp.json()["detail"].startswith(detail), resp.text
     assert fake_runner.calls == []
+
+
+_LARGE_WRITE_PATH = (
+    "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/environments/default"
+    "/filesystem/big.txt"
+)
+
+
+def _bind_test_session_to_runner(app: FastAPI) -> None:
+    store = app.state.test_conversation_store
+    conversation = store._conversations["79b22ebd2309e48fdeb450c65611d51b"]
+    store._conversations[conversation.id] = dataclasses.replace(
+        conversation, runner_id="runner_one"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("runner_takes_chunks", [True, False], ids=["new_runner", "old_runner"])
+async def test_a_large_file_write_reaches_the_runner_unparsed_only_if_it_takes_chunks(
+    client: httpx.AsyncClient, app: FastAPI, runner_takes_chunks: bool
+) -> None:
+    """A large body goes as received to a runner that checks it, else as today."""
+    from omnigent.runner.transports.ws_tunnel.frames import (
+        BODY_CHUNK_MAX_BYTES,
+        CAP_REQUEST_BODY_CHUNKS,
+    )
+
+    _bind_test_session_to_runner(app)
+    fake_runner = _FakeRunnerClient(payload=_fs_write_payload())
+    capabilities = (CAP_REQUEST_BODY_CHUNKS,) if runner_takes_chunks else ()
+    set_runner_router(_FakeRunnerRouter(fake_runner, capabilities=capabilities))  # type: ignore[arg-type]
+    document = {"content": "x" * (BODY_CHUNK_MAX_BYTES + 10), "encoding": "utf-8"}
+    raw = json.dumps(document).encode()
+
+    resp = await client.put(
+        _LARGE_WRITE_PATH, content=raw, headers={"content-type": "application/json"}
+    )
+
+    assert resp.status_code == 200, resp.text
+    expected = ("content", raw) if runner_takes_chunks else ("json", document)
+    assert fake_runner.put_bodies == [expected]
+
+
+@pytest.mark.asyncio
+async def test_a_large_invalid_body_gets_a_400_from_either_runner(
+    client: httpx.AsyncClient, app: FastAPI
+) -> None:
+    """An older runner's write is refused here; a new runner refuses it with the same 400."""
+    from omnigent.runner.transports.ws_tunnel.frames import (
+        BODY_CHUNK_MAX_BYTES,
+        CAP_REQUEST_BODY_CHUNKS,
+    )
+
+    _bind_test_session_to_runner(app)
+    raw = b"[" + b"1," * BODY_CHUNK_MAX_BYTES + b"1]"
+    older = _FakeRunnerClient(payload=_fs_write_payload())
+    set_runner_router(_FakeRunnerRouter(older))  # type: ignore[arg-type]
+    resp = await client.put(
+        _LARGE_WRITE_PATH, content=raw, headers={"content-type": "application/json"}
+    )
+    assert resp.status_code == 400, resp.text
+    assert resp.json()["detail"] == "Request body must be a JSON object."
+    assert older.put_bodies == []
+
+    refusal: dict[str, object] = {
+        "error": {"code": "invalid_input", "message": "Request body must be a JSON object."}
+    }
+    newer = _FakeRunnerClient(payload=refusal, status_code=400)
+    set_runner_router(_FakeRunnerRouter(newer, capabilities=(CAP_REQUEST_BODY_CHUNKS,)))  # type: ignore[arg-type]
+    resp = await client.put(
+        _LARGE_WRITE_PATH, content=raw, headers={"content-type": "application/json"}
+    )
+    assert resp.status_code == 400, resp.text
+    assert resp.json()["detail"] == "Request body must be a JSON object."
+    assert newer.put_bodies == [("content", raw)]
 
 
 @pytest.mark.asyncio
@@ -9122,6 +9507,30 @@ async def test_ensure_native_terminal_ready_host_bound_refuses_unwaitable_tunnel
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("late_answer", [503, 200])
+async def test_ensure_native_terminal_ready_clears_the_model_options_hold(
+    monkeypatch: pytest.MonkeyPatch, late_answer: int
+) -> None:
+    """The pre-send ensure that re-creates a reaped pane lets the picker refill at once."""
+    from omnigent.server.routes.sessions import _ensure_native_terminal_ready
+
+    store = _ConversationStore()
+    conv = _host_bound_native_conv(store)
+    old, old_fetch = await _catalog_fetch_on_the_old_backend(monkeypatch, conv.id, late_answer)
+    client = _FailingEnsureRunnerClient(f"/v1/sessions/{conv.id}/resources/terminals", [])
+
+    outcome = await _ensure_native_terminal_ready(
+        client,  # type: ignore[arg-type]
+        conv.id,
+        conv,
+        runner_router=_ReconnectWaitRouter(reconnects=True),  # type: ignore[arg-type]
+    )
+
+    assert outcome.error is None
+    await _assert_the_new_pane_is_asked_at_once(conv.id, old, old_fetch)
+
+
+@pytest.mark.asyncio
 async def test_ensure_native_terminal_ready_retries_over_the_runners_new_tunnel() -> None:
     """Over the real tunnel transport, a mid-request drop waits for re-registration and retries.
 
@@ -11834,6 +12243,141 @@ async def test_text_whose_content_fakes_the_encoding_marker_is_gzipped(
     assert resp.status_code == 200
     assert resp.headers["content-encoding"] == "gzip"
     assert resp.json() == payload
+
+
+def _large_fs_text_read_payload() -> dict[str, object]:
+    """A text file read big enough to be compressed off the loop."""
+    payload = _fs_text_read_payload(lines=8000)
+    assert len(str(payload["content"])) >= OFF_LOOP_MIN_BYTES
+    return payload
+
+
+async def _raw_file_read(
+    client: httpx.AsyncClient, accept_encoding: str
+) -> tuple[int, list, bytes]:
+    """Read the large file, workspace-scoped, and return ``(status, headers, bytes as sent)``."""
+    async with client.stream(
+        "GET",
+        f"{_FS_BASE}/filesystem/src/main.ts?scope=workspace",
+        headers={"Accept-Encoding": accept_encoding},
+    ) as resp:
+        raw = b"".join([chunk async for chunk in resp.aiter_raw()])
+        return resp.status_code, list(resp.headers.multi_items()), raw
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("accept_encoding", ["gzip", "identity"])
+async def test_large_file_read_forwarded_sends_the_same_response(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, accept_encoding: str
+) -> None:
+    """A large read forwarded and compressed in a worker sends what parsing would.
+
+    The comparison runs the parse, render and on-loop gzip path, scope headers included.
+
+    :param client: Test HTTP client.
+    :param monkeypatch: Turns forwarding and the off-loop gzip off for the comparison.
+    :param accept_encoding: The client's ``Accept-Encoding``.
+    :returns: None.
+    """
+    set_runner_router(_FakeRunnerRouter(_FakeRunnerClient(payload=_large_fs_text_read_payload())))  # type: ignore[arg-type]
+    off_loop = await _raw_file_read(client, accept_encoding)
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions.routes_resources._forwardable_runner_json",
+        lambda resp: None,
+    )
+    monkeypatch.setattr("omnigent.server.routes._gzip_route.OFF_LOOP_MIN_BYTES", 1 << 62)
+    on_loop = await _raw_file_read(client, accept_encoding)
+
+    def comparable(raw: bytes) -> bytes:
+        # A gzip header carries the time it was written (bytes 4-7); nothing else may differ.
+        return raw[:4] + raw[8:] if accept_encoding == "gzip" else raw
+
+    assert off_loop[0] == on_loop[0] == 200
+    assert off_loop[1] == on_loop[1]
+    assert comparable(off_loop[2]) == comparable(on_loop[2])
+    assert (dict(off_loop[1]).get("content-encoding") == "gzip") == (accept_encoding == "gzip")
+    assert ("x-omnigent-file-scope", "workspace") in off_loop[1]
+
+
+def _large_fs_diff_payload() -> dict[str, object]:
+    """A per-file diff whose before and after are big enough to compress off the loop."""
+    before = str(_fs_text_read_payload(lines=5000)["content"])
+    after = before.replace("alpha", "gamma", 500)
+    return {
+        "object": "session.environment.filesystem.file_diff",
+        "path": "src/main.ts",
+        "before": before,
+        "after": after,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route", "payload_factory"),
+    [
+        ("filesystem/src/main.ts", _large_fs_text_read_payload),
+        ("diff/src/main.ts", _large_fs_diff_payload),
+    ],
+)
+async def test_large_file_responses_are_forwarded_and_compressed_off_the_loop(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    route: str,
+    payload_factory: Callable[[], dict[str, object]],
+) -> None:
+    """A large file read or diff is neither parsed nor rendered, and gzips in a worker.
+
+    Moving the JSON steps to a worker would not be enough: C ``json`` holds the
+    GIL for the whole call, starving the loop thread all the same.
+
+    :param client: Test HTTP client.
+    :param monkeypatch: Wraps the three steps to record their threads.
+    :param route: The route under the environment, e.g. ``"diff/src/main.ts"``.
+    :param payload_factory: Builds the runner's canned payload.
+    :returns: None.
+    """
+    from starlette.middleware.gzip import GZipResponder
+    from starlette.responses import JSONResponse as StarletteJSONResponse
+
+    loop_thread = threading.get_ident()
+    seen: dict[str, list[bool]] = {"parse": [], "render": [], "gzip": []}
+    parse, render, compress = (
+        httpx.Response.json,
+        StarletteJSONResponse.render,
+        GZipResponder.apply_compression,
+    )
+
+    def recorded_parse(self: httpx.Response, **kwargs: Any) -> Any:
+        if len(self.content) >= OFF_LOOP_MIN_BYTES:
+            seen["parse"].append(threading.get_ident() == loop_thread)
+        return parse(self, **kwargs)
+
+    def recorded_render(self: StarletteJSONResponse, content: Any) -> bytes:
+        body = render(self, content)
+        if len(body) >= OFF_LOOP_MIN_BYTES:
+            seen["render"].append(threading.get_ident() == loop_thread)
+        return body
+
+    def recorded_compress(self: GZipResponder, body: bytes, *, more_body: bool) -> bytes:
+        if len(body) >= OFF_LOOP_MIN_BYTES:
+            seen["gzip"].append(threading.get_ident() == loop_thread)
+        return compress(self, body, more_body=more_body)
+
+    monkeypatch.setattr(httpx.Response, "json", recorded_parse)
+    monkeypatch.setattr(StarletteJSONResponse, "render", recorded_render)
+    monkeypatch.setattr(GZipResponder, "apply_compression", recorded_compress)
+    payload = payload_factory()
+    set_runner_router(_FakeRunnerRouter(_FakeRunnerClient(payload=payload)))  # type: ignore[arg-type]
+
+    resp = await client.get(f"{_FS_BASE}/{route}", headers={"Accept-Encoding": "gzip"})
+    # Snapshot before this test parses the body itself, on the loop.
+    server_steps = {step: list(threads) for step, threads in seen.items()}
+
+    assert resp.status_code == 200
+    assert resp.headers["content-encoding"] == "gzip"
+    assert resp.json() == payload
+    # The runner's bytes went out as they came, compressed once, off the event loop.
+    assert server_steps == {"parse": [], "render": [], "gzip": [False]}
 
 
 @pytest.mark.asyncio
