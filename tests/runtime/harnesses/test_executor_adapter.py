@@ -28,9 +28,10 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
-from omnigent.inner.executor import Executor, ExecutorRuntimeConnection
+from omnigent.inner.executor import Executor, ExecutorRuntimeConnection, TurnComplete
 from omnigent.runtime.harnesses import _HARNESS_MODULES
 from omnigent.runtime.harnesses.process_manager import HarnessProcessManager
+from tests._helpers.polling import poll_until_async
 
 _TEST_HARNESS_NAME = "executor_adapter_fixture"
 _TEST_HARNESS_MODULE = "tests.runtime.harnesses._test_executor_adapter_harness"
@@ -3916,6 +3917,70 @@ async def test_turn_failing_after_later_unconfirmed_interrupt_reaps_only_its_exe
     second_task.cancel()
     with contextlib.suppress(asyncio.CancelledError):
         await second_task
+
+
+class _BlockedTurnExecutor(Executor):
+    """Executor whose turns run until cancelled, recording interrupts and closes."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.turns_started = 0
+        self.interrupted: list[str] = []
+        self.closed: list[str] = []
+
+    async def run_turn(self, messages, tools, system_prompt, config=None):  # type: ignore[override]
+        self.turns_started += 1
+        await asyncio.Event().wait()
+        yield TurnComplete(response=None)
+
+    async def interrupt_session(self, session_key: str) -> bool:
+        self.interrupted.append(session_key)
+        return True
+
+    async def close_session(self, session_key: str) -> None:
+        self.closed.append(session_key)
+
+
+@pytest.mark.asyncio
+async def test_earlier_turn_ending_abnormally_leaves_a_later_turn_its_executor() -> None:
+    """
+    An earlier turn that unwinds after a later turn started does not reap their executor.
+
+    After an interrupt the next message starts a turn while the interrupted one unwinds.
+    """
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+    from omnigent.runtime.harnesses._scaffold import TurnContext
+    from omnigent.server.schemas import CreateResponseRequest
+
+    executor = _BlockedTurnExecutor()
+    adapter = ExecutorAdapter(executor_factory=lambda: executor, session_key="sk")
+
+    async def start_turn(response_id: str, turns_started: int) -> asyncio.Task[None]:
+        ctx = TurnContext(
+            response_id=response_id, event_queue=asyncio.Queue(), cancelled=asyncio.Event()
+        )
+        adapter._in_flight[response_id] = ctx
+        task = asyncio.create_task(
+            adapter.run_turn(CreateResponseRequest(model="test-agent", input="hello"), ctx)
+        )
+        await poll_until_async(lambda: executor.turns_started == turns_started, timeout_s=5)
+        return task
+
+    earlier = await start_turn("resp_1", 1)
+    later = await start_turn("resp_2", 2)
+    earlier.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await earlier
+    cleanup = adapter._abandoned_executor_cleanup
+    if cleanup is not None:
+        await asyncio.wait_for(cleanup, timeout=5)
+
+    assert adapter._executor is executor
+    assert executor.interrupted == []
+    assert executor.closed == []
+    later.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await later
 
 
 @pytest.mark.asyncio

@@ -6249,6 +6249,12 @@ def create_runner_app(
         entry = get_subagent_work(conv_id)
         return entry.work_id if entry is not None else None
 
+    def _has_live_or_arriving_turn(conv_id: str) -> bool:
+        """Whether a turn holds the session, or a message is still being taken in for one."""
+        return _has_live_turn(conv_id) or _ingest_next_seq.get(conv_id, 0) != (
+            _ingest_now_serving.get(conv_id, 0)
+        )
+
     _native_interrupt_runner = NativeInterruptRunner(
         server_client=server_client,
         resource_registry=resource_registry,
@@ -6259,7 +6265,7 @@ def create_runner_app(
         client_safe_error_detail=_client_safe_error_detail,
         logger=_logger,
         subagent_work_id_for_session=_subagent_work_id_for_session,
-        has_live_turn=_has_live_turn,
+        has_live_turn=_has_live_or_arriving_turn,
     )
 
     def _discard_comment_relay(session_id: str, relay: ClaudeNativeToolRelay) -> None:
@@ -9016,6 +9022,13 @@ def create_runner_app(
             await _cancel_inprocess_turn(
                 conversation_id, settle_grace_s=_INTERRUPTED_TURN_SETTLE_GRACE_S
             )
+            if _had_live_turn:
+                # The harness's own stop may not have taken while its turn still got cancelled.
+                _still_running = await _native_interrupt_runner.confirm_native_stop(
+                    _harness, conversation_id
+                )
+                if _still_running is not None:
+                    return _still_running
             if not _had_live_turn:
                 _settle_stop_without_turn(conversation_id)
             else:

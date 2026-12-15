@@ -663,7 +663,8 @@ class ExecutorAdapter(HarnessApp):
             if self._current_ctx is ctx:
                 self._current_ctx = None
                 self._current_agent = None
-            if not clean_exit:
+            # A newer turn already running on this executor owns it; reaping would end that turn.
+            if not clean_exit and self._current_ctx is None:
                 self._abandon_executor(executor)
             turn_finished.set()
 

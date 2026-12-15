@@ -941,10 +941,10 @@ def test_interrupt_reports_a_turn_agy_did_not_stop(
     outcome: bool | Exception,
 ) -> None:
     """
-    An interrupt agy does not take returns False and leaves the turn open until agy ends it.
+    An interrupt agy does not take returns False and fails the turn, keeping the session.
 
-    The key is pressed once, never again, and the turn ends like any other turn
-    agy finishes, not as cancelled.
+    The key is pressed once. The turn is not reported cancelled while agy still runs,
+    and the runner checks agy again once its own cancel ends the turn.
     """
     _seed_state(tmp_path)
     agy_status.entries = [_summary("RUNNING")]
@@ -963,17 +963,108 @@ def test_interrupt_reports_a_turn_agy_did_not_stop(
         turn = asyncio.create_task(_run(executor, "count to a thousand"))
         await poll_until_async(lambda: agy_status.reads >= 1 or turn.done(), timeout_s=10)
         stopped = await executor.interrupt_session("main")
-        reads_after_stop = agy_status.reads
-        await poll_until_async(lambda: agy_status.reads >= reads_after_stop + 3, timeout_s=10)
-        assert not turn.done(), "the turn ended while agy kept running"
-        agy_status.entries = [_summary("IDLE")]  # agy finishes the turn on its own
-        return await asyncio.wait_for(turn, timeout=10), stopped
+        return await asyncio.wait_for(turn, timeout=2), stopped
 
     events, stopped = asyncio.run(_drive())
     assert stopped is False
     assert presses == [tmp_path]
     assert len(events) == 1
-    assert isinstance(events[0], TurnComplete)
+    assert isinstance(events[0], ExecutorError)
+    assert "kept running" in events[0].message
+    assert events[0].preserve_session is True
+
+
+def test_interrupt_during_delivery_keeps_the_message_unsent(
+    tmp_path: Path,
+    agy_status: _AgyStatusScript,
+    cancel_key: list[Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A stop while the message is still being typed keeps it from being submitted.
+
+    agy never got the message, so no cancel key is pressed and the turn ends cancelled.
+    """
+    _seed_state(tmp_path)
+    typing = threading.Event()
+    release = threading.Event()
+    stops: list[threading.Event | None] = []
+
+    def _inject(_bridge_dir: Path, *, content: str, **kw: object) -> None:
+        stop = kw.get("stop")
+        stops.append(stop if isinstance(stop, threading.Event) else None)
+        typing.set()
+        assert release.wait(timeout=10)
+        if isinstance(stop, threading.Event) and stop.is_set():
+            raise executor_mod.AgyDeliveryStoppedError("stopped before the submit")
+
+    monkeypatch.setattr(executor_mod, "inject_user_message_via_tui", _inject)
+    executor = _executor(tmp_path)
+
+    async def _drive() -> tuple[list[ExecutorEvent], bool]:
+        turn = asyncio.create_task(_run(executor, "long task"))
+        assert await asyncio.to_thread(typing.wait, 10)
+        interrupt = asyncio.create_task(executor.interrupt_session("main"))
+        await poll_until_async(lambda: stops[0] is not None and stops[0].is_set(), timeout_s=5)
+        release.set()
+        return await asyncio.wait_for(turn, timeout=5), await interrupt
+
+    events, stopped = asyncio.run(_drive())
+    assert stopped is True
+    assert cancel_key == []
+    assert agy_status.reads == 0
+    assert len(events) == 1
+    assert isinstance(events[0], TurnCancelled)
+
+
+@pytest.mark.parametrize(
+    ("screens", "pending_timeout_s", "screen_reads_at_press"),
+    [
+        # agy draws the turn's running footer a moment after the submit.
+        ([False, False, True], 10.0, 3),
+        # agy never shows the turn running, so the stop ends the wait at its bound.
+        ([False], 0.0, 0),
+    ],
+    ids=["turn-appears", "bound-reached"],
+)
+def test_interrupt_waits_for_agy_to_show_the_turn_before_pressing(
+    tmp_path: Path,
+    injected: dict[str, object],
+    agy_status: _AgyStatusScript,
+    monkeypatch: pytest.MonkeyPatch,
+    screens: list[bool | None],
+    pending_timeout_s: float,
+    screen_reads_at_press: int,
+) -> None:
+    """
+    A stop that lands before agy shows the submitted turn presses once agy shows it.
+
+    Pressed into an idle agy that is about to start the message, the key would do nothing.
+    """
+    _seed_state(tmp_path)
+    agy_status.entries = [_summary("IDLE")]
+    agy_status.screens = screens
+    pressed_at: list[int] = []
+
+    def _interrupt(_bridge_dir: Path) -> bool | None:
+        pressed_at.append(agy_status.screen_reads)
+        return True
+
+    monkeypatch.setattr(executor_mod, "interrupt_turn_via_tui", _interrupt)
+    monkeypatch.setattr(executor_mod, "_STOP_PENDING_POLL_S", 0.0)
+    monkeypatch.setattr(executor_mod, "_STOP_PENDING_TIMEOUT_S", pending_timeout_s)
+    executor = _executor(tmp_path)
+
+    async def _drive() -> tuple[list[ExecutorEvent], bool]:
+        turn = asyncio.create_task(_run(executor, "long task"))
+        await poll_until_async(lambda: agy_status.reads >= 1 or turn.done(), timeout_s=10)
+        stopped = await executor.interrupt_session("main")
+        return await asyncio.wait_for(turn, timeout=5), stopped
+
+    events, stopped = asyncio.run(_drive())
+    assert stopped is True
+    assert pressed_at == [screen_reads_at_press]
+    assert isinstance(events[0], TurnCancelled)
 
 
 def test_interrupt_reaches_a_later_turn_after_an_earlier_one_ends(

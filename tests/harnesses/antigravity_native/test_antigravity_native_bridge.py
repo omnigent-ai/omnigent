@@ -2085,6 +2085,66 @@ def test_inject_user_message_via_tui_redelivers_while_account_verifying(
     assert pastes["n"] == 2, "expected the rejected turn to be re-delivered once"
 
 
+@pytest.mark.parametrize(
+    ("stop_at", "pastes_before_stop"),
+    [("before-paste", 0), ("after-paste", 1), ("after-rejected-submit", 1)],
+)
+def test_inject_user_message_via_tui_stops_before_submitting_a_stopped_turn(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    _fast_tmux_timeouts: None,
+    stop_at: str,
+    pastes_before_stop: int,
+) -> None:
+    """
+    A turn stopped during delivery is never submitted to agy, or re-delivered.
+
+    After a paste the draft stays in agy's input box; no key is typed to clear it. A
+    stop after a submit key reached agy says agy may hold the message.
+    """
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path("/tmp/ex/tmux.sock"), tmux_target="main")
+    content = "do the thing"
+    tui = {"pane": "> \n? for shortcuts"}
+    stop = threading.Event()
+    typed: list[list[str]] = []
+    if stop_at == "before-paste":
+        stop.set()
+
+    def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        """agy answers the first submit with its account-verification notice."""
+        del kwargs
+        if "has-session" in cmd:
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        if "capture-pane" in cmd:
+            return SimpleNamespace(returncode=0, stdout=tui["pane"], stderr="")
+        typed.append(cmd)
+        if "paste-buffer" in cmd:
+            tui["pane"] = f"> {content}\n? for shortcuts"
+            if stop_at == "after-paste":
+                stop.set()
+        if cmd[-1] == "Enter":
+            tui["pane"] = _VERIFYING_PANE
+            if stop_at == "after-rejected-submit":
+                stop.set()
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("subprocess.run", _fake_run)
+    stopped = (
+        _mod.AgyDeliveryStoppedAfterSubmitError
+        if stop_at == "after-rejected-submit"
+        else _mod.AgyDeliveryStoppedError
+    )
+    with pytest.raises(stopped):
+        inject_user_message_via_tui(bridge_dir, content=content, timeout_s=0.5, stop=stop)
+
+    assert sum("paste-buffer" in cmd for cmd in typed) == pastes_before_stop
+    submits = [cmd for cmd in typed if cmd[-1] in ("Enter", _mod._AGY_STEER_KEY)]
+    assert len(submits) == (1 if stop_at == "after-rejected-submit" else 0)
+    if stop_at == "before-paste":
+        assert typed == []
+
+
 def test_inject_user_message_via_tui_raises_when_account_verification_never_clears(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -4479,8 +4539,16 @@ _AGY_ESCAPE = ["tmux", "-S", _AGY_SOCKET, "send-keys", "-t", "main", "Escape"]
         (_AGY_RUNNING_PANE, {}, False, [_AGY_ESCAPE]),
         (_AGY_TOOL_APPROVAL_PANE, {}, False, []),
         (f"{_AGY_TOOL_APPROVAL_PANE}esc to cancel", {}, False, []),
+        (f"{'─' * 60}\n{_AGY_TOOL_APPROVAL_PANE}{'─' * 60}\nesc to cancel", {}, False, []),
     ],
-    ids=["running-stops", "idle", "running-ignores-key", "approval-menu", "approval-over-footer"],
+    ids=[
+        "running-stops",
+        "idle",
+        "running-ignores-key",
+        "approval-menu",
+        "approval-over-footer",
+        "boxed-approval-over-footer",
+    ],
 )
 def test_interrupt_turn_via_tui_presses_cancel_only_into_a_running_turn(
     tmp_path: Path,

@@ -335,6 +335,9 @@ def native_cancel_capability(wrapper_label: str | None) -> str:
 # hanging; a confirmed completion that lands later still corrects the record.
 _NATIVE_INTERRUPT_CANCEL_GRACE_S = 20.0
 _CODEX_INTERRUPT_TIMEOUT_S = 5.0
+# How long agy has to stop after the runner's own cancel key, once the in-process cancel ran;
+# the whole interrupt must answer within the server's 5s forward.
+_ANTIGRAVITY_CONFIRM_STOP_TIMEOUT_S = 1.0
 _CODEX_INTERRUPT_CLOSE_TIMEOUT_S = 1.0
 
 
@@ -888,6 +891,24 @@ class NativeInterruptRunner:
         self._defer_parent_wake_after_native_interrupt(conv_id)
         return Response(status_code=204)
 
+    async def confirm_native_stop(self, harness_name: str | None, conv_id: str) -> Response | None:
+        """
+        Check the native agent once the in-process cancel ended an interrupted turn.
+
+        The harness's own stop can fail while the runner still cancels its turn, which
+        would leave the agent running under a turn shown as stopped.
+
+        :param harness_name: The session's harness, e.g. ``"antigravity-native"``.
+        :param conv_id: Session whose turn was interrupted.
+        :returns: A 503 when the agent still runs the turn, else ``None``.
+        """
+        agent = native_coding_agent_for_harness(harness_name)
+        if agent is None or agent.key != "antigravity":
+            return None
+        return await self._antigravity_stop(
+            conv_id, verify_timeout_s=_ANTIGRAVITY_CONFIRM_STOP_TIMEOUT_S
+        )
+
     async def _antigravity_interrupt(self, conv_id: str) -> Response | None:
         """
         Stop a turn typed straight into agy's terminal, then hand off to the caller.
@@ -903,6 +924,21 @@ class NativeInterruptRunner:
         """
         if self._has_live_turn is not None and self._has_live_turn(conv_id):
             return None
+        return await self._antigravity_stop(conv_id)
+
+    async def _antigravity_stop(
+        self, conv_id: str, *, verify_timeout_s: float | None = None
+    ) -> Response | None:
+        """
+        Press agy's cancel key into its running turn, in this session's own bridge.
+
+        :param conv_id: Session whose agy turn to stop.
+        :param verify_timeout_s: How long agy has to show its idle footer after the
+            key, or ``None`` for the bridge's default.
+        :returns: ``None`` once agy shows no running turn, while an in-process turn
+            runs, or when this session's agy is not attached; a 503 when agy's turn
+            did not stop or its terminal could not be read.
+        """
         from omnigent.harnesses.antigravity_native.bridge import (
             ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY,
             bridge_dir_for_bridge_id,
@@ -920,8 +956,12 @@ class NativeInterruptRunner:
         if state is None or state.session_id != conv_id:
             # A bridge another session owns (or none yet) is not this session's to type into.
             return None
+        if self._has_live_turn is not None and self._has_live_turn(conv_id):
+            # A message arrived during the lookups; its harness owns typing into agy now.
+            return None
+        verify = {} if verify_timeout_s is None else {"timeout_s": verify_timeout_s}
         try:
-            stopped = await asyncio.to_thread(interrupt_turn_via_tui, bridge_dir)
+            stopped = await asyncio.to_thread(interrupt_turn_via_tui, bridge_dir, **verify)
         except RuntimeError as exc:
             # The server drops a failed interrupt's body, so this log is its only record.
             self._logger.warning(
