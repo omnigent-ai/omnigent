@@ -2745,6 +2745,12 @@ def create_spaces_router(
                         # A replacement subscribe arrived during the reconciliation: its
                         # snapshot supersedes this one.
                         break
+                    if name not in answer:
+                        # The collection could not be re-read within the snapshot's bounds. A
+                        # partial snapshot without it would leave its watches as they are, so
+                        # the socket reconnects: the full snapshot then names the collection as
+                        # failed, and the client re-reads it itself.
+                        raise _Close(CLOSE_MOVED)
                     await reauthorize()
                     # The cursor retreats to the reconciliation's own frontier, so changes
                     # that committed while the shared re-read ran are still delivered.

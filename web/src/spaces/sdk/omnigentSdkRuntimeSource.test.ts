@@ -972,49 +972,53 @@ describe("omnigent SDK runtime", () => {
       expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(readsBefore);
     });
 
-    it("re-reads only the watch whose snapshot differs, and keeps showing its records while it waits", async () => {
+    it("re-reads only the watches a snapshot shows out of date, a partial one only those it names", async () => {
       await pushEvent({ event: "space.push", live: true });
       const cardsSeen: OmnigentWatchSnapshot[] = [];
+      const notesSeen: OmnigentWatchSnapshot[] = [];
       client.data.collection("cards").watch((snapshot) => cardsSeen.push(snapshot));
-      client.data.collection("notes").watch(() => undefined);
+      client.data.collection("notes").watch((snapshot) => notesSeen.push(snapshot));
       answerEveryList([{ id: "a", value: {}, version: "1" }]);
       await vi.advanceTimersByTimeAsync(0);
-      const cardsReads = listsOf("cards").length;
-      const notesReads = listsOf("notes").length;
+      const versions = (seen: OmnigentWatchSnapshot[]) => seen.at(-1)?.items.map((item) => item.version);
+      const answerReadOf = async (collection: string, version: string) => {
+        const request = listsOf(collection).at(-1);
+        if (!request) throw new Error(`no ${collection} list request`);
+        answeredLists.add(request.id);
+        respond(hostPort, {
+          id: request.id,
+          ok: true,
+          result: { items: [{ id: "a", value: {}, version }], nextCursor: null },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+      };
+      const notesReads = () => listsOf("notes").length;
+      const notesBefore = notesReads();
 
-      await snapshotOf({
-        cards: [{ id: "a", version: "2" }],
-        notes: [{ id: "a", version: "1" }],
-      });
+      // A full snapshot: cards differs and is read again, keeping its records meanwhile; notes
+      // matches and is left alone.
+      await snapshotOf({ cards: [{ id: "a", version: "2" }], notes: [{ id: "a", version: "1" }] });
+      expect(versions(cardsSeen)).toEqual(["1"]);
+      await answerReadOf("cards", "2");
+      expect(versions(cardsSeen)).toEqual(["2"]);
+      expect(notesReads()).toBe(notesBefore);
 
-      expect(listsOf("cards")).toHaveLength(cardsReads + 1);
-      expect(listsOf("notes")).toHaveLength(notesReads);
-      expect(cardsSeen.at(-1)?.items.map((item) => item.version)).toEqual(["1"]);
-    });
-
-    it("re-reads only the collections a partial snapshot names, and every watch on a full one", async () => {
-      await pushEvent({ event: "space.push", live: true });
-      client.data.collection("cards").watch(() => undefined);
-      client.data.collection("notes").watch(() => undefined);
-      answerEveryList([{ id: "a", value: {}, version: "1" }]);
-      await vi.advanceTimersByTimeAsync(0);
-      const cardsReads = listsOf("cards").length;
-      const notesReads = listsOf("notes").length;
-
-      // The server reconciles only cards, which overflowed: notes is unchanged by this frame.
+      // A partial snapshot reconciles only cards, which overflowed: notes is unchanged by it.
       await pushEvent({
         event: "space.snapshot",
-        collections: { cards: [{ id: "a", version: "2" }] },
+        collections: { cards: [{ id: "a", version: "3" }] },
         partial: true,
       });
-      expect(listsOf("cards")).toHaveLength(cardsReads + 1);
-      expect(listsOf("notes")).toHaveLength(notesReads);
+      await answerReadOf("cards", "3");
+      expect(versions(cardsSeen)).toEqual(["3"]);
+      expect(notesReads()).toBe(notesBefore);
+      expect(versions(notesSeen)).toEqual(["1"]);
 
       // A full snapshot that leaves notes out still marks its watch out of date.
-      answerEveryList([{ id: "a", value: {}, version: "2" }]);
-      await vi.advanceTimersByTimeAsync(0);
-      await snapshotOf({ cards: [{ id: "a", version: "2" }] });
-      expect(listsOf("notes")).toHaveLength(notesReads + 1);
+      await snapshotOf({ cards: [{ id: "a", version: "3" }] });
+      expect(notesReads()).toBe(notesBefore + 1);
+      await answerReadOf("notes", "2");
+      expect(versions(notesSeen)).toEqual(["2"]);
     });
 
     it("recovers a change whose notice was lost during a disconnect through the reconnect snapshot", async () => {

@@ -2857,10 +2857,16 @@ def test_losing_the_space_closes_its_socket_and_refuses_the_next_with_the_routin
         assert _ROUTING_KEY.fullmatch(closed.value.reason or "")
 
 
+@pytest.mark.parametrize("reconciliation", ["within-its-page-bound", "past-its-page-bound"])
 def test_an_overflowing_collection_is_reconciled_with_a_snapshot(
-    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reconciliation: str
 ) -> None:
+    # Past its page bound, the collection's re-read fails: rather than a partial snapshot that
+    # leaves its watches as they are, the socket reconnects, and the full snapshot it then gets
+    # carries the collection's current records.
     from starlette.websockets import WebSocket
+
+    from omnigent.server import spaces as spaces_routes
 
     released = threading.Event()
     original_send = WebSocket.send
@@ -2888,6 +2894,28 @@ def test_an_overflowing_collection_is_reconciled_with_a_snapshot(
                 # More changes than one frame may carry, all below the ring's capacity.
                 for number in range(8, 8 + SPACE_UPDATES_MAX_IDS_PER_COLLECTION + 60):
                     records.append(_create(client, space, f"Card {number}", f"c{number}"))
+                if reconciliation == "past-its-page-bound":
+                    # The collection's re-read now takes more pages than a snapshot may read.
+                    monkeypatch.setattr(spaces_routes, "SPACE_UPDATES_MAX_SNAPSHOT_LIST_PAGES", 0)
+                    released.set()
+                    for socket in (narrow, wide):
+                        with pytest.raises(WebSocketDisconnect) as closed:
+                            while True:
+                                frame = socket.receive_json()
+                                assert frame["type"] != "snapshot", frame  # no partial one
+                        assert closed.value.code == 4409
+                    monkeypatch.setattr(spaces_routes, "SPACE_UPDATES_MAX_SNAPSHOT_LIST_PAGES", 8)
+                    with client.websocket_connect(
+                        _socket_path(space), headers=_as(ALICE)
+                    ) as again:
+                        again.send_json(_subscribe(space, limit=3))
+                        fresh = again.receive_json()
+                    assert fresh["type"] == "snapshot"
+                    assert fresh["collections"]["cards"] == [
+                        {"id": record["id"], "version": record["version"]}
+                        for record in records[:3]
+                    ]
+                    return
                 released.set()
 
                 def reconcile(socket: Any) -> dict:
