@@ -739,12 +739,13 @@ def test_a_union_past_one_sockets_cap_is_read_in_chunks(app: FastAPI, stores, mo
             _watch(b, ids[cap:])
             one_tick()
             past = one_tick()
-            # Past it, the same read once per chunk and nothing else.
+            # Past it, the same read once per chunk; the user's admin row is read
+            # once for the whole tick, not once per chunk.
             assert {ids_bound for ids_bound in past if ids_bound} == {
                 frozenset(ids[:cap]),
                 frozenset(ids[cap:]),
             }
-            assert len(past) == 2 * len(within)
+            assert len(past) == 2 * (len(within) - 1) + 1
             stores[0].update_conversation(ids[0], title="first renamed")
             stores[0].update_conversation(ids[-1], title="last renamed")
             ticks["n"] += 1
@@ -892,27 +893,30 @@ async def test_hub_registry_is_bounded_and_workspace_scoped() -> None:
     assert isinstance(backing, cachetools.LRUCache)
     assert backing.maxsize == session_updates_hub._MAX_HUBS
     with workspace_scope(1):
-        first, leave_first = session_updates_hub.join_hub(("u", True), list)
+        first, member_first = session_updates_hub.join_hub(("u", True))
     with workspace_scope(2):
-        second, leave_second = session_updates_hub.join_hub(("u", True), list)
+        second, member_second = session_updates_hub.join_hub(("u", True))
     assert first is not second
     with workspace_scope(1):
-        leave_first()
+        member_first.leave()
         assert _hubs_for("u") == []
     with workspace_scope(2):
         assert _hubs_for("u") == [second]
-        leave_second()
+        member_second.leave()
         assert _hubs_for("u") == []
 
 
 async def test_hub_leaves_the_registry_with_its_last_member() -> None:
-    hub, leave_a = session_updates_hub.join_hub(("solo", True), lambda: ["a"])
-    same, leave_b = session_updates_hub.join_hub(("solo", True), lambda: ["b", "a"])
+    hub, member_a = session_updates_hub.join_hub(("solo", True))
+    member_a.set_watch(["a"])
+    same, member_b = session_updates_hub.join_hub(("solo", True))
+    member_b.set_watch(["b", "a"])
     assert same is hub
     assert hub.watched() == ["a", "b"]
-    leave_a()
+    member_a.leave()
     assert _hubs_for("solo") == [hub]
-    leave_b()
+    assert hub.watched() == ["a", "b"]
+    member_b.leave()
     assert _hubs_for("solo") == []
 
 

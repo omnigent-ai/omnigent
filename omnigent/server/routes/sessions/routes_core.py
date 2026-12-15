@@ -330,7 +330,7 @@ from omnigent.server.session_orchestration import (
 )
 from omnigent.server.session_provenance import with_execution_source
 from omnigent.server.session_sharing import drop_disallowed_continuation_grants
-from omnigent.server.session_updates_hub import SessionUpdatesHub, TickDumps, join_hub
+from omnigent.server.session_updates_hub import HubMember, SessionUpdatesHub, TickDumps, join_hub
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.comment_store import CommentStore
@@ -4032,6 +4032,7 @@ def register_core_routes(
         connection: HTTPConnection | None = None,
         *,
         list_read: bool = False,
+        read_is_admin: Callable[[], bool] | None = None,
     ) -> _WatchedRows | None:
         """
         Read everything the watched sessions' list items are built from.
@@ -4044,6 +4045,8 @@ def register_core_routes(
             sessions the same way as its session list.
         :param list_read: Read the rows :func:`_list_read_ids` picks with
             ``get_conversations_for_list``, without their per-session blobs.
+        :param read_is_admin: Returns the user's admin flag. A tick passes a
+            memoized one, so chunks of one tick read the same row once.
         :returns: The reads, or ``None`` when no watched id is a session the
             user can read.
         """
@@ -4060,9 +4063,12 @@ def register_core_routes(
             with shared_read_scope():
                 if permission_store is not None:
                     perms_by_conv = permission_store.list_for_sessions(watched)
-                    user_is_admin = (
-                        permission_store.is_admin(user_id) if user_id is not None else False
-                    )
+                    if read_is_admin is not None:
+                        user_is_admin = read_is_admin()
+                    else:
+                        user_is_admin = (
+                            permission_store.is_admin(user_id) if user_id is not None else False
+                        )
                 else:
                     perms_by_conv = {}
                     user_is_admin = False
@@ -4288,12 +4294,20 @@ def register_core_routes(
         from omnigent.server.routes import sessions as _sf
 
         dumps: TickDumps = dict.fromkeys(watched)
+        # The user's admin flag is one row, the same for every chunk: read it once per tick.
+        read_is_admin = functools.cache(
+            lambda: permission_store.is_admin(user_id) if user_id is not None else False
+        )
         # At most one socket's worth of ids per read, so no statement binds more
         # ids than a socket's own read does.
         size = _sf._SESSION_UPDATES_MAX_WATCHED
         for start in range(0, len(watched), size):
             rows = await _read_watched_rows(
-                watched[start : start + size], user_id, connection, list_read=True
+                watched[start : start + size],
+                user_id,
+                connection,
+                list_read=True,
+                read_is_admin=read_is_admin,
             )
             if rows is None:
                 continue
@@ -4573,6 +4587,8 @@ def register_core_routes(
                 with telemetry.consume_frame_span("session_updates.watch", msg):
                     async with emit_lock:
                         watched = deduped
+                        if hub_member is not None:
+                            hub_member.set_watch(watched)
                         # Drop baselines for ids no longer watched so they
                         # can't surface as spurious "removed" later.
                         for stale in [cid for cid in last_sent if cid not in watched_set]:
@@ -4694,13 +4710,11 @@ def register_core_routes(
                                 exc_info=True,
                             )
 
-        leave_hub: Callable[[], None] | None = None
+        hub_member: HubMember | None = None
         # An agent's connection is scoped to its own sessions whenever that scope
         # is on, which can change while it's open, so it never shares reads.
         if not is_agent_connection(websocket):
-            hub, leave_hub = join_hub(
-                (_discovery_key(user_id), effective_admin(True)), lambda: watched
-            )
+            hub, hub_member = join_hub((_discovery_key(user_id), effective_admin(True)))
         reader_task = asyncio.create_task(_reader(), name="session-updates-reader")
         ticker_task = asyncio.create_task(_ticker(), name="session-updates-ticker")
         discovery_task = asyncio.create_task(_discovery(), name="session-updates-discovery")
@@ -4729,8 +4743,8 @@ def register_core_routes(
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
-            if leave_hub is not None:
-                leave_hub()
+            if hub_member is not None:
+                hub_member.leave()
             if extension is not None:
                 extension.close()
             _logger.info(

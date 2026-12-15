@@ -48,7 +48,11 @@ class SessionUpdatesHub:
     """
 
     def __init__(self) -> None:
-        self._members: dict[object, Callable[[], list[str]]] = {}
+        # Each member's watch-set as it was last set, keyed by the member's token.
+        self._watch: dict[object, tuple[str, ...]] = {}
+        # The union of the members' watch-sets, with a count per id. Kept up to
+        # date as each watch-set is set, so a tick never walks every member's ids.
+        self._counts: dict[str, int] = {}
         self._tick: float | None = None
         self._result: asyncio.Future[tuple[float, TickDumps]] | None = None
         self._interval = 0.0
@@ -57,7 +61,24 @@ class SessionUpdatesHub:
 
     def watched(self) -> list[str]:
         """The union of the members' watch-sets, in first-watched order."""
-        return list(dict.fromkeys(cid for watched in self._members.values() for cid in watched()))
+        return list(self._counts)
+
+    def _set_watch(self, token: object, ids: list[str]) -> None:
+        """Replace one member's watch-set, touching only its old and new ids."""
+        for cid in self._watch.get(token, ()):
+            count = self._counts[cid] - 1
+            if count:
+                self._counts[cid] = count
+            else:
+                del self._counts[cid]
+        new = tuple(dict.fromkeys(ids))
+        for cid in new:
+            self._counts[cid] = self._counts.get(cid, 0) + 1
+        self._watch[token] = new
+
+    def _drop_member(self, token: object) -> None:
+        self._set_watch(token, [])
+        self._watch.pop(token, None)
 
     async def wait_for_tick(self, interval: float, last: float | None) -> float:
         """
@@ -147,29 +168,38 @@ _hubs: WorkspaceScopedCache[tuple[str, bool, asyncio.AbstractEventLoop], Session
 )
 
 
-def join_hub(
-    key: tuple[str, bool], watched: Callable[[], list[str]]
-) -> tuple[SessionUpdatesHub, Callable[[], None]]:
+class HubMember:
+    """One socket's seat in its user's hub; the hub's union follows its watch-set."""
+
+    def __init__(self, hub: SessionUpdatesHub, scoped: tuple[Any, ...]) -> None:
+        self._hub = hub
+        self._scoped = scoped
+        self._token = object()
+        hub._watch[self._token] = ()
+
+    def set_watch(self, ids: list[str]) -> None:
+        """Replace this socket's watch-set; call it whenever the socket's set changes."""
+        self._hub._set_watch(self._token, ids)
+
+    def leave(self) -> None:
+        """Leave the hub when the socket closes; its last member also leaves the registry."""
+        self._hub._drop_member(self._token)
+        if not self._hub._watch and _hubs.get(self._scoped) is self._hub:
+            _hubs.pop(self._scoped, None)
+
+
+def join_hub(key: tuple[str, bool]) -> tuple[SessionUpdatesHub, HubMember]:
     """
     Join the hub for *key* on the running loop for the duration of one socket.
 
     :param key: Who may share a tick: the user's discovery key and whether the
         socket sees the admin view, e.g. ``("alice@example.com", True)``.
-    :param watched: Returns the socket's current watch-set.
-    :returns: The shared hub, and the call that leaves it when the socket
-        closes. The hub leaves the registry with its last member.
+    :returns: The shared hub, and the member the socket reports its watch-set
+        to. The member's ``leave()`` runs when the socket closes.
     """
     scoped = (*key, asyncio.get_running_loop())
-    member = object()
     hub = _hubs.get(scoped)
     if hub is None:
         hub = SessionUpdatesHub()
         _hubs[scoped] = hub
-    hub._members[member] = watched
-
-    def leave() -> None:
-        hub._members.pop(member, None)
-        if not hub._members and _hubs.get(scoped) is hub:
-            _hubs.pop(scoped, None)
-
-    return hub, leave
+    return hub, HubMember(hub, scoped)
