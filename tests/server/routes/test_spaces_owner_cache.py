@@ -2522,6 +2522,13 @@ def _create(
     return response.json()["result"]
 
 
+def _statement_values(parameters: Any) -> list[str]:
+    """A statement's bound parameter values as text, however the driver passes them."""
+    if isinstance(parameters, dict):
+        return [str(value) for value in parameters.values()]
+    return [str(value) for value in parameters or ()]
+
+
 def _failing_lookups(listen: Callable[[Any], None], user: str) -> dict[str, str | None]:
     """Arm a database failure for *user*'s account lookup, at the statement boundary; the
     returned control disarms it. The failing statement is the one that probes that user's
@@ -2531,12 +2538,7 @@ def _failing_lookups(listen: Callable[[Any], None], user: str) -> dict[str, str 
     def fail_that_users_row(conn, cursor, statement, parameters, context, executemany):
         if broken["user"] is None or not statement.lstrip().upper().startswith("SELECT"):
             return
-        values: list[str] = []
-        if isinstance(parameters, dict):
-            values = [str(value) for value in parameters.values()]
-        elif parameters:
-            values = [str(value) for value in parameters]
-        if broken["user"] in values:
+        if broken["user"] in _statement_values(parameters):
             raise OSError("account lookup unavailable")
 
     listen(fail_that_users_row)
@@ -2620,8 +2622,8 @@ def test_the_socket_is_closed_with_4404_while_the_feature_is_off(
     stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Off at the handshake, the socket is closed before any frame. Once on, a malformed
-    # subscribe is closed with 1008, and a live socket is closed with 4404 at its next
-    # heartbeat after the feature turns off again.
+    # subscribe is closed with 1008, a binary frame with 1003, and a live socket is closed with
+    # 4404 at its next heartbeat after the feature turns off again.
     from omnigent.server import spaces as spaces_routes
 
     monkeypatch.setattr(spaces_routes, "SPACE_UPDATES_HEARTBEAT_SECONDS", 0.05)
@@ -2637,6 +2639,10 @@ def test_the_socket_is_closed_with_4404_while_the_feature_is_off(
             with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
                 socket.send_json({**_subscribe(space), "revision_id": "not a revision"})
                 socket.receive_json()
+        with pytest.raises(WebSocketDisconnect) as binary:
+            with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
+                socket.send_bytes(b"\x00subscribe")
+                socket.receive_json()
         with pytest.raises(WebSocketDisconnect) as closed_once_off:
             with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
                 socket.send_json(_subscribe(space))
@@ -2647,6 +2653,7 @@ def test_the_socket_is_closed_with_4404_while_the_feature_is_off(
 
     assert closed_at_the_handshake.value.code == 4404
     assert malformed.value.code == 1008
+    assert binary.value.code == 1003
     assert closed_once_off.value.code == 4404
 
 
@@ -2784,6 +2791,26 @@ def test_a_subscribe_frame_is_refused_past_its_bounds(raw: str, refused_with: in
     with pytest.raises(_Close) as closed:
         _parse_subscribe(_client_message(raw))
     assert closed.value.code == refused_with
+
+
+def test_a_deeply_nested_frame_is_ignored_or_refused_never_raised(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A frame nested as deep as the byte bound allows parses to no object, so it is ignored. A
+    # parser that gives up on a frame's depth is refused with 1008, not left to escape.
+    from omnigent.server import spaces as spaces_routes
+
+    assert _client_message("[" * 2000 + "]" * 2000) is None
+
+    def too_deep(raw: str) -> Any:
+        raise RecursionError("maximum recursion depth exceeded while decoding a JSON array")
+
+    monkeypatch.setattr(
+        spaces_routes, "json", SimpleNamespace(loads=too_deep, JSONEncoder=json.JSONEncoder)
+    )
+    with pytest.raises(_Close) as closed:
+        _client_message('{"type": "subscribe"}')
+    assert closed.value.code == 1008
 
 
 def test_losing_the_space_closes_its_socket_and_refuses_the_next_with_the_routing_key(
@@ -3660,14 +3687,16 @@ def test_a_direct_revoke_reaches_only_the_affected_principal(
                 _create(client, space, "After the grant", "c-granted")
                 assert bob.receive_json()["type"] == "changed"
                 assert owner.receive_json()["type"] == "changed"
-                lookups: list[list[str]] = []
-                original_lookups = grants.account_registrations
+                registration_reads: list[list[str]] = []
+                recording = {"on": True}
 
-                def recorded_lookups(user_ids: list[str]) -> dict:
-                    lookups.append(list(user_ids))
-                    return original_lookups(user_ids)
+                def record_registration_reads(
+                    conn, cursor, statement, parameters, context, executemany
+                ):  # type: ignore[no-untyped-def]
+                    if recording["on"] and "users.created_at" in statement:
+                        registration_reads.append(_statement_values(parameters))
 
-                grants.account_registrations = recorded_lookups  # type: ignore[method-assign]
+                before_each_statement(record_registration_reads)
                 removed = client.delete(
                     f"/v1/spaces/{space['id']}/permissions/{BOB}", headers=_as(ALICE)
                 )
@@ -3676,14 +3705,13 @@ def test_a_direct_revoke_reaches_only_the_affected_principal(
                 with pytest.raises(WebSocketDisconnect) as closed:
                     bob.receive_json()
                 assert closed.value.code == 4403
-                grants.account_registrations = original_lookups  # type: ignore[method-assign]
+                recording["on"] = False
                 _create(client, space, "After the revoke", "c10")
                 assert owner.receive_json()["type"] == "changed"
 
     # The pass read both watchers' registrations, the owner's among them, in one statement.
-    assert [sorted(set(user_ids)) for user_ids in lookups if BOB in user_ids] == [
-        sorted({ALICE, BOB})
-    ]
+    about_bob = [values for values in registration_reads if BOB in values]
+    assert len(about_bob) == 1 and ALICE in about_bob[0], registration_reads
 
 
 def test_a_revoke_with_the_feature_off_schedules_no_recheck(
@@ -3732,7 +3760,7 @@ def test_a_revoke_with_the_feature_off_schedules_no_recheck(
 
 
 def test_revokes_that_arrive_while_a_pass_runs_reach_every_revoked_viewer(
-    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    stores: SimpleNamespace, tmp_path: Path, before_each_statement: Callable[[Any], None]
 ) -> None:
     # The first revoke's pass checks bob (who still reads), then is held as it checks carol.
     # Bob's and carol's grants are revoked meanwhile: the running pass has already passed bob,
@@ -3741,16 +3769,17 @@ def test_revokes_that_arrive_while_a_pass_runs_reach_every_revoked_viewer(
     grouped = SimpleNamespace(**{**vars(stores), "permissions": grants})
     carol, dave = "carol@example.com", "dave@example.com"
     armed, held, release = threading.Event(), threading.Event(), threading.Event()
-    original_principals = grants.caller_principals
-
-    def held_principals(user_id: str) -> Any:
-        if armed.is_set() and user_id == carol and not held.is_set():
-            held.set()  # the pass is at carol, with bob already checked
-            release.wait(10)
-        return original_principals(user_id)
-
-    monkeypatch.setattr(grants, "caller_principals", held_principals)
     viewers = (BOB, carol, dave)
+
+    def held_at_carol(conn, cursor, statement, parameters, context, executemany):  # type: ignore[no-untyped-def]
+        # The pass's first statement about carol alone (the batch of registrations names every
+        # watcher): it is held at the database, with bob already checked.
+        named = [user for user in viewers if user in _statement_values(parameters)]
+        if armed.is_set() and named == [carol] and not held.is_set():
+            held.set()
+            release.wait(10)
+
+    before_each_statement(held_at_carol)
     with _one_loop_client(grouped, tmp_path, features="spaces,space_owner_cache") as client:
         space = _published_sync(client)
         for user in viewers:
@@ -4384,27 +4413,27 @@ def test_a_socket_being_denied_pins_no_stream_capacity(
     stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # A socket that cannot read the space is refused before it is registered: while its
-    # authorization is still running it holds no watcher slot, so with the space's socket cap
-    # at one the owner's subscription still gets through. An account with no access to any
-    # real space cannot exhaust the process-wide tables with arbitrary IDs either.
-    from omnigent.spaces.service import SpaceService
-
+    # authorization is still running, held at its read of the space's record, it holds no watcher
+    # slot, so with the space's socket cap at one the owner's subscription still gets through,
+    # and the slot is still free once it is refused. An account with no access to any real space
+    # cannot exhaust the process-wide tables with arbitrary IDs either.
     grants = SpaceGrantStore(stores.db_uri)
     grouped = SimpleNamespace(**{**vars(stores), "permissions": grants})
     unreachable = {"id": "c" * 32, "published_revision": "unused"}
-    authorizing, release = threading.Event(), threading.Event()
-    original_can_read = SpaceService.can_read
+    armed, authorizing, release = threading.Event(), threading.Event(), threading.Event()
+    real_open = io.open
 
-    def held_can_read(self: SpaceService, space_id: str) -> bool:
-        if self.viewer.user_id == BOB:
-            authorizing.set()
+    def held_record_read(file: Any, *args: Any, **keywords: Any) -> Any:
+        if armed.is_set() and os.fspath(file).endswith("/space.json") and not authorizing.is_set():
+            authorizing.set()  # the first record read after arming is BOB's admission check
             release.wait(10)
-        return original_can_read(self, space_id)
+        return real_open(file, *args, **keywords)
 
-    monkeypatch.setattr(SpaceService, "can_read", held_can_read)
+    monkeypatch.setattr(io, "open", held_record_read)
     monkeypatch.setenv("OMNIGENT_SPACES_MAX_SOCKETS_PER_SPACE", "1")
     with _one_loop_client(grouped, tmp_path, features="spaces,space_owner_cache") as client:
         space = _published_sync(client)  # ALICE's private space; BOB holds no grant
+        armed.set()
         with pytest.raises(WebSocketDisconnect) as denied:
             with client.websocket_connect(_socket_path(space), headers=_as(BOB)) as pending:
                 assert authorizing.wait(10)  # BOB's check is under way, not finished
@@ -4418,6 +4447,10 @@ def test_a_socket_being_denied_pins_no_stream_capacity(
                     release.set()
                 pending.receive_json()
         assert denied.value.code == 4404
+        # The refused socket left the one slot free.
+        with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as owner:
+            owner.send_json(_subscribe(space))
+            assert owner.receive_json()["type"] == "snapshot"
 
         # A denied subscribe for a space the account cannot reach is refused the same way.
         with pytest.raises(WebSocketDisconnect) as refused:

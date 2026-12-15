@@ -912,9 +912,10 @@ describe("omnigent SDK runtime", () => {
       requestsWithMethod(hostPort, "data.v1.list").filter(
         (request) => (request.params as { collection: string }).collection === collection,
       );
-    const answerLatestList = (items: unknown[]) => {
-      const request = listsOf("cards").at(-1);
-      if (!request) throw new Error("no list request");
+    const answerLatestList = (items: unknown[], collection = "cards") => {
+      const request = listsOf(collection).at(-1);
+      if (!request) throw new Error(`no ${collection} list request`);
+      answeredLists.add(request.id);
       respond(hostPort, { id: request.id, ok: true, result: { items, nextCursor: null } });
     };
 
@@ -982,17 +983,6 @@ describe("omnigent SDK runtime", () => {
       await vi.advanceTimersByTimeAsync(0);
       const versions = (seen: OmnigentWatchSnapshot[]) =>
         seen.at(-1)?.items.map((item) => item.version);
-      const answerReadOf = async (collection: string, version: string) => {
-        const request = listsOf(collection).at(-1);
-        if (!request) throw new Error(`no ${collection} list request`);
-        answeredLists.add(request.id);
-        respond(hostPort, {
-          id: request.id,
-          ok: true,
-          result: { items: [{ id: "a", value: {}, version }], nextCursor: null },
-        });
-        await vi.advanceTimersByTimeAsync(0);
-      };
       const notesReads = () => listsOf("notes").length;
       const notesBefore = notesReads();
 
@@ -1000,7 +990,8 @@ describe("omnigent SDK runtime", () => {
       // matches and is left alone.
       await snapshotOf({ cards: [{ id: "a", version: "2" }], notes: [{ id: "a", version: "1" }] });
       expect(versions(cardsSeen)).toEqual(["1"]);
-      await answerReadOf("cards", "2");
+      answerLatestList([{ id: "a", value: {}, version: "2" }]);
+      await vi.advanceTimersByTimeAsync(0);
       expect(versions(cardsSeen)).toEqual(["2"]);
       expect(notesReads()).toBe(notesBefore);
 
@@ -1010,7 +1001,8 @@ describe("omnigent SDK runtime", () => {
         collections: { cards: [{ id: "a", version: "3" }] },
         partial: true,
       });
-      await answerReadOf("cards", "3");
+      answerLatestList([{ id: "a", value: {}, version: "3" }]);
+      await vi.advanceTimersByTimeAsync(0);
       expect(versions(cardsSeen)).toEqual(["3"]);
       expect(notesReads()).toBe(notesBefore);
       expect(versions(notesSeen)).toEqual(["1"]);
@@ -1018,7 +1010,8 @@ describe("omnigent SDK runtime", () => {
       // A full snapshot that leaves notes out still marks its watch out of date.
       await snapshotOf({ cards: [{ id: "a", version: "3" }] });
       expect(notesReads()).toBe(notesBefore + 1);
-      await answerReadOf("notes", "2");
+      answerLatestList([{ id: "a", value: {}, version: "2" }], "notes");
+      await vi.advanceTimersByTimeAsync(0);
       expect(versions(notesSeen)).toEqual(["2"]);
     });
 

@@ -336,7 +336,8 @@ class _Close(Exception):
 def _client_message(raw: str) -> dict[str, Any] | None:
     """A client frame as an object, or ``None`` for one that is not (it is ignored).
 
-    :raises _Close: 1009 for a frame over :data:`SPACE_UPDATES_MAX_MESSAGE_BYTES`.
+    :raises _Close: 1009 for a frame over :data:`SPACE_UPDATES_MAX_MESSAGE_BYTES`; 1008 for one
+        nested deeper than the parser goes.
     """
     # Characters bound bytes from below, so the encode runs only on a short message.
     if len(raw) > SPACE_UPDATES_MAX_MESSAGE_BYTES or (
@@ -347,7 +348,20 @@ def _client_message(raw: str) -> dict[str, Any] | None:
         message = json.loads(raw)
     except ValueError:
         return None
+    except RecursionError:
+        raise _Close(1008) from None
     return message if isinstance(message, dict) else None
+
+
+async def _receive_text(websocket: WebSocket) -> str:
+    """The next client frame's text. The protocol has no binary frames: one is closed, 1003."""
+    message = await websocket.receive()
+    if message["type"] == "websocket.disconnect":
+        raise WebSocketDisconnect(message.get("code", 1000), message.get("reason"))
+    text = message.get("text")
+    if text is None:
+        raise _Close(1003)
+    return text
 
 
 def _parse_subscribe(message: dict[str, Any]) -> tuple[str, list[tuple[str, int]]]:
@@ -2656,7 +2670,7 @@ def create_spaces_router(
 
         async def reader() -> None:
             while True:
-                message = _client_message(await websocket.receive_text())
+                message = _client_message(await _receive_text(websocket))
                 if message is None:
                     continue
                 if message.get("type") == "unsubscribe":
