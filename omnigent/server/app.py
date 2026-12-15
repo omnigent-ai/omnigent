@@ -2431,7 +2431,8 @@ def _apply_gil_switch_interval() -> float | None:
             longest,
         )
         return None
-    previous = sys.getswitchinterval()
+    # An interval under a microsecond reads back as 0, which the interpreter refuses.
+    previous = max(sys.getswitchinterval(), 1e-6)
     sys.setswitchinterval(milliseconds / 1000)
     _logger.info(
         "Interpreter switch interval set to %g ms (was %g ms)", milliseconds, previous * 1000
