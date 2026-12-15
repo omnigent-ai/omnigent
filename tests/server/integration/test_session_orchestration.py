@@ -2577,6 +2577,83 @@ async def test_same_host_creation_uses_current_source_and_stays_private(
     )
 
 
+@pytest.mark.parametrize("runner_status", ["alive", "dead"])
+async def test_same_host_first_task_is_refused_unsaved_when_its_runner_never_connects(
+    auth_client, auth_app, db_uri, monkeypatch, runner_status
+):
+    # A starting runner keeps its process; a dead one is relaunched once. Neither saves the task.
+    from omnigent.host.frames import (
+        HostLaunchRunnerFrame,
+        HostRunnerStatusFrame,
+        HostStatFrame,
+        decode_host_frame,
+    )
+    from omnigent.runner.identity import token_bound_runner_id
+    from omnigent.server.routes import sessions as sessions_module
+    from omnigent.server.routes.sessions import routes_events
+    from tests.server.integration.test_sessions_permissions import _register_online_host
+
+    monkeypatch.setattr(sessions_module, "_HOST_BOUND_RUNNER_CONNECT_GRACE_S", 0.05)
+    monkeypatch.setattr(routes_events, "PEER_MESSAGE_RUNNER_WAIT_S", 0.3)
+    monkeypatch.setattr(routes_events, "_HOST_RELAUNCH_RUNNER_CONNECT_TIMEOUT_S", 0.2)
+    monkeypatch.setattr(routes_events, "_await_exit_report", AsyncMock())
+    source = await _create_session_as(auth_client, "", "alice")
+    auth_client.headers.update(
+        {"X-Forwarded-Email": "alice", **_bind_runner(db_uri, source["id"])}
+    )
+    host_id = uuid4().hex
+    _register_online_host(auth_app, host_id, "alice")
+    store = SqlAlchemyConversationStore(db_uri)
+    store.set_host_id(source["id"], host_id, workspace="/work")
+    launches = []
+
+    def answer_host(connection, payload):
+        frame = decode_host_frame(payload)
+        if isinstance(frame, HostStatFrame):
+            connection.pending_stats[frame.request_id].set_result(
+                {"status": "ok", "exists": True, "type": "directory", "canonical_path": frame.path}
+            )
+        elif isinstance(frame, HostLaunchRunnerFrame):
+            launches.append(frame)
+            connection.pending_launches[frame.request_id].set_result({"status": "launched"})
+        elif isinstance(frame, HostRunnerStatusFrame):
+            connection.pending_runner_status[frame.request_id].set_result(
+                {"status": runner_status}
+            )
+        else:
+            pytest.fail(f"Unexpected host frame: {frame}")
+
+    monkeypatch.setattr(auth_app.state.host_registry, "send_text", answer_host)
+    task = "Review the deferred batch and report each finding with its file."
+    result = json.loads(
+        await execute_tool(
+            tool_name="sys_session_create",
+            arguments=json.dumps(
+                {"agent_id": source["agent_id"], "placement": "same_host", "message": task}
+            ),
+            server_client=auth_client,
+            conversation_id=source["id"],
+        )
+    )
+    assert result["status"] == "created_initial_message_failed", result
+    assert result["initial_message"]["delivery"] == "refused", result
+    detail = result["initial_message"]["detail"]
+    worker_id = result["conversation_id"]
+    items = await auth_client.get(f"/v1/sessions/{worker_id}/items")
+    assert items.status_code == 200, items.text
+    assert task not in items.text
+    assert store.list_pending_inputs(worker_id) == []
+    runner_id = store.get_conversation(worker_id).runner_id
+    if runner_status == "alive":
+        assert "still starting" in detail
+        assert len(launches) == 1
+        assert runner_id == token_bound_runner_id(launches[0].binding_token)
+    else:
+        assert "never connected" in detail
+        assert len(launches) == 2
+        assert runner_id == token_bound_runner_id(launches[1].binding_token)
+
+
 async def _upload_native_worker(
     auth_client, sub_agents=None, harness="codex-native", **config
 ) -> str:
