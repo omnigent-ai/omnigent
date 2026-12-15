@@ -326,15 +326,27 @@ def family_pinned_label_key(user_id: str | None) -> str:
 # Smallest and largest auto-compaction token counts a session may carry.
 AUTO_COMPACT_WINDOW_MIN = 1_000
 AUTO_COMPACT_WINDOW_MAX = 1_000_000
+# The terminal-ensure request key that carries the server's resolved window to the runner.
+AUTO_COMPACT_WINDOW_REQUEST_KEY = "auto_compact_window"
 
 
-def auto_compact_window_from_labels(labels: Mapping[str, Any] | None) -> int | None:
-    """The session's auto-compaction token count, or ``None`` when unset or out of range."""
-    raw = labels.get(AUTO_COMPACT_WINDOW_LABEL_KEY) if labels is not None else None
+def auto_compact_window_label_value(raw: object) -> int | None:
+    """*raw* as an auto-compaction token count, or ``None`` when out of range or not a number."""
     if not isinstance(raw, str) or not raw.isdecimal():
         return None
     value = int(raw)
     return value if AUTO_COMPACT_WINDOW_MIN <= value <= AUTO_COMPACT_WINDOW_MAX else None
+
+
+def auto_compact_window_from_labels(labels: Mapping[str, Any] | None) -> int | None:
+    """A role session's auto-compaction token count, or ``None``.
+
+    Only a session carrying the identity binding in the same label map has a window,
+    so a window label copied onto an ordinary session is ignored.
+    """
+    if labels is None or PROJECT_IDENTITY_LABEL_KEY not in labels:
+        return None
+    return auto_compact_window_label_value(labels.get(AUTO_COMPACT_WINDOW_LABEL_KEY))
 
 
 # Labels that must NOT cross into a new session context — deliberately

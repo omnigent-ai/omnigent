@@ -384,3 +384,20 @@ async def test_every_role_launch_posts_the_window_it_resolves_now(
             await send
     [posted] = client.calls
     assert posted["session_init"]["snapshot"]["labels"][AUTO_COMPACT_WINDOW_LABEL_KEY] == "120000"
+
+
+@pytest.mark.asyncio
+async def test_a_terminal_ensure_resolves_the_window_after_an_override_change(
+    runtime_init: None, db_uri: str, tmp_path: Path
+) -> None:
+    """A recreated terminal's window is the role's current override, read by the same provider."""
+    conversation = _reviewer_session(db_uri)
+    SqlAlchemyProjectIdentityStore(db_uri).update_identity(
+        conversation.project_id,
+        conversation.labels[PROJECT_IDENTITY_LABEL_KEY],
+        actor_user_id=None,
+        session_overrides={"auto_compact_window": 120_000},
+    )
+    app = _app(db_uri, tmp_path, "factory")
+    async with app.router.lifespan_context(app):
+        assert await session_instructions.session_init_launch_window(conversation) == 120_000

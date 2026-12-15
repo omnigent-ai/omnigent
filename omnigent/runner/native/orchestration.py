@@ -1583,6 +1583,7 @@ async def _codex_native_launch_config(
     session_id: str,
     server_client: httpx.AsyncClient | None,
     session_init: RunnerSessionInitEnvelope | None = None,
+    auto_compact_window: int | None = None,
 ) -> _CodexNativeLaunchConfig:
     """
     Load and validate persisted Codex launch config for a session.
@@ -1717,7 +1718,10 @@ async def _codex_native_launch_config(
         workspace=_codex_session_workspace(session_workspace),
         policy_server_url=_required_runner_env("RUNNER_SERVER_URL"),
         terminal_launch_args=codex_auto_compact_launch_args(
-            terminal_launch_args, auto_compact_window_from_labels(labels)
+            terminal_launch_args,
+            auto_compact_window
+            if auto_compact_window is not None
+            else auto_compact_window_from_labels(labels),
         ),
         model_override=model_override,
         external_session_id=external_session_id,
@@ -5651,6 +5655,7 @@ async def _auto_create_codex_terminal(
     server_client: httpx.AsyncClient | None = None,
     session_init: RunnerSessionInitEnvelope | None = None,
     ensure_comment_relay: _EnsureCommentRelay | None = None,
+    auto_compact_window: int | None = None,
 ) -> SessionResourceView:
     """
     Auto-create a Codex terminal for a codex-native session.
@@ -5733,6 +5738,7 @@ async def _auto_create_codex_terminal(
         session_id=session_id,
         server_client=server_client,
         session_init=session_init,
+        auto_compact_window=auto_compact_window,
     )
     original_external_session_id = launch_config.external_session_id
     workspace = str(launch_config.workspace)
@@ -9893,6 +9899,7 @@ async def _auto_create_claude_terminal(
     resolve_launch_config: Callable[[], Awaitable[ClaudeNativeUcodeConfig | None]] | None = None,
     record_launch_config: Callable[[str, ClaudeNativeUcodeConfig | None], None] | None = None,
     rebind_bridge: Callable[[str, str], Awaitable[None]] | None = None,
+    auto_compact_window: int | None = None,
 ) -> SessionResourceView:
     """
     Auto-create a Claude Code terminal for a claude-native session.
@@ -10809,8 +10816,12 @@ async def _auto_create_claude_terminal(
             **build_native_claude_terminal_env(
                 claude_config,
                 client_surface=resource_registry.client_surface(session_id),
-                auto_compact_window=auto_compact_window_from_labels(
-                    session_init.snapshot.labels if session_init is not None else None
+                auto_compact_window=(
+                    auto_compact_window
+                    if auto_compact_window is not None
+                    else auto_compact_window_from_labels(
+                        session_init.snapshot.labels if session_init is not None else None
+                    )
                 ),
             ),
             **claude_terminal_relay_env(bridge_dir),
@@ -11541,6 +11552,8 @@ class NativeLaunchContext:
     resolve_launch_config: Callable[[], Awaitable[ClaudeNativeUcodeConfig | None]] | None = None
     record_launch_config: Callable[[str, ClaudeNativeUcodeConfig | None], None] | None = None
     rebind_bridge: Callable[[str, str], Awaitable[None]] | None = None
+    # The window the server resolved for an ensure, when it sent one.
+    auto_compact_window: int | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -11690,6 +11703,7 @@ async def _launch_codex(ctx: NativeLaunchContext) -> SessionResourceView:
             server_client=ctx.server_client,
             session_init=ctx.session_init,
             ensure_comment_relay=ctx.ensure_comment_relay,
+            auto_compact_window=ctx.auto_compact_window,
         )
 
     try:
@@ -11736,6 +11750,7 @@ async def _launch_claude(ctx: NativeLaunchContext) -> SessionResourceView:
         agent_spec=ctx.agent_spec,
         skills_filter=ctx.skills_filter,
         session_init=ctx.session_init,
+        auto_compact_window=ctx.auto_compact_window,
         auth_token_factory=ctx.auth_token_factory,
         resolve_launch_config=ctx.resolve_launch_config,
         record_launch_config=ctx.record_launch_config,

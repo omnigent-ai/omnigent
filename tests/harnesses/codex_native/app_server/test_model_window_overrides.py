@@ -121,3 +121,41 @@ def test_auto_compact_limit_is_added_unless_the_args_set_one(
     args: list[str], window: int | None, expected: list[str]
 ) -> None:
     assert codex_auto_compact_launch_args(args, window) == expected
+
+
+@pytest.mark.asyncio
+async def test_a_legacy_window_label_without_the_identity_binding_sets_no_codex_arg(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A legacy snapshot's copied window never reaches Codex, from a snapshot or a fallback."""
+    from omnigent.runner.native import orchestration
+    from omnigent.stores.conversation_store import (
+        AUTO_COMPACT_WINDOW_LABEL_KEY,
+        auto_compact_window_from_labels,
+    )
+
+    legacy_labels = {AUTO_COMPACT_WINDOW_LABEL_KEY: "120000"}
+    args = ["--model", "gpt-6"]
+    assert (
+        codex_auto_compact_launch_args(args, auto_compact_window_from_labels(legacy_labels))
+        == args
+    )
+
+    async def legacy_snapshot(**_kwargs: object) -> dict[str, object]:
+        return {
+            "workspace": str(tmp_path),
+            "external_session_id": "ext-legacy",
+            "labels": legacy_labels,
+            "terminal_launch_args": args,
+            "model_override": None,
+            "reasoning_effort": None,
+            "harness_override": None,
+            "cost_control_mode_override": None,
+        }
+
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://runner.example")
+    monkeypatch.setattr(orchestration, "_fetch_native_launch_snapshot", legacy_snapshot)
+    config = await orchestration._codex_native_launch_config(
+        session_id="conv_legacy", server_client=None, session_init=None
+    )
+    assert config.terminal_launch_args == args

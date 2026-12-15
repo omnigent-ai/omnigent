@@ -771,7 +771,8 @@ async def test_identity_sessions_launch_at_role_over_project_over_default(
 def test_a_launch_window_label_outside_the_allowed_range_is_ignored(
     raw: str, expected: int | None
 ) -> None:
-    assert auto_compact_window_from_labels({AUTO_COMPACT_WINDOW_LABEL_KEY: raw}) == expected
+    labels = {AUTO_COMPACT_WINDOW_LABEL_KEY: raw, PROJECT_IDENTITY_LABEL_KEY: "role-id"}
+    assert auto_compact_window_from_labels(labels) == expected
 
 
 async def test_a_role_launch_label_update_keeps_only_the_window_label() -> None:

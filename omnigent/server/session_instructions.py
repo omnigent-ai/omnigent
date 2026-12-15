@@ -310,6 +310,19 @@ async def session_init_payload_with_window(
     return with_launch_window(body, launch.auto_compact_window)
 
 
+async def session_init_launch_window(
+    conversation: Conversation,
+    *,
+    store_slots: asyncio.Semaphore | None = None,
+) -> int | None:
+    """The window a launch of *conversation* uses now, read by the providers as its init is."""
+    launch = SessionInitLaunch()
+    await with_session_instructions(
+        {SESSION_INIT_PAYLOAD_KEY: {}}, conversation, store_slots=store_slots, launch=launch
+    )
+    return launch.auto_compact_window
+
+
 async def with_session_instructions(
     payload: dict[str, object],
     conversation: Conversation,

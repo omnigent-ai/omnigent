@@ -20,7 +20,7 @@ from omnigent.stores.conversation_store import (
     AUTO_COMPACT_WINDOW_MAX,
     AUTO_COMPACT_WINDOW_MIN,
     PROJECT_IDENTITY_LABEL_KEY,
-    auto_compact_window_from_labels,
+    auto_compact_window_label_value,
 )
 
 # Token count a role session auto-compacts at unless its identity or project sets one.
@@ -156,12 +156,18 @@ def identity_session_launch_window(
     if PROJECT_IDENTITY_LABEL_KEY not in labels:
         return None
     merged = with_project_defaults(overrides, project_config)
-    return auto_compact_window_from_labels(identity_launch_labels(merged))
+    return auto_compact_window_label_value(
+        identity_launch_labels(merged)[AUTO_COMPACT_WINDOW_LABEL_KEY]
+    )
 
 
 def identity_launch_label_updates(labels: Mapping[str, Any] | None) -> dict[str, str]:
     """Only the auto-compaction label from a role launch's labels; every other label is dropped."""
-    window = auto_compact_window_from_labels(labels)
+    window = (
+        auto_compact_window_label_value(labels.get(AUTO_COMPACT_WINDOW_LABEL_KEY))
+        if labels
+        else None
+    )
     return {} if window is None else {AUTO_COMPACT_WINDOW_LABEL_KEY: str(window)}
 
 

@@ -154,8 +154,10 @@ from omnigent.server.schemas import (
     SessionResourcePaginatedList,
     TerminalShellState,
 )
+from omnigent.server.session_instructions import session_init_launch_window
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
+from omnigent.stores.conversation_store import AUTO_COMPACT_WINDOW_REQUEST_KEY
 from omnigent.stores.file_store import FileStore
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.session_pull_request_store import SessionPullRequestLimitError
@@ -2236,10 +2238,17 @@ def register_resources_routes(
         router = runner_router or get_server_runner_router()
         if router is not None:
             await asyncio.to_thread(router.require_runtime_support, conv)
+        # The window comes from the server's own read, so a client's value never reaches the runner.
+        window = await session_init_launch_window(conv)
+        forwarded = {
+            key: value for key, value in body.items() if key != AUTO_COMPACT_WINDOW_REQUEST_KEY
+        }
+        if window is not None:
+            forwarded[AUTO_COMPACT_WINDOW_REQUEST_KEY] = window
         status, payload = await _proxy_post_to_runner(
             session_id,
             path,
-            body,
+            forwarded,
             conv,
         )
         if is_native_bootstrap and status < 400:
