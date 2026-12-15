@@ -39,7 +39,7 @@ from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Se
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from itertools import chain, groupby
-from typing import TYPE_CHECKING, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from opentelemetry import metrics as otel_metrics
 from sqlalchemy.exc import SQLAlchemyError
@@ -55,7 +55,7 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.asks import ASK_EVENT, needs_human
 from omnigent.factory.assignees import ASSIGNEE_LABEL, assigned_identity
 from omnigent.factory.background import BackgroundScopeUnavailableError, background_scope
-from omnigent.factory.board_scan import BoardScan
+from omnigent.factory.board_scan import SYSTEM_ACTOR, BoardScan
 from omnigent.factory.identity_store import (
     IDENTITY_PAGE_MAX,
     effective_router,
@@ -134,7 +134,7 @@ OUTBOX_LEASE = "factory-notifications"
 LEGACY_DIGEST_CUTOFF = 1796368500
 NO_ROUTER_MAX_AGE_SECONDS = 24 * 3600
 PERSON_UPDATE_SECONDS = 15
-BACKGROUND_DIGEST_SECONDS = 180
+BACKGROUND_DIGEST_SECONDS = 600
 DIGEST_STATES = (
     NOTIFICATION_DIGEST_PENDING,
     NOTIFICATION_BATCH_PENDING,
@@ -271,6 +271,38 @@ def _commenters(comments: Sequence[TicketEvent]) -> list[str]:
     return [comment.actor.session_id for comment in comments if comment.actor.session_id]
 
 
+def _agent_authored(event: TicketEvent) -> bool:
+    """Whether an agent session, not a person or the board scanner, wrote *event*."""
+    return event.actor.session_id is not None and event.actor.agent_id != SYSTEM_ACTOR
+
+
+def _routine_stage(settings: Mapping[str, Any], stage_id: object) -> bool:
+    """Whether a move to *stage_id* lands at or before the review stage, not on an end stage.
+
+    A move into review is routine for the router; the reviewer hand-off there is separate.
+    """
+    stages = project_stages(settings)
+    review = review_stage(settings, stages)
+    stage = stages.get(stage_id) if isinstance(stage_id, str) else None
+    if review is None or stage is None or stage.is_complete:
+        return False
+    order = [each.id for each in stages.stages]
+    return order.index(stage.id) <= order.index(review.id)
+
+
+class _HopRoles:
+    """The project's roles, read at most once in one planning hop."""
+
+    def __init__(self, load: Callable[[], dict[str, ProjectIdentity]]) -> None:
+        self._load = load
+        self._loaded: dict[str, ProjectIdentity] | None = None
+
+    def __call__(self) -> dict[str, ProjectIdentity]:
+        if self._loaded is None:
+            self._loaded = self._load()
+        return self._loaded
+
+
 class FactoryNotifications:
     """The outbox delivery worker for one server.
 
@@ -323,6 +355,8 @@ class FactoryNotifications:
         self._latest_delivery: dict[str, bool | None] = {}
         self._candidate_cursors: OrderedDict[tuple[int, str], str] = OrderedDict()
         self._relays: dict[tuple[int, str, str], deque[tuple[str, float]]] = {}
+        # Each project's roles, loaded once per delivery pass.
+        self._pass_roles: dict[str, _HopRoles] = {}
         self._loop: asyncio.AbstractEventLoop | None = None
         self._wake = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
@@ -465,6 +499,7 @@ class FactoryNotifications:
         """
         again = False
         exhausted: set[int] = set()
+        self._pass_roles.clear()
         self._attempted_batches.clear()
         for _ in range(PAGES_PER_PASS):
             if not await self._background_open():
@@ -639,8 +674,16 @@ class FactoryNotifications:
             if settled and state == NOTIFICATION_SKIPPED:
                 _record_outcome("skipped")
 
-    def _router(self, project: Project) -> Conversation | None:
-        roles = self._roles(project)
+    def _pass_roles_for(self, project: Project) -> _HopRoles:
+        """The project's roles for this delivery pass, loaded at most once."""
+        if project.id not in self._pass_roles:
+            self._pass_roles[project.id] = _HopRoles(lambda: self._roles(project))
+        return self._pass_roles[project.id]
+
+    def _router(
+        self, project: Project, load_roles: _HopRoles | None = None
+    ) -> Conversation | None:
+        roles = (load_roles or self._pass_roles_for(project))()
         chosen = effective_router(factory_settings(project.config), list(roles))
         return self._role_session(project, roles.get(chosen or ""))
 
@@ -656,7 +699,9 @@ class FactoryNotifications:
         window, immediate = self._digest_window(event)
         return immediate or self._clock() >= (event.created_at // window + 1) * window
 
-    async def _digest_events(self, project: Project, events: list[TicketEvent]) -> bool:
+    async def _digest_events(
+        self, project: Project, events: list[TicketEvent], load_roles: _HopRoles | None = None
+    ) -> bool:
         groups: dict[tuple[str | None, int, int], list[TicketEvent]] = {}
         creation_comments: dict[str, str | None] = {}
         again = False
@@ -701,7 +746,7 @@ class FactoryNotifications:
             if await asyncio.to_thread(turn_level, self._runtime, project, actor) is None:
                 await self._settle_all(group, NOTIFICATION_SKIPPED)
                 continue
-            router = await asyncio.to_thread(self._router, project)
+            router = await asyncio.to_thread(self._router, project, load_roles)
             if router is None:
                 again = True
                 continue
@@ -952,7 +997,9 @@ class FactoryNotifications:
             expired_id, _ = self._retry_at.popitem(last=False)
             self._latest_delivery.pop(expired_id, None)
 
-    async def _event(self, project: Project, event: TicketEvent) -> int | None:
+    async def _event(
+        self, project: Project, event: TicketEvent, load_roles: _HopRoles | None = None
+    ) -> int | None:
         """Deliver *event*; its new state, or ``None`` while nobody could take it."""
         if self._clock() - event.created_at >= PENDING_MAX_AGE_SECONDS:
             return await self._expired_handoff(project, event)
@@ -961,7 +1008,8 @@ class FactoryNotifications:
             if coalesced:
                 # The reservation now owns both events, including their settlement.
                 return None
-        plan = await asyncio.to_thread(self._plan, project, event)
+        roles = load_roles or self._pass_roles_for(project)
+        plan = await asyncio.to_thread(self._plan, project, event, roles)
         if isinstance(plan, int):
             return plan
         actor = TurnActor(event.actor.user_id)
@@ -1182,7 +1230,11 @@ class FactoryNotifications:
 
     # ── Planning, on a worker thread ────────────────────────────────────────
 
-    def _plan(self, project: Project, event: TicketEvent) -> _Plan | int:
+    def _plan(
+        self, project: Project, event: TicketEvent, load_roles: _HopRoles | None = None
+    ) -> _Plan | int:
+        if event.kind == "output" and _agent_authored(event):
+            return NOTIFICATION_SKIPPED
         if event.kind not in ("comment", "updated"):
             return NOTIFICATION_DIGEST_PENDING
         ticket = self._runtime.tickets.get_ticket(project.id, event.ticket_id)
@@ -1190,7 +1242,52 @@ class FactoryNotifications:
             return NOTIFICATION_SKIPPED
         if event.kind == "comment" and event.actor.session_id is None:
             return self._person_comment(project, ticket, event)
-        return self._review(project, ticket, event)
+        load_roles = load_roles or self._pass_roles_for(project)
+        plan = self._review(project, ticket, event, load_roles)
+        if (
+            isinstance(plan, int)
+            and plan == NOTIFICATION_DIGEST_PENDING
+            and self._routine_agent_event(project, event, load_roles)
+        ):
+            return NOTIFICATION_SKIPPED
+        return plan
+
+    def _routine_agent_event(
+        self, project: Project, event: TicketEvent, load_roles: _HopRoles
+    ) -> bool:
+        """Whether an agent's *event* is routine, so the router isn't woken for it.
+
+        Needs-human additions and removals, final updates, mentions of the router, assignee
+        changes and moves to a human review or an end stage still wake the router, as does
+        anything this doesn't recognize.
+        """
+        if not _agent_authored(event):
+            return False
+        payload = event.payload
+        if event.kind == "comment":
+            escalates = payload.get("final") is True or payload.get("ask")
+            if escalates or payload.get("cleared_needs_human"):
+                return False
+            return not self._mentions_router(project, event, load_roles)
+        changes = payload.get("changes")
+        if event.kind != "updated" or not isinstance(changes, dict):
+            return False
+        # Written with the edit, so a missing marker (an older server's event) wakes the router.
+        if "labels" in changes and not event.label_routine:
+            return False
+        if "stage_id" in changes:
+            return _routine_stage(factory_settings(project.config), changes["stage_id"])
+        return True
+
+    def _mentions_router(
+        self, project: Project, event: TicketEvent, load_roles: _HopRoles
+    ) -> bool:
+        text = str(event.payload.get("text") or "")
+        if "@" not in text:
+            return False
+        roles = load_roles()
+        router_id = effective_router(factory_settings(project.config), list(roles))
+        return router_id in mentioned_roles(text, {role.id: role.name for role in roles.values()})
 
     def _roles(self, project: Project) -> dict[str, ProjectIdentity]:
         retired = retired_identities(factory_settings(project.config))
@@ -1317,7 +1414,9 @@ class FactoryNotifications:
                 self._candidate_cursors.popitem(last=False)
         yield None
 
-    def _review(self, project: Project, ticket: Ticket, event: TicketEvent) -> _Plan | int:
+    def _review(
+        self, project: Project, ticket: Ticket, event: TicketEvent, load_roles: _HopRoles
+    ) -> _Plan | int:
         """Hand a ticket moving into review to the Reviewer, or pass an agent's comment
         on it between the Reviewer and the worker."""
         settings = factory_settings(project.config)
@@ -1342,7 +1441,7 @@ class FactoryNotifications:
         assert author is not None
         # The other listed reviewers aren't workers. What they write isn't relayed to the
         # first reviewer, just as the first reviewer's own comments aren't.
-        also_reviewing = self._reviewer_sessions(project, reviewer_ids[1:])
+        also_reviewing = self._reviewer_sessions(project, reviewer_ids[1:], load_roles)
         if author in also_reviewing:
             return NOTIFICATION_DIGEST_PENDING
         if not self._relay_allowed(event):
@@ -1355,7 +1454,7 @@ class FactoryNotifications:
             project.id, ticket.id, "comment", before=event.position, limit=_RECENT_COMMENTS
         )
         turn = relay_turn(ticket, author, text, to_reviewer=False)
-        roles = self._roles(project)
+        roles = load_roles()
         router = self._role_session(
             project, roles.get(effective_router(settings, list(roles)) or "")
         )
@@ -1370,12 +1469,14 @@ class FactoryNotifications:
         )
         return _Plan(tiers, relay=True)
 
-    def _reviewer_sessions(self, project: Project, identity_ids: Sequence[str]) -> set[str]:
+    def _reviewer_sessions(
+        self, project: Project, identity_ids: Sequence[str], load_roles: _HopRoles
+    ) -> set[str]:
         """The live sessions of the listed reviewers *identity_ids*. Nothing is read when
         there are none, as in a project with a single reviewer."""
         if not identity_ids:
             return set()
-        roles = self._roles(project)
+        roles = load_roles()
         sessions = [
             self._role_session(project, roles.get(identity_id)) for identity_id in identity_ids
         ]
