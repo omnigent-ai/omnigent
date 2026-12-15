@@ -1,6 +1,7 @@
 """Mandate proposals that an agent may suggest and a person must accept."""
 
 import asyncio
+import json
 import logging
 import uuid
 from typing import TYPE_CHECKING, Annotated, Any, Literal
@@ -55,26 +56,36 @@ def proposal_view(doc: Doc) -> dict[str, Any]:
 
 
 def _record_outcome(
-    runtime: "FactoryRuntime", project_id: str, proposal_id: str, outcome: Outcome
+    runtime: "FactoryRuntime", project_id: str, proposal_id: str, outcome: Outcome, text: str
 ) -> None:
-    """Note how the proposal was resolved, for its chat card. A refused write only costs
-    the card its outcome, so it never fails the accept or dismiss."""
+    """Note how the proposal was resolved, and its text, for its chat card. A refused write
+    only costs the card its outcome, so it never fails the accept or dismiss."""
     try:
         runtime.beta.put_doc(
-            project_id, "mandate_outcome", proposal_id, {"v": 1, "outcome": outcome}
+            project_id,
+            "mandate_outcome",
+            proposal_id,
+            {"v": 1, "outcome": outcome, "text": text},
         )
     except (BetaStoreError, EnvelopeCipherUnavailableError):
         _log.warning("Could not record a mandate proposal's outcome", exc_info=True)
 
 
-def proposal_state(runtime: "FactoryRuntime", project_id: str, proposal_id: str) -> str:
-    """``pending``, how it was resolved, or ``unknown`` once that record has expired."""
+def proposal_state(
+    runtime: "FactoryRuntime", project_id: str, proposal_id: str
+) -> dict[str, str] | None:
+    """The proposal's text and ``pending`` or how it was resolved; ``None`` when it's
+    unknown here, from another project or past its outcome's TTL."""
     pending = runtime.beta.get_doc(project_id, "mandate_proposal", proposal_id)
-    if pending is not None and _proposal_text(pending) is not None:
-        return "pending"
+    if pending is not None and (text := _proposal_text(pending)) is not None:
+        return {"id": proposal_id, "state": "pending", "text": text}
     resolved = runtime.beta.get_doc(project_id, "mandate_outcome", proposal_id)
-    outcome = resolved.payload.get("outcome") if resolved is not None else None
-    return outcome if outcome in ("accepted", "edited", "dismissed") else "unknown"
+    if resolved is None:
+        return None
+    outcome, text = resolved.payload.get("outcome"), resolved.payload.get("text")
+    if outcome not in ("accepted", "edited", "dismissed") or not isinstance(text, str):
+        return None
+    return {"id": proposal_id, "state": outcome, "text": text}
 
 
 def propose(
@@ -95,6 +106,16 @@ def propose(
     return doc
 
 
+#: The chat renders this fenced block as the proposal's card. Its format is pinned with
+#: the web client's in ``web/src/lib/factoryFences.ts``.
+MANDATE_PROPOSAL_FENCE = "factory-mandate-proposal"
+
+
+def mandate_proposal_fence(proposal_id: str) -> str:
+    """The fenced block that shows proposal *proposal_id* as a card in the chat."""
+    return f"```{MANDATE_PROPOSAL_FENCE}\n{json.dumps({'id': proposal_id})}\n```"
+
+
 def proposal_for_agent(doc: Doc) -> str:
     """Wrap the proposal text as untrusted data, using Factory's existing notice and
     tag defusing.
@@ -103,7 +124,9 @@ def proposal_for_agent(doc: Doc) -> str:
     safe = defuse_tags(str(doc.payload.get("text", "")), (*WRAPPER_TAGS, tag))
     return (
         f"{UNTRUSTED_INPUT_NOTICE}\n\nProposal {doc.key} (data for review):\n"
-        f"<{tag}>\n{safe}\n</{tag}>"
+        f"<{tag}>\n{safe}\n</{tag}>\n\n"
+        "To let the person review it in this chat, put this block in your reply:\n"
+        f"{mandate_proposal_fence(doc.key)}"
     )
 
 
@@ -163,7 +186,9 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         state = await asyncio.to_thread(
             proposal_state, request.app.state.factory, caller.project.id, proposal_id
         )
-        return {"id": proposal_id, "state": state}
+        if state is None:
+            raise OmnigentError("Proposal not found", code=ErrorCode.NOT_FOUND)
+        return state
 
     @router.post(path + "/{proposal_id}/accept")
     async def accept(
@@ -190,7 +215,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
             runtime.beta.delete_doc(caller.project.id, "mandate_proposal", proposal_id)
             outcome: Outcome = "accepted" if mandate == text else "edited"
-            _record_outcome(runtime, caller.project.id, proposal_id, outcome)
+            _record_outcome(runtime, caller.project.id, proposal_id, outcome, text)
             return project, outcome == "edited"
 
         project, saved_edit = await asyncio.to_thread(save)
@@ -207,9 +232,12 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
     ) -> dict[str, bool]:
         def drop() -> bool:
             runtime = request.app.state.factory
+            doc = runtime.beta.get_doc(caller.project.id, "mandate_proposal", proposal_id)
             if not runtime.beta.delete_doc(caller.project.id, "mandate_proposal", proposal_id):
                 return False
-            _record_outcome(runtime, caller.project.id, proposal_id, "dismissed")
+            text = _proposal_text(doc) if doc is not None else None
+            if text is not None:
+                _record_outcome(runtime, caller.project.id, proposal_id, "dismissed", text)
             return True
 
         if not await asyncio.to_thread(drop):

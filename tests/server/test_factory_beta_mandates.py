@@ -110,7 +110,10 @@ async def test_tool_name_level_and_defused_proposal_text(make: Any, db_uri: str)
     assert output.count("</mandate_proposal>") == 1
     assert "‹/mandate_proposal>" in output and "<project_mandate>" not in output
     assert "data for review" in output
-    assert len(app.state.factory.beta.list_docs(project, "mandate_proposal").items) == 1
+    stored = app.state.factory.beta.list_docs(project, "mandate_proposal").items
+    assert len(stored) == 1
+    # The chat's card format, pinned with web/src/lib/factoryFences.ts.
+    assert output.endswith(f'```factory-mandate-proposal\n{{"id": "{stored[0].key}"}}\n```')
 
 
 @pytest.mark.asyncio
@@ -147,6 +150,7 @@ async def test_a_proposal_reports_how_it_was_resolved(make: Any, db_uri: str) ->
     async def state(key: str) -> str:
         response = await client.get(f"{path}/{key}")
         assert response.status_code == 200, response.text
+        assert set(response.json()) == {"id", "state", "text"}
         return response.json()["state"]
 
     accepted = (await client.post(path, json={"text": "Ship weekly."})).json()["id"]
@@ -172,9 +176,13 @@ async def test_a_proposal_reports_how_it_was_resolved(make: Any, db_uri: str) ->
     dismissed = (await client.post(path, json={"text": "Never ship."})).json()["id"]
     assert (await client.post(f"{path}/{dismissed}/dismiss")).json() == {"dismissed": True}
     assert await state(dismissed) == "dismissed"
+    # The proposed text outlives the proposal, for its card; an edited accept keeps the
+    # proposal's text, not the edit.
+    assert (await client.get(f"{path}/{dismissed}")).json()["text"] == "Never ship."
+    assert (await client.get(f"{path}/{edited}")).json()["text"] == "Ship daily."
 
     # A proposal with no record, such as one whose outcome expired, isn't guessed at.
-    assert await state(uuid.uuid4().hex) == "unknown"
+    assert (await client.get(f"{path}/{uuid.uuid4().hex}")).status_code == 404
     assert (await client.get(f"{path}/not-an-id")).status_code == 400
 
 
@@ -195,7 +203,7 @@ async def test_an_edited_accept_must_be_a_valid_mandate(make: Any, db_uri: str) 
 async def test_a_refused_outcome_write_still_accepts(
     make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """When the outcome can't be recorded, the accept still lands; the state reads unknown."""
+    """When the outcome can't be recorded, the accept still lands; its card can't be found."""
     app, client, project, _ = await make("factory", opted_in=True)
     path = _path(project)
     key = (await client.post(path, json={"text": "Ship weekly."})).json()["id"]
@@ -212,6 +220,6 @@ async def test_a_refused_outcome_write_still_accepts(
         "accepted": True,
         "edited": False,
     }
-    assert (await client.get(f"{path}/{key}")).json()["state"] == "unknown"
+    assert (await client.get(f"{path}/{key}")).status_code == 404
     stored = SqlAlchemyProjectStore(db_uri).get(project, user_id=None)
     assert stored is not None and stored.config["factory"]["mandate"] == "Ship weekly."

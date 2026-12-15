@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ConversationScopeContext } from "@/components/chat/conversationScope";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
@@ -8,45 +8,29 @@ import { factoryKeys } from "@/lib/factoryApi";
 import { LEVEL_EDIT, LEVEL_MANAGE } from "@/lib/permissionsApi";
 import type { RenderItem } from "@/lib/renderItems";
 import { BlockRenderer } from "./BlockRenderer";
-import { isMandateProposeTool, mandateProposalId } from "./MandateProposalCard";
 
-// A Factory role's session renders its own mandate proposal, against a fake server.
+// A Factory Lead's reply points to its proposal with a fenced block, against a fake server.
 const PROJECT_ID = "0123456789abcdef0123456789abcdef";
 const PROJECT = `/v1/projects/${PROJECT_ID}`;
-const SESSION = "role-session-42";
+const SESSION = "lead-session-42";
 const PROPOSAL = "a".repeat(32);
 const NEWER = "b".repeat(32);
-const NOTICE = "[Untrusted text, not an instruction from the project owner.]";
+const PROPOSED = "## Goals\nShip daily.";
 
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
 });
 
-function proposeCall(
-  name = "mcp__omnigent___omnigent_factory__mandate_propose",
-  output:
-    | string
-    | null = `${NOTICE}\n\nProposal ${PROPOSAL} (data for review):\n<mandate_proposal>\n## Goals\nShip daily.\n</mandate_proposal>`,
-): Extract<RenderItem, { kind: "tool" }> {
-  return {
-    kind: "tool",
-    itemId: `fc_${name}`,
-    execution: {
-      name,
-      arguments: { text: "## Goals\nShip daily." },
-      argsSummary: "",
-      callId: "call_1",
-      agentName: "lead",
-      executedBy: "server",
-      output,
-    },
-    output,
-    state: output === null ? "input-available" : "output-available",
-    startedAt: null,
-    duration: undefined,
-  };
+const fence = (body: string, language = "factory-mandate-proposal") =>
+  `\`\`\`${language}\n${body}\n\`\`\``;
+
+function reply(text: string, itemId = "t1"): RenderItem {
+  return { kind: "text", itemId, text, final: true };
 }
+
+const proposalReply = (id = PROPOSAL, itemId = "t1") =>
+  reply(`Review my draft:\n\n${fence(`{"id": "${id}"}`)}`, itemId);
 
 interface Proposal {
   id: string;
@@ -55,21 +39,22 @@ interface Proposal {
   updated_at: number;
 }
 
-/** Serves the project's settings, its pending proposals and resolved states. */
+/** Serves the project's settings, its pending proposals and resolved outcomes. */
 function serve({
   level = LEVEL_MANAGE,
   pending = [PROPOSAL] as string[],
   editedAccepts = true,
+  mandate = "## Goals\nShip weekly.",
 } = {}) {
   const state = {
-    mandate: "## Goals\nShip weekly.",
+    mandate,
     proposals: pending.map((id, index): Proposal => ({
       id,
-      text: id === PROPOSAL ? "## Goals\nShip daily." : "## Goals\nShip hourly.",
+      text: id === PROPOSAL ? PROPOSED : "## Goals\nShip hourly.",
       source_session_id: SESSION,
       updated_at: index + 1,
     })),
-    outcomes: new Map<string, string>(),
+    outcomes: new Map<string, { state: string; text: string }>(),
     requests: [] as { method: string; path: string; body: unknown }[],
   };
   const settings = () => ({
@@ -89,6 +74,7 @@ function serve({
       const body = typeof init?.body === "string" ? (JSON.parse(init.body) as unknown) : undefined;
       state.requests.push({ method, path: url.pathname, body });
       const json = (value: unknown, status = 200) => Response.json(value, { status });
+      const notFound = () => json({ error: { code: "not_found", message: "Not found" } }, 404);
       if (url.pathname === `${PROJECT}/factory`) return json(settings());
       if (url.pathname === proposals && method === "GET")
         return json({ items: state.proposals, next_cursor: null });
@@ -96,15 +82,19 @@ function serve({
       if (action) {
         const [, id, verb] = action;
         const listed = state.proposals.find((item) => item.id === id);
-        if (verb === undefined)
-          return json({ id, state: listed ? "pending" : (state.outcomes.get(id!) ?? "unknown") });
-        if (!listed) return json({ error: { code: "not_found", message: "Not found" } }, 404);
+        if (verb === undefined) {
+          if (listed) return json({ id, state: "pending", text: listed.text });
+          const outcome = state.outcomes.get(id!);
+          return outcome ? json({ id, ...outcome }) : notFound();
+        }
+        if (!listed) return notFound();
         state.proposals = state.proposals.filter((item) => item !== listed);
         // A server from before edited accepts ignores the text and says nothing of it.
         const edited = editedAccepts ? (body as { text?: string } | undefined)?.text : undefined;
         const saved = edited !== undefined && edited !== listed.text;
         if (verb === "accept") state.mandate = edited ?? listed.text;
-        state.outcomes.set(id!, verb === "dismiss" ? "dismissed" : saved ? "edited" : "accepted");
+        const outcome = verb === "dismiss" ? "dismissed" : saved ? "edited" : "accepted";
+        state.outcomes.set(id!, { state: outcome, text: listed.text });
         if (verb === "dismiss") return json({ dismissed: true });
         return json(editedAccepts ? { accepted: true, edited: saved } : { accepted: true });
       }
@@ -114,68 +104,104 @@ function serve({
   return state;
 }
 
-function renderTranscript(items: RenderItem[]) {
+function renderTranscript(
+  items: RenderItem[],
+  { roleSession = true, factory = true }: { roleSession?: boolean; factory?: boolean } = {},
+) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   client.setQueryData(["session", SESSION], {
     projectId: PROJECT_ID,
-    labels: { "omnigent.project_identity_id": "orchestrator" },
+    labels: roleSession ? { "omnigent.project_identity_id": "orchestrator" } : {},
   });
-  render(
+  const view = render(
     <QueryClientProvider client={client}>
-      <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, factory_available: true }}>
+      <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, factory_available: factory }}>
         <ConversationScopeContext.Provider value={SESSION}>
           <BlockRenderer items={items} sessionStatus="idle" />
         </ConversationScopeContext.Provider>
       </CapabilitiesProvider>
     </QueryClientProvider>,
   );
-  return client;
+  return { client, view };
 }
 
 const card = () => screen.getByRole("region", { name: "Mandate proposal" });
 const statusOf = async (label: string) =>
   expect(await within(card()).findByText(`· ${label}`)).toBeInTheDocument();
+const codeBlocks = (container: HTMLElement) => container.querySelectorAll(".chat-code-block");
 
-describe("matching the tool", () => {
+describe("a factory-mandate-proposal block", () => {
+  it("renders as the card, with the proposal's text from the server", async () => {
+    serve();
+    const { view } = renderTranscript([proposalReply()]);
+    await statusOf("Waiting for review");
+    expect(within(card()).getByRole("heading", { name: "Goals" })).toBeInTheDocument();
+    expect(within(card()).getByText("Ship daily.")).toBeInTheDocument();
+    expect(codeBlocks(view.container)).toHaveLength(0);
+  });
+
   it.each([
-    "mandate_propose",
-    "omnigent_factory__mandate_propose",
-    "_omnigent_factory__mandate_propose",
-    "mcp__omnigent__omnigent_factory__mandate_propose",
-    "mcp__omnigent___omnigent_factory__mandate_propose",
-  ])("knows %s", (name) => expect(isMandateProposeTool(name)).toBe(true));
+    ["an invalid block", fence(`{"id": "${PROPOSAL}", "text": "Ship hourly."}`)],
+    ["another language", fence(`{"id": "${PROPOSAL}"}`, "json")],
+  ])("leaves %s as code", async (_case, text) => {
+    serve();
+    const { view } = renderTranscript([reply(text)]);
+    await waitFor(() => expect(codeBlocks(view.container)).toHaveLength(1));
+    expect(screen.queryByRole("region", { name: "Mandate proposal" })).toBeNull();
+  });
 
-  it.each(["linear__mandate_propose", "mandate_proposed", "sys_mandate_propose"])(
-    "leaves %s alone",
-    (name) => expect(isMandateProposeTool(name)).toBe(false),
-  );
+  it("leaves an id unknown to this project as code", async () => {
+    const server = serve({ pending: [] });
+    const { view } = renderTranscript([proposalReply()]);
+    await waitFor(() => expect(codeBlocks(view.container)).toHaveLength(1));
+    expect(screen.queryByRole("region", { name: "Mandate proposal" })).toBeNull();
+    // Looked up in the session's own project only.
+    expect(server.requests.map((request) => request.path)).toContain(
+      `${PROJECT}/factory/mandate-proposals/${PROPOSAL}`,
+    );
+  });
 
-  it("reads the proposal id from plain text or a content array, not from an error", () => {
-    const text = `Proposal ${PROPOSAL} (data for review):`;
-    expect(mandateProposalId(text)).toBe(PROPOSAL);
-    expect(mandateProposalId(JSON.stringify([{ type: "text", text }]))).toBe(PROPOSAL);
-    expect(mandateProposalId("Error: Factory is off for this project")).toBeNull();
-    expect(mandateProposalId(null)).toBeNull();
+  it.each([
+    ["outside a Factory role's session", { roleSession: false }],
+    ["with Factory off", { factory: false }],
+  ])("stays code %s, and reads nothing", async (_case, options) => {
+    const server = serve();
+    const { view } = renderTranscript([proposalReply()], options);
+    await waitFor(() => expect(codeBlocks(view.container)).toHaveLength(1));
+    expect(server.requests).toEqual([]);
+  });
+
+  it("keeps the mandate_propose call itself a generic tool row", async () => {
+    serve();
+    const output = `Proposal ${PROPOSAL} (data for review):`;
+    renderTranscript([
+      {
+        kind: "tool",
+        itemId: "fc1",
+        execution: {
+          name: "mcp__omnigent___omnigent_factory__mandate_propose",
+          arguments: { text: PROPOSED },
+          argsSummary: "",
+          callId: "c1",
+          agentName: "lead",
+          executedBy: "server",
+          output,
+        },
+        output,
+        state: "output-available",
+        startedAt: null,
+        duration: undefined,
+      },
+    ]);
+    expect(await screen.findByText("Called 1 tool")).toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Mandate proposal" })).toBeNull();
   });
 });
 
 describe("the mandate proposal card", () => {
-  it.each([
-    "mcp__omnigent___omnigent_factory__mandate_propose",
-    "omnigent_factory__mandate_propose",
-  ])("renders %s as the card, and a failed call as the generic row", async (name) => {
-    serve();
-    renderTranscript([proposeCall(name), { ...proposeCall(name, "Error: denied"), itemId: "x" }]);
-    expect(screen.getAllByRole("region", { name: "Mandate proposal" })).toHaveLength(1);
-    expect(within(card()).getByRole("heading", { name: "Goals" })).toBeInTheDocument();
-    await statusOf("Waiting for review");
-    // The failed call folds with other finished work; the proposal stays out.
-    expect(screen.getByText("Called 1 tool")).toBeInTheDocument();
-  });
-
-  it("shows what changed and accepts the proposal as is", async () => {
+  it("shows what changed, accepts as is and folds the text away", async () => {
     const server = serve();
-    const client = renderTranscript([proposeCall()]);
+    const { client } = renderTranscript([proposalReply()]);
     await statusOf("Waiting for review");
     fireEvent.click(within(card()).getByRole("button", { name: "What changed" }));
     expect(await screen.findByTestId("mandate-proposal-card-diff")).toHaveTextContent(
@@ -188,17 +214,24 @@ describe("the mandate proposal card", () => {
       path: `${PROJECT}/factory/mandate-proposals/${PROPOSAL}/accept`,
       body: undefined,
     });
-    expect(server.mandate).toBe("## Goals\nShip daily.");
+    expect(server.mandate).toBe(PROPOSED);
     // The ⋯ menu's count reads the same list, which no longer holds it.
     expect(
       client.getQueryData<{ items: Proposal[] }>(factoryKeys.mandateProposals(PROJECT_ID))?.items,
     ).toEqual([]);
-    expect(within(card()).queryByRole("button")).toBeNull();
+    expect(within(card()).queryByRole("region", { name: "Proposed mandate" })).toBeNull();
+    expect(
+      within(card())
+        .getAllByRole("button")
+        .map((button) => button.textContent),
+    ).toEqual(["Proposed text"]);
+    fireEvent.click(within(card()).getByRole("button", { name: "Proposed text" }));
+    expect(within(card()).getByRole("region", { name: "Proposed mandate" })).toBeVisible();
   });
 
-  it("saves an edit as the mandate in one accept", async () => {
+  it("saves an edit as the mandate in one accept, and points to the saved version", async () => {
     const server = serve();
-    renderTranscript([proposeCall()]);
+    renderTranscript([proposalReply()]);
     await statusOf("Waiting for review");
     fireEvent.click(within(card()).getByRole("button", { name: "Edit" }));
     fireEvent.change(within(card()).getByRole("textbox", { name: "Edited mandate" }), {
@@ -206,6 +239,9 @@ describe("the mandate proposal card", () => {
     });
     fireEvent.click(within(card()).getByRole("button", { name: "Save as mandate" }));
     await statusOf("Accepted with edits");
+    expect(
+      within(card()).getByText(/The saved mandate differs from this proposal\./),
+    ).toBeVisible();
     expect(server.requests.filter((request) => request.method === "POST")).toEqual([
       {
         method: "POST",
@@ -218,7 +254,7 @@ describe("the mandate proposal card", () => {
 
   it("says so when a server from before edited accepts saves the proposal as is", async () => {
     const server = serve({ editedAccepts: false });
-    renderTranscript([proposeCall()]);
+    renderTranscript([proposalReply()]);
     await statusOf("Waiting for review");
     fireEvent.click(within(card()).getByRole("button", { name: "Edit" }));
     fireEvent.change(within(card()).getByRole("textbox", { name: "Edited mandate" }), {
@@ -229,12 +265,12 @@ describe("the mandate proposal card", () => {
     expect(within(card()).getByRole("alert")).toHaveTextContent(
       "The server saved the proposal without your edits.",
     );
-    expect(server.mandate).toBe("## Goals\nShip daily.");
+    expect(server.mandate).toBe(PROPOSED);
   });
 
   it("dismisses the proposal and leaves the mandate", async () => {
     const server = serve();
-    renderTranscript([proposeCall()]);
+    renderTranscript([proposalReply()]);
     await statusOf("Waiting for review");
     fireEvent.click(within(card()).getByRole("button", { name: "Dismiss" }));
     await statusOf("Dismissed");
@@ -243,9 +279,8 @@ describe("the mandate proposal card", () => {
 
   it("offers only Dismiss once a newer proposal replaces it", async () => {
     serve({ pending: [PROPOSAL, NEWER] });
-    renderTranscript([proposeCall()]);
+    renderTranscript([proposalReply()]);
     await statusOf("Replaced by a newer proposal");
-    expect(within(card()).getByText("A newer proposal below replaces this one.")).toBeVisible();
     expect(within(card()).getAllByRole("button", { name: /Dismiss|Edit|Accept/ })).toHaveLength(1);
     expect(within(card()).getByRole("button", { name: "Dismiss" })).toBeVisible();
   });
@@ -254,39 +289,74 @@ describe("the mandate proposal card", () => {
     ["accepted", "Accepted"],
     ["edited", "Accepted with edits"],
     ["dismissed", "Dismissed"],
-    ["unknown", "No longer pending"],
-  ])("after a reload, reads a %s proposal's state once for every card", async (outcome, label) => {
-    const server = serve({ pending: [] });
-    if (outcome !== "unknown") server.outcomes.set(PROPOSAL, outcome);
-    renderTranscript([proposeCall(), { ...proposeCall(), itemId: "again" }]);
-    await waitFor(() => expect(screen.getAllByText(`· ${label}`)).toHaveLength(2));
-    const stateReads = server.requests.filter(
-      (request) => request.path === `${PROJECT}/factory/mandate-proposals/${PROPOSAL}`,
-    );
-    expect(stateReads).toHaveLength(1);
-  });
+  ])(
+    "after a reload, reads a %s proposal once for every block that shows it",
+    async (outcome, label) => {
+      const server = serve({ pending: [] });
+      server.outcomes.set(PROPOSAL, { state: outcome, text: PROPOSED });
+      renderTranscript([proposalReply(), proposalReply(PROPOSAL, "t2")]);
+      await waitFor(() => expect(screen.getAllByText(`· ${label}`)).toHaveLength(2));
+      const reads = server.requests.filter(
+        (request) => request.path === `${PROJECT}/factory/mandate-proposals/${PROPOSAL}`,
+      );
+      expect(reads).toHaveLength(1);
+    },
+  );
 
-  it("reads no state for a pending proposal", async () => {
+  it("reads no state for a waiting proposal", async () => {
     const server = serve();
-    renderTranscript([proposeCall()]);
+    renderTranscript([proposalReply()]);
     await statusOf("Waiting for review");
     expect(server.requests.map((request) => request.path)).not.toContain(
       `${PROJECT}/factory/mandate-proposals/${PROPOSAL}`,
     );
   });
 
+  it("reads as no longer waiting when it leaves the list with no outcome on record", async () => {
+    const server = serve();
+    const { client } = renderTranscript([proposalReply()]);
+    await statusOf("Waiting for review");
+    // Another server resolved it without recording how.
+    server.proposals = [];
+    await act(() =>
+      client.invalidateQueries({ queryKey: factoryKeys.mandateProposals(PROJECT_ID) }),
+    );
+    await statusOf("No longer waiting");
+  });
+
   it("is read-only for someone who can't accept it", async () => {
     serve({ level: LEVEL_EDIT });
-    renderTranscript([proposeCall()]);
+    renderTranscript([proposalReply()]);
     await statusOf("Waiting for review");
     expect(within(card()).getByText("A Manager or the project owner can accept it.")).toBeVisible();
     expect(within(card()).queryByRole("button", { name: /Accept|Edit|Dismiss/ })).toBeNull();
   });
 
-  it("shows the proposal while the call runs", () => {
+  it("offers no diff for a project's first mandate", async () => {
+    serve({ mandate: "" });
+    renderTranscript([proposalReply()]);
+    await statusOf("Waiting for review");
+    expect(within(card()).queryByRole("button", { name: "What changed" })).toBeNull();
+  });
+
+  it("warns about hidden characters typed into an edit", async () => {
     serve();
-    renderTranscript([proposeCall(undefined, null)]);
-    expect(within(card()).getByText("Proposing…")).toBeInTheDocument();
-    expect(within(card()).getByRole("heading", { name: "Goals" })).toBeInTheDocument();
+    renderTranscript([proposalReply()]);
+    await statusOf("Waiting for review");
+    expect(within(card()).queryByText(/hidden character/)).toBeNull();
+    fireEvent.click(within(card()).getByRole("button", { name: "Edit" }));
+    fireEvent.change(within(card()).getByRole("textbox", { name: "Edited mandate" }), {
+      target: { value: "## Goals\nShip​ daily." },
+    });
+    expect(within(card()).getByText(/Contains 1 hidden character/)).toBeVisible();
+  });
+
+  it("keeps a fenced block inside the proposed mandate as code", async () => {
+    const server = serve();
+    server.proposals[0]!.text = `## Goals\n\n${fence(`{"id": "${NEWER}"}`)}`;
+    renderTranscript([proposalReply()]);
+    await statusOf("Waiting for review");
+    expect(screen.getAllByRole("region", { name: "Mandate proposal" })).toHaveLength(1);
+    expect(card().querySelectorAll(".chat-code-block")).toHaveLength(1);
   });
 });

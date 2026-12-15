@@ -1,15 +1,14 @@
-// A Factory role's `mandate_propose` call, as a card the owner or a Manager can review, edit and
-// accept or dismiss in place. Everyone else reads it.
+// A mandate proposal a Factory role pointed to in its reply, as a card the owner or a Manager
+// can review, edit and accept or dismiss in place. Everyone else reads it. The card loads
+// the proposal from the session's own project by id; it never trusts text in the reply.
 
-import { useEffect, useState } from "react";
+import { type ReactNode, useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ChevronRightIcon, ScrollTextIcon } from "lucide-react";
-import { Shimmer } from "@/components/ai-elements/shimmer";
+import { FenceCardContext } from "@/components/ai-elements/message";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Textarea } from "@/components/ui/textarea";
-import { useScopedConversationId } from "@/components/chat/conversationScope";
-import { useSession } from "@/hooks/useSession";
 import {
   acceptMandateProposal,
   dismissMandateProposal,
@@ -19,41 +18,29 @@ import {
   writeErrorMessage,
   type MandateProposal,
   type MandateProposalState,
+  type MandateProposalStatus,
 } from "@/lib/factoryApi";
 import { countHiddenCharacters } from "@/lib/hiddenCharacters";
 import { LEVEL_MANAGE } from "@/lib/permissionsApi";
 import { isRetryableRequestError } from "@/lib/queryRetry";
-import type { ToolState } from "@/lib/renderItems";
-import { parseToolOutput } from "@/lib/toolValue";
+import { ApiError } from "@/lib/sessionsApi";
 import { cn } from "@/lib/utils";
 import { TextLineDiff } from "@/projectHome/TextLineDiff";
 import { MANDATE_PREVIEW_CLASS, mandateTooLarge, sameMandate } from "@/projectHome/mandateText";
-import { readFactorySettings, useFactoryFeature } from "@/projectHome/useFactoryProject";
 import { FilePathAwareMessageResponse } from "./ChatMarkdown";
 import { TOOL_SURFACE_WIDTH_CLASS } from "./toolSurface";
-
-// The Factory tool as each harness names it: bare, under its service, and behind `mcp__omnigent__`.
-const MANDATE_PROPOSE_TOOL = /^(?:mcp__)?(?:omnigent__)?(?:_?omnigent_factory__)?mandate_propose$/;
-
-/** Whether a tool call is a Factory role proposing a new project mandate. */
-export function isMandateProposeTool(name: string): boolean {
-  return MANDATE_PROPOSE_TOOL.test(name);
-}
-
-/** The proposal's id, from the tool's "Proposal <id> (data for review)" result. */
-export function mandateProposalId(output: string | null): string | null {
-  if (output === null) return null;
-  return (
-    /\bProposal ([\w-]{1,64}) \(data for review\)/.exec(parseToolOutput(output).text)?.[1] ?? null
-  );
-}
+import { useFenceCardProject } from "./useFenceCardProject";
 
 interface ProposalsPage {
   items: MandateProposal[];
   next_cursor: string | null;
 }
-/** Where the card's proposal stands; `replaced` is pending with a newer pending proposal. */
-type CardState = MandateProposalState | "replaced";
+
+/**
+ * Where the card's proposal stands. `replaced` is pending with a newer pending proposal;
+ * `gone` left the pending list while shown, with no record of how.
+ */
+type CardState = MandateProposalState | "replaced" | "gone";
 
 const STATUS_LABEL: Record<CardState, string> = {
   pending: "Waiting for review",
@@ -61,41 +48,20 @@ const STATUS_LABEL: Record<CardState, string> = {
   accepted: "Accepted",
   edited: "Accepted with edits",
   dismissed: "Dismissed",
-  unknown: "No longer pending",
+  gone: "No longer waiting",
 };
 
-/** The Factory project of a role's session, with the viewer's read of its settings. */
-function useSessionProject(sessionId: string | null) {
-  const featureOn = useFactoryFeature();
-  const { session } = useSession(featureOn ? sessionId : null);
-  const projectId =
-    featureOn && session?.labels?.["omnigent.project_identity_id"]
-      ? (session.projectId ?? null)
-      : null;
-  const settings = useQuery({
-    queryKey: factoryKeys.settings(projectId ?? ""),
-    queryFn: () => readFactorySettings(projectId!),
-    enabled: Boolean(projectId),
-    staleTime: 30_000,
-    retry: (failures, error) => failures < 3 && isRetryableRequestError(error),
-  });
-  return { projectId, settings };
-}
-
 export function MandateProposalCard({
-  arguments: args,
-  output,
-  state,
+  proposalId,
+  fallback,
 }: {
-  arguments: Record<string, unknown>;
-  output: string | null;
-  state: ToolState;
+  proposalId: string;
+  /** The block as code, shown when the proposal can't be found in the session's project. */
+  fallback: ReactNode;
 }) {
-  const text = typeof args.text === "string" ? args.text : "";
-  const proposalId = mandateProposalId(output);
-  const { projectId, settings } = useSessionProject(useScopedConversationId());
+  const { projectId, settings, sessionLoading } = useFenceCardProject();
   const known = settings.data?.enabled === true && settings.data.beta_available === true;
-  const tracked = known && projectId !== null && proposalId !== null ? projectId : null;
+  const tracked = known && projectId !== null ? projectId : null;
   const proposals = useQuery({
     // The ⋯ menu's count reads the same list, so the card and the count agree.
     queryKey: factoryKeys.mandateProposals(tracked ?? ""),
@@ -105,9 +71,9 @@ export function MandateProposalCard({
     retry: (failures, error) => failures < 3 && isRetryableRequestError(error),
   });
   const listed = proposals.data?.items.find((item) => item.id === proposalId);
-  const resolved = useQuery({
-    queryKey: factoryKeys.mandateProposalState(tracked ?? "", proposalId ?? ""),
-    queryFn: () => getMandateProposalState(tracked!, proposalId!),
+  const status = useQuery({
+    queryKey: factoryKeys.mandateProposalState(tracked ?? "", proposalId),
+    queryFn: () => getMandateProposalState(tracked!, proposalId),
     // Only a proposal that has left the pending list needs its own read.
     enabled: tracked !== null && proposals.isSuccess && listed === undefined,
     // A resolution never changes; a stale list can still find it pending.
@@ -116,32 +82,46 @@ export function MandateProposalCard({
   });
   const client = useQueryClient();
   // Read before the list caught up with a new proposal: read the list again.
-  const pendingButUnlisted = resolved.data?.state === "pending" && listed === undefined;
+  const pendingButUnlisted = status.data?.state === "pending" && listed === undefined;
   useEffect(() => {
     if (pendingButUnlisted && tracked !== null)
       void client.invalidateQueries({ queryKey: factoryKeys.mandateProposals(tracked) });
   }, [client, pendingButUnlisted, tracked]);
 
+  // A proposal shown waiting that then leaves with no outcome on record, such as one
+  // another server resolved mid-rollout, says so rather than turning back into code.
+  const [seen, setSeen] = useState(false);
+  if (listed !== undefined && !seen) setSeen(true);
+  const missing = status.error instanceof ApiError && status.error.status === 404;
+
   let cardState: CardState | null = null;
+  let text: string | null = null;
   if (listed !== undefined) {
     const newer = proposals.data!.items.some(
       (item) => item.id !== listed.id && item.updated_at > listed.updated_at,
     );
     cardState = newer ? "replaced" : "pending";
-  } else if (resolved.data !== undefined) cardState = resolved.data.state;
+    text = listed.text;
+  } else if (status.data !== undefined) {
+    cardState = status.data.state;
+    text = status.data.text;
+  } else if (missing && seen) {
+    cardState = "gone";
+  }
 
   const canAccept = known && (settings.data?.permission_level ?? 0) >= LEVEL_MANAGE;
   const open = cardState === "pending" || cardState === "replaced";
   const current = settings.data?.mandate ?? null;
   const [editing, setEditing] = useState(false);
-  const [draft, setDraft] = useState(text);
+  const [draft, setDraft] = useState("");
+  const [editDropped, setEditDropped] = useState(false);
 
-  const settle = (next: MandateProposalState) => {
-    if (tracked === null || proposalId === null) return;
-    client.setQueryData(factoryKeys.mandateProposalState(tracked, proposalId), {
-      id: proposalId,
-      state: next,
-    });
+  const settle = (next: MandateProposalState, proposed: string) => {
+    if (tracked === null) return;
+    client.setQueryData<MandateProposalStatus>(
+      factoryKeys.mandateProposalState(tracked, proposalId),
+      { id: proposalId, state: next, text: proposed },
+    );
     client.setQueryData<ProposalsPage>(
       factoryKeys.mandateProposals(tracked),
       (page) => page && { ...page, items: page.items.filter((item) => item.id !== proposalId) },
@@ -149,14 +129,13 @@ export function MandateProposalCard({
     if (next !== "dismissed")
       void client.invalidateQueries({ queryKey: factoryKeys.settings(tracked) });
   };
-  const [editDropped, setEditDropped] = useState(false);
   const resolve = useMutation({
     mutationFn: async (action: { accept: boolean; edited?: string }) => {
       if (!action.accept) {
-        await dismissMandateProposal(tracked!, proposalId!);
+        await dismissMandateProposal(tracked!, proposalId);
         return "dismissed" as const;
       }
-      const result = await acceptMandateProposal(tracked!, proposalId!, action.edited);
+      const result = await acceptMandateProposal(tracked!, proposalId, action.edited);
       // Only the server's word counts: one without edited accepts saves the proposal as is.
       return result.edited === true ? ("edited" as const) : ("accepted" as const);
     },
@@ -165,11 +144,11 @@ export function MandateProposalCard({
       setEditDropped(
         outcome === "accepted" && action.edited !== undefined && action.edited !== text,
       );
-      settle(outcome);
+      settle(outcome, text ?? "");
     },
     // Someone may have resolved it elsewhere meanwhile; the list and its state say how.
     onError: () => {
-      if (tracked === null || proposalId === null) return;
+      if (tracked === null) return;
       void client.invalidateQueries({ queryKey: factoryKeys.mandateProposals(tracked) });
       void client.invalidateQueries({
         queryKey: factoryKeys.mandateProposalState(tracked, proposalId),
@@ -177,14 +156,22 @@ export function MandateProposalCard({
     },
   });
 
-  const proposing = state === "input-available";
-  const hidden = countHiddenCharacters(text);
+  // Nothing to show here: another session, another project, Factory off or an unknown id.
+  const loading =
+    sessionLoading ||
+    (projectId !== null && settings.isPending) ||
+    (tracked !== null && (proposals.isPending || (listed === undefined && status.isPending)));
+  if (cardState === null && !loading) return fallback;
+
+  // Once resolved, the proposed text folds away: an edited accept saved something else.
+  const settled = cardState !== null && !open;
+  const hidden = countHiddenCharacters(editing ? draft : (text ?? ""));
   const tooLarge = mandateTooLarge(draft);
   return (
     <section
       aria-label="Mandate proposal"
       data-testid="mandate-proposal-card"
-      data-state={proposing ? "proposing" : (cardState ?? "loading")}
+      data-state={cardState ?? "loading"}
       className={cn(
         "not-prose my-1 flex flex-col gap-2 rounded-md border border-border bg-muted/30 px-3 py-2",
         TOOL_SURFACE_WIDTH_CLASS,
@@ -193,25 +180,22 @@ export function MandateProposalCard({
       <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1 text-sm">
         <ScrollTextIcon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
         <span className="font-medium">Mandate proposal</span>
-        {proposing ? (
-          <Shimmer as="span" className="text-sm">
-            Proposing…
-          </Shimmer>
-        ) : (
-          cardState !== null && (
-            <span className="text-muted-foreground">· {STATUS_LABEL[cardState]}</span>
-          )
-        )}
+        <span className="text-muted-foreground">
+          · {cardState === null ? "Loading…" : STATUS_LABEL[cardState]}
+        </span>
       </div>
-      {cardState === "replaced" && (
-        <p className="text-sm text-muted-foreground">A newer proposal below replaces this one.</p>
-      )}
       {open && !canAccept && (
         <p className="text-sm text-muted-foreground">
           A Manager or the project owner can accept it.
         </p>
       )}
-      {hidden > 0 && (
+      {cardState === "edited" && (
+        <p className="text-sm text-muted-foreground">
+          The saved mandate differs from this proposal. Edit mandate in the project’s ⋯ menu shows
+          it.
+        </p>
+      )}
+      {hidden > 0 && !settled && (
         <p className="text-sm text-amber-700 dark:text-amber-400">
           Contains {hidden.toLocaleString()} hidden {hidden === 1 ? "character" : "characters"},
           which agents read even though {hidden === 1 ? "it doesn’t" : "they don’t"} display.
@@ -226,30 +210,24 @@ export function MandateProposalCard({
           readOnly={resolve.isPending}
           className="min-h-48 max-h-[55dvh] font-mono text-sm"
         />
-      ) : (
-        <div
-          role="region"
-          aria-label="Proposed mandate"
-          className="max-h-80 overflow-y-auto rounded-md border border-border bg-background px-3 py-2"
-        >
-          {text.trim() ? (
-            <FilePathAwareMessageResponse
-              mode="static"
-              breaks
-              literalHtml
-              className={MANDATE_PREVIEW_CLASS}
-            >
-              {text}
-            </FilePathAwareMessageResponse>
-          ) : (
-            <p className="text-sm text-muted-foreground">An empty mandate.</p>
-          )}
-        </div>
-      )}
-      {open && current !== null && !editing && (
-        <Collapsible className="group flex flex-col gap-1.5">
+      ) : text === null ? null : settled ? (
+        <Collapsible className="group/proposed flex flex-col gap-1.5">
           <CollapsibleTrigger className="flex w-fit cursor-pointer items-center gap-1 rounded text-sm text-muted-foreground hover:text-foreground">
-            <ChevronRightIcon className="size-3 transition-transform group-data-[state=open]:rotate-90" />
+            <ChevronRightIcon className="size-3 transition-transform group-data-[state=open]/proposed:rotate-90" />
+            Proposed text
+          </CollapsibleTrigger>
+          <CollapsibleContent>
+            <ProposedText text={text} />
+          </CollapsibleContent>
+        </Collapsible>
+      ) : (
+        <ProposedText text={text} />
+      )}
+      {/* A first mandate has nothing to compare with. */}
+      {open && text !== null && current !== null && current.trim() !== "" && !editing && (
+        <Collapsible className="group/diff flex flex-col gap-1.5">
+          <CollapsibleTrigger className="flex w-fit cursor-pointer items-center gap-1 rounded text-sm text-muted-foreground hover:text-foreground">
+            <ChevronRightIcon className="size-3 transition-transform group-data-[state=open]/diff:rotate-90" />
             What changed
           </CollapsibleTrigger>
           <CollapsibleContent>
@@ -283,10 +261,7 @@ export function MandateProposalCard({
                 size="sm"
                 variant="ghost"
                 disabled={resolve.isPending}
-                onClick={() => {
-                  setEditing(false);
-                  setDraft(text);
-                }}
+                onClick={() => setEditing(false)}
               >
                 Cancel
               </Button>
@@ -319,7 +294,7 @@ export function MandateProposalCard({
                     variant="outline"
                     disabled={resolve.isPending}
                     onClick={() => {
-                      setDraft(text);
+                      setDraft(text ?? "");
                       setEditing(true);
                     }}
                   >
@@ -340,5 +315,31 @@ export function MandateProposalCard({
         </div>
       )}
     </section>
+  );
+}
+
+/** The proposed mandate, rendered. Its own fenced blocks stay code, never cards. */
+function ProposedText({ text }: { text: string }) {
+  return (
+    <div
+      role="region"
+      aria-label="Proposed mandate"
+      className="max-h-80 overflow-y-auto rounded-md border border-border bg-background px-3 py-2"
+    >
+      {text.trim() ? (
+        <FenceCardContext.Provider value={null}>
+          <FilePathAwareMessageResponse
+            mode="static"
+            breaks
+            literalHtml
+            className={MANDATE_PREVIEW_CLASS}
+          >
+            {text}
+          </FilePathAwareMessageResponse>
+        </FenceCardContext.Provider>
+      ) : (
+        <p className="text-sm text-muted-foreground">An empty mandate.</p>
+      )}
+    </div>
   );
 }

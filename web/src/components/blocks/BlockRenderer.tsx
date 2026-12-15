@@ -38,11 +38,8 @@ import { ReasoningView } from "./ReasoningView";
 import { OutboundSessionMessageCard } from "./SessionMessageCard";
 import { SlashCommandCard } from "./SlashCommandCard";
 import { SmartRoutingCard } from "./SmartRoutingCard";
-import {
-  MandateProposalCard,
-  isMandateProposeTool,
-  mandateProposalId,
-} from "./MandateProposalCard";
+import { renderFactoryFenceCard } from "./factoryFenceCards";
+import { FenceCardContext } from "@/components/ai-elements/message";
 import { readTaskActivity, showsTaskActivity } from "@/lib/taskActivity";
 import { ActivityNotice } from "./TaskActivityMessage";
 import { TerminalCommandCard } from "./TerminalCommandCard";
@@ -906,9 +903,7 @@ function isPersistentToolCard(item: RenderItem): boolean {
     item.kind === "tool" &&
     (ADVISE_MODELS_NAMES.has(item.execution.name) ||
       SESSION_SEND_NAMES.has(item.execution.name) ||
-      outboundSessionMessage(item) !== null ||
-      // A proposal waits on a person, so it never folds away with finished work.
-      (isMandateProposeTool(item.execution.name) && mandateProposalId(item.output) !== null))
+      outboundSessionMessage(item) !== null)
   );
 }
 
@@ -962,20 +957,23 @@ function renderItem(
           data-testid="assistant-text-section"
           className={cn("min-w-0", followsText && "mt-2")}
         >
-          <FilePathAwareMessageResponse
-            className="chat-markdown text-message"
-            allowWorkspaceImages
-            allowShellCommands
-            allowCharts
-            mode={isTextStreaming || keepsStreamingMode(item) ? "streaming" : "static"}
-            isStreaming={isTextStreaming}
-            linkPullRequestRefs
-            // Harnesses like Claude Code emit terminal-style bullets (• lines)
-            // with single newlines; keep those lines from merging into a paragraph.
-            breaks
-          >
-            {item.text}
-          </FilePathAwareMessageResponse>
+          {/* A Factory role's reply can show a card through a fenced block. */}
+          <FenceCardContext.Provider value={renderFactoryFenceCard}>
+            <FilePathAwareMessageResponse
+              className="chat-markdown text-message"
+              allowWorkspaceImages
+              allowShellCommands
+              allowCharts
+              mode={isTextStreaming || keepsStreamingMode(item) ? "streaming" : "static"}
+              isStreaming={isTextStreaming}
+              linkPullRequestRefs
+              // Harnesses like Claude Code emit terminal-style bullets (• lines)
+              // with single newlines; keep those lines from merging into a paragraph.
+              breaks
+            >
+              {item.text}
+            </FilePathAwareMessageResponse>
+          </FenceCardContext.Provider>
           {item.previewInterrupted && item.itemId?.startsWith("live:") && (
             <div
               role="status"
@@ -1003,21 +1001,6 @@ function renderItem(
       if (ADVISE_MODELS_NAMES.has(item.execution.name)) {
         return (
           <SmartRoutingCard
-            key={key}
-            arguments={item.execution.arguments}
-            output={item.output}
-            state={item.state}
-          />
-        );
-      }
-      // A proposed mandate is reviewed in place. A failed call keeps the generic row, which
-      // shows its error.
-      if (
-        isMandateProposeTool(item.execution.name) &&
-        (item.state === "input-available" || mandateProposalId(item.output) !== null)
-      ) {
-        return (
-          <MandateProposalCard
             key={key}
             arguments={item.execution.arguments}
             output={item.output}

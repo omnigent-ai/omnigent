@@ -393,6 +393,19 @@ export function useIsStreamingText(): boolean {
 }
 const ChartFenceContext = createContext(false);
 
+/**
+ * Draws a closed fenced block as a card, or returns `null` to keep it code. *fallback* is
+ * the block as code, for a card that turns out to have nothing to show.
+ */
+export type FenceCardRenderer = (
+  language: string,
+  code: string,
+  fallback: ReactNode,
+) => ReactNode | null;
+
+/** The fenced blocks a surface draws as cards, such as a Factory role's in its replies. */
+export const FenceCardContext = createContext<FenceCardRenderer | null>(null);
+
 // Streamdown marks a block's open fence only while `isAnimating`, which also
 // disables its copy and download buttons, so mark it here for streaming text.
 function StreamingTextBlock(props: BlockProps) {
@@ -690,6 +703,7 @@ export function ChatCodeBlockPre({
   const showShellAction = shellCommands && /^(bash|sh|zsh|fish|shell)$/.test(language);
   const chartFences = useContext(ChartFenceContext);
   const isChart = chartFences && isVegaLiteLanguage(language);
+  const renderFenceCard = useContext(FenceCardContext);
   // Soft-wrap long lines by default so users don't have to scroll horizontally
   // to read code blocks. The toggle restores Streamdown's native
   // horizontal-scroll view for every block, and the choice persists.
@@ -751,6 +765,12 @@ export function ChatCodeBlockPre({
   ) {
     const comment = parseLocalReviewComment(code);
     if (comment) return renderLocalReviewComment(comment);
+  }
+
+  // A card, like a chart, draws only after its closing fence.
+  if (renderFenceCard && !fenceOpen && !unclosedFence) {
+    const card = renderFenceCard(language, code, codeBlock(block));
+    if (card !== null) return card;
   }
 
   // A chart draws only after its closing fence, so a reply that stops mid-spec stays code.

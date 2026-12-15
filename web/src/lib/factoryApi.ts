@@ -1553,14 +1553,21 @@ export function acceptMandateProposal(
     : send(path, "POST", { text: edited });
 }
 
-/** Where a proposal stands; `unknown` once a resolved one's record has expired. */
-export type MandateProposalState = "pending" | "accepted" | "edited" | "dismissed" | "unknown";
+/** Where a proposal stands: waiting, or how a person resolved it. */
+export type MandateProposalState = "pending" | "accepted" | "edited" | "dismissed";
 
-/** One proposal's state, for a card whose proposal has left the pending list. */
+/** A proposal's text and state, kept 30 days after it's resolved. */
+export interface MandateProposalStatus {
+  id: string;
+  state: MandateProposalState;
+  text: string;
+}
+
+/** One proposal by id, for its card; a 404 once it's unknown here or past those 30 days. */
 export function getMandateProposalState(
   projectId: string,
   proposalId: string,
-): Promise<{ id: string; state: MandateProposalState }> {
+): Promise<MandateProposalStatus> {
   return request(
     projectPath(projectId, `/factory/mandate-proposals/${encodeURIComponent(proposalId)}`),
   );
