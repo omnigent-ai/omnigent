@@ -3913,6 +3913,30 @@ def _spec_bundle(name: str) -> bytes:
     return buf.getvalue()
 
 
+@pytest.mark.parametrize(
+    ("header", "allowed"),
+    [(None, True), ("false", True), ("true", False), (" TRUE ", False), ("unexpected", False)],
+)
+async def test_resolve_agent_spec_requires_an_unredacted_bundle(
+    tmp_path: Path, header: str | None, allowed: bool
+) -> None:
+    headers = {} if header is None else {"X-Agent-Bundle-Redacted": header}
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _: httpx.Response(200, content=_spec_bundle("runner-agent"), headers=headers)
+        ),
+        base_url="http://server.test",
+    ) as client:
+        cache = _AgentSpecCache(tmp_path / "cache")
+        if allowed:
+            resolved = await _resolve_agent_spec_from_server(client, cache, "agent", "session")
+            assert resolved is not None and resolved.spec.name == "runner-agent"
+        else:
+            with pytest.raises(RuntimeError, match="redacted agent bundle"):
+                await _resolve_agent_spec_from_server(client, cache, "agent", "session")
+            assert not (tmp_path / "cache").exists()
+
+
 @pytest.mark.parametrize("cached", [False, True])
 async def test_resolve_agent_spec_keeps_loop_responsive_during_bundle_load(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cached: bool

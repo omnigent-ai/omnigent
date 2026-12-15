@@ -108,6 +108,12 @@ import { FactoryProjectSummary } from "./FactoryProjectSummary";
 import { useSpacesEnabled } from "@/spaces/ui/spaceQueries";
 import { FactoryNewTicketTrigger, focusNewTicketTrigger } from "./FactoryProjectActions";
 import { StageBadge, StageIcon } from "./FactoryStageAppearance";
+import {
+  FactorySetupProject,
+  FactorySetupProjectSender,
+  useLeadTranscriptEmpty,
+  useSetupPromptVisible,
+} from "./FactorySetupProject";
 import { FactoryTeamDialog, reviewerEmptyStateText, teamAccess } from "./FactoryTeamDialog";
 import { FactoryTeamPanel } from "./FactoryTeamPanel";
 import { FactoryProjectAutomations, useUnavailableProjectTools } from "./FactoryProjectAutomations";
@@ -703,6 +709,15 @@ function FactoryProjectHome({
     owner,
     hasReviewWorkflow(settings.data?.review_stage),
   );
+  // The setup prompt's proposals need the beta, and only the owner and Managers accept them.
+  const setupEligible =
+    settings.data?.beta_available === true &&
+    teamAccess(owner, settings.data.permission_level).canManage;
+  const setupVisible = useSetupPromptVisible(projectId, settings.data?.mandate, setupEligible);
+  // In the Lead's chat, only while its transcript is empty, so it never sits above a setup underway.
+  const leadTranscriptEmpty = useLeadTranscriptEmpty(
+    sessionPanelIdentity?.is_lead ? sessionPanelId : null,
+  );
 
   if (settings.isPending) {
     return (
@@ -809,6 +824,12 @@ function FactoryProjectHome({
             <FactoryTicketBoard
               projectId={projectId}
               projectName={projectName}
+              // With the Lead's chat open, the prompt moves into it, so one shows at a time.
+              setupPrompt={
+                setupVisible && !sessionPanelIdentity?.is_lead ? (
+                  <FactorySetupProject projectId={projectId} placement="board" />
+                ) : null
+              }
               viewerId={viewerId}
               ownerEligibilityReady={eligibilityViewerId === viewerId}
               ownerCandidatesAvailable={
@@ -914,6 +935,7 @@ function FactoryProjectHome({
         </CardStatusProvider>
         {composer}
       </div>
+      {setupEligible && <FactorySetupProjectSender projectId={projectId} />}
       {sessionPanelId !== null && sessionPanelIdentity !== null && (
         <aside
           id="project-session-panel"
@@ -936,6 +958,11 @@ function FactoryProjectHome({
           <ProjectSessionPanel
             sessionId={sessionPanelId}
             panelTitle={sessionPanelIdentity.name}
+            notice={
+              setupVisible && sessionPanelIdentity.is_lead && leadTranscriptEmpty ? (
+                <FactorySetupProject projectId={projectId} placement="chat" />
+              ) : undefined
+            }
             onClose={closeSessionPanel}
           />
         </aside>
@@ -1102,6 +1129,7 @@ function usableOwner(
 
 export function FactoryTicketBoard({
   betaViews,
+  setupPrompt = null,
   viewNavigation,
   homeOpen = false,
   homeView = null,
@@ -1125,6 +1153,8 @@ export function FactoryTicketBoard({
   scrollPaused,
   overlayClearance,
 }: {
+  /** A prompt above the lanes for a project that still needs setup. */
+  setupPrompt?: ReactNode;
   projectId: string;
   projectName: string;
   stages: FactoryStage[];
@@ -1606,6 +1636,8 @@ export function FactoryTicketBoard({
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       {toolbar}
+      {/* Hidden, not unmounted, under a tab, so a click's send survives a tab switch. */}
+      {setupPrompt !== null && <div hidden={tabOpen}>{setupPrompt}</div>}
       <div
         key={viewId}
         hidden={tabOpen}
