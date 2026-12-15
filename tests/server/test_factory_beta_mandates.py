@@ -187,12 +187,13 @@ async def test_a_proposal_reports_how_it_was_resolved(make: Any, db_uri: str) ->
 
 @pytest.mark.asyncio
 async def test_an_edited_accept_must_be_a_valid_mandate(make: Any, db_uri: str) -> None:
-    """An edited text over the mandate limit is refused and leaves the proposal pending."""
+    """An edited text over the mandate limit is refused before it's encoded, and leaves the
+    proposal pending."""
     _, client, project, _ = await make("factory", opted_in=True)
     path = _path(project)
     key = (await client.post(path, json={"text": "Ship weekly."})).json()["id"]
     response = await client.post(f"{path}/{key}/accept-edited", json={"text": "x" * 40_000})
-    assert response.status_code == 400, response.text
+    assert response.status_code == 422, response.text
     assert (await client.get(f"{path}/{key}")).json()["state"] == "pending"
     stored = SqlAlchemyProjectStore(db_uri).get(project, user_id=None)
     assert stored is not None and stored.config["factory"].get("mandate", "") != "x" * 40_000
@@ -283,3 +284,35 @@ async def test_a_cipher_outage_writing_the_outcome_still_accepts(
     assert (await client.post(f"{path}/{key}/accept")).json() == {"accepted": True}
     stored = SqlAlchemyProjectStore(db_uri).get(project, user_id=None)
     assert stored is not None and stored.config["factory"]["mandate"] == "Ship weekly."
+
+
+@pytest.mark.asyncio
+async def test_a_database_error_writing_the_outcome_still_accepts_and_refreshes(
+    make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An accept that saved the mandate still answers, and still refreshes running sessions,
+    when its outcome record hits a database error."""
+    from sqlalchemy.exc import OperationalError
+
+    from omnigent.factory.beta import mandates
+
+    app, client, project, _ = await make("factory", opted_in=True)
+    path = _path(project)
+    key = (await client.post(path, json={"text": "Ship weekly."})).json()["id"]
+    beta = app.state.factory.beta
+    real_put = beta.put_doc
+    refreshed: list[Any] = []
+
+    def database_down(project_id: str, kind: str, *args: Any, **kwargs: Any) -> bool:
+        if kind == "mandate_outcome":
+            raise OperationalError("insert", None, Exception("database is locked"))
+        return real_put(project_id, kind, *args, **kwargs)
+
+    monkeypatch.setattr(beta, "put_doc", database_down)
+    monkeypatch.setattr(
+        mandates, "refresh_after_project_text_edit", lambda _app, entity: refreshed.append(entity)
+    )
+    assert (await client.post(f"{path}/{key}/accept")).json() == {"accepted": True}
+    stored = SqlAlchemyProjectStore(db_uri).get(project, user_id=None)
+    assert stored is not None and stored.config["factory"]["mandate"] == "Ship weekly."
+    assert len(refreshed) == 1

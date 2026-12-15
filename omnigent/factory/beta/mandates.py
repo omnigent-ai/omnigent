@@ -7,13 +7,15 @@ import uuid
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, Query, Request
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy.exc import SQLAlchemyError
 
+from omnigent.db.envelope import EnvelopeCipherUnavailableError
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.beta.routes import BetaCaller, BetaGate
-from omnigent.factory.beta.store import PAGE_MAX, BetaStoreError, Doc, cipher_unavailable
+from omnigent.factory.beta.store import PAGE_MAX, BetaStoreError, Doc
 from omnigent.factory.instructions import UNTRUSTED_INPUT_NOTICE, WRAPPER_TAGS, defuse_tags
-from omnigent.factory.project_settings import validate_mandate
+from omnigent.factory.project_settings import PROJECT_MANDATE_MAX_BYTES, validate_mandate
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE
 from omnigent.server.project_text_refresh import refresh_after_project_text_edit
 
@@ -34,10 +36,11 @@ class ProposalInput(BaseModel):
 
 
 class EditedAcceptInput(BaseModel):
-    """The mandate a person edited a proposal into, to save in its place."""
+    """The mandate a person edited a proposal into, to save in its place. No character takes
+    less than a byte, so text past the byte limit is refused before anything encodes it."""
 
     model_config = ConfigDict(extra="forbid")
-    text: str
+    text: str = Field(max_length=PROJECT_MANDATE_MAX_BYTES)
 
 
 def _proposal_text(doc: Doc) -> str | None:
@@ -66,12 +69,8 @@ def _record_outcome(
             proposal_id,
             {"v": 1, "outcome": outcome, "text": text},
         )
-    except BetaStoreError:
-        _log.warning("Could not record a mandate proposal's outcome", exc_info=True)
-    except Exception as exc:
-        # A cipher outage can arrive wrapped by SQLAlchemy; anything else is a real bug.
-        if not cipher_unavailable(exc):
-            raise
+    except (BetaStoreError, SQLAlchemyError, EnvelopeCipherUnavailableError):
+        # The mandate is already saved; a lost record only costs the card its outcome.
         _log.warning("Could not record a mandate proposal's outcome", exc_info=True)
 
 

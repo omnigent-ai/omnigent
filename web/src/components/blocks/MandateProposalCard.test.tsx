@@ -59,6 +59,8 @@ function serve({
     })),
     outcomes: new Map<string, { state: string; text: string }>(),
     requests: [] as { method: string; path: string; body: unknown }[],
+    // Holds list replies, each with the proposals as they stood when it was asked.
+    listGate: null as Promise<void> | null,
   };
   const settings = () => ({
     project_id: PROJECT_ID,
@@ -81,10 +83,12 @@ function serve({
       if (url.pathname === `${PROJECT}/factory`) return json(settings());
       if (url.pathname === "/v1/factory/shared-projects")
         return json({ data: [{ id: PROJECT_ID, name: "Payments" }], next_cursor: null });
-      if (url.pathname === proposals && method === "GET")
-        return listRefused
-          ? json({ error: { code: "forbidden", message: "No access" } }, 403)
-          : json({ items: state.proposals, next_cursor: null });
+      if (url.pathname === proposals && method === "GET") {
+        if (listRefused) return json({ error: { code: "forbidden", message: "No access" } }, 403);
+        const snapshot = [...state.proposals];
+        if (state.listGate) await state.listGate;
+        return json({ items: snapshot, next_cursor: null });
+      }
       const action = new RegExp(`^${proposals}/([^/]+)(?:/(accept|accept-edited|dismiss))?$`).exec(
         url.pathname,
       );
@@ -326,6 +330,52 @@ describe("the mandate proposal card", () => {
     renderTranscript([proposalReply()]);
     await statusOf("Waiting for review");
     expect(within(card()).getByRole("button", { name: "Accept" })).toBeVisible();
+  });
+
+  it("closes an edit, with no Save, once a newer proposal replaces it", async () => {
+    const server = serve();
+    const { client } = renderTranscript([proposalReply()]);
+    await statusOf("Waiting for review");
+    fireEvent.click(within(card()).getByRole("button", { name: "Edit" }));
+    server.proposals.push({
+      id: NEWER,
+      text: "## Goals\nShip hourly.",
+      source_session_id: SESSION,
+      updated_at: 2,
+    });
+    await act(() =>
+      client.invalidateQueries({ queryKey: factoryKeys.mandateProposals(PROJECT_ID) }),
+    );
+    await statusOf("Replaced by a newer proposal");
+    expect(within(card()).queryByRole("textbox", { name: "Edited mandate" })).toBeNull();
+    expect(within(card()).queryByRole("button", { name: "Save as mandate" })).toBeNull();
+  });
+
+  it("stays accepted when a list read from before the accept lands after it", async () => {
+    const server = serve();
+    const { client } = renderTranscript([proposalReply()]);
+    await statusOf("Waiting for review");
+    let release = () => {};
+    server.listGate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    // A read that sees the proposal still waiting, held until after the accept.
+    void client.invalidateQueries({ queryKey: factoryKeys.mandateProposals(PROJECT_ID) });
+    await waitFor(() =>
+      expect(
+        server.requests.filter(
+          (request) => request.path === `${PROJECT}/factory/mandate-proposals`,
+        ),
+      ).toHaveLength(2),
+    );
+    fireEvent.click(within(card()).getByRole("button", { name: "Accept" }));
+    await statusOf("Accepted");
+    server.listGate = null;
+    await act(async () => release());
+    await statusOf("Accepted");
+    expect(
+      client.getQueryData<{ items: Proposal[] }>(factoryKeys.mandateProposals(PROJECT_ID))?.items,
+    ).toEqual([]);
   });
 
   it("closes an edit once the proposal is resolved elsewhere", async () => {

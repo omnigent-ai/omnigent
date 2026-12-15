@@ -106,7 +106,12 @@ export function MandateProposalCard({
 
   let cardState: CardState | null = null;
   let text: string | null = null;
-  if (listed !== undefined) {
+  // A resolution is final, so it outranks a list read that started before it.
+  const resolution = status.data?.state === "pending" ? undefined : status.data;
+  if (resolution !== undefined) {
+    cardState = resolution.state;
+    text = resolution.text;
+  } else if (listed !== undefined) {
     // Only the same session's later proposal replaces it; other roles propose on their own.
     const newer = proposals.data!.items.some(
       (item) =>
@@ -128,12 +133,14 @@ export function MandateProposalCard({
   const open = cardState === "pending" || cardState === "replaced";
   const current = settings.data?.mandate ?? null;
   const [editingOpen, setEditing] = useState(false);
-  // A proposal resolved elsewhere mid-edit leaves nothing to save the edit to.
-  const editing = editingOpen && open;
+  // Only a waiting proposal takes an edit: one replaced or resolved mid-edit closes it.
+  const editing = editingOpen && cardState === "pending";
   const [draft, setDraft] = useState("");
 
-  const settle = (next: MandateProposalState, proposed: string) => {
+  const settle = async (next: MandateProposalState, proposed: string) => {
     if (tracked === null) return;
+    // A list read that started before the resolution would put the proposal back.
+    await client.cancelQueries({ queryKey: factoryKeys.mandateProposals(tracked) });
     client.setQueryData<MandateProposalStatus>(
       factoryKeys.mandateProposalState(tracked, proposalId),
       { id: proposalId, state: next, text: proposed },
@@ -158,9 +165,9 @@ export function MandateProposalCard({
       const result = await acceptEditedMandateProposal(tracked!, proposalId, action.edited);
       return result.edited ? ("edited" as const) : ("accepted" as const);
     },
-    onSuccess: (outcome) => {
+    onSuccess: async (outcome) => {
       setEditing(false);
-      settle(outcome, text ?? "");
+      await settle(outcome, text ?? "");
     },
     // Someone may have resolved it elsewhere meanwhile; the list and its state say how.
     onError: (error) => {
