@@ -24,12 +24,10 @@ import sys
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator
 from typing import Any, Final, NamedTuple
 
 from omnigent.stores.space_store import (
-    BatchResult,
-    InvalidInput,
     NotFound,
     SpaceFiles,
     validate_relative_path,
@@ -573,7 +571,6 @@ class CachedSpaceFiles(SpaceFiles):
         self._cache = cache
         self._space_id = space_id
         self._scope = scope
-        self.batches_reads = inner.batches_reads
 
     def _inside_lock(self) -> bool:
         # Reads inside a store lock go to the store: a cached value may predate a write the lock
@@ -586,76 +583,6 @@ class CachedSpaceFiles(SpaceFiles):
     @property
     def supports_delete(self) -> bool:  # type: ignore[override]
         return self._inner.supports_delete
-
-    def read_json_batch(self, paths: Sequence[str]) -> list[BatchResult]:
-        """Within this space, each path is read like a single read: hits come from memory, and the
-        misses go to the store as one batch whose results are cached. A path that breaks the path
-        contract gets its own error and is never looked up. Batches that span spaces never reach
-        this wrapper."""
-        results: list[BatchResult | None] = [None] * len(paths)
-        misses: list[int] = []
-        for index, path in enumerate(paths):
-            try:
-                _checked(path)
-            except InvalidInput as error:
-                results[index] = BatchResult(error=error)
-                continue
-            directory, name = _split(path)
-            hit = (
-                None if self._inside_lock() else self._cache.get(self._key(directory, _FILE, name))
-            )
-            if hit is _ABSENT:
-                results[index] = BatchResult(error=NotFound("Space file not found"))
-            elif hit is not _MISS and hit is not None:
-                results[index] = BatchResult(value=_decoded(hit))  # type: ignore[arg-type]
-            else:
-                misses.append(index)
-        if misses:
-            with self._cache.filling(self._space_id):
-                fill = self._cache.begin_fill(self._space_id)
-                fetched = self._inner.read_json_batch([paths[i] for i in misses])
-                for index, outcome in zip(misses, fetched, strict=True):
-                    results[index] = outcome
-                    directory, name = _split(paths[index])
-                    key = self._key(directory, _FILE, name)
-                    if outcome.error is None:
-                        if outcome.raw is not None:
-                            self._cache.put(key, outcome.raw, fill)
-                    elif isinstance(outcome.error, NotFound):
-                        self._cache.put(key, _ABSENT, fill)
-        return [result for result in results if result is not None]
-
-    def list_paths_batch(self, paths: Sequence[str]) -> list[BatchResult]:
-        """Within this space, each listing is read like a single listing: cached listings come
-        from memory, and the rest go to the store as one batch whose results are cached. A path
-        that breaks the path contract gets its own error. Batches that span spaces never reach
-        this wrapper."""
-        results: list[BatchResult | None] = [None] * len(paths)
-        misses: list[int] = []
-        for index, path in enumerate(paths):
-            try:
-                _checked(path)
-            except InvalidInput as error:
-                results[index] = BatchResult(error=error)
-                continue
-            hit = None if self._inside_lock() else self._cache.get(self._key(path, _LISTING, ""))
-            if hit is not _MISS and hit is not None:
-                results[index] = BatchResult(value=list(hit))  # type: ignore[call-overload]
-            else:
-                misses.append(index)
-        if misses:
-            with self._cache.filling(self._space_id):
-                fill = self._cache.begin_fill(self._space_id)
-                fetched = self._inner.list_paths_batch([paths[i] for i in misses])
-                for index, outcome in zip(misses, fetched, strict=True):
-                    results[index] = outcome
-                    if outcome.error is None:
-                        self._cache.put(
-                            self._key(paths[index], _LISTING, ""),
-                            tuple(outcome.value),
-                            fill,
-                        )
-        return [result for result in results if result is not None]
 
     @contextlib.contextmanager
     def exclusive(self, name: str) -> Iterator[bool]:

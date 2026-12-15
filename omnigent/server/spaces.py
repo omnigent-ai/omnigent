@@ -711,10 +711,10 @@ def create_spaces_router(
 
         return release
 
-    def _write_fenced(state: Any) -> bool:
-        """Whether a write runs under the deadline and ownership fence now: with the feature on,
-        or while the feature's cache drains after it was turned off."""
-        if space_owner_cache_enabled(state):
+    def _write_fenced(enabled: bool) -> bool:
+        """Whether a write runs under the deadline and ownership fence: with the feature on (the
+        flag as the request's admission read it), or while the cache drains after it was off."""
+        if enabled:
             return True
         return drain_until[0] is not None and clock() < drain_until[0]
 
@@ -905,10 +905,11 @@ def create_spaces_router(
         if space_id is not None:
             # This space's queued change is visible to the request; the rest drain in batches.
             admitted = _admit(space_id)
+        # One reading of the flag decides the cache, the drain and the fence: a flag change
+        # between two readings could pair a cached decision with an unfenced write.
         enabled = space_owner_cache_enabled(request.app.state)
         decision = _decide(enabled, space_id)
-        # Decided once here: a later flag change must not unfence an admitted write.
-        request.state.write_fenced = _write_fenced(request.app.state)
+        request.state.write_fenced = _write_fenced(enabled)
         # A write's deadline is that of its admission, not its worker's start: also for one that
         # names no space yet, such as a create or a template use.
         request.state.admitted_at = write_clock_now()
@@ -1159,9 +1160,11 @@ def create_spaces_router(
             except WriteDeadlineExceeded as error:
                 if error.reason == "ownership_unknown":
                     raise _ownership_unknown() from error
-                raise SpaceError(
-                    "WRITE_DEADLINE", str(error), 503, details={"retryable": True}
-                ) from error
+                details: dict[str, Any] = {"retryable": True, "reason": error.reason}
+                if error.reason == "moved" and app_id is not None:
+                    # Where to send the retry, as a wrong-replica refusal names it.
+                    details["routing_key"] = _routing_key(app_id)
+                raise SpaceError("WRITE_DEADLINE", str(error), 503, details=details) from error
 
         work = asyncio.ensure_future(asyncio.to_thread(call))
         request.state.space_work = work

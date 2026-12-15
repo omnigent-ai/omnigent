@@ -1851,12 +1851,35 @@ class _HeldBodies:
         await self.app(scope, receive, send)
 
 
+class _OffAfterFirstRead:
+    """Feature flags that read the owner cache as on once, then off: the flag turns off in the
+    middle of the admission that read it."""
+
+    def __init__(self, on: Any, off: Any) -> None:
+        self._on, self._off, self._read = on, off, False
+
+    def enabled(self, feature: Any) -> bool:
+        from omnigent.server.feature_flags import Feature
+
+        if feature is Feature.SPACE_OWNER_CACHE:
+            answer = self._off if self._read else self._on
+            self._read = True
+            return answer.enabled(feature)
+        return self._on.enabled(feature)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._on, name)
+
+
+@pytest.mark.parametrize("flag_off", ["before-the-body", "during-admission"])
 async def test_a_write_admitted_as_owner_is_refused_after_ownership_becomes_unknown(
-    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flag_off: str
 ) -> None:
     # The former owner admits a replace, then its body stalls. Ownership is lost (unknown), the
     # successor acquires the space and serves it past its grace period, and the body completes.
     # The write must be refused, and the successor must read the stored record, not its own cache.
+    # The flag turns off before the body completes, or during the admission itself, after its
+    # first reading: either way the admitted write keeps its fence.
 
     offset = _shifted_clock(monkeypatch)
     gate = asyncio.Event()
@@ -1894,6 +1917,11 @@ async def test_a_write_admitted_as_owner_is_refused_after_ownership_becomes_unkn
         )
         record = created.json()["result"]
 
+        off = resolve_feature_flags({"OMNIGENT_FEATURES": "spaces"})
+        if flag_off == "during-admission":
+            former_app.state.feature_flags = _OffAfterFirstRead(
+                former_app.state.feature_flags, off
+            )
         write = asyncio.create_task(
             former.post(
                 base,
@@ -1918,16 +1946,17 @@ async def test_a_write_admitted_as_owner_is_refused_after_ownership_becomes_unkn
                 base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
             )
         ).status_code == 200
-        # The feature is turned off before the body completes, with no request in between. The
-        # admitted write keeps the fence it was admitted with.
-        former_app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "spaces"})
+        # The feature is off before the body completes, with no request in between.
+        former_app.state.feature_flags = off
         gate.set()
         refused = await write
         assert refused.status_code == 503, refused.text
         # The loss retired the generation the write was admitted under, so it is refused as
         # moved, retryably, before its now unknown ownership is even asked.
         assert refused.json()["error"]["code"] == "WRITE_DEADLINE"
-        assert refused.json()["error"]["details"]["retryable"] is True
+        details = refused.json()["error"]["details"]
+        assert details["retryable"] is True and details["reason"] == "moved"
+        assert _ROUTING_KEY.fullmatch(details["routing_key"])  # where the retry goes
         read = await successor.post(
             base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
         )

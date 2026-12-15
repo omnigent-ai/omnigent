@@ -17,12 +17,10 @@ import pytest
 from omnigent.stores.space_store import (
     Conflict,
     CorruptData,
-    InvalidInput,
     NotFound,
 )
 from omnigent.stores.space_store.cache import _MISS, SpaceCache
 from omnigent.stores.space_store.local import LocalSpaceFiles
-from tests._helpers.file_access import record_file_access
 
 SPACE = "a" * 32
 SHARED = "shared"
@@ -68,9 +66,8 @@ OWNER_MUTATIONS = [
 ]
 
 
-@pytest.mark.parametrize("read", ["single", "batched"])
 def test_a_large_file_is_cached_as_the_bytes_it_was_read_from_never_encoded_again(
-    scope: LocalSpaceFiles, read: str
+    scope: LocalSpaceFiles,
 ) -> None:
     # A revision can hold about a megabyte of HTML. A cold fill keeps the bytes the store read
     # and checked: it encodes nothing, since encoding a whole file holds the interpreter for
@@ -87,16 +84,9 @@ def test_a_large_file_is_cached_as_the_bytes_it_was_read_from_never_encoded_agai
     cache = _cache()
     files = cache.files(scope, SPACE, SHARED)
 
-    if read == "single":
-        cold = files.read_json("state/revisions/r1.json")
-        with pytest.raises(CorruptData):
-            files.read_json("state/revisions/r2.json")
-    else:
-        cold, refused = files.read_json_batch(
-            ["state/revisions/r1.json", "state/revisions/r2.json"]
-        )
-        assert isinstance(refused.error, CorruptData)
-        cold = cold.value
+    cold = files.read_json("state/revisions/r1.json")
+    with pytest.raises(CorruptData):
+        files.read_json("state/revisions/r2.json")
     filled = cache.cached_bytes()
     warm = files.read_json("state/revisions/r1.json")
 
@@ -643,75 +633,29 @@ def test_an_insert_that_evicts_a_spaces_only_entry_stays_reachable(
     assert cache.cached_bytes() == 0
 
 
-def test_a_batched_read_answers_hits_from_memory_and_sends_only_misses_to_the_store(
-    scope: LocalSpaceFiles, monkeypatch: pytest.MonkeyPatch
+def test_a_read_inside_a_store_lock_goes_to_the_store_through_any_wrapper(
+    scope: LocalSpaceFiles,
 ) -> None:
-    _write(scope, "data/cards/a.json", {"name": "a"})
-    _write(scope, "data/cards/b.json", {"name": "b"})
-    _write(scope, "data/cards/broken.json", {"name": "broken"})
-    _write(scope, "data/tags/one.json", {"title": "Ship", "tags": {"color": "red"}})
+    # A lock holder must see the latest writes: inside a store lock a read or a listing goes to
+    # the store, through whichever wrapper of the space makes it (each service call wraps the
+    # files afresh), while the cache still holds the older answers outside it.
+    _write(scope, "data/cards/b.json", {"name": "B"})
     scope.mkdirs("data/notes")
     cache = _cache()
     files = cache.files(scope, SPACE, SHARED)
-    files.read_json("data/cards/a.json")
-    # The store changes behind the cache: a hit answers with the old value, a miss with the new.
-    _write_behind_the_cache(scope, "data/cards/a.json", {"name": "A"})
-    _write_behind_the_cache(scope, "data/cards/b.json", {"name": "B"})
-    _write_behind_the_cache(scope, "data/cards/broken.json", "{not json")
-    opened, listed = record_file_access(monkeypatch, scope._root, relative=True)
-
-    paths = ["data/cards/a.json", "data/cards/b.json", "data/cards/gone.json"]
-    results = files.read_json_batch([*paths, "data/cards/broken.json"])
-
-    assert [r.value for r in results[:2]] == [{"name": "a"}, {"name": "B"}]
-    assert isinstance(results[2].error, NotFound)
-    assert isinstance(results[3].error, CorruptData)  # one path's failure leaves the rest
-    # Only the misses reached the store's files: the hit never did.
-    assert "data/cards/a.json" not in opened
-    assert {"data/cards/b.json", "data/cards/broken.json"} <= set(opened)
-    opened.clear()
-    # The batch cached what it read, but not the failure: b answers from memory, and the
-    # repaired file is read again.
+    assert files.read_json("data/cards/b.json") == {"name": "B"}
+    assert files.list_paths("data/notes") == []
     _write_behind_the_cache(scope, "data/cards/b.json", {"name": "b"})
-    _write_behind_the_cache(scope, "data/cards/broken.json", {"name": "fixed"})
-    opened.clear()  # the writes behind the cache opened files too
-    again = files.read_json_batch(["data/cards/b.json", "data/cards/broken.json"])
-    assert [r.value for r in again] == [{"name": "B"}, {"name": "fixed"}]
-    assert set(opened) == {"data/cards/broken.json"}
-    # A path that breaks the path contract fails its own slot only, and is never looked up.
-    opened.clear()
-    mixed = files.read_json_batch(["data/cards/b.json", "../outside.json", "data/cards/a.json"])
-    assert isinstance(mixed[1].error, InvalidInput)
-    assert [mixed[0].value, mixed[2].value] == [{"name": "B"}, {"name": "a"}]
-    assert opened == []  # both valid paths answer from memory
-    # A caller that changes what it was given changes nothing the cache holds, from the read
-    # that fills it or from a hit, nested values included (a shallow copy would share them).
-    files.read_json_batch(["data/tags/one.json"])[0].value["title"] = "changed by caller"
-    files.read_json_batch(["data/tags/one.json"])[0].value["tags"]["color"] = "changed by caller"
-    assert files.read_json("data/tags/one.json") == {"title": "Ship", "tags": {"color": "red"}}
+    _write(scope, "data/notes/late.json", {"title": "Late"})  # behind the cache too
+    another = cache.files(scope, SPACE, SHARED)
 
-    # Listings are batched the same way, and a listing answered by the batch is cached.
-    listed_now = files.list_paths_batch(["data/cards", "data/notes"])
-    assert [r.value for r in listed_now] == [["a.json", "b.json", "broken.json"], []]
-    _write(scope, "data/notes/late.json", {"name": "late"})
-    listed.clear()
-    opened.clear()
-    assert files.list_paths_batch(["data/notes"])[0].value == []
-    assert listed == []  # answered from memory
-
-    # Inside a store lock a read goes to the store, batched or single, through whichever
-    # wrapper of the space makes it (each service call wraps the files afresh), so a lock
-    # holder sees the latest writes.
-    opened.clear()
-    another_wrapper = cache.files(scope, SPACE, SHARED)
     with files.exclusive("records"):
-        held = files.read_json_batch(["data/cards/b.json"])
-        held_listing = files.list_paths_batch(["data/notes"])
-        single = another_wrapper.read_json("data/cards/b.json")
-    assert held[0].value == {"name": "b"}
-    assert held_listing[0].value == ["late.json"]
-    assert single == {"name": "b"}
-    assert "data/cards/b.json" in opened and "data/notes" in listed
+        held = another.read_json("data/cards/b.json")
+        held_listing = another.list_paths("data/notes")
+
+    assert held == {"name": "b"}
+    assert held_listing == ["late.json"]
+    assert files.read_json("data/cards/b.json") == {"name": "B"}  # outside it, the cached answer
 
 
 def test_a_committed_create_replaces_a_cached_absence_even_when_its_fill_is_rejected(
