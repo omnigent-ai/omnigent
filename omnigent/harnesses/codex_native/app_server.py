@@ -842,12 +842,10 @@ def _materialize_codex_profile_for_start(
 def _codex_model_catalog_entry(catalog: object, model: str) -> dict[str, object] | None:
     """Return the catalog entry naming *model*, across both Codex schemas.
 
-    Row selection prefers an exact spelling, then a comparable spelling,
-    then a leaf match unless both ids are qualified
-    (:func:`omnigent.models.codex_model_vocabulary.select_model_row`), so a
-    catalog listing one model under two spellings lends the entry the
-    running spelling declares — its own ladder or upgrade — and a model
-    the catalog does not carry lends no other service's ladder.
+    Selection runs through
+    :func:`omnigent.models.codex_model_vocabulary.select_model_row`, which
+    folds spellings but never conflates two differently-qualified services;
+    ``None`` when no entry names it.
     """
     if isinstance(catalog, dict):
         models = catalog.get("models")
@@ -2062,10 +2060,8 @@ def mark_launch_default(rows: list[_JsonObject], pinned_model: str | None) -> li
     """
     Reduce ``model/list`` rows to exactly one ``isDefault`` marker.
 
-    The launch-pinned model wins when a row names it, preferring an exact
-    spelling, then a comparable spelling, then a leaf match unless both ids
-    are qualified
-    (:func:`omnigent.models.codex_model_vocabulary.select_model_row`). A
+    The launch-pinned model wins when a row names it, selected via
+    :func:`omnigent.models.codex_model_vocabulary.select_model_row`. A
     pinned model no visible row names (a hidden configured default is
     explicitly supported) marks NO default: crowning a different visible
     model would let the launch path pin a model the configuration never

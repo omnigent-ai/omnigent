@@ -383,7 +383,9 @@ def test_mark_launch_default_pins_the_rows_exact_spelling() -> None:
     """One model listed under two spellings marks the row the pin names.
 
     The marked default feeds the launch's model argument, so a folded alias
-    listed first must not take the pin over from the exact row.
+    listed first must not take the pin over from the exact row. The
+    selection tiers themselves are the vocabulary module's matrix; this
+    pins the marked default index the consumer produces.
     """
     from omnigent.harnesses.codex_native.app_server import mark_launch_default
 
@@ -401,15 +403,6 @@ def test_mark_launch_default_pins_the_rows_exact_spelling() -> None:
         row.get("isDefault")
         for row in mark_launch_default(list(reversed(rows)), "my_catalog.default.glm-5-3")
     ] == [True, None]
-    # An exact pin wins over an earlier row with the SAME folded key, which
-    # only the exact tier can tell apart.
-    same_key: list[dict[str, object]] = [
-        {"id": "databricks-glm-5-3", "model": "databricks-glm-5-3"},
-        {"id": "system.ai.glm-5-3", "model": "system.ai.glm-5-3"},
-    ]
-    assert [
-        row.get("isDefault") for row in mark_launch_default(same_key, "SYSTEM.AI.GLM-5-3")
-    ] == [None, True]
     # Fold-before-leaf: a comparable alias listed second outranks a
     # custom-qualified leaf match listed first.
     leaf_first: list[dict[str, object]] = [
@@ -419,17 +412,6 @@ def test_mark_launch_default_pins_the_rows_exact_spelling() -> None:
     assert [
         row.get("isDefault") for row in mark_launch_default(leaf_first, "system.ai.glm-5-3")
     ] == [None, True]
-    # A route-spelled pin still marks the only row naming that model.
-    leafed: list[dict[str, object]] = [
-        {"id": "my_catalog.default.glm-5-3", "model": "my_catalog.default.glm-5-3"}
-    ]
-    assert [row.get("isDefault") for row in mark_launch_default(leafed, "system.ai.glm-5-3")] == [
-        True
-    ]
-    # A pin naming an unlisted custom service marks no default at all.
-    assert [
-        row.get("isDefault") for row in mark_launch_default(leafed, "beta.default.glm-5-3")
-    ] == [None]
 
 
 @pytest.mark.parametrize("reprobe", [False, True])

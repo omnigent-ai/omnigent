@@ -544,17 +544,10 @@ def order_by_codex_catalog(
 
 
 def select_servable_model(requested: str, servable: Iterable[str]) -> str | None:
-    """Resolve *requested* against the ids a workspace actually serves.
+    """Resolve *requested* to the served id naming it, or ``None`` when none does.
 
-    Compared on the bare id with codex's dotted versions folded, so a request
-    naming the legacy ``databricks-`` spelling or a codex slug resolves to the
-    ``system.ai.`` id serving that same model — only the served spelling is
-    routable. Row selection prefers an exact spelling, then a comparable
-    spelling, then a leaf match unless both ids are qualified
-    (:func:`omnigent.models.codex_model_vocabulary.select_model_row`), so an
-    explicitly selected service is never swapped for a differently-spelled
-    sibling, and a request naming a service the workspace does not serve
-    passes through for the caller to decline.
+    Row selection runs through
+    :func:`omnigent.models.codex_model_vocabulary.select_model_row`.
 
     :param requested: Model id in any vocabulary, e.g.
         ``"databricks-gpt-5-6-luna"`` or ``"gpt-5.6-luna"``.

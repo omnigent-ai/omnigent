@@ -249,6 +249,10 @@ def select_model_row(
     matches two differently-qualified ids against each other
     (:func:`is_catalog_qualified`): a request naming a service the list
     does not carry selects nothing rather than another catalog's row.
+    A request that reaches the leaf tier and finds rows under two or more
+    different catalog qualifications names no single service, so it also
+    selects nothing; one leaf row, or several sharing one qualification,
+    still match.
 
     :param model: The requested id, in any spelling.
     :param candidates: ``(spellings, result)`` pairs, one per listed row:
@@ -256,7 +260,7 @@ def select_model_row(
         spellings are skipped), and *result* is what the caller receives
         when that row is selected.
     :returns: The selected row's *result* — the first exact match, else the
-        first comparable match, else the first allowed leaf match — or
+        first comparable match, else the first unambiguous leaf match — or
         ``None`` when no row names the model in any tier (an empty list
         included), or *model* is not a non-blank string.
     """
@@ -268,6 +272,8 @@ def select_model_row(
     qualified = is_catalog_qualified(model)
     folded: _T | None = None
     leafed: _T | None = None
+    leaf_qualification: str | None = None
+    leaf_ambiguous = False
     for spellings, result in candidates:
         for spelling in spellings:
             if not isinstance(spelling, str) or not spelling.strip():
@@ -276,20 +282,27 @@ def select_model_row(
                 return result
             if folded is None and comparable_model_id(spelling) == target:
                 folded = result
-            if (
-                leafed is None
-                and catalog_leaf_model_id(spelling) == leaf
-                and not (qualified and is_catalog_qualified(spelling))
+            spelling_qualification = _split_catalog_schema_prefix(bare_model_id(spelling))[0]
+            if catalog_leaf_model_id(spelling) == leaf and not (
+                qualified and spelling_qualification is not None
             ):
-                leafed = result
-    return folded if folded is not None else leafed
+                if leafed is None:
+                    leafed = result
+                    leaf_qualification = spelling_qualification
+                elif spelling_qualification != leaf_qualification:
+                    # Two differently-qualified rows share the leaf, so
+                    # the request names no single one of them.
+                    leaf_ambiguous = True
+    if folded is not None:
+        return folded
+    return None if leaf_ambiguous else leafed
 
 
 def codex_reachable_model_slug(
     model: str,
     options: Iterable[Mapping[str, Any]],  # type: ignore[explicit-any]  # raw model/list rows
 ) -> str | None:
-    """Translate a routed model id into codex's own spelling, if it serves it.
+    """Translate a routed model id into the ``model/list`` row that serves it.
 
     Doubles as the reachability check for a routed switch: the live catalog is
     the only authority on what this pane can be moved onto, so "no row names
@@ -299,10 +312,8 @@ def codex_reachable_model_slug(
         ``"databricks-gpt-5-6-luna"``.
     :param options: Raw ``model/list`` rows, e.g.
         ``[{"id": "gpt-5.6-luna", "model": "gpt-5.6-luna"}]``.
-    :returns: The matching row's ``id``, or ``None`` when no row names the
-        same model (an empty catalog included). Row selection prefers an
-        exact spelling, then a comparable spelling, then a leaf match
-        unless both ids are qualified (:func:`select_model_row`).
+    :returns: The selected row's ``id`` (:func:`select_model_row`), or
+        ``None`` when no row names the same model.
     """
 
     def _rows() -> Iterator[tuple[Iterator[str], str]]:

@@ -476,48 +476,21 @@ def test_select_servable_model_matches_legacy_spelling() -> None:
     assert select_servable_model("databricks-gpt-9-9", servable) is None
 
 
-def test_select_servable_model_resolves_exact_before_fold_before_leaf() -> None:
-    """An explicitly selected service stays itself, whichever fold competes.
+def test_select_servable_model_returns_the_exact_id_and_folds_requests() -> None:
+    """The launch's model argument is this selection's returned id.
 
-    The launch's model argument comes from this selection, so a folded alias
-    must never silently replace the id the caller named. An exact
-    (case-insensitive) match outranks every folded alias — including an
-    earlier id with the SAME folded key, which only the exact tier can tell
-    apart — the prefix/dot fold outranks the catalog-leaf fold, and the leaf
-    tier never matches two differently-qualified ids against each other.
+    The selection tiers themselves are the vocabulary module's matrix; these
+    cases pin what the consumer returns — the exact id over an earlier id
+    with the same folded key, and a route-spelled request resolved onto the
+    catalog-qualified id the workspace actually serves.
     """
     from omnigent.models.databricks_model_discovery import select_servable_model
 
-    # An exact match wins over an earlier id with the SAME folded key.
     same_key = ["databricks-glm-5-3", "system.ai.glm-5-3"]
     assert select_servable_model("SYSTEM.AI.GLM-5-3", same_key) == "system.ai.glm-5-3"
-    # ... and over an earlier folded alias of the same model listed under a
-    # full Unity Catalog name, whichever order the listing carries.
-    servable = ["system.ai.glm-5-3", "my_catalog.default.glm-5-3"]
-    assert select_servable_model("my_catalog.default.glm-5-3", servable) == (
-        "my_catalog.default.glm-5-3"
-    )
-    assert select_servable_model("my_catalog.default.glm-5-3", list(reversed(servable))) == (
-        "my_catalog.default.glm-5-3"
-    )
-    # Two custom schemas sharing a leaf id stay distinct services.
-    schemas = ["alpha.models.glm-5-3", "beta.default.glm-5-3"]
-    assert select_servable_model("beta.default.glm-5-3", schemas) == "beta.default.glm-5-3"
-    assert select_servable_model("beta.default.glm-5-3", list(reversed(schemas))) == (
-        "beta.default.glm-5-3"
-    )
-    # A request naming an unlisted custom service passes through, unresolved,
-    # so the caller sends it untouched and the gateway's own error surfaces
-    # instead of a silent substitution.
-    assert select_servable_model("beta.default.glm-5-3", ["alpha.models.glm-5-3"]) is None
-    # A route-spelled or bare request still folds onto the catalog-qualified
-    # id serving that leaf, and a same-service alias outranks a
-    # different-catalog leaf.
     custom = ["my_catalog.default.glm-5-3"]
     assert select_servable_model("system.ai.glm-5-3", custom) == "my_catalog.default.glm-5-3"
     assert select_servable_model("glm-5-3", custom) == "my_catalog.default.glm-5-3"
-    both = ["beta.default.glm-5-3", "system.ai.glm-5-3"]
-    assert select_servable_model("databricks-glm-5-3", both) == "system.ai.glm-5-3"
 
 
 def test_discover_gemini_models_uses_supported_api_types_with_prefix_fallback() -> None:

@@ -1391,8 +1391,19 @@ def test_routed_model_switch_records_an_effort_it_could_not_mirror(
             "beta.default.glm-5-3",
             "alpha.models.glm-5-3",
         ),
+        # A route-spelled verdict against two differently-qualified rows
+        # sharing the leaf names no single service either, so the pane
+        # running one of them is not switched onto the other.
+        (
+            [
+                {"id": "alpha.models.glm-5-3", "model": "alpha.models.glm-5-3"},
+                {"id": "beta.default.glm-5-3", "model": "beta.default.glm-5-3"},
+            ],
+            "system.ai.glm-5-3",
+            "alpha.models.glm-5-3",
+        ),
     ],
-    ids=["unservable-model", "cross-catalog-refusal"],
+    ids=["unservable-model", "cross-catalog-refusal", "ambiguous-leaf"],
 )
 def test_apply_thread_model_declines_a_model_this_pane_cannot_serve(
     bridge_dir: Path,
