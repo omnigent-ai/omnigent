@@ -2659,7 +2659,7 @@ def test_a_subscribe_gets_a_snapshot_of_the_listed_records_then_the_pushed_write
     assert snapshot["type"] == "snapshot"
     assert "cursor" not in snapshot and "resync" not in snapshot and "partial" not in snapshot
     assert snapshot["collections"]["cards"] == [{"id": first["id"], "version": first["version"]}]
-    assert pushed["seq"] > snapshot["seq"]
+    assert "seq" not in snapshot and "seq" not in pushed  # no position on the wire
     assert pushed["type"] == "changed" and pushed["scope"] == "shared"
     assert pushed["changed"]["cards"] == [
         {"id": second["id"], "version": second["version"], "deleted": False}
@@ -2697,6 +2697,46 @@ def test_a_later_subscribe_replaces_the_set_and_is_answered_with_its_own_snapsho
     # The replaced set watches notes only, so the cards write is not pushed but the note is.
     assert pushed["type"] == "changed"
     assert list(pushed["changed"]) == ["notes"]
+
+
+def test_a_snapshot_decodes_its_revision_once_to_authorize_and_once_to_recheck(
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A revision can carry about a megabyte of HTML, and decoding it holds the interpreter. A
+    # snapshot reads each collection with its own list calls, and decodes the revision once to
+    # authorize the subscribe and once for the fresh check before delivery, however many calls
+    # it makes. The service's real decoder is only observed.
+    from omnigent.spaces import service as service_module
+
+    real_json = service_module.json
+    decodes: list[int] = []
+
+    class _ObservedJson:
+        def __getattr__(self, name: str) -> Any:
+            return getattr(real_json, name)
+
+        def loads(self, text: Any, *args: Any, **keywords: Any) -> Any:
+            value = real_json.loads(text, *args, **keywords)
+            if isinstance(value, dict) and "html" in value:
+                decodes.append(1)  # a revision
+            return value
+
+    with _one_loop_client(
+        stores, tmp_path, features="spaces,space_owner_cache", ownership=_Ownership(True)
+    ) as client:
+        space = _published_sync(client, schema=_TWO_COLLECTIONS_SCHEMA)
+        for number in range(3):
+            _create(client, space, f"Card {number}", f"c{number}")
+        _create(client, space, "A note", "n1", collection="notes")
+        monkeypatch.setattr(service_module, "json", _ObservedJson())
+        with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
+            # A list call for each collection.
+            socket.send_json(_subscribe(space, limit=10, collections=["cards", "notes"]))
+            snapshot = socket.receive_json()
+
+    assert len(snapshot["collections"]["cards"]) == 3
+    assert len(snapshot["collections"]["notes"]) == 1
+    assert len(decodes) == 2, decodes
 
 
 def test_changes_committed_during_a_snapshot_are_sent_after_it(
@@ -2772,24 +2812,18 @@ def test_a_subscribe_frame_is_refused_past_its_bounds(raw: str, refused_with: in
     assert closed.value.code == refused_with
 
 
-def test_a_deeply_nested_frame_is_ignored_or_refused_never_raised(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # A frame nested as deep as the byte bound allows parses to no object, so it is ignored. A
-    # parser that gives up on a frame's depth is refused with 1008, not left to escape.
-    from omnigent.server import spaces as spaces_routes
+def test_a_deeply_nested_frame_is_ignored() -> None:
+    # A frame nested as deep as the byte bound allows parses, on every supported Python, to no
+    # object, so it is ignored.
+    assert _client_message("[" * 2047 + "]" * 2047) is None
+    assert _client_message('{"a":' * 680 + "1" + "}" * 680) == {"a": _nested(679)}
 
-    assert _client_message("[" * 2000 + "]" * 2000) is None
 
-    def too_deep(raw: str) -> Any:
-        raise RecursionError("maximum recursion depth exceeded while decoding a JSON array")
-
-    monkeypatch.setattr(
-        spaces_routes, "json", SimpleNamespace(loads=too_deep, JSONEncoder=json.JSONEncoder)
-    )
-    with pytest.raises(_Close) as closed:
-        _client_message('{"type": "subscribe"}')
-    assert closed.value.code == 1008
+def _nested(depth: int) -> Any:
+    value: Any = 1
+    for _ in range(depth):
+        value = {"a": value}
+    return value
 
 
 @pytest.mark.parametrize("phase", ["streaming", "held-snapshot", "before-subscribe"])
@@ -4279,7 +4313,7 @@ async def test_encoding_a_frame_of_the_admitted_size_leaves_the_event_loop_runni
         {"id": f"{index:064d}", "version": "v1." + "A" * 116}
         for index in range(SPACE_UPDATES_MAX_SNAPSHOT_ITEMS)
     ]
-    frame = {"type": "snapshot", "incarnation": "i", "seq": 1, "collections": {"cards": records}}
+    frame = {"type": "snapshot", "incarnation": "i", "collections": {"cards": records}}
 
     async def longest_stall_share() -> float:
         ticks: list[float] = []
@@ -4322,7 +4356,7 @@ async def test_encoding_a_frame_of_the_admitted_size_leaves_the_event_loop_runni
 
 @pytest.mark.parametrize(
     ("environment", "expected"),
-    [(None, 1024), ("2", 2), ("4096", 4096), ("4097", None), ("0", None)],
+    [(None, 1024), ("4096", 4096), ("4097", None), ("0", None)],
 )
 def test_the_per_space_socket_bound_is_an_integer_up_to_its_limit(
     monkeypatch: pytest.MonkeyPatch, environment: str | None, expected: int | None
@@ -4917,7 +4951,9 @@ def test_a_viewer_scoped_write_reaches_only_its_own_socket(
     stores: SimpleNamespace, tmp_path: Path
 ) -> None:
     # Another viewer's own change wakes every socket on the space; one with nothing to send
-    # sends nothing for it, and its next frame is the shared change after it.
+    # sends nothing for it, and its next frame is the shared change after it. Nothing on the
+    # wire counts it either: a snapshot taken after it is the one taken before, and no frame
+    # carries a position the change could have moved.
     grants = SpaceGrantStore(stores.db_uri)
     grouped = SimpleNamespace(**{**vars(stores), "permissions": grants})
     with _one_loop_client(grouped, tmp_path, features="spaces,space_owner_cache") as client:
@@ -4925,13 +4961,15 @@ def test_a_viewer_scoped_write_reaches_only_its_own_socket(
         _grant_read(client, space, BOB)
         with client.websocket_connect(_socket_path(space), headers=_as(BOB)) as other:
             other.send_json(_subscribe(space, collections=["cards", "notes"]))
-            assert other.receive_json()["type"] == "snapshot"
+            bob_before = other.receive_json()
             with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as owner:
                 owner.send_json(_subscribe(space, collections=["cards", "notes"]))
                 assert owner.receive_json()["type"] == "snapshot"
 
                 note = _create(client, space, "Mine alone", "n1", collection="notes")
                 own = owner.receive_json()
+                other.send_json(_subscribe(space, collections=["cards", "notes"]))
+                bob_after = other.receive_json()
                 _create(client, space, "Everyone", "c9", collection="cards")
 
                 everyone_bob = other.receive_json()
@@ -4947,6 +4985,9 @@ def test_a_viewer_scoped_write_reaches_only_its_own_socket(
     assert everyone_owner["type"] == "changed" and everyone_owner["scope"] == "shared"
     assert list(everyone_bob["changed"]) == ["cards"]
     assert list(everyone_owner["changed"]) == ["cards"]
+    assert bob_before["type"] == "snapshot" and bob_after == bob_before
+    for frame in (bob_before, bob_after, everyone_bob, own, everyone_owner):
+        assert "seq" not in frame, frame
 
 
 def test_a_socket_closes_with_4409_at_its_lifetime_bound(

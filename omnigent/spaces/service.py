@@ -2629,7 +2629,14 @@ class SpaceService:
         if requested_revision is not None and requested_revision != revision_id:
             raise FrontendRevisionChanged(revision_id)
         digest = publication["value"]["digest"]
-        revision = _verified_revision(space.id, revision_id, digest)
+        memo: dict[tuple[str, str, str], dict] | None = None
+        if self._memoize_access:
+            # One subscribe's snapshot decodes the revision, up to a megabyte of HTML, once for
+            # all its pages rather than once per page.
+            memo = self.__dict__.setdefault("_revisions", {})
+        revision = None if memo is None else memo.get((space.id, revision_id, digest))
+        if revision is None:
+            revision = _verified_revision(space.id, revision_id, digest)
         if revision is None:
             try:
                 revision = self._frontend(space, revision_id, drafts=False)
@@ -2640,6 +2647,8 @@ class SpaceService:
             if hashlib.sha256(content).hexdigest() != digest:
                 raise CorruptData("Published frontend content changed outside the space service")
             _remember_verified_revision(space.id, revision_id, digest, content)
+        if memo is not None:
+            memo[(space.id, revision_id, digest)] = revision
         approved = publication["value"].get("approved_capabilities", [])
         if not isinstance(approved, list) or any(not isinstance(item, str) for item in approved):
             raise CorruptData("Published capabilities are invalid")

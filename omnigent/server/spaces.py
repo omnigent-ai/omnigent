@@ -349,6 +349,7 @@ def _client_message(raw: str) -> dict[str, Any] | None:
     except ValueError:
         return None
     except RecursionError:
+        # A guard only: no frame within the byte bound is that deep for a supported Python.
         raise _Close(1008) from None
     return message if isinstance(message, dict) else None
 
@@ -404,10 +405,10 @@ def _coalesce(
     batch: Sequence[dict[str, Any]], names: frozenset[str], incarnation: str
 ) -> tuple[list[dict[str, Any]], set[str]]:
     """The ``changed`` frames for a batch of changes to the subscribed collections: one per scope,
-    the last version of each record, the highest sequence in each frame. Answers the collections
-    with too many changed ids for one frame, which the caller reconciles another way."""
+    with the last version of each record and no sequence number (the log's counter also counts
+    other viewers' own writes). Answers the collections with too many changed ids for one frame,
+    which the caller reconciles another way."""
     by_scope: dict[str, dict[str, dict[str, dict[str, Any]]]] = {}
-    highest: dict[str, int] = {}
     for event in batch:
         if event["collection"] not in names:
             continue
@@ -418,7 +419,6 @@ def _coalesce(
             "version": event["version"],
             "deleted": event["deleted"],
         }
-        highest[scope] = max(highest.get(scope, 0), event["seq"])
     frames: list[dict[str, Any]] = []
     overflowed: set[str] = set()
     for scope, scope_collections in by_scope.items():
@@ -433,7 +433,6 @@ def _coalesce(
                 "type": "changed",
                 "scope": scope,
                 "incarnation": incarnation,
-                "seq": highest[scope],
                 "changed": changed,
                 "resync": bool(overflowed),
             }
@@ -2470,10 +2469,9 @@ def create_spaces_router(
             return True
 
         def read_collections(service: SpaceService) -> dict[str, Any]:
-            # The revision and its data.read approval are checked before anything is read, as a
-            # data call checks them: a subscription is never active on a revision the viewer may
-            # not read records through, whatever its collections answer.
-            service.require_data_read(app_id, revision_id)
+            # *service* came from authorized_service, which checked the revision and its
+            # data.read approval: a subscription is never active on a revision the viewer may not
+            # read records through, whatever its collections answer.
             answers: dict[str, list[dict[str, Any]]] = {}
             errors: dict[str, str] = {}
             for name, limit in collections:
@@ -2508,7 +2506,9 @@ def create_spaces_router(
                 # The leader's cursor is taken with its data: every joiner advances to the
                 # frontier the shared answer reflects, never past a change it lacks.
                 frontier = take_cursor()
-                position = {"incarnation": frontier.space.incarnation, "seq": frontier.seq}
+                # No sequence number: the log's counter also counts other viewers' own
+                # writes, which a position on the wire would reveal.
+                position = {"incarnation": frontier.space.incarnation}
 
                 def read_and_encode() -> str:
                     # Encoded once for every joiner: their frames are the same.
@@ -2847,7 +2847,6 @@ def create_spaces_router(
                             {
                                 "type": "snapshot",
                                 "incarnation": cursor.space.incarnation,
-                                "seq": reload_frontier,
                                 "collections": answer,
                                 "errors": {},
                                 # Only the reconciled collection: the subscription's others
