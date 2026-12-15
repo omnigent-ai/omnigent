@@ -378,11 +378,11 @@ async def test_tools_use_session_authority_independently_of_the_askers_grant(
     assert not failed, events
     linked = {event["payload"].get("url") for event in events["data"] if event["kind"] == "output"}
     assert linked == {"https://github.com/example/repo/pull/7"}
-    # Agents still edit only identities agents made, regardless of the asker.
+    # An agent edits a role a person created.
     failed, output = await _call(
         client, agent, "identity_update", identity_id=identity_id, instructions="Review."
     )
-    assert failed and "person created" in output, output
+    assert not failed and output["instructions"] == "Review.", output
     failed, output = await _call(client, agent, "identity_session", identity_id=identity_id)
     assert not failed, output
 

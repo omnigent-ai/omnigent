@@ -11,7 +11,7 @@ import builtins
 import json
 import uuid
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -284,6 +284,21 @@ class ScheduledTaskStore(ABC):
         """
         ...
 
+    @abstractmethod
+    def list_owner_page(
+        self,
+        owner_user_id: str | None,
+        *,
+        after: tuple[int, str] | None = None,
+        limit: int = 100,
+        kinds: Collection[str] | None = None,
+    ) -> tuple[builtins.list[ScheduledTask], tuple[int, str] | None, int]:
+        """Return live tasks, a raw-page cursor, and examined rows (including deleted).
+
+        A full raw page may have a continuation even when no more rows remain.
+        """
+        ...
+
     def list_inbox_failures(
         self,
         *,
@@ -302,24 +317,6 @@ class ScheduledTaskStore(ABC):
         """
         del owner_user_id, generation, check_generation, after, limit, exclude_agent_ids
         return [], None
-
-    def scan_tasks_page(
-        self,
-        *,
-        after: tuple[int, str] | None = None,
-        limit: int = 100,
-    ) -> builtins.list[tuple[int, str, str | None, str]]:
-        """Page every task row across every workspace, in primary-key batches.
-
-        A privileged retention backfill scan, like the reaper's host scan:
-        fixed-size batches walk the ``(workspace_id, id)`` primary-key index
-        with no other SQL predicate, so one query examines only the rows it
-        returns — every filter, including the continue-target and deleted
-        ones, is applied by the caller. Rows are ``(workspace_id, task_id,
-        session_id, state)``. Stores without this operation must fail closed:
-        the caller keeps every session.
-        """
-        raise NotImplementedError
 
     def list_for_agent(
         self, agent_id: str, *, after: str | None = None, limit: int = 100
@@ -556,6 +553,43 @@ class ScheduledTaskStore(ABC):
         del task, now, trigger_key, host_id, max_runs_per_minute
         return "inactive"
 
+    def record_event_runs(
+        self,
+        task: ScheduledTask,
+        *,
+        events: Sequence[tuple[str, int]],
+        now: int,
+        max_runs_per_minute: int,
+    ) -> dict[str, EventRunOutcome]:
+        """Record pending runs for several events of one task together.
+
+        As :meth:`record_event_run` for each event, in one write under the task lock:
+        each event still gets its own run, keyed by its occurrence key, and the
+        per-minute cap counts the batch, so events past it are ``"rate_limited"``. Once
+        the write records a run, the task's finished event runs beyond its newest few
+        hundred are deleted. A task that is no longer active, or that changed since
+        *task* was read, records none of them (``"inactive"`` or ``"stale"`` for all).
+
+        :param task: The matched task, as listed.
+        :param events: Each event's occurrence key and the Unix epoch seconds it was
+            matched at, which becomes its run's ``scheduled_at``.
+        :param now: Unix epoch seconds the batch is recorded at, which the cap counts from.
+        :param max_runs_per_minute: The task's per-minute cap on runs.
+        :returns: Each key's outcome. This default records them one at a time.
+        """
+        from omnigent.server.scheduled.schedule import occurrence_host_id
+
+        return {
+            key: self.record_event_run(
+                task,
+                now=now,
+                trigger_key=key,
+                host_id=occurrence_host_id(task, key),
+                max_runs_per_minute=max_runs_per_minute,
+            )
+            for key, _ in events
+        }
+
     def get_default_timezone(self, user_id: str | None) -> str | None:
         """
         Return the IANA timezone a user's clients last reported.
@@ -725,6 +759,29 @@ class ScheduledTaskStore(ABC):
         :param scheduled_task_id: The task whose run to look for.
         :param conversation_id: The conversation the run fired, e.g. ``"conv_1"``.
         :returns: ``True`` if such a run exists.
+        """
+        ...
+
+    @abstractmethod
+    def get_in_flight_run_for_conversation(
+        self, conversation_id: str, *, running_since: int
+    ) -> ScheduledTaskRun | None:
+        """
+        Return the conversation's ``starting`` or ``running`` run, or ``None``.
+
+        A ``starting`` run is held until recovery settles it. A ``running`` run is held when
+        it began after *running_since*, the stale-run cutoff, which bounds both statuses.
+        """
+        ...
+
+    @abstractmethod
+    def list_failed_runs(
+        self, scheduled_task_id: str, *, limit: int
+    ) -> builtins.list[ScheduledTaskRun]:
+        """
+        Return up to *limit* of a task's ``failed`` runs, most recent first.
+
+        The limit bounds the read, so counting a task's failed attempts never loads its history.
         """
         ...
 

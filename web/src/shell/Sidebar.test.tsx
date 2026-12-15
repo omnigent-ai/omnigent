@@ -1,4 +1,5 @@
 // Guard sidebar navigation, ownership filters, shared-project recovery and session actions.
+import genieCodeLogo from "@/assets/genie-code-logo.svg";
 import {
   addNestedSessionDraft,
   updateNestedSessionDraft,
@@ -6193,6 +6194,19 @@ describe("Sidebar view options", () => {
     },
   );
 
+  it("draws Genie's gradient mark in the session tooltip", async () => {
+    mockConversations([conv("conv_genie", "genie", { harness: "genie" })]);
+    renderGroupingSidebar();
+
+    fireEvent.pointerEnter(screen.getByRole("link", { name: "conv_genie" }), {
+      pointerType: "mouse",
+    });
+    const tooltip = await screen.findByTestId("session-tooltip-content");
+    expect(
+      within(tooltip).getByTestId("session-tooltip-harness").querySelector("img"),
+    ).toHaveAttribute("src", genieCodeLogo);
+  });
+
   it.each([
     {
       merge_state_status: "DIRTY",
@@ -6765,6 +6779,19 @@ describe("sidebar_grouping_ui release flag", () => {
       "justify-center",
     );
     expect(loading).not.toHaveClass("text-sm");
+  });
+
+  it("shows no loading footer under a folder's rows while its first page is in flight", () => {
+    projectsMock.push("Alpha");
+    projectSessionsLoadingRef.current = true;
+    mockConversations([conv("conv_mine", "Claude Code", { labels: { omni_project: "Alpha" } })]);
+    renderGroupingSidebar();
+    fireEvent.click(screen.getByRole("button", { name: /^Alpha/ }));
+
+    // The folder already lists this session from the global window, so the
+    // footer below it would read as a stuck fetch under a loaded list.
+    expect(screen.getByText("conv_mine")).toBeInTheDocument();
+    expect(screen.queryByText("Loading…")).toBeNull();
   });
 
   it("selects project, Shared and Sessions rows together from the Projects header", () => {

@@ -39,6 +39,8 @@ import {
 import { useSessionRowQuickActions } from "@/lib/sessionRowQuickActionsPreferences";
 import { useNestedAgentsPlacement } from "@/lib/nestedAgentsPlacementPreferences";
 import { FactoryAvatar } from "@/projectHome/FactoryAvatar";
+import { apiRoleId, personName } from "@/projectHome/factoryTicketLabels";
+import { LEAD_IDENTITY_ID } from "@/lib/factoryApi";
 import {
   useFactorySessionRole,
   useFactorySessionProjectFixed,
@@ -236,10 +238,11 @@ import {
   setConversationPinned,
   useRenameConversation,
   useAutomationsEnabled,
+  type ProjectSummary,
 } from "@/hooks/useConversations";
 import { fetchConversationById, useOpenSessionRow } from "@/hooks/useOpenSessionRow";
 import { isOwnerLevel } from "@/lib/permissionsApi";
-import { ProjectMembersNotMovedError } from "@/lib/projectsApi";
+import { getProject, projectByIdKey, ProjectMembersNotMovedError } from "@/lib/projectsApi";
 import { useHosts, type Host } from "@/hooks/useHosts";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
@@ -296,7 +299,7 @@ import { ProjectRowIcon } from "./ProjectPicker";
 import { EmojiPicker } from "@/components/ProjectIconPicker";
 import { SessionStateBadge } from "@/components/SessionStateBadge";
 import { useSessionRunnerOnline } from "@/hooks/RunnerHealthProvider";
-import { useActiveRootSessionId } from "@/hooks/useSession";
+import { sessionQueryOptions, useActiveRootSessionId } from "@/hooks/useSession";
 import { stateAsOf } from "@/hooks/useSessionPullRequests";
 import { isSessionStoppable } from "@/lib/sessionStop";
 import { SidebarEditRow } from "./SidebarEditRow";
@@ -834,6 +837,9 @@ export function computeShiftSelectRange(
 /** Stable empty array for the pinned-conversations fallback (referential
     equality keeps dependent memos from re-firing while the query loads). */
 const EMPTY_CONVERSATIONS: Conversation[] = [];
+// Stable while hosts and projects load: a fresh [] would re-render every row.
+const EMPTY_HOSTS: Host[] = [];
+const EMPTY_PROJECTS: ProjectSummary[] = [];
 
 /**
  * One-time migration of localStorage pins to server-side labels.
@@ -1890,7 +1896,14 @@ function SidebarImpl({
                   componentId="sidebar.new_chat"
                   aria-keyshortcuts={newSessionAriaShortcut()}
                   onClick={(e) => {
-                    switchTab("mine");
+                    exitSelectionMode();
+                    // Snap back only from a view that hides the new session; "all" shows it.
+                    if (
+                      activeTab === "shared" ||
+                      activeTab === "archived" ||
+                      ownerFilter === "none"
+                    )
+                      switchTab("mine");
                     onNavClick(e);
                   }}
                 >
@@ -2385,9 +2398,10 @@ function ProjectFolder({
     onConversationsLoaded?.(name, conversations, visibleCount);
   }, [name, conversations, visibleCount, onConversationsLoaded]);
 
-  // While the first page loads, show a "Loading…" footer instead of the "No
-  // chats" empty state (which would otherwise flash before rows arrive).
-  const loadingFirstPage = expanded && query.isLoading;
+  // While the first page loads with nothing to show yet, show a "Loading…" footer
+  // instead of the "No sessions" empty state. Gated on having no rows: the footer renders
+  // BELOW the rows, so an ungated spinner reads as a stuck fetch under a loaded list.
+  const loadingFirstPage = expanded && query.isLoading && conversations.length === 0;
 
   // The whole folder (collapsed header included) is a drop target: releasing a
   // dragged session anywhere on it files the session into this project. The
@@ -2831,7 +2845,7 @@ function ConversationList({
   const serverInfo = useServerInfo();
   // Host metadata is shared by every row tooltip. Resolve it once at the list
   // owner so ordinary rows do not each create their own polling observer.
-  const { data: hosts = [], isLoading: hostsLoading } = useHosts({ includeSandbox: true });
+  const { data: hosts = EMPTY_HOSTS, isLoading: hostsLoading } = useHosts({ includeSandbox: true });
   const hostsById = useMemo(
     () => new Map(hosts.map((host) => [host.host_id, host] as const)),
     [hosts],
@@ -3030,7 +3044,7 @@ function ConversationList({
 
   // Project folders ({ id, name }) for grouping sessions — first-class id
   // and/or the legacy omni_project label, unioned server-side.
-  const { data: projects = [] } = useProjects();
+  const { data: projects = EMPTY_PROJECTS } = useProjects();
   const sharedProjects = useSidebarSharedProjects(
     multiUser && (ownerFilter === "shared" || ownerFilter === "all"),
   );
@@ -3526,6 +3540,48 @@ function ConversationList({
     ...sharedProjectLookupOptions(projectHomeName ?? ""),
     enabled: false,
   });
+  // Observe page data without fetching another session or project list.
+  const openSession = useQuery({
+    ...sessionQueryOptions(activeId ?? null),
+    enabled: false,
+  });
+  const openSessionProjectRow = allConversations.find((row) => row.id === activeId);
+  const openSessionProjectId = openSessionProjectRow
+    ? openSessionProjectRow.project_id
+    : openSession.data?.projectId;
+  const openSessionIsLead =
+    openSession.data?.id === activeId &&
+    openSession.data?.parentSessionId == null &&
+    apiRoleId(openSession.data?.labels?.["omnigent.project_identity_id"] ?? "") ===
+      LEAD_IDENTITY_ID &&
+    openSessionProjectId === openSession.data?.projectId;
+  const openProjectId =
+    projectHomeName !== null
+      ? (projectHomeId ??
+        (projects.some((project) => project.name === projectHomeName)
+          ? null
+          : resolvedSharedProjectId(sharedProjectLookup)))
+      : openSessionIsLead
+        ? openSessionProjectId
+        : null;
+  const openProject = useQuery({
+    queryKey: projectByIdKey(openProjectId),
+    queryFn: () => getProject(openProjectId!),
+    enabled: false,
+    staleTime: 30_000,
+    retry: false,
+  });
+  const temporarySharedProject =
+    multiUser &&
+    ownerFilter === "mine" &&
+    !openProject.error &&
+    openProject.data?.id === openProjectId &&
+    openProject.data?.shared === true
+      ? openProject.data
+      : null;
+  const visibleSharedProjects = temporarySharedProject
+    ? [temporarySharedProject]
+    : sharedProjects.projects;
   // An id in the URL names the shared project even under a stale name.
   const sharedProjectHomeActive = (project: { name: string; id: string }) =>
     projectHomeName !== null &&
@@ -4331,7 +4387,7 @@ function ConversationList({
     sections.shared.length +
     sections.sessions.length +
     sections.projectGroups.length +
-    sharedProjects.projects.length +
+    visibleSharedProjects.length +
     sections.projectGroups.reduce((sum, g) => sum + g.conversations.length, 0);
 
   // Section structure comes from the muted micro-headers + whitespace
@@ -4647,35 +4703,82 @@ function ConversationList({
                       </SortableContext>
                       {!effectiveCollapsedSections.includes("Projects") && (
                         <>
-                          {sharedProjects.projects.map((project) => (
-                            <Link
-                              key={project.id}
-                              to={projectHomePath(project.name, project.id)}
-                              componentId="sidebar.shared_project"
-                              title={`Shared project: ${project.name}`}
-                              aria-current={sharedProjectHomeActive(project) ? "page" : undefined}
-                              className={cn(
-                                SIDEBAR_ROW,
-                                SIDEBAR_HOVER_HIGHLIGHT,
-                                "flex items-center text-foreground",
-                                sharedProjectHomeActive(project) && SIDEBAR_ACTIVE_HIGHLIGHT,
-                              )}
-                              onClick={(event) => {
-                                if (!isPlainPrimaryClick(event)) return;
-                                if (onOpenProjectHome) {
-                                  event.preventDefault();
-                                  onOpenProjectHome(project.name, project.id);
-                                } else onRowClick(event);
-                              }}
-                            >
-                              <FolderIcon aria-hidden className="size-4 shrink-0" />
-                              <span className="truncate">{project.name}</span>
-                              <UsersIcon
-                                aria-label="Shared project"
-                                className="ml-auto size-3.5 shrink-0 text-muted-foreground"
-                              />
-                            </Link>
-                          ))}
+                          {visibleSharedProjects.map((project) => {
+                            const projectLink = (
+                              <Link
+                                key={project.id}
+                                to={projectHomePath(project.name, project.id)}
+                                componentId="sidebar.shared_project"
+                                title={`Shared project: ${project.name}`}
+                                aria-current={sharedProjectHomeActive(project) ? "page" : undefined}
+                                className={cn(
+                                  SIDEBAR_ROW,
+                                  SIDEBAR_HOVER_HIGHLIGHT,
+                                  "flex items-center text-foreground",
+                                  temporarySharedProject && "w-full pr-8 mobile-app:pr-2",
+                                  sharedProjectHomeActive(project) && SIDEBAR_ACTIVE_HIGHLIGHT,
+                                )}
+                                onClick={(event) => {
+                                  if (!isPlainPrimaryClick(event)) return;
+                                  if (onOpenProjectHome) {
+                                    event.preventDefault();
+                                    onOpenProjectHome(project.name, project.id);
+                                  } else onRowClick(event);
+                                }}
+                              >
+                                <FolderIcon aria-hidden className="size-4 shrink-0" />
+                                <span className="truncate">{project.name}</span>
+                                {project.owner_id && (
+                                  <span className="truncate text-ui-xs text-muted-foreground">
+                                    {personName(project.owner_id)}
+                                  </span>
+                                )}
+                                {!temporarySharedProject && (
+                                  <UsersIcon
+                                    aria-label="Shared project"
+                                    className="ml-auto size-3.5 shrink-0 text-muted-foreground"
+                                  />
+                                )}
+                              </Link>
+                            );
+                            return temporarySharedProject ? (
+                              <div
+                                key={project.id}
+                                className="group/header relative mobile-app:grid mobile-app:grid-cols-[minmax(0,1fr)_auto] mobile-app:items-center mobile-app:gap-1"
+                              >
+                                {projectLink}
+                                <div
+                                  data-header-controls
+                                  className="mobile-app:static mobile-app:translate-y-0 mobile-app:pr-1 mobile-app:pointer-events-auto -translate-y-1/2 absolute top-1/2 right-1 flex items-center gap-0.5"
+                                >
+                                  <Tooltip>
+                                    <TooltipTrigger asChild>
+                                      <Button
+                                        type="button"
+                                        variant="ghost"
+                                        size="icon-xs"
+                                        aria-label="Show projects shared with you"
+                                        className="text-muted-foreground"
+                                        onClick={(event) => {
+                                          event.preventDefault();
+                                          event.stopPropagation();
+                                          onOwnerFilterChange("all");
+                                        }}
+                                      >
+                                        <UsersIcon
+                                          aria-label="Shared project"
+                                          className="size-3.5"
+                                        />
+                                      </Button>
+                                    </TooltipTrigger>
+                                    <TooltipContent>Show projects shared with you</TooltipContent>
+                                  </Tooltip>
+                                </div>
+                              </div>
+                            ) : (
+                              projectLink
+                            );
+                          })}
                           {sharedProjects.hasNextPage && (
                             <Button
                               variant="ghost"
@@ -4698,7 +4801,7 @@ function ConversationList({
                         </>
                       )}
                       {sections.projectGroups.length === 0 &&
-                        sharedProjects.projects.length === 0 &&
+                        visibleSharedProjects.length === 0 &&
                         !sharedProjects.hasNextPage &&
                         !sharedProjects.isFetching &&
                         !effectiveCollapsedSections.includes("Projects") && (

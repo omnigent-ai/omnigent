@@ -167,6 +167,42 @@ describe("apiErrorFromResponse", () => {
     expect(err.status).toBe(400);
   });
 
+  it("reads a structured FastAPI `detail` object's message and code", async () => {
+    const err = await apiErrorFromResponse(
+      mockJsonResponse(
+        {
+          detail: {
+            code: "agent_config_not_editable",
+            message: "Ambiguous MCP declarations cannot be edited",
+          },
+        },
+        { ok: false, status: 409 },
+      ),
+    );
+    expect(err.message).toBe("Ambiguous MCP declarations cannot be edited");
+    expect(err.code).toBe("agent_config_not_editable");
+    expect(err.status).toBe(409);
+  });
+
+  it("keeps FastAPI string details readable", async () => {
+    const err = await apiErrorFromResponse(
+      mockJsonResponse({ detail: "Upload too large" }, { ok: false, status: 413 }),
+    );
+    expect(err.message).toBe("Upload too large");
+    expect(err.code).toBeNull();
+  });
+
+  it.each([[null], [[]], [[{ msg: "invalid" }]], [{ code: 123, message: ["invalid"] }]])(
+    "ignores malformed structured details: %j",
+    async (detail) => {
+      const err = await apiErrorFromResponse(
+        mockJsonResponse({ detail }, { ok: false, status: 400, statusText: "Bad Request" }),
+      );
+      expect(err.message).toBe("400 Bad Request");
+      expect(err.code).toBeNull();
+    },
+  );
+
   it("falls back to the status line when the body is not an error shape", async () => {
     const err = await apiErrorFromResponse(
       mockJsonResponse({}, { ok: false, status: 404, statusText: "Not Found" }),

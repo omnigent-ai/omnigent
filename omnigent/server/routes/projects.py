@@ -24,7 +24,7 @@ from fastapi import APIRouter, Query, Request
 from omnigent.db.envelope import EnvelopeCipherUnavailableError, EnvelopeDecodeError
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory.project_settings import project_config_view
+from omnigent.factory.project_settings import factory_enabled, project_config_view
 from omnigent.server.auth import AuthProvider
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes._session_create_validation import (
@@ -42,7 +42,13 @@ from omnigent.server.schemas import (
 from omnigent.server.session_orchestration import require_named_source_private
 from omnigent.stores.conversation_store import ConversationStore
 from omnigent.stores.permission_store import PermissionStore
-from omnigent.stores.project_store import ProjectOrderPreference, ProjectStore, apply_project_order
+from omnigent.stores.project_store import (
+    FACTORY_CONFIG_KEY,
+    ProjectOrderPreference,
+    ProjectStore,
+    apply_project_order,
+)
+from omnigent.stores.project_store.factory_seal import open_factory_settings_batch
 
 _logger = logging.getLogger(__name__)
 _DEFAULT_PROJECT_PAGE = 50
@@ -90,9 +96,34 @@ def _to_response_or_plain(project: Project, open_settings: bool) -> dict[str, An
 def _to_responses(projects: list[Project], open_settings: bool) -> list[dict[str, Any]]:
     """Convert several projects; run in a thread, since opening a seal may call a key service.
 
-    One unreadable project is listed with its plain Factory flags, so the list still returns.
+    The sealed settings open in chunks of at most ``OPEN_BATCH_MAX_ENTRIES`` per key call, and
+    each project renders from its own result. A project whose settings could not be opened, or
+    whose own Factory is off, is listed with its plain Factory flags.
     """
-    return [_to_response_or_plain(project, open_settings) for project in projects]
+    if not open_settings:
+        return [_to_response(project, open_settings=False) for project in projects]
+    opened = open_factory_settings_batch(
+        [
+            project.config.get(FACTORY_CONFIG_KEY) if factory_enabled(project.config) else None
+            for project in projects
+        ]
+    )
+    listed: list[dict[str, Any]] = []
+    for index, project in enumerate(projects):
+        result = opened.get(index)
+        if result is None:
+            listed.append(_to_response(project, open_settings=False))
+        elif isinstance(result, Exception):
+            _logger.warning(
+                "Returned project %s without its Factory settings: %s",
+                project.id,
+                type(result).__name__,
+            )
+            listed.append(_to_response(project, open_settings=False))
+        else:
+            config = {**project.config, FACTORY_CONFIG_KEY: result}
+            listed.append(_to_response(project, config=config))
+    return listed
 
 
 def _opens_settings(request: Request, user_id: str | None) -> bool:
@@ -103,7 +134,12 @@ def _opens_settings(request: Request, user_id: str | None) -> bool:
 
 def shared_project_response(project: Project, level: int) -> dict[str, Any]:
     """A project shared with the caller, without its owner's session defaults."""
-    return {**_to_response(project, config={}), "shared": True, "permission_level": level}
+    return {
+        **_to_response(project, config={}),
+        "shared": True,
+        "permission_level": level,
+        "owner_id": project.user_id,
+    }
 
 
 async def _shared_projects(
