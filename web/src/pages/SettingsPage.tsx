@@ -42,8 +42,7 @@ import {
   useRef,
   useState,
 } from "react";
-import { paneCornersSetting, pullRequestOpenDestinationSetting } from "@/shell/settingsCommands";
-import { usePaneCorners } from "@/shell/useFloatingPanes";
+import { pullRequestOpenDestinationSetting } from "@/shell/settingsCommands";
 import { useViewerId } from "@/hooks/useViewerId";
 import { useDebouncedValue } from "@/hooks/useDebouncedValue";
 import { useProactiveAgentSettings } from "@/hooks/useProactiveAgentSettings";
@@ -81,6 +80,7 @@ import {
 import { useTheme } from "next-themes";
 import { PageScroll } from "@/components/PageScroll";
 import { SettingsGroup } from "@/components/SettingsGroup";
+import { SettingsNotificationsSection } from "./settings/SettingsNotificationsSection";
 import { SettingsLabel } from "@/components/SettingsLabel";
 import { ProactiveAgentSettingControl } from "@/components/ProactiveAgentSettingControl";
 import { LOCAL_CLI_ENTRY } from "@/pages/settings/search/catalog/cli";
@@ -117,6 +117,7 @@ import {
   OPEN_IN_DESKTOP_APP_ENTRY,
   OPEN_LINKS_IN_APP_ENTRY,
   PULL_REQUEST_OPEN_DESTINATION_ENTRY,
+  PULL_REQUEST_REFRESH_ENTRY,
   DEFAULT_BROWSER_ENTRY,
   OPEN_SUBAGENTS_IN_PANEL_ENTRY,
   PROACTIVE_AGENT_ENTRY,
@@ -133,7 +134,6 @@ import {
   HIDE_UNCONFIGURED_HARNESSES_ENTRY,
   PEER_SESSION_MESSAGES_ENTRY,
   SHOW_FINAL_ANSWER_ENTRY,
-  PANE_CORNERS_ENTRY,
   TERMINAL_THEME_ENTRY,
   THEME_MODE_ENTRY,
   TRANSCRIPT_VIEW_DEFAULT_ENTRY,
@@ -437,6 +437,12 @@ import {
   type DefaultBrowser,
 } from "@/lib/linkOpenPreferences";
 import { usePullRequestOpenDestinationState } from "@/lib/pullRequestOpenDestination";
+import {
+  isPullRequestRefreshChoice,
+  PULL_REQUEST_REFRESH_CHOICES,
+  PULL_REQUEST_REFRESH_LABELS,
+  pullRequestRefreshPreference,
+} from "@/lib/pullRequestRefreshPreference";
 import { PROACTIVE_AGENT_DISPLAY_NAME } from "@/lib/proactiveInbox";
 import { cn } from "@/lib/utils";
 import {
@@ -524,6 +530,7 @@ export function SettingsPage() {
     >
       {section === "appearance" && <AppearanceSection />}
       {section === "general" && <GeneralSection />}
+      {section === "notifications" && isElectronShell() && <SettingsNotificationsSection />}
       {section === "harnesses" && <SettingsHarnessesSection />}
       {section === "custom-agents" && <SettingsCustomAgentsSection />}
       {section === "git" && <GitSection />}
@@ -727,54 +734,6 @@ function TerminalThemeControl() {
         />
       </SettingsOwner>
     </SettingsItem>
-  );
-}
-
-/** Floating panes or sharp corners on this device; the same setting ⌘K's Pane corners row offers. */
-function PaneCornersControl() {
-  const paneCorners = usePaneCorners();
-  const setting = paneCornersSetting(paneCorners);
-  const current = setting.choices.find((choice) => choice.value === setting.current);
-  return (
-    <SettingsItem entry={PANE_CORNERS_ENTRY} className="flex items-center justify-between gap-4">
-      <SettingsEntryLabel entry={PANE_CORNERS_ENTRY} className="flex-1" />
-      <SettingsOwner entry={PANE_CORNERS_ENTRY}>
-        <Select
-          value={setting.current}
-          onValueChange={(next) => void setting.choose(next)}
-          componentId="settings.appearance.pane_corners"
-          valueHasNoPii
-        >
-          <SelectTrigger
-            {...settingsControlProps(PANE_CORNERS_ENTRY)}
-            data-testid="pane-corners-select"
-            className="w-full sm:w-56"
-          >
-            <SelectValue>{current?.label}</SelectValue>
-          </SelectTrigger>
-          <SelectContent {...settingsOverlayProps(PANE_CORNERS_ENTRY)}>
-            {setting.choices.map((choice) => (
-              <SelectItem
-                key={choice.value}
-                value={choice.value}
-                data-testid={`pane-corners-${choice.value}`}
-              >
-                {choice.label}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-      </SettingsOwner>
-    </SettingsItem>
-  );
-}
-
-function PaneCornersRow() {
-  if (!usePaneCorners().available) return null;
-  return (
-    <div className="mt-4 border-t border-border pt-4">
-      <PaneCornersControl />
-    </div>
   );
 }
 
@@ -1484,7 +1443,6 @@ function AppearanceSection() {
             <div className="mt-4 border-t border-border pt-4">
               <ColorThemeControl />
             </div>
-            <PaneCornersRow />
           </SettingsGroup>
 
           <SettingsGroup title="Chat defaults" testId="settings-group-chat">
@@ -2158,6 +2116,44 @@ function OpenLinksInAppControl() {
   );
 }
 
+/** How often the open pull request refreshes on this device, with the read budget on. */
+function PullRequestRefreshControl() {
+  const choice = pullRequestRefreshPreference.use();
+  return (
+    <SettingsItem
+      entry={PULL_REQUEST_REFRESH_ENTRY}
+      className="flex items-center justify-between gap-4"
+    >
+      <SettingsEntryLabel entry={PULL_REQUEST_REFRESH_ENTRY} className="flex-1" />
+      <SettingsOwner entry={PULL_REQUEST_REFRESH_ENTRY}>
+        <Select
+          value={choice}
+          onValueChange={(next) => {
+            if (isPullRequestRefreshChoice(next)) pullRequestRefreshPreference.write(next);
+          }}
+          componentId="settings.general.pull_request_refresh"
+          valueHasNoPii
+        >
+          <SelectTrigger
+            {...settingsControlProps(PULL_REQUEST_REFRESH_ENTRY)}
+            data-testid="pull-request-refresh-select"
+            className="w-full sm:w-56"
+          >
+            <SelectValue>{PULL_REQUEST_REFRESH_LABELS[choice]}</SelectValue>
+          </SelectTrigger>
+          <SelectContent {...settingsOverlayProps(PULL_REQUEST_REFRESH_ENTRY)}>
+            {PULL_REQUEST_REFRESH_CHOICES.map((value) => (
+              <SelectItem key={value} value={value} data-testid={`pull-request-refresh-${value}`}>
+                {PULL_REQUEST_REFRESH_LABELS[value]}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </SettingsOwner>
+    </SettingsItem>
+  );
+}
+
 /** Where a click on a chat's pull request link opens it; the same setting as ⌘K's row. */
 function PullRequestOpenDestinationControl() {
   const setting = pullRequestOpenDestinationSetting(usePullRequestOpenDestinationState());
@@ -2464,6 +2460,7 @@ function GeneralSection() {
   const globalShortcut = supportsGlobalShortcut();
   const widenWindowForRightSidebar = supportsWidenWindowForRightSidebar();
   const pullRequestsV2 = usePullRequestsV2();
+  const githubReadBudget = isFeatureEnabled(info, "github_read_budget");
   return (
     <Section title="General" description="Configure general Omnigent behavior.">
       <div className="flex flex-col gap-6">
@@ -2504,6 +2501,11 @@ function GeneralSection() {
               supportsBrowser() && <OpenLinksInAppControl />
             )}
             {pullRequestsV2 && <PullRequestOpenDestinationControl />}
+          </SettingsGroup>
+        )}
+        {githubReadBudget && (
+          <SettingsGroup title="Pull requests" testId="settings-group-pull-requests">
+            <PullRequestRefreshControl />
           </SettingsGroup>
         )}
         {chromeBrowserOffered && <ChromeBrowserSettingsGroup />}

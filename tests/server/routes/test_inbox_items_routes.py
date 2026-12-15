@@ -218,12 +218,16 @@ async def test_post_events_follow_the_committed_collision_outcome(
     pending_headers = _from(_session(stores))
     competitor_headers = _from(_session(stores))
     preflight_missed = threading.Event()
+    # Keep the observer off the worker pool used by both requests.
+    preflight_ready = asyncio.Event()
+    loop = asyncio.get_running_loop()
     resume = threading.Event()
 
     def pause_first_preflight(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
         if "inbox_items.dedupe_key =" in statement and not preflight_missed.is_set():
             # The SELECT has executed against an empty key; let the other POST commit.
             preflight_missed.set()
+            loop.call_soon_threadsafe(preflight_ready.set)
             assert resume.wait(timeout=10)
 
     engine = stores.inbox._engine
@@ -234,7 +238,7 @@ async def test_post_events_follow_the_committed_collision_outcome(
                 client.post("/v1/inbox/items", json=_body(), headers=pending_headers)
             )
             try:
-                assert await asyncio.to_thread(preflight_missed.wait, 10)
+                await asyncio.wait_for(preflight_ready.wait(), timeout=10)
                 competitor = await client.post(
                     "/v1/inbox/items",
                     json=_body(expires_at=1 if expired_competitor else None),

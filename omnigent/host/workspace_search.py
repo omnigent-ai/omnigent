@@ -395,7 +395,17 @@ def _git_corpora(search: _FuzzySearch) -> list[PathCorpus]:
     )
 
     def paths(source: list[str], tracked: list[str] | None = None) -> list[str]:
-        beneath = paths_under(source, search.base)
+        if tracked is None and search.base:
+            # The tracked list is sorted, so other folders need not be scanned.
+            start = bisect.bisect_left(source, prefix)
+            beneath = []
+            for index in range(start, len(source)):
+                path = source[index]
+                if not path.startswith(prefix):
+                    break
+                beneath.append(path[len(prefix) :])
+        else:
+            beneath = paths_under(source, search.base)
         if tracked is not None:
             # A file staged since the untracked list was read is in both lists.
             beneath = [path for path in beneath if not _listed(tracked, prefix + path)]

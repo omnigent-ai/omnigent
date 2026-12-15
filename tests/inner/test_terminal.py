@@ -54,7 +54,6 @@ from omnigent.runner.identity import RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR
 from omnigent.runner.resource_registry import trim_terminal_output
 from tests._helpers.egress_ca import prepare_isolated_egress_ca
 from tests._helpers.live_server import terminate_process
-from tests._helpers.polling import poll_until
 from tests._helpers.stdio_jsonrpc import read_json_line
 
 
@@ -1599,55 +1598,48 @@ def test_threaded_watcher_wakes_promptly_from_backoff(
 def test_threaded_idle_watcher_confirms_exit_at_base_cadence_after_backoff(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A backed-off watcher drops to the base cadence to confirm an exit.
-
-    Each failure-confirmation retry must run at the base interval, not the
-    grown backoff ceiling, so a lost terminal is reported within the base
-    window instead of several ceiling-length sleeps.
-    """
+    """A backed-off watcher drops to the base cadence to confirm an exit."""
     monkeypatch.setattr(terminal_mod, "_IDLE_POLL_BACKOFF_AFTER_SECONDS", 0.03)
     monkeypatch.setattr(terminal_mod, "_IDLE_POLL_BACKOFF_MAX_MULTIPLE", 1000.0)
     monkeypatch.setattr(terminal_mod, "_IDLE_POLL_MAX_INTERVAL_SECONDS", 0.5)
     monkeypatch.setenv(terminal_mod._IDLE_POLL_BACKOFF_ENV_VAR, "1")
+    now = 1000.0
+    monkeypatch.setattr(terminal_mod, "time", SimpleNamespace(monotonic=lambda: now))
+    stop = threading.Event()
+
+    def wait(timeout: float) -> bool:
+        nonlocal now
+        now += timeout
+        return False
+
+    # Measure the requested cadence, independent of OS thread scheduling.
+    monkeypatch.setattr(stop, "wait", wait)
     instance = _idle_watch_instance(tmp_path)
     instance._tmux_session_exists_sync = lambda: False  # type: ignore[method-assign]
     quiet_capture_times: list[float] = []
-    failing = {"on": False}
-    first_fail = {"at": 0.0}
+    failed_capture_times: list[float] = []
 
     def _capture() -> tuple[bool, str] | None:
-        if not failing["on"]:
-            quiet_capture_times.append(time.monotonic())
-            return (False, "steady")
-        if first_fail["at"] == 0.0:
-            first_fail["at"] = time.monotonic()
-        return None
+        assert len(quiet_capture_times) + len(failed_capture_times) < 20
+        if failed_capture_times or (
+            len(quiet_capture_times) >= 2
+            and quiet_capture_times[-1] - quiet_capture_times[-2] >= 0.4
+        ):
+            failed_capture_times.append(now)
+            return None
+        quiet_capture_times.append(now)
+        return (False, "steady")
 
     instance._capture_pane_state_or_none = _capture  # type: ignore[method-assign]
     exited = threading.Event()
-    instance.start_idle_watcher_thread(on_exit=exited.set, poll_interval_s=0.01)
-    try:
-        # Let the quiet pane grow the interval to the 0.5s ceiling, then fail
-        # so the exit is confirmed from a fully backed-off state.
-        poll_until(
-            lambda: (
-                len(quiet_capture_times) >= 2
-                and quiet_capture_times[-1] - quiet_capture_times[-2] >= 0.4
-            ),
-            timeout_s=5.0,
-            interval_s=0.05,
-        )
-        quiet_captures = len(quiet_capture_times)
-        failing["on"] = True
-        assert exited.wait(timeout=2.0)
-        exit_latency = time.monotonic() - first_fail["at"]
-    finally:
-        instance._stop_idle_watcher_thread()
-    # Backoff engaged: far fewer than the ~100 base-cadence ticks the ~1s it
-    # takes to reach the ceiling would otherwise produce.
-    assert quiet_captures <= 15
-    # Exit confirmed within the base window, not three ceiling-length sleeps.
-    assert exit_latency < 0.4
+    instance._idle_watch_loop_threaded(stop, on_exit=exited.set, poll_interval_s=0.01)
+
+    assert quiet_capture_times[-1] - quiet_capture_times[-2] == pytest.approx(0.5)
+    assert len(quiet_capture_times) <= 15
+    assert len(failed_capture_times) == 3
+    assert failed_capture_times[1] - failed_capture_times[0] == pytest.approx(0.01)
+    assert failed_capture_times[2] - failed_capture_times[1] == pytest.approx(0.01)
+    assert exited.is_set()
     assert instance.running is False
 
 
@@ -2852,6 +2844,95 @@ async def test_launch_failure_names_silent_exit(
     """A silent tmux failure includes its return code and an explicit reason."""
     message = await _failed_launch_error(tmp_path, monkeypatch, _ProcessWithStdout(returncode=2))
     assert message == "tmux launch failed (rc=2): <tmux produced no output>"
+
+
+@pytest.mark.parametrize("failure", ["thread_refused", "other_runtime", "os_error"])
+async def test_clipboard_worker_refusal_preserves_terminal_launch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    failure: str,
+) -> None:
+    """A refused copy worker must not prevent text work or expose the host clipboard."""
+    bridge = terminal_mod.TerminalClipboardBridge(tmp_path, tmp_path / "tmux.sock")
+    instance = TerminalInstance(
+        name="claude",
+        session_key="main",
+        socket_path=tmp_path / "tmux.sock",
+        private_dir=tmp_path,
+    )
+    instance._clipboard_bridge = bridge
+    instance.lifecycle_trace.transfer_session("conv_clipboard_refusal")
+    start = threading.Thread.start
+    find = shutil.which
+
+    def find_tmux(command: str, mode: int = os.F_OK | os.X_OK, path: str | None = None):
+        return "/test/tmux" if command == "tmux" else find(command, mode, path)
+
+    def start_worker(thread: threading.Thread) -> None:
+        if thread is bridge._thread:
+            if failure == "thread_refused":
+                raise RuntimeError("can't start new thread")
+            if failure == "other_runtime":
+                raise RuntimeError("threads can only be started once")
+            raise OSError(errno.EIO, "clipboard initialization failed")
+        start(thread)
+
+    spawn = AsyncMock(return_value=_SuccessfulProcess())
+    monkeypatch.setattr(threading.Thread, "start", start_worker)
+    monkeypatch.setattr(terminal_mod.shutil, "which", find_tmux)
+    monkeypatch.setattr(
+        terminal_mod,
+        "asyncio",
+        SimpleNamespace(**(vars(asyncio) | {"create_subprocess_exec": spawn})),
+    )
+    try:
+        with caplog.at_level(logging.WARNING, logger=terminal_mod.logger.name):
+            if failure == "thread_refused":
+                await instance.launch(cwd=tmp_path)
+            else:
+                error = RuntimeError if failure == "other_runtime" else OSError
+                with pytest.raises(error):
+                    await instance.launch(cwd=tmp_path)
+        assert bridge._thread is None
+        assert not bridge.socket_path.exists()
+        degraded = [
+            r
+            for r in caplog.records
+            if getattr(r, "event_name", None) == "terminal_clipboard_unavailable"
+        ]
+        if failure != "thread_refused":
+            spawn.assert_not_awaited()
+            assert not degraded
+            return
+        assert instance.running is True
+        spawn.assert_awaited_once()
+        [record] = degraded
+        assert getattr(record, "session_id", None) == "conv_clipboard_refusal"
+        attributes = getattr(record, "attributes", None)
+        assert isinstance(attributes, dict)
+        assert attributes["clipboard_available"] is False
+        assert attributes["reason"] == "thread_start_refused"
+        assert attributes["terminal_launch_id"] == instance.lifecycle_trace.launch_id
+        env = spawn.call_args.kwargs["env"]
+        assert env["PATH"].split(os.pathsep)[0] == str(bridge.bin_dir)
+
+        def copy_with_private_helper() -> subprocess.CompletedProcess[bytes]:
+            return subprocess.run(
+                [str(bridge.bin_dir / "pbcopy")],
+                input=b"private text",
+                capture_output=True,
+                env=env,
+                check=False,
+                timeout=5,
+            )
+
+        copied = await asyncio.to_thread(copy_with_private_helper)
+        assert copied.returncode == 1
+        assert copied.stdout == b""
+        assert b"Could not send text to the terminal clipboard bridge" in copied.stderr
+    finally:
+        await instance.close()
 
 
 @pytest.mark.parametrize("launch_fails", [False, True])

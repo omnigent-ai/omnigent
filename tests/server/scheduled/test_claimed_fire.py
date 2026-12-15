@@ -1785,7 +1785,9 @@ async def test_sandbox_that_never_registers_is_abandoned_and_torn_down(
     release_hint = threading.Event()
     event_loop_thread = threading.get_ident()
     hint_threads: list[int] = []
-    monkeypatch.setattr(managed_hosts, "PROVIDER_RECOVERY_HINT_TIMEOUT_S", 0.01)
+    # Only the deliberately blocked provider needs a shortened hint deadline.
+    if hint_outcome == "blocked":
+        monkeypatch.setattr(managed_hosts, "PROVIDER_RECOVERY_HINT_TIMEOUT_S", 0.01)
 
     def hint() -> str | None:
         hint_threads.append(threading.get_ident())

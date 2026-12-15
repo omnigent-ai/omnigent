@@ -550,6 +550,32 @@ def test_runner_hold_reports_renew_only_the_held_entrys_lease(
     assert pending_inputs.mark_delivery_held("conv", stable_id) is None
 
 
+def test_heartbeat_renewal_is_metadata_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    A heartbeat renews live queued leases without evicting or refreshing others.
+
+    Renewal leaves expired entries to the eviction paths and does not refresh a
+    cancelled entry, which must expire on its own lease. The index dict is read
+    directly because every public reader already hides expired entries.
+    """
+    clock = [1000.0]
+    monkeypatch.setattr(pending_inputs, "_now", lambda: clock[0])
+    stale = pending_inputs.record("conv", [_text_block("stale")])
+    clock[0] += 100
+    cancelled = pending_inputs.record("conv", [_text_block("cancelled")], stable_id="c" * 32)
+    pending_inputs.mark_interrupted("conv", [cancelled])
+    clock[0] += 500
+    live = pending_inputs.record("conv", [_text_block("live")])
+
+    clock[0] += 1  # stale is 601 s old, cancelled 501 s, live 1 s
+    pending_inputs.renew_queued("conv")
+    assert set(pending_inputs._pending["conv"]) == {stale, cancelled, live}
+
+    clock[0] += pending_inputs._TTL_S  # cancelled 1101 s old: expired unless renewal refreshed it
+    assert pending_inputs.pending_id_for_stable_id("conv", "c" * 32) is None
+    assert [entry["pending_id"] for entry in pending_inputs.snapshot_for("conv")] == [live]
+
+
 @pytest.mark.parametrize(
     "text,stage,interrupted,retained",
     [

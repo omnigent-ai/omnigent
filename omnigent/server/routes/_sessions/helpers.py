@@ -360,7 +360,7 @@ from omnigent.server.schemas import (
 )
 from omnigent.server.session_instructions import (
     current_session_skills,
-    with_session_instructions,
+    session_init_payload_with_window,
 )
 from omnigent.server.session_metadata_logging import harness_attributes
 from omnigent.server.session_provenance import with_execution_source
@@ -4244,7 +4244,10 @@ def _find_claude_native_subagent_child(
     after: str | None = None
     while True:
         page = conversation_store.find_sub_agent_children_by_label_page(
-            parent_id, {_CLAUDE_NATIVE_SUBAGENT_ID_LABEL_KEY: [subagent_id]}, after=after
+            parent_id,
+            {_CLAUDE_NATIVE_SUBAGENT_ID_LABEL_KEY: [subagent_id]},
+            after=after,
+            include_archived=True,
         )
         for child in page.data:
             if child.labels.get(_CLAUDE_NATIVE_SUBAGENT_ID_LABEL_KEY) == subagent_id:
@@ -4275,7 +4278,10 @@ def _find_acp_subagent_child(
     after: str | None = None
     while True:
         page = conversation_store.find_sub_agent_children_by_label_page(
-            parent_id, {_ACP_SUBAGENT_ID_LABEL_KEY: [subagent_id]}, after=after
+            parent_id,
+            {_ACP_SUBAGENT_ID_LABEL_KEY: [subagent_id]},
+            after=after,
+            include_archived=True,
         )
         for child in page.data:
             if child.labels.get(_ACP_SUBAGENT_ID_LABEL_KEY) == subagent_id:
@@ -4428,6 +4434,7 @@ def _find_subagent_child_by_title(
         page = conversation_store.list_conversations(
             kind="sub_agent",
             parent_conversation_id=parent_id,
+            title=title,
             limit=100,
             after=after,
             include_archived=include_archived,
@@ -4816,7 +4823,10 @@ def _find_codex_native_subagent_child(
     after: str | None = None
     while True:
         page = conversation_store.find_sub_agent_children_by_label_page(
-            parent_id, {_CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY: [thread_id]}, after=after
+            parent_id,
+            {_CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY: [thread_id]},
+            after=after,
+            include_archived=True,
         )
         for child in page.data:
             if child.labels.get(_CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY) == thread_id:
@@ -5116,7 +5126,10 @@ def _find_devin_native_subagent_child(
     after: str | None = None
     while True:
         page = conversation_store.find_sub_agent_children_by_label_page(
-            parent_id, {_DEVIN_NATIVE_SUBAGENT_AGENT_ID_LABEL_KEY: [agent_id]}, after=after
+            parent_id,
+            {_DEVIN_NATIVE_SUBAGENT_AGENT_ID_LABEL_KEY: [agent_id]},
+            after=after,
+            include_archived=True,
         )
         for child in page.data:
             if child.labels.get(_DEVIN_NATIVE_SUBAGENT_AGENT_ID_LABEL_KEY) == agent_id:
@@ -12601,6 +12614,7 @@ def _reject_server_reserved_label_seed(
     if any(key.startswith(FAMILY_PIN_LABEL_PREFIX) for key in labels):
         raise OmnigentError("Family pins are server-owned", code=ErrorCode.INVALID_INPUT)
     from omnigent.stores.conversation_store import (
+        AUTO_COMPACT_WINDOW_LABEL_KEY,
         FACTORY_STARTED_BY_LABEL_KEY,
         FACTORY_STOPPED_BY_LABEL_KEY,
         PROJECT_IDENTITY_LABEL_KEY,
@@ -12627,6 +12641,13 @@ def _reject_server_reserved_label_seed(
         raise OmnigentError(
             "The project identity label is server-owned", code=ErrorCode.INVALID_INPUT
         )
+    if AUTO_COMPACT_WINDOW_LABEL_KEY in labels:
+        if not at_creation:
+            raise OmnigentError(
+                "The auto-compaction window is server-owned", code=ErrorCode.INVALID_INPUT
+            )
+        # Clients copy a snapshot's labels on /clear; the server sets the window itself.
+        del labels[AUTO_COMPACT_WINDOW_LABEL_KEY]
     for key in list(labels):
         if key.startswith(LOOP_TIMER_LABEL_PREFIX):
             if not at_creation:
@@ -12984,6 +13005,63 @@ def _delete_stored_session_bundle_after_failure(
         )
 
 
+_MAX_OWNER_LINEAGE_DEPTH = 32
+
+
+def _lineage_session_owner(
+    conversation_store: ConversationStore, conv: Conversation
+) -> str | None:
+    """Return the nearest owner grant in the session lineage, if known."""
+    current = conv
+    for _ in range(_MAX_OWNER_LINEAGE_DEPTH):
+        owner = conversation_store.get_session_owner(current.id, owner_only=True)
+        if owner is not None:
+            return owner
+        if current.parent_conversation_id is None:
+            return None
+        parent = conversation_store.get_conversation(current.parent_conversation_id)
+        if parent is None:
+            return None
+        current = parent
+    return None
+
+
+def _runner_launch_owner(
+    conversation_store: ConversationStore, conv: Conversation, runner_id: str
+) -> str | None:
+    """Return the owner of the topmost session bound to the runner."""
+    top = conv
+    for _ in range(_MAX_OWNER_LINEAGE_DEPTH):
+        parent_id = top.parent_conversation_id
+        parent = conversation_store.get_conversation(parent_id) if parent_id is not None else None
+        if parent is None or parent.runner_id != runner_id:
+            return conversation_store.get_session_owner(top.id, owner_only=True)
+        top = parent
+    return None
+
+
+async def _inheritable_parent_runner_id(
+    parent_conv: Conversation,
+    *,
+    user_id: str | None,
+    runner_router: RunnerRouter | None,
+    conversation_store: ConversationStore,
+) -> str | None:
+    """Return the parent's runner only when its owner permits inheritance."""
+    runner_id = parent_conv.runner_id
+    if runner_id is None or user_id is None or runner_router is None:
+        return runner_id
+    runner_owner = runner_router.runner_owner(runner_id)
+    if runner_owner is None:
+        # Offline runners take their owner from the launch session.
+        runner_owner = await asyncio.to_thread(
+            _runner_launch_owner, conversation_store, parent_conv, runner_id
+        )
+    if runner_owner is None or runner_owner != user_id:
+        return None
+    return runner_id
+
+
 async def _authorize_bundled_parent_and_inherit_runner(
     parent_session_id: str,
     *,
@@ -13029,11 +13107,12 @@ async def _authorize_bundled_parent_and_inherit_runner(
     )
     if parent_conv is None:
         return None, None
-    inherited_runner_id = parent_conv.runner_id
-    if inherited_runner_id is not None and user_id is not None and runner_router is not None:
-        runner_owner = runner_router.runner_owner(inherited_runner_id)
-        if runner_owner is not None and runner_owner != user_id:
-            return parent_conv, None
+    inherited_runner_id = await _inheritable_parent_runner_id(
+        parent_conv,
+        user_id=user_id,
+        runner_router=runner_router,
+        conversation_store=conversation_store,
+    )
     return parent_conv, inherited_runner_id
 
 
@@ -13090,7 +13169,7 @@ async def _notify_runner_of_bundled_child(
                 # The route forwards any initial input itself right after
                 # this notify, so a recovery turn would run it twice.
                 body = await with_execution_source(
-                    await with_session_instructions(
+                    await session_init_payload_with_window(
                         build_runner_session_init_payload(
                             conversation,
                             server_version=VERSION,
@@ -14467,6 +14546,7 @@ __all__ = [
     "_hold_model_options_after_failure",
     "_host_model_options_via_registry",
     "_if_none_match_matches",
+    "_inheritable_parent_runner_id",
     "_inherited_parent_permission_launch_args",
     "_invalidate_runner_backed_snapshot_state",
     "_is_acp_executor_harness",
@@ -14479,6 +14559,7 @@ __all__ = [
     "_latest_assistant_text_from_store",
     "_latest_message_preview",
     "_launch_runner_on_host",
+    "_lineage_session_owner",
     "_load_agent_spec_for_session",
     "_load_model_options",
     "_load_model_options_from_host",
@@ -14590,6 +14671,7 @@ __all__ = [
     "_resolve_subagent_spec",
     "_resource_event_item_from_sse",
     "_routing_decision_item_from_sse",
+    "_runner_launch_owner",
     "_same_provider_family",
     "_same_provider_family_impl",
     "_scope_muted_label_seed",
