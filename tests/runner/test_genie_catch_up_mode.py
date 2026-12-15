@@ -144,3 +144,80 @@ async def test_a_crash_recovery_turn_spawns_genie_in_the_sessions_mode() -> None
     assert pm.get_client_calls, "the recovery turn spawned no harness"
     modes = {env["HARNESS_GENIE_PERMISSION_MODE"] for _conv, _harness, env in pm.get_client_calls}
     assert modes == {"ask-for-approval"}
+
+
+class _LegacySessionServerClient(_RecordingServerClient):
+    """A legacy server: init carries no snapshot, so the runner reads the session itself."""
+
+    def __init__(self, session_status: int, session_body: dict[str, Any]) -> None:
+        super().__init__()
+        self._session_status = session_status
+        self._session_body = session_body
+
+    async def get(self, url: str, **kwargs: Any) -> _CatchUpServerClient._Resp:
+        if url.rstrip("/") == f"/v1/sessions/{SESSION_ID}":
+            self.get_urls.append(url)
+            response = self._Resp(self._session_body)
+            response.status_code = self._session_status
+            return response
+        return await super().get(url, **kwargs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "body", "expected"),
+    [
+        (
+            200,
+            {"terminal_launch_args": ["--genie-permission-mode", "approve-for-me"]},
+            "approve-for-me",
+        ),
+        (200, {}, "full-access"),
+        # A failed read can't show the session is unflagged, so it asks.
+        (500, {}, "ask-for-approval"),
+    ],
+)
+async def test_a_legacy_init_reads_the_mode_from_the_session_or_asks(
+    status: int, body: dict[str, Any], expected: str
+) -> None:
+    from omnigent.runner.app import _session_histories_ref
+
+    server_client = _LegacySessionServerClient(status, body)
+    spec = _make_spec(harness="genie")
+    sse_frames = [
+        _sse({"type": "response.created", "response": {"id": "resp_1"}}),
+        _sse({"type": "response.completed", "response": {"id": "resp_1"}}),
+    ]
+    pm = _FakeProcessManager(_ScriptedHarnessClient(sse_frames))
+
+    async def _resolver(agent_id: str, session_id: str | None = None) -> Any:
+        del agent_id, session_id
+        return spec
+
+    app = create_runner_app(
+        process_manager=pm,  # type: ignore[arg-type]
+        spec_resolver=_resolver,
+        server_client=server_client,  # type: ignore[arg-type]
+    )
+    async with _runner_client(app) as client:
+        init_resp = await client.post(
+            "/v1/sessions",
+            json={"session_id": SESSION_ID, "agent_id": AGENT_ID, "sub_agent_name": None},
+        )
+        assert init_resp.status_code in (200, 201), init_resp.text
+        _session_histories_ref[SESSION_ID] = []
+        server_client.expose_item = True
+        spawns_before_catch_up = len(pm.get_client_calls)
+        try:
+            await app.state.catch_up_scan()
+            for _ in range(100):
+                if len(pm.get_client_calls) > spawns_before_catch_up:
+                    break
+                await asyncio.sleep(0.01)
+        finally:
+            _session_histories_ref.pop(SESSION_ID, None)
+
+    assert len(pm.get_client_calls) > spawns_before_catch_up, "catch-up turn spawned no harness"
+    _conv, _harness, env = pm.get_client_calls[-1]
+    assert env is not None
+    assert env["HARNESS_GENIE_PERMISSION_MODE"] == expected

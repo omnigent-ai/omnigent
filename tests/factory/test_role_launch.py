@@ -35,6 +35,27 @@ def test_role_defaults_keep_approval_review(
     assert role_relaunch_args(harness, ROLE, None) == expected
 
 
+@pytest.mark.parametrize(
+    ("mode", "expected_mode"),
+    [
+        (None, "ask-for-approval"),
+        ("ask-for-approval", "ask-for-approval"),
+        ("approve-for-me", "approve-for-me"),
+    ],
+)
+def test_a_genie_role_keeps_an_explicit_flag(mode: str | None, expected_mode: str) -> None:
+    """Genie runs with full access without its flag, so a role never relaunches flagless."""
+    expected = PERMISSION_LAUNCH_ARGS["genie"][expected_mode]
+    assert role_permission_args("genie", mode) == expected
+    assert role_relaunch_args("genie", ROLE, expected) == expected
+    assert (
+        role_relaunch_args("genie", ROLE, None)
+        == PERMISSION_LAUNCH_ARGS["genie"]["ask-for-approval"]
+    )
+    with pytest.raises(OmnigentError, match="skips approval"):
+        role_permission_args("genie", "full-access")
+
+
 @pytest.mark.parametrize("mode", ["ask-for-approval", "approve-for-me", "read-only"])
 def test_explicit_codex_role_modes_survive_relaunch(mode: str) -> None:
     expected = PERMISSION_LAUNCH_ARGS["codex-native"][mode]
