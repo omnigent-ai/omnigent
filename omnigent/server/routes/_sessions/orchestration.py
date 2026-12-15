@@ -9187,6 +9187,7 @@ async def _forward_event_to_runner(
     sender_context: bool = False,
     notice_sender: str | None = None,
     notice_harness: str | None = None,
+    parent_conversation: Conversation | None = None,
 ) -> str:
     """
     Persist a user event and forward it to the runner.
@@ -9467,9 +9468,11 @@ async def _forward_event_to_runner(
     _parent_routing_on = False
     _parent_conv: Conversation | None = None
     if conv.parent_conversation_id is not None:
-        _parent_conv = await asyncio.to_thread(
-            conversation_store.get_conversation, conv.parent_conversation_id
-        )
+        _parent_conv = parent_conversation
+        if _parent_conv is None or _parent_conv.id != conv.parent_conversation_id:
+            _parent_conv = await asyncio.to_thread(
+                conversation_store.get_conversation, conv.parent_conversation_id
+            )
         _parent_routing_on = _parent_conv is not None and subagent_routing_enabled(
             _parent_conv.subagent_routing_override
         )
@@ -10159,6 +10162,7 @@ async def _dispatch_session_event_to_runner_impl(
     sender_context: bool = False,
     notice_sender: str | None = None,
     notice_harness: str | None = None,
+    parent_conversation: Conversation | None = None,
 ) -> _SessionEventDispatchResult:
     """
     Forward an item-event to the runner with harness-aware dispatch.
@@ -10407,9 +10411,14 @@ async def _dispatch_session_event_to_runner_impl(
         _native_parent_routing_on = False
         _native_parent_conv: Conversation | None = None
         if conv.parent_conversation_id is not None:
-            _native_parent_conv = await asyncio.to_thread(
-                conversation_store.get_conversation, conv.parent_conversation_id
-            )
+            _native_parent_conv = parent_conversation
+            if (
+                _native_parent_conv is None
+                or _native_parent_conv.id != conv.parent_conversation_id
+            ):
+                _native_parent_conv = await asyncio.to_thread(
+                    conversation_store.get_conversation, conv.parent_conversation_id
+                )
             _native_parent_routing_on = (
                 _native_parent_conv is not None
                 and subagent_routing_enabled(_native_parent_conv.subagent_routing_override)
@@ -10647,6 +10656,7 @@ async def _dispatch_session_event_to_runner_impl(
         sender_context=sender_context,
         notice_sender=notice_sender,
         notice_harness=notice_harness,
+        parent_conversation=parent_conversation,
     )
     return _SessionEventDispatchResult(item_id=item_id, pending_id=None)
 
@@ -15733,10 +15743,6 @@ async def _create_session_from_existing_agent(
             )
             # Dispatch (not a plain forward) so native-terminal sessions take the
             # single-writer bypass — otherwise the forwarder's echo duplicates the kickoff.
-            # The agent is already loaded here, so the harness is read once for all items.
-            notice_harness = await asyncio.to_thread(
-                _resolve_harness, target, agent=agent, agent_cache=agent_cache
-            )
             for item in items:
                 pending_background_title = prepare_background_session_title(
                     coordinator=background_title_coordinator,
@@ -15756,8 +15762,6 @@ async def _create_session_from_existing_agent(
                         file_store=file_store,
                         artifact_store=artifact_store,
                         created_by=_attribution_user(user_id),
-                        sender_context=True,
-                        notice_harness=notice_harness,
                         runner_router=runner_router,
                         host_store=getattr(request.app.state, "host_store", None),
                         background_titles_enabled=background_session_titles_enabled(

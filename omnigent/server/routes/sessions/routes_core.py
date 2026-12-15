@@ -144,9 +144,6 @@ from omnigent.server.proactive_agent import (
 from omnigent.server.routes._agent_origin import is_agent_connection
 from omnigent.server.routes._auth_helpers import SessionAccess
 from omnigent.server.routes._auth_helpers import (
-    attribution_user as _attribution_user,
-)
-from omnigent.server.routes._auth_helpers import (
     get_permission_level as _get_permission_level,
 )
 from omnigent.server.routes._auth_helpers import (
@@ -1108,7 +1105,6 @@ def register_core_routes(
                     }
                 }
             )
-        verified_person = _attribution_user(_get_user_id(request, auth_provider))
         await startup.enqueue(
             session_id,
             event,
@@ -1116,13 +1112,6 @@ def register_core_routes(
             headers=request.headers,
             first=first,
             sender_session_id=sender_session_id,
-            sender_is_person=(
-                verified_person is not None
-                and verified_person == user_id
-                and sender_session_id is None
-                and not request_from_agent(request)
-                and event.workflow_run_id is None
-            ),
         )
         if not first:
             await startup.deliver_pending(request.app, session_id)

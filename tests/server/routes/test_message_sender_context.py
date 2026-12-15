@@ -9,7 +9,7 @@ import sys
 from collections import Counter
 from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import httpx
 import pytest
@@ -196,7 +196,11 @@ async def test_delivery_names_the_sender_without_changing_typed_text(
         cwd=tmp_path,
         bridge_dir=tmp_path,
     )
-    assert [r["message"]["content"] for r in records if r["type"] == "user"] == [text]
+    assert [
+        cast(dict[str, Any], record["message"])["content"]
+        for record in records
+        if record["type"] == "user"
+    ] == [text]
 
 
 @pytest.mark.parametrize("first_enabled", [False, True])
@@ -325,7 +329,9 @@ async def test_undelivered_claude_native_message_stores_the_typed_text(
     assert framework_notices(sent[-1]["content"]) == [sender_notice(BOB)]
     failure = _prompt_wait_expired_failure(sent[-1])
     pending_inputs.reset_for_tests()
-    await _settle_input_only_failure(store, conv.id, failure, failure["response"]["id"])
+    await _settle_input_only_failure(
+        store, conv.id, failure, cast(dict[str, Any], failure["response"])["id"]
+    )
     [saved] = store.list_items(conv.id, type="message").data
     assert saved.data.content == typed
 
@@ -847,12 +853,9 @@ def test_harnesses_without_notice_support_get_the_message_as_typed(harness: str)
     delivered = runner_message_content(typed, BOB, harness)
     assert delivered == typed
     if harness == "pi":
-        assert _split_pi_prompt(
-            _normalize_message_content(delivered, preserve_content_blocks=True)
-        ) == (
-            "ship it",
-            [],
-        )
+        normalized = _normalize_message_content(delivered, preserve_content_blocks=True)
+        assert isinstance(normalized, list)
+        assert _split_pi_prompt(normalized) == ("ship it", [])
 
 
 def test_claude_sdk_spelling_with_underscore_still_names_the_sender() -> None:
@@ -980,11 +983,80 @@ async def test_each_sender_reaches_the_agent_input_in_one_shared_session(
     ]
 
 
+@pytest.mark.parametrize(
+    "input_field,runner_creation",
+    [("initial_items", True), ("initial_input", False), ("initial_items", False)],
+    ids=["runner-items", "person-input", "person-items"],
+)
+async def test_creation_inputs_do_not_name_a_person_but_live_messages_do(
+    sender_session: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    input_field: str,
+    runner_creation: bool,
+) -> None:
+    from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
+    from omnigent.server.routes import sessions as sessions_mod
+    from omnigent.server.routes.sessions import routes_events as events_mod
+    from tests.server.helpers import create_test_agent
+
+    app, store, parent, runner, sent = sender_session
+    app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "-factory"})
+    app.state.startup_inputs = app.state.session_inputs
+
+    async def runner_client(*_args: Any, **_kwargs: Any) -> httpx.AsyncClient:
+        return runner
+
+    async def relay_ready(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr(sessions_mod, "_get_runner_client", runner_client)
+    monkeypatch.setattr(sessions_mod, "_ensure_runner_relay_ready", relay_ready)
+    monkeypatch.setattr(events_mod, "_ensure_runner_relay_ready", relay_ready)
+    store.set_runner_id(parent.id, token_bound_runner_id("runner-token"))
+    typed = [{"type": "input_text", "text": "Please investigate this failure."}]
+    event = {"type": "message", "data": {"role": "user", "content": typed}}
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://server",
+        headers={"X-Forwarded-Email": ALICE},
+    ) as client:
+        agent = await create_test_agent(client)
+        response = await client.post(
+            "/v1/sessions",
+            headers={RUNNER_TUNNEL_TOKEN_HEADER: "runner-token"} if runner_creation else {},
+            json={
+                "agent_id": agent["id"],
+                "parent_session_id": parent.id,
+                "harness_override": "openai-agents",
+                **(
+                    {"host_type": "managed", "initial_input": event}
+                    if input_field == "initial_input"
+                    else {"initial_items": [event]}
+                ),
+            },
+        )
+        assert response.status_code == 201, response.text
+        session_id = response.json()["id"]
+        if input_field == "initial_input":
+            [saved] = store.list_pending_inputs(session_id)
+            await app.state.startup_inputs._deliver(app, session_id, saved)
+        [turn] = [event for event in sent if event.get("type") == "message"]
+        assert turn["content"] == typed
+        assert framework_notices(turn["content"]) == []
+        [stored] = store.list_items(session_id, type="message").data
+        assert stored.created_by == ALICE
+
+        live = await client.post(f"/v1/sessions/{session_id}/events", json=event)
+        assert live.is_success, live.text
+        assert sent[-1]["content"] == with_notice(typed, ALICE)
+
+
 # A parent session's message to its child names the parent's id, role and principal, read from
 # the parent's record. A claimed parent that is not the child's stored parent names no one.
 @pytest.mark.parametrize("claim", ["parent", "unrelated"])
+@pytest.mark.parametrize("harness", ["openai-agents", "claude-native"])
 async def test_parent_message_to_child_names_the_parent_session(
-    sender_session: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, claim: str
+    sender_session: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, claim: str, harness: str
 ) -> None:
     from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
     from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER
@@ -1005,12 +1077,18 @@ async def test_parent_message_to_child_names_the_parent_session(
 
     monkeypatch.setattr(sessions_mod, "_get_runner_client", runner_client)
     monkeypatch.setattr(events_mod, "_ensure_runner_relay_ready", relay_ready)
+    from unittest.mock import AsyncMock, patch
+
+    monkeypatch.setattr(
+        events_mod, "_ensure_runner_session_initialized", AsyncMock(return_value=True)
+    )
     permissions = SqlAlchemyPermissionStore(db_uri)
     parent = store.create_conversation(title="Parent")
     child = store.create_conversation(title="Child", parent_conversation_id=parent.id)
     unrelated = store.create_conversation(title="Unrelated")
     store.set_labels(parent.id, {PROJECT_IDENTITY_LABEL_KEY: "identity-7", _TURN_ACTOR_LABEL: BOB})
-    store.update_conversation(child.id, harness_override="openai-agents")
+    store.update_conversation(child.id, harness_override=harness)
+    store.set_task_summary(child.id, "Child task")
     for session in (parent, child):
         permissions.grant(ALICE, session.id, LEVEL_OWNER)
     permissions.grant(BOB, child.id, LEVEL_EDIT)
@@ -1023,20 +1101,32 @@ async def test_parent_message_to_child_names_the_parent_session(
         "from_session_id": claimed,
         "data": {"role": "user", "content": [{"type": "input_text", "text": "status?"}]},
     }
+    dispatch = events_mod._dispatch_session_event_to_runner
+    parent_reads: list[str] = []
+
+    async def dispatch_with_parent_reads(*args: Any, **kwargs: Any) -> Any:
+        with patch.object(
+            SqlAlchemyConversationStore,
+            "get_conversation",
+            autospec=True,
+            side_effect=SqlAlchemyConversationStore.get_conversation,
+        ) as get_conversation:
+            result = await dispatch(*args, **kwargs)
+        parent_reads.extend(
+            call.args[1] for call in get_conversation.call_args_list if call.args[1] == parent.id
+        )
+        return result
+
+    monkeypatch.setattr(
+        events_mod, "_dispatch_session_event_to_runner", dispatch_with_parent_reads
+    )
     runner_headers = {RUNNER_TUNNEL_TOKEN_HEADER: "runner-token"}
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://server"
     ) as runner_post:
-        with recorded_statements(db_uri) as baseline:
-            await runner_post.post(
-                f"/v1/sessions/{child.id}/events",
-                json={k: v for k, v in body.items() if k != "from_session_id"},
-                headers=runner_headers,
-            )
-        with recorded_statements(db_uri) as claimed:
-            response = await runner_post.post(
-                f"/v1/sessions/{child.id}/events", json=body, headers=runner_headers
-            )
+        response = await runner_post.post(
+            f"/v1/sessions/{child.id}/events", json=body, headers=runner_headers
+        )
     assert response.is_success, response.text
 
     expected = (
@@ -1045,13 +1135,9 @@ async def test_parent_message_to_child_names_the_parent_session(
         else []
     )
     assert framework_notices(sent[-1]["content"]) == expected
-    # Only a valid claim reads the parent, and it reads just the two labels its note uses.
-    assert len(_label_reads(claimed, filtered=False)) == len(
-        _label_reads(baseline, filtered=False)
-    )
-    assert len(_label_reads(claimed, filtered=True)) == len(
-        _label_reads(baseline, filtered=True)
-    ) + (1 if claim == "parent" else 0)
+
+    # Routing reuses a verified sender's parent; otherwise it loads the parent itself.
+    assert parent_reads == ([] if claim == "parent" else [parent.id])
 
 
 # SDK history replay after a runner restart carries no sender note, with Factory on or off, and
