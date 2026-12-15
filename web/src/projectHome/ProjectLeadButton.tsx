@@ -1,17 +1,19 @@
 import { useEffect, useLayoutEffect, useRef } from "react";
 import { toast } from "sonner";
-import { useNavigate, useSearchParams } from "@/lib/routing";
+import { useNavigate, useReplaceSearchParams, useSearchParams } from "@/lib/routing";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { FactoryAvatar } from "./FactoryAvatar";
 import {
   projectBoardSessionPanelSearch,
+  projectToolSearch,
   sessionPanelSurfaceChanged,
   PROJECT_LEAD_TRIGGER_ATTRIBUTE,
+  PROJECT_OPEN_LEAD_PARAM,
   PROJECT_PANEL_SESSION_PARAM,
   PROJECT_PANEL_TICKET_PARAM,
 } from "./projectHomeNavigation";
-import { useFactoryLead } from "./useFactoryLead";
+import { useFactoryLead, useFactoryLeadStarting } from "./useFactoryLead";
 
 /** Whether the URL names a current team session as the project's open side panel. */
 export function isProjectSessionPanelOpen(search: URLSearchParams, sessionId: string): boolean {
@@ -96,6 +98,29 @@ export function useProjectLeadToggle(
   }
 
   return { lead, sessionId, open, toggle };
+}
+
+/**
+ * Answers a board link that asks for the Lead's chat: it opens beside the board once the Lead
+ * has a session. While the Lead's session starts it waits; a Lead with none opens the Team tool,
+ * which lists it with the way to start it.
+ */
+export function useProjectLeadRequest(projectId: string) {
+  const [search] = useSearchParams();
+  const replaceSearch = useReplaceSearchParams();
+  const requested = search.has(PROJECT_OPEN_LEAD_PARAM);
+  const { lead, isError, isFetching, isSuccess } = useFactoryLead(projectId, requested);
+  const starting = useFactoryLeadStarting(projectId);
+  const sessionId = lead?.active_session_id ?? null;
+  const noSession = isSuccess && !isFetching && !starting && sessionId === null;
+  useEffect(() => {
+    if (!requested || (sessionId === null && !noSession && !isError)) return;
+    const next = new URLSearchParams(search);
+    next.delete(PROJECT_OPEN_LEAD_PARAM);
+    if (sessionId !== null)
+      replaceSearch(new URLSearchParams(projectBoardSessionPanelSearch(next, sessionId)));
+    else replaceSearch(isError ? next : projectToolSearch(next, "team"));
+  }, [requested, sessionId, noSession, isError, search, replaceSearch]);
 }
 
 /** The phone header's Lead button, since phones don't show the board's tool rail. */

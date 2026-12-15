@@ -472,6 +472,7 @@ import { isCanvasPathname } from "@/canvas/canvasNavigation";
 import {
   PROJECT_ID_PARAM,
   projectHomePath,
+  projectLeadHomePath,
   projectNameFromHomePath,
 } from "@/projectHome/projectHomeNavigation";
 import {
@@ -1273,12 +1274,15 @@ function SidebarImpl({
   const navigate = useNavigate();
   const projectKanban = useProjectKanbanEnabled();
   const location = useLocation();
-  const openProjectHome = useStableCallback((projectName: string, projectId?: string) => {
-    const target = projectHomePath(projectName, projectId);
-    const currentId = new URLSearchParams(location.search).get(PROJECT_ID_PARAM);
-    if (projectName !== projectHomeName || currentId !== (projectId ?? null)) navigate(target);
-    if (isMobileViewport() && !isSideBySideSidebarViewport()) onClose();
-  });
+  const openProjectHome = useStableCallback(
+    (projectName: string, projectId?: string, { openLead = false } = {}) => {
+      const currentId = new URLSearchParams(location.search).get(PROJECT_ID_PARAM);
+      if (openLead) navigate(projectLeadHomePath(projectName, projectId));
+      else if (projectName !== projectHomeName || currentId !== (projectId ?? null))
+        navigate(projectHomePath(projectName, projectId));
+      if (isMobileViewport() && !isSideBySideSidebarViewport()) onClose();
+    },
+  );
   const automationsEnabled = useAutomationsEnabled();
 
   // On /settings the card keeps its chrome but swaps the conversation list
@@ -2743,7 +2747,11 @@ interface ConversationListProps {
   /** Project whose home page is open, if any. */
   projectHomeName: string | null;
   /** Opens a project's home; when set, clicking a project row opens it instead of toggling. */
-  onOpenProjectHome?: (projectName: string, projectId?: string) => void;
+  onOpenProjectHome?: (
+    projectName: string,
+    projectId?: string,
+    options?: { openLead?: boolean },
+  ) => void;
   activeTab: SidebarTab;
   onActiveTabChange: (tab: SidebarTab) => void;
   ownerFilter: SidebarOwnerFilter;
@@ -3515,6 +3523,14 @@ function ConversationList({
       return next;
     });
   }, []);
+  // A new project also opens its page; a Factory one opens with its Lead's chat beside the board.
+  const openCreatedProject = useCallback(
+    (projectName: string, { factory }: { factory: boolean }) => {
+      expandProject(projectName);
+      onOpenProjectHome?.(projectName, undefined, { openLead: factory });
+    },
+    [expandProject, onOpenProjectHome],
+  );
   // Expansion is keyed by name, so carry it over a rename; otherwise the
   // renamed folder reopens collapsed, listing only the open session.
   const renameExpandedProject = useCallback((oldName: string, newName: string) => {
@@ -4626,7 +4642,7 @@ function ConversationList({
                               expansion={projectControls.expansion}
                               onExpansion={runProjectExpansion}
                               selectProjectSessions={selectEntry.projectMenuItem}
-                              onProjectCreated={expandProject}
+                              onProjectCreated={openCreatedProject}
                               onEnterSelectionMode={() => onEnterSelectionMode("projects")}
                             />
                             {selectEntry.projectsHeaderButton && selectSessionsButton}
@@ -5583,7 +5599,7 @@ function ProjectHeaderActions({
   onExpansion: (id: ProjectExpansionId) => void;
   /** Whether the menu's Select sessions item shows, as `selectSessionsEntry` decides. */
   selectProjectSessions: boolean;
-  onProjectCreated: (projectName: string) => void;
+  onProjectCreated: (projectName: string, created: { factory: boolean }) => void;
   onEnterSelectionMode: () => void;
 }) {
   const sortReason = sortChoices.find((choice) => !choice.availability.available)?.availability;

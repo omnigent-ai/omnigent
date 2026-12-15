@@ -1,7 +1,16 @@
 // Ticket board journeys guard permissions, live updates, editing and responsive panel navigation.
 import { useState } from "react";
 import { toast } from "sonner";
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { chooseSummaryWindow } from "@/test/summaryWindow";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -50,6 +59,7 @@ import { resetSharedWidthStoreForTesting } from "@/hooks/useResizablePanel";
 import { SidebarDataProvider } from "@/hooks/useSidebarData";
 import { readPanelSizePreference } from "@/lib/panelSizePreferences";
 import { projectTicketChatSearch } from "./projectHomeNavigation";
+import { useStartFactoryLead } from "./useFactoryLead";
 import { SIGNED_OUT_DRAFT_OWNER } from "@/lib/workspaceDraftOwner";
 import { dropFactoryDrafts } from "./factoryTicketDrafts";
 import {
@@ -5760,7 +5770,84 @@ function serveRoster(...roles: Record<string, unknown>[]) {
       : undefined;
 }
 
+/** Answers the project's identities with just the Lead, whose session is *sessionId*. */
+function serveLeadSession(sessionId: string | null) {
+  const lead = rosterIdentity({
+    id: "orchestrator",
+    name: "Lead",
+    is_lead: true,
+    active_session_id: sessionId,
+    router: true,
+  });
+  return (_method: string, path: string): Reply | undefined =>
+    path === `/v1/projects/${PROJECT_ID}/identities`
+      ? [200, { object: "list", data: [lead], next_cursor: null, router_identity_id: null }]
+      : undefined;
+}
+
 describe("Factory team session panel", () => {
+  it("opens the Lead's chat when the page asks for it", async () => {
+    serve({ owned: true, level: LEVEL_EDIT, override: serveRoster() });
+    renderHome(true, "/projects/Payments?lead=open");
+
+    expect(await screen.findByRole("complementary", { name: "Lead chat" })).toBeVisible();
+    expect(screen.getByTestId("location")).toHaveTextContent(
+      /^\/projects\/Payments\?session=lead-1$/,
+    );
+  });
+
+  it("waits for a Lead whose session is starting, then opens its chat", async () => {
+    let finishStart: (() => void) | undefined;
+    let leadSession: string | null = null;
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (method, path) => {
+        if (
+          method === "POST" &&
+          path === `/v1/projects/${PROJECT_ID}/identities/orchestrator/session`
+        )
+          return new Promise<Reply>((resolve) => {
+            finishStart = () => {
+              leadSession = "lead-1";
+              resolve([200, { session_id: "lead-1", started: true }]);
+            };
+          });
+        return serveLeadSession(leadSession)(method, path);
+      },
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const start = renderHook(() => useStartFactoryLead(), {
+      wrapper: ({ children }) => (
+        <QueryClientProvider client={client}>{children}</QueryClientProvider>
+      ),
+    });
+    act(() => start.result.current.mutate(PROJECT_ID));
+    renderHome(true, "/projects/Payments?lead=open", { client });
+
+    await screen.findByTestId("factory-ticket-board");
+    await waitFor(() => expect(finishStart).toBeTypeOf("function"));
+    expect(screen.queryByRole("complementary", { name: "Lead chat" })).toBeNull();
+    expect(screen.queryByRole("tabpanel", { name: "Team" })).toBeNull();
+    expect(screen.getByTestId("location")).toHaveTextContent("?lead=open");
+
+    await act(async () => finishStart!());
+    expect(await screen.findByRole("complementary", { name: "Lead chat" })).toBeVisible();
+    expect(screen.getByTestId("location")).toHaveTextContent(
+      /^\/projects\/Payments\?session=lead-1$/,
+    );
+  });
+
+  it("opens the Team tool for a Lead with no session, where it starts", async () => {
+    serve({ owned: true, level: LEVEL_EDIT, override: serveLeadSession(null) });
+    renderHome(true, "/projects/Payments?lead=open");
+
+    const team = await screen.findByRole("tabpanel", { name: "Team" });
+    expect(within(team).getByText("No session")).toBeVisible();
+    expect(screen.getByTestId("location")).toHaveTextContent(/^\/projects\/Payments\?tool=team$/);
+    expect(screen.queryByRole("complementary", { name: "Lead chat" })).toBeNull();
+  });
+
   it("opens under the app's StrictMode effect replay", async () => {
     serve({ owned: true, level: LEVEL_EDIT, override: serveRoster() });
     renderHome(true, undefined, { reactStrictMode: true });

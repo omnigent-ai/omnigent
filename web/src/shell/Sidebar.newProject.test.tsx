@@ -1,0 +1,64 @@
+import { cleanup, fireEvent, screen } from "@testing-library/react";
+import { useLocation } from "react-router-dom";
+import { afterEach, expect, it, vi } from "vitest";
+import { conversationPage } from "@/test/sidebarMockHelpers";
+import { renderSidebar } from "@/test/sidebarTestHelpers";
+import { PROJECT_KANBAN_BOARD_STORAGE_KEY } from "@/lib/projectKanbanPreferences";
+
+vi.mock("@/hooks/useScopeCache", () => import("@/test/mockScopeCache"));
+vi.mock("@/hooks/useConversations", async () => {
+  const { conversationHooksMock } = await import("@/test/sidebarMockHelpers");
+  return { ...conversationHooksMock(), useProjects: () => ({ data: [] }) };
+});
+vi.mock("@/components/PermissionsModal", () => ({ PermissionsModal: () => null }));
+// The dialog's own flow has its tests; this stands in for a finished creation.
+vi.mock("./NewProjectButton", () => ({
+  NewProjectButton: ({
+    onCreated,
+  }: {
+    onCreated: (name: string, created: { factory: boolean }) => void;
+  }) => (
+    <>
+      <button type="button" onClick={() => onCreated("Garden", { factory: true })}>
+        Create a Factory project
+      </button>
+      <button type="button" onClick={() => onCreated("Garden", { factory: false })}>
+        Create a project
+      </button>
+    </>
+  ),
+}));
+
+import { useConversations } from "@/hooks/useConversations";
+
+function Location() {
+  const location = useLocation();
+  return <span data-testid="location">{`${location.pathname}${location.search}`}</span>;
+}
+
+afterEach(() => {
+  cleanup();
+  localStorage.clear();
+});
+
+it.each([
+  [
+    "a Factory project, asking for its Lead's chat",
+    "Create a Factory project",
+    "/projects/Garden?lead=open",
+  ],
+  ["a project", "Create a project", "/projects/Garden"],
+])("opens the page of %s once it's created", (_case, button, page) => {
+  vi.mocked(useConversations).mockImplementation(() => conversationPage([]));
+  renderSidebar({ route: "/c/conv_a", features: { project_kanban: true }, children: <Location /> });
+  fireEvent.click(screen.getByRole("button", { name: button }));
+  expect(screen.getByTestId("location").textContent).toBe(page);
+});
+
+it("only expands a created project when project pages are turned off", () => {
+  vi.mocked(useConversations).mockImplementation(() => conversationPage([]));
+  localStorage.setItem(PROJECT_KANBAN_BOARD_STORAGE_KEY, "false");
+  renderSidebar({ route: "/c/conv_a", features: { project_kanban: true }, children: <Location /> });
+  fireEvent.click(screen.getByRole("button", { name: "Create a Factory project" }));
+  expect(screen.getByTestId("location").textContent).toBe("/c/conv_a");
+});
