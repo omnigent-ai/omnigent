@@ -46,6 +46,11 @@ const LOCALHOST_URL_FILTER = {
   ],
 };
 
+/** webRequest URL filter matching every page, subresource and socket request. */
+const ALL_REQUESTS_URL_FILTER = {
+  urls: ["http://*/*", "https://*/*", "ws://*/*", "wss://*/*"],
+};
+
 /**
  * Parse a URL string into its origin, or null when it isn't a valid URL.
  * (Duplicated from main.js rather than imported to keep this module
@@ -116,8 +121,15 @@ function headerValue(headers, name) {
  *   through to the CORS logic. Providing it widens the onHeadersReceived
  *   registration to all URLs; CORS stays scoped to requests the
  *   localhost-filtered onBeforeSendHeaders admitted into `inflight`.
+ * @param {(details: Electron.OnBeforeSendHeadersListenerDetails) =>
+ *   Record<string, string> | null} [requestHeadersHook]
+ *   Optional rewrite of every outgoing request's headers (the shell adds a
+ *   developer's custom request headers — see custom_request_headers.js):
+ *   non-null replaces the request's headers, null leaves them alone.
+ *   Providing it widens the onBeforeSendHeaders registration to all http(s)
+ *   and WebSocket URLs; CORS admission stays scoped to localhost targets.
  */
-function registerLocalhostCors(ses, isTrustedPageOrigin, responseHeadersHook) {
+function registerLocalhostCors(ses, isTrustedPageOrigin, responseHeadersHook, requestHeadersHook) {
   /**
    * In-flight localhost requests from trusted pages, keyed by webRequest
    * id: what to echo back in the injected CORS headers. Entries are
@@ -129,11 +141,13 @@ function registerLocalhostCors(ses, isTrustedPageOrigin, responseHeadersHook) {
    */
   const inflight = new Map();
 
-  ses.webRequest.onBeforeSendHeaders(LOCALHOST_URL_FILTER, (details, callback) => {
+  const handleBeforeSendHeaders = (details, callback) => {
     const pageOrigin = headerValue(details.requestHeaders, "origin");
     // Same-origin localhost→localhost needs no CORS help; requests with no
     // Origin header (top-level navigations, same-origin GETs) don't either.
     if (
+      // The widened registration (requestHeadersHook) sees every URL.
+      isLocalhostUrl(details.url) &&
       pageOrigin &&
       pageOrigin !== "null" &&
       pageOrigin !== originOf(details.url) &&
@@ -152,8 +166,14 @@ function registerLocalhostCors(ses, isTrustedPageOrigin, responseHeadersHook) {
         });
       }
     }
-    callback({});
-  });
+    const requestHeaders = requestHeadersHook ? requestHeadersHook(details) : null;
+    callback(requestHeaders ? { requestHeaders } : {});
+  };
+  if (requestHeadersHook) {
+    ses.webRequest.onBeforeSendHeaders(ALL_REQUESTS_URL_FILTER, handleBeforeSendHeaders);
+  } else {
+    ses.webRequest.onBeforeSendHeaders(LOCALHOST_URL_FILTER, handleBeforeSendHeaders);
+  }
 
   const handleHeadersReceived = (details, callback) => {
     if (responseHeadersHook) {

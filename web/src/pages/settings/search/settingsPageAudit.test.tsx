@@ -405,7 +405,16 @@ const OMNI_ADVISOR_PROMPT: SettingsRoute = {
 const FLOATING_PANES_UNAVAILABLE =
   "Shows only where sidebar v2 or floating panes is on; the web › sidebar v2 scenario checks it.";
 const APPEARANCE_HIDES = { "pane-corners": FLOATING_PANES_UNAVAILABLE };
+const PULL_REQUESTS_V2_OFF =
+  "Shows only where Pull Requests v2 is on; the web › pull requests v2 scenario checks it.";
+const READ_BUDGET_OFF =
+  "Shows only where the server's github_read_budget is on; the web › GitHub read budget scenario checks it.";
+const CHROME_BROWSER_OFF =
+  "Shows only where the server offers the Chrome browser; the web › Chrome browser scenario checks it.";
 const GENERAL_WEB_HIDES = {
+  "default-browser": CHROME_BROWSER_OFF,
+  "chrome-browser-host-chrome": CHROME_BROWSER_OFF,
+  "chrome-browser-profile-setup": CHROME_BROWSER_OFF,
   "open-links-in-app": DESKTOP_ONLY,
   "global-shortcut": DESKTOP_ONLY,
   "floating-composer-shortcut": DESKTOP_ONLY,
@@ -415,6 +424,8 @@ const GENERAL_WEB_HIDES = {
   "admin-view": ADMIN_VIEW_NOT_LOADED,
   "project-kanban-board": PROJECT_KANBAN_OFF,
   "proactive-agent": PROACTIVE_AGENT_OFF,
+  "pull-request-open-destination": PULL_REQUESTS_V2_OFF,
+  "pull-request-refresh": READ_BUDGET_OFF,
 };
 const TITLES_LOADED = "0 / 500 characters";
 const TITLES_SAVED = "16 / 500 characters";
@@ -534,6 +545,29 @@ function harnessPageScenario(harness: NativeHarnessId): SettingsAuditScenario {
 }
 
 const SCENARIOS: readonly SettingsAuditScenario[] = [
+  {
+    section: "notifications",
+    scenario: "desktop notification settings",
+    ready: [{ row: "notification-mode" }],
+    setup: () => {
+      vi.stubGlobal("omnigentDesktop", {
+        kind: "electron",
+        getNotificationSettings: async () => ({
+          mode: "when-away",
+          soundEnabled: false,
+          soundName: "Glass",
+          sounds: ["Glass", "Ping"],
+        }),
+      });
+    },
+    actions: [
+      {
+        name: "notification sound choices",
+        open: () => userEvent.click(screen.getByRole("combobox", { name: "Notification sound" })),
+        witness: { option: "Ping" },
+      },
+    ],
+  },
   {
     section: "general",
     scenario: "desktop trusted hosts",
@@ -695,6 +729,90 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     ready: [TITLES_LOADED],
     hides: GENERAL_WEB_HIDES,
     states: { "session-title-instructions": ["loaded"] },
+  },
+  {
+    section: "general",
+    scenario: "web › pull requests v2",
+    info: {
+      features: { ...SERVER_INFO.features, workspace_sidebar_v2: true, pull_requests_v2: true },
+    },
+    ready: [TITLES_LOADED],
+    hides: Object.fromEntries(
+      Object.entries(GENERAL_WEB_HIDES).filter(([id]) => id !== "pull-request-open-destination"),
+    ),
+    states: { "session-title-instructions": ["loaded"] },
+  },
+  {
+    section: "general",
+    scenario: "web › GitHub read budget",
+    info: { features: { ...SERVER_INFO.features, github_read_budget: true } },
+    ready: [TITLES_LOADED],
+    hides: Object.fromEntries(
+      Object.entries(GENERAL_WEB_HIDES).filter(([id]) => id !== "pull-request-refresh"),
+    ),
+    states: { "session-title-instructions": ["loaded"] },
+  },
+  {
+    section: "general",
+    scenario: "web › Chrome browser",
+    info: { features: { ...SERVER_INFO.features, chrome_browser: true } },
+    ready: [TITLES_LOADED, "Sign-in start page"],
+    hides: Object.fromEntries(
+      Object.entries(GENERAL_WEB_HIDES).filter(
+        ([id]) =>
+          ![
+            "default-browser",
+            "chrome-browser-host-chrome",
+            "chrome-browser-profile-setup",
+          ].includes(id),
+      ),
+    ),
+    states: {
+      "session-title-instructions": ["loaded"],
+      "chrome-browser-profile-setup": ["editable"],
+    },
+    routes: [
+      {
+        url: "/v1/hosts/host_1/chrome_browser/profile_setup",
+        body: { status: "ok", deployment: null, saved: null },
+      },
+      {
+        url: "/v1/hosts/host_1/chrome_browser/host_chrome",
+        body: { status: "ok", enabled: false, saved: false },
+      },
+    ],
+  },
+  {
+    section: "general",
+    scenario: "web › Chrome browser read failed",
+    info: { features: { ...SERVER_INFO.features, chrome_browser: true } },
+    ready: [TITLES_LOADED, { label: "Try reading this host's Chrome browser again" }],
+    hides: Object.fromEntries(
+      Object.entries(GENERAL_WEB_HIDES).filter(
+        ([id]) =>
+          ![
+            "default-browser",
+            "chrome-browser-host-chrome",
+            "chrome-browser-profile-setup",
+          ].includes(id),
+      ),
+    ),
+    states: {
+      "session-title-instructions": ["loaded"],
+      "chrome-browser-host-chrome": ["read failed"],
+      "chrome-browser-profile-setup": ["editable"],
+    },
+    routes: [
+      {
+        url: "/v1/hosts/host_1/chrome_browser/profile_setup",
+        body: { status: "ok", deployment: null, saved: null },
+      },
+      {
+        url: "/v1/hosts/host_1/chrome_browser/host_chrome",
+        status: 504,
+        body: { detail: "host did not read the host's Chrome browser within 15s" },
+      },
+    ],
   },
   {
     section: "general",
@@ -922,6 +1040,20 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
         leaves: { "archived-sessions": ["browsing"] },
       },
     ],
+  },
+  {
+    section: "archived",
+    scenario: "web › list failed",
+    // A 400 isn't retried, so the failure shows at once.
+    routes: [
+      {
+        url: "/v1/sessions?order=desc&sort_by=updated_at&limit=30&visibility=archived&expand_families=true&include_archived=true",
+        status: 400,
+        body: { detail: "Bad request" },
+      },
+    ],
+    ready: ["Couldn't load archived sessions."],
+    states: { "archived-sessions": ["load failed"] },
   },
   {
     section: "archived",

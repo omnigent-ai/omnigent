@@ -1,8 +1,8 @@
-"""Runner dispatch through authenticated routes and real ownership/sharing stores."""
+"""Guard runner dispatch, project messaging and private orchestration through real stores."""
 
 import json
 from contextvars import ContextVar
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import pytest
@@ -11,7 +11,7 @@ from omnigent._wrapper_labels import WRAPPER_LABEL_KEY
 from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.runner.tool_dispatch import execute_tool
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER, LEVEL_READ
 from omnigent.server.feature_flags import (
     FEATURES_ENV_VAR,
     Feature,
@@ -23,16 +23,19 @@ from omnigent.server.sharing_settings import write_peer_session_messaging_overri
 from omnigent.stores.conversation_store import (
     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
     CREATED_BY_SESSION_LABEL_KEY,
+    MUTED_LABEL_KEY,
     SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
     SCHEDULED_TASK_LAUNCH_LABEL_KEY,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
+    muted_label_key,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.tools.builtins.session_message import SESSION_MESSAGE_MAX_CHARS
 from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, CLOSED_LABEL_VALUE
 from tests.debug_log_helpers import capture_debug_rows
+from tests.server.integration.conversation_helpers import set_created_at
 from tests.server.integration.test_managed_startup_inputs import auth_app as auth_app
 from tests.server.integration.test_managed_startup_inputs import (
     startup_permissions as startup_permissions,
@@ -43,8 +46,939 @@ from tests.server.integration.test_sessions_permissions import _create_session_a
 from tests.server.integration.test_sessions_subagent_context import (
     two_replica_stack as two_replica_stack,
 )
+from tests.server.routes.test_factory_identity_sessions import (
+    client_for as factory_client_for,  # noqa: F401
+)
+from tests.server.test_factory_lifecycle import FACTORY_TABLES
 
+ALICE_EMAIL = "alice@example.com"
 pytestmark = pytest.mark.asyncio
+
+
+@pytest.mark.parametrize(
+    ("author", "delivery", "direction", "harness", "source_cap"),
+    [
+        ("editor", "direct", "lead-to-role", "claude-sdk", None),
+        ("manager", "direct", "lead-to-role", "claude-sdk", None),
+        ("editor", "immediate", "lead-to-role", "claude-sdk", None),
+        ("editor", "queued", "lead-to-role", "claude-sdk", None),
+        ("editor", "queued-revoked", "lead-to-role", "claude-sdk", None),
+        ("editor", "queued-legacy", "lead-to-role", "claude-sdk", None),
+        ("editor", "queued-stale", "lead-to-role", "claude-sdk", None),
+        ("editor", "queued-late-cap", "lead-to-role", "claude-sdk", None),
+        ("editor", "queued-grantee", "lead-to-role", "claude-sdk", None),
+        ("owner", "queued-gate-off", "lead-to-role", "claude-sdk", None),
+        ("owner", "queued-project-off", "lead-to-role", "claude-sdk", None),
+        ("editor", "queued-revoked", "lead-to-role", "claude-sdk", "forwarded"),
+        ("owner", "immediate", "lead-to-role", "claude-sdk", None),
+        ("manager", "queued", "lead-to-role", "claude-sdk", None),
+        ("editor", "queued", "role-to-lead", "claude-sdk", None),
+        ("editor", "immediate", "lead-to-role", "claude-native", None),
+        ("owner", "queued", "lead-to-role", "claude-native", None),
+        ("editor", "queued", "role-to-lead", "claude-native", None),
+        ("owner", "immediate", "lead-to-role", "codex-native", None),
+        ("manager", "queued", "lead-to-role", "codex-native", None),
+        ("editor", "queued", "lead-to-role", "codex-native", None),
+        ("manager", "queued", "role-to-lead", "codex-native", None),
+        ("manager", "immediate", "lead-to-role", "claude-sdk", "forwarded"),
+        ("manager", "queued", "lead-to-role", "claude-sdk", "forwarded"),
+        ("manager", "queued", "lead-to-role", "codex-native", "forwarded"),
+        ("manager", "queued", "lead-to-role", "claude-native", "forwarded"),
+        ("manager", "queued", "lead-to-role", "claude-sdk", "destination-read"),
+        ("owner", "queued", "lead-to-role", "claude-sdk", "created-read"),
+        ("manager", "immediate", "lead-to-role", "claude-sdk", "immutable"),
+        ("manager", "queued", "lead-to-role", "claude-sdk", "immutable"),
+        ("manager", "immediate", "lead-to-role", "claude-sdk", "unavailable"),
+        ("owner-only", "queued", "lead-to-role", "claude-sdk", "forwarded"),
+        ("owner-only", "immediate", "lead-to-role", "claude-sdk", "immutable"),
+        ("manager", "queued", "lead-to-role", "codex-native", "requester-off"),
+        ("owner-only", "queued", "through-child", "claude-sdk", "forwarded"),
+        ("owner-only", "queued", "through-child", "claude-sdk", "immutable"),
+        ("owner-only", "queued", "filed-child", "claude-sdk", "forwarded"),
+    ],
+)
+async def test_shared_factory_project_messages_keep_the_turn_author(
+    factory_client_for,  # noqa: F811
+    db_uri,
+    monkeypatch,
+    author,
+    delivery,
+    direction,
+    harness,
+    source_cap,
+):
+    """Role authority survives relays without losing the asker's audit trail or caps."""
+    from omnigent.server.factory_turn_cap import effective_level_cap, reserve_input
+    from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
+    from omnigent.server.startup_inputs import session_inputs
+    from omnigent.session_level_cap import TURN_LEVEL_CAP_LABEL
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+    from tests.server.routes.test_factory_identity_sessions import HEADERS, _message
+    from tests.server.test_factory_tools import (
+        SHA,
+        _call,
+        _created_session,
+        _with_tools,
+        _work_as_reviewer,
+    )
+
+    queued_variant = delivery
+    if delivery.startswith("queued-"):
+        delivery = "queued"
+    client, source_id, target_id, headers = await _factory_message_peers(
+        factory_client_for, db_uri, direction=direction, shared=author != "owner-only"
+    )
+    actor = {
+        "owner": "alice@example.com",
+        "owner-only": "alice@example.com",
+        "editor": "bob@example.com",
+        "manager": "manager@example.com",
+    }[author]
+    app = client._transport.app
+    store = app.state.factory.conversation_store
+    if source_cap == "created-read":
+        headers = await _created_session(
+            client, db_uri, store.get_conversation(target_id).project_id, LEVEL_READ
+        )
+        source_id = headers[ORCHESTRATION_SOURCE_HEADER]
+    elif source_cap in {"forwarded", "destination-read", "requester-off"}:
+        reserve_input(store, source_id, "a" * 32, LEVEL_EDIT)
+    elif source_cap is not None:
+        store.set_labels(source_id, {TURN_LEVEL_CAP_LABEL: str(LEVEL_EDIT)})
+        if source_cap == "unavailable":
+            app.state.factory_forwarded_caps_enabled = lambda: False
+    if source_cap == "destination-read":
+        store.set_labels(target_id, {TURN_LEVEL_CAP_LABEL: str(LEVEL_READ)})
+    if source_cap == "requester-off":
+        enabled_for = app.state.factory.enabled_for
+        monkeypatch.setattr(
+            app.state.factory, "enabled_for", lambda user: user != actor and enabled_for(user)
+        )
+    target = store.get_conversation(target_id)
+    relay_child = (
+        store.create_conversation(
+            agent_id=target.agent_id,
+            parent_conversation_id=source_id,
+            kind="sub_agent",
+            sub_agent_name="helper",
+        )
+        if direction == "through-child"
+        else None
+    )
+    _with_tools(client, db_uri)
+    if direction in {"lead-to-role", "through-child", "filed-child"}:
+        _work_as_reviewer(
+            db_uri, target.project_id, target.labels[PROJECT_IDENTITY_LABEL_KEY], target_id
+        )
+    ticket = await client.post(
+        f"/v1/projects/{target.project_id}/tickets",
+        headers=HEADERS,
+        json={"title": "Review this change"},
+    )
+    assert ticket.status_code == 200, ticket.text
+    captured = _stub_late_runner_bind(monkeypatch)
+    if harness != "claude-sdk":
+        from omnigent.server.routes import sessions as sessions_mod
+        from omnigent.server.routes.sessions import routes_events
+
+        for session_id in (source_id, target_id):
+            store.update_conversation(session_id, harness_override=harness)
+        store.set_labels(
+            source_id,
+            {_TURN_ACTOR_LABEL: "bob@example.com" if author == "owner" else "alice@example.com"},
+        )
+        monkeypatch.setattr(
+            routes_events, "_ensure_runner_session_initialized", AsyncMock(return_value=True)
+        )
+    try:
+        store.set_labels(source_id, {"omnigent.startup": "ready"})
+        initial = await client.post(
+            f"/v1/sessions/{source_id}/events",
+            headers={"X-Forwarded-Email": actor},
+            json=_message("Please ask the reviewer to approve this change"),
+        )
+        assert initial.status_code == 202, initial.text
+        if harness != "claude-sdk":
+            from tests._helpers.statements import is_write_statement, recorded_statements
+
+            with recorded_statements(db_uri) as statements:
+                repeated = await client.post(
+                    f"/v1/sessions/{source_id}/events",
+                    headers={"X-Forwarded-Email": actor},
+                    json=_message("Please include the test results"),
+                )
+            assert repeated.status_code == 202, repeated.text
+            assert (
+                sum(
+                    "conversation_labels" in statement and is_write_statement(statement)
+                    for statement in statements
+                )
+                == 1
+            )
+        if delivery != "queued":
+            store.set_labels(target_id, {"omnigent.startup": "ready"})
+            target_runner_headers = _bind_runner(db_uri, target_id)
+        if relay_child is not None:
+            assert relay_child.project_id is None
+            first_hop = await client.post(
+                f"/v1/sessions/{relay_child.id}/events",
+                headers=headers,
+                json={"type": "session_message", "data": {"message": "Pass this to the reviewer"}},
+            )
+            assert first_hop.status_code == 202, first_hop.text
+            [saved_child] = store.list_pending_inputs(relay_child.id)
+            assert saved_child.created_by == actor
+            assert saved_child.data.startup_options.factory_level_cap == LEVEL_EDIT
+            store.set_labels(relay_child.id, {"omnigent.startup": "ready"})
+            child_headers = _bind_runner(db_uri, relay_child.id)
+            await session_inputs(app)._deliver(app, relay_child.id, saved_child)
+            source_id = relay_child.id
+            headers = {**HEADERS, **child_headers, ORCHESTRATION_SOURCE_HEADER: source_id}
+        if queued_variant == "queued-grantee":
+            permissions = SqlAlchemyPermissionStore(db_uri)
+            permissions.grant("manager@example.com", source_id, LEVEL_OWNER)
+            permissions.revoke("alice@example.com", source_id)
+            permissions.grant("manager@example.com", target_id, LEVEL_EDIT)
+            headers = {**headers, "X-Forwarded-Email": "manager@example.com"}
+            enabled_for = app.state.factory.enabled_for
+            monkeypatch.setattr(
+                app.state.factory,
+                "enabled_for",
+                lambda user: user != "manager@example.com" and enabled_for(user),
+            )
+        response = await client.post(
+            f"/v1/sessions/{target_id}/events",
+            headers={"X-Forwarded-Email": actor} if delivery == "direct" else headers,
+            json=(
+                _message("Please approve this change")
+                if delivery == "direct"
+                else {
+                    "type": "session_message",
+                    "created_by": "alice@example.com",
+                    "data": {"message": "Please approve this change"},
+                }
+            ),
+        )
+        if source_cap == "unavailable":
+            assert response.status_code == 403, response.text
+            assert "cap cannot be preserved" in response.text
+            assert not store.list_pending_inputs(target_id)
+            return
+        assert response.status_code == 202, response.text
+        assert store.get_conversation(source_id).labels[_TURN_ACTOR_LABEL] == actor
+        assert response.json()["queued"] is True
+        if delivery == "queued" or source_cap:
+            pending = store.list_pending_inputs(target_id)
+            assert len(pending) == 1 and pending[0].created_by == actor
+            assert pending[0].data.startup_options.factory_level_cap == (
+                LEVEL_READ if source_cap == "created-read" else LEVEL_EDIT if source_cap else None
+            )
+            assert f"[Message from session {source_id}]" in str(pending[0].data)
+            assert pending[0].data.startup_options.factory_source_session_id == (
+                None if direction == "through-child" or author == "owner-only" else source_id
+            )
+            if queued_variant in {"queued-revoked", "queued-legacy", "queued-grantee"}:
+                from omnigent.factory.share_provider import SqlProjectShareProvider
+
+                project = app.state.factory.project(target.project_id)
+                SqlProjectShareProvider(db_uri).revoke(project, actor, actor="alice@example.com")
+            if queued_variant == "queued-legacy":
+                from omnigent.entities.conversation import StartupInputOptions
+
+                pending[0].data.startup_options = StartupInputOptions.model_validate(
+                    pending[0].data.startup_options.model_dump(
+                        exclude={"factory_source_session_id"}
+                    )
+                )
+            if queued_variant == "queued-stale":
+                source = store.get_conversation(source_id)
+                app.state.factory.identities.set_active_session(
+                    source.project_id, source.labels[PROJECT_IDENTITY_LABEL_KEY], None
+                )
+            if queued_variant == "queued-late-cap":
+                reserve_input(store, source_id, "b" * 32, LEVEL_EDIT)
+                source_cap = "late"
+            if queued_variant == "queued-gate-off":
+                app.state.feature_flags = resolve_feature_flags(
+                    {"OMNIGENT_FEATURES": "peer_session_messaging"}
+                )
+            if queued_variant == "queued-project-off":
+                app.state.factory.settings.update(
+                    target.project_id,
+                    actor_user_id="alice@example.com",
+                    changes={"enabled": False},
+                )
+            store.set_labels(source_id, {_TURN_ACTOR_LABEL: "alice@example.com"})
+            if delivery == "queued":
+                store.set_labels(target_id, {"omnigent.startup": "ready"})
+                target_runner_headers = _bind_runner(db_uri, target_id)
+            # The capture runner has no live tunnel to drain saved inputs.
+            await session_inputs(app)._deliver(app, target_id, pending[0])
+            if queued_variant in {"queued-gate-off", "queued-project-off"}:
+                assert captured["body"]["caller_user_id"] == actor
+                assert store.get_item(target_id, pending[0].id).status != "failed"
+                return
+            if queued_variant in {"queued-legacy", "queued-stale"}:
+                assert _TURN_ACTOR_LABEL not in store.get_conversation(target_id).labels
+                assert store.get_item(target_id, pending[0].id).status == "failed"
+                return
+            assert store.get_item(target_id, pending[0].id).status != "failed"
+        assert store.get_conversation(target_id).labels[_TURN_ACTOR_LABEL] == actor
+        assert effective_level_cap(store.get_conversation(target_id).labels, forwarded=True) == (
+            LEVEL_READ
+            if source_cap in {"destination-read", "created-read"}
+            else LEVEL_EDIT
+            if source_cap
+            else None
+        )
+        if harness == "claude-sdk":
+            assert captured["body"]["caller_user_id"] == actor
+        else:
+            from omnigent.runner.tool_dispatch import _session_turn_actor
+
+            client.headers.update(HEADERS)
+            assert (
+                await _session_turn_actor(server_client=client, conversation_id=target_id) == actor
+            )
+            assert captured["body"]["type"] == "message"
+            assert captured["body"].get("factory_capped_input", False) is bool(source_cap)
+        target_headers = {
+            **HEADERS,
+            **target_runner_headers,
+            ORCHESTRATION_SOURCE_HEADER: target_id,
+        }
+        failed, result = await _call(
+            client,
+            target_headers,
+            "ticket_update",
+            ticket_id=ticket.json()["id"],
+            add_labels=[{"key": "approved", "value": SHA}],
+        )
+        reviewer_author = direction == "lead-to-role" and not source_cap
+        assert failed is not reviewer_author, result
+        if failed:
+            assert (
+                "needs Editor access"
+                if source_cap in {"destination-read", "created-read"}
+                else "Only the project owner"
+            ) in result
+        stored = app.state.factory.tickets.get_ticket(target.project_id, ticket.json()["id"])
+        assert stored is not None
+        assert ("approved" in {label["key"] for label in stored.labels}) == reviewer_author
+        if reviewer_author:
+            for key in ("product-ok", "risk-ok", "owner-ok"):
+                failed, result = await _call(
+                    client,
+                    target_headers,
+                    "ticket_update",
+                    ticket_id=ticket.json()["id"],
+                    add_labels=[{"key": key, "value": SHA}],
+                )
+                assert failed and "person" in result, result
+            app.state.factory.identities.set_active_session(
+                target.project_id, target.labels[PROJECT_IDENTITY_LABEL_KEY], None
+            )
+            failed, result = await _call(
+                client,
+                target_headers,
+                "ticket_update",
+                ticket_id=ticket.json()["id"],
+                add_labels=[{"key": "approved", "value": "b" * 40}],
+            )
+            assert failed and "reviewer" in result, result
+        if harness != "claude-sdk":
+            from omnigent.server.schemas import SessionEventInput
+
+            target = store.get_conversation(target_id)
+            runner = await sessions_mod._get_runner_client(target_id, None)
+            with recorded_statements(db_uri) as statements:
+                await sessions_mod._dispatch_session_event_to_runner(
+                    target_id,
+                    target,
+                    SessionEventInput(**_message("[System: sub-agent done]")),
+                    store,
+                    runner,
+                    agent_name=None,
+                    file_store=None,
+                    artifact_store=None,
+                    created_by=None,
+                    native_terminal_ready=True,
+                    factory=app.state.factory,
+                )
+            assert not any("conversation_labels" in statement for statement in statements)
+            assert store.get_conversation(target_id).labels[_TURN_ACTOR_LABEL] == actor
+    finally:
+        await session_inputs(app).shutdown()
+
+
+@pytest.mark.parametrize(
+    "creator",
+    ["capped-lead", "forwarded-lead", "capped-lead-factory-off", "uncapped-lead", "person"],
+)
+async def test_a_session_a_capped_lead_creates_starts_with_its_cap(
+    factory_client_for,  # noqa: F811
+    db_uri,
+    monkeypatch,
+    creator,
+):
+    """A helper a capped Lead creates is capped too; an uncapped Lead's or a person's is not."""
+    from omnigent.server.factory_turn_cap import reserve_input
+    from omnigent.server.managed_hosts import parse_sandbox_config
+    from omnigent.server.routes.sessions import routes_core
+    from omnigent.server.startup_inputs import ManagedStartupInputs
+    from omnigent.session_level_cap import TURN_LEVEL_CAP_LABEL
+    from tests.server.routes.test_factory_identity_sessions import HEADERS, _message
+    from tests.server.test_factory_tools import _call, _with_tools
+
+    # The Lead stays private: a project-shared session can't launch independent sessions.
+    client, lead_id, _role_id, lead_headers = await _factory_message_peers(
+        factory_client_for, db_uri, shared=False
+    )
+    app = client._transport.app
+    store = app.state.factory.conversation_store
+    lead = store.get_conversation(lead_id)
+    if creator in ("capped-lead", "capped-lead-factory-off"):
+        store.set_labels(lead_id, {TURN_LEVEL_CAP_LABEL: str(LEVEL_EDIT)})
+    if creator == "forwarded-lead":
+        # A capped input the Lead is still handling, as a forwarded Slack turn leaves it.
+        reserve_input(store, lead_id, "b" * 32, LEVEL_EDIT)
+    if creator == "capped-lead-factory-off":
+        monkeypatch.setattr(app.state.factory, "enabled_for", lambda _user: False)
+    _with_tools(client, db_uri)
+    _stub_late_runner_bind(monkeypatch)
+    app.state.startup_inputs = ManagedStartupInputs(
+        SqlAlchemyConversationStore(db_uri), app.state.host_registry
+    )
+    app.state.sandbox_config = parse_sandbox_config(
+        {"server_url": "https://managed-test.example.com", "providers": [{"provider": "modal"}]}
+    )
+
+    async def launch(**_kwargs):
+        return None
+
+    monkeypatch.setattr(routes_core, "_run_managed_launch", launch)
+    headers = HEADERS if creator == "person" else lead_headers
+    body = {
+        "agent_id": lead.agent_id,
+        "host_type": "managed",
+        "workspace": "https://github.example.com/acme/board",
+        "initial_input": _message("Review this change"),
+    }
+    if creator == "person":
+        body["project_id"] = lead.project_id
+    created = await client.post("/v1/sessions", headers=headers, json=body)
+    assert created.status_code == 201, created.text
+    helper_id = created.json()["id"]
+    cap = store.get_labels(helper_id, (TURN_LEVEL_CAP_LABEL,)).get(TURN_LEVEL_CAP_LABEL)
+    capped = creator in ("capped-lead", "forwarded-lead")
+    assert cap == (str(LEVEL_EDIT) if capped else None)
+    if creator == "capped-lead-factory-off":
+        # Factory is off for the owner, so its tools are unavailable to the helper.
+        return
+    helper_headers = {
+        **HEADERS,
+        **_bind_runner(db_uri, helper_id),
+        ORCHESTRATION_SOURCE_HEADER: helper_id,
+    }
+    # A Manager operation: a capped helper is held to its Editor cap; the others act as the owner.
+    failed, output = await _call(
+        client, helper_headers, "identity_create", name=f"Writer {uuid4().hex[:8]}"
+    )
+    assert failed is capped, output
+    if failed:
+        assert "needs Manager access" in output
+
+
+async def test_a_capped_message_left_waiting_is_refused_when_caps_are_switched_off(
+    factory_client_for,  # noqa: F811
+    db_uri,
+    monkeypatch,
+):
+    """A capped input queued before the forwarded-caps switch turns off fails at claim."""
+    from omnigent.server.factory_turn_cap import reserve_input
+    from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
+    from omnigent.server.startup_inputs import session_inputs
+
+    client, source_id, target_id, headers = await _factory_message_peers(
+        factory_client_for, db_uri
+    )
+    app = client._transport.app
+    store = app.state.factory.conversation_store
+    store.set_labels(source_id, {_TURN_ACTOR_LABEL: "alice@example.com"})
+    reserve_input(store, source_id, "a" * 32, LEVEL_EDIT)
+    captured = _stub_late_runner_bind(monkeypatch)
+    try:
+        queued = await client.post(
+            f"/v1/sessions/{target_id}/events",
+            headers=headers,
+            json={
+                "type": "session_message",
+                "created_by": "alice@example.com",
+                "data": {"message": "Please approve this change"},
+            },
+        )
+        assert queued.status_code == 202, queued.text
+        [pending] = store.list_pending_inputs(target_id)
+        assert pending.data.startup_options.factory_level_cap == LEVEL_EDIT
+        app.state.factory_forwarded_caps_enabled = lambda: False
+        store.set_labels(target_id, {"omnigent.startup": "ready"})
+        _bind_runner(db_uri, target_id)
+        await session_inputs(app)._deliver(app, target_id, pending)
+        assert "body" not in captured
+        [refused] = store.list_pending_inputs(target_id)
+        assert refused.status == "failed"
+        failures = [
+            item.data.message
+            for item in store.list_items(target_id, limit=100).data
+            if item.type == "error"
+        ]
+        assert any(
+            "The message is saved but could not be delivered. The source session's cap cannot be "
+            "preserved" in message
+            for message in failures
+        ), failures
+    finally:
+        await session_inputs(app).shutdown()
+
+
+@pytest.mark.parametrize("harness", ["claude-native", "codex-native"])
+async def test_delayed_native_input_refreshes_the_author_before_forwarding(
+    factory_client_for,  # noqa: F811
+    db_uri,
+    monkeypatch,
+    harness,
+):
+    """An Editor delayed by native readiness must not inherit a newer Owner input."""
+    import asyncio
+
+    from omnigent.server.routes import sessions as sessions_mod
+    from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+    from tests.server.routes.test_factory_identity_sessions import HEADERS, _message
+    from tests.server.test_factory_tools import SHA, _call, _with_tools, _work_as_reviewer
+
+    client, source_id, _, headers = await _factory_message_peers(
+        factory_client_for, db_uri, direction="role-to-lead"
+    )
+    store = client._transport.app.state.factory.conversation_store
+    source = store.get_conversation(source_id)
+    _with_tools(client, db_uri)
+    _work_as_reviewer(
+        db_uri, source.project_id, source.labels[PROJECT_IDENTITY_LABEL_KEY], source_id
+    )
+    ticket = await client.post(
+        f"/v1/projects/{source.project_id}/tickets",
+        headers=HEADERS,
+        json={"title": "Review this change"},
+    )
+    assert ticket.status_code == 200, ticket.text
+    store.update_conversation(source_id, harness_override=harness)
+    editor = "bob@example.com"
+    owner = "alice@example.com"
+    store.set_labels(source_id, {"omnigent.startup": "ready", _TURN_ACTOR_LABEL: editor})
+    _stub_late_runner_bind(monkeypatch)
+    runner = await sessions_mod._get_runner_client(source_id, None)
+    original_post = type(runner).post
+    initializing, resume = asyncio.Event(), asyncio.Event()
+    forwarded_actors = []
+
+    async def post(runner_client, path, **kwargs):
+        if path.endswith("/resources/terminals") and not initializing.is_set():
+            initializing.set()
+            await resume.wait()
+        if path.endswith("/events"):
+            forwarded_actors.append(store.get_labels(source_id, (_TURN_ACTOR_LABEL,)))
+        return await original_post(runner_client, path, **kwargs)
+
+    monkeypatch.setattr(type(runner), "post", post)
+    delayed = asyncio.create_task(
+        client.post(
+            f"/v1/sessions/{source_id}/events",
+            headers={"X-Forwarded-Email": editor},
+            json=_message("Please inspect this change"),
+        )
+    )
+    try:
+        await asyncio.wait_for(initializing.wait(), 5)
+        intervening = await client.post(
+            f"/v1/sessions/{source_id}/events",
+            headers=HEADERS,
+            json=_message("Please include the test results"),
+        )
+        assert intervening.status_code == 202, intervening.text
+        assert store.get_labels(source_id, (_TURN_ACTOR_LABEL,)) == {_TURN_ACTOR_LABEL: owner}
+    finally:
+        resume.set()
+        delivered = await asyncio.wait_for(delayed, 5)
+    assert delivered.status_code == 202, delivered.text
+    assert forwarded_actors == [{_TURN_ACTOR_LABEL: owner}, {_TURN_ACTOR_LABEL: editor}]
+    failed, result = await _call(
+        client,
+        headers,
+        "ticket_update",
+        ticket_id=ticket.json()["id"],
+        add_labels=[{"key": "approved", "value": SHA}],
+    )
+    assert not failed, result
+
+
+@pytest.mark.parametrize(
+    "scope", ["deployment-off", "owner-off", "project-off", "unfiled", "active", "system"]
+)
+async def test_native_factory_actor_io(
+    factory_client_for,  # noqa: F811
+    db_uri,
+    monkeypatch,
+    scope,
+):
+    """Count gated actor I/O and verify ordinary native input leaves it untouched."""
+    from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+    from omnigent.server.routes import sessions as sessions_mod
+    from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
+    from omnigent.server.schemas import SessionEventInput
+    from tests._helpers.statements import is_write_statement, recorded_statements
+    from tests.server.routes.test_factory_identity_sessions import HEADERS, _message
+
+    client, source_id, _, _ = await _factory_message_peers(factory_client_for, db_uri)
+    app = client._transport.app
+    store = app.state.factory.conversation_store
+    source = store.get_conversation(source_id)
+    store.update_conversation(source_id, harness_override="claude-native")
+    store.set_labels(source_id, {"omnigent.startup": "ready"})
+    _stub_late_runner_bind(monkeypatch)
+    if scope == "deployment-off":
+        app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})
+    elif scope == "owner-off":
+        flags_type = type(app.state.feature_flags)
+        original = flags_type.enabled_for
+
+        def enabled_for(flags, feature, user_id):
+            return (
+                False
+                if feature == Feature.FACTORY and user_id == "alice@example.com"
+                else original(flags, feature, user_id)
+            )
+
+        monkeypatch.setattr(flags_type, "enabled_for", enabled_for)
+    elif scope == "project-off":
+        SqlAlchemyFactorySettingsStore(db_uri).update(
+            source.project_id, actor_user_id="alice@example.com", changes={"enabled": False}
+        )
+    elif scope == "unfiled":
+        store.set_conversation_project(source_id, None)
+    source = store.get_conversation(source_id)
+    runner = await sessions_mod._get_runner_client(source_id, None)
+    message = _message("Inspect this change")
+    with recorded_statements(db_uri) as statements:
+        await sessions_mod._dispatch_session_event_to_runner(
+            source_id,
+            source,
+            SessionEventInput(**message),
+            store,
+            runner,
+            agent_name=None,
+            file_store=None,
+            artifact_store=None,
+            created_by=None if scope == "system" else "bob@example.com",
+            native_terminal_ready=True,
+            factory=app.state.factory,
+        )
+    expected = (
+        (1, 2, 1)
+        if scope == "active"
+        else ((1, 0, 0) if scope in ("project-off", "owner-off") else (0, 0, 0))
+    )
+    assert (
+        sum("FROM projects" in statement for statement in statements),
+        sum("FROM project_identities" in statement for statement in statements),
+        sum("conversation_labels" in statement for statement in statements),
+    ) == expected
+    if scope == "system":
+        return
+    with recorded_statements(db_uri) as statements:
+        response = await client.post(
+            f"/v1/sessions/{source_id}/events",
+            headers=HEADERS,
+            json=message,
+        )
+    assert response.status_code == 202, response.text
+    assert store.get_labels(source_id, (_TURN_ACTOR_LABEL,)) == (
+        {_TURN_ACTOR_LABEL: "alice@example.com"} if scope == "active" else {}
+    )
+    assert sum(
+        "conversation_labels" in statement and is_write_statement(statement)
+        for statement in statements
+    ) == (1 if scope == "active" else 0)
+
+
+@pytest.mark.parametrize("actor", [None, "outsider@example.com"])
+async def test_shared_factory_messages_do_not_borrow_the_askers_authority(
+    factory_client_for,  # noqa: F811
+    db_uri,
+    actor,
+):
+    """Verified same-project sessions may relay independently of the recorded asker."""
+    from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
+
+    client, source_id, target_id, headers = await _factory_message_peers(
+        factory_client_for, db_uri
+    )
+    store = client._transport.app.state.factory.conversation_store
+    if actor is not None:
+        store.set_labels(source_id, {_TURN_ACTOR_LABEL: actor})
+    response = await client.post(
+        f"/v1/sessions/{target_id}/events",
+        headers=headers,
+        json={"type": "session_message", "data": {"message": "Please approve this change"}},
+    )
+    assert response.status_code == 202, response.text
+    pending = store.list_pending_inputs(target_id)
+    assert len(pending) == 1
+    assert pending[0].created_by == (actor or "alice@example.com")
+
+
+@pytest.mark.parametrize("restriction", ["private-target", "other-project"])
+async def test_shared_factory_project_messages_keep_private_boundaries(
+    factory_client_for,  # noqa: F811
+    db_uri,
+    restriction,
+):
+    """Guard the security grid against privacy boundary regressions.
+
+    Editor-shared sessions and side chats are no longer refused, so only
+    messages that leave the project boundary remain refused here.
+    """
+    from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+    from tests.server.routes.test_factory_identity_sessions import _agent_in
+
+    client, source_id, target_id, headers = await _factory_message_peers(
+        factory_client_for, db_uri
+    )
+    app = client._transport.app
+    store = app.state.factory.conversation_store
+    source = store.get_conversation(source_id)
+    other_project_id = source.project_id
+    if restriction == "other-project":
+        project = await client.post(
+            "/v1/projects",
+            json={"name": "Other board"},
+            headers={"X-Forwarded-Email": "alice@example.com"},
+        )
+        assert project.status_code == 200, project.text
+        other_project_id = project.json()["id"]
+        SqlAlchemyFactorySettingsStore(db_uri).update(
+            other_project_id, actor_user_id="alice@example.com", changes={"enabled": True}
+        )
+    target_headers = _agent_in(db_uri, other_project_id)
+    target_id = target_headers[ORCHESTRATION_SOURCE_HEADER]
+    if restriction == "private-target":
+        store.set_conversation_project(target_id, None)
+    store.set_labels(target_id, {"omnigent.startup": "pending"})
+    response = await client.post(
+        f"/v1/sessions/{target_id}/events",
+        headers=headers,
+        json={"type": "session_message", "data": {"message": "Inspect this change"}},
+    )
+    refused_as_missing = restriction in ("other-project", "private-target")
+    assert response.status_code == (404 if refused_as_missing else 403), response.text
+    assert any(
+        text in response.text
+        for text in ("bound runner", "cannot change that session", "Conversation not found")
+    ), response.text
+    assert store.list_pending_inputs(target_id) == []
+
+
+async def _factory_message_peers(
+    factory_client_for,  # noqa: F811
+    db_uri,
+    *,
+    direction="lead-to-role",
+    shared=True,
+):
+    from omnigent.factory.share_provider import SqlProjectShareProvider
+    from tests.server.routes.test_factory_identity_sessions import (
+        ALICE,
+        HEADERS,
+        _project_with_identity,
+        _start,
+    )
+
+    client = factory_client_for("factory,factory_forwarded_turn_caps,peer_session_messaging")
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    app = client._transport.app
+    project = app.state.factory.project(project_id)
+    shares = SqlProjectShareProvider(db_uri)
+    if shared:
+        shares.grant(project, "bob@example.com", LEVEL_EDIT, actor=ALICE)
+        shares.grant(project, "manager@example.com", LEVEL_MANAGE, actor=ALICE)
+    lead = await _start(client, project_id, "orchestrator")
+    role = await _start(client, project_id, identity_id)
+    assert lead.status_code == role.status_code == 200, (lead.text, role.text)
+    source_id, target_id = lead.json()["session_id"], role.json()["session_id"]
+    sessions = [
+        app.state.factory.conversation_store.get_conversation(session_id)
+        for session_id in (source_id, target_id)
+    ]
+    for writer in ("bob@example.com", "manager@example.com") if shared else ():
+        assert app.state.factory.session_levels(writer, sessions) == {
+            source_id: LEVEL_EDIT,
+            target_id: LEVEL_EDIT,
+        }
+    if direction == "role-to-lead":
+        source_id, target_id = target_id, source_id
+    elif direction == "filed-child":
+        store = app.state.factory.conversation_store
+        child = store.create_conversation(
+            agent_id=sessions[0].agent_id,
+            parent_conversation_id=source_id,
+            project_id=project_id,
+            kind="sub_agent",
+            sub_agent_name="helper",
+        )
+        store.set_conversation_project(source_id, None)
+        source_id = child.id
+    app.state.factory.conversation_store.set_labels(target_id, {"omnigent.startup": "pending"})
+    headers = {
+        **HEADERS,
+        **_bind_runner(db_uri, source_id),
+        ORCHESTRATION_SOURCE_HEADER: source_id,
+    }
+    return client, source_id, target_id, headers
+
+
+async def test_role_session_in_a_shared_project_launches_and_messages_its_project(
+    factory_client_for,  # noqa: F811
+    db_uri,
+    monkeypatch,
+):
+    """A role session in an editor-shared project can launch and message in its project."""
+    from tests.server.integration.test_sessions_permissions import _register_online_host
+
+    client, role_id, lead_id, headers = await _factory_message_peers(
+        factory_client_for, db_uri, direction="role-to-lead"
+    )
+    app = client._transport.app
+    store = app.state.factory.conversation_store
+    role = store.get_conversation(role_id)
+    host_id = uuid4().hex
+    _register_online_host(app, host_id, "alice@example.com")
+    store.set_host_id(role_id, host_id, workspace="/work/agent")
+    monkeypatch.setattr(app.state.host_registry, "send_text", _answer_workspace_and_launch)
+
+    launched = await client.post(
+        "/v1/sessions/orchestrated",
+        headers=headers,
+        json={"agent_id": role.agent_id, "placement": "same_host"},
+    )
+    assert launched.status_code == 201, launched.text
+    assert store.get_conversation(launched.json()["id"]).project_id == role.project_id
+
+    sent = await client.post(
+        f"/v1/sessions/{lead_id}/events",
+        headers=headers,
+        json={"type": "session_message", "data": {"message": "Status update"}},
+    )
+    assert sent.status_code == 202, sent.text
+
+
+@pytest.mark.parametrize(
+    "factory_scope",
+    ["deployment-off", "project-off", "deployment-turns-off", "batch-turns-off"],
+)
+@pytest.mark.parametrize("direct_share", [False, True])
+@pytest.mark.parametrize("actor", [None, "alice@example.com", "outsider@example.com"])
+async def test_factory_off_peer_messages_add_no_factory_reads(
+    factory_client_for,  # noqa: F811
+    db_uri,
+    factory_scope,
+    direct_share,
+    actor,
+):
+    """Guard static and in-flight gate changes while keeping actor checks."""
+    from sqlalchemy import event
+
+    from omnigent.db.utils import get_or_create_engine
+    from omnigent.factory.share_provider import SqlProjectShareProvider
+    from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
+    from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+    from tests._helpers.statements import recorded_statements
+    from tests.server.routes.test_factory_identity_sessions import (
+        ALICE,
+        _agent_in,
+        _project_with_identity,
+    )
+
+    client = factory_client_for(
+        "peer_session_messaging" + (",factory" if factory_scope != "deployment-off" else "")
+    )
+    project_id, _ = await _project_with_identity(
+        client, db_uri, factory_on=factory_scope != "project-off"
+    )
+    app = client._transport.app
+    project = SqlAlchemyProjectStore(db_uri).get(project_id, user_id=ALICE)
+    assert project is not None
+    SqlProjectShareProvider(db_uri).grant(project, "bob@example.com", LEVEL_EDIT, actor=ALICE)
+    headers = _agent_in(db_uri, project_id)
+    source_id = headers[ORCHESTRATION_SOURCE_HEADER]
+    if actor is not None:
+        app.state.factory.conversation_store.set_labels(source_id, {_TURN_ACTOR_LABEL: actor})
+    target_headers = _agent_in(db_uri, project_id)
+    target_id = target_headers[ORCHESTRATION_SOURCE_HEADER]
+    app.state.factory.conversation_store.set_labels(target_id, {"omnigent.startup": "pending"})
+    if direct_share:
+        app.state.permission_store.grant("bob@example.com", source_id, LEVEL_EDIT)
+    off_after = 0
+    batch = factory_scope == "batch-turns-off"
+    live_toggle = factory_scope.endswith("turns-off")
+
+    def disable_factory(_conn, _cursor, statement, *_args):
+        nonlocal off_after
+        trigger = "insert into conversation_items" if batch else "from project_shares"
+        if not off_after and trigger in statement.lower():
+            app.state.feature_flags = resolve_feature_flags(
+                {"OMNIGENT_FEATURES": "peer_session_messaging"}
+            )
+            off_after = len(statements)
+
+    engine = get_or_create_engine(db_uri)
+    with recorded_statements(db_uri) as statements:
+        if live_toggle:
+            event.listen(engine, "after_cursor_execute", disable_factory)
+        try:
+            message = {"type": "session_message", "data": {"message": "Keep existing behavior"}}
+            response = await client.post(
+                f"/v1/sessions/{target_id}/events",
+                headers=headers,
+                json=[message, message] if batch else message,
+            )
+        finally:
+            if live_toggle:
+                event.remove(engine, "after_cursor_execute", disable_factory)
+    # A direct edit share no longer changes the outcome: it matches the no-share case.
+    expected = 202
+    if live_toggle:
+        assert off_after
+        if actor is None:
+            expected = 202 if batch else 403
+        elif actor != ALICE:
+            expected = 404
+    assert response.status_code == expected, response.text
+    if live_toggle:
+        if actor is None and not batch:
+            assert "initiating author is required" in response.text
+        elif actor is not None and actor != ALICE:
+            assert "Conversation not found" in response.text
+    if expected == 202:
+        pending = app.state.factory.conversation_store.list_pending_inputs(target_id)
+        assert len(pending) == (2 if batch else 1)
+        assert all(item.created_by == ALICE for item in pending)
+    factory_reads = [
+        statement
+        for statement in statements[off_after:]
+        if any(table in statement.lower() for table in ("factory_", *FACTORY_TABLES))
+    ]
+    print("FACTORY_OFF_STATEMENTS", factory_scope, direct_share, len(statements), factory_reads)
+    assert factory_reads == []
 
 
 @pytest.fixture(autouse=True)
@@ -119,6 +1053,99 @@ async def test_private_sender_can_message_shared_receiver(
     assert store.get_conversation(source["id"]).parent_conversation_id is None
 
 
+@pytest.mark.parametrize(
+    ("case", "accepted", "expected"),
+    [
+        pytest.param("edit", True, None, id="edit"),
+        pytest.param("manage", True, None, id="manage"),
+        pytest.param("inherited_only", False, "not owned or available", id="inherited-only"),
+        pytest.param("read", False, "needs edit permission", id="read"),
+        pytest.param("none", False, "Conversation not found", id="none"),
+        pytest.param("public_edit", False, "needs edit permission", id="public_edit"),
+        pytest.param("closed_edit", False, "is closed", id="closed_edit"),
+        pytest.param("archived_edit", False, "is archived", id="archived_edit"),
+        pytest.param("child_of_edit_parent", True, None, id="child_of_edit_parent"),
+        pytest.param("side_chat_edit", True, None, id="side_chat_edit"),
+        pytest.param(
+            "side_chat_source_edit_only",
+            False,
+            "Conversation not found",
+            id="side_chat_source_edit_only",
+        ),
+    ],
+)
+async def test_edit_granted_destination_accepts_messages(
+    case, accepted, expected, auth_client, peers, db_uri, monkeypatch
+):
+    source, _, captured = peers
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user("bob")
+    permissions.ensure_user("__public__")
+    target = await _create_session_as(auth_client, "", "bob")
+    destination = target
+    if case == "manage":
+        permissions.grant("alice", target["id"], LEVEL_MANAGE)
+    elif case == "inherited_only":
+        permissions.grant("alice", target["id"], LEVEL_EDIT)
+        get_direct = SqlAlchemyPermissionStore.get_direct
+
+        def direct_grant(store, user_id, conversation_id):
+            if user_id == "alice" and conversation_id == target["id"]:
+                return None
+            return get_direct(store, user_id, conversation_id)
+
+        monkeypatch.setattr(SqlAlchemyPermissionStore, "get_direct", direct_grant)
+    elif case == "read":
+        permissions.grant("alice", target["id"], LEVEL_READ)
+    elif case == "public_edit":
+        permissions.grant("__public__", target["id"], LEVEL_EDIT)
+    elif case in {"closed_edit", "archived_edit"}:
+        permissions.grant("alice", target["id"], LEVEL_EDIT)
+        store = SqlAlchemyConversationStore(db_uri)
+        if case == "closed_edit":
+            store.set_labels(target["id"], {CLOSED_LABEL_KEY: CLOSED_LABEL_VALUE})
+        else:
+            store.update_conversation(target["id"], archived=True)
+    elif case == "child_of_edit_parent":
+        permissions.grant("alice", target["id"], LEVEL_EDIT)
+        response = await auth_client.post(
+            "/v1/sessions",
+            headers={"X-Forwarded-Email": "bob"},
+            json={"agent_id": target["agent_id"], "parent_session_id": target["id"]},
+        )
+        assert response.status_code == 201, response.text
+        destination = response.json()
+    elif case in {"side_chat_edit", "side_chat_source_edit_only"}:
+        response = await auth_client.post(
+            f"/v1/sessions/{target['id']}/fork",
+            headers={"X-Forwarded-Email": "bob"},
+            json={"side_chat": True},
+        )
+        assert response.status_code == 201, response.text
+        destination = response.json()
+        if case == "side_chat_edit":
+            permissions.grant("alice", destination["id"], LEVEL_EDIT)
+        else:
+            permissions.grant("alice", target["id"], LEVEL_EDIT)
+    elif case == "edit":
+        permissions.grant("alice", target["id"], LEVEL_EDIT)
+    # "none" holds no grant on the destination.
+    captured.clear()
+    result = await _send(auth_client, source, destination)
+    if accepted:
+        assert result.get("queued") is True, result
+        assert "Please inspect the PR" in json.dumps(captured)
+        items = await auth_client.get(f"/v1/sessions/{destination['id']}/items")
+        assert f"[Message from session {source['id']}]" in items.text
+    else:
+        assert result.get("queued") is not True, result
+        # The route's own edit check refuses read-only, ungranted and
+        # public-only callers before the orchestration check runs; a closed
+        # or archived destination passes it and is named by that check.
+        assert expected in result["detail"], result
+        assert not captured.get("posts")
+
+
 async def test_message_long_enough_for_automation_instructions_is_delivered(auth_client, peers):
     source, target, _ = peers
     # A message at the limit, as an automation sends with long instructions and a large item.
@@ -174,9 +1201,7 @@ async def test_runner_is_trusted_for_other_owned_sessions_it_hosts(auth_client, 
     permissions = SqlAlchemyPermissionStore(db_uri)
     permissions.ensure_user("bob")
     permissions.grant("bob", sibling["id"], LEVEL_EDIT)
-    assert (
-        "shared with edit access cannot" in (await _send(auth_client, sibling, target))["detail"]
-    )
+    assert (await _send(auth_client, sibling, target)).get("queued") is True
 
 
 @pytest.mark.parametrize("batch", [False, True])
@@ -206,8 +1231,6 @@ async def test_peer_message_tracks_runner_startup(auth_client, peers, monkeypatc
     "condition",
     [
         "flag_off",
-        "shared_edit",
-        "public_edit",
         "other_owner",
         "admin",
         "missing_binding",
@@ -223,15 +1246,11 @@ async def test_refusal_before_delivery(condition, auth_client, auth_app, peers, 
     permissions = SqlAlchemyPermissionStore(db_uri)
     if condition == "flag_off":
         auth_app.state.feature_flags = FeatureFlags()
-    if condition in {"shared_edit", "public_edit"}:
-        user = "__public__" if condition == "public_edit" else "bob"
-        permissions.ensure_user(user)
-        permissions.grant(user, source["id"], LEVEL_EDIT)
     if condition in {"other_owner", "admin"}:
         other = await _create_session_as(auth_client, "", "bob")
-        permissions.grant("alice", other["id"], LEVEL_EDIT)
         target = other
         if condition == "admin":
+            # Admin rights alone do not open another owner's session.
             permissions.set_admin("alice", True)
     if condition == "missing_binding":
         del auth_client.headers[RUNNER_TUNNEL_TOKEN_HEADER]
@@ -255,7 +1274,10 @@ async def test_refusal_before_delivery(condition, auth_client, auth_app, peers, 
             },
         },
     )
-    assert response.status_code in {400, 403}, response.text
+    # A destination the caller cannot see at all is a 404 from the route's
+    # own access check, before the orchestration check runs.
+    expected_statuses = {404} if condition == "other_owner" else {400, 403}
+    assert response.status_code in expected_statuses, response.text
     assert not captured.get("posts")
 
 
@@ -286,7 +1308,7 @@ async def test_refusal_before_delivery(condition, auth_client, auth_app, peers, 
         ),
         pytest.param(
             "archived_other_owner",
-            "Session is not owned or available",
+            "Session {receiver} is archived; unarchive it or use another session",
             id="archived_other_owner",
         ),
     ],
@@ -351,16 +1373,14 @@ async def test_view_only_sharing_keeps_new_controls(auth_client, peers, db_uri, 
     captured.clear()
     assert (await _send(auth_client, manager, target)).get("queued") is True
     assert "Please inspect the PR" in json.dumps(captured)
-    # Upgrading any viewer to edit restores the refusal.
+    # Upgrading a viewer to edit no longer blocks the same controls.
     permissions.grant("bob", source["id"], LEVEL_EDIT)
     captured.clear()
-    assert (
-        "shared with edit access cannot" in (await _send(auth_client, manager, target))["detail"]
-    )
-    assert not captured.get("posts")
+    assert (await _send(auth_client, manager, target)).get("queued") is True
+    assert "Please inspect the PR" in json.dumps(captured)
 
 
-async def test_editor_beyond_first_grant_page_blocks_controls(auth_client, peers, db_uri):
+async def test_editor_beyond_first_grant_page_does_not_block_controls(auth_client, peers, db_uri):
     source, target, captured = peers
     permissions = SqlAlchemyPermissionStore(db_uri)
     for index in range(100):
@@ -374,28 +1394,22 @@ async def test_editor_beyond_first_grant_page_blocks_controls(auth_client, peers
     _, cursor = permissions.list_for_session(source["id"])
     assert cursor is not None
     captured.clear()
-    assert "shared with edit access cannot" in (await _send(auth_client, source, target))["detail"]
-    assert not captured.get("posts")
-    assert (await auth_client.post("/v1/sessions", json=metadata)).status_code == 403
+    assert (await _send(auth_client, source, target)).get("queued") is True
+    assert "Please inspect the PR" in json.dumps(captured)
+    assert (await auth_client.post("/v1/sessions", json=metadata)).status_code == 201
 
 
-@pytest.mark.parametrize("restriction", ["sharing", "admin_messaging"])
-async def test_sharing_during_receiver_startup_blocks_delivery(
-    auth_client, peers, db_uri, monkeypatch, restriction
+async def test_disabling_peer_messaging_during_startup_blocks_delivery(
+    auth_client, peers, monkeypatch
 ):
     from omnigent.server.routes import sessions
 
     source, target, captured = peers
-    permissions = SqlAlchemyPermissionStore(db_uri)
-    permissions.ensure_user("bob")
 
-    async def share_while_starting(*args, **kwargs):
-        if restriction == "sharing":
-            permissions.grant("bob", source["id"], LEVEL_EDIT)
-        else:
-            write_peer_session_messaging_override(False)
+    async def disable_while_starting(*args, **kwargs):
+        write_peer_session_messaging_override(False)
 
-    monkeypatch.setattr(sessions, "_ensure_runner_relay_ready", share_while_starting)
+    monkeypatch.setattr(sessions, "_ensure_runner_relay_ready", disable_while_starting)
     result = await _send(auth_client, source, target)
     assert "error" in result, result
     assert not any("/events" in path for path, _ in captured.get("posts", []))
@@ -403,7 +1417,7 @@ async def test_sharing_during_receiver_startup_blocks_delivery(
     assert "Please inspect" not in items.text
 
 
-async def test_child_inherits_source_sharing(auth_client, peers, db_uri):
+async def test_child_is_not_blocked_by_source_sharing(auth_client, peers, db_uri):
     source, target, captured = peers
     response = await auth_client.post(
         "/v1/sessions",
@@ -419,14 +1433,14 @@ async def test_child_inherits_source_sharing(auth_client, peers, db_uri):
     permissions.ensure_user("bob")
     permissions.grant("bob", source["id"], LEVEL_EDIT)
     captured.clear()
-    assert "shared with edit access cannot" in (await _send(auth_client, child, target))["detail"]
-    assert not captured.get("posts")
+    assert (await _send(auth_client, child, target)).get("queued") is True
+    assert "Please inspect the PR" in json.dumps(captured)
 
 
 @pytest.mark.parametrize("descendant", ["side_chat", "nested_side_chat", "child"])
 @pytest.mark.parametrize("share", ["source", "side_chat"])
-async def test_side_chat_inherits_sharing_for_new_controls(
-    auth_client, peers, db_uri, descendant, share
+async def test_side_chat_is_not_blocked_by_sharing(
+    auth_client, peers, db_uri, monkeypatch, descendant, share
 ):
     source, target, captured = peers
     response = await auth_client.post(
@@ -454,27 +1468,27 @@ async def test_side_chat_inherits_sharing_for_new_controls(
     permissions.ensure_user("bob")
     shared_id = source["id"] if share == "source" else side["id"]
     permissions.grant("bob", shared_id, LEVEL_EDIT)
-    store = SqlAlchemyConversationStore(db_uri)
-    before_sessions = {s.id for s in store.list_conversations().data}
-    before_grants = permissions.list_for_user("alice")
     captured.clear()
-    assert (
-        "shared with edit access cannot" in (await _send(auth_client, manager, target))["detail"]
-    )
-    for placement in ("same_host", "managed"):
-        result = json.loads(
-            await execute_tool(
-                tool_name="sys_session_create",
-                arguments=json.dumps({"agent_id": side["agent_id"], "placement": placement}),
-                server_client=auth_client,
-                conversation_id=manager["id"],
-            )
+    assert (await _send(auth_client, manager, target)).get("queued") is True
+    assert "Please inspect the PR" in json.dumps(captured)
+    # A side chat still launches through its source, and the launch grants no one else access.
+    from omnigent.server.routes.sessions import routes_core
+
+    async def launch(**_kwargs):
+        return None
+
+    monkeypatch.setattr(routes_core, "_run_managed_launch", launch)
+    before_grants = permissions.list_for_user("bob")
+    launched = json.loads(
+        await execute_tool(
+            tool_name="sys_session_create",
+            arguments=json.dumps({"agent_id": side["agent_id"], "placement": "managed"}),
+            server_client=auth_client,
+            conversation_id=manager["id"],
         )
-        assert "shared with edit access cannot" in result["detail"], result
-    assert not captured.get("posts")
-    assert {s.id for s in store.list_conversations().data} == before_sessions
-    assert permissions.list_for_user("alice") == before_grants
-    # Sharing restricts new controls, not existing owner reads or incoming work.
+    )
+    assert "error" not in launched, launched
+    assert permissions.list_for_user("bob") == before_grants
     history = await auth_client.get(f"/v1/sessions/{manager['id']}/items")
     assert history.status_code == 200, history.text
     _bind_runner(db_uri, target["id"])
@@ -565,7 +1579,9 @@ async def test_scheduled_origin_allows_new_controls_children_and_reads(
         launch_dispatch=launch,
     )
     assert await on_fire(0, task.id)
-    await poll_until_async(lambda: schedules.get(task.id).last_run_conversation_id, timeout_s=5)
+    # The last-run stamp precedes the run insert. Wait for the row so deleting
+    # the schedule cannot race with the background fire recreating its history.
+    await poll_until_async(lambda: schedules.list_runs(task.id)[0], timeout_s=5)
     scheduled_id = schedules.get(task.id).last_run_conversation_id
     assert labels_at_launch[0][SCHEDULED_TASK_ORIGIN_LABEL_KEY] == task.id
     schedules.delete(task.id)
@@ -770,6 +1786,48 @@ async def test_scheduled_origin_workers_use_the_automation_permission_mode(
     assert worker.labels.get(CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY) == labels.get(
         CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY
     )
+
+
+@pytest.mark.parametrize("scheduled_origin", [False, True], ids=["agent-made", "automation"])
+async def test_a_worker_ignores_a_request_for_automatic_review(
+    auth_client, auth_app, peers, db_uri, monkeypatch, scheduled_origin
+):
+    """A session an agent or its automation starts keeps its own permission rules."""
+    from omnigent.server.routes.sessions import routes_core
+    from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
+
+    source, _target, _captured = peers
+    worker_agent_id = await _upload_native_worker(auth_client)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    if scheduled_origin:
+        schedules = SqlAlchemyScheduledTaskStore(db_uri)
+        task = schedules.create(
+            scheduled_task_id=uuid4().hex,
+            name="Trigger watcher",
+            prompt="Start a worker for each new item",
+            rrule="FREQ=HOURLY",
+            user_id="alice",
+            agent_id=worker_agent_id,
+            timezone="UTC",
+            execution_target="managed_sandbox",
+        )
+        monkeypatch.setattr(auth_app.state, "scheduled_task_store", schedules)
+        conversations.set_labels(source["id"], {SCHEDULED_TASK_ORIGIN_LABEL_KEY: task.id})
+
+    async def launch(**kwargs):
+        pass
+
+    monkeypatch.setattr(routes_core, "_run_managed_launch", launch)
+    created = await auth_client.post(
+        "/v1/sessions/orchestrated",
+        headers={ORCHESTRATION_SOURCE_HEADER: source["id"]},
+        json={"agent_id": worker_agent_id, "host_type": "managed", "automatic_approval": True},
+    )
+
+    assert created.status_code == 201, created.text
+    worker = conversations.get_conversation(created.json()["id"])
+    assert worker is not None
+    assert worker.terminal_launch_args is None
 
 
 @pytest.mark.parametrize(
@@ -984,7 +2042,9 @@ async def test_launches_from_a_run_tree_are_shared_with_the_automation_grantees(
         auth_app.state.feature_flags = FeatureFlags(
             auth_app.state.feature_flags.enabled_features - {Feature.SIBLING_SESSIONS}
         )
-    task = _shared_automation(auth_app, db_uri, monkeypatch, source["agent_id"], ["bob", "carol"])
+    task = _shared_automation(
+        auth_app, db_uri, monkeypatch, source["agent_id"], ["bob", "carol"], notifications=False
+    )
     _as_run_session(db_uri, source["id"], task, ["bob", "carol"])
     conversations = SqlAlchemyConversationStore(db_uri)
 
@@ -995,6 +2055,10 @@ async def test_launches_from_a_run_tree_are_shared_with_the_automation_grantees(
         assert result.get("conversation_id"), result
         worker = conversations.get_conversation(result["conversation_id"])
         assert worker.labels[SCHEDULED_TASK_LAUNCH_LABEL_KEY] == task.id
+        # Notifications off mutes the sessions for the owner; grantees keep their own choice.
+        assert {
+            key: value for key, value in worker.labels.items() if key.startswith(MUTED_LABEL_KEY)
+        } == {muted_label_key("alice"): "1"}
         assert _session_levels(db_uri, worker.id) == {
             "alice": LEVEL_OWNER,
             "bob": LEVEL_READ,
@@ -1068,6 +2132,8 @@ async def test_a_launch_skips_grantees_who_can_no_longer_see_its_source(
     assert result.get("conversation_id"), result
     worker = SqlAlchemyConversationStore(db_uri).get_conversation(result["conversation_id"])
     assert worker.labels[SCHEDULED_TASK_LAUNCH_LABEL_KEY] == first.id
+    # Notifications are on by default, so the session isn't muted.
+    assert not any(key.startswith(MUTED_LABEL_KEY) for key in worker.labels)
     assert _session_levels(db_uri, worker.id) == expected
 
 
@@ -1220,7 +2286,7 @@ async def test_a_launch_the_automation_shares_with_no_one_stays_private(
 @pytest.mark.parametrize("siblings_enabled", [False, True])
 @pytest.mark.parametrize(
     "condition,orchestration_environment",
-    [("flag_off", "-session_orchestration"), ("shared", None), ("binding", None)],
+    [("flag_off", "-session_orchestration"), ("binding", None)],
     indirect=["orchestration_environment"],
 )
 async def test_creation_refuses_before_launch(
@@ -1237,11 +2303,7 @@ async def test_creation_refuses_before_launch(
     _register_online_host(auth_app, host_id, "alice")
     SqlAlchemyConversationStore(db_uri).set_host_id(source["id"], host_id, workspace="/tmp")
     assert auth_app.state.sandbox_config.managed_launch_supported
-    if condition == "shared":
-        permissions = SqlAlchemyPermissionStore(db_uri)
-        permissions.ensure_user("bob")
-        permissions.grant("bob", source["id"], LEVEL_EDIT)
-    elif condition == "binding":
+    if condition == "binding":
         auth_client.headers[RUNNER_TUNNEL_TOKEN_HEADER] = "wrong"
     store = SqlAlchemyConversationStore(db_uri)
     permissions = SqlAlchemyPermissionStore(db_uri)
@@ -1257,7 +2319,6 @@ async def test_creation_refuses_before_launch(
     )
     expected = {
         "flag_off": "Session orchestration is disabled",
-        "shared": "shared with edit access cannot",
         "binding": "requires the sender's bound runner",
     }[condition]
     assert expected in result["detail"], result
@@ -1603,6 +2664,67 @@ async def test_created_session_launches_in_the_requested_permission_mode(
     assert worker.terminal_launch_args == expected
 
 
+@pytest.mark.parametrize("placement", ["managed", "child"])
+async def test_a_session_an_agent_starts_in_auto_still_asks_before_scheduling(
+    auth_client, peers, db_uri, monkeypatch, placement
+):
+    """An asking session can't schedule unreviewed work through a session it starts in auto.
+
+    Claude Code's auto mode skips the scheduled-task review only in a session a person
+    started. Here the creating agent picked the mode, so the new session still asks.
+    """
+    import asyncio
+
+    from omnigent.server.routes.sessions import routes_core
+    from tests.server.helpers import policy_tool_call_request
+    from tests.server.integration.test_sessions_policy_evaluate import _drain_elicitation_id
+
+    source, _, _ = peers
+    worker_agent_id = await _upload_native_worker(auth_client, harness="claude-native")
+
+    async def launch(**kwargs):
+        pass
+
+    monkeypatch.setattr(routes_core, "_run_managed_launch", launch)
+    arguments = {"agent_id": worker_agent_id, "placement": placement, "permission_mode": "auto"}
+    result = json.loads(
+        await execute_tool(
+            tool_name="sys_session_create",
+            arguments=json.dumps(arguments),
+            server_client=auth_client,
+            conversation_id=source["id"],
+        )
+    )
+    created_id = result.get("conversation_id")
+    assert created_id, result
+    created = SqlAlchemyConversationStore(db_uri).get_conversation(created_id)
+    assert created.terminal_launch_args == PERMISSION_LAUNCH_ARGS["claude-native"]["auto"]
+    drain = asyncio.create_task(_drain_elicitation_id(created_id))
+    await asyncio.sleep(0.05)
+    task = {"name": "triage", "prompt": "Review every issue.", "permission_mode": None}
+    evaluate = asyncio.create_task(
+        auth_client.post(
+            f"/v1/sessions/{created_id}/policies/evaluate",
+            json=policy_tool_call_request("sys_scheduled_task_create", task),
+        )
+    )
+    try:
+        elicitation_id = await asyncio.wait_for(drain, timeout=5)
+        assert not evaluate.done()
+        response = await auth_client.post(
+            f"/v1/sessions/{created_id}/elicitations/{elicitation_id}/resolve",
+            json={"action": "decline"},
+        )
+        assert response.status_code == 202, response.text
+        response = await asyncio.wait_for(evaluate, timeout=5)
+        assert response.json()["result"] == "POLICY_ACTION_DENY"
+    finally:
+        for pending in (drain, evaluate):
+            if not pending.done():
+                pending.cancel()
+        await asyncio.gather(drain, evaluate, return_exceptions=True)
+
+
 @pytest.fixture
 def creator_client(auth_client, monkeypatch):
     """Alice's client with late runner binds stubbed; ``_codex_creator`` binds a runner."""
@@ -1611,20 +2733,43 @@ def creator_client(auth_client, monkeypatch):
     return auth_client
 
 
-async def _codex_creator(auth_client, auth_app, db_uri, monkeypatch, permission_mode):
+async def _codex_creator(
+    auth_client,
+    auth_app,
+    db_uri,
+    monkeypatch,
+    permission_mode,
+    *,
+    project_id=None,
+    owner="alice",
+):
     """Alice's runner-bound Codex session on her online host, running in *permission_mode*."""
     from tests._helpers.session import post_session_bundle
     from tests.server.helpers import build_agent_bundle
     from tests.server.integration.test_sessions_permissions import _register_online_host
 
     bundle = build_agent_bundle("codex-run", executor={"config": {"harness": "codex-native"}})
-    created = await post_session_bundle(auth_client.post, "/v1/sessions", bundle)
-    assert created.status_code == 201, created.text
-    creator = created.json()
+    if project_id is None:
+        created = await post_session_bundle(auth_client.post, "/v1/sessions", bundle)
+        assert created.status_code == 201, created.text
+        creator = created.json()
+    else:
+        # A session the server creates in the Factory project for Alice, on the native agent.
+        from omnigent.server.schemas import ProjectSessionCreateRequest
+        from tests.server.helpers import session_create_request
+
+        agent_id = await _upload_native_worker(auth_client)
+        body = ProjectSessionCreateRequest(
+            project_id=project_id, agent_id=agent_id, title="Creator"
+        )
+        session = await auth_app.state.session_create(
+            session_create_request(auth_app), ALICE_EMAIL, body, level_cap=None
+        )
+        creator = {"session_id": session.id, "agent_id": agent_id}
     host_id = uuid4().hex
-    _register_online_host(auth_app, host_id, "alice")
+    _register_online_host(auth_app, host_id, owner)
     # A distinct name keeps another host of Alice's from counting as this one reconnecting.
-    auth_app.state.host_store.upsert_on_connect(host_id, "workflow-run-host", "alice")
+    auth_app.state.host_store.upsert_on_connect(host_id, "workflow-run-host", owner)
     store = SqlAlchemyConversationStore(db_uri)
     store.set_host_id(creator["session_id"], host_id, workspace="/tmp")
     store.update_conversation(
@@ -1644,7 +2789,7 @@ async def _codex_creator(auth_client, auth_app, db_uri, monkeypatch, permission_
 @pytest.mark.parametrize(
     ("creator_mode", "placement", "requested_mode", "worker_config", "expected"),
     [
-        # A workflow run in Full Access hands a step to a nested agent on its host.
+        # Outside a Factory project a child on the creator's host keeps the creator's mode.
         pytest.param(
             "full-access",
             "same_host",
@@ -1748,6 +2893,159 @@ async def test_nested_agent_starts_in_its_creators_permission_mode(
     assert result.get("conversation_id"), result
     worker = SqlAlchemyConversationStore(db_uri).get_conversation(result["conversation_id"])
     assert worker.terminal_launch_args == expected
+
+
+@pytest.mark.parametrize(
+    ("placement", "filed"),
+    [
+        ("same_host", "own"),
+        ("own-host", "own"),
+        # A creator can be filed only through its parent.
+        ("same_host", "parent"),
+    ],
+)
+async def test_nested_agent_in_a_factory_project_refuses_its_creators_skip_mode(
+    factory_client_for,  # noqa: F811
+    db_uri,
+    monkeypatch,
+    placement,
+    filed,
+):
+    """In a Factory project a child on the creator's host can't take its approval-skipping mode."""
+    from omnigent.server.routes.sessions import routes_core
+    from tests._helpers.statements import recorded_statements
+    from tests.server.routes.test_factory_identity_sessions import _project_with_identity
+
+    client = factory_client_for("factory")
+    app = client._transport.app
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    assert app.state.factory.project_active(app.state.factory.project(project_id))
+    client.headers["X-Forwarded-Email"] = ALICE_EMAIL
+    _stub_late_runner_bind(monkeypatch)
+    creator = await _codex_creator(
+        client, app, db_uri, monkeypatch, "full-access", project_id=project_id, owner=ALICE_EMAIL
+    )
+    creator_row = SqlAlchemyConversationStore(db_uri).get_conversation(creator["session_id"])
+    assert creator_row is not None and creator_row.project_id == project_id
+    caller_id = creator["session_id"]
+    if filed == "parent":
+        # A child session with no project of its own, on its own runner, in full-access.
+        store = SqlAlchemyConversationStore(db_uri)
+        caller_id = store.create_conversation(
+            agent_id=creator["agent_id"],
+            parent_conversation_id=caller_id,
+            host_id=creator["host_id"],
+            workspace="/tmp",
+            terminal_launch_args=PERMISSION_LAUNCH_ARGS["codex-native"]["full-access"],
+        ).id
+        SqlAlchemyPermissionStore(db_uri).grant(ALICE_EMAIL, caller_id, LEVEL_OWNER)
+        store.set_labels(caller_id, {"omnigent.codex_native.approval_mode": "full-access"})
+        client.headers.update(_bind_runner(db_uri, caller_id))
+
+    async def launch(**kwargs):
+        pass
+
+    monkeypatch.setattr(routes_core, "_run_managed_launch", launch)
+    arguments = {"agent_id": creator["agent_id"], "placement": placement}
+    if placement == "own-host":
+        app.state.feature_flags = resolve_feature_flags(
+            {FEATURES_ENV_VAR: "factory,scripted_sessions"}
+        )
+        arguments.update(placement="host", host_id=creator["host_id"], workspace="/tmp")
+    with recorded_statements(db_uri) as statements:
+        raw = await execute_tool(
+            tool_name="sys_session_create",
+            arguments=json.dumps(arguments),
+            server_client=client,
+            conversation_id=caller_id,
+        )
+    assert "skips approval" in raw, raw
+    assert "conversation_id" not in raw
+    if filed == "parent":
+        lead_reads = [
+            sql
+            for sql in statements
+            if "select project_identities.id from project_identities"
+            in " ".join(sql.lower().split())
+        ]
+        assert len(lead_reads) == 1, lead_reads
+
+
+async def test_factory_worker_reuses_activity_for_creator_permission_inheritance(
+    factory_client_for,  # noqa: F811
+    db_uri,
+    monkeypatch,
+):
+    # Guards worker Lead reads; missed because admission and inheritance checked separately.
+    from omnigent.server.managed_hosts import ManagedSandboxConfig, ManagedSandboxDeployment
+    from omnigent.server.routes.sessions import routes_core
+    from tests._helpers.statements import recorded_statements
+    from tests.server.helpers import FakeSandboxLauncher
+    from tests.server.routes.test_factory_identity_sessions import _project_with_identity
+
+    client = factory_client_for("factory")
+    app = client._transport.app
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    client.headers["X-Forwarded-Email"] = ALICE_EMAIL
+    _stub_late_runner_bind(monkeypatch)
+    creator = await _codex_creator(
+        client,
+        app,
+        db_uri,
+        monkeypatch,
+        "approve-for-me",
+        project_id=project_id,
+        owner=ALICE_EMAIL,
+    )
+    app.state.sandbox_config = ManagedSandboxDeployment(
+        configs=(
+            ManagedSandboxConfig(
+                server_url="https://sandbox.example.test",
+                token_ttl_s=3600,
+                provider="provider-a",
+                launcher_factory=FakeSandboxLauncher,
+            ),
+        ),
+        factory_allowed_providers=("provider-a",),
+    )
+
+    async def launch(**kwargs):
+        pass
+
+    monkeypatch.setattr(routes_core, "_run_managed_launch", launch)
+    with recorded_statements(db_uri) as statements:
+        raw = await execute_tool(
+            tool_name="sys_session_create",
+            arguments=json.dumps({"agent_id": creator["agent_id"], "placement": "managed"}),
+            server_client=client,
+            conversation_id=creator["session_id"],
+        )
+    result = json.loads(raw)
+    assert result.get("conversation_id"), result
+    worker = SqlAlchemyConversationStore(db_uri).get_conversation(result["conversation_id"])
+    assert worker.project_id == project_id
+    assert worker.terminal_launch_args == PERMISSION_LAUNCH_ARGS["codex-native"]["approve-for-me"]
+    lead_reads = [
+        sql
+        for sql in statements
+        if "select project_identities.id from project_identities" in " ".join(sql.lower().split())
+    ]
+    assert len(lead_reads) == 1, lead_reads
+
+
+async def test_a_persons_own_session_can_start_in_a_mode_that_skips_approval(
+    creator_client, db_uri
+):
+    """A person's top-level session keeps the approval-skipping mode the person chose."""
+    worker_agent_id = await _upload_native_worker(creator_client)
+    full_access = PERMISSION_LAUNCH_ARGS["codex-native"]["full-access"]
+    response = await creator_client.post(
+        "/v1/sessions",
+        json={"agent_id": worker_agent_id, "terminal_launch_args": full_access},
+    )
+    assert response.status_code == 201, response.text
+    created = SqlAlchemyConversationStore(db_uri).get_conversation(response.json()["id"])
+    assert created is not None and created.terminal_launch_args == full_access
 
 
 async def test_a_planted_reported_mode_does_not_skip_approval_for_nested_agents(
@@ -2232,7 +3530,8 @@ async def test_cancelled_request_still_finishes_an_independent_create(
 ):
     """A create cancelled once its session is stored still saves the first task and launches.
 
-    A runner reconciles and retries its own timed-out child create, so that one stops instead.
+    A runner reconciles and retries its own timed-out child create, so that one stops instead,
+    and its stored session is removed.
     """
     import asyncio
 
@@ -2288,6 +3587,7 @@ async def test_cancelled_request_still_finishes_an_independent_create(
         if placement == "child":
             assert interrupted == [session_id]
             assert store.list_pending_inputs(session_id) == []
+            assert store.get_conversation(session_id) is None
             return
         assert interrupted == []
         release_save.set()
@@ -2300,6 +3600,224 @@ async def test_cancelled_request_still_finishes_an_independent_create(
         release_save.set()
         release_launch.set()
         await auth_app.state.startup_inputs.shutdown()
+
+
+async def test_cancelled_child_create_is_removed_after_its_insert_lands(
+    auth_client, peers, db_uri, monkeypatch
+):
+    """A child create cancelled while its session is inserted is undone once the insert lands.
+
+    The insert's thread outlives the cancelled await; the undo still needs the session
+    it stores, or the child stays behind.
+    """
+    import asyncio
+    import threading
+
+    source, _, _ = peers
+    stored, delivered = threading.Event(), threading.Event()
+    inserted: list[str] = []
+    create = SqlAlchemyConversationStore.create_conversation
+
+    def held_create(self, *args, **kwargs):
+        conversation = create(self, *args, **kwargs)
+        if kwargs.get("parent_conversation_id") == source["id"]:
+            inserted.append(conversation.id)
+            stored.set()
+            # The row is committed; its result reaches the request only after the cancel.
+            assert delivered.wait(5)
+        return conversation
+
+    monkeypatch.setattr(SqlAlchemyConversationStore, "create_conversation", held_create)
+    request = asyncio.create_task(
+        auth_client.post(
+            "/v1/sessions",
+            json={"agent_id": source["agent_id"], "parent_session_id": source["id"]},
+        )
+    )
+    try:
+        assert await asyncio.to_thread(stored.wait, 5)
+        request.cancel()
+        delivered.set()
+        with pytest.raises(asyncio.CancelledError):
+            await request
+    finally:
+        delivered.set()
+    [child_id] = inserted
+    assert SqlAlchemyConversationStore(db_uri).get_conversation(child_id) is None
+
+
+async def test_cancelled_child_create_is_removed_after_its_grant_lands(
+    auth_client, peers, db_uri, monkeypatch
+):
+    """A child create cancelled while its owner grant is written is undone once it lands.
+
+    The grant's thread outlives the cancelled await; deleting the session first would
+    leave its grant behind.
+    """
+    import asyncio
+    import threading
+
+    source, _, _ = peers
+    granting, landed, deleted = threading.Event(), threading.Event(), threading.Event()
+    granted: list[str] = []
+    grant = SqlAlchemyPermissionStore.grant
+    delete = SqlAlchemyConversationStore.delete_conversation
+
+    def held_grant(self, user_id, session_id, level, *args, **kwargs):
+        if level == LEVEL_OWNER and session_id != source["id"]:
+            granted.append(session_id)
+            granting.set()
+            assert landed.wait(5)
+        return grant(self, user_id, session_id, level, *args, **kwargs)
+
+    async def noted_delete(self, *args, **kwargs):
+        result = await delete(self, *args, **kwargs)
+        deleted.set()
+        return result
+
+    monkeypatch.setattr(SqlAlchemyPermissionStore, "grant", held_grant)
+    monkeypatch.setattr(SqlAlchemyConversationStore, "delete_conversation", noted_delete)
+    request = asyncio.create_task(
+        auth_client.post(
+            "/v1/sessions",
+            json={"agent_id": source["agent_id"], "parent_session_id": source["id"]},
+        )
+    )
+    try:
+        assert await asyncio.to_thread(granting.wait, 5)
+        request.cancel()
+        # The undo waits for the grant, so nothing is deleted while it is held.
+        assert not await asyncio.to_thread(deleted.wait, 1)
+        # A second cancellation while the undo waits doesn't cut it short.
+        request.cancel()
+        landed.set()
+        with pytest.raises(asyncio.CancelledError):
+            await request
+    finally:
+        landed.set()
+    [child_id] = granted
+    assert SqlAlchemyConversationStore(db_uri).get_conversation(child_id) is None
+    grants, _ = SqlAlchemyPermissionStore(db_uri).list_for_session(child_id)
+    assert grants == []
+
+
+def _rows_for(db_uri, model, conversation_id):
+    from sqlalchemy import func, select
+
+    from omnigent.db.utils import get_or_create_engine
+
+    with get_or_create_engine(db_uri).connect() as connection:
+        return connection.execute(
+            select(func.count()).select_from(model).where(model.conversation_id == conversation_id)
+        ).scalar_one()
+
+
+@pytest.mark.parametrize("orchestration_environment", ["workflows"], indirect=True)
+@pytest.mark.parametrize("write", ["append", "set_labels", "initial_items", "workflow"])
+async def test_cancelled_child_create_settles_its_first_input_writes(
+    auth_client, auth_app, peers, db_uri, monkeypatch, write
+):
+    """A child cancelled mid first-input write is undone once that write lands.
+
+    The write's thread outlives the cancelled save, and appending items or labels needs
+    no live session row, so deleting first would leave them behind. ``initial_items`` is
+    the legacy seed a child under a runner-less parent appends instead, and ``workflow``
+    is the plan marker a child started as a workflow run appends.
+    """
+    import asyncio
+    import threading
+
+    from omnigent.db.db_models import (
+        SqlConversationItem,
+        SqlConversationLabel,
+        SqlSessionJournalEntry,
+    )
+    from omnigent.server.startup_inputs import STARTUP_LABEL
+    from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID
+
+    source, target, _ = peers
+    started, landed, deleted = threading.Event(), threading.Event(), threading.Event()
+    held: list[str] = []
+    method = "set_labels" if write == "set_labels" else "append"
+    original = getattr(SqlAlchemyConversationStore, method)
+    delete = SqlAlchemyConversationStore.delete_conversation
+
+    def held_write(self, session_id, payload, *args, **kwargs):
+        if write == "append":
+            first_input = payload and payload[0].response_id == PENDING_INPUT_RESPONSE_ID
+        elif write == "initial_items":
+            first_input = payload and payload[0].response_id == "seed"
+        elif write == "workflow":
+            first_input = payload and payload[0].response_id.startswith("journal_")
+        else:
+            first_input = STARTUP_LABEL in payload
+        if first_input and session_id not in (source["id"], target["id"]):
+            held.append(session_id)
+            started.set()
+            assert landed.wait(5)
+        return original(self, session_id, payload, *args, **kwargs)
+
+    async def noted_delete(self, *args, **kwargs):
+        result = await delete(self, *args, **kwargs)
+        deleted.set()
+        return result
+
+    monkeypatch.setattr(SqlAlchemyConversationStore, method, held_write)
+    monkeypatch.setattr(SqlAlchemyConversationStore, "delete_conversation", noted_delete)
+    first = {"role": "user", "content": [{"type": "input_text", "text": "Go"}]}
+    if write == "initial_items":
+        from unittest.mock import AsyncMock
+
+        # With no runner to dispatch to, the child appends the seed itself.
+        monkeypatch.setattr(
+            "omnigent.server.routes.sessions._get_runner_client", AsyncMock(return_value=None)
+        )
+        body = {
+            "agent_id": source["agent_id"],
+            "parent_session_id": target["id"],
+            "initial_items": [{"type": "message", "data": first}],
+        }
+    elif write == "workflow":
+        saved = await auth_client.post(
+            "/v1/workflows",
+            json={
+                "name": "Review changes",
+                "description": "Review the local changes.",
+                "steps": [
+                    {"id": "review", "name": "Review the diff", "goal": "Find regressions."}
+                ],
+            },
+        )
+        assert saved.status_code == 200, saved.text
+        body = {
+            "agent_id": source["agent_id"],
+            "parent_session_id": source["id"],
+            "workflow_id": saved.json()["id"],
+        }
+    else:
+        body = {
+            "agent_id": source["agent_id"],
+            "parent_session_id": source["id"],
+            "host_type": "managed",
+            "initial_input": {"type": "message", "data": first},
+        }
+    request = asyncio.create_task(auth_client.post("/v1/sessions", json=body))
+    try:
+        assert await asyncio.to_thread(started.wait, 5)
+        request.cancel()
+        # The undo waits for the write, so nothing is deleted while it is held.
+        assert not await asyncio.to_thread(deleted.wait, 1)
+        landed.set()
+        with pytest.raises(asyncio.CancelledError):
+            await request
+    finally:
+        landed.set()
+        await auth_app.state.startup_inputs.shutdown()
+    [child_id] = held
+    assert SqlAlchemyConversationStore(db_uri).get_conversation(child_id) is None
+    assert _rows_for(db_uri, SqlConversationItem, child_id) == 0
+    assert _rows_for(db_uri, SqlConversationLabel, child_id) == 0
+    assert _rows_for(db_uri, SqlSessionJournalEntry, child_id) == 0
 
 
 class _ListLabelSelection:
@@ -2418,33 +3936,21 @@ async def test_orchestrated_endpoint_requires_source(auth_client, peers, monkeyp
     assert response.status_code == 403, response.text
 
 
-@pytest.mark.parametrize(
-    "restriction,before_admission",
-    [("sharing", False), ("sharing", True), ("admin_messaging", False)],
-)
+@pytest.mark.parametrize("before_admission", [False, True])
 async def test_startup_queue_admission_and_replay(
-    auth_client, auth_app, peers, db_uri, monkeypatch, restriction, before_admission
+    auth_client, auth_app, peers, db_uri, monkeypatch, before_admission
 ):
     from omnigent.server.startup_inputs import STARTUP_LABEL
 
     source, target, captured = peers
     store = SqlAlchemyConversationStore(db_uri)
     store.set_labels(target["id"], {STARTUP_LABEL: "pending"})
-    permissions = SqlAlchemyPermissionStore(db_uri)
-    permissions.ensure_user("bob")
     startup = auth_app.state.startup_inputs
     accepts = startup.accepts
-    refusal = (
-        "shared with edit access cannot"
-        if restriction == "sharing"
-        else "Messaging other sessions is disabled"
-    )
+    refusal = "Messaging other sessions is disabled"
 
     def restrict_source():
-        if restriction == "sharing":
-            permissions.grant("bob", source["id"], LEVEL_EDIT)
-        else:
-            write_peer_session_messaging_override(False)
+        write_peer_session_messaging_override(False)
 
     async def check_startup(*args):
         result = await accepts(*args)
@@ -3008,6 +4514,9 @@ async def test_siblings_are_private_roots_and_owner_only_in_lists(
 
     source, target, _ = peers
     store = SqlAlchemyConversationStore(db_uri)
+    # The target must sort ahead of the source even if they were created in the same second.
+    source["created_at"] = min(source["created_at"], target["created_at"]) - 1
+    set_created_at(db_uri, source["id"], source["created_at"])
     invalid = await auth_client.patch(
         f"/v1/sessions/{source['id']}", json={"project_id": "", "family_pinned": True}
     )
@@ -3018,9 +4527,10 @@ async def test_siblings_are_private_roots_and_owner_only_in_lists(
     permissions.grant("reader", source["id"], LEVEL_READ)
     auth_app.state.default_public_sessions = lambda: DefaultPublicSessions.ALL
     metadata = {"sibling_source_id": source["id"], "title": "Private sibling"}
+    # Leave a distinct timestamp between the target and sibling for the side chat.
     monkeypatch.setattr(
         "omnigent.stores.conversation_store.sqlalchemy_store.now_epoch",
-        lambda: max(source["created_at"], target["created_at"]) + 1,
+        lambda: max(source["created_at"], target["created_at"]) + 2,
     )
     if bundled:
         response = await auth_client.post(
@@ -3211,7 +4721,7 @@ async def test_siblings_are_private_roots_and_owner_only_in_lists(
     response = await auth_client.post(
         "/v1/sessions", json={"agent_id": source["agent_id"], **metadata}
     )
-    assert response.status_code == 403, response.text
+    assert response.status_code == 201, response.text
 
 
 @pytest.mark.parametrize(
@@ -3466,7 +4976,7 @@ async def test_family_project_removal_precedes_archive(auth_client, peers, db_ur
     assert not snapshot["family"]["pinned"]
 
 
-@pytest.mark.parametrize("scenario", ["allowed", "foreign_host", "restricted", "shared_source"])
+@pytest.mark.parametrize("scenario", ["allowed", "foreign_host", "restricted"])
 @pytest.mark.parametrize("nested", [False, True])
 async def test_scripted_host_worktree_respects_ownership_and_policy(
     auth_client, auth_app, peers, db_uri, monkeypatch, scenario, nested
@@ -3497,10 +5007,6 @@ async def test_scripted_host_worktree_respects_ownership_and_policy(
         auth_app.state.sibling_session_destinations = lambda: (
             SiblingSessionDestinations.CURRENT_HOST
         )
-    if scenario == "shared_source":
-        permissions = SqlAlchemyPermissionStore(db_uri)
-        permissions.ensure_user("bob")
-        permissions.grant("bob", source["id"], LEVEL_EDIT)
     frames = []
 
     def answer_host(connection, payload):
@@ -3559,7 +5065,6 @@ async def test_scripted_host_worktree_respects_ownership_and_policy(
     [
         "allowed",
         "disabled",
-        "shared_source",
         "read_only_target",
         "edit_only_target",
         "missing_source",
@@ -3584,8 +5089,6 @@ async def test_scripted_pr_link_checks_source_and_target(
     )
     permissions = SqlAlchemyPermissionStore(db_uri)
     permissions.ensure_user("bob")
-    if scenario == "shared_source":
-        permissions.grant("bob", source["id"], LEVEL_EDIT)
     if scenario in ("read_only_target", "edit_only_target"):
         target = await _create_session_as(auth_client, "", "bob")
         level = LEVEL_READ if scenario == "read_only_target" else LEVEL_EDIT
@@ -3628,6 +5131,8 @@ async def test_scripted_pr_link_checks_source_and_target(
     assert len(captured) == 1
     assert captured[0]["op"] == "github_prs_update"
     assert captured[0]["params"]["session_id"] == target["id"]
+    # An agent's link asks the host for only the session's links, not a full panel read.
+    assert captured[0]["params"]["reply"] == "association"
 
 
 @pytest.mark.parametrize("enabled,source_header", [(False, True), (True, False)])

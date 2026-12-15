@@ -7,6 +7,7 @@ import os
 import threading
 import time
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from functools import partial
 from typing import TypeVar, cast
 
@@ -37,9 +38,11 @@ from omnigent.db.db_models import (
 from omnigent.db.enum_codecs import encode_scheduled_task_state
 from omnigent.db.utils import (
     NamedManagedSessionMaker,
+    SchemaPolicy,
     get_or_create_engine,
     make_named_managed_session_maker,
     run_write_transaction,
+    schema_options,
 )
 from omnigent.entities import (
     Account,
@@ -49,6 +52,7 @@ from omnigent.entities import (
     WorkflowPermission,
 )
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.slack_trigger import manager_marker_policy
 from omnigent.server import session_sharing
 from omnigent.server.auth import (
     LEVEL_OWNER,
@@ -107,6 +111,15 @@ _RESOLVE_ACCESS_CACHE_TTL_ENV = "OMNIGENT_ACL_RESOLVE_CACHE_TTL_S"
 _DEFAULT_RESOLVE_ACCESS_CACHE_TTL_S = 5.0
 _RESOLVE_ACCESS_CACHE_MAX_ENTRIES_ENV = "OMNIGENT_ACL_RESOLVE_CACHE_MAX_ENTRIES"
 _DEFAULT_RESOLVE_ACCESS_CACHE_MAX_ENTRIES = 50_000
+_ResolveAccessCacheKey = tuple[str, str, str | None]
+
+
+@dataclass(slots=True)
+class _ResolveAccessCacheBucket:
+    """A session's keys and their peak count since the last geometric rebuild."""
+
+    keys: set[_ResolveAccessCacheKey]
+    high_watermark: int
 
 
 def _resolve_access_cache_ttl_s() -> float:
@@ -282,7 +295,9 @@ def _lock_live_scheduled_task(session: Session, scheduled_task_id: str, grantee:
     is compared in SQL, so a variant the column's collation matches is refused too.
     """
     row = session.execute(
-        select(SqlScheduledTask.state, SqlScheduledTask.user_id == grantee)
+        select(
+            SqlScheduledTask.state, SqlScheduledTask.user_id == grantee, SqlScheduledTask.prompt
+        )
         .where(
             SqlScheduledTask.workspace_id == current_workspace_id(),
             SqlScheduledTask.id == scheduled_task_id,
@@ -296,6 +311,7 @@ def _lock_live_scheduled_task(session: Session, scheduled_task_id: str, grantee:
             "An automation's owner cannot be granted access to it.",
             code=ErrorCode.INVALID_INPUT,
         )
+    manager_marker_policy(row[2], "share")
 
 
 def _lock_workflow(session: Session, workflow_id: str, grantee: str) -> None:
@@ -666,14 +682,14 @@ class SqlAlchemyPermissionStore(PermissionStore):
     # Grants deleted per transaction; tests shrink it to span several batches.
     _cleanup_batch_size = 100
 
-    def __init__(self, storage_location: str) -> None:
+    def __init__(self, storage_location: str, *, schema_policy: SchemaPolicy = "create") -> None:
         """Initialize the SQLAlchemy permission store.
 
         :param storage_location: SQLAlchemy database URI,
             e.g. ``"sqlite:///omnigent.db"``.
         """
         super().__init__(storage_location)
-        self._engine = get_or_create_engine(storage_location)
+        self._engine = get_or_create_engine(storage_location, **schema_options(schema_policy))
         self._session = make_named_managed_session_maker(
             self._engine,
             query_name_prefix="omnigent.permission_store",
@@ -695,8 +711,10 @@ class SqlAlchemyPermissionStore(PermissionStore):
         self._resolve_cache_ttl_s = _resolve_access_cache_ttl_s()
         self._resolve_cache_max_entries = _resolve_access_cache_max_entries()
         self._resolve_cache: collections.OrderedDict[
-            tuple[str, str, str | None], tuple[float, ResolvedAccess]
+            _ResolveAccessCacheKey, tuple[float, ResolvedAccess]
         ] = collections.OrderedDict()
+        # Invalidate one session's viewers without scanning unrelated cached sessions.
+        self._resolve_cache_keys_by_session: dict[str, _ResolveAccessCacheBucket] = {}
         self._resolve_cache_lock = threading.Lock()
         self._resolve_cache_clock: Callable[[], float] = time.monotonic
         # Bumped by every invalidation. resolve_access samples it before its DB
@@ -717,15 +735,28 @@ class SqlAlchemyPermissionStore(PermissionStore):
 
         def write(session: Session) -> int:
             require_active_account(session, user_id)
+            dialect = self._engine.dialect.name
             session.execute(
                 _upsert_grant(
-                    self._engine.dialect.name,
+                    dialect,
                     SqlSessionPermission,
                     {"user_id": user_id, "conversation_id": conversation_id},
                     level,
                     ensure_minimum=ensure_minimum,
                 )
             )
+            if dialect == "mysql" and user_id != RESERVED_USER_PUBLIC:
+                # The key's collation can treat a private grantee as the public ID.
+                public_alias = session.scalar(
+                    select(SqlSessionPermission.user_id).where(
+                        SqlSessionPermission.workspace_id == current_workspace_id(),
+                        SqlSessionPermission.conversation_id == conversation_id,
+                        SqlSessionPermission.user_id == user_id,
+                        SqlSessionPermission.user_id == RESERVED_USER_PUBLIC,
+                    )
+                )
+                if public_alias is not None:
+                    raise _reserved_grantee_error(user_id, "A session")
             session.flush()
             if ensure_minimum:
                 return session.execute(
@@ -1041,6 +1072,14 @@ class SqlAlchemyPermissionStore(PermissionStore):
             row = session.get(SqlUser, (current_workspace_id(), user_id))
             return _to_account(row) if row is not None and row.deleted_at is None else None
 
+    def validate_account_authority(self, user_id: str | None) -> None:
+        """Validate the captured actor under the same account lock as grant writes."""
+        run_write_transaction(
+            self._session_immediate,
+            "validate_account_authority",
+            lambda session: require_active_account(session, user_id),
+        )
+
     def deleted_accounts(self, user_ids: Sequence[str]) -> set[str]:
         """Return the given IDs a deleted account's key matches. See base class.
 
@@ -1123,8 +1162,15 @@ class SqlAlchemyPermissionStore(PermissionStore):
     def user_exists(self, user_id: str) -> bool:
         """Check for a user row. See base class for contract."""
         with self._session("select_user_exists") as session:
-            row = session.get(SqlUser, (current_workspace_id(), user_id))
-            return row is not None and row.deleted_at is None
+            return session.execute(
+                select(
+                    exists().where(
+                        SqlUser.workspace_id == current_workspace_id(),
+                        SqlUser.id == user_id,
+                        SqlUser.deleted_at.is_(None),
+                    )
+                )
+            ).scalar_one()
 
     def list_users(self, *, limit: int = 1000) -> list[Account]:
         """List every real user row. See base class for contract."""
@@ -1147,8 +1193,15 @@ class SqlAlchemyPermissionStore(PermissionStore):
     def is_admin(self, user_id: str) -> bool:
         """Check the admin flag. See base class for contract."""
         with self._session("select_user_admin_status") as session:
-            row = session.get(SqlUser, (current_workspace_id(), user_id))
-            return row is not None and row.deleted_at is None and row.is_admin
+            return bool(
+                session.execute(
+                    select(SqlUser.is_admin).where(
+                        SqlUser.workspace_id == current_workspace_id(),
+                        SqlUser.id == user_id,
+                        SqlUser.deleted_at.is_(None),
+                    )
+                ).scalar_one_or_none()
+            )
 
     def set_admin(self, user_id: str, is_admin: bool) -> None:
         """Set the admin flag on an existing user. See base class for contract."""
@@ -1200,13 +1253,31 @@ class SqlAlchemyPermissionStore(PermissionStore):
             return None
         if effective_admin(self.is_admin(user_id)):
             return LEVEL_OWNER
-        grant = self.get(user_id, conversation_id)
-        public_grant = self.get(RESERVED_USER_PUBLIC, conversation_id)
+        if type(self).get is not SqlAlchemyPermissionStore.get:
+            # Deployment stores may translate ids or add policy in their lookup.
+            grant = self.get(user_id, conversation_id)
+            public_grant = self.get(RESERVED_USER_PUBLIC, conversation_id)
+            user_level = grant.level if grant is not None else None
+            public_level = public_grant.level if public_grant is not None else None
+        else:
+            # Scalar probes preserve database collation semantics for principal ids.
+            probes = [
+                select(SqlSessionPermission.level)
+                .where(
+                    SqlSessionPermission.workspace_id == current_workspace_id(),
+                    SqlSessionPermission.user_id == principal,
+                    SqlSessionPermission.conversation_id == conversation_id,
+                )
+                .scalar_subquery()
+                for principal in (user_id, RESERVED_USER_PUBLIC)
+            ]
+            with self._session("get_permission_level") as session:
+                user_level, public_level = session.execute(select(*probes)).one()
         levels = [
             level
             for level in (
-                grant.level if grant is not None else None,
-                effective_public_level(public_grant.level if public_grant else None),
+                user_level,
+                effective_public_level(public_level),
             )
             if level is not None
         ]
@@ -1222,10 +1293,23 @@ class SqlAlchemyPermissionStore(PermissionStore):
                 return None
             expiry, access = entry
             if now >= expiry:
-                del self._resolve_cache[key]
+                self._remove_resolve_cache_key(key)
                 return None
             self._resolve_cache.move_to_end(key)  # LRU: mark most-recently used
             return access
+
+    def _remove_resolve_cache_key(self, key: _ResolveAccessCacheKey) -> None:
+        """Remove an entry and its session index; the caller holds the cache lock."""
+        del self._resolve_cache[key]
+        bucket = self._resolve_cache_keys_by_session[key[0]]
+        bucket.keys.remove(key)
+        if not bucket.keys:
+            del self._resolve_cache_keys_by_session[key[0]]
+        elif 2 * len(bucket.keys) <= bucket.high_watermark:
+            # Sets retain capacity after removal; geometric rebuilds bound it
+            # to live keys while keeping removal amortized O(1).
+            bucket.keys = set(iter(bucket.keys))
+            bucket.high_watermark = len(bucket.keys)
 
     def _resolve_cache_generation_now(self) -> int:
         """Sample the invalidation generation before a read begins."""
@@ -1252,25 +1336,35 @@ class SqlAlchemyPermissionStore(PermissionStore):
             if generation != self._resolve_cache_generation:
                 return
             self._resolve_cache[key] = (expiry, access)
+            bucket = self._resolve_cache_keys_by_session.get(conversation_id)
+            if bucket is None:
+                self._resolve_cache_keys_by_session[conversation_id] = _ResolveAccessCacheBucket(
+                    {key}, 1
+                )
+            else:
+                bucket.keys.add(key)
+                bucket.high_watermark = max(bucket.high_watermark, len(bucket.keys))
             self._resolve_cache.move_to_end(key)
             max_entries = self._resolve_cache_max_entries
             if max_entries > 0:
                 while len(self._resolve_cache) > max_entries:
-                    self._resolve_cache.popitem(last=False)  # drop least-recently used
+                    self._remove_resolve_cache_key(next(iter(self._resolve_cache)))
 
     def _invalidate_resolve_cache_for_session(self, conversation_id: str) -> None:
         """Drop every cached decision for one session (all users + ``__public__``)."""
         with self._resolve_cache_lock:
             self._resolve_cache_generation += 1
-            stale = [key for key in self._resolve_cache if key[0] == conversation_id]
-            for key in stale:
-                del self._resolve_cache[key]
+            bucket = self._resolve_cache_keys_by_session.pop(conversation_id, None)
+            if bucket is not None:
+                for key in bucket.keys:
+                    del self._resolve_cache[key]
 
     def _invalidate_resolve_cache_all(self) -> None:
         """Drop the whole cache — for admin-flag or bulk-grant changes."""
         with self._resolve_cache_lock:
             self._resolve_cache_generation += 1
             self._resolve_cache.clear()
+            self._resolve_cache_keys_by_session.clear()
 
     def resolve_access(
         self,

@@ -3004,6 +3004,8 @@ def test_server_command_keeps_explicit_port_bound_through_startup(
 
     def create_app_with_competing_listener(**kwargs: Any) -> Any:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as competitor:
+            # On Linux, two SO_REUSEADDR sockets can share a bound port until one listens.
+            competitor.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             with pytest.raises(OSError):
                 competitor.bind(("127.0.0.1", port))
         captured["reserved_during_startup"] = True
@@ -6134,6 +6136,57 @@ def test_config_list_warns_about_project_local_user_level_settings(
     assert f"ignored user-level-only setting(s): {key}" in result.output
     assert "set with --global" in result.output
     assert f"  {key}=" not in result.output
+
+
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        ([], "https://acct.example.com/api/2.0/omnigent?o=123"),
+        (["--json"], '{"api_base": "https://acct.example.com/api/2.0/omnigent", "org_id": "123"}'),
+    ],
+)
+def test_config_server_prints_the_configured_server_with_its_workspace(
+    monkeypatch: pytest.MonkeyPatch,
+    args: list[str],
+    expected: str,
+) -> None:
+    """A wrapper that routes through the ``server`` config reads the result, workspace included."""
+    monkeypatch.setattr(
+        "omnigent.cli._load_effective_config",
+        lambda: {"server": "https://acct.example.com/api/2.0/omnigent?o=123"},
+    )
+
+    result = CliRunner().invoke(cli, ["config", "server", *args])
+
+    assert result.exit_code == 0, result.output
+    assert result.output.strip() == expected
+
+
+def test_config_server_falls_back_to_the_running_local_server(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With no remote server configured, the background local server is the target."""
+    monkeypatch.setattr("omnigent.cli._load_effective_config", lambda: {"server": "local"})
+    monkeypatch.setattr(
+        "omnigent.cli.local_server_url_if_healthy", lambda: "http://127.0.0.1:8123"
+    )
+
+    result = CliRunner().invoke(cli, ["config", "server"])
+
+    assert result.exit_code == 0, result.output
+    assert result.output.strip() == "http://127.0.0.1:8123"
+
+
+def test_config_server_fails_when_no_server_is_configured_or_running(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("omnigent.cli._load_effective_config", dict)
+    monkeypatch.setattr("omnigent.cli.local_server_url_if_healthy", lambda: None)
+
+    result = CliRunner().invoke(cli, ["config", "server"])
+
+    assert result.exit_code == 1
+    assert "No Omnigent server is configured or running locally." in result.output
 
 
 def test_config_set_global_reports_effective_config_home(

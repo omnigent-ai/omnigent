@@ -1,5 +1,6 @@
 import type { QueryClient } from "@tanstack/react-query";
 
+import { branchPullRequestQueryKey } from "@/hooks/useBranchPullRequest";
 import { refreshPullRequestFastTrack } from "@/hooks/usePullRequestCommits";
 import { refreshMergeReadiness } from "@/hooks/useMergeReadiness";
 import { refreshPullRequestStackMembers } from "@/hooks/usePullRequestStackMembers";
@@ -20,7 +21,8 @@ const SESSION_PULL_REQUEST_READS = [
 
 /**
  * Refetch everything a session's Pull requests view shows, as its Refresh button
- * does: the session's PR list and details, and the shared stats, merge readiness and stack members.
+ * does: the session's PR list and details, its branch's PR lookup, and the shared stats, merge
+ * readiness and stack members.
  */
 export async function refreshSessionPullRequests(
   queryClient: QueryClient,
@@ -34,6 +36,8 @@ export async function refreshSessionPullRequests(
     await Promise.all([
       invalidateSessionPullRequestReads(queryClient, sessionId, SESSION_PULL_REQUEST_READS),
       queryClient.invalidateQueries({ queryKey: sessionPullRequestsKey(sessionId) }),
+      // A lookup that found the branch's PR stops polling, so only a refresh asks again.
+      queryClient.invalidateQueries({ queryKey: branchPullRequestQueryKey(sessionId) }),
       refreshPullRequestFastTrack(queryClient).then(() => undefined),
       refreshMergeReadiness(queryClient),
       refreshPullRequestStackMembers(queryClient),

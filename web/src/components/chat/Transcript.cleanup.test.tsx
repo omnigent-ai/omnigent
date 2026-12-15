@@ -22,11 +22,18 @@ it("does not read incoming layout while flushing the outgoing view on cleanup", 
     scrollTop: { configurable: true, writable: true, value: 500 },
   });
 
+  const addListener = vi.spyOn(scrollEl, "addEventListener");
   const { unmount } = render(
     <Conversation>
       <ConversationContent>
         <VirtualBubbleList
-          bubbles={[]}
+          bubbles={[
+            {
+              kind: "user",
+              itemId: "cleanup-user",
+              content: [{ type: "input_text", text: "Saved message" }],
+            },
+          ]}
           scrollEl={scrollEl}
           lastAssistantIndex={-1}
           showsWorking={false}
@@ -43,6 +50,8 @@ it("does not read incoming layout while flushing the outgoing view on cleanup", 
   await new Promise<void>((resolve) => {
     setTimeout(resolve, 50);
   });
+  expect(addListener).toHaveBeenCalledWith("scroll", expect.any(Function), { passive: true });
+  scrollHeightReads = 0;
   fireEvent.scroll(scrollEl);
   await waitFor(() => expect(scrollHeightReads).toBeGreaterThan(0));
   scrollHeightReads = 0;

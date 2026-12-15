@@ -110,6 +110,10 @@ class BoundedPipeCapture:
     def result(self) -> tuple[CapturedOutput, CapturedOutput]:
         if self._selector.get_map():
             raise RuntimeError("Output holders have not reached EOF")
+        return self.partial_result()
+
+    def partial_result(self) -> tuple[CapturedOutput, CapturedOutput]:
+        """Return the decoded prefix on abort, without claiming output reached EOF."""
         return self._outputs[0].result(), self._outputs[1].result()
 
     def close(self) -> None:

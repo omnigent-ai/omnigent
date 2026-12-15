@@ -53,6 +53,7 @@ import {
   reviewerSubject,
   typedReviewer,
   useReviewerPeopleSource,
+  useReviewersSeenNear,
 } from "../../shell/ReviewerPickerList";
 import { usePickerDraft } from "@/hooks/usePickerDraft";
 import { pickerDraftSummary, pickerDraftTargets } from "@/lib/pickerDraft";
@@ -231,12 +232,16 @@ function PullRequestReviewerPicker({
   }, [open]);
   const source = useReviewerPeopleSource(conversationId, prUrl, open, query);
   const { requested: requestedHere, assignable } = source;
+  const seen = useReviewersSeenNear(prUrl, author, open);
+  // Only offered before typing: once something is typed, only those asked here rank.
+  const typing = query.trim() !== "";
   // Folded once per list change; each keystroke only ranks.
   const people = useMemo(() => {
     const merged = mergePeople({
       reviewer: reviewers.map(({ login, kind }) => ({ login, kind, name: null })),
       requested: requestedHere,
       assignable,
+      seen: typing ? undefined : seen,
     });
     // GitHub refuses a review request from the PR's author.
     return preparePeople(
@@ -245,7 +250,9 @@ function PullRequestReviewerPicker({
           person.kind === "team" || person.login.toLowerCase() !== author?.toLowerCase(),
       ),
     );
-  }, [reviewers, requestedHere, assignable, author]);
+  }, [reviewers, requestedHere, assignable, seen, typing, author]);
+  // Who this user asked here before, then who was asked on the author's other PRs.
+  const recent = useMemo(() => [...requestedHere, ...seen], [requestedHere, seen]);
 
   return (
     <Popover open={open} onOpenChange={setOpen}>
@@ -268,6 +275,7 @@ function PullRequestReviewerPicker({
       >
         <ReviewerPickerList
           people={people}
+          recent={recent}
           query={query}
           onQueryChange={setQuery}
           typed={typedReviewer}
@@ -350,7 +358,7 @@ export function PullRequestReviewers({
   }, [changes, reviewers]);
   const editPrUrl = editable ? prUrl : null;
   const picker = useSectionPicker(!!editPrUrl && !waiting);
-  // A row's Request Review… aimed at this view opens the picker once it can edit.
+  // A row's Request review… aimed at this view opens the picker once it can edit.
   useTakenControlRequest(
     prUrl ?? "",
     "reviewers",

@@ -52,7 +52,7 @@ export function toggleZoomedPane(target: SplitTarget): boolean {
 }
 
 /**
- * Maximize Pane, or Restore Panes, from the pane `paneKey`: it takes focus, then its split
+ * Maximize pane, or Restore panes, from the pane `paneKey`: it takes focus, then its split
  * toggles. The one action every entry point runs (its key, ⌘K, a view's menu).
  */
 export function togglePaneZoom(

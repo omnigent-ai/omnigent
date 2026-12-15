@@ -19,7 +19,7 @@ export interface CommentWritesRecovery {
 
 /** "Open on GitLab", from the provider's own name; a provider the panel can't name opens in the browser. */
 function openLabel(provider: CommentWritesProvider): string {
-  return provider.id ? `Open on ${provider.label}` : "Open in Browser";
+  return provider.id ? `Open on ${provider.label}` : "Open in browser";
 }
 
 /** The box's recovery while the session's host can't post, or null when it can. */

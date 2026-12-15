@@ -1,4 +1,4 @@
-import { createRef, useState, type FormEvent, type ReactNode } from "react";
+import { createRef, useState, version, type FormEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -8,7 +8,7 @@ import {
   ComposerSendButton,
   COMPOSER_LABELS_MIN_GAP_PX,
 } from "./ChatComposer";
-import { composerTargetOf } from "./engine/composerInput";
+import { composerTargetOf, type ComposerTextTarget } from "./engine/composerInput";
 
 describe("ChatComposer", () => {
   function renderEditor(initial: string, submitWithModEnter = false) {
@@ -46,6 +46,42 @@ describe("ChatComposer", () => {
     caretToEnd(input);
     fireEvent.keyDown(input, { key: " " });
     expect(input).toHaveValue(expected);
+  });
+
+  it.each([false, true])("detaches forwarded root and input refs (engine=%s)", (withEngine) => {
+    const rootSeen: (HTMLDivElement | null)[] = [];
+    const inputSeen: (ComposerTextTarget | null)[] = [];
+    const rootCleanup = vi.fn();
+    const inputCleanup = vi.fn();
+    const { unmount } = render(
+      <ChatComposer
+        {...(withEngine ? { engine: "textarea" as const } : {})}
+        ref={(element) => {
+          rootSeen.push(element);
+          return element ? rootCleanup : undefined;
+        }}
+        input={{
+          "aria-label": "Draft",
+          ref: (element: ComposerTextTarget | null) => {
+            inputSeen.push(element);
+            return element ? inputCleanup : undefined;
+          },
+        }}
+        keyboard={{ submitWithModEnter: false, preventsKeyboardSubmit: false }}
+        actions={{ leading: null, trailing: null }}
+      />,
+    );
+    const root = rootSeen[0];
+    const input = screen.getByRole("textbox");
+    expect(root).toBeInstanceOf(HTMLDivElement);
+    expect(inputSeen).toEqual([input]);
+    unmount();
+    // React 18 calls the refs with null; React 19 calls their cleanups.
+    const onReact18 = version.startsWith("18.");
+    expect(rootSeen).toEqual(onReact18 ? [root, null] : [root]);
+    expect(inputSeen).toEqual(onReact18 ? [input, null] : [input]);
+    expect(rootCleanup).toHaveBeenCalledTimes(onReact18 ? 0 : 1);
+    expect(inputCleanup).toHaveBeenCalledTimes(onReact18 ? 0 : 1);
   });
 
   it("marks its textarea as a composer input target", () => {
@@ -271,10 +307,13 @@ describe("ChatComposer", () => {
       input,
       screen.getByText("Skills"),
     ]);
+    // Attachment rows sit in one region a host can cap as a whole.
+    const attachments = screen.getByText("Attachment").parentElement!;
+    expect(attachments).toHaveAttribute("data-composer-attachments");
     expect(Array.from(cardRef.current!.children)).toEqual([
       screen.getByText("Quote"),
       inputArea,
-      screen.getByText("Attachment"),
+      attachments,
       screen.getByText("Add").parentElement!.parentElement,
     ]);
     expect(input).toBeDisabled();
@@ -668,5 +707,73 @@ describe("ChatComposer label collapse", () => {
     await waitFor(() => expect(row).toHaveAttribute("data-labels", "collapsed"));
     rerender({ leading: <span>Manual</span>, trailing: <span>Sonnet 5</span> });
     await waitFor(() => expect(row).not.toHaveAttribute("data-labels"));
+  });
+});
+
+describe("ChatComposer body clicks", () => {
+  it("focuses the input when the empty body is clicked", () => {
+    render(
+      <ChatComposer
+        keyboard={{ submitWithModEnter: false, preventsKeyboardSubmit: false }}
+        input={{ "aria-label": "Draft" }}
+        actions={{ leading: null, trailing: null }}
+      />,
+    );
+    const body = document.querySelector("[data-composer-input-area]")!;
+    fireEvent.mouseDown(body);
+    expect(document.activeElement).toBe(screen.getByRole("textbox"));
+  });
+
+  it("leaves a control in the body to handle its own click", () => {
+    render(
+      <ChatComposer
+        keyboard={{ submitWithModEnter: false, preventsKeyboardSubmit: false }}
+        input={{ "aria-label": "Draft" }}
+        slots={{ inputPrefix: <button type="button">Skill</button> }}
+        actions={{ leading: null, trailing: null }}
+      />,
+    );
+    // fireEvent returns false when the handler called preventDefault.
+    expect(fireEvent.mouseDown(screen.getByRole("button", { name: "Skill" }))).toBe(true);
+  });
+
+  it("leaves text in the body, such as a quoted reply, selectable", () => {
+    render(
+      <ChatComposer
+        keyboard={{ submitWithModEnter: false, preventsKeyboardSubmit: false }}
+        input={{ "aria-label": "Draft" }}
+        slots={{ inputPrefix: <blockquote>quoted reply</blockquote> }}
+        actions={{ leading: null, trailing: null }}
+      />,
+    );
+    expect(fireEvent.mouseDown(screen.getByText("quoted reply"))).toBe(true);
+    expect(document.activeElement).not.toBe(screen.getByRole("textbox"));
+  });
+
+  it("leaves a right-click on the empty body to the browser", () => {
+    render(
+      <ChatComposer
+        keyboard={{ submitWithModEnter: false, preventsKeyboardSubmit: false }}
+        input={{ "aria-label": "Draft" }}
+        actions={{ leading: null, trailing: null }}
+      />,
+    );
+    const body = document.querySelector("[data-composer-input-area]")!;
+    expect(fireEvent.mouseDown(body, { button: 2 })).toBe(true);
+    expect(document.activeElement).not.toBe(screen.getByRole("textbox"));
+  });
+
+  it("focuses the caller's input ref through the body click", () => {
+    const ref = createRef<HTMLTextAreaElement>();
+    render(
+      <ChatComposer
+        keyboard={{ submitWithModEnter: false, preventsKeyboardSubmit: false }}
+        input={{ "aria-label": "Draft", ref }}
+        actions={{ leading: null, trailing: null }}
+      />,
+    );
+    expect(ref.current).toBe(screen.getByRole("textbox"));
+    fireEvent.mouseDown(document.querySelector("[data-composer-input-area]")!);
+    expect(document.activeElement).toBe(ref.current);
   });
 });

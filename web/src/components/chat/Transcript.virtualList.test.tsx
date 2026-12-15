@@ -749,10 +749,13 @@ it("compensates a prepend during a restore without a saved position", () => {
     ...[1, 2, 3, 4].map((index) => ({ ...bubble, itemId: `user-${index}` })),
   ];
   let contentTop = 1_000;
+  const previousConversation = useChatStore.getState().conversationId;
   try {
+    useChatStore.setState({ conversationId: "switch-from" });
     const view = render(list(false, scrollEl, vi.fn(), false, before, "switch-from"));
     const { wrapper, scroller } = mountTranscript(view, holder);
     wrapper.getBoundingClientRect = () => ({ top: contentTop - scrollEl.scrollTop }) as DOMRect;
+    act(() => useChatStore.setState({ conversationId: "restore-bottom" }));
     view.rerender(list(false, scrollEl, vi.fn(), false, before, "restore-bottom"));
     expect(scroller.scrollTop).toBe(4_499);
     scrollEl.scrollTop = 2_000;
@@ -770,6 +773,7 @@ it("compensates a prepend during a restore without a saved position", () => {
     expect(scroller.scrollTop).toBe(2_000 + 400 - 54);
   } finally {
     cleanup();
+    useChatStore.setState({ conversationId: previousConversation });
     restoreMock();
     vi.unstubAllGlobals();
   }
@@ -853,7 +857,9 @@ it("leaves the above-list shift to the observer during normal paging", () => {
   const restoreMock = mockRowGrowth(200);
   const before: Bubble[] = [1, 2, 3, 4].map((index) => ({ ...bubble, itemId: `user-${index}` }));
   let contentTop = 1_000;
+  const previousConversation = useChatStore.getState().conversationId;
   try {
+    useChatStore.setState({ conversationId: "paging" });
     const view = render(list(false, scrollEl, vi.fn(), false, before, "paging"));
     const { wrapper, scroller } = mountTranscript(view, holder);
     wrapper.getBoundingClientRect = () => ({ top: contentTop - scrollEl.scrollTop }) as DOMRect;
@@ -869,6 +875,7 @@ it("leaves the above-list shift to the observer during normal paging", () => {
     expect(scroller.scrollTop).toBe(1_146);
   } finally {
     cleanup();
+    useChatStore.setState({ conversationId: previousConversation });
     restoreMock();
     vi.unstubAllGlobals();
   }

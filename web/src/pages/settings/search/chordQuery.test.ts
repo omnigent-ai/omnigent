@@ -333,15 +333,18 @@ const PAGE_CONTEXT: ShortcutPageContext = {
   contentSearch: true,
   grids: true,
   splitTerminal: true,
+  panesView: false,
   siblingSessions: true,
   desktopCommands: true,
 };
 
 const SHOWN: SettingsAvailability = {
+  notificationSettings: true,
   globalShortcut: true,
   floatingComposerShortcut: true,
   widenWindowForRightSidebar: true,
   inAppBrowser: true,
+  chromeBrowser: false,
   desktopAppHandoff: true,
   adminView: true,
   accountsEnabled: true,
@@ -352,6 +355,8 @@ const SHOWN: SettingsAvailability = {
   sessionTitleInstructions: true,
   floatingPanes: true,
   proactiveAgent: true,
+  pullRequestsV2: true,
+  githubReadBudget: true,
 };
 
 describe("chord results in Settings search", () => {

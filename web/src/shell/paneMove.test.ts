@@ -12,7 +12,7 @@ import {
   movePaneCommand,
   moveSplitPane,
   NO_ROOM_TO_MOVE_REASON,
-  placedPaneArea,
+  paneDropPreviewArea,
   paneDropSpot,
   paneMoveDestinations,
 } from "./paneMove";
@@ -244,30 +244,45 @@ describe("paneDropSpot", () => {
   });
 });
 
-describe("placedPaneArea", () => {
-  it("is where a moved pane lands once it has left its place", () => {
-    // Moving a above b: a leaves, so b fills the row before the two stack.
-    expect(placedPaneArea(AB, { kind: "move", key: "a", targetKey: "b", side: "top" })).toEqual({
-      left: 0,
+describe("paneDropPreviewArea", () => {
+  it("covers the half of the target a move splits, not the row the moved pane ends up taking", () => {
+    // Moving a above b ends with a across the top row, but the drop only splits b.
+    expect(
+      paneDropPreviewArea(AB, { kind: "move", key: "a", targetKey: "b", side: "top" }),
+    ).toEqual({ left: 50, top: 0, width: 50, height: 50 });
+  });
+
+  it("covers the half of the target an insert splits, on the drop's side", () => {
+    const right = { kind: "insert", key: "new", targetKey: "b" } as const;
+    expect(paneDropPreviewArea(AB, { ...right, side: "right" })).toEqual({
+      left: 75,
       top: 0,
-      width: 100,
+      width: 25,
+      height: 100,
+    });
+    expect(paneDropPreviewArea(AB, { ...right, side: "left" })).toEqual({
+      left: 50,
+      top: 0,
+      width: 25,
+      height: 100,
+    });
+    expect(paneDropPreviewArea(AB, { ...right, side: "bottom" })).toEqual({
+      left: 50,
+      top: 50,
+      width: 50,
       height: 50,
     });
   });
 
-  it("is where an inserted pane lands, the others keeping their proportions", () => {
-    const area = placedPaneArea(AB, { kind: "insert", key: "new", targetKey: "b", side: "right" });
-    expect(area?.left).toBeCloseTo(200 / 3);
-    expect(area?.width).toBeCloseTo(100 / 3);
-  });
-
   it("is null for a placement that changes nothing", () => {
-    expect(placedPaneArea(AB, { kind: "move", key: "a", targetKey: "b", side: "left" })).toBeNull();
     expect(
-      placedPaneArea(AB, { kind: "insert", key: "a", targetKey: "b", side: "left" }),
+      paneDropPreviewArea(AB, { kind: "move", key: "a", targetKey: "b", side: "left" }),
     ).toBeNull();
     expect(
-      placedPaneArea(AB, { kind: "insert", key: "new", targetKey: "x", side: "left" }),
+      paneDropPreviewArea(AB, { kind: "insert", key: "a", targetKey: "b", side: "left" }),
+    ).toBeNull();
+    expect(
+      paneDropPreviewArea(AB, { kind: "insert", key: "new", targetKey: "x", side: "left" }),
     ).toBeNull();
   });
 });

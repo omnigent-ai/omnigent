@@ -58,6 +58,68 @@ def test_schema_lock_is_released_after_protocol(
         pass
 
 
+def test_schema_lock_can_be_taken_again_inside_a_locked_test(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("OMNIGENT_TEST_DB_URI", "cockroachdb://localhost/database")
+    lock_path = tmp_path / "schema.lock"
+    monkeypatch.setattr(schema_fixtures, "_CRDB_SCHEMA_LOCK", lock_path)
+    item = Mock(path=Path("test_migration_example.py"), fixturenames=["db_uri"], callspec=None)
+    protocol = schema_fixtures.pytest_runtest_protocol(item)
+    next(protocol)
+    # A second lock object would wait for the hook's lock; the shared one is taken at once.
+    with schema_fixtures._crdb_schema_lock().acquire(timeout=0):
+        pass
+    # Releasing the inner hold leaves the hook's hold in place.
+    with pytest.raises(Timeout), FileLock(lock_path, timeout=0):
+        pass
+    with pytest.raises(StopIteration):
+        next(protocol)
+    with FileLock(lock_path, timeout=0):
+        pass
+
+
+def test_fixture_teardown_sees_whether_the_test_passed(
+    pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+    monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parents[2]))
+    pytester.makeini("[pytest]\n")
+    pytester.makeconftest("""
+from pathlib import Path
+
+import pytest
+
+pytest_plugins = ["tests.db.conftest"]
+
+@pytest.fixture
+def record_outcome(request, did_test_pass):
+    yield
+    with Path(__file__).with_name("outcomes.txt").open("a") as outcomes:
+        outcomes.write(f"{request.node.name} {did_test_pass()}\\n")
+""")
+    pytester.makepyfile(
+        test_outcomes="""
+import pytest
+
+def test_passes(record_outcome):
+    pass
+
+def test_fails(record_outcome):
+    assert False
+
+def test_skips(record_outcome):
+    pytest.skip("skipped inside the test")
+"""
+    )
+    pytester.runpytest_subprocess("-q").assert_outcomes(passed=1, failed=1, skipped=1)
+    assert (pytester.path / "outcomes.txt").read_text().splitlines() == [
+        "test_passes True",
+        "test_fails False",
+        "test_skips False",
+    ]
+
+
 def test_schema_lock_wraps_timeout_timer(
     pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
 ) -> None:

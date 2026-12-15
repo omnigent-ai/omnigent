@@ -103,6 +103,58 @@ describe("startDesktopOpenServer", () => {
     assert.deepEqual(opened, [`omnigent://omnigent.example.com/c/${CONVERSATION_ID}`]);
   });
 
+  it("opens the conversation on the server the page's address names, not on the page's own host", async (t) => {
+    const front = "https://front.example.com";
+    const asked = [];
+    const { server, opened } = await start(t, {
+      isKnownOrigin: async (origin) => origin === front,
+      serverOriginFor: async (origin, pageUrl) => {
+        asked.push([origin, pageUrl]);
+        return pageUrl === `${front}/c/abc?o=456` ? "https://workspace-2.example.com" : null;
+      },
+    });
+    const body = (pageUrl) => JSON.stringify({ conversationId: CONVERSATION_ID, pageUrl });
+
+    const named = await send(server.port, {
+      headers: { Origin: front },
+      body: body(`${front}/c/abc?o=456`),
+    });
+    assert.equal(named.status, 204);
+    // The page is answered as itself; it never learns the other host's name.
+    assert.equal(named.headers["access-control-allow-origin"], front);
+    assert.equal(named.body, "");
+    // It is told only that its own link would not reach that server.
+    assert.equal(named.headers["x-omnigent-desktop"], "other-host");
+    assert.deepEqual(opened, [`omnigent://workspace-2.example.com/c/${CONVERSATION_ID}`]);
+    // The origin handed on is the browser's header, never anything in the body.
+    assert.deepEqual(asked, [[front, `${front}/c/abc?o=456`]]);
+
+    // The page names no server, or one the app isn't connected to: nothing opens, and it is told.
+    for (const pageUrl of [undefined, `${front}/c/abc?o=999`]) {
+      // oxlint-disable-next-line no-await-in-loop -- one request at a time
+      const refused = await send(server.port, { headers: { Origin: front }, body: body(pageUrl) });
+      assert.equal(refused.status, 409, String(pageUrl));
+      assert.equal(refused.body, "");
+      assert.equal(refused.headers["access-control-allow-origin"], front);
+    }
+    assert.equal(opened.length, 1);
+  });
+
+  it("says the page's own link is no use even when the app could not show the conversation", async (t) => {
+    const front = "https://front.example.com";
+    const { server } = await start(t, {
+      isKnownOrigin: (origin) => origin === front,
+      serverOriginFor: () => "https://workspace-2.example.com",
+      openLink: () => false,
+    });
+
+    const response = await send(server.port, { headers: { Origin: front } });
+
+    assert.equal(response.status, 504);
+    assert.equal(response.headers["x-omnigent-desktop"], "other-host");
+    assert.equal(response.body, "");
+  });
+
   it("tells a known server's page that the app is running, without opening anything", async (t) => {
     const { server, opened } = await start(t);
 

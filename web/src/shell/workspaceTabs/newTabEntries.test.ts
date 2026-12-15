@@ -146,6 +146,34 @@ describe("newTabEntries", () => {
   });
 });
 
+describe("spaces", () => {
+  it("lists New space, then the session's spaces, after Browser", () => {
+    const listed = newTabEntries({
+      commands: workspaceOpenCommands(facts()),
+      textSearch: true,
+      spaces: [
+        { label: "Space" },
+        { id: "b", label: "Board" },
+        { id: "r", label: "Report", detail: "Hidden" },
+      ],
+    });
+    expect(listed.map((entry) => entry.id).slice(-5)).toEqual([
+      "browser",
+      "space",
+      "space:b",
+      "space:r",
+      "search",
+    ]);
+    const byId = Object.fromEntries(listed.map((entry) => [entry.id, entry]));
+    expect(byId.space.action).toEqual({ kind: "place", place: { kind: "space" } });
+    expect(byId["space:r"]).toMatchObject({
+      label: "Report",
+      description: "Hidden",
+      action: { kind: "place", place: { kind: "space", id: "r" } },
+    });
+  });
+});
+
 describe("other shells", () => {
   const shellIds = (declared: string[]) =>
     entries({ shells: { ...shells, declared } })

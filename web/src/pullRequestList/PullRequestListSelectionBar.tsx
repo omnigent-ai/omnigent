@@ -25,9 +25,9 @@ import { DescribedMenuItem } from "@/pullRequestPage/describedMenuItems";
 
 export interface PullRequestListSelectionBarProps {
   selectedCount: number;
-  /** How many Select All would select; null while every row shown is selected. */
+  /** How many Select all would select; null while every row shown is selected. */
   selectAllCount: number | null;
-  /** The list hasn't loaded every row its search found: Select All takes the loaded ones. */
+  /** The list hasn't loaded every row its search found: Select all takes the loaded ones. */
   loadedOnly?: boolean;
   onSelectAll: () => void;
   /** The selection's own buttons, in the bar's order; the last folds into More first. */
@@ -42,10 +42,10 @@ export interface PullRequestListSelectionBarProps {
     reason: string | undefined;
     keys: string;
     /**
-     * Where it removes them from, e.g. "this session and its agents", and in title case;
+     * Where it removes them from, e.g. "this session and its agents";
      * `detail` names every session it unlinks them from and every one still linking them.
      */
-    place?: { text: string; title: string; detail?: string | null };
+    place?: { text: string; detail?: string | null };
     share?: { acting: number; of: number };
     /** Its label while the selection is being removed, such as "Removing 3 of 8". */
     busy?: string;
@@ -77,7 +77,7 @@ export function PullRequestListSelectionBar({
   // By id: an action that joins or leaves the selection moves no other one in or out of More.
   const shown = actions.filter((action) => !fit.folded.has(action.id));
   const foldedActions = actions.filter((action) => fit.folded.has(action.id));
-  const selectAllLabel = `Select All ${selectAllCount}${loadedOnly ? " Loaded" : ""}`;
+  const selectAllLabel = `Select all ${selectAllCount}${loadedOnly ? " loaded" : ""}`;
   return (
     <div
       ref={bar}
@@ -132,7 +132,7 @@ export function PullRequestListSelectionBar({
               : (remove.reason ??
                 [
                   remove.share
-                    ? `Remove from ${remove.place?.title ?? "This Session"} (${remove.share.acting} of ${remove.share.of})`
+                    ? `Remove from ${remove.place?.text ?? "this session"} (${remove.share.acting} of ${remove.share.of})`
                     : `Remove from ${remove.place?.text ?? "this session"} (${remove.keys})`,
                   remove.place?.detail,
                 ]
@@ -161,8 +161,8 @@ export function PullRequestListSelectionBar({
         className="pr-list-selection-clear"
         data-bar-part="fixed"
         data-bar-clear=""
-        aria-label="Clear Selection"
-        title="Clear Selection (Esc)"
+        aria-label="Clear selection"
+        title="Clear selection (Esc)"
         onClick={onClear}
       >
         <XIcon aria-hidden />
@@ -263,7 +263,7 @@ function SelectionMoreMenu({
       }}
     >
       <DropdownMenuTrigger asChild>
-        <button ref={trigger} type="button" aria-label="More Actions" title="More Actions">
+        <button ref={trigger} type="button" aria-label="More actions" title="More actions">
           <EllipsisIcon aria-hidden />
         </button>
       </DropdownMenuTrigger>
@@ -356,7 +356,7 @@ function SelectionBarSizers({
       {selectAllCount !== null && (
         <>
           <span className="pr-list-selection-control" data-bar-size="select-all-full">
-            <SizerText text={`Select All ${selectAllCount}`} />
+            <SizerText text={`Select all ${selectAllCount}`} />
           </span>
           <span className="pr-list-selection-control" data-bar-size="select-all-short">
             <SizerText text={`All ${selectAllCount}`} />

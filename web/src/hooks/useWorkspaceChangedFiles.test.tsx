@@ -17,7 +17,9 @@ vi.mock("@/hooks/RunnerHealthProvider", () => ({
 vi.mock("@/store/chatStore", () => ({
   useChatStore: vi.fn(),
 }));
-vi.mock("@/hooks/useSession", () => ({
+vi.mock("@/hooks/useSession", async (importOriginal) => ({
+  sessionQueryOptions: (await importOriginal<{ sessionQueryOptions: unknown }>())
+    .sessionQueryOptions,
   useSession: vi.fn(),
 }));
 
@@ -40,6 +42,7 @@ import {
   readListingPages,
   relativizeToWorkspace,
   resolveChatFilePath,
+  folderListingRetry,
   runnerOfflineRetryDelay,
   shouldRetryRunnerOffline,
   useSessionActive,
@@ -58,6 +61,7 @@ import {
   useTrailingInvalidate,
 } from "./useWorkspaceChangedFiles";
 import { goToFileSearchState, goToFileStatusMessage } from "@/shell/goToFileSearchStatus";
+import { ApiError } from "@/lib/apiError";
 
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { listDirectoryViaWorkspaceApi, searchFilesViaWorkspaceApi } from "@/lib/workspaceApi";
@@ -328,6 +332,20 @@ describe("useWorkspaceChangedFiles gating", () => {
     await waitFor(() => expect(result.current.isError).toBe(true));
     expect(result.current.error).not.toBeInstanceOf(RunnerOfflineError);
     expect(result.current.error?.message).toBe(BUNDLE_CONFLICT_ERROR.message);
+  });
+
+  it("shows the reason the server relays for a failed runner scan", async () => {
+    onlineMock.mockReturnValue(true);
+    fetchMock
+      .mockResolvedValueOnce(environmentResponse())
+      .mockResolvedValueOnce(jsonResponse({ detail: "git status timed out after 5.0s" }, 502));
+
+    const { result } = renderHook(() => useWorkspaceChangedFiles("conv_slow_git"), {
+      wrapper: Wrap,
+    });
+
+    await waitFor(() => expect(result.current.isError).toBe(true));
+    expect(result.current.error?.message).toBe("git status timed out after 5.0s");
   });
 
   it("does not fetch when the runner is offline and the host is also down", async () => {
@@ -902,6 +920,40 @@ describe("useWorkspaceEnvironment gating", () => {
 
     await waitFor(() => expect(result.current.isError).toBe(true));
     expect(result.current.error).toBeInstanceOf(RunnerOfflineError);
+  });
+});
+
+describe("folderListingRetry", () => {
+  it("never asks again after a refusal, which answers the same way every time", () => {
+    for (const clientRetry of [undefined, true, 5, () => true]) {
+      const retry = folderListingRetry(clientRetry);
+      expect(retry(0, new ApiError("Outside reach", 403, null))).toBe(false);
+      expect(retry(0, new ApiError("Outside the workspace", 400, null))).toBe(false);
+    }
+  });
+
+  it("follows the client's own policy for failures another attempt might change", () => {
+    const appDefault = folderListingRetry(undefined); // TanStack's three tries
+    expect(appDefault(0, new ApiError("Bad Gateway", 502, null))).toBe(true);
+    expect(appDefault(0, new ApiError("Slow down", 429, null))).toBe(true);
+    expect(appDefault(0, new TypeError("Failed to fetch"))).toBe(true);
+    expect(appDefault(3, new ApiError("Bad Gateway", 502, null))).toBe(false);
+    expect(folderListingRetry(false)(0, new ApiError("Bad Gateway", 502, null))).toBe(false);
+    expect(folderListingRetry(1)(1, new ApiError("Bad Gateway", 502, null))).toBe(false);
+
+    // A client's own retry function is asked, with the failure count and the error.
+    const asked: [number, Error][] = [];
+    const retry = folderListingRetry((failureCount: number, error: Error) => {
+      asked.push([failureCount, error]);
+      return failureCount < 2;
+    });
+    const transient = new ApiError("Bad Gateway", 502, null);
+    expect(retry(1, transient)).toBe(true);
+    expect(retry(2, transient)).toBe(false);
+    expect(asked).toEqual([
+      [1, transient],
+      [2, transient],
+    ]);
   });
 });
 
@@ -1487,7 +1539,14 @@ describe("useWorkspaceFileSearch through the workspace API", () => {
     expect(searchFilesViaWorkspaceApi).toHaveBeenCalledWith(
       "conv_live",
       "main",
-      { path: "src", include: "*.ts", exclude: "", limit: 500, includeGitIgnored: true },
+      {
+        path: "src",
+        include: "*.ts",
+        exclude: "",
+        limit: 500,
+        includeGitIgnored: true,
+        indexedOnly: false,
+      },
       expect.any(AbortSignal),
     );
     expect(fetchMock).not.toHaveBeenCalled();
@@ -1571,6 +1630,32 @@ describe("useWorkspaceFileSearch through the workspace API", () => {
 
     const asked = vi.mocked(searchFilesViaWorkspaceApi).mock.calls.map(([, , options]) => options);
     expect(asked.map((options) => options.includeGitIgnored)).toEqual([false, true]);
+  });
+
+  it("asks the API for Git's index alone when told to, and keeps that search apart", async () => {
+    onlineMock.mockReturnValue(true);
+    vi.mocked(searchFilesViaWorkspaceApi).mockResolvedValue({
+      data: [],
+      hasMore: false,
+      truncated: true,
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const { rerender } = renderHook(
+      ({ indexedOnly }: { indexedOnly: boolean }) =>
+        useWorkspaceFileSearch("conv_live", "main", "", "", { indexedOnly }, ""),
+      {
+        initialProps: { indexedOnly: true },
+        wrapper: ({ children }: { children: ReactNode }) => (
+          <QueryClientProvider client={client}>{children}</QueryClientProvider>
+        ),
+      },
+    );
+    await waitFor(() => expect(searchFilesViaWorkspaceApi).toHaveBeenCalledTimes(1));
+    rerender({ indexedOnly: false });
+    await waitFor(() => expect(searchFilesViaWorkspaceApi).toHaveBeenCalledTimes(2));
+
+    const asked = vi.mocked(searchFilesViaWorkspaceApi).mock.calls.map(([, , options]) => options);
+    expect(asked.map((options) => options.indexedOnly)).toEqual([true, false]);
   });
 
   it("falls back to REST when the workspace API declines a folder search", async () => {
@@ -2966,5 +3051,138 @@ describe("useTrailingInvalidate", () => {
       queryKey: ["workspace-changed-files", "conv-1"],
     });
     expect(invalidate).toHaveBeenCalledTimes(1);
+  });
+});
+
+it("skips re-rendering for a grid session's streamed frames", () => {
+  stubChatStore(null, "idle");
+  const entry = conversationRegistry.acquire("grid-session");
+  let renders = 0;
+  const view = renderHook(
+    () => {
+      renders += 1;
+      return useSessionActive("grid-session");
+    },
+    {
+      wrapper: ({ children }) => (
+        <CapabilitiesProvider
+          info={{ ...FALLBACK_SERVER_INFO, features: { grid_sessions_display_ui: true } }}
+        >
+          {children}
+        </CapabilitiesProvider>
+      ),
+    },
+  );
+  act(() => entry.setState({ sessionStatus: "running" }));
+  expect(view.result.current).toBe(true);
+  const before = renders;
+  act(() => entry.setState({ blocks: [] }));
+  act(() => entry.setState({ blocks: [] }));
+  expect(renders).toBe(before);
+  expect(view.result.current).toBe(true);
+  view.unmount();
+  conversationRegistry.clear();
+});
+
+describe("useSessionActive status sources with grids on", () => {
+  function GridOn({ children }: { children: ReactNode }) {
+    return (
+      <CapabilitiesProvider
+        info={{ ...FALLBACK_SERVER_INFO, features: { grid_sessions_display_ui: true } }}
+      >
+        {children}
+      </CapabilitiesProvider>
+    );
+  }
+
+  // Clear on both sides: a failing test elsewhere in this file can leave entries behind.
+  beforeEach(() => conversationRegistry.clear());
+  afterEach(() => conversationRegistry.clear());
+
+  it("maps each of a grid session's statuses to active as before", () => {
+    stubChatStore("focused-session", "idle");
+    const entry = conversationRegistry.acquire("grid-session");
+    const view = renderHook(() => useSessionActive("grid-session"), { wrapper: GridOn });
+    const seen: boolean[] = [view.result.current];
+    for (const sessionStatus of ["waiting", "running", "failed", "waiting", "idle"] as const) {
+      act(() => entry.setState({ sessionStatus }));
+      seen.push(view.result.current);
+    }
+    expect(seen).toEqual([false, true, true, false, true, false]);
+  });
+
+  it("reads the focused session from the chat store, not its registry entry", () => {
+    stubChatStore("focused-session", "idle");
+    const entry = conversationRegistry.acquire("focused-session");
+    act(() => entry.setState({ sessionStatus: "running" }));
+    const idle = renderHook(() => useSessionActive("focused-session"), { wrapper: GridOn });
+    expect(idle.result.current).toBe(false);
+    idle.unmount();
+
+    stubChatStore("focused-session", "running");
+    act(() => entry.setState({ sessionStatus: "idle" }));
+    const running = renderHook(() => useSessionActive("focused-session"), { wrapper: GridOn });
+    expect(running.result.current).toBe(true);
+  });
+
+  it("follows the status of whichever grid session it's given", () => {
+    stubChatStore("focused-session", "idle");
+    const first = conversationRegistry.acquire("grid-a");
+    const second = conversationRegistry.acquire("grid-b");
+    act(() => first.setState({ sessionStatus: "running" }));
+    const view = renderHook(({ id }: { id: string }) => useSessionActive(id), {
+      wrapper: GridOn,
+      initialProps: { id: "grid-a" },
+    });
+    expect(view.result.current).toBe(true);
+    view.rerender({ id: "grid-b" });
+    expect(view.result.current).toBe(false);
+    act(() => second.setState({ sessionStatus: "waiting" }));
+    expect(view.result.current).toBe(true);
+    // The session it no longer watches can't flip it.
+    act(() => first.setState({ sessionStatus: "idle" }));
+    act(() => second.setState({ sessionStatus: "idle" }));
+    expect(view.result.current).toBe(false);
+    act(() => first.setState({ sessionStatus: "running" }));
+    expect(view.result.current).toBe(false);
+  });
+
+  it("picks up a grid session that goes live after mount on its first change", () => {
+    stubChatStore("focused-session", "idle");
+    const view = renderHook(() => useSessionActive("late-session"), { wrapper: GridOn });
+    expect(view.result.current).toBe(false);
+    const entry = conversationRegistry.acquire("late-session");
+    act(() => entry.setState({ sessionStatus: "running" }));
+    expect(view.result.current).toBe(true);
+  });
+
+  it("refetches an unfocused grid session's changed files when its turn ends", async () => {
+    onlineMock.mockReturnValue(true);
+    stubChatStore("focused-session", "idle");
+    const entry = conversationRegistry.acquire("grid-session");
+    act(() => entry.setState({ sessionStatus: "running" }));
+    fetchMock
+      .mockResolvedValueOnce(environmentResponse())
+      .mockResolvedValue(changedFilesResponse());
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 0 } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <GridOn>
+          <ChangedFilesProbe id="grid-session" />
+        </GridOn>
+      </QueryClientProvider>,
+    );
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+
+    // Frames that leave the status alone don't refetch.
+    act(() => entry.setState({ blocks: [] }));
+    await flushMicrotasks();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    act(() => entry.setState({ sessionStatus: "idle" }));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3));
+    expect(fetchMock.mock.calls[2][0]).toBe(
+      "/v1/sessions/grid-session/resources/environments/default/changes",
+    );
   });
 });

@@ -413,6 +413,23 @@ def codex_config_provider_transport(
     )
 
 
+def codex_config_uses_databricks_gateway(config_path: Path, provider_id: str) -> bool:
+    """Whether the named CLI provider uses a supported Databricks Codex endpoint."""
+    from omnigent.databricks_ai_gateway import is_databricks_ai_gateway_url
+
+    if provider_id in codex_auth_readiness.CODEX_BUILTIN_PROVIDERS:
+        return False
+    transport = codex_config_provider_transport(config_path, provider_id)
+    if transport is None:
+        return False
+    try:
+        return is_databricks_ai_gateway_url(transport.base_url) and urlsplit(
+            transport.base_url
+        ).path.rstrip("/").endswith("/codex/v1")
+    except ValueError:
+        return False
+
+
 def codex_config_detection() -> DetectedProvider | None:
     """Return the ``cli-config`` detection for ``~/.codex/config.toml``, if any.
 
@@ -848,7 +865,11 @@ def prewarm_detect_providers() -> None:
         except BaseException as exc:  # the future must always complete
             future.set_exception(exc)
 
-    threading.Thread(target=_run, name="ambient-detect-prewarm", daemon=True).start()
+    try:
+        threading.Thread(target=_run, name="ambient-detect-prewarm", daemon=True).start()
+    except RuntimeError as exc:
+        # A missing worker must not abort startup or strand the detection consumer.
+        future.set_exception(exc)
 
 
 def detect_providers() -> list[DetectedProvider]:

@@ -4,14 +4,16 @@
 import {
   Fragment,
   type ReactNode,
+  type RefCallback,
   type RefObject,
-  useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
 
-import { useTerminalIsDark } from "@/components/theme/useTerminalIsDark";
+import { useTerminalSurfaceColors } from "@/components/theme/useTerminalIsDark";
+import { composeRefs } from "@/lib/composeRefs";
 import { APP_PANE_HOST, CHAT_PANE_BODY, TERMINAL_SURFACE } from "@/lib/paneSurfaces";
 import { terminalSurfaceStyle } from "@/lib/terminalPalette";
 import {
@@ -88,7 +90,7 @@ export interface SplitPanesLayoutProps {
    * The pane whose body is a slot over its terminal: the chat pane's, where the web chat renders
    * while the session shows Chat beside other panes. Its terminal stays attached beneath.
    */
-  bodySlot?: { paneKey: string; ref: (element: HTMLElement | null) => void };
+  bodySlot?: { paneKey: string; ref: RefCallback<HTMLElement> };
   /**
    * Moves a pane dropped beside another, dragged by its strip row. Without it (or a row), panes
    * can't be dragged.
@@ -242,8 +244,9 @@ export function SplitPanesLayout({
       active: !split || pane.key === split.focusedKey || pane.key === zoomed,
     })),
   });
-  // The row and card take the terminal's colors, whatever the app's appearance.
-  const surfaceStyle = terminalSurfaceStyle(useTerminalIsDark());
+  // The row and card take the terminal's colors, in the terminal's appearance of the theme.
+  const terminalSurface = useTerminalSurfaceColors();
+  const surfaceStyle = terminalSurfaceStyle(terminalSurface.colors, terminalSurface.isDark);
   const rowed = strip !== undefined;
   const carded = rowed && cards;
   const splitShown = split !== undefined && geometry.panes.length > 1;
@@ -262,7 +265,7 @@ export function SplitPanesLayout({
   };
   const paneDrag = usePaneMoveDrag({
     panesRef,
-    // Where ⌘K's Move Pane… is offered too: not while a pane is maximized.
+    // Where ⌘K's Move pane… is offered too: not while a pane is maximized.
     layout: movable ? paneMoveLayout(split?.layout, zoomed) : null,
     destinations: (key) =>
       split
@@ -334,6 +337,9 @@ export function SplitPanesLayout({
         const focusShown = rowed && splitShown && !isZoomed && focused;
         // Held by its row, to move: the pane lifts from the press until the drag ends.
         const held = paneDrag.heldKey === pane.key;
+        // As a floating card, the pane showing the web chat keeps the app's theme, as a lone chat
+        // card does; the others take the terminal's.
+        const chatSurface = carded && bodySlot?.paneKey === pane.key;
         return (
           <div
             key={`${conversationId}:${paneIdOf(pane.key)}`}
@@ -366,7 +372,8 @@ export function SplitPanesLayout({
             }
           >
             <div
-              style={rowed ? surfaceStyle : undefined}
+              style={rowed && !chatSurface ? surfaceStyle : undefined}
+              data-chat-pane-surface={chatSurface ? "" : undefined}
               className={cn(
                 "relative flex min-h-0 min-w-0 flex-1 flex-col",
                 rowed && "overflow-hidden bg-background",
@@ -379,6 +386,13 @@ export function SplitPanesLayout({
                 held && "-translate-y-px shadow-lg ring-2 ring-primary/70",
               )}
               data-pane-held={held ? "" : undefined}
+              // The card showing the active border; the shell's CSS hands it on while another
+              // region, such as the workspace sidebar, has the keyboard.
+              data-pane-focus-shown={carded && focusShown ? "" : undefined}
+              // A split's other panes, which the shell's CSS darkens beside the focused one.
+              data-pane-unfocused={
+                rowed && splitShown && !isZoomed && !zoomedAway && !focused ? "" : undefined
+              }
             >
               {paneStrip ? (
                 <PaneTitleStrip
@@ -534,7 +548,7 @@ function ChatPaneBodyHost({
   top,
   onChatClick,
 }: {
-  hostRef: (element: HTMLElement | null) => void;
+  hostRef: RefCallback<HTMLElement>;
   /** Below the pane's row: its height in pixels, or the window-top row's CSS height. */
   top: number | string;
   onChatClick: (event: MouseEvent) => void;
@@ -548,13 +562,7 @@ function ChatPaneBodyHost({
     host.addEventListener("click", onClick);
     return () => host.removeEventListener("click", onClick);
   }, [host]);
-  const setHostRef = useCallback(
-    (element: HTMLElement | null) => {
-      hostRef(element);
-      setHost(element);
-    },
-    [hostRef],
-  );
+  const setHostRef = useMemo(() => composeRefs(hostRef, setHost), [hostRef]);
   return (
     <div
       ref={setHostRef}

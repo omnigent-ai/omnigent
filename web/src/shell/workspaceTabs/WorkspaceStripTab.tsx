@@ -240,7 +240,12 @@ export function StripTab({
         {tab}
       </ContextMenuTrigger>
       {!leaving && (
-        <ContextMenuContent {...menuContentProps} onCloseAutoFocus={onMenuCloseAutoFocus}>
+        // A filter menu's width, so a long tab title in a row truncates rather than widening it.
+        <ContextMenuContent
+          {...menuContentProps}
+          className="max-w-80"
+          onCloseAutoFocus={onMenuCloseAutoFocus}
+        >
           <SuppressBrowserView />
           {menu}
         </ContextMenuContent>
@@ -254,6 +259,8 @@ export interface StripTabMenuItem {
   id: string;
   label: string;
   disabled: boolean;
+  /** Why a disabled row can't run, shown under its label. */
+  description?: string;
   shortcut?: ShortcutId;
   onSelect: () => void;
   separatorBefore?: boolean;
@@ -274,11 +281,17 @@ export function StripTabMenu({
       <ContextMenuItem
         {...(item.id === target ? MENU_FILTER_TARGET_PROPS : {})}
         disabled={item.disabled}
+        description={item.description}
         onSelect={item.onSelect}
       >
-        {item.label}
+        <span className="min-w-0 truncate" title={item.label}>
+          {item.label}
+        </span>
         {item.shortcut && (
-          <CompactShortcutKeys keys={shortcutKeys(item.shortcut)} className="ml-auto pl-4" />
+          <CompactShortcutKeys
+            keys={shortcutKeys(item.shortcut)}
+            className="ml-auto shrink-0 pl-4"
+          />
         )}
       </ContextMenuItem>
     </Fragment>

@@ -9,11 +9,13 @@ import { desktopAppHandoffSupported } from "@/lib/desktopAppHandoff";
 import { isFeatureEnabled } from "@/lib/capabilities";
 import {
   getDesktopFeatures,
+  getNativeNotificationSettings,
   supportsBrowser,
   supportsGlobalShortcut,
   supportsWidenWindowForRightSidebar,
 } from "@/lib/nativeBridge";
 import { usePaneCorners } from "@/shell/useFloatingPanes";
+import { usePullRequestsV2 } from "@/lib/workspaceSurfaces";
 
 import type { SettingsAvailability } from "./catalog/types";
 
@@ -21,6 +23,18 @@ export function useSettingsAvailability(): SettingsAvailability {
   const info = useServerInfo();
   const loaded = info === "loading" ? null : info;
   const providers = loaded?.enabled_connections ?? [];
+  const [notificationSettings, setNotificationSettings] = useState(false);
+  useEffect(() => {
+    let cancelled = false;
+    void getNativeNotificationSettings()
+      .then((settings) => {
+        if (!cancelled) setNotificationSettings(settings !== null);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
   const globalShortcut = supportsGlobalShortcut();
   const floatingComposerFlag = isFeatureEnabled(info, "floating_composer");
   // The shell answers asynchronously; until then the New Agent row counts as absent.
@@ -39,6 +53,7 @@ export function useSettingsAvailability(): SettingsAvailability {
     globalShortcut && floatingComposerFlag && shellTakesPanelShortcut;
   const widenWindowForRightSidebar = supportsWidenWindowForRightSidebar();
   const inAppBrowser = supportsBrowser();
+  const chromeBrowser = isFeatureEnabled(info, "chrome_browser");
   const desktopAppHandoff = desktopAppHandoffSupported();
   const adminView = useAdminViewSwitchShown();
   const accountsEnabled = loaded?.accounts_enabled === true;
@@ -50,12 +65,16 @@ export function useSettingsAvailability(): SettingsAvailability {
   const sessionTitleInstructions = loaded?.session_title_instructions === true;
   const proactiveAgent = loaded?.proactive_agent_available === true;
   const floatingPanes = usePaneCorners().available;
+  const pullRequestsV2 = usePullRequestsV2();
+  const githubReadBudget = isFeatureEnabled(info, "github_read_budget");
   return useMemo(
     () => ({
+      notificationSettings,
       globalShortcut,
       floatingComposerShortcut,
       widenWindowForRightSidebar,
       inAppBrowser,
+      chromeBrowser,
       desktopAppHandoff,
       adminView,
       accountsEnabled,
@@ -66,12 +85,16 @@ export function useSettingsAvailability(): SettingsAvailability {
       sessionTitleInstructions,
       proactiveAgent,
       floatingPanes,
+      pullRequestsV2,
+      githubReadBudget,
     }),
     [
+      notificationSettings,
       globalShortcut,
       floatingComposerShortcut,
       widenWindowForRightSidebar,
       inAppBrowser,
+      chromeBrowser,
       desktopAppHandoff,
       adminView,
       accountsEnabled,
@@ -83,6 +106,8 @@ export function useSettingsAvailability(): SettingsAvailability {
       sessionTitleInstructions,
       proactiveAgent,
       floatingPanes,
+      pullRequestsV2,
+      githubReadBudget,
     ],
   );
 }

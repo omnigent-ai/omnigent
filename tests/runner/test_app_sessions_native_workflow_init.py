@@ -463,6 +463,8 @@ def _launch_ctx(**overrides: Any) -> NativeLaunchContext:
                 "server_client",
                 "session_init",
                 "ensure_comment_relay",
+                "auto_compact_window",
+                "auto_compact_disabled",
             },
         ),
     ],
@@ -971,6 +973,34 @@ async def test_ensure_native_terminal_missing_workspace_returns_410_without_stac
     assert all(record.exc_info is None for record in caplog.records)
     assert "resource unavailable" in caplog.text
     assert "agent unavailable" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_ensure_native_terminal_rate_limited_returns_429_without_stack(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A launch rate limited past its wait is not a startup defect: a 429, no stack."""
+    from omnigent.runner.native import _ensure_native_terminal
+
+    async def _rate_limited(ctx: NativeLaunchContext) -> object:
+        raise OmnigentError("rate limited by the server.", code=ErrorCode.RATE_LIMITED)
+
+    monkeypatch.setattr("omnigent.runner.native._launch_goose", _rate_limited)
+    with caplog.at_level(logging.INFO, logger="omnigent.runner.app"):
+        resp = await _ensure_native_terminal(
+            "goose", _ensure_ctx(_FakeEnsureRegistry(existing=None)), ensure_locks={}
+        )
+
+    assert resp is not None and resp.status_code == 429
+    assert json.loads(bytes(resp.body))["error"]["code"] == ErrorCode.RATE_LIMITED
+    failure_records = [
+        record
+        for record in caplog.records
+        if getattr(record, "event_name", None) == "terminal_start_failed"
+    ]
+    assert failure_records == []
+    assert all(record.exc_info is None for record in caplog.records)
 
 
 @pytest.mark.asyncio
@@ -2563,7 +2593,9 @@ async def test_create_session_envelope_is_single_flight_and_skips_metadata_callb
     assert resolver_calls == 1
     assert len(pm.get_client_calls) == 1
     assert resource_registry.client_surface_env(session_id) == {
-        "OMNIGENT_CLIENT_SURFACE": "desktop"
+        "OMNIGENT_CLIENT_SURFACE": "desktop",
+        # This envelope names no provenance, so the launch can't claim interactive.
+        "OMNIGENT_EXECUTION_SOURCE": "unknown",
     }
     # The envelope supplies session metadata, so the only snapshot-style
     # callback is the history read; restart recovery adds one read of the

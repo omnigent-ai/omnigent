@@ -1,31 +1,32 @@
 import { describe, expect, it } from "vitest";
 
 import {
-  PANE_GRIP_BAND_PX,
-  PANE_GRIP_MIN_ROW_PX,
+  PANE_STRIP_GRIP_ATTRIBUTE,
   paneStripZone,
   zoneMaximizes,
   zoneMoves,
 } from "./paneStripGrip";
 
+/** A toolbar row holding a title grip with its icon and name, and a button after it. */
+function toolbar() {
+  const row = document.createElement("div");
+  row.innerHTML = `<span ${PANE_STRIP_GRIP_ATTRIBUTE}><span data-icon></span><span data-name>zsh</span></span><span data-space></span><button></button>`;
+  const part = (selector: string) => row.querySelector(selector)!;
+  return { row, grip: part(`[${PANE_STRIP_GRIP_ATTRIBUTE}]`), part };
+}
+
 describe("paneStripZone", () => {
-  const row = { left: 100, width: 600 };
-  const centre = 400;
-
-  it("is the band within half its width of the row's centre, edges included", () => {
-    expect(paneStripZone(row, centre)).toBe("grip");
-    expect(paneStripZone(row, centre - PANE_GRIP_BAND_PX / 2)).toBe("grip");
-    expect(paneStripZone(row, centre + PANE_GRIP_BAND_PX / 2)).toBe("grip");
-    expect(paneStripZone(row, centre - PANE_GRIP_BAND_PX / 2 - 1)).toBe("row");
-    expect(paneStripZone(row, row.left + 1)).toBe("row");
+  it("is the grip over the title, its icon and name included, and the row elsewhere", () => {
+    const { row, grip, part } = toolbar();
+    expect(paneStripZone(grip)).toBe("grip");
+    expect(paneStripZone(part("[data-icon]"))).toBe("grip");
+    expect(paneStripZone(part("[data-name]"))).toBe("grip");
+    expect(paneStripZone(part("[data-space]"))).toBe("row");
+    expect(paneStripZone(row)).toBe("row");
+    expect(paneStripZone(null)).toBe("row");
   });
 
-  it("is the whole row below the minimum width, which has no room for both zones", () => {
-    expect(paneStripZone({ left: 0, width: PANE_GRIP_MIN_ROW_PX - 1 }, 5)).toBe("whole");
-    expect(paneStripZone({ left: 0, width: PANE_GRIP_MIN_ROW_PX }, 5)).toBe("row");
-  });
-
-  it("moves from the band or a narrow row, and maximizes from the rest or a narrow row", () => {
+  it("moves from the grip or a whole row, and maximizes from the rest or a whole row", () => {
     expect([zoneMoves("grip"), zoneMoves("row"), zoneMoves("whole")]).toEqual([true, false, true]);
     expect([zoneMaximizes("grip"), zoneMaximizes("row"), zoneMaximizes("whole")]).toEqual([
       false,

@@ -21,6 +21,7 @@ import { Button } from "@/components/ui/button";
 import { tabsListVariants } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import type { Comment } from "@/hooks/useComments";
+import { useStableArray } from "@/hooks/useStableArray";
 import {
   usePullRequestReviewThreadComposer,
   type PullRequestChangedFile,
@@ -347,8 +348,9 @@ export function PullRequestFileSection({
   const renderingDiff = !!fileDiff && !pureRename && seen && !largeDiffGated;
   // With review off, a saved draft and the conversations stay in their stores, unshown here.
   const anchor = reviewable ? composer.draft.anchor : null;
-  const shownThreads = reviewable ? threads : NO_THREADS;
-  const shownLocalComments = reviewable ? localComments : NO_LOCAL_COMMENTS;
+  // Callers filter these per render; new annotations would make the diff rebuild its rows.
+  const shownThreads = useStableArray(reviewable ? threads : NO_THREADS);
+  const shownLocalComments = useStableArray(reviewable ? localComments : NO_LOCAL_COMMENTS);
   const showGutterUtility = !!canStart && (!anchor || composer.stale);
   const showDraftInline = !!anchor && !composer.stale && renderingDiff;
   const { annotations, unplaced, unplacedLocal } = useMemo(() => {

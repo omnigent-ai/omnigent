@@ -374,7 +374,7 @@ async def test_create_python_unregistered_handler_rejected(
     """POST with an unregistered python handler returns 400.
 
     A well-formed dotted path that is not in the policy registry — e.g.
-    the ``subprocess.Popen`` RCE gadget from the vulnerability report —
+    the ``subprocess.Popen`` RCE space from the vulnerability report —
     must be rejected at the write API. Otherwise the engine would later
     import and call it, executing arbitrary code as the server.
 

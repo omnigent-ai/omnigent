@@ -28,7 +28,7 @@ from omnigent.spec.types import (
 from omnigent.tools import ToolManager
 from omnigent.tools.base import Tool, ToolContext
 from omnigent.tools.browser_agent_tools import ADVANCED_BROWSER_TOOL_NAMES
-from omnigent.tools.builtins.gadgets import GADGET_TOOL_NAMES
+from omnigent.tools.builtins.spaces import SPACE_TOOL_NAMES
 from omnigent.tools.client_specified import ClientSideTool, ClientSideToolSpec
 from omnigent.tools.manager import _UCFunctionSchemaTool
 from omnigent.tools.mcp import clear_discovery_cache
@@ -67,6 +67,7 @@ _ALWAYS_PRESENT_TOOLS: frozenset[str] = frozenset(
         "sys_session_get_history",
         "sys_session_list",
         "sys_session_get_info",
+        "sys_session_compact",
         "sys_session_rename",
         # Peer messaging is advertised unless the runner disables
         # peer_session_messaging; the server enforces its own flags.
@@ -96,6 +97,11 @@ _ALWAYS_PRESENT_TOOLS: frozenset[str] = frozenset(
         "sys_scheduled_task_update",
         "sys_scheduled_task_delete",
         "sys_reminder_set",
+        "sys_trigger_subscription_update",
+        # Timers register unless the spec sets ``timers: false``, so a workflow
+        # run can keep its progress timer.
+        "sys_timer_set",
+        "sys_timer_cancel",
         # The session journal's tools are always auto-registered so every
         # agent can keep a plan, step statuses and notes, and ask about a
         # task; runner-dispatched.
@@ -128,9 +134,9 @@ _ALWAYS_PRESENT_TOOLS: frozenset[str] = frozenset(
         "memory_delete",
     }
     | ADVANCED_BROWSER_TOOL_NAMES
-    # The gadget tools register unless ``tool_groups.gadgets: false``; the runner
-    # drops them unless the server enables gadgets. Runner-dispatched.
-    | GADGET_TOOL_NAMES
+    # The space tools register unless ``tool_groups.spaces: false``; the runner
+    # drops them unless the server enables spaces. Runner-dispatched.
+    | SPACE_TOOL_NAMES
 )
 
 
@@ -229,6 +235,8 @@ def _make_spec(
     skills: list[SkillSpec] | None = None,
     mcp_servers: list[MCPServerConfig] | None = None,
     local_tools: list[LocalToolInfo] | None = None,
+    *,
+    spaces: bool = True,
 ) -> AgentSpec:
     """
     Create a minimal ``AgentSpec`` with the given skills,
@@ -240,6 +248,8 @@ def _make_spec(
         no MCP servers.
     :param local_tools: Local tool infos, or ``None`` for
         no local tools.
+    :param spaces: Whether the spaces tool group is on. Its framework skill
+        carries references, so tests that count resource readers turn it off.
     :returns: An ``AgentSpec`` with ``spec_version=1``.
     """
     return AgentSpec(
@@ -251,6 +261,7 @@ def _make_spec(
         # ~/.claude/skills and every .claude/skills above cwd, and these tests
         # assert on whatever the developer happens to have installed.
         skills_filter="none",
+        tool_groups=ToolGroupsConfig(spaces=spaces),
     )
 
 
@@ -349,7 +360,7 @@ def test_schemas_include_read_skill_file_with_resources(
     has bundled resource files.
     """
     mgr = ToolManager(
-        _make_spec([skill_with_resources]),
+        _make_spec([skill_with_resources], spaces=False),
     )
     schemas = mgr.get_tool_schemas()
     names = [s["function"]["name"] for s in schemas]
@@ -371,7 +382,7 @@ def test_schemas_exclude_read_skill_file_without_resources(
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("HOME", str(tmp_path))
     mgr = ToolManager(
-        _make_spec([skill_no_resources]),
+        _make_spec([skill_no_resources], spaces=False),
     )
     schemas = mgr.get_tool_schemas()
     names = [s["function"]["name"] for s in schemas]
@@ -392,7 +403,7 @@ def test_schemas_empty_when_no_skills(
     # skills/resources to the check.
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("HOME", str(tmp_path))
-    mgr = ToolManager(_make_spec([]))
+    mgr = ToolManager(_make_spec([], spaces=False))
     assert _non_lifecycle_schemas(mgr) == []
 
 
@@ -918,7 +929,7 @@ def test_client_tools_registered_in_schemas(
     # extra tool schemas to the count below.
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("HOME", str(tmp_path))
-    spec = _make_spec()
+    spec = _make_spec(spaces=False)
     mgr = ToolManager(
         spec,
         client_tool_specs=[
@@ -1024,7 +1035,7 @@ def test_client_tools_none_equivalent_to_empty(
     # extra tool schemas to the empty-list check.
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("HOME", str(tmp_path))
-    spec = _make_spec()
+    spec = _make_spec(spaces=False)
     mgr_none = ToolManager(spec, client_tool_specs=None)
     mgr_empty = ToolManager(spec, client_tool_specs=[])
 
@@ -1345,7 +1356,7 @@ def test_local_tools_skipped_without_workdir(
         path="tools/python/some_tool.py",
         language="python",
     )
-    spec = _make_spec(local_tools=[info])
+    spec = _make_spec(local_tools=[info], spaces=False)
     # workdir=None (default) — should not raise.
     mgr = ToolManager(spec)
     # Excluding the always-present lifecycle tool
@@ -1830,6 +1841,7 @@ _TOOL_GROUP_MEMBERS: dict[str, frozenset[str]] = {
             "sys_scheduled_task_update",
             "sys_scheduled_task_delete",
             "sys_reminder_set",
+            "sys_trigger_subscription_update",
         }
     ),
     "comments": frozenset({"list_comments", "update_comment"}),
@@ -1839,7 +1851,7 @@ _TOOL_GROUP_MEMBERS: dict[str, frozenset[str]] = {
         {"sys_project_list", "sys_session_update", "sys_project_update", "sys_session_link_pr"}
     ),
     "files": frozenset({"sys_files_upload", "sys_files_list", "sys_files_download"}),
-    "gadgets": GADGET_TOOL_NAMES,
+    "spaces": SPACE_TOOL_NAMES,
 }
 
 
@@ -1876,13 +1888,13 @@ def test_tool_groups_false_drops_only_that_group(group: str) -> None:
 
 def test_tool_groups_all_false_keeps_the_load_bearing_tools() -> None:
     """
-    With every group off, the 37 gated tools are gone but the session
+    With every group off, the 38 gated tools are gone but the session
     reads, ``sys_session_rename`` and ``sys_cancel_task`` stay: multi-agent
     participation and async handles depend on them, so they have no key.
     """
     names = _tool_names(_grouped_spec(**dict.fromkeys(_TOOL_GROUP_MEMBERS, False)))
     gated = frozenset().union(*_TOOL_GROUP_MEMBERS.values())
-    assert len(gated) == 37
+    assert len(gated) == 38
     assert not (gated & names)
     assert {
         "sys_session_list",
