@@ -1,4 +1,5 @@
 import genieCodeLogo from "@/assets/genie-code-logo.svg";
+import { MOBILE_BREAKPOINT_PX } from "@/hooks/useIsMobileViewport";
 import { EditorView } from "@codemirror/view";
 import * as CodeMirrorModule from "@/components/composer/engine/codeMirrorComposerModule";
 import {
@@ -11451,18 +11452,27 @@ describe("NewChatLandingScreen custom-agent sandbox gating", () => {
 
 function forceMobileViewport(): () => void {
   const real = window.matchMedia;
+  const originalWidth = window.innerWidth;
+  window.innerWidth = 390;
   window.matchMedia = ((query: string) => ({
-    matches: /max-width/.test(query),
+    get matches() {
+      return /max-width/.test(query)
+        ? window.innerWidth < MOBILE_BREAKPOINT_PX
+        : /min-width/.test(query) && window.innerWidth >= MOBILE_BREAKPOINT_PX;
+    },
     media: query,
     onchange: null,
     addListener: () => {},
     removeListener: () => {},
-    addEventListener: () => {},
-    removeEventListener: () => {},
+    addEventListener: (_type: string, listener: EventListener) =>
+      window.addEventListener("resize", listener),
+    removeEventListener: (_type: string, listener: EventListener) =>
+      window.removeEventListener("resize", listener),
     dispatchEvent: () => false,
   })) as typeof window.matchMedia;
   return () => {
     window.matchMedia = real;
+    window.innerWidth = originalWidth;
   };
 }
 
@@ -11488,23 +11498,48 @@ describe("NewChatLandingScreen agent picker (mobile drill-in)", () => {
     const composer = screen.getByTestId("new-chat-landing-composer");
     const surface = screen.getByTestId("new-chat-landing-composer-surface");
     expect(landing).toHaveClass("items-stretch");
-    expect(landing).not.toHaveClass("overflow-y-auto");
+    expect(landing).not.toHaveClass("overflow-y-auto", "new-session-home");
+    expect(surface.parentElement).not.toHaveClass("new-session-home-content");
     expect(surface.parentElement).toHaveClass("pb-[max(16px,env(safe-area-inset-bottom))]");
     expect(surface).not.toHaveClass("new-session-home-surface");
     expect(composer).toHaveClass("bg-transparent", "border-0");
     expect(composer.querySelector(".omni-glass-surface")).not.toBeNull();
     expect(composer).not.toHaveClass("composer-reference-surface");
-    const ideas = await screen.findByRole("tablist", { name: "Project idea categories" });
-    const scrollArea = ideas.closest(".new-session-home");
-    expect(scrollArea).toHaveClass("min-h-0", "flex-1", "overflow-y-auto");
-    expect(scrollArea?.contains(composer)).toBe(false);
-    expect(scrollArea?.compareDocumentPosition(surface)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+    const heading = screen.getByRole("heading", { name: "Start a new session in" });
+    expect(heading.parentElement).toContainElement(
+      screen.getByTestId("new-chat-landing-workspace-chip"),
+    );
+    expect(heading.parentElement).toHaveClass("flex-1", "max-md:min-h-0", "max-md:overflow-hidden");
+    expect(heading.parentElement?.querySelector(":scope > svg, :scope > img")).toHaveClass(
+      "h-14",
+      "w-auto",
+      "shrink-0",
+    );
+    expect(landing.querySelector(".new-session-home-heading")).toBeNull();
+    expect(screen.queryByRole("heading", { name: /Good (morning|afternoon|evening)/ })).toBeNull();
+    expect(screen.queryByRole("tablist", { name: "Project idea categories" })).toBeNull();
+    expect(screen.queryByRole("heading", { name: "Build your Agent Factory" })).toBeNull();
+    expect(landing.querySelector(".home-factory-loading")).toBeNull();
     const draft = "A long draft that must keep Send above the keyboard.\n".repeat(40);
     fireEvent.change(screen.getByTestId("new-chat-landing-input"), {
       target: { value: draft },
     });
     expect(landing).not.toHaveClass("overflow-y-auto");
     expect(screen.getByTestId("new-chat-landing-submit")).toBeInTheDocument();
+
+    window.innerWidth = MOBILE_BREAKPOINT_PX;
+    fireEvent.resize(window);
+    await screen.findByRole("tablist", { name: "Project idea categories" });
+    expect(landing).toHaveClass("new-session-home", "overflow-y-auto");
+    expect(screen.getByTestId("new-chat-landing-input")).toHaveValue(draft);
+    expect(surface).toHaveClass("new-session-home-surface");
+
+    window.innerWidth = 390;
+    fireEvent.resize(window);
+    expect(screen.getByRole("heading", { name: "Start a new session in" })).toBeVisible();
+    expect(screen.getByTestId("new-chat-landing-input")).toHaveValue(draft);
+    expect(screen.queryByRole("tablist", { name: "Project idea categories" })).toBeNull();
+    expect(surface).not.toHaveClass("new-session-home-surface");
   });
 
   it("keeps harness configuration in one menu on narrow screens", () => {

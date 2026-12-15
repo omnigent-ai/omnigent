@@ -7767,7 +7767,7 @@ function NewChatLandingContent({
   const isPlainNewSession = !floating && !onProjectHome && !siblingSourceId && !selectedProject;
   const showNewSessionHome = isPlainNewSession && !isMobileViewport;
   const showFactoryIdeas =
-    isPlainNewSession && info !== "loading" && info.factory_available === true;
+    showNewSessionHome && info !== "loading" && info.factory_available === true;
   if (floating) composerAppearance = "panel";
   else if (showNewSessionHome) composerAppearance = "default";
   else if (isMobileViewport) composerAppearance = "glass";
@@ -7825,14 +7825,6 @@ function NewChatLandingContent({
           isMobileViewport && workspaceControls
         ) : showNewSessionHome ? (
           <NewSessionGreeting heading={heading} showGreeting={branding.heading === null} />
-        ) : isPlainNewSession ? (
-          <>
-            <div className="new-session-home mb-6 min-h-0 w-full flex-1 overflow-y-auto">
-              <NewSessionGreeting heading={heading} showGreeting={branding.heading === null} />
-              {factoryIdeas}
-            </div>
-            {workspaceControls}
-          </>
         ) : (
           /* On phones the heading yields its height first, so a long draft cannot
             push Send below the keyboard. */
