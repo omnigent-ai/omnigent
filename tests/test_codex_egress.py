@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
 from omnigent.harnesses import codex_egress
@@ -168,15 +170,19 @@ def test_connection_retry_detail_names_codex_reason() -> None:
 def test_connection_retry_stall_times_unbroken_retries_of_one_turn(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    clock = [1000.0]
+    monkeypatch.setattr(codex_egress, "time", SimpleNamespace(monotonic=lambda: clock[0]))
     stall = ConnectionRetryStall()
-    assert stall.outlasted("turn_1") is False
-    assert stall.outlasted("turn_1") is False
 
-    monkeypatch.setattr(codex_egress, "CONNECTION_STALL_TIMEOUT_S", 0.0)
-    assert stall.outlasted("turn_1") is True
+    for elapsed, outlasted in [(0.0, False), (60.0, False), (119.999, False), (120.0, True)]:
+        clock[0] = 1000.0 + elapsed
+        assert stall.outlasted("turn_1") is outlasted, elapsed
     assert stall.outlasted("turn_2") is False
+
     stall.reset()
+    clock[0] += 120.0
     assert stall.outlasted("turn_2") is False
+    clock[0] += 120.0
     assert stall.outlasted("turn_2") is True
 
 

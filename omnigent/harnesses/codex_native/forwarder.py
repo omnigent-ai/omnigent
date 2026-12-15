@@ -4257,7 +4257,11 @@ async def _handle_event(
     )
     if route_session_id is None:
         return
-    if forwarder_state is not None and not (method == "error" and is_connection_retry(params)):
+    if (
+        forwarder_state is not None
+        and not is_child
+        and not (method == "error" and is_connection_retry(params))
+    ):
         forwarder_state.connection_retry_stall.reset()
     event_state = forwarder_state
     event_bridge_dir = bridge_dir if not is_child else None

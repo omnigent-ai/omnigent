@@ -4577,6 +4577,13 @@ class _CodexAppServerSession:
                 return True
             return False
 
+        def _event_in_active_turn(params: object) -> bool:
+            if not isinstance(params, dict):
+                return True
+            turn = params.get("turn")
+            turn_id = params.get("turnId") or (turn.get("id") if isinstance(turn, dict) else None)
+            return not isinstance(turn_id, str) or not turn_id or turn_id == active_turn_id
+
         try:
             while True:
                 _warn_if_idle()
@@ -4631,7 +4638,7 @@ class _CodexAppServerSession:
                 params = message.get("params", {})
                 if not (
                     method == "error" and isinstance(params, dict) and is_connection_retry(params)
-                ):
+                ) and _event_in_active_turn(params):
                     self._connection_retry_stall.reset()
 
                 if method == "item/started":

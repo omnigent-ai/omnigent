@@ -7411,7 +7411,24 @@ def test_connection_retry_without_certificate_evidence_keeps_waiting():
     _run(_t())
 
 
-def test_connection_retries_past_stall_timeout_fail_turn(monkeypatch: pytest.MonkeyPatch):
+_STALE_FINAL_ANSWER_EVENT = {
+    "method": "item/completed",
+    "params": {
+        "threadId": "thread-1",
+        "turnId": "turn-0",
+        "item": {"type": "agentMessage", "id": "msg-0", "text": "done", "phase": "final_answer"},
+    },
+}
+
+
+@pytest.mark.parametrize(
+    "between_retries",
+    [[], [_STALE_FINAL_ANSWER_EVENT]],
+    ids=["only-retries", "stale-previous-turn"],
+)
+def test_connection_retries_past_stall_timeout_fail_turn(
+    monkeypatch: pytest.MonkeyPatch, between_retries: list[dict]
+):
     """Codex reconnecting to an unreachable endpoint ends the turn after the stall timeout."""
     monkeypatch.setattr(codex_egress, "CONNECTION_STALL_TIMEOUT_S", 0.0)
 
@@ -7421,7 +7438,7 @@ def test_connection_retries_past_stall_timeout_fail_turn(monkeypatch: pytest.Mon
             session = _session_with_scripted_turn()
 
             events = await _run_turn_with_events(
-                session, [_connection_retry_event(), _connection_retry_event()]
+                session, [_connection_retry_event(), *between_retries, _connection_retry_event()]
             )
 
             errors = [event for event in events if isinstance(event, ExecutorError)]

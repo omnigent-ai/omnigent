@@ -1624,7 +1624,7 @@ async def test_handle_event_fails_retrying_turn_on_launcher_certificate_failure(
 async def _forward_to_reconnecting_turn(
     bridge_dir: Path, events: list[dict]
 ) -> tuple[_RecordingClient, _InterruptRecordingCodexClient]:
-    """Forward *events* for the active ``turn_123`` with no certificate evidence."""
+    """Forward *events* for the active ``turn_123``, with child thread ``thread_child`` known."""
     client = _RecordingClient()
     codex_client = _InterruptRecordingCodexClient()
     _seed_active_turn(bridge_dir, "turn_123")
@@ -1633,6 +1633,7 @@ async def _forward_to_reconnecting_turn(
         codex_client=codex_client,  # type: ignore[arg-type]
         model="gpt-5",
     )
+    forwarder_state.note_child_thread("thread_child", "conv_child")
     usage_coalescer = fwd._SessionUsageCoalescer(client, "conv_x")  # type: ignore[arg-type]
     delta_coalescer = fwd._OutputTextDeltaCoalescer(client, "conv_x")  # type: ignore[arg-type]
     for event in events:
@@ -1651,15 +1652,31 @@ async def _forward_to_reconnecting_turn(
     return client, codex_client
 
 
+_CHILD_THREAD_DELTA = {
+    "method": "item/agentMessage/delta",
+    "params": {
+        "threadId": "thread_child",
+        "turnId": "turn_child",
+        "itemId": "msg_child",
+        "delta": "Hel",
+    },
+}
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "between_retries", [[], [_CHILD_THREAD_DELTA]], ids=["only-retries", "child-output"]
+)
 async def test_handle_event_fails_turn_that_only_reconnects_past_stall_timeout(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, between_retries: list[dict]
 ) -> None:
-    """Codex reconnecting to an unreachable endpoint fails the turn after the stall timeout."""
+    """A parent turn that only reconnects fails after the stall timeout, whatever children do."""
     monkeypatch.setattr(codex_egress, "CONNECTION_STALL_TIMEOUT_S", 0.0)
     retry = {"method": "error", "params": _connection_retry_params()}
 
-    client, codex_client = await _forward_to_reconnecting_turn(tmp_path, [retry, retry, retry])
+    client, codex_client = await _forward_to_reconnecting_turn(
+        tmp_path, [retry, *between_retries, retry]
+    )
 
     assert codex_client.requests == [
         ("turn/interrupt", {"threadId": "thread_123", "turnId": "turn_123"})
