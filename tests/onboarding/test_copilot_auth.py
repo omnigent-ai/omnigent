@@ -18,6 +18,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from omnigent.errors import OmnigentError
 from omnigent.onboarding import copilot_auth, extra_install
 from omnigent.onboarding import secrets as secret_store
 from omnigent.onboarding.copilot_auth import (
@@ -310,19 +311,12 @@ def test_copilot_install_command_falls_back_to_pip(monkeypatch: pytest.MonkeyPat
 
 
 def test_copilot_install_command_uv_tool(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Inside a ``uv tool`` venv, the install uses ``uv tool install --with``."""
+    """Inside a ``uv tool`` venv, the install reinstalls the tool with the extra."""
     monkeypatch.setattr(extra_install, "_is_uv_tool_install", lambda: True)
     monkeypatch.setattr(extra_install, "_installed_vcs_url", lambda: None)
+    monkeypatch.setattr(extra_install, "_recorded_uv_tool_extras", list)
     cmd = copilot_install_command()
-    assert cmd == [
-        "uv",
-        "tool",
-        "install",
-        "--with",
-        "omnigent[copilot]",
-        "omnigent",
-        "--force",
-    ]
+    assert cmd == ["uv", "tool", "install", "--force", "omnigent[copilot]"]
 
 
 def test_install_copilot_sdk_runs_command_then_rechecks(
@@ -462,4 +456,71 @@ def test_backend_settings_preserve_token_and_host(tmp_path: Path) -> None:
     assert copilot_auth.copilot_backend_settings(None)["copilot"] == {
         "github_host": "acme.ghe.com",
         "github_token_ref": "env:GH_TOKEN",
+    }
+
+
+_ROUTER = {
+    "kind": "gateway",
+    "openai": {"base_url": "https://llm.example.com/v1", "api_key_ref": "env:ROUTER_KEY"},
+}
+
+
+def test_selected_provider_none_unless_provider_backend(tmp_path: Path) -> None:
+    (tmp_path / "config.yaml").write_text(
+        yaml.safe_dump({"providers": {"router": _ROUTER}, "copilot": {"provider": "router"}})
+    )
+    assert copilot_auth.copilot_selected_provider() is None
+
+
+def test_selected_provider_returns_named_compatible_provider(tmp_path: Path) -> None:
+    (tmp_path / "config.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "providers": {"router": _ROUTER},
+                "copilot": {"backend": "provider", "provider": "router"},
+            }
+        )
+    )
+    assert copilot_auth.copilot_backend() == copilot_auth.COPILOT_BACKEND_PROVIDER
+    entry = copilot_auth.copilot_selected_provider()
+    assert entry is not None and entry.name == "router"
+    # A provider backend opts out of the Databricks default.
+    assert copilot_auth.copilot_databricks_provider_for_default_model() is None
+
+
+@pytest.mark.parametrize(
+    "providers",
+    [
+        {},
+        {"router": {"kind": "databricks", "profile": "ws"}},
+        {
+            "router": {
+                "kind": "key",
+                "gemini": {"base_url": "https://llm.example.com", "api_key_ref": "env:ROUTER_KEY"},
+            }
+        },
+    ],
+    ids=["missing", "databricks-kind", "no-anthropic-or-openai-family"],
+)
+def test_selected_provider_rejects_unusable_provider(
+    tmp_path: Path, providers: dict[str, object]
+) -> None:
+    (tmp_path / "config.yaml").write_text(
+        yaml.safe_dump(
+            {"providers": providers, "copilot": {"backend": "provider", "provider": "router"}}
+        )
+    )
+    with pytest.raises(OmnigentError, match=r"copilot\.provider"):
+        copilot_auth.copilot_selected_provider()
+
+
+def test_provider_choice_survives_token_edits(tmp_path: Path) -> None:
+    (tmp_path / "config.yaml").write_text(
+        yaml.safe_dump({"copilot": {"backend": "provider", "provider": "router"}})
+    )
+    block = copilot_auth.copilot_github_token_settings("env:GH_TOKEN")["copilot"]
+    assert block == {
+        "github_token_ref": "env:GH_TOKEN",
+        "backend": "provider",
+        "provider": "router",
     }

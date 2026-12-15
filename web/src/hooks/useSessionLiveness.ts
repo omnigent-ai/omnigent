@@ -9,6 +9,7 @@ import { useEffect, useReducer, useRef } from "react";
 
 import type { Conversation } from "@/hooks/useConversations";
 import type { Session } from "@/lib/types";
+import { isOwnerLevel } from "@/lib/permissionsApi";
 import { useSessionHostOnline, useSessionRunnerOnline } from "@/hooks/RunnerHealthProvider";
 
 /**
@@ -146,11 +147,10 @@ export type SessionLiveness =
  * True when the viewer owns `conv`. Mirrors the convention used by the
  * sidebar and header action gates (`Sidebar`/`AppShell`): a `null`
  * permission level means the session isn't shared (so the viewer is the
- * owner), and level >= 4 is the owner grant.
+ * owner); otherwise only the owner grant counts.
  */
 function isOwner(conv: Pick<Conversation, "permission_level"> | null | undefined): boolean {
-  const level = conv?.permission_level;
-  return level === null || level === undefined || level >= 4;
+  return isOwnerLevel(conv?.permission_level ?? null);
 }
 
 /**
@@ -237,16 +237,22 @@ function livenessEqual(a: SessionLiveness, b: SessionLiveness): boolean {
 /**
  * Re-render the caller when a startup grace lapses. That moment changes no
  * state, so without this "starting" lasts until something unrelated happens
- * to re-render the caller.
+ * to re-render the caller. Shared with the sidebar's idle-stopped rows, whose
+ * grace expiry has the same shape.
  */
-function useRenderWhenGraceEnds(createdGraceEndsAt: number, launchGraceEndsAt: number): void {
+export function useRenderWhenGraceEnds(
+  createdGraceEndsAt: number,
+  launchGraceEndsAt: number,
+  // Callers that gate other work on the same grace pass the clock sample they
+  // already took, so one render can't straddle the deadline.
+  nowMs: number = Date.now(),
+): void {
   const [lapsed, markLapsed] = useReducer((count: number) => count + 1, 0);
   // Chosen during render, so a grace this render still honors always gets its
   // timer, even when the window lapses before the effect below runs.
-  const now = Date.now();
   const pendingEndsAt = Math.min(
-    createdGraceEndsAt > now ? createdGraceEndsAt : Infinity,
-    launchGraceEndsAt > now ? launchGraceEndsAt : Infinity,
+    createdGraceEndsAt > nowMs ? createdGraceEndsAt : Infinity,
+    launchGraceEndsAt > nowMs ? launchGraceEndsAt : Infinity,
   );
   useEffect(() => {
     if (pendingEndsAt === Infinity) return;

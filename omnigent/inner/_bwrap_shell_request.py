@@ -141,6 +141,21 @@ class BwrapShellRequest:
                 "port": policy.egress_relay_port,
                 "socket_path": policy.egress_socket_path,
             }
+        if policy.tcp_egress_loopback_bindings:
+            if policy.tcp_egress_socket_path is None:
+                raise ValueError("Shell request needs complete TCP egress relay configuration")
+            config["tcp_relays"] = {
+                "source": str(Path(__file__).resolve().with_name("tcp_egress_wire.py")),
+                "socket_path": policy.tcp_egress_socket_path,
+                "bindings": [
+                    {
+                        "name": binding.name,
+                        "loopback_ip": binding.loopback_ip,
+                        "port": binding.port,
+                    }
+                    for binding in policy.tcp_egress_loopback_bindings
+                ],
+            }
 
         owner = None
         process = None

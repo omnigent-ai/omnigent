@@ -1173,8 +1173,12 @@ def test_github_file_diff_missing_base_in_single_branch_clone(
     assert diff["after"] == "A changed"
 
 
-def test_github_file_diff_partial_blob_fetch_failure(repo: Path) -> None:
+def test_github_file_diff_partial_blob_fetch_failure(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """An unavailable promised blob must not turn a modification into an addition."""
+    # Panel reads fetch missing blobs only when the operator opts in; this test covers that path.
+    monkeypatch.setenv("OMNIGENT_GIT_READS_ALLOW_FETCH", "1")
     _run(["git", "config", "uploadpack.allowFilter", "true"], repo)
     clone = repo / "partial-clone"
     _run(["git", "clone", "--filter=blob:none", repo.as_uri(), str(clone)], repo)
@@ -2250,6 +2254,60 @@ def test_summarize_checks_mixed() -> None:
     assert {"name": "legacy-ok", "bucket": "passing", "url": "t"} in result["runs"]
     assert {"name": "cancelled job", "bucket": "cancelled", "url": None} in result["runs"]
     assert {"name": "skipped job", "bucket": "skipped", "url": None} in result["runs"]
+
+
+def test_summarize_checks_keeps_latest_run_per_check() -> None:
+    """A workflow re-run on the same commit counts each job once, from its newest run."""
+    rollup = [
+        {
+            "workflowName": "Maintainer Approval",
+            "name": "Maintainer Approval",
+            "status": "COMPLETED",
+            "conclusion": "FAILURE",
+            "startedAt": "2026-12-11T17:59:46Z",
+            "detailsUrl": "new",
+        },
+        {
+            "workflowName": "Maintainer Approval",
+            "name": "Maintainer Approval",
+            "status": "COMPLETED",
+            "conclusion": "FAILURE",
+            "startedAt": "2026-12-11T17:45:41Z",
+            "detailsUrl": "old",
+        },
+        {
+            "workflowName": "Backwards-Compat",
+            "name": "Compat smoke",
+            "status": "COMPLETED",
+            "conclusion": "FAILURE",
+            "startedAt": "2026-12-11T17:45:56Z",
+        },
+        {
+            "workflowName": "Backwards-Compat",
+            "name": "Compat smoke",
+            "status": "QUEUED",
+            "conclusion": "",
+            "startedAt": "0001-01-01T00:00:00Z",
+        },
+        # A same-named job from another workflow is a distinct check.
+        {
+            "workflowName": "Nightly",
+            "name": "Compat smoke",
+            "status": "COMPLETED",
+            "conclusion": "SUCCESS",
+            "startedAt": "2026-12-11T17:00:00Z",
+        },
+    ]
+    result = _summarize_checks(rollup)
+    assert result["failing"] == 1
+    assert result["pending"] == 1
+    assert result["passing"] == 1
+    assert result["total"] == 3
+    assert result["runs"] == [
+        {"name": "Maintainer Approval", "bucket": "failing", "url": "new"},
+        {"name": "Compat smoke", "bucket": "pending", "url": None},
+        {"name": "Compat smoke", "bucket": "passing", "url": None},
+    ]
 
 
 def test_summarize_checks_empty() -> None:

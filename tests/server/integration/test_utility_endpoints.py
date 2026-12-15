@@ -98,11 +98,14 @@ async def test_info_returns_expected_fields(client: httpx.AsyncClient) -> None:
         "grid_sessions_display_ui": True,
         "automations_v2": True,
         "automation_run_history_chart": False,
+        "automation_random_minute": True,
         "splittable_terminal_view_ui": False,
-        "sidebar_windowed_rows": False,
+        "sidebar_windowed_rows": True,
+        "sidebar_owner_filter_all_default": False,
         "chat_composer_codemirror": False,
         "workflows": True,
         "session_overview": False,
+        "side_chat_anchors": False,
         "project_kanban": True,
         "vega_lite_charts": False,
         "project_repository_creation": True,
@@ -111,15 +114,14 @@ async def test_info_returns_expected_fields(client: httpx.AsyncClient) -> None:
         "spaces": False,
         # Off by default; runners read it to offer the orchestrator skill.
         "session_triggers": False,
-        # Off: it follows workspace_sidebar_v2 while no deployment names it.
-        "floating_panes": False,
         "session_orchestration": True,
         "sibling_sessions": True,
         "codex_plan_at_launch": True,
         "workspace_direct_access": False,
         "workspace_api_server_access": False,
+        "main_session": False,
         "floating_composer": False,
-        "sidebar_saved_views": False,
+        "factory_home_ideas": False,
         "chrome_browser": False,
         "chrome_browser_agent_tools": False,
         "shared_session_updates_socket": False,
@@ -127,11 +129,13 @@ async def test_info_returns_expected_fields(client: httpx.AsyncClient) -> None:
         "pull_requests_v2": False,
         # Off: it follows pull_requests_v2 while no deployment names it.
         "pull_request_open_in_omnigent": False,
+        "pull_request_metadata_sdk": False,
         "factory": False,
         "terminal_theme_colors": False,
         "terminal_file_upload": False,
         "comparison_patch_diffs": True,
         "github_read_budget": True,
+        "inbox_subagent_read_only": False,
     }
     assert data["sibling_sessions"] is True
     # The Chrome browser's setup routes follow its flag.
@@ -156,6 +160,7 @@ async def test_info_returns_expected_fields(client: httpx.AsyncClient) -> None:
     assert data["scheduled_task_default_timezone"] is True
     assert data["scheduled_task_notifications"] is True
     assert data["factory_project_runtime_validation"] is True
+    assert data["factory_project_permission_modes"] is True
     # Gates the palette's grouped session search; older servers omit it.
     assert data["session_search_scope"] is True
     assert data["session_mute"] is True

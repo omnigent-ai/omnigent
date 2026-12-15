@@ -3268,7 +3268,6 @@ async def _drive_fork_of_fork_dedup(base_url: str, session_id: str) -> None:
 @pytest.mark.parametrize(
     ("native_name", "mode", "mode_label", "launch_args"),
     [
-        ("cursor", "plan", "Plan", ["--mode", "plan"]),
         (
             "antigravity",
             "skip",

@@ -18,6 +18,7 @@ no file.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import unicodedata
@@ -69,6 +70,7 @@ KINDS = ("upload", "artifact")
 OUTPUT_EVENT = "output"
 FILE_PAGE_MAX = 100
 FILE_PAGE_DEFAULT = 50
+FILE_READ_ATTEMPTS = 4
 ATTACHMENT_PAGE_DEFAULT = 20
 FILENAME_MAX_CHARS = 255
 CONTENT_TYPE_MAX_CHARS = 256
@@ -198,12 +200,27 @@ def _fields(stored: StoredFile) -> dict[str, Any]:
     return fields if isinstance(fields, dict) else {}
 
 
+def file_revision(stored: StoredFile) -> str:
+    """An opaque revision for content, name and type, without exposing the blob key."""
+    value = json.dumps([stored.blob_key, stored.filename, stored.content_type])
+    return hashlib.sha256(value.encode()).hexdigest()[:32]
+
+
+class FileRevisionConflict(OmnigentError):
+    """A conditional save whose base revision is no longer current."""
+
+    def __init__(self, revision: str) -> None:
+        super().__init__("The file changed; reload it before saving", code=ErrorCode.CONFLICT)
+        self.revision = revision
+
+
 def file_view(project_id: str, stored: StoredFile) -> dict[str, Any]:
     """A project file as plain data."""
     fields = _fields(stored)
     return {
         "id": stored.id,
         "filename": stored.filename,
+        "revision": file_revision(stored),
         "title": fields.get("title") or stored.filename,
         "description": fields.get("description") or "",
         "kind": fields.get("kind", KINDS[0]),
@@ -252,7 +269,8 @@ def _record_output(
         raise _invalid(str(exc)) from exc
     if event is None:
         raise OmnigentError("Ticket not found", code=ErrorCode.NOT_FOUND)
-    factory.ticket_events_written(event)
+    # Pass the event, so the write's push can deliver it.
+    factory.ticket_events_written(event, (event,))
     return event
 
 
@@ -295,6 +313,46 @@ def save_file(
         folder=folder,
         replace_id=replace_id,
     )
+
+
+def content_file(factory: FactoryRuntime, caller: FactoryCaller, file_id: str) -> StoredFile:
+    """The existing file an Editor may replace, without reading its bytes."""
+    require_level(caller, LEVEL_EDIT)
+    stored = _scoped_file(factory, caller.project.id, file_id)
+    if is_link(stored):
+        raise _invalid("A saved link has no editable content")
+    _require_agent_artifact(caller, stored, "replace")
+    return stored
+
+
+def save_content(
+    factory: FactoryRuntime,
+    caller: FactoryCaller,
+    existing: StoredFile,
+    content: bytes,
+    if_match: str,
+) -> dict[str, Any]:
+    """Replace only bytes, checking the revision under the lifecycle's row lock."""
+    require_level(caller, LEVEL_EDIT)
+    _, artifacts = _stores(factory)
+
+    def check(stored: StoredFile) -> None:
+        _require_agent_artifact(caller, stored, "replace")
+        revision = file_revision(stored)
+        if if_match != f'"{revision}"' or file_revision(existing) != revision:
+            raise FileRevisionConflict(revision)
+
+    stored = factory.file_lifecycle.replace(
+        caller.project.id,
+        existing.id,
+        filename=existing.filename,
+        content_type=existing.content_type or "application/octet-stream",
+        content=content,
+        changes={},
+        check=check,
+        artifacts=artifacts,
+    )
+    return file_view(caller.project.id, stored)
 
 
 def validated_link_url(value: str) -> str:
@@ -623,7 +681,7 @@ def read_file(
     factory: FactoryRuntime, caller: FactoryCaller, stored: StoredFile
 ) -> tuple[StoredFile, bytes]:
     """Refresh a missing blob up to three times through the authorized project scope."""
-    for attempt in range(4):
+    for attempt in range(FILE_READ_ATTEMPTS):
         if attempt:
             stored = stored_file(factory, caller, stored.id)
         try:

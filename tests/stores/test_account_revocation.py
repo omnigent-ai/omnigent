@@ -22,6 +22,7 @@ from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissi
 from omnigent.stores.proactive_agent_settings_store import ProactiveAgentSettingsStore
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 from omnigent.stores.workflow_store import WorkflowStore
+from tests._helpers.file_access import posix_path
 from tests.spaces.grant_store import SpaceGrantStore
 
 
@@ -641,6 +642,42 @@ def test_deleted_accounts_names_only_tombstoned_users(db_uri):
     assert permissions.deleted_accounts([*variants, "bob"]) == expected
     accounts.create_user_with_password("alice", "replacement-hash")
     assert permissions.deleted_accounts(["alice"]) == set()
+
+
+def test_one_read_names_the_registration_and_whether_the_account_is_gone(db_uri):
+    """The single-row read answers as the three batch reads it stands in for, in every state."""
+    from omnigent.stores.permission_store import PermissionStore
+
+    accounts = SqlAlchemyAccountStore(db_uri)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    live = accounts.create_user_with_password("bob", "bob-hash")
+    accounts.create_user_with_password("alice", "alice-hash")
+    assert accounts.delete_user("alice") is True
+    old = accounts.create_user_with_password("dave", "dave-hash")
+    assert accounts.delete_user("dave") is True
+    accounts.create_user_with_password("dave", "dave-hash-2")
+    permissions.ensure_user("legacy")  # a row without a registration
+
+    def both(user_id: str) -> tuple[tuple[str | None, bool], tuple[str | None, bool]]:
+        return (
+            permissions.account_registration_state(user_id),
+            PermissionStore.account_registration_state(permissions, user_id),
+        )
+
+    for user_id in ("bob", "alice", "legacy", "carol", "dave"):
+        one, composed = both(user_id)
+        assert one == composed, user_id
+    assert permissions.account_registration_state("bob")[0] is not None
+    assert permissions.account_registration_state("alice") == (None, True)
+    assert permissions.account_registration_state("legacy") == (None, False)
+    assert permissions.account_registration_state("carol") == (None, False)
+    # A request that authenticated as the first "dave" outlived it; as the live bob, not.
+    with account_authority_scope("dave", old.account_generation):
+        one, composed = both("dave")
+        assert one == composed == (None, True)
+    with account_authority_scope("bob", live.account_generation):
+        one, composed = both("bob")
+        assert one == composed and one[1] is False
 
 
 def test_deletion_removes_all_preferences_only_for_user_in_workspace(db_uri: str) -> None:
@@ -2676,12 +2713,14 @@ def test_deletion_removes_the_accounts_own_records_in_other_peoples_spaces(
     assert progress(bob) == ["b1"]
 
 
-def test_a_viewer_write_that_lands_after_deletion_and_then_fails_is_still_cleaned_up(
+def test_a_viewer_write_that_lands_after_deletion_is_still_cleaned_up(
     db_uri: str, tmp_path, monkeypatch
 ) -> None:
     """A viewer write on its way when the account was deleted recreates the account's files,
-    commits its record, then fails; the cleanup is queued again regardless."""
-    from omnigent.spaces import service as service_module
+    commits its record, then fails: the cleanup is queued regardless, and another viewer's files
+    stay. (A late write whose fence has expired is the next test's.)"""
+    import os
+
     from omnigent.stores.space_store import NotFound as SpaceNotFound
 
     accounts = SqlAlchemyAccountStore(db_uri)
@@ -2703,30 +2742,90 @@ def test_a_viewer_write_that_lands_after_deletion_and_then_fails_is_still_cleane
     )
     app = bob.publish(app["id"], {"revision_id": created["id"], "if_version": None})
     permissions.grant_for_space("alice", app["id"], 1)
-    # Alice's request resolved her registration before the deletion.
+    bob.rpc(
+        app["id"],
+        app["published_revision"],
+        "data.v1.create",
+        {"collection": "progress", "id": "b1", "value": {}, "operation_id": "b1"},
+    )
+    # Alice's request resolves her registration and is authorized; her account is deleted while
+    # its write is under way, as the write first makes a folder of her files, so the folders it
+    # goes on to make and the record it commits land after the deletion.
     old_alice = service("alice")
-    assert accounts.delete_user("alice") is True
+    late_write = {"collection": "progress", "id": "a1", "value": {}, "operation_id": "a1"}
+    deleted: list[bool] = []
+    started: list[bool] = []
+    real_mkdir = os.mkdir
 
-    real_create = service_module.ImmutableDocumentStore.create
+    def deleting_mkdir(path, *args, **keywords):  # type: ignore[no-untyped-def]
+        if not started:  # once: the deletion's own cleanup makes folders too
+            started.append(True)
+            deleted.append(accounts.delete_user("alice"))
+        real_mkdir(path, *args, **keywords)
 
-    def commit_then_fail(self, *args, **kwargs):  # type: ignore[no-untyped-def]
-        real_create(self, *args, **kwargs)
-        raise OSError("synthetic failure after the record committed")
+    monkeypatch.setattr(os, "mkdir", deleting_mkdir)
 
-    monkeypatch.setattr(service_module.ImmutableDocumentStore, "create", commit_then_fail)
+    # The record's file is linked, then the create-index link after it fails at the
+    # filesystem, so the write raises once its record has committed.
+    real_link = os.link
+
+    def fail_after_the_record(source, target, *args, **keywords):  # type: ignore[no-untyped-def]
+        if "/viewer-data/.creates/" in posix_path(target):
+            raise OSError("synthetic failure after the record committed")
+        real_link(source, target, *args, **keywords)
+
+    monkeypatch.setattr(os, "link", fail_after_the_record)
     with pytest.raises(OSError):
-        old_alice.service.rpc(
-            app["id"],
-            app["published_revision"],
-            "data.v1.create",
-            {"collection": "progress", "id": "a1", "value": {}, "operation_id": "a1"},
-        )
+        old_alice.service.rpc(app["id"], app["published_revision"], "data.v1.create", late_write)
     monkeypatch.undo()
+    assert deleted == [True]  # during the write, after its authorization
 
     from omnigent.spaces.accounts import DeletedAccountSpaces
 
     DeletedAccountSpaces(store, access).resume()
     files = store.user_files("alice", owner_registration=old_alice.registration)
+    with pytest.raises(SpaceNotFound):
+        files.list_page("spaces", after=None, limit=1)
+    bobs = store.user_files("bob", owner_registration=bob.registration)
+    assert bobs.list_page("spaces", after=None, limit=1)[0] == [app["id"]]
+    # The other viewer's own record is all that is left in the collection.
+    progress = bob.rpc(
+        app["id"], app["published_revision"], "data.v1.list", {"collection": "progress"}
+    )
+    assert [item["id"] for item in progress["items"]] == ["b1"]
+
+
+def test_a_late_writes_cleanup_is_queued_again_once_its_write_deadline_has_passed(
+    db_uri: str, tmp_path
+) -> None:
+    """A write that lands after its account's deletion queues the account's cleanup again, also
+    when the write's own fence has expired by then: the queue is the account's, not the written
+    space's. The real cleanup over the local store then removes what the write recreated."""
+    from omnigent.spaces.access import PermissionStoreSpaceAccess
+    from omnigent.spaces.accounts import DeletedAccountSpaces
+    from omnigent.stores.space_store import NotFound as SpaceNotFound
+    from omnigent.stores.space_store.deadline import now as write_clock_now
+    from omnigent.stores.space_store.deadline import write_fence
+    from omnigent.stores.space_store.local import LocalSpaceStore
+
+    accounts = SqlAlchemyAccountStore(db_uri)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    store = LocalSpaceStore(str(tmp_path / "spaces"))
+    cleanup = DeletedAccountSpaces(store, PermissionStoreSpaceAccess(store, permissions))
+    accounts.attach_spaces(cleanup)
+    accounts.create_user_with_password("alice", "alice-hash")
+    registration = permissions.account_registrations(["alice"])["alice"]
+    assert accounts.delete_user("alice") is True  # marks the registration deleted, cleans up
+    # A late write of the deleted registration recreates its files after that cleanup.
+    files = store.user_files("alice", owner_registration=registration)
+    files.mkdirs("spaces/late")
+    files.create_json("spaces/late/record.json", {"title": "Landed late"})
+
+    # Its fence expired a minute ago, as it would for a write that ran past its deadline.
+    with write_fence(5.0, lambda: True, admitted_at=write_clock_now() - 60):
+        DeletedAccountSpaces.after_registration_write(store, "alice", registration)
+    cleanup.resume()
+
     with pytest.raises(SpaceNotFound):
         files.list_page("spaces", after=None, limit=1)
 

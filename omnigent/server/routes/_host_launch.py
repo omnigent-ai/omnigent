@@ -21,6 +21,8 @@ from __future__ import annotations
 import functools
 import logging
 import os
+import sys
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -145,7 +147,11 @@ def resolve_host_owner(
     :raises HTTPException: 404 if the host is unknown; 403 if it is
         owned by a different user.
     """
-    host = host_store.get_host(host_id)
+    return require_host_owner(host_store.get_host(host_id), user_id=user_id)
+
+
+def require_host_owner(host: Host | None, *, user_id: str | None) -> Host:
+    """Apply the same ownership check to single and batch-loaded hosts."""
     if host is None:
         raise HTTPException(status_code=404, detail="host not found")
     if user_id is not None and host.user_id != user_id:
@@ -191,7 +197,56 @@ def routed_slice_key(request: Request) -> str | None:
     )
 
 
-def host_absent_error(host: Host, *, sharded: bool | None = None) -> OmnigentError:
+# Freshness window the deployment configured for host liveness
+# (``create_app(host_liveness_ttl_s=...)``). Registered process-wide because the
+# classifier below runs deep in route helpers with no request to read app.state
+# from; ``None`` means the module default.
+_host_liveness_ttl_resolver: Callable[[], float] | None = None
+
+
+def configure_host_liveness_ttl(resolver: Callable[[], float] | None) -> None:
+    """Register the deployment's host-liveness window (``None`` resets it)."""
+    global _host_liveness_ttl_resolver
+    _host_liveness_ttl_resolver = resolver
+
+
+def resolve_host_liveness_window_s(resolver: Callable[[], float] | None) -> int | None:
+    """Read a host-liveness window hook, validated.
+
+    Every reader of ``create_app(host_liveness_ttl_s=...)`` goes through here, so
+    they agree on one window. A hook that raises, or returns a value that is not
+    positive after ``int()`` or is too large for a float, logs a warning and counts
+    as unset, so a bad hook can't fail a request or stop the ping loop. Set the
+    window only through ``create_app``: it registers the hook on ``app.state`` and
+    process-wide (:func:`configure_host_liveness_ttl`), so a hook assigned to
+    ``app.state`` afterwards wouldn't reach the process-wide readers.
+
+    :param resolver: The deployment's hook, e.g. ``app.state.host_liveness_ttl_s``,
+        or ``None`` when unset.
+    :returns: The window in seconds, e.g. ``180``, or ``None`` for the module
+        default (:data:`~omnigent.stores.host_store.HOST_LIVENESS_TTL_S`).
+    """
+    if resolver is None:
+        return None
+    try:
+        ttl_s = int(resolver())
+    except Exception:  # A deployment hook must not fail a request or the ping loop.
+        _logger.warning("host_liveness_ttl_s raised; using the default", exc_info=True)
+        return None
+    if ttl_s <= 0 or ttl_s > sys.float_info.max:  # The ping cadence halves it as a float.
+        _logger.warning("host_liveness_ttl_s returned %r; using the default", ttl_s)
+        return None
+    return ttl_s
+
+
+def host_liveness_ttl_s() -> int | None:
+    """The configured host-liveness window in seconds, or ``None`` for the default."""
+    return resolve_host_liveness_window_s(_host_liveness_ttl_resolver)
+
+
+def host_absent_error(
+    host: Host, *, sharded: bool | None = None, ttl_s: int | None = None
+) -> OmnigentError:
     """Classify a "host not on this replica" miss for a host-scoped route.
 
     Every route that reaches a host over its live tunnel looks it up in the
@@ -216,13 +271,18 @@ def host_absent_error(host: Host, *, sharded: bool | None = None) -> OmnigentErr
     :param sharded: Whether this deployment shards by host_id. Defaults to the
         deployment's setting (:func:`configure_host_sharding`); overridable for
         tests.
+    :param ttl_s: Liveness window; defaults to the deployment's configured one
+        (:func:`host_liveness_ttl_s`) so this agrees with the host list, which
+        uses the same window.
     :returns: The ``OmnigentError`` to raise; the global handler maps its code
         to the HTTP status and the ``{"error": {"code": ...}}`` body the
         client's re-address matches on.
     """
     if sharded is None:
         sharded = _deployment_is_sharded()
-    if sharded and host_is_live(host):
+    if ttl_s is None:
+        ttl_s = host_liveness_ttl_s()
+    if sharded and host_is_live(host, ttl_s=ttl_s):
         return WrongReplicaError("host is on another replica", host_id=host.host_id)
     return OmnigentError("host is offline", code=ErrorCode.CONFLICT)
 

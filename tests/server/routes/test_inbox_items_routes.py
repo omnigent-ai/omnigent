@@ -44,6 +44,7 @@ from omnigent.stores.inbox_item_store import InboxItemTooLargeError
 from omnigent.stores.inbox_item_store.sqlalchemy_store import SqlAlchemyInboxItemStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.proactive_agent_settings_store import ProactiveAgentSettingsStore
+from tests._helpers.statements import recorded_statements
 from tests.debug_log_helpers import capture_debug_rows
 
 _INBOX_AGENT = "1" * 32
@@ -664,6 +665,49 @@ async def test_feedback_the_store_refuses_names_the_stored_size_limit(
     }
 
 
+async def test_inbox_poll_reuses_the_unread_page_before_merging_statuses(
+    client: httpx.AsyncClient,
+    stores: SimpleNamespace,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    url = "/v1/inbox/items"
+    filters = {"status": ["unread", "read"], "limit": 3}
+    with recorded_statements(db_uri) as statements:
+        empty = (await client.get(url, params=filters)).json()
+    assert (empty["data"], empty["unread_count"], empty["unread_count_capped"]) == ([], 0, False)
+    assert len([sql for sql in statements if "FROM inbox_items" in sql]) == 2, statements
+
+    headers = _from(_session(stores))
+    for n in range(4):
+        await client.post(url, json=_body(topic=f"t{n}"), headers=headers)
+    newest = (await client.get(url, params={"limit": 1})).json()["data"][0]
+    await client.patch(f"{url}/{newest['id']}", json={"status": "read"})
+
+    # The newest read item pushes one of the three unread items off the merged page.
+    with recorded_statements(db_uri) as statements:
+        first = (await client.get(url, params=filters)).json()
+    assert [item["status"] for item in first["data"]] == ["read", "unread", "unread"]
+    assert first["next_cursor"] is not None
+    assert (first["unread_count"], first["unread_count_capped"]) == (3, False)
+    assert len([sql for sql in statements if "FROM inbox_items" in sql]) == 2, statements
+
+    # A partial or filtered read must still report the owner's whole unread total.
+    for params in (
+        {**filters, "after": first["next_cursor"]},
+        {**filters, "created_after": newest["created_at"] + 1},
+        {**filters, "limit": 1},
+        {"status": "read"},
+    ):
+        assert (await client.get(url, params=params)).json()["unread_count"] == 3, params
+
+    monkeypatch.setattr("omnigent.server.routes.inbox_items.UNREAD_COUNT_LIMIT", 2)
+    with recorded_statements(db_uri) as statements:
+        all_items = (await client.get(url)).json()
+    assert (all_items["unread_count"], all_items["unread_count_capped"]) == (2, True)
+    assert len([sql for sql in statements if "FROM inbox_items" in sql]) == 1, statements
+
+
 async def test_list_and_resolve(client: httpx.AsyncClient, stores: SimpleNamespace) -> None:
     fields = ("resolution", "action_index", "status", "operation")
     headers = _from(_session(stores))
@@ -830,6 +874,7 @@ async def test_mark_read_marks_every_unread_item_and_reports_the_total(
     assert other.json() == {
         "marked_ids": [],
         "next_cursor": None,
+        "first_cursor": None,
         "unread_count": 2,
         "unread_count_capped": False,
     }
@@ -864,6 +909,112 @@ async def test_mark_read_marks_every_unread_item_and_reports_the_total(
     ).status_code == 422
     assert (await client.post("/v1/inbox/items/mark-read", json={"after": "x"})).status_code == 400
     assert (await client.get("/v1/info")).json()["inbox_mark_all_read"] is True
+
+
+async def test_mark_read_dismisses_open_items_only_when_asked(
+    client: httpx.AsyncClient, stores: SimpleNamespace
+) -> None:
+    headers = _from(_session(stores))
+    acted = (
+        await client.post(
+            "/v1/inbox/items",
+            json=_body(
+                topic="acted",
+                actions=[
+                    {"label": "Ramp to 50%", "prompt": "Ramp the flag to 50%"},
+                    {"label": "Check metrics", "prompt": "Check the metrics"},
+                ],
+            ),
+            headers=headers,
+        )
+    ).json()["item"]
+    read = (
+        await client.post("/v1/inbox/items", json=_body(topic="read-item"), headers=headers)
+    ).json()["item"]
+    unread = (
+        await client.post("/v1/inbox/items", json=_body(topic="unread-item"), headers=headers)
+    ).json()["item"]
+    items = [acted, read, unread]
+    # An independent request accepts A's action while the item is open.
+    accepted = await client.patch(
+        f"/v1/inbox/items/{acted['id']}",
+        json={"resolution": "action_taken", "resolution_action": 1},
+    )
+    assert accepted.json()["status"] == "done"
+    await client.patch(f"/v1/inbox/items/{read['id']}", json={"status": "read"})
+
+    with capture_debug_rows("server") as rows:
+        marked = (await client.post("/v1/inbox/items/mark-read", json={"dismiss": True})).json()
+    [event] = [row for row in rows if row["event_name"] == "inbox_item_updated"]
+    assert (
+        event["attributes"].items()
+        >= {
+            "operation": "mark_read_batch",
+            "resolution": "not_now",
+            "action_index": "none",
+            "status": "dismissed",
+            "item_count": "2",
+        }.items()
+    )
+    # The accepted action is not in the batch; the open items are. The store
+    # tests cover what each marked row keeps.
+    assert sorted(marked["marked_ids"]) == sorted([read["id"], unread["id"]])
+    assert marked["unread_count"] == 0
+
+    # The pass's first position names the newest item the walk scanned.
+    newest = max(items, key=lambda entry: (entry["created_at"], entry["id"]))
+    assert marked["first_cursor"] == f"{newest['created_at']}:{newest['id']}"
+
+    # Reopen the newest item (resolution "none" reopens a resolved item to
+    # read), then bound a walk at the second-newest item's key: it covers the
+    # still-open rows strictly newer than that key — the reopened item.
+    reopened = await client.patch(f"/v1/inbox/items/{newest['id']}", json={"resolution": "none"})
+    assert reopened.json()["status"] == "read"
+    listed = (await client.get("/v1/inbox/items", headers=headers)).json()["data"]
+    second_newest = sorted((entry["created_at"], entry["id"]) for entry in listed)[-2]
+    bounded = (
+        await client.post(
+            "/v1/inbox/items/mark-read",
+            json={
+                "dismiss": True,
+                "newer_than": f"{second_newest[0]}:{second_newest[1]}",
+            },
+            headers=headers,
+        )
+    ).json()
+    assert bounded["marked_ids"] == [newest["id"]]
+    # The bounded walk's own top is the newest row it scanned: the reopened item.
+    assert bounded["first_cursor"] == f"{newest['created_at']}:{newest['id']}"
+
+    # Malformed cursors are rejected for both bounds.
+    assert (
+        await client.post(
+            "/v1/inbox/items/mark-read",
+            json={"dismiss": True, "after": "x"},
+            headers=headers,
+        )
+    ).status_code == 400
+    assert (
+        await client.post(
+            "/v1/inbox/items/mark-read",
+            json={"dismiss": True, "newer_than": "x"},
+            headers=headers,
+        )
+    ).status_code == 400
+
+    # Both batch features are advertised together, so a mixed fleet can
+    # discover the dismissal before using it.
+    info = (await client.get("/v1/info", headers=headers)).json()
+    assert (info["inbox_mark_all_read"], info["inbox_dismiss_all"]) == (True, True)
+
+    # Without the field, the call still only marks read.
+    again = (
+        await client.post("/v1/inbox/items", json=_body(topic="again"), headers=headers)
+    ).json()["item"]["id"]
+    plain = (await client.post("/v1/inbox/items/mark-read", json={})).json()
+    assert plain["marked_ids"] == [again]
+    [persisted] = (await client.get("/v1/inbox/items", params={"status": "read"})).json()["data"]
+    assert persisted["id"] == again
 
 
 async def test_telemetry_failure_does_not_change_successful_writes(

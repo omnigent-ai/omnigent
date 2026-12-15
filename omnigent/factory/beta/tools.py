@@ -57,6 +57,11 @@ from omnigent.factory.beta.store import BetaCapError, BetaRateLimitError, BetaSt
 from omnigent.factory.beta.usage import TelemetryOptions, telemetry
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
 from omnigent.factory.instructions import UNTRUSTED_INPUT_NOTICE, WRAPPER_TAGS, defuse_tags
+from omnigent.factory.memory_layout import (
+    PROJECT_MEMORY_ENTRY_CONVENTIONS,
+    PROJECT_MEMORY_FOLDERS,
+    PROJECT_MEMORY_LAYOUT_HELP,
+)
 from omnigent.factory.notifications import tool_turn
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
@@ -115,8 +120,11 @@ TOOLS: dict[str, BetaTool] = {
     ),
     "slack_thread_reply_record": BetaTool(
         "Record a reserved Slack post's outcome. Only the current router session may call. "
-        "Pass reservation, ok, and Slack's slack_ts when successful. "
-        "Never retry a failed or uncertain posting attempt.",
+        "Pass the returned reservation, ok, and Slack's slack_ts when successful. "
+        "Pass attempt back only if the slot returned one. "
+        "For a 429 after_waiting refusal before send, pass ok=false, "
+        "refused_before_send=true and retry_after seconds; reserve again after waiting. "
+        "Other failed or uncertain attempts are never retryable.",
         ReplyRecord.model_json_schema(),
         record_slack_reply,
         min_level=LEVEL_EDIT,
@@ -170,7 +178,7 @@ TOOLS: dict[str, BetaTool] = {
     ),
     "mandate_propose": BetaTool(
         "Propose a replacement project mandate for a person to review and accept. "
-        "Needs Editor access.",
+        "It replaces this session's earlier proposals that still wait. Needs Editor access.",
         {
             "type": "object",
             "properties": {"text": {"type": "string"}},
@@ -193,7 +201,8 @@ def _telemetry(call: BetaToolCall) -> str:
 
 TOOLS["project_telemetry"] = BetaTool(
     "Read this project's approximate usage counts over 1 to 30 UTC days, including today. "
-    "Collection can drop events, and a scan limit can leave counts incomplete. "
+    "Collection can drop events; `dropped` counts only those this server process couldn't "
+    "queue since startup (busy lock or full queue). A scan limit can leave counts incomplete. "
     "Needs Viewer access.",
     TelemetryOptions.model_json_schema(),
     _telemetry,
@@ -339,10 +348,20 @@ def _memory_run(operation: str, call: BetaToolCall) -> str:
         raise BetaStoreError("Only the current session of a project role can change memory.")
     path = _memory_path(options.path, role)
     if writing:
+        if in_prefix(path, "/project") and role != "orchestrator":
+            raise BetaStoreError("Only the Lead writes shared memory; send it a suggestion.")
         if not any(in_prefix(path, area) for area in ("/project", f"/identities/{role}")):
-            raise BetaStoreError("A role writes only shared memory and its own role's memory")
+            raise BetaStoreError("A role cannot change another role's memory")
         if isinstance(options, MemoryWrite):
             memory.write(path, options.text)
+            if in_prefix(path, "/project") and not any(
+                in_prefix(path, f"/project/{folder}") for folder in PROJECT_MEMORY_FOLDERS
+            ):
+                return (
+                    "Memory saved.\nSuggested /project/ folders: "
+                    + ", ".join(PROJECT_MEMORY_FOLDERS)
+                    + ". Consider moving this entry to one of them."
+                )
             return "Memory saved."
         return "Memory deleted." if memory.delete(path) else "Memory entry not found."
     entry = memory.read(path)
@@ -350,9 +369,11 @@ def _memory_run(operation: str, call: BetaToolCall) -> str:
 
 
 _PATH_HELP = (
-    "Shared notes are under /project/, and each role's notes are under /identities/<role>/. "
+    "Only the Lead writes under /project/; other roles send the Lead a suggestion. "
+    "Each role's notes are under /identities/<role>/. "
     "A path under neither is taken to be in your role's own area."
     " Save a checkpoint at working-state to restore it in your role's next session."
+    f" {PROJECT_MEMORY_LAYOUT_HELP} {PROJECT_MEMORY_ENTRY_CONVENTIONS}"
 )
 _PAGING_HELP = (
     "path_prefix must be an absolute path, such as /project for shared notes or "

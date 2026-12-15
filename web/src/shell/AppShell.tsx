@@ -1,3 +1,5 @@
+import { onEmbeddedFallback, routedByRelay } from "@/lib/macChrome";
+import { useRevealChromeBrowserOnMacChrome } from "./useRevealChromeBrowserOnMacChrome";
 import { withBasePath } from "@/lib/basePath";
 import { handOffClaudeDraft } from "@/lib/claudeTerminalDraft";
 import { sessionIdAtPath } from "@/lib/sessionRoutes";
@@ -41,14 +43,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { getProject, projectByIdKey } from "@/lib/projectsApi";
 import { toast } from "sonner";
 import { ShellCommandContext, ShellCommandDraftContext } from "./ShellCommandContext";
-import { useSplitOnScreen } from "./chatPaneToolbarHost";
-import { ChatPaneStrip } from "./ChatPaneStrip";
 import { usePanesView } from "./panesViewGate";
-import {
-  useFloatingLayoutShown,
-  useFloatingPanes,
-  useFloatingPanesShown,
-} from "./useFloatingPanes";
 import {
   Outlet,
   useLocation,
@@ -61,12 +56,7 @@ import { useDesktopCommand } from "@/lib/desktopCommands";
 import { CANVAS_CONVERSATION_MIN_WIDTH } from "@/canvas/CanvasWorkspace";
 import { isCanvasPathname } from "@/canvas/canvasNavigation";
 import { useCanvasSidebar } from "@/canvas/useCanvasSidebar";
-import {
-  PROJECT_LABEL_KEY,
-  type Conversation,
-  useProjects,
-  useSyncMutedProjects,
-} from "@/hooks/useConversations";
+import { type Conversation, useProjects, useSyncMutedProjects } from "@/hooks/useConversations";
 import { conversationDisplayLabel, UNTITLED_CONVERSATION_LABEL } from "./sidebarNav";
 import { useSessionAgent } from "@/hooks/useAgents";
 import { useOpenSessionRow } from "@/hooks/useOpenSessionRow";
@@ -76,8 +66,6 @@ import { useApproveHotkey } from "@/hooks/useApproveHotkey";
 import { useFloatingComposerSupport } from "@/hooks/useFloatingComposerSupport";
 import { useSidebarToggleHotkeys } from "@/hooks/useSidebarToggleHotkeys";
 import { useWorkspaceFullScreenCommand } from "@/shell/workspaceCommands/useWorkspaceFullScreenCommand";
-import { rightPanelCollapsesItself } from "./rightPanelCollapse";
-import { useRailControlsWidth } from "./workspaceTabs/railControlsWidth";
 import { useCommandPaletteHotkey } from "@/hooks/useCommandPaletteHotkey";
 import { useHistoryNavigation } from "@/hooks/useHistoryNavigation";
 import { useNewSessionHotkey } from "@/hooks/useNewSessionHotkey";
@@ -99,7 +87,13 @@ import {
 import { useReportLocalTimezone } from "@/hooks/useReportLocalTimezone";
 import { readFilesPanelPreferences, writeFilesPanelPreferences } from "@/lib/filesPanelPreferences";
 import { useOptimisticTitle } from "@/lib/optimisticTitles";
-import { derivePermissionLevel, isOwnerLevel } from "@/lib/permissionsApi";
+import {
+  canReadLevel,
+  derivePermissionLevel,
+  isEditorLevel,
+  isOwnerLevel,
+  LEVEL_READ,
+} from "@/lib/permissionsApi";
 import {
   closeDesktopWindow,
   confirmDesktopQuit,
@@ -175,6 +169,7 @@ import {
   nativeCodingAgentForSubagentWrapper,
   WRAPPER_LABEL_KEY,
 } from "@/lib/nativeCodingAgents";
+import { isFactoryRoleSession, readOnlyReasonForSessionLabels } from "@/lib/sessionCapabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isFeatureEnabled, isSingleUserMode, SHARING_OFF_REASON } from "@/lib/capabilities";
 import { useProjectKanbanEnabled } from "@/lib/projectKanbanPreferences";
@@ -192,9 +187,14 @@ import {
 import { useResizableInlinePanel } from "@/hooks/useResizableInlinePanel";
 import { useResizableSidebar } from "@/hooks/useResizableSidebar";
 import { ChatHeader } from "./ChatHeader";
+import { FactoryLeadPortrait } from "@/projectHome/FactorySessionIdentity";
 import { ProjectHomeHeaderActions, ProjectHomeTitle } from "@/projectHome/ProjectHomeHeader";
 import { useProjectToolsColumnStore } from "@/projectHome/FactoryProjectToolsRail";
-import { PROJECT_ID_PARAM, projectNameFromHomePath } from "@/projectHome/projectHomeNavigation";
+import {
+  PROJECT_ID_PARAM,
+  projectHomePath,
+  projectNameFromHomePath,
+} from "@/projectHome/projectHomeNavigation";
 import {
   useFactorySessionRole,
   useFactorySessionProjectFixed,
@@ -416,9 +416,7 @@ function sessionActionGates({
   // Any viewer can fork, sub-agents included (that promotes a child to top level),
   // once the session kind is known so the action doesn't flicker in.
   const canFork =
-    !!conversationId &&
-    (isKnownTopLevel || isChildSession) &&
-    (permissionLevel === null || permissionLevel >= 1);
+    !!conversationId && (isKnownTopLevel || isChildSession) && canReadLevel(permissionLevel);
   return {
     canShare,
     canFork,
@@ -459,42 +457,40 @@ function useHeaderConversation(conversationId: string | undefined, conversations
       ? (optimisticConversationTitle ?? UNTITLED_CONVERSATION_LABEL)
       : null) ||
     (isChildSession || activeSession?.id === conversationId ? UNTITLED_CONVERSATION_LABEL : null);
+  const hasRoleIdentity = !isChildSession && isFactoryRoleSession(activeSession);
   const hasLeadIdentity =
-    !isChildSession &&
+    hasRoleIdentity &&
     apiRoleId(activeSession?.labels?.["omnigent.project_identity_id"] ?? "") === LEAD_IDENTITY_ID;
-  const leadRole = useFactorySessionRole({
+  const sessionRole = useFactorySessionRole({
     sessionId:
-      !isChildSession &&
+      hasRoleIdentity &&
       activeSession != null &&
       activeSession.id === conversationId &&
-      (!breadcrumbConv || breadcrumbConv.project_id === activeSession.projectId) &&
-      hasLeadIdentity
+      (!breadcrumbConv || breadcrumbConv.project_id === activeSession.projectId)
         ? activeSession.id
         : null,
     projectId: activeSession?.projectId,
     labels: activeSession?.labels,
+    cacheOnly: !hasLeadIdentity,
   });
-  const leadProjectId = leadRole?.id === LEAD_IDENTITY_ID ? activeSession?.projectId : null;
-  const headerProjectId = breadcrumbConv ? breadcrumbConv.project_id : leadProjectId;
+  const roleProjectId = sessionRole ? activeSession?.projectId : null;
+  const leadProjectId = sessionRole?.id === LEAD_IDENTITY_ID ? activeSession?.projectId : null;
+  const headerProjectId = breadcrumbConv ? breadcrumbConv.project_id : roleProjectId;
   const headerProjectSummary =
     headerProjectId != null ? projectSummaries?.find((p) => p.id === headerProjectId) : undefined;
   const sharedProject = useQuery({
-    queryKey: projectByIdKey(leadProjectId),
-    queryFn: () => getProject(leadProjectId!),
+    queryKey: projectByIdKey(roleProjectId),
+    queryFn: () => getProject(roleProjectId!),
     enabled: !!leadProjectId && !headerProjectSummary,
     staleTime: 30_000,
     retry: false,
   });
   const sharedFactoryProject =
-    !sharedProject.error && sharedProject.data != null && sharedProject.data.id === leadProjectId
+    !sharedProject.error && sharedProject.data != null && sharedProject.data.id === roleProjectId
       ? { name: sharedProject.data.name, icon: sharedProject.data.config?.icon }
       : undefined;
-  const factoryProject = leadProjectId ? (headerProjectSummary ?? sharedFactoryProject) : undefined;
-  const headerProjectName =
-    factoryProject?.name ??
-    headerProjectSummary?.name ??
-    (hasLeadIdentity ? null : breadcrumbConv?.labels?.[PROJECT_LABEL_KEY]) ??
-    null;
+  const factoryProject = roleProjectId ? (headerProjectSummary ?? sharedFactoryProject) : undefined;
+  const headerProjectName = factoryProject?.name ?? headerProjectSummary?.name ?? null;
   const headerProjectIcon = factoryProject?.icon ?? headerProjectSummary?.icon ?? null;
   const headerTitleLinkTo =
     isChildSession && activeSession?.parentSessionId
@@ -572,7 +568,11 @@ function useHeaderConversation(conversationId: string | undefined, conversations
     conversationTitle: headerConversationTitle,
     projectName: headerProjectName,
     projectIcon: headerProjectIcon,
-    showProjectName: factoryProject != null,
+    leadName: factoryProject && sessionRole?.is_lead ? sessionRole.name : undefined,
+    projectLinkTo:
+      factoryProject && roleProjectId
+        ? projectHomePath(factoryProject.name, roleProjectId)
+        : undefined,
     projectReadOnly: hasFixedFactoryProject(activeSession) || hasFixedFactoryProject(activeConv),
     titleLinkTo: headerTitleLinkTo,
     actionConversation,
@@ -618,9 +618,6 @@ function GridSessionMain(props: ComponentProps<"main">) {
 
 function AppShellImpl() {
   const shellDrafts = useContext(ShellCommandDraftContext);
-  // Cmd/Ctrl+Enter accepts the pending harness approval prompt. Bound once
-  // here so it works on every chat route, regardless of where focus sits.
-  useApproveHotkey();
   // On macOS desktop with floating_composer on, ⇧⌘Space opens the New Agent panel.
   useFloatingComposerSupport();
 
@@ -696,14 +693,10 @@ function AppShellImpl() {
   const tabsSidebar = useTabsSidebar();
   // Pull Requests v2 shows each pull request in its own sidebar tab, and gives chat PR links a menu.
   const pullRequestsV2 = usePullRequestsV2();
-  const floatingPanes = useFloatingPanes();
-  const floatingPanesShown = useFloatingPanesShown();
-  const floatingLayoutShown = useFloatingLayoutShown();
   const panesView = usePanesView();
   // The panes view shows the incoming session's panes from the store's switch, before the route
   // commits; its column switches with them, so they never paint in the outgoing session's card.
   const columnConversationId = panesView ? headerConversationId : conversationId;
-  const splitOnScreen = useSplitOnScreen(columnConversationId);
   const tabsModeRef = useRef(false);
   tabsModeRef.current = tabsSidebar;
   const tabsSessionRef = useRef<string | null>(null);
@@ -808,7 +801,6 @@ function AppShellImpl() {
   const mobileViewport = useIsMobileViewport();
   // The tabs host sits in the Workspace drawer once a narrow window has mounted it.
   const tabsInDrawer = mobileViewport && tabsDrawerTarget !== null;
-  const railControlsWidth = useRailControlsWidth(conversationId);
   const sideBySideSidebar = useIsSideBySideSidebarViewport();
   const atSettingsRoot =
     inSettings && location.pathname.replace(/\/$/, "") === rebasePath("/settings");
@@ -1164,12 +1156,28 @@ function AppShellImpl() {
     () => ({ ...activeConv?.labels, ...activeSession?.labels }),
     [activeConv?.labels, activeSession?.labels],
   );
+  const structurallyReadOnly = readOnlyReasonForSessionLabels(activeSession, activeConv) !== null;
+  // Structurally read-only sessions show their panes read-only, whatever the viewer's level.
+  const contentPermissionLevel = structurallyReadOnly ? LEVEL_READ : permissionLevel;
+  // A sub-agent has no sidebar row, so until its snapshot loads nothing says it takes input.
+  const approvalsReadOnly = structurallyReadOnly || (activeSession == null && activeConv == null);
+  // The hotkey answers the chat store's session; off the chat that this route checks (Inbox,
+  // say), the store still holds the last chat's prompt.
+  const chatIsRouteSession = useChatStore((s) => s.conversationId === serverConversationId);
+  // Cmd/Ctrl+Enter accepts the pending harness approval prompt. Disable the
+  // global handler for sessions whose structure or permission level makes
+  // approval resolution unavailable.
+  useApproveHotkey(
+    undefined,
+    !chatIsRouteSession || approvalsReadOnly || !isEditorLevel(permissionLevel),
+  );
   const terminalFirst = sessionLabels["omnigent.ui"] === "terminal";
   const {
     terminals,
     agentTerminal,
     openTerminals,
     environmentQuery,
+    pendingWorkspaceRoot,
     showFilesPanel,
     changedCount,
     changedFiles,
@@ -1178,6 +1186,7 @@ function AppShellImpl() {
     sessionId: serverConversationId,
     permissionLevel: activeSession?.permissionLevel ?? activeConv?.permission_level ?? null,
     shareWorkspaceFiles: activeSession?.shareWorkspaceFiles,
+    workspace: activeSession?.workspace,
     terminalFirst,
     terminalPending,
   });
@@ -1514,6 +1523,10 @@ function AppShellImpl() {
         signal(false, "Missing element or prompt.");
         return;
       }
+      if (structurallyReadOnly) {
+        signal(false, "This session is read-only.");
+        return;
+      }
       if (!boundAgentId) {
         signal(false, "No agent bound to this session yet.");
         return;
@@ -1567,7 +1580,7 @@ function AppShellImpl() {
       unsubSubmit?.();
       unsubDismiss?.();
     };
-  }, [boundAgentId]);
+  }, [boundAgentId, structurallyReadOnly]);
 
   // Persist the Chat/TUI toggle position per-conversation so leaving and
   // re-entering a native session restores the view the user chose instead of
@@ -2658,14 +2671,23 @@ function AppShellImpl() {
     const unsubscribeLink = onInAppLinkOpen(surfaceBrowserTab);
     const unsubscribeAction = onBrowserActionRequest((evt, sourceConversationId) => {
       if (evt.action !== "navigate" || !sourceConversationId) return;
+      // The relay says where it runs; an embedded run shows through the fallback below.
+      if (routedByRelay(evt)) return;
       // The agent navigates its current tab (browser_tabs).
+      surfaceBrowserTab(sourceConversationId, agentBrowserTabId(sourceConversationId));
+    });
+    // A routed action the embedded browser runs (a "Don't Allow", say) shows here.
+    const unsubscribeFallback = onEmbeddedFallback((sourceConversationId, action) => {
+      if (action !== "navigate") return;
       surfaceBrowserTab(sourceConversationId, agentBrowserTabId(sourceConversationId));
     });
     return () => {
       unsubscribeLink();
       unsubscribeAction();
+      unsubscribeFallback();
     };
   }, [conversationId, handleRightRailTabChange, setRightPanelOpenAnimated, revealTabsSidebar]);
+  useRevealChromeBrowserOnMacChrome(conversationId);
   // An agent opening or selecting a tab (browser_tabs) surfaces the pane.
   useRevealBrowserOnAgentTabs(conversationId, (request) => {
     if (tabsModeRef.current) {
@@ -2903,7 +2925,15 @@ function AppShellImpl() {
     const commandShells = (boundAgent?.terminals ?? []).filter((name) =>
       ["bash", "sh", "zsh", "fish", "shell"].includes(name),
     );
-    if (!isOwnerLevel(permissionLevel) || gridRoute || commandShells.length === 0) return null;
+    // Play opens a new shell, which a structurally read-only session doesn't offer (see
+    // the workspace rail's New shell gate).
+    if (
+      !isOwnerLevel(permissionLevel) ||
+      structurallyReadOnly ||
+      gridRoute ||
+      commandShells.length === 0
+    )
+      return null;
     return {
       disabled: !shellLaunchable,
       open: (command: string, language: string) => {
@@ -2931,6 +2961,7 @@ function AppShellImpl() {
   }, [
     boundAgent?.terminals,
     permissionLevel,
+    structurallyReadOnly,
     gridRoute,
     shellLaunchable,
     conversationId,
@@ -3325,6 +3356,8 @@ function AppShellImpl() {
       conversationId,
       workspaceRoot,
       workspaceHome,
+      pendingWorkspaceRoot,
+      sandboxResumable: activeSession?.hostResumable ?? false,
       sessionHostId: activeSession?.hostId ?? null,
     }),
     [
@@ -3340,6 +3373,8 @@ function AppShellImpl() {
       conversationId,
       workspaceRoot,
       workspaceHome,
+      pendingWorkspaceRoot,
+      activeSession?.hostResumable,
       activeSession?.hostId,
     ],
   );
@@ -3459,25 +3494,9 @@ function AppShellImpl() {
   // affordance. The PANEL_NO_TERMINAL_KEY sentinel ("") is falsy, so
   // "open with no target" keeps the switcher.
   const isShellView = terminalFirst && !!panelInitialKey && !isAgentTerminalKey(panelInitialKey);
-  // With floating panes a split on screen draws cards of its own, so the session's column is no
-  // card then; marking it "terminal" takes the chat card's styling off, as the Terminal view's does.
-  const panesDrawCards = floatingPanesShown && panesView && splitOnScreen;
-  let mainColumnView: "chat" | "terminal" | undefined;
-  if (columnConversationId) mainColumnView = panesDrawCards ? "terminal" : "chat";
-  // The column's session's own labels and view, also while a warm switch is pending.
+  const mainColumnView = columnConversationId ? "chat" : undefined;
+  // The column's session, also while a warm switch is pending.
   const columnPending = columnConversationId !== conversationId;
-  const columnTerminalFirst = columnPending
-    ? { ...header.activeConv?.labels, ...header.activeSession?.labels }["omnigent.ui"] ===
-      "terminal"
-    : terminalFirst;
-  // A terminal-first chat's card has a row of its own, which takes the Chat/Terminal switch
-  // wherever the cards float. A sidebar shell in the main view has no switch to hold.
-  const chatPaneStrip =
-    floatingPanesShown &&
-    !!columnConversationId &&
-    columnTerminalFirst &&
-    !(isShellView && !columnPending) &&
-    !panesDrawCards;
   const shellViewTargetAvailable =
     isShellView && terminals.some((terminal) => terminalTabKey(terminal) === panelInitialKey);
 
@@ -3721,7 +3740,6 @@ function AppShellImpl() {
             // maximized workspace rail's tab strip in index.css): with the
             // sidebar open over the window corner there are no lights to clear.
             data-sidebar-open={sidebarOpen ? "true" : undefined}
-            data-floating-panes={floatingPanes ? "" : undefined}
             data-ios-native={isIOSShell() ? "true" : undefined}
             data-android-native={isAndroidShell() ? "true" : undefined}
           >
@@ -3817,7 +3835,6 @@ function AppShellImpl() {
                 )}
                 style={
                   {
-                    "--workspace-panel-offset": headerRightOffset,
                     "--omnigent-header-height": headerClearanceHidden ? "0px" : undefined,
                   } as CSSProperties
                 }
@@ -3850,6 +3867,7 @@ function AppShellImpl() {
                     subAgentName={header.activeSession?.subAgentName ?? null}
                     conversationId={headerConversationId}
                     workspaceConversationId={columnConversationId ?? null}
+                    workspacePanelOffset={headerRightOffset}
                     // The switch reads the routed session's view, so it waits for the route.
                     viewToggleHidden={columnPending}
                     workingDirectory={
@@ -3860,7 +3878,16 @@ function AppShellImpl() {
                     conversationTitle={header.conversationTitle}
                     projectName={header.projectName}
                     projectIcon={header.projectIcon}
-                    showProjectName={header.showProjectName}
+                    projectLinkTo={header.projectLinkTo}
+                    leadPortrait={
+                      header.leadName && (
+                        <FactoryLeadPortrait
+                          name={header.leadName}
+                          agentName={header.activeSession?.agentName}
+                          harness={header.activeSession?.harness}
+                        />
+                      )
+                    }
                     projectReadOnly={header.projectReadOnly}
                     titleLinkTo={header.titleLinkTo}
                     pageTitle={
@@ -3898,15 +3925,6 @@ function AppShellImpl() {
                     hasRailContent={hasRailContent}
                     rightPanelOpen={rightPanelOpen}
                     onToggleRightPanel={toggleRightPanel}
-                    // In the floating design the tabs sidebar collapses from its own corner button, where the toggle sits.
-                    rightPanelCollapsesItself={rightPanelCollapsesItself({
-                      floatingLayoutShown,
-                      tabsSidebar,
-                      tabsInDrawer,
-                      rightPanelOpen,
-                      railWidth: inlinePanelWidth,
-                      controlsWidth: railControlsWidth,
-                    })}
                     pending={isTempConvId(headerConversationId)}
                     mobileMenu={{
                       fileViewerOpen,
@@ -3960,12 +3978,7 @@ function AppShellImpl() {
                   data-flyout-boundary=""
                   data-shell-header={extensionOwnsHeader ? "hidden" : "visible"}
                   data-session-id={columnConversationId}
-                  data-chat-pane-strip={chatPaneStrip ? "" : undefined}
-                  data-chat-pane-strip-over-chat={chatPaneStrip && !panelOpen ? "" : undefined}
                 >
-                  {chatPaneStrip && columnConversationId && (
-                    <ChatPaneStrip conversationId={columnConversationId} overChat={!panelOpen} />
-                  )}
                   <SubagentPanelOpenerContext.Provider value={openSubagentInPanel}>
                     <RenderErrorBoundary name="this page" resetKey={location.pathname}>
                       <ShellCommandContext.Provider value={shellCommandAction}>
@@ -4072,7 +4085,7 @@ function AppShellImpl() {
                         onMaximizeKeepingSidebar={maximizeRightPanelKeepingSidebar}
                         sidebarOpen={sidebarOpen}
                         onOpenSidebar={handleSidebarOpen}
-                        permissionLevel={permissionLevel}
+                        permissionLevel={contentPermissionLevel}
                         filesPanelSort={filesPanelSort}
                         onSortChange={handleFilesSortChange}
                         filesPanelShowHidden={filesPanelShowHidden}
@@ -4142,7 +4155,7 @@ function AppShellImpl() {
                     onMaximizeKeepingSidebar={maximizeRightPanelKeepingSidebar}
                     sidebarOpen={sidebarOpen}
                     onOpenSidebar={handleSidebarOpen}
-                    permissionLevel={permissionLevel}
+                    permissionLevel={contentPermissionLevel}
                     filesPanelSort={filesPanelSort}
                     onSortChange={handleFilesSortChange}
                     filesPanelShowHidden={filesPanelShowHidden}
@@ -4212,6 +4225,7 @@ function AppShellImpl() {
                 setContentSearchPanelOpen={setContentSearchPanelOpen}
                 openContentSearchResult={openContentSearchResult}
                 setMobileFileTarget={setMobileFileTarget}
+                structurallyReadOnly={structurallyReadOnly}
               />
             </GridWorkspace>
           </div>
@@ -4358,7 +4372,7 @@ function AppShellListObservers({ conversationId }: { conversationId: string | un
     () => conversationsData?.pages.flatMap((p) => p.data),
     [conversationsData],
   );
-  useSeedReadState(allConversations);
+  useSeedReadState(allConversations, conversationId);
   return null;
 }
 

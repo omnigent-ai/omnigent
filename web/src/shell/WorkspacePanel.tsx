@@ -10,6 +10,7 @@ import {
   MessagesSquareIcon,
   MinimizeIcon,
   MonitorPlayIcon,
+  PencilIcon,
   PlusIcon,
   TerminalIcon,
   XIcon,
@@ -43,6 +44,7 @@ import {
 } from "@/components/KeyboardShortcut";
 import { useDesktopCommand } from "@/lib/desktopCommands";
 import { hasCommandModifier } from "@/lib/hotkeys";
+import { shortcutAriaKeys, shortcutKeys } from "@/lib/shortcuts/registry";
 import { focusedBrowserView, supportsDesktopCommands } from "@/lib/nativeBridge";
 import {
   type DefaultWorkspaceTab,
@@ -95,14 +97,10 @@ import { useWorkspaceTabHotkeys } from "@/hooks/useWorkspaceTabHotkeys";
 import { useSideChats } from "@/hooks/useSideChats";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useQuery } from "@tanstack/react-query";
-import { authenticatedFetch } from "@/lib/identity";
+import { fetchSideChats, sideChatsQueryKey } from "@/lib/sideChatAnchors";
 import { MobilePanelDrawer } from "./MobilePanelDrawer";
-import { useFloatingPanesShown } from "./useFloatingPanes";
-import {
-  WorkspaceRailEdgeHandle,
-  WorkspaceRailGutterHandle,
-  workspaceRailHandleProps,
-} from "./WorkspaceRailResizeHandle";
+import { InlineRenameInput } from "./InlineRenameInput";
+import { workspaceRailHandleProps } from "./WorkspaceRailResizeHandle";
 import { SUBAGENT_TAB_FALLBACK_LABEL, SubagentTabPane, useSubagentTabLabels } from "./SubagentTab";
 import { type SubagentPanelOpener, SubagentPanelOpenerContext } from "./subagentPanelOpener";
 import { SideChatPane } from "@/components/chat/SideChatPane";
@@ -111,6 +109,7 @@ import { useCanStartSideChat, useIsSessionOwner } from "@/hooks/usePermissions";
 import { supportsSideChat } from "@/lib/sideChat";
 import { startSideChat, stopSideChat } from "./sideChatLifecycle";
 import { subagentSessionIdFromTab } from "@/lib/subagentTabs";
+import { USER_SESSION_TITLE_MAX_CHARS } from "@/lib/sessionTitles";
 import { useSessionAgent } from "@/hooks/useAgents";
 import type { SessionLiveness } from "@/hooks/useSessionLiveness";
 import {
@@ -201,6 +200,33 @@ export function WorkspaceTabTooltip({
   );
 }
 
+export const CLOSE_RIGHT_PANEL_LABEL = "Close right panel";
+
+/** The panel's top-right X. It may hide when narrow; the header toggle beside Share also closes. */
+export function WorkspacePanelCloseButton({
+  onClose,
+  className,
+}: {
+  onClose: () => void;
+  className?: string;
+}) {
+  return (
+    <WorkspaceTabTooltip label={CLOSE_RIGHT_PANEL_LABEL} shortcut={shortcutKeys("sidebar.right")}>
+      <Button
+        type="button"
+        variant="ghost"
+        aria-label={CLOSE_RIGHT_PANEL_LABEL}
+        aria-keyshortcuts={shortcutAriaKeys("sidebar.right")}
+        onClick={onClose}
+        size="icon-xs"
+        className={cn("flex size-6 text-muted-foreground hover:text-foreground", className)}
+      >
+        <XIcon className="size-4" />
+      </Button>
+    </WorkspaceTabTooltip>
+  );
+}
+
 /** Outcome callbacks for a shell close, which first waits on the user's confirmation. */
 export interface ShellCloseCallbacks {
   /** The user confirmed; the shells' kill requests are on their way. */
@@ -237,16 +263,92 @@ const OPEN_TAB_INACTIVE_CLASS =
   "text-muted-foreground hover:bg-[color-mix(in_srgb,var(--muted-foreground)_15%,var(--card))] hover:text-foreground";
 
 /**
- * Right-click menu for an open tab (Close / Close other tabs / Close all tabs). Icon-only
- * tabs also get a tooltip naming them.
+ * Inline editor for a tab's name; a blank name restores the default label. `onDone`
+ * gets whether the edit ended from the keyboard (Enter or Escape).
+ */
+function SideChatNameInput({
+  label,
+  onRename,
+  onDone,
+  className,
+}: {
+  label: string;
+  onRename: (name: string) => void;
+  onDone: (fromKeyboard: boolean) => void;
+  className?: string;
+}) {
+  // Rekeying can change the live label without changing the user's draft.
+  const initialLabel = useRef(label).current;
+  return (
+    <InlineRenameInput
+      initialValue={initialLabel}
+      ariaLabel="Side chat name"
+      maxLength={USER_SESSION_TITLE_MAX_CHARS}
+      onCommit={(name, via) => {
+        if (name.trim() !== initialLabel) onRename(name);
+        onDone(via === "enter");
+      }}
+      onCancel={() => onDone(true)}
+      className={cn(
+        "min-w-0 rounded-sm bg-transparent px-1 text-foreground outline-none focus-visible:ring-1 focus-visible:ring-ring/60",
+        className,
+      )}
+    />
+  );
+}
+
+/**
+ * Whether a tab's name is being edited. An edit ended with Enter or Escape puts focus
+ * back on the tab, so tab shortcuts keep acting on the rail; a click away leaves it there.
+ */
+function useTabRename(onRenamingChange?: (renaming: boolean) => void) {
+  const [renaming, setRenaming] = useState(false);
+  const tabButtonRef = useRef<HTMLButtonElement>(null);
+  const refocusTab = useRef(false);
+  const renamingRef = useRef(false);
+  const notifyRef = useRef(onRenamingChange);
+  notifyRef.current = onRenamingChange;
+  useEffect(
+    () => () => {
+      if (renamingRef.current) notifyRef.current?.(false);
+    },
+    [],
+  );
+  useEffect(() => {
+    if (renaming || !refocusTab.current) return;
+    refocusTab.current = false;
+    tabButtonRef.current?.focus();
+  }, [renaming]);
+  return {
+    renaming,
+    tabButtonRef,
+    start: () => {
+      renamingRef.current = true;
+      notifyRef.current?.(true);
+      setRenaming(true);
+    },
+    finish: (fromKeyboard: boolean) => {
+      renamingRef.current = false;
+      notifyRef.current?.(false);
+      refocusTab.current = fromKeyboard;
+      setRenaming(false);
+    },
+  };
+}
+
+/**
+ * Right-click menu for an open tab (Rename when offered, Close / Close other tabs / Close
+ * all tabs). Icon-only tabs also get a tooltip naming them.
  */
 function OpenTabMenu({
   label,
   actions,
+  onRename,
   children,
 }: {
   label: string;
   actions: OpenTabCloseActions;
+  onRename?: () => void;
   children: ReactElement;
 }) {
   const compact = useCompactWorkspaceTabs();
@@ -267,6 +369,12 @@ function OpenTabMenu({
       <ContextMenuContent onCloseAutoFocus={(event) => event.preventDefault()}>
         {/* The native browser view would otherwise paint over the menu. */}
         <SuppressBrowserView />
+        {onRename && (
+          <>
+            <ContextMenuItem onSelect={onRename}>Rename</ContextMenuItem>
+            <ContextMenuSeparator />
+          </>
+        )}
         <ContextMenuItem disabled={!actions.close} onSelect={actions.close}>
           Close
         </ContextMenuItem>
@@ -295,7 +403,8 @@ function OpenTabMenu({
 
 /**
  * An open panel, browser or side-chat tab: icon, label and close button. When the strip
- * is crowded only the icon shows, plus the close button on the active tab.
+ * is crowded only the icon shows, plus the close button on the active tab. With
+ * `onRename`, double-clicking the tab or its menu's Rename edits the label in place.
  */
 function OpenTab({
   label,
@@ -305,6 +414,8 @@ function OpenTab({
   labelClassName,
   onSelect,
   onClose,
+  onRename,
+  onRenamingChange,
   closeActions,
   selectDisabled = false,
   closeDisabled = false,
@@ -316,6 +427,8 @@ function OpenTab({
   labelClassName?: string;
   onSelect: () => void;
   onClose: () => void;
+  onRename?: (name: string) => void;
+  onRenamingChange?: (renaming: boolean) => void;
   closeActions: OpenTabCloseActions;
   /** The tab can't be picked for now, as a Chrome tab while Draw holds another's page. */
   selectDisabled?: boolean;
@@ -323,8 +436,33 @@ function OpenTab({
   closeDisabled?: boolean;
 }) {
   const compact = useCompactWorkspaceTabs();
+  const rename = useTabRename(onRenamingChange);
+  const startRename = onRename ? rename.start : undefined;
+  if (rename.renaming && onRename) {
+    return (
+      <div
+        ref={tabRef}
+        className={cn(
+          "flex h-[24px] shrink-0 items-center gap-1 rounded-md px-2 text-ui font-medium leading-5",
+          OPEN_TAB_ACTIVE_CLASS,
+        )}
+      >
+        <Icon className="size-4 shrink-0" />
+        <SideChatNameInput
+          label={label}
+          onRename={onRename}
+          onDone={rename.finish}
+          className="w-[16ch]"
+        />
+      </div>
+    );
+  }
   return (
-    <OpenTabMenu label={label} actions={closeDisabled ? {} : { ...closeActions, close: onClose }}>
+    <OpenTabMenu
+      label={label}
+      actions={closeDisabled ? {} : { ...closeActions, close: onClose }}
+      onRename={startRename}
+    >
       <div
         ref={tabRef}
         className={cn(
@@ -334,6 +472,7 @@ function OpenTab({
         )}
       >
         <button
+          ref={rename.tabButtonRef}
           type="button"
           role="tab"
           aria-label={label}
@@ -342,6 +481,7 @@ function OpenTab({
           className="flex min-w-0 flex-1 items-center gap-1 disabled:opacity-50"
           disabled={selectDisabled}
           onClick={onSelect}
+          onDoubleClick={startRename}
           onAuxClick={(event) => {
             if (event.button === 1) {
               event.preventDefault();
@@ -365,6 +505,80 @@ function OpenTab({
         )}
       </div>
     </OpenTabMenu>
+  );
+}
+
+/**
+ * A tab in the mobile Side chats drawer. A nameable tab is renamed by double-tapping it
+ * or, when selected, with its Rename button, which keyboards and screen readers reach.
+ */
+function SideChatDrawerTab({
+  label,
+  active,
+  subagent,
+  onSelect,
+  onClose,
+  onRename,
+  onRenamingChange,
+}: {
+  label: string;
+  active: boolean;
+  subagent: boolean;
+  onSelect: () => void;
+  onClose: () => void;
+  onRename?: (name: string) => void;
+  onRenamingChange?: (renaming: boolean) => void;
+}) {
+  const rename = useTabRename(onRenamingChange);
+  return (
+    <div
+      className={cn(
+        "flex h-8 shrink-0 items-center gap-1.5 rounded-md px-2 text-ui font-medium",
+        active ? "bg-muted text-foreground" : "text-muted-foreground",
+      )}
+    >
+      {rename.renaming && onRename ? (
+        <SideChatNameInput
+          label={label}
+          onRename={onRename}
+          onDone={rename.finish}
+          className="w-[16ch]"
+        />
+      ) : (
+        <>
+          <button
+            ref={rename.tabButtonRef}
+            type="button"
+            role="tab"
+            aria-selected={active}
+            className="flex items-center gap-1"
+            onClick={onSelect}
+            onDoubleClick={onRename ? rename.start : undefined}
+          >
+            {subagent && <BotIcon className="size-4 shrink-0" />}
+            <span className="max-w-[16ch] truncate">{label}</span>
+          </button>
+          {active && onRename && (
+            <button
+              type="button"
+              aria-label={`Rename ${label}`}
+              className="flex size-6 items-center justify-center rounded"
+              onClick={rename.start}
+            >
+              <PencilIcon className="size-3.5" />
+            </button>
+          )}
+        </>
+      )}
+      <button
+        type="button"
+        aria-label={`Close ${label}`}
+        className="flex size-6 items-center justify-center rounded"
+        onClick={onClose}
+      >
+        <XIcon className="size-3.5" />
+      </button>
+    </div>
   );
 }
 
@@ -426,6 +640,7 @@ function NewTabMenu({
   onCreateError,
   liveness,
   menuAlign,
+  readOnly = false,
 }: {
   conversationId: string;
   panels: readonly DefaultWorkspaceTab[];
@@ -456,6 +671,8 @@ function NewTabMenu({
   liveness?: SessionLiveness;
   /** Menu edge to line up with the trigger: "end" once "+" sits at the right edge. */
   menuAlign: "start" | "end";
+  /** Hide turn-producing shell creation while retaining read-only tabs. */
+  readOnly?: boolean;
 }) {
   const { data: agent } = useSessionAgent(conversationId);
   const create = useCreateTerminal(conversationId);
@@ -472,7 +689,7 @@ function NewTabMenu({
   // Shell access mirrors NewTerminalButton's gate: the agent's spec must
   // declare a non-empty ``terminals:`` block.
   const declaredTerminals = agent?.terminals ?? [];
-  const canOpenShell = declaredTerminals.length > 0;
+  const canOpenShell = !readOnly && declaredTerminals.length > 0;
   const hasBrowserItem = Boolean(onOpenBrowser || onOpenChromeBrowser);
   const chromeBrowserIsDefault =
     onOpenChromeBrowser !== undefined && effectiveDefaultBrowser() === "chrome";
@@ -1337,6 +1554,7 @@ function WorkspacePanelImpl({
   onHasSideChatTabsChange,
   subagentPanelOpener,
 }: WorkspacePanelProps) {
+  const canMutateWorkspace = isEditorLevel(permissionLevel);
   const contentSearchInputRef = useRef<HTMLInputElement>(null);
   const [contentSearchFocusSession, setContentSearchFocusSession] = useState<string | null>(null);
   const railRef = useRef<HTMLElement | null>(null);
@@ -1363,7 +1581,6 @@ function WorkspacePanelImpl({
     routed: !contained,
     panelOpen: open,
   });
-  const floatingPanes = useFloatingPanesShown();
   // The server refuses everyone but the root's owner grant, admins included, so others get
   // no entry or tab. Until the session says, a restored tab waits rather than closing.
   const sessionOwner = useIsSessionOwner(conversationId);
@@ -1490,7 +1707,7 @@ function WorkspacePanelImpl({
   useEffect(() => {
     if (!takesChromeBrowserLinks) return;
     return registerChromeBrowserLinkHandler(conversationId, (url) => {
-      queueChromeBrowserLink(conversationId, url);
+      if (url !== null) queueChromeBrowserLink(conversationId, url);
       openChromeBrowserRef.current();
       return true;
     });
@@ -1678,12 +1895,6 @@ function WorkspacePanelImpl({
   useEffect(() => {
     scrollTabIntoView(activeSideChatRef.current);
   }, [sideChats.selected, rightRailTab]);
-  // Pending tabs awaiting a real child id, in submit order. Only Codex uses this
-  // queue — its child arrives asynchronously via session_created with no id to
-  // pair on, so a signal rekeys the OLDEST awaiting tab (FIFO). A single ref
-  // would cross-assign when two launches overlap; the generic path skips the
-  // queue entirely and rekeys its own tab directly (see startPendingSideChat).
-  const awaitingPendingIdsRef = useRef<string[]>([]);
   // A side chat the server just created (Codex's native fork, or the generic
   // fork) announces itself via `sideChatToOpen`. If a pending tab is awaiting,
   // rekey it in place; otherwise open a fresh tab. AppShell reveals the rail.
@@ -1704,7 +1915,9 @@ function WorkspacePanelImpl({
       // existing session) must not take a slot in the Codex awaiting queue.
       sideChats.open(childId);
     } else {
-      const awaiting = awaitingPendingIdsRef.current.shift();
+      // Codex's fork fills the oldest pending tab waiting on this parent; the
+      // generic path rekeys its own tab directly (see startPendingSideChat).
+      const awaiting = useChatStore.getState().takeAwaitingSideChatDraft(conversationId);
       if (awaiting !== undefined) {
         sideChats.rekey(awaiting, childId);
         useChatStore.getState().clearSideChatComposer(awaiting);
@@ -1724,16 +1937,8 @@ function WorkspacePanelImpl({
   const canStartSideChat = useCanStartSideChat(conversationId, permissionLevel);
   const discoverSideChats = !pending && supportsSideChat(sideChatHarness, canStartSideChat);
   const { data: savedSideChats } = useQuery({
-    queryKey: ["conversation", conversationId, "side_chats"],
-    queryFn: async ({ signal }): Promise<{ id: string }[]> => {
-      const response = await authenticatedFetch(
-        `/v1/sessions/${encodeURIComponent(conversationId)}/side_chats?limit=20`,
-        { signal },
-      );
-      if (response.status === 404) return [];
-      if (!response.ok) throw new Error("Could not load side chats");
-      return (await response.json()).data;
-    },
+    queryKey: sideChatsQueryKey(conversationId),
+    queryFn: ({ signal }) => fetchSideChats(conversationId, signal),
     enabled: discoverSideChats,
   });
   const restoreSideChats = sideChats.restore;
@@ -1742,12 +1947,13 @@ function WorkspacePanelImpl({
       restoreSideChats(savedSideChats.map((chat) => chat.id));
     }
   }, [savedSideChats, discoverSideChats, restoreSideChats]);
-  const onNewSideChat = supportsSideChat(sideChatHarness, canStartSideChat)
-    ? () => {
-        useChatStore.getState().requestSideChatFocus(sideChats.openPending());
-        onRightRailTabChange("sidechat");
-      }
-    : undefined;
+  const onNewSideChat =
+    canMutateWorkspace && supportsSideChat(sideChatHarness, canStartSideChat)
+      ? () => {
+          useChatStore.getState().requestSideChatFocus(sideChats.openPending());
+          onRightRailTabChange("sidechat");
+        }
+      : undefined;
   // First message sent in a pending side-chat tab: create the fork now. The
   // pending tab stays put and is rekeyed to the real child once it arrives (via
   // the sideChatToOpen effect above), so there's no disappear/reappear.
@@ -1758,7 +1964,6 @@ function WorkspacePanelImpl({
       parentAgentId,
       draftKey: pendingId,
       text,
-      awaitingDrafts: awaitingPendingIdsRef,
       onCreated: (childId) => sideChats.rekey(pendingId, childId),
     });
   // The selected side chat's pane, shown in the rail or the mobile drawer. A
@@ -1839,12 +2044,23 @@ function WorkspacePanelImpl({
     terminalShown,
   ]);
   const subagentTabLabels = useSubagentTabLabels(sideChats.tabs);
-  // Number only side chats so their labels stay put as sub-agent tabs open and close.
+  // Number only side chats so their labels stay put as sub-agent tabs open and close
+  // (or are renamed); a user-chosen name replaces the number.
   const chatTabLabels: Record<string, string> = {};
   let sideChatNumber = 0;
   for (const tabId of sideChats.tabs) {
-    chatTabLabels[tabId] = subagentTabLabels[tabId] ?? `Side chat ${++sideChatNumber}`;
+    if (subagentTabLabels[tabId] !== undefined) {
+      chatTabLabels[tabId] = subagentTabLabels[tabId];
+      continue;
+    }
+    sideChatNumber += 1;
+    chatTabLabels[tabId] = sideChats.names[tabId] ?? `Side chat ${sideChatNumber}`;
   }
+  // Side chats (not sub-agent tabs) can be named once the account is known.
+  const renameSideChatFor = (tabId: string) =>
+    sideChats.canRename && subagentSessionIdFromTab(tabId) === null
+      ? (name: string) => sideChats.rename(tabId, name)
+      : undefined;
   const railInertRef = useInertRef<HTMLElement>(inert ?? false, railRef);
   const maskPlaceholderRef = useMaskFocusPark(masked, railRef);
   const selectedSideChat = sideChats.selected;
@@ -1874,6 +2090,8 @@ function WorkspacePanelImpl({
           }
           onStart={(text) => startPendingSideChat(selectedSideChat, text)}
           pendingHarness={sideChatHarness}
+          // Editors leave read-only to the pane (closed chats); others can't send.
+          readOnly={canMutateWorkspace ? undefined : true}
         />
       </SideChatSurface>
     );
@@ -2004,11 +2222,9 @@ function WorkspacePanelImpl({
       onCreateError={onShellCreateFailed}
       liveness={liveness}
       menuAlign={menuAlign}
+      readOnly={!canMutateWorkspace}
     />
   );
-  const effectiveHandleProps = workspaceRailHandleProps(handleProps, pending);
-  // Floating panes leave a gutter beside the rail; dragging it resizes the rail too.
-  const gutterHandle = floatingPanes && !contained && !maximized;
   const shortcutFor = (tab: RightRailTab) => {
     const index = visiblePermanentTabs.findIndex((candidate) => candidate === tab);
     return index === -1 ? undefined : String(index + 1);
@@ -2458,14 +2674,524 @@ function WorkspacePanelImpl({
   useDesktopCommand("previous-tab", tabCommandsActive ? () => showAdjacentTab(-1) : null);
   useDesktopCommand("next-tab", tabCommandsActive ? () => showAdjacentTab(1) : null);
   useDesktopCommand("reopen-closed-tab", tabCommandsActive ? reopenClosedTab : null);
+  const rail = (
+    <aside
+      aria-label="Workspace"
+      ref={railInertRef}
+      aria-hidden={!open}
+      tabIndex={-1}
+      // The resize hook can starve the rail to width 0 while it stays mounted;
+      // marking it collapsed keeps index.css's safe-area padding off it so a
+      // zero-width rail can't paint a ghost bg-card strip on native shells.
+      data-collapsed={width === 0 || undefined}
+      // Full-height desktop surface flush to the window edge, separated from
+      // the main content by a left divider — no outer margin, rounding, or
+      // shadow (mirrors the left sidebar). AppShell reserves the panel width
+      // from ChatHeader, so the pane extends to the top without sitting under
+      // the existing session action cluster.
+      // ``@container/rail`` makes the rail a named container-query context so
+      // the tab strip can switch scroll behavior on the rail's own width
+      // (see the strip below) without a JS width listener.
+      //
+      // Maximized: break out of the flex row and stretch across the content
+      // region (absolute inset-0) so the rail owns the full width, keeping the
+      // same flush/bordered styling — only the width changes. The resize
+      // handle is suppressed in that state — there's no neighbor to resize
+      // against.
+      data-maximized={maximized || undefined}
+      data-state={open ? "open" : "closed"}
+      data-animate-visibility={animateVisibility || undefined}
+      data-resizing={resizing || undefined}
+      className={cn(
+        "workspace-panel-motion @container/rail relative z-40 hidden md:flex md:min-h-0 md:flex-col md:overflow-hidden md:border-l md:border-border md:bg-card",
+        maximized ? "md:absolute md:inset-0" : "md:shrink-0",
+        // A full screen space meets the window's edge with the sidebar closed.
+        spaceFullScreen && !sidebarOpen && "md:border-l-0",
+        contained &&
+          "flex min-h-0 flex-col overflow-hidden border-l border-border bg-card shrink-0",
+        contained && maximized && "absolute inset-0",
+      )}
+      // Width is fixed by the resize handle normally; maximized ignores it and
+      // stretches to the absolute inset instead. The width doubles as the
+      // reservation index.css caps the rail's lateral safe-area insets to.
+      style={
+        maximized
+          ? undefined
+          : ({
+              width: open ? width : 0,
+              "--omnigent-reserved-width": `${width}px`,
+            } as CSSProperties)
+      }
+    >
+      <div
+        data-workspace-panel-inner
+        className={cn(
+          "relative flex h-full min-h-0 shrink-0 flex-col",
+          // Skips rendering the subtree without discarding it, so a warm switch
+          // never shows the outgoing session's contents but pays no full recalc.
+          masked && "[content-visibility:hidden]",
+        )}
+        style={{ width: maximized ? "100%" : width }}
+      >
+        {/* The default nav tab comes first; the remaining tabs keep their relative order. */}
+        {/* Narrow rails use the picker for fixed panels, leaving room for open tabs. */}
+        <div
+          ref={tabListRef}
+          role="toolbar"
+          aria-label="Workspace tabs"
+          tabIndex={-1}
+          className="workspace-tab-strip shrink-0 flex items-center overflow-x-hidden border-b border-border px-2 py-3"
+        >
+          {!spaceFullScreen && visiblePermanentTabs.length > 0 && (
+            <Tabs
+              className={cn("shrink-0", showOpenTabs && "@max-[400px]/rail:hidden")}
+              // Soft tabs own their highlight. A vanished shell falls back to a
+              // fixed page, so only live shell selections suppress its highlight.
+              value={
+                pending
+                  ? "__pending__"
+                  : selectedFilePath !== null ||
+                      browserSelected ||
+                      sideChatSelected ||
+                      spaceSelected ||
+                      terminalShown
+                    ? "__tab__"
+                    : (rightRailTab ?? "__empty__")
+              }
+              onValueChange={(value) => selectPermanentTab(value as RightRailTab)}
+              componentId="chat.right_rail.tabs"
+            >
+              <TabsList variant="pill" className="gap-1">
+                {visiblePermanentTabs.map(renderTabTrigger)}
+              </TabsList>
+            </Tabs>
+          )}
+          {/* The divider follows the fixed panel icons' visibility. */}
+          {!spaceFullScreen && visiblePermanentTabs.length > 0 && (
+            <div
+              aria-hidden
+              className={cn(
+                "mx-2 h-[14px] w-px shrink-0 self-center bg-border-strong",
+                showOpenTabs && "@max-[400px]/rail:hidden",
+              )}
+            />
+          )}
+          {!spaceFullScreen && showOpenTabs && (
+            <>
+              {/* Open tabs fill the space before the pinned trailing controls. */}
+              <WorkspaceTabsScroller tabCount={openTabCount}>
+                {visibleOpenPanels.map((tab) => {
+                  const { label, icon } = WORKSPACE_PANEL_TABS[tab];
+                  const active =
+                    rightRailTab === tab &&
+                    selectedFilePath === null &&
+                    selectedTerminalKey === null;
+                  return (
+                    <OpenTab
+                      key={tab}
+                      label={label}
+                      icon={icon}
+                      active={active}
+                      tabRef={active ? activePanelRef : undefined}
+                      onSelect={() => selectPermanentTab(tab)}
+                      onClose={() => closePanel(tab)}
+                      closeActions={closeActionsFor(tab)}
+                    />
+                  );
+                })}
+                <FileTabsStrip
+                  openFiles={openFiles}
+                  activeFilePath={selectedFilePath}
+                  onFileSelect={openFileViewer}
+                  onCloseFile={closeFile}
+                  closeActionsFor={closeActionsFor}
+                />
+                <TerminalTabsStrip
+                  openTerminals={openTerminals}
+                  activeTerminalKey={selectedTerminalKey}
+                  closingKeys={closingTerminalKeys}
+                  canClose={isEditorLevel(permissionLevel)}
+                  labelFor={terminalLabelFor}
+                  onSelect={openTerminalTab}
+                  onClose={closeTerminal}
+                  closeActionsFor={closeActionsFor}
+                />
+                {showBrowserTab &&
+                  browsers.tabs.map((tabId, index) => {
+                    const active = browserSelected && browsers.selected === tabId;
+                    return (
+                      <OpenTab
+                        key={tabId}
+                        label={browsers.labelFor(tabId, index)}
+                        icon={GlobeIcon}
+                        active={active}
+                        tabRef={active ? activeBrowserRef : undefined}
+                        labelClassName="max-w-44"
+                        onSelect={() => {
+                          browsers.select(tabId);
+                          onRightRailTabChange("browser");
+                        }}
+                        onClose={() => void closeBrowserTab(tabId)}
+                        closeActions={closeActionsFor(`browser:${tabId}`)}
+                      />
+                    );
+                  })}
+                {chromeRailTabs.map((tab) => {
+                  const active = chromeRailTabActive(tab);
+                  return (
+                    <OpenTab
+                      key={tab.key}
+                      label={tab.label}
+                      icon={MonitorPlayIcon}
+                      active={active}
+                      tabRef={active ? activeBrowserRef : undefined}
+                      labelClassName="max-w-44"
+                      onSelect={() => showChromeTab(tab)}
+                      onClose={() => closeChromeRailTab(tab)}
+                      closeActions={closeActionsFor(tab.key)}
+                      selectDisabled={chromeTabHeld(tab)}
+                      closeDisabled={chromeDrawing}
+                    />
+                  );
+                })}
+                {sideChats.tabs.map((childId) => {
+                  const active = sideChatSelected && sideChats.selected === childId;
+                  return (
+                    <OpenTab
+                      key={sideChats.tabKey(childId)}
+                      label={chatTabLabels[childId] ?? childId}
+                      icon={
+                        subagentSessionIdFromTab(childId) === null ? MessagesSquareIcon : BotIcon
+                      }
+                      active={active}
+                      tabRef={active ? activeSideChatRef : undefined}
+                      labelClassName="max-w-[16ch]"
+                      onSelect={() => {
+                        sideChats.select(childId);
+                        onRightRailTabChange("sidechat");
+                      }}
+                      onClose={() => void closeSideChat(childId)}
+                      onRename={renameSideChatFor(childId)}
+                      onRenamingChange={(renaming) => sideChats.setRenaming(childId, renaming)}
+                      closeActions={closeActionsFor(`sidechat:${childId}`)}
+                    />
+                  );
+                })}
+                <SpaceRailTabStrip state={spaceStripState} active={spaceSelected} />
+              </WorkspaceTabsScroller>
+            </>
+          )}
+          {/* With no open tabs, "+" sits right after the nav tabs. */}
+          {!pending && !spaceFullScreen && !showOpenTabs && newTabMenu("start")}
+          {/* A full screen space fills the bar with its own controls. */}
+          {spaceFullScreen && (
+            <SpaceFullScreenSlot
+              onToolbar={setSpaceToolbar}
+              sidebarOpen={sidebarOpen}
+              onOpenSidebar={onOpenSidebar}
+            />
+          )}
+          {/* The picker and fullscreen toggle form the trailing control group,
+            pinned right outside the scrolling viewport; "+" joins it once tabs exist. */}
+          <div className="ml-auto flex shrink-0 items-center gap-1 pl-1">
+            {!spaceFullScreen && showOpenTabs && newTabMenu("end")}
+            {!spaceFullScreen && panelOptions.length > 0 && (
+              <DropdownMenu
+                onOpenChange={(isOpen) => {
+                  if (isOpen) markPickerKeyboard();
+                }}
+              >
+                <WorkspaceTabTooltip label="Select panel">
+                  <DropdownMenuTrigger asChild>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon-xs"
+                      className="size-6 shrink-0"
+                      aria-label="Select panel"
+                      disabled={pending}
+                    >
+                      <ChevronDownIcon className="size-4" />
+                    </Button>
+                  </DropdownMenuTrigger>
+                </WorkspaceTabTooltip>
+                <DropdownMenuContent
+                  align="end"
+                  className="max-w-[min(32rem,calc(100vw-2rem))]"
+                  onPointerDown={markPickerPointer}
+                  // A press that began on the trigger selects on release, with no
+                  // pointerdown inside the menu.
+                  onPointerUp={markPickerPointer}
+                  onPointerDownOutside={markPickerPointer}
+                  onKeyDown={markPickerKeyboard}
+                  // Restoring focus after a mouse pick reopens the trigger's tooltip and
+                  // leaves it hanging; keyboard picks keep Radix's focus restore.
+                  onCloseAutoFocus={(event) => {
+                    if (pickerInputRef.current === "pointer") event.preventDefault();
+                  }}
+                >
+                  <SuppressBrowserView />
+                  <DropdownMenuLabel>Panels</DropdownMenuLabel>
+                  {panelOptions.map((option) => (
+                    <DropdownMenuItem
+                      key={option.key}
+                      onSelect={option.select}
+                      disabled={option.disabled}
+                      title={option.label}
+                      aria-current={option.active ? "true" : undefined}
+                    >
+                      <span className="min-w-0 flex-1 truncate">{option.label}</span>
+                      {option.active && <CheckIcon className="size-4" aria-hidden />}
+                    </DropdownMenuItem>
+                  ))}
+                  {bulkClosableTabs.length > 0 && (
+                    <>
+                      <DropdownMenuSeparator />
+                      {/* With nothing shown there's no tab to keep, so "other" would mean all. */}
+                      <DropdownMenuItem
+                        disabled={
+                          activeTabKey === null ||
+                          !bulkClosableTabs.some((tab) => tab.key !== activeTabKey)
+                        }
+                        onSelect={() => {
+                          if (activeTabKey !== null) closeTabsExcept(activeTabKey);
+                        }}
+                      >
+                        Close other tabs
+                      </DropdownMenuItem>
+                      <DropdownMenuItem onSelect={() => closeTabsExcept(null)}>
+                        Close all tabs
+                      </DropdownMenuItem>
+                    </>
+                  )}
+                </DropdownMenuContent>
+              </DropdownMenu>
+            )}
+            {spaceFullScreen ? (
+              // Leaving a full screen space shows its session, so the button shows the session's
+              // harness, with its composer controls in a popover.
+              <SpaceOpenSessionButton
+                sessionId={conversationId}
+                onOpenSession={onToggleMaximized}
+                className="text-muted-foreground hover:text-foreground"
+              />
+            ) : (
+              <WorkspaceTabTooltip
+                label={fullScreenLabel}
+                // Escape exits full screen only from a file; other tabs keep Escape for themselves.
+                shortcut={fileViewerInFront && maximized && !isMobile ? [ESC_KEY] : undefined}
+              >
+                <Button
+                  type="button"
+                  variant="ghost"
+                  aria-label={fullScreenLabel}
+                  aria-pressed={maximized}
+                  onClick={
+                    spaceSelected && !maximized && onMaximizeKeepingSidebar
+                      ? onMaximizeKeepingSidebar
+                      : onToggleMaximized
+                  }
+                  disabled={pending}
+                  size="icon-xs"
+                  className="flex size-6 text-muted-foreground hover:text-foreground"
+                >
+                  {maximized ? (
+                    <MinimizeIcon className="size-4" />
+                  ) : (
+                    <MaximizeIcon className="size-4" />
+                  )}
+                </Button>
+              </WorkspaceTabTooltip>
+            )}
+            {onHide && !spaceFullScreen && <WorkspacePanelCloseButton onClose={onHide} />}
+          </div>
+        </div>
+        {/* Single content slot: an open shell or file tab, else the selected tab's view. */}
+        <div
+          ref={railContentRef}
+          data-workspace-panel-content
+          // A click on any part of a tab focuses the rail, so Close (⌘W) closes that tab.
+          tabIndex={-1}
+          className="relative flex min-h-0 flex-1 flex-col overflow-hidden focus:outline-none"
+        >
+          <RenderErrorBoundary
+            name="this workspace pane"
+            resetKey={JSON.stringify([
+              conversationId,
+              rightRailTab,
+              frontFilePath,
+              frontTerminalKey,
+              sideChats.selected,
+              browsers.viewId,
+              spaceRail.selected,
+            ])}
+          >
+            {/* Phones use AppShell's drawer instead; one mounted panel keeps the input state single-owner. */}
+            {showContentSearch && showFilesPanel && !pending && !isMobile && (
+              <div
+                className={cn(
+                  "min-h-0 flex-1 flex-col",
+                  rightRailTab === "content-search" && selectedFilePath === null && !terminalShown
+                    ? "flex"
+                    : "hidden",
+                )}
+              >
+                <RenderErrorBoundary
+                  name="this workspace pane"
+                  resetKey={JSON.stringify([conversationId, rightRailTab === "content-search"])}
+                >
+                  <ContentSearchPanel
+                    inputRef={contentSearchInputRef}
+                    key={conversationId}
+                    conversationId={conversationId}
+                    onFileSelect={openFileViewer}
+                  />
+                </RenderErrorBoundary>
+              </div>
+            )}
+            {filesPanelMounted && (
+              <div
+                className={cn(
+                  "flex min-h-0 flex-1 flex-col",
+                  // Not display:none: hidden rows would measure 0px and collapse
+                  // the virtualized tree's height, losing its scroll position.
+                  !filesPanelActive && "invisible absolute inset-0",
+                )}
+              >
+                <RenderErrorBoundary
+                  name="this workspace pane"
+                  resetKey={JSON.stringify([conversationId, activeView.flat])}
+                >
+                  <FilesPanel
+                    conversationId={contained ? conversationId : undefined}
+                    frameless
+                    onFileSelect={openFileViewer}
+                    flatView={activeView.flat}
+                    showHidden={filesPanelShowHidden}
+                    onShowHiddenChange={onShowHiddenChange}
+                    sort={filesPanelSort}
+                    onSortChange={onSortChange}
+                  />
+                </RenderErrorBoundary>
+              </div>
+            )}
+            {pending ? (
+              <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 text-muted-foreground">
+                <Spinner />
+                <span className="text-ui">Starting workspace…</span>
+              </div>
+            ) : frontTerminalKey !== null ? (
+              // Show the selected shell's xterm only while its terminal is actually
+              // present. The selection is sticky (AppShell never prunes it off the
+              // list), so during a transient terminals-list churn this falls back to
+              // the default view and the xterm reappears when the terminal returns.
+              <RailTerminalView
+                conversationId={conversationId}
+                terminalKey={frontTerminalKey}
+                readOnly={!isOwnerLevel(permissionLevel)}
+                autoFocus={autoFocusSelectedTerminal}
+              />
+            ) : frontFilePath !== null ? (
+              <ResponsiveViewerSlot mobile={isMobile} mobileTarget={mobileFileTarget}>
+                <FileViewer
+                  syncUrl={!contained}
+                  agentId={agentId}
+                  mobileOverlay={isMobile}
+                  frameless
+                  open
+                  mediaActive={isMobile ? mobileFileTarget != null : open}
+                  conversationId={conversationId}
+                  path={frontFilePath}
+                  position={filePosition}
+                  onClose={isMobile && onMobileFileClose ? onMobileFileClose : onShowScopeView}
+                  onCloseTab={isMobile && onMobileFileClose ? onMobileFileClose : handleCloseTab}
+                  onExitFullScreen={maximized && !isMobile ? onToggleMaximized : undefined}
+                  onNavigateTo={openFileViewer}
+                  permissionLevel={permissionLevel}
+                  onCommentsOpenChange={onCommentsOpenChange}
+                  onShare={onShareFile}
+                  shareDisabledReason={shareDisabledReason}
+                  sort={filesPanelSort}
+                />
+              </ResponsiveViewerSlot>
+            ) : scopeView === "space" && spaceRail.selected !== null ? (
+              // Phones show the space in its drawer; the hidden rail keeps only the
+              // selection for a return to desktop, so the space never runs twice.
+              isMobile ? null : (
+                spaceRail.render(spaceRail.selected, {
+                  shown: open && !inert,
+                  fullScreen: spaceFullScreen,
+                  toolbar: spaceFullScreen ? spaceToolbar : null,
+                })
+              )
+            ) : scopeView === "sidechat" ? (
+              // A side chat: a forked child conversation streamed here in its own
+              // scoped surface, beside the still-active main chat. Phones show it
+              // in the side-chats drawer instead, so it never mounts twice.
+              selectedSideChatPane
+            ) : scopeView === "browser" ? (
+              // Browser soft tab — BrowserPane self-gates and measures this rail
+              // slot to position the native view over it.
+              <BrowserPane
+                key={browsers.viewId}
+                conversationId={browsers.viewId!}
+                agentBrowser={browsers.agentBrowser}
+                active={open && browserActive}
+                focus={browserFocus?.viewId === browsers.viewId ? browserFocus.target : null}
+                onFocused={clearBrowserFocus}
+                className="min-h-0 flex-1"
+              />
+            ) : scopeView === "chrome-browser" ? (
+              <RenderErrorBoundary name="Chrome browser" resetKey={conversationId}>
+                <ChromeBrowserPane
+                  key={conversationId}
+                  conversationId={conversationId}
+                  readOnly={!isOwnerLevel(permissionLevel)}
+                  active={open && !inert}
+                  className="min-h-0 flex-1"
+                  pickedTabId={chromeBrowser.pickedTabId}
+                  onTabsChange={chromeBrowser.applyReport}
+                  onNewTabsDropped={chromeBrowser.dropOpening}
+                  onNewTabSent={chromeBrowser.markNewTabSent}
+                  focusAddress={chromeAddressFocus === conversationId}
+                  onFocused={clearChromeAddressFocus}
+                />
+              </RenderErrorBoundary>
+            ) : scopeView === "github" ? (
+              <RenderErrorBoundary name="pull requests" resetKey={conversationId}>
+                <PullRequestPanel conversationId={conversationId} active={open && !inert} />
+              </RenderErrorBoundary>
+            ) : scopeView === "tasks" && conversationId ? (
+              <RenderErrorBoundary name="tasks" resetKey={conversationId}>
+                <TasksPanel
+                  conversationId={conversationId}
+                  active={open && !inert}
+                  renderWorkflowRuns={(workflowId) => (
+                    <SessionDescendantRuns sessionId={conversationId} workflowId={workflowId} />
+                  )}
+                />
+              </RenderErrorBoundary>
+            ) : scopeView === "subagents" && rootSessionId ? (
+              <SubagentPanelOpenerContext.Provider value={subagentPanelOpener ?? null}>
+                <SubagentsPanel conversationId={conversationId} rootSessionId={rootSessionId} />
+              </SubagentPanelOpenerContext.Provider>
+            ) : scopeView === "empty" ? (
+              <div className="flex flex-1 flex-col items-center justify-center gap-2 px-6 text-center text-muted-foreground">
+                <PlusIcon className="size-6" />
+                <p className="text-sm">Open a Workspace tab from the + menu.</p>
+              </div>
+            ) : null}
+          </RenderErrorBoundary>
+        </div>
+      </div>
+      {masked && <WorkspaceMaskPlaceholder ref={maskPlaceholderRef} />}
+    </aside>
+  );
   return (
     <>
-      {/* The resize target is a real flex gutter. Its bounded slivers stay
-          outside both scroll containers. Beside floating panes the band after
-          the rail carries the pointer instead, so the panes keep their gap. */}
-      {!maximized && !gutterHandle && handleProps.hidden !== true && (
+      {!maximized && handleProps.hidden !== true && (
         <div
-          {...effectiveHandleProps}
+          {...workspaceRailHandleProps(handleProps, pending)}
           data-workspace-panel-resize-gutter
           className={cn(
             "relative z-50 hidden w-1 shrink-0 cursor-col-resize transition-colors hover:bg-primary/30 active:bg-primary/50 data-dragging:bg-primary/50 md:block",
@@ -2473,532 +3199,8 @@ function WorkspacePanelImpl({
           )}
         />
       )}
-      <aside
-        aria-label="Workspace"
-        ref={railInertRef}
-        aria-hidden={!open}
-        tabIndex={-1}
-        // The resize hook can starve the rail to width 0 while it stays mounted;
-        // marking it collapsed keeps index.css's safe-area padding off it so a
-        // zero-width rail can't paint a ghost bg-card strip on native shells.
-        data-collapsed={width === 0 || undefined}
-        // Full-height desktop surface flush to the window edge, separated from
-        // the main content by a left divider — no outer margin, rounding, or
-        // shadow (mirrors the left sidebar). AppShell reserves the panel width
-        // from ChatHeader, so the pane extends to the top without sitting under
-        // the existing session action cluster.
-        // ``@container/rail`` makes the rail a named container-query context so
-        // the tab strip can switch scroll behavior on the rail's own width
-        // (see the strip below) without a JS width listener.
-        //
-        // Maximized: break out of the flex row and stretch across the content
-        // region (absolute inset-0) so the rail owns the full width, keeping the
-        // same flush/bordered styling — only the width changes. The resize
-        // handle is suppressed in that state — there's no neighbor to resize
-        // against.
-        data-maximized={maximized || undefined}
-        data-state={open ? "open" : "closed"}
-        data-animate-visibility={animateVisibility || undefined}
-        data-resizing={resizing || undefined}
-        className={cn(
-          "workspace-panel-motion @container/rail relative z-40 hidden md:flex md:min-h-0 md:flex-col md:overflow-hidden md:border-l md:border-border md:bg-card",
-          maximized ? "md:absolute md:inset-0" : "md:shrink-0",
-          // A full screen space meets the window's edge with the sidebar closed.
-          spaceFullScreen && !sidebarOpen && "md:border-l-0",
-          contained &&
-            "flex min-h-0 flex-col overflow-hidden border-l border-border bg-card shrink-0",
-          contained && maximized && "absolute inset-0",
-        )}
-        // Width is fixed by the resize handle normally; maximized ignores it and
-        // stretches to the absolute inset instead. The width doubles as the
-        // reservation index.css caps the rail's lateral safe-area insets to.
-        style={
-          maximized
-            ? undefined
-            : ({
-                width: open ? width : 0,
-                "--omnigent-reserved-width": `${width}px`,
-              } as CSSProperties)
-        }
-      >
-        <div
-          data-workspace-panel-inner
-          className={cn(
-            "relative flex h-full min-h-0 shrink-0 flex-col",
-            // Skips rendering the subtree without discarding it, so a warm switch
-            // never shows the outgoing session's contents but pays no full recalc.
-            masked && "[content-visibility:hidden]",
-          )}
-          style={{ width: maximized ? "100%" : width }}
-        >
-          {/* Beside floating panes the rail keeps a bare separator on its left
-              border for the keyboard and assistive tech; the gutter band drags. */}
-          {gutterHandle && (
-            <WorkspaceRailEdgeHandle
-              handleProps={{ ...handleProps, style: undefined }}
-              pending={pending}
-              bare
-            />
-          )}
-          {/* The default nav tab comes first; the remaining tabs keep their relative order. */}
-          {/* Narrow rails use the picker for fixed panels, leaving room for open tabs. */}
-          <div
-            ref={tabListRef}
-            role="toolbar"
-            aria-label="Workspace tabs"
-            tabIndex={-1}
-            className="workspace-tab-strip shrink-0 flex items-center overflow-x-hidden border-b border-border px-2 py-3"
-          >
-            {!spaceFullScreen && visiblePermanentTabs.length > 0 && (
-              <Tabs
-                className={cn("shrink-0", showOpenTabs && "@max-[400px]/rail:hidden")}
-                // Soft tabs own their highlight. A vanished shell falls back to a
-                // fixed page, so only live shell selections suppress its highlight.
-                value={
-                  pending
-                    ? "__pending__"
-                    : selectedFilePath !== null ||
-                        browserSelected ||
-                        sideChatSelected ||
-                        spaceSelected ||
-                        terminalShown
-                      ? "__tab__"
-                      : (rightRailTab ?? "__empty__")
-                }
-                onValueChange={(value) => selectPermanentTab(value as RightRailTab)}
-                componentId="chat.right_rail.tabs"
-              >
-                <TabsList variant="pill" className="gap-1">
-                  {visiblePermanentTabs.map(renderTabTrigger)}
-                </TabsList>
-              </Tabs>
-            )}
-            {/* The divider follows the fixed panel icons' visibility. */}
-            {!spaceFullScreen && visiblePermanentTabs.length > 0 && (
-              <div
-                aria-hidden
-                className={cn(
-                  "mx-2 h-[14px] w-px shrink-0 self-center bg-border-strong",
-                  showOpenTabs && "@max-[400px]/rail:hidden",
-                )}
-              />
-            )}
-            {!spaceFullScreen && showOpenTabs && (
-              <>
-                {/* Open tabs fill the space before the pinned trailing controls. */}
-                <WorkspaceTabsScroller tabCount={openTabCount}>
-                  {visibleOpenPanels.map((tab) => {
-                    const { label, icon } = WORKSPACE_PANEL_TABS[tab];
-                    const active =
-                      rightRailTab === tab &&
-                      selectedFilePath === null &&
-                      selectedTerminalKey === null;
-                    return (
-                      <OpenTab
-                        key={tab}
-                        label={label}
-                        icon={icon}
-                        active={active}
-                        tabRef={active ? activePanelRef : undefined}
-                        onSelect={() => selectPermanentTab(tab)}
-                        onClose={() => closePanel(tab)}
-                        closeActions={closeActionsFor(tab)}
-                      />
-                    );
-                  })}
-                  <FileTabsStrip
-                    openFiles={openFiles}
-                    activeFilePath={selectedFilePath}
-                    onFileSelect={openFileViewer}
-                    onCloseFile={closeFile}
-                    closeActionsFor={closeActionsFor}
-                  />
-                  <TerminalTabsStrip
-                    openTerminals={openTerminals}
-                    activeTerminalKey={selectedTerminalKey}
-                    closingKeys={closingTerminalKeys}
-                    canClose={isEditorLevel(permissionLevel)}
-                    labelFor={terminalLabelFor}
-                    onSelect={openTerminalTab}
-                    onClose={closeTerminal}
-                    closeActionsFor={closeActionsFor}
-                  />
-                  {showBrowserTab &&
-                    browsers.tabs.map((tabId, index) => {
-                      const active = browserSelected && browsers.selected === tabId;
-                      return (
-                        <OpenTab
-                          key={tabId}
-                          label={browsers.labelFor(tabId, index)}
-                          icon={GlobeIcon}
-                          active={active}
-                          tabRef={active ? activeBrowserRef : undefined}
-                          labelClassName="max-w-44"
-                          onSelect={() => {
-                            browsers.select(tabId);
-                            onRightRailTabChange("browser");
-                          }}
-                          onClose={() => void closeBrowserTab(tabId)}
-                          closeActions={closeActionsFor(`browser:${tabId}`)}
-                        />
-                      );
-                    })}
-                  {chromeRailTabs.map((tab) => {
-                    const active = chromeRailTabActive(tab);
-                    return (
-                      <OpenTab
-                        key={tab.key}
-                        label={tab.label}
-                        icon={MonitorPlayIcon}
-                        active={active}
-                        tabRef={active ? activeBrowserRef : undefined}
-                        labelClassName="max-w-44"
-                        onSelect={() => showChromeTab(tab)}
-                        onClose={() => closeChromeRailTab(tab)}
-                        closeActions={closeActionsFor(tab.key)}
-                        selectDisabled={chromeTabHeld(tab)}
-                        closeDisabled={chromeDrawing}
-                      />
-                    );
-                  })}
-                  {sideChats.tabs.map((childId) => {
-                    const active = sideChatSelected && sideChats.selected === childId;
-                    return (
-                      <OpenTab
-                        key={childId}
-                        label={chatTabLabels[childId] ?? childId}
-                        icon={
-                          subagentSessionIdFromTab(childId) === null ? MessagesSquareIcon : BotIcon
-                        }
-                        active={active}
-                        tabRef={active ? activeSideChatRef : undefined}
-                        labelClassName="max-w-[16ch]"
-                        onSelect={() => {
-                          sideChats.select(childId);
-                          onRightRailTabChange("sidechat");
-                        }}
-                        onClose={() => void closeSideChat(childId)}
-                        closeActions={closeActionsFor(`sidechat:${childId}`)}
-                      />
-                    );
-                  })}
-                  <SpaceRailTabStrip state={spaceStripState} active={spaceSelected} />
-                </WorkspaceTabsScroller>
-              </>
-            )}
-            {/* With no open tabs, "+" sits right after the nav tabs. */}
-            {!pending && !spaceFullScreen && !showOpenTabs && newTabMenu("start")}
-            {/* A full screen space fills the bar with its own controls. */}
-            {spaceFullScreen && (
-              <SpaceFullScreenSlot
-                onToolbar={setSpaceToolbar}
-                sidebarOpen={sidebarOpen}
-                onOpenSidebar={onOpenSidebar}
-              />
-            )}
-            {/* The picker and fullscreen toggle form the trailing control group,
-            pinned right outside the scrolling viewport; "+" joins it once tabs exist. */}
-            <div className="ml-auto flex shrink-0 items-center gap-1 pl-1">
-              {!spaceFullScreen && showOpenTabs && newTabMenu("end")}
-              {!spaceFullScreen && panelOptions.length > 0 && (
-                <DropdownMenu
-                  onOpenChange={(isOpen) => {
-                    if (isOpen) markPickerKeyboard();
-                  }}
-                >
-                  <WorkspaceTabTooltip label="Select panel">
-                    <DropdownMenuTrigger asChild>
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="icon-xs"
-                        className="size-6 shrink-0"
-                        aria-label="Select panel"
-                        disabled={pending}
-                      >
-                        <ChevronDownIcon className="size-4" />
-                      </Button>
-                    </DropdownMenuTrigger>
-                  </WorkspaceTabTooltip>
-                  <DropdownMenuContent
-                    align="end"
-                    className="max-w-[min(32rem,calc(100vw-2rem))]"
-                    onPointerDown={markPickerPointer}
-                    // A press that began on the trigger selects on release, with no
-                    // pointerdown inside the menu.
-                    onPointerUp={markPickerPointer}
-                    onPointerDownOutside={markPickerPointer}
-                    onKeyDown={markPickerKeyboard}
-                    // Restoring focus after a mouse pick reopens the trigger's tooltip and
-                    // leaves it hanging; keyboard picks keep Radix's focus restore.
-                    onCloseAutoFocus={(event) => {
-                      if (pickerInputRef.current === "pointer") event.preventDefault();
-                    }}
-                  >
-                    <SuppressBrowserView />
-                    <DropdownMenuLabel>Panels</DropdownMenuLabel>
-                    {panelOptions.map((option) => (
-                      <DropdownMenuItem
-                        key={option.key}
-                        onSelect={option.select}
-                        disabled={option.disabled}
-                        title={option.label}
-                        aria-current={option.active ? "true" : undefined}
-                      >
-                        <span className="min-w-0 flex-1 truncate">{option.label}</span>
-                        {option.active && <CheckIcon className="size-4" aria-hidden />}
-                      </DropdownMenuItem>
-                    ))}
-                    {bulkClosableTabs.length > 0 && (
-                      <>
-                        <DropdownMenuSeparator />
-                        {/* With nothing shown there's no tab to keep, so "other" would mean all. */}
-                        <DropdownMenuItem
-                          disabled={
-                            activeTabKey === null ||
-                            !bulkClosableTabs.some((tab) => tab.key !== activeTabKey)
-                          }
-                          onSelect={() => {
-                            if (activeTabKey !== null) closeTabsExcept(activeTabKey);
-                          }}
-                        >
-                          Close other tabs
-                        </DropdownMenuItem>
-                        <DropdownMenuItem onSelect={() => closeTabsExcept(null)}>
-                          Close all tabs
-                        </DropdownMenuItem>
-                      </>
-                    )}
-                  </DropdownMenuContent>
-                </DropdownMenu>
-              )}
-              {spaceFullScreen ? (
-                // Leaving a full screen space shows its session, so the button shows the session's
-                // harness, with its composer controls in a popover.
-                <SpaceOpenSessionButton
-                  sessionId={conversationId}
-                  onOpenSession={onToggleMaximized}
-                  className="text-muted-foreground hover:text-foreground"
-                />
-              ) : (
-                <WorkspaceTabTooltip
-                  label={fullScreenLabel}
-                  // Escape exits full screen only from a file; other tabs keep Escape for themselves.
-                  shortcut={fileViewerInFront && maximized && !isMobile ? [ESC_KEY] : undefined}
-                >
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    aria-label={fullScreenLabel}
-                    aria-pressed={maximized}
-                    onClick={
-                      spaceSelected && !maximized && onMaximizeKeepingSidebar
-                        ? onMaximizeKeepingSidebar
-                        : onToggleMaximized
-                    }
-                    disabled={pending}
-                    size="icon-xs"
-                    className="flex size-6 text-muted-foreground hover:text-foreground"
-                  >
-                    {maximized ? (
-                      <MinimizeIcon className="size-4" />
-                    ) : (
-                      <MaximizeIcon className="size-4" />
-                    )}
-                  </Button>
-                </WorkspaceTabTooltip>
-              )}
-            </div>
-          </div>
-          {/* Single content slot: an open shell or file tab, else the selected tab's view. */}
-          <div
-            ref={railContentRef}
-            data-workspace-panel-content
-            // A click on any part of a tab focuses the rail, so Close (⌘W) closes that tab.
-            tabIndex={-1}
-            className="relative flex min-h-0 flex-1 flex-col overflow-hidden focus:outline-none"
-          >
-            <RenderErrorBoundary
-              name="this workspace pane"
-              resetKey={JSON.stringify([
-                conversationId,
-                rightRailTab,
-                frontFilePath,
-                frontTerminalKey,
-                sideChats.selected,
-                browsers.viewId,
-                spaceRail.selected,
-              ])}
-            >
-              {/* Phones use AppShell's drawer instead; one mounted panel keeps the input state single-owner. */}
-              {showContentSearch && showFilesPanel && !pending && !isMobile && (
-                <div
-                  className={cn(
-                    "min-h-0 flex-1 flex-col",
-                    rightRailTab === "content-search" && selectedFilePath === null && !terminalShown
-                      ? "flex"
-                      : "hidden",
-                  )}
-                >
-                  <RenderErrorBoundary
-                    name="this workspace pane"
-                    resetKey={JSON.stringify([conversationId, rightRailTab === "content-search"])}
-                  >
-                    <ContentSearchPanel
-                      inputRef={contentSearchInputRef}
-                      key={conversationId}
-                      conversationId={conversationId}
-                      onFileSelect={openFileViewer}
-                    />
-                  </RenderErrorBoundary>
-                </div>
-              )}
-              {filesPanelMounted && (
-                <div
-                  className={cn(
-                    "flex min-h-0 flex-1 flex-col",
-                    // Not display:none: hidden rows would measure 0px and collapse
-                    // the virtualized tree's height, losing its scroll position.
-                    !filesPanelActive && "invisible absolute inset-0",
-                  )}
-                >
-                  <RenderErrorBoundary
-                    name="this workspace pane"
-                    resetKey={JSON.stringify([conversationId, activeView.flat])}
-                  >
-                    <FilesPanel
-                      conversationId={contained ? conversationId : undefined}
-                      frameless
-                      onFileSelect={openFileViewer}
-                      flatView={activeView.flat}
-                      showHidden={filesPanelShowHidden}
-                      onShowHiddenChange={onShowHiddenChange}
-                      sort={filesPanelSort}
-                      onSortChange={onSortChange}
-                    />
-                  </RenderErrorBoundary>
-                </div>
-              )}
-              {pending ? (
-                <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 text-muted-foreground">
-                  <Spinner />
-                  <span className="text-ui">Starting workspace…</span>
-                </div>
-              ) : frontTerminalKey !== null ? (
-                // Show the selected shell's xterm only while its terminal is actually
-                // present. The selection is sticky (AppShell never prunes it off the
-                // list), so during a transient terminals-list churn this falls back to
-                // the default view and the xterm reappears when the terminal returns.
-                <RailTerminalView
-                  conversationId={conversationId}
-                  terminalKey={frontTerminalKey}
-                  readOnly={!isOwnerLevel(permissionLevel)}
-                  autoFocus={autoFocusSelectedTerminal}
-                />
-              ) : frontFilePath !== null ? (
-                <ResponsiveViewerSlot mobile={isMobile} mobileTarget={mobileFileTarget}>
-                  <FileViewer
-                    syncUrl={!contained}
-                    agentId={agentId}
-                    mobileOverlay={isMobile}
-                    frameless
-                    open
-                    mediaActive={isMobile ? mobileFileTarget != null : open}
-                    conversationId={conversationId}
-                    path={frontFilePath}
-                    position={filePosition}
-                    onClose={isMobile && onMobileFileClose ? onMobileFileClose : onShowScopeView}
-                    onCloseTab={isMobile && onMobileFileClose ? onMobileFileClose : handleCloseTab}
-                    onExitFullScreen={maximized && !isMobile ? onToggleMaximized : undefined}
-                    onNavigateTo={openFileViewer}
-                    permissionLevel={permissionLevel}
-                    onCommentsOpenChange={onCommentsOpenChange}
-                    onShare={onShareFile}
-                    shareDisabledReason={shareDisabledReason}
-                    sort={filesPanelSort}
-                  />
-                </ResponsiveViewerSlot>
-              ) : scopeView === "space" && spaceRail.selected !== null ? (
-                // Phones show the space in its drawer; the hidden rail keeps only the
-                // selection for a return to desktop, so the space never runs twice.
-                isMobile ? null : (
-                  spaceRail.render(spaceRail.selected, {
-                    shown: open && !inert,
-                    fullScreen: spaceFullScreen,
-                    toolbar: spaceFullScreen ? spaceToolbar : null,
-                  })
-                )
-              ) : scopeView === "sidechat" ? (
-                // A side chat: a forked child conversation streamed here in its own
-                // scoped surface, beside the still-active main chat. Phones show it
-                // in the side-chats drawer instead, so it never mounts twice.
-                selectedSideChatPane
-              ) : scopeView === "browser" ? (
-                // Browser soft tab — BrowserPane self-gates and measures this rail
-                // slot to position the native view over it.
-                <BrowserPane
-                  key={browsers.viewId}
-                  conversationId={browsers.viewId!}
-                  agentBrowser={browsers.agentBrowser}
-                  active={open && browserActive}
-                  focus={browserFocus?.viewId === browsers.viewId ? browserFocus.target : null}
-                  onFocused={clearBrowserFocus}
-                  className="min-h-0 flex-1"
-                />
-              ) : scopeView === "chrome-browser" ? (
-                <RenderErrorBoundary name="Chrome browser" resetKey={conversationId}>
-                  <ChromeBrowserPane
-                    key={conversationId}
-                    conversationId={conversationId}
-                    readOnly={!isOwnerLevel(permissionLevel)}
-                    active={open && !inert}
-                    className="min-h-0 flex-1"
-                    pickedTabId={chromeBrowser.pickedTabId}
-                    onTabsChange={chromeBrowser.applyReport}
-                    onNewTabsDropped={chromeBrowser.dropOpening}
-                    onNewTabSent={chromeBrowser.markNewTabSent}
-                    focusAddress={chromeAddressFocus === conversationId}
-                    onFocused={clearChromeAddressFocus}
-                  />
-                </RenderErrorBoundary>
-              ) : scopeView === "github" ? (
-                <RenderErrorBoundary name="pull requests" resetKey={conversationId}>
-                  <PullRequestPanel conversationId={conversationId} active={open && !inert} />
-                </RenderErrorBoundary>
-              ) : scopeView === "tasks" && conversationId ? (
-                <RenderErrorBoundary name="tasks" resetKey={conversationId}>
-                  <TasksPanel
-                    conversationId={conversationId}
-                    active={open && !inert}
-                    renderWorkflowRuns={(workflowId) => (
-                      <SessionDescendantRuns sessionId={conversationId} workflowId={workflowId} />
-                    )}
-                  />
-                </RenderErrorBoundary>
-              ) : scopeView === "subagents" && rootSessionId ? (
-                <SubagentPanelOpenerContext.Provider value={subagentPanelOpener ?? null}>
-                  <SubagentsPanel conversationId={conversationId} rootSessionId={rootSessionId} />
-                </SubagentPanelOpenerContext.Provider>
-              ) : scopeView === "empty" ? (
-                <div className="flex flex-1 flex-col items-center justify-center gap-2 px-6 text-center text-muted-foreground">
-                  <PlusIcon className="size-6" />
-                  <p className="text-sm">Open a Workspace tab from the + menu.</p>
-                </div>
-              ) : null}
-            </RenderErrorBoundary>
-          </div>
-        </div>
-        {masked && <WorkspaceMaskPlaceholder ref={maskPlaceholderRef} />}
-      </aside>
+      {rail}
       {isMobile && <SpaceMobileDrawer state={spaceRail} />}
-      {gutterHandle && (
-        <WorkspaceRailGutterHandle
-          handleProps={handleProps}
-          pending={pending}
-          railWidth={width}
-          shown={open}
-        />
-      )}
       {/* The rail is `hidden` on phones, so the drawer renders beside it. A
         portal to the body would escape the embed's scoped styles. */}
       {isMobile && (
@@ -3015,40 +3217,18 @@ function WorkspacePanelImpl({
             aria-label="Side chats"
             className="flex shrink-0 items-center gap-1 overflow-x-auto border-border border-b px-2 py-1.5"
           >
-            {sideChats.tabs.map((childId) => {
-              const active = sideChats.selected === childId;
-              const label = chatTabLabels[childId] ?? childId;
-              return (
-                <div
-                  key={childId}
-                  className={cn(
-                    "flex h-8 shrink-0 items-center gap-1.5 rounded-md px-2 text-ui font-medium",
-                    active ? "bg-muted text-foreground" : "text-muted-foreground",
-                  )}
-                >
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={active}
-                    className="flex items-center gap-1"
-                    onClick={() => sideChats.select(childId)}
-                  >
-                    {subagentSessionIdFromTab(childId) !== null && (
-                      <BotIcon className="size-4 shrink-0" />
-                    )}
-                    <span className="max-w-[16ch] truncate">{label}</span>
-                  </button>
-                  <button
-                    type="button"
-                    aria-label={`Close ${label}`}
-                    className="flex size-6 items-center justify-center rounded"
-                    onClick={() => closeSideChat(childId)}
-                  >
-                    <XIcon className="size-3.5" />
-                  </button>
-                </div>
-              );
-            })}
+            {sideChats.tabs.map((childId) => (
+              <SideChatDrawerTab
+                key={sideChats.tabKey(childId)}
+                label={chatTabLabels[childId] ?? childId}
+                active={sideChats.selected === childId}
+                subagent={subagentSessionIdFromTab(childId) !== null}
+                onSelect={() => sideChats.select(childId)}
+                onClose={() => void closeSideChat(childId)}
+                onRename={renameSideChatFor(childId)}
+                onRenamingChange={(renaming) => sideChats.setRenaming(childId, renaming)}
+              />
+            ))}
             {onNewSideChat && (
               <Button
                 type="button"

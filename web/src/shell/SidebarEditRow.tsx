@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { CheckIcon, XIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { cn } from "@/lib/utils";
 import { isImeCompositionKeyEvent } from "@/lib/ime";
 import { INLINE_RENAME_FIELD_PROPS } from "@/lib/inlineRename";
 
@@ -12,6 +13,8 @@ interface SidebarEditRowProps {
   /** Omit to leave length validation to the server. */
   maxLength?: number;
   inputTestId?: string;
+  /** Overrides the left padding so the input lines up with an indented row title. */
+  className?: string;
 }
 
 /** Shared inline rename: Enter or blur saves once; Escape cancels. */
@@ -22,6 +25,7 @@ export function SidebarEditRow({
   label = "Rename session",
   maxLength,
   inputTestId = "rename-conversation-input",
+  className,
 }: SidebarEditRowProps) {
   const [value, setValue] = useState(initialTitle);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -63,7 +67,12 @@ export function SidebarEditRow({
   return (
     // Match the interactive row's responsive box metrics so entering edit mode
     // doesn't shift the list. pl-1 + the input's px-1 align with row titles.
-    <div className="sidebar-compact-text flex h-8 items-center gap-1 rounded-[var(--radius-otto-sm)] bg-muted pr-1 pl-1 md:h-7">
+    <div
+      className={cn(
+        "sidebar-compact-text flex h-8 items-center gap-1 rounded-[var(--radius-otto-sm)] bg-muted pr-1 pl-1 md:h-7",
+        className,
+      )}
+    >
       <input
         ref={inputRef}
         {...INLINE_RENAME_FIELD_PROPS}

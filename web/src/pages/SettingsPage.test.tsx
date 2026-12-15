@@ -18,8 +18,7 @@ import {
 import userEvent from "@testing-library/user-event";
 import { Link, MemoryRouter, useLocation } from "react-router-dom";
 import type * as IdentityApi from "@/lib/identity";
-import { PANE_CORNERS_STORAGE_KEY, paneCornersPreference } from "@/lib/paneCornersPreference";
-import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { toast } from "sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -27,7 +26,10 @@ import type { Conversation } from "@/hooks/useConversations";
 import { BACKGROUND_SESSION_TITLES_STORAGE_KEY } from "@/lib/backgroundSessionTitlesPreferences";
 import { OPEN_SUBAGENTS_IN_PANEL_STORAGE_KEY } from "@/lib/subagentPanelPreferences";
 import { HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_STORAGE_KEY } from "@/lib/backgroundWorkNotifications";
-import { PROJECT_KANBAN_BOARD_STORAGE_KEY } from "@/lib/projectKanbanPreferences";
+import {
+  PROJECT_KANBAN_BOARD_STORAGE_KEY,
+  PROJECT_KANBAN_NESTED_CARDS_STORAGE_KEY,
+} from "@/lib/projectKanbanPreferences";
 import { reloadThemePalette } from "@/store/themePalette";
 import { fetchDatabricksStatus } from "@/lib/databricksIntegration";
 import { fetchGithubStatus } from "@/lib/githubIntegration";
@@ -80,6 +82,7 @@ const mocks = vi.hoisted(() => ({
   floatingComposer: false,
   workspaceSidebarV2: false,
   chromeBrowser: false,
+  githubReadBudget: false,
   nestedAgents: false,
   advisorAvailable: false,
   authenticatedFetch: vi.fn(),
@@ -135,6 +138,7 @@ vi.mock("@/lib/CapabilitiesContext", () => ({
             floating_composer: mocks.floatingComposer,
             workspace_sidebar_v2: mocks.workspaceSidebarV2,
             chrome_browser: mocks.chromeBrowser,
+            github_read_budget: mocks.githubReadBudget,
           },
         },
 }));
@@ -183,7 +187,6 @@ vi.mock("@/hooks/useConversations", async () => {
   // on "Load more" re-renders with more rows (as the real hook would).
   const { useState } = await import("react");
   return {
-    PROJECT_LABEL_KEY: "omni_project",
     // The Archived view drives the visible list from this hook; filter on the
     // fourth (`project`) arg so the mock mirrors the server-side ?project=
     // scoping.
@@ -205,9 +208,7 @@ vi.mock("@/hooks/useConversations", async () => {
         !searchQuery || (c.title ?? "").toLowerCase().includes(searchQuery.toLowerCase());
       // A failed fetch keeps the pages already loaded, as useInfiniteQuery does.
       const pages = source.slice(0, shown).map((rows) => ({
-        data: rows.filter(
-          (c) => (!project || c.labels?.["omni_project"] === project) && matches(c),
-        ),
+        data: rows.filter((c) => (!project || c.project_id === `project-${project}`) && matches(c)),
       }));
       return {
         data: mocks.listLoading ? undefined : { pages },
@@ -398,6 +399,7 @@ beforeEach(() => {
   mocks.sessionTitleInstructions = false;
   mocks.projectKanban = false;
   mocks.chromeBrowser = false;
+  mocks.githubReadBudget = false;
   mocks.floatingComposer = false;
   mocks.workspaceSidebarV2 = false;
   mocks.nestedAgents = false;
@@ -433,6 +435,7 @@ afterEach(() => {
   // selected in one test doesn't leak into the next.
   document.documentElement.removeAttribute("data-theme");
   document.documentElement.removeAttribute("data-custom-translucent-sidebar");
+  document.documentElement.removeAttribute("data-full-width-chat");
   for (const property of Array.from(document.documentElement.style)) {
     if (property.startsWith("--custom-")) document.documentElement.style.removeProperty(property);
   }
@@ -761,6 +764,27 @@ describe("SettingsPage", () => {
     expect(localStorage.getItem(PROJECT_KANBAN_BOARD_STORAGE_KEY)).toBeNull();
   });
 
+  it("offers nested-session cards under Projects, off until switched on", () => {
+    mocks.projectKanban = true;
+    renderPage("/settings/general");
+    const projects = screen.getByTestId("settings-group-projects");
+    const toggle = within(projects).getByRole("switch", { name: "Cards for nested sessions" });
+    expect(toggle).not.toBeChecked();
+
+    fireEvent.click(toggle);
+    expect(toggle).toBeChecked();
+    expect(localStorage.getItem(PROJECT_KANBAN_NESTED_CARDS_STORAGE_KEY)).toBe("true");
+    fireEvent.click(toggle);
+    expect(toggle).not.toBeChecked();
+    expect(localStorage.getItem(PROJECT_KANBAN_NESTED_CARDS_STORAGE_KEY)).toBeNull();
+
+    // Turning boards off leaves nothing for the switch to change.
+    fireEvent.click(within(projects).getByRole("switch", { name: "Kanban board views" }));
+    expect(toggle).toBeDisabled();
+    fireEvent.click(within(projects).getByRole("switch", { name: "Kanban board views" }));
+    expect(toggle).toBeEnabled();
+  });
+
   it("renders session auto-rename enabled by default", async () => {
     renderPage("/settings/general");
 
@@ -902,6 +926,27 @@ describe("SettingsPage", () => {
           .map((option) => option.textContent),
       ).toEqual(["System browser", "Chrome browser"]);
     });
+  });
+
+  it("offers the open pull request's refresh only with the read budget on, Standard by default", () => {
+    renderPage("/settings/general");
+    expect(screen.queryByTestId("settings-group-pull-requests")).toBeNull();
+    cleanup();
+
+    mocks.githubReadBudget = true;
+    renderPage("/settings/general");
+    const select = screen.getByTestId("pull-request-refresh-select");
+    expect(select).toHaveValue("standard");
+    expect(
+      within(select)
+        .getAllByRole("option")
+        .map((option) => option.textContent),
+    ).toEqual(["Standard", "Faster"]);
+    expect(screen.getByText(/uses more of the host's GitHub API budget/)).toBeInTheDocument();
+    fireEvent.change(select, { target: { value: "faster" } });
+    expect(localStorage.getItem("omnigent:pull-request-refresh")).toBe("faster");
+    fireEvent.change(select, { target: { value: "standard" } });
+    expect(localStorage.getItem("omnigent:pull-request-refresh")).toBeNull();
   });
 
   it("asks before terminal copying by default and explains the scope", () => {
@@ -1480,6 +1525,72 @@ describe("SettingsPage", () => {
     );
   });
 
+  it("shows every page unpinned with the tabs sidebar until one is pinned", () => {
+    mocks.workspaceSidebarV2 = true;
+    writeSessionWorkspaceState("opened", { rightRailTab: "changes", openPanels: ["changes"] });
+    renderPage("/settings/appearance");
+    for (const label of ["Files", "Changes", "Pull Requests", "Tasks", "Agents"]) {
+      expect(screen.getByRole("button", { name: `Pin ${label}` })).toHaveAttribute(
+        "aria-pressed",
+        "false",
+      );
+    }
+    expect(screen.queryByRole("radiogroup", { name: "Default Workspace tab" })).toBeNull();
+    expect(
+      screen.getByRole("img", { name: "Sidebar preview: all pages in the + menu." }),
+    ).toBeInTheDocument();
+    expect(localStorage.getItem("omnigent:pinned-workspace-tabs")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Pin Files" }));
+    expect(screen.getByRole("button", { name: "Pin Files" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    expect(localStorage.getItem("omnigent:pinned-workspace-tabs")).toBe('["files"]');
+    // A page the session opened from + stays open.
+    expect(readSessionWorkspaceState("opened")).toEqual({
+      rightRailTab: "changes",
+      openPanels: ["changes"],
+    });
+
+    // Another window changes the pins: the buttons and the picker follow without a remount.
+    act(() => {
+      localStorage.setItem("omnigent:pinned-workspace-tabs", '["changes","tasks"]');
+      window.dispatchEvent(new StorageEvent("storage", { key: "omnigent:pinned-workspace-tabs" }));
+    });
+    for (const [label, pressed] of [
+      ["Files", "false"],
+      ["Changes", "true"],
+      ["Tasks", "true"],
+    ] as const) {
+      expect(screen.getByRole("button", { name: `Pin ${label}` })).toHaveAttribute(
+        "aria-pressed",
+        pressed,
+      );
+    }
+    const picker = screen.getByRole("radiogroup", { name: "Default Workspace tab" });
+    expect(
+      within(picker)
+        .getAllByRole("radio")
+        .map((radio) => radio.textContent),
+    ).toEqual(["Changes", "Tasks"]);
+    expect(within(picker).getByRole("radio", { name: "Changes" })).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
+
+    // A reset in another window clears them again.
+    act(() => {
+      localStorage.removeItem("omnigent:pinned-workspace-tabs");
+      window.dispatchEvent(new StorageEvent("storage", { key: "omnigent:pinned-workspace-tabs" }));
+    });
+    expect(screen.getByRole("button", { name: "Pin Changes" })).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
+    expect(screen.queryByRole("radiogroup", { name: "Default Workspace tab" })).toBeNull();
+  });
+
   it("lets every workspace page be unpinned, remembers the choice, and selects a pinned default", () => {
     writeSessionWorkspaceState("file", {
       rightRailTab: "files",
@@ -1546,19 +1657,6 @@ describe("SettingsPage", () => {
     expect(select.value).toBe("github");
     expect(document.documentElement.getAttribute("data-theme")).toBe("github");
     expect(localStorage.getItem("omnigent:ui-theme-palette")).toBe(JSON.stringify("github"));
-  });
-
-  it("saves this device's Pane corners choice from its dropdown, where the design exists", () => {
-    mocks.workspaceSidebarV2 = true;
-    onTestFinished(() => void paneCornersPreference.write("automatic"));
-    renderPage("/settings/appearance");
-    const select = screen.getByTestId("pane-corners-select") as HTMLSelectElement;
-    expect(select.value).toBe("automatic");
-
-    fireEvent.change(select, { target: { value: "floating" } });
-    expect(select.value).toBe("floating");
-    expect(paneCornersPreference.read()).toBe("floating");
-    expect(localStorage.getItem(PANE_CORNERS_STORAGE_KEY)).toContain("floating");
   });
 
   it("creates and applies a custom theme when a guided color control changes", () => {
@@ -1872,6 +1970,7 @@ describe("SettingsPage", () => {
     fireEvent.click(screen.getByRole("button", { name: "Pin Changes" }));
     fireEvent.click(screen.getByTestId("hide-unconfigured-harnesses-toggle"));
     fireEvent.click(screen.getByTestId("fold-assistant-narration-toggle"));
+    fireEvent.click(screen.getByTestId("full-width-chat-toggle"));
     fireEvent.change(screen.getByTestId("project-folder-page-size-input"), {
       target: { value: "3" },
     });
@@ -1916,6 +2015,7 @@ describe("SettingsPage", () => {
     expect(localStorage.getItem("omnigent:code-font-size")).toBe("15");
     expect(localStorage.getItem("omnigent:code-font-weight")).toBe("500");
     expect(localStorage.getItem("omnigent:fold-assistant-narration")).toBe("true");
+    expect(localStorage.getItem("omnigent:full-width-chat")).toBe("true");
     expect(screen.getByTestId("fold-assistant-narration-toggle")).toHaveAttribute(
       "aria-checked",
       "true",
@@ -1993,6 +2093,25 @@ describe("SettingsPage", () => {
     expect(localStorage.getItem("omnigent:swipe-actions")).toBeNull();
     // Rows mounted outside Settings (the sidebar) pick up the defaults too.
     expect(screen.getByTestId("swipe-actions-probe")).toHaveTextContent("delete/archive");
+    expect(screen.getByTestId("full-width-chat-toggle")).toHaveAttribute("aria-checked", "false");
+    expect(localStorage.getItem("omnigent:full-width-chat")).toBeNull();
+    expect(document.documentElement).not.toHaveAttribute("data-full-width-chat");
+  });
+
+  it("applies the full-width chat toggle immediately and persists it", () => {
+    renderPage("/settings/appearance");
+    const toggle = screen.getByTestId("full-width-chat-toggle");
+    expect(toggle).toHaveAttribute("aria-checked", "false");
+
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-checked", "true");
+    expect(localStorage.getItem("omnigent:full-width-chat")).toBe("true");
+    expect(document.documentElement).toHaveAttribute("data-full-width-chat", "true");
+
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-checked", "false");
+    expect(localStorage.getItem("omnigent:full-width-chat")).toBe("false");
+    expect(document.documentElement).not.toHaveAttribute("data-full-width-chat");
   });
 
   it("lets you clear and retype the font size without clamping mid-edit", () => {
@@ -2716,11 +2835,17 @@ describe("SettingsPage", () => {
   it("scopes the archived list to the project picked in the filter", () => {
     mocks.projectNames = ["Alpha", "Beta"];
     mocks.conversations = [
-      conv("conv_a", { archived: true, title: "Alpha chat", labels: { omni_project: "Alpha" } }),
+      conv("conv_a", {
+        archived: true,
+        title: "Alpha chat",
+        project_id: "project-Alpha",
+        labels: {},
+      }),
       conv("conv_b", {
         archived: true,
         title: "Beta chat",
-        labels: { omni_project: "Beta" },
+        project_id: "project-Beta",
+        labels: {},
         owner: "bob",
       }),
       conv("conv_active"),
@@ -2781,7 +2906,12 @@ describe("SettingsPage", () => {
   it("shows a project-scoped empty state when the picked project has no rows", () => {
     mocks.projectNames = ["Alpha"];
     mocks.conversations = [
-      conv("conv_a", { archived: true, title: "Alpha chat", labels: { omni_project: "Alpha" } }),
+      conv("conv_a", {
+        archived: true,
+        title: "Alpha chat",
+        project_id: "project-Alpha",
+        labels: {},
+      }),
     ];
     renderPage("/settings/archived");
 
@@ -2809,8 +2939,8 @@ describe("SettingsPage", () => {
   it("treats a project literally named __all__ as a real project, not the clear-filter sentinel", () => {
     mocks.projectNames = ["Other", "__all__"];
     mocks.conversations = [
-      conv("x1", { archived: true, title: "Edge chat", labels: { omni_project: "__all__" } }),
-      conv("o1", { archived: true, title: "Other chat", labels: { omni_project: "Other" } }),
+      conv("x1", { archived: true, title: "Edge chat", project_id: "project-__all__", labels: {} }),
+      conv("o1", { archived: true, title: "Other chat", project_id: "project-Other", labels: {} }),
     ];
     renderPage("/settings/archived");
 
@@ -2888,7 +3018,12 @@ describe("SettingsPage", () => {
   it("names the query when nothing matches and restores the list on clear", async () => {
     mocks.projectNames = ["Alpha"];
     mocks.conversations = [
-      conv("conv_a", { archived: true, title: "Alpha chat", labels: { omni_project: "Alpha" } }),
+      conv("conv_a", {
+        archived: true,
+        title: "Alpha chat",
+        project_id: "project-Alpha",
+        labels: {},
+      }),
       conv("conv_b", { archived: true, title: "Beta chat" }),
     ];
     renderPage("/settings/archived");

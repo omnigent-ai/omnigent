@@ -336,30 +336,37 @@ async def test_wake_post_permanent_4xx_not_retried(
 
 
 @pytest.mark.parametrize(
-    "status_code,expected_retryable",
+    "status_code,error_code,expected_retryable",
     [
-        (503, True),  # RUNNER_UNAVAILABLE — the routine reconnect case
-        (500, True),  # generic server error
-        (429, True),  # rate limit — explicitly transient
-        (409, True),  # conflict — explicitly transient
-        (400, False),  # bad request — permanent
-        (404, False),  # not found — permanent
+        (503, "runner_unavailable", True),
+        (500, "server_error", True),
+        (429, "rate_limited", True),
+        (409, "conflict", True),
+        (409, None, True),
+        (409, "managed_launch_failed", False),
+        (400, "invalid_input", False),
+        (404, "not_found", False),
     ],
 )
 def test_wake_post_is_retryable_status_classification(
-    status_code: int, expected_retryable: bool
+    status_code: int, error_code: str | None, expected_retryable: bool
 ) -> None:
     """
     The status classifier retries 5xx + transient 4xx, not permanent 4xx.
 
     :param status_code: Simulated HTTP status on the wake response.
+    :param error_code: Server error code accompanying the status.
     :param expected_retryable: Whether that status should be retried.
     """
     request = httpx.Request("POST", "http://test/v1/sessions/p/events")
     exc = httpx.HTTPStatusError(
         "wake rejected",
         request=request,
-        response=httpx.Response(status_code, request=request),
+        response=httpx.Response(
+            status_code,
+            request=request,
+            **({"json": {"error": {"code": error_code}}} if error_code is not None else {}),
+        ),
     )
     # Pins which statuses cost a retry vs. fail fast; a wrong verdict here
     # would either waste the budget on permanent errors or give up on a 503.

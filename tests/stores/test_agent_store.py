@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -13,18 +14,22 @@ import pytest
 import sqlalchemy as sa
 from sqlalchemy.exc import IntegrityError
 
-from omnigent.db.db_models import workspace_scope
+from omnigent.db.db_models import SqlAgent, current_workspace_id, workspace_scope
 from omnigent.db.utils import get_or_create_engine
 from omnigent.entities import Agent, PagedList
-from omnigent.errors import StaleCursorError
+from omnigent.errors import OmnigentError, StaleCursorError
+from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.stores.agent_store import AgentStore
 from omnigent.stores.agent_store.sqlalchemy_store import (
+    _RECOVERY_CURSORS,
     _USER_AGENT_READ_CAP,
     SqlAlchemyAgentStore,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests._helpers.statements import recorded_statements
 
 
 def test_create_and_get(agent_store: SqlAlchemyAgentStore) -> None:
@@ -53,16 +58,33 @@ def test_get_nonexistent(agent_store: SqlAlchemyAgentStore) -> None:
     assert agent_store.get("5ff5b2e31fe10beb80134394037b17b0") is None
 
 
-def test_get_by_name(agent_store: SqlAlchemyAgentStore) -> None:
+def test_get_by_name(agent_store: SqlAlchemyAgentStore, db_uri: str) -> None:
     agent_store.create(
         agent_id="d949d15d8243d399d68ce236abee269d",
         name="claude",
         bundle_location="ag_test_claude/fakehash",
     )
-    found = agent_store.get_by_name("claude")
+    with recorded_statements(db_uri) as statements:
+        found = agent_store.get_by_name("claude")
+        assert agent_store.get_by_name("missing") is None
     assert found is not None
     assert found.name == "claude"
-    assert agent_store.get_by_name("missing") is None
+    lookups = [statement for statement in statements if "FROM agents" in statement]
+    assert len(lookups) == 2
+    assert all("LIMIT" in statement for statement in lookups)
+
+    duplicate = agent_store.create(uuid.uuid4().hex, "second", "ag_second/fakehash")
+    with agent_store._engine.begin() as connection:
+        connection.execute(
+            sa.update(SqlAgent)
+            .where(
+                SqlAgent.workspace_id == current_workspace_id(),
+                SqlAgent.id == duplicate.id,
+            )
+            .values(name="claude")
+        )
+    with pytest.raises(sa.exc.MultipleResultsFound):
+        agent_store.get_by_name("claude")
 
 
 def test_create_rejects_duplicate_template_name(agent_store: SqlAlchemyAgentStore) -> None:
@@ -240,6 +262,8 @@ def test_list_pages_seek_the_cursor_among_rows_sharing_its_created_at(
     """Rows sharing a timestamp page by id, and each page seeks the whole sort key."""
     monkeypatch.setattr("omnigent.stores.agent_store.sqlalchemy_store.now_epoch", lambda: 1_000)
     project_id = uuid.uuid4().hex
+    if listing == "project":
+        SqlAlchemyProjectStore(agent_store.storage_location).create(project_id, "Board", None)
     for i in range(7):
         agent_id = uuid.uuid4().hex
         if listing == "project":
@@ -1028,39 +1052,141 @@ def test_agent_updates_are_workspace_scoped(agent_store: SqlAlchemyAgentStore) -
         assert agent_store.get(agent.id) == other
 
 
-def test_project_agent_pages_and_promotions_keep_ordinary_reads_unchanged(
-    agent_store: SqlAlchemyAgentStore, clock: None
-) -> None:
-    project, other_project = uuid.uuid4().hex, uuid.uuid4().hex
-    personal = _user_agent(agent_store, "personal")
+def _in_project(
+    store: SqlAlchemyAgentStore, name: str, project_id: str, owner: str = _OWNER
+) -> Agent:
+    """Insert one of *owner*'s agents in *project_id*, with its own bundle."""
+    agent_id = uuid.uuid4().hex
+    return store.create_project_agent(
+        agent_id, name, f"{agent_id}/{_SHA}", owner=owner, project_id=project_id
+    )
 
-    def in_project(name: str, project_id: str = project, owner: str = _OWNER) -> Agent:
-        agent_id = uuid.uuid4().hex
-        return agent_store.create_project_agent(
-            agent_id, name, f"{agent_id}/{_SHA}", owner=owner, project_id=project_id
+
+def _project(db_uri: str, owner: str | None = _OWNER) -> str:
+    """A real project row, as the store's locked insert check requires."""
+    return SqlAlchemyProjectStore(db_uri).create(uuid.uuid4().hex, uuid.uuid4().hex, owner).id
+
+
+def _share_left_behind(db_uri: str, project_id: str) -> None:
+    """More shares than share cleanup's one batch, so a deletion that reaches
+    its final transaction has to come back and try again."""
+    from omnigent.db.db_models import SqlProjectShare
+    from omnigent.db.utils import get_or_create_engine
+
+    engine = get_or_create_engine(db_uri)
+    with engine.begin() as connection:
+        connection.execute(
+            sa.insert(SqlProjectShare).values(
+                [
+                    {
+                        "project_id": project_id,
+                        "user_id": f"crowd-{i}",
+                        "level": 1,
+                        "created_at": 1,
+                    }
+                    for i in range(201)
+                ]
+            )
         )
 
-    first, second = in_project("first"), in_project("second")
-    in_project("elsewhere", other_project)
-    in_project("bobs", owner="bob@example.com")
+
+def _clear_shares(db_uri: str, project_id: str) -> None:
+    """Take the shares away, so the retrying deletion can finish."""
+    from omnigent.db.db_models import SqlProjectShare
+    from omnigent.db.utils import get_or_create_engine
+
+    engine = get_or_create_engine(db_uri)
+    with engine.begin() as connection:
+        connection.execute(
+            sa.delete(SqlProjectShare).where(SqlProjectShare.project_id == project_id)
+        )
+
+
+def _turn_on_factory(db_uri: str, project_id: str, *, owner: str | None = _OWNER) -> None:
+    """Enable Factory on the project, as its owner's first enable does."""
+    from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        project_id, actor_user_id=owner, changes={"enabled": True}
+    )
+
+
+def test_without_factory_a_personal_listing_reads_unchanged(
+    agent_store: SqlAlchemyAgentStore, clock: None, db_uri: str
+) -> None:
+    """Without Factory no project agent can exist, so its listing never names the
+    project column and reads every original the owner owns, as it always did."""
+    project, other_project = _project(db_uri), _project(db_uri)
+    personal = _user_agent(agent_store, "personal")
+    first, second = (
+        _in_project(agent_store, "first", project),
+        _in_project(agent_store, "second", project),
+    )
+    _in_project(agent_store, "elsewhere", other_project)
+    _in_project(agent_store, "bobs", project, owner="bob@example.com")
+    _in_project(agent_store, "role-agent", project)
     assert (first.project_id, personal.project_id) == (project, None)
 
     page = agent_store.list_project_agents(_OWNER, project, limit=1)
-    assert _names(page) == ["second"] and page.has_more
+    assert _names(page) == ["role-agent"] and page.has_more
     rest = agent_store.list_project_agents(_OWNER, project, limit=1, after=page.last_id)
-    assert _names(rest) == ["first"] and not rest.has_more
+    assert _names(rest) == ["second"] and rest.has_more
+    tail = agent_store.list_project_agents(_OWNER, project, limit=1, after=rest.last_id)
+    assert _names(tail) == ["first"] and not tail.has_more
+    # No Factory gate, so no filter: every original the owner owns lists,
+    # wherever it lives, as before Factory existed.
     assert _names(agent_store.list_user_agents(_OWNER)) == [
+        "role-agent",
         "elsewhere",
         "second",
         "first",
         "personal",
     ]
-    ordinary = agent_store.get(first.id)
-    scoped = agent_store.get_for_factory(first.id)
-    assert ordinary is not None and ordinary.project_id is None
-    assert scoped is not None and scoped.project_id == project
+    # Promotion still makes a project agent personal, wherever it lists today.
+    promoted = agent_store.promote_project_agent(second.id, owner=_OWNER, project_id=project)
+    assert promoted is not None and promoted.project_id is None
+    assert _names(agent_store.list_project_agents(_OWNER, project)) == ["role-agent", "first"]
 
-    # Only the owner promotes, only from the agent's own project.
+
+def test_with_factory_a_personal_listing_keeps_project_agents_out_by_scope(
+    agent_store: SqlAlchemyAgentStore, clock: None, db_uri: str
+) -> None:
+    """With Factory available, a project agent — a role's own, or one the owner
+    forked in — stays out of the personal listing until promoted, whatever its
+    description says, and no edit moves it between lists."""
+    agent_store.set_factory_available(lambda owner: True)  # as the server registers it
+    project, other_project = _project(db_uri), _project(db_uri)
+    personal = _user_agent(agent_store, "personal")
+    _in_project(agent_store, "first", project)
+    second = _in_project(agent_store, "second", project)
+    _in_project(agent_store, "elsewhere", other_project)
+    role_agent = _in_project(agent_store, "role-agent", project)
+    assert agent_store.get_many([role_agent.id])[role_agent.id].project_id is None
+    scoped = agent_store.get_many([role_agent.id, personal.id], include_project=True)
+    assert scoped[role_agent.id].project_id == project
+    assert scoped[personal.id].project_id is None
+
+    # The project listing pages as before; the personal one holds only the
+    # owner's own agents.
+    page = agent_store.list_project_agents(_OWNER, project, limit=1)
+    assert _names(page) == ["role-agent"] and page.has_more
+    rest = agent_store.list_project_agents(_OWNER, project, limit=1, after=page.last_id)
+    assert _names(rest) == ["second"] and rest.has_more
+    tail = agent_store.list_project_agents(_OWNER, project, limit=1, after=rest.last_id)
+    assert _names(tail) == ["first"] and not tail.has_more
+    assert _names(agent_store.list_user_agents(_OWNER)) == ["personal"]
+    assert _names(agent_store.list_project_agents(_OWNER, other_project)) == ["elsewhere"]
+
+    # Editing a role agent's description, as the agents route does, changes
+    # nothing about its scope: it stays out of the personal listing.
+    edited = agent_store.update_configuration(
+        role_agent, role_agent.bundle_location, description="the owner's own text"
+    )
+    assert edited is not None and edited.description == "the owner's own text"
+    assert _names(agent_store.list_user_agents(_OWNER)) == ["personal"]
+
+    # Only the owner promotes, only from the agent's own project, and
+    # promotion returns the agent to the personal listing.
     assert (
         agent_store.promote_project_agent(second.id, owner=_OWNER, project_id=other_project)
         is None
@@ -1072,10 +1198,310 @@ def test_project_agent_pages_and_promotions_keep_ordinary_reads_unchanged(
     assert agent_store.promote_project_agent(personal.id, owner=_OWNER, project_id=project) is None
     promoted = agent_store.promote_project_agent(second.id, owner=_OWNER, project_id=project)
     assert promoted is not None and promoted.project_id is None
-    assert _names(agent_store.list_user_agents(_OWNER)) == [
-        "elsewhere",
-        "second",
-        "first",
-        "personal",
+    assert _names(agent_store.list_user_agents(_OWNER)) == ["second", "personal"]
+    assert _names(agent_store.list_project_agents(_OWNER, project)) == ["role-agent", "first"]
+
+
+def test_a_flood_of_project_agents_spends_no_personal_page(
+    agent_store: SqlAlchemyAgentStore, clock: None, db_uri: str
+) -> None:
+    """Project agents excluded in SQL can't exhaust the personal listing's pages:
+    a picker that reads five pages of fifty still reaches an ordinary agent."""
+    agent_store.set_factory_available(lambda owner: True)  # as the server registers it
+    project = _project(db_uri)
+    ordinary = _user_agent(agent_store, "ordinary")
+    # Newer than the ordinary agent: enough project agents to fill every page a
+    # client reads — retained role agents accumulate as roles come and go.
+    for i in range(300):
+        _in_project(agent_store, f"role {i}", project)
+
+    page = agent_store.list_user_agents(_OWNER, limit=50)
+    assert [agent.id for agent in page.data] == [ordinary.id] and not page.has_more
+    assert _names(agent_store.list_project_agents(_OWNER, project, limit=2)) == [
+        "role 299",
+        "role 298",
     ]
-    assert _names(agent_store.list_project_agents(_OWNER, project)) == ["first"]
+
+
+def test_a_deletion_that_fails_leaves_its_agents_project_scoped(
+    agent_store: SqlAlchemyAgentStore, clock: None, db_uri: str
+) -> None:
+    """A deletion that cannot finish leaves a live project's agents exactly
+    where they were — project-scoped, out of the owner's personal list — and
+    spends no statement on agents at all."""
+    agent_store.set_factory_available(lambda owner: True)  # as the server registers it
+    projects = SqlAlchemyProjectStore(db_uri)
+    project = _project(db_uri)
+    _turn_on_factory(db_uri, project)
+    kept = _in_project(agent_store, "role-agent", project)
+    _share_left_behind(db_uri, project)  # share cleanup cannot finish: the delete retries
+
+    with recorded_statements(db_uri) as captured:
+        with pytest.raises(OmnigentError, match="share cleanup is incomplete"):
+            projects.delete(project, user_id=_OWNER)
+
+    # No agent statement at all: detachment never ran while the project lived.
+    assert not [statement for statement in captured if "agents" in statement.lower()]
+    # And the agents are exactly where they were.
+    scoped = agent_store.get_for_factory(kept.id)
+    assert scoped is not None and scoped.project_id == project
+    personal = {agent.id for agent in agent_store.list_user_agents(_OWNER).data}
+    assert kept.id not in personal
+
+    # The deletion that does finish returns them afterwards, bounded: the
+    # post-commit detach runs one batch per call, never inside the deletion.
+    _clear_shares(db_uri, project)
+    assert projects.delete(project, user_id=_OWNER) is True
+    assert agent_store.detach_project_agents(project, owner=_OWNER, max_batches=1) is True
+    returned = agent_store.get_for_factory(kept.id)
+    assert returned is not None and returned.project_id is None
+    assert kept.id in {agent.id for agent in agent_store.list_user_agents(_OWNER).data}
+
+
+def test_a_committed_deletion_returns_many_agents_in_bounded_batches(
+    agent_store: SqlAlchemyAgentStore, clock: None, db_uri: str
+) -> None:
+    """A committed deletion's agents come back to their owner one bounded
+    batch at a time — the post-commit detach one batch per call, then the
+    listing's recovery walking in whatever a bounded run leaves — touching no
+    other column and deleting no row. An owner-less project on a single-user
+    local server names the reserved local owner, not nobody."""
+    agent_store.set_factory_available(lambda owner: True)  # as the server registers it
+    project = _project(db_uri)
+    _turn_on_factory(db_uri, project)
+    ordinary = _user_agent(agent_store, "ordinary")
+    # More project agents than one detachment batch.
+    project_agents = [_in_project(agent_store, f"role {i}", project) for i in range(250)]
+
+    # The deletion commits; the post-commit detach runs its one bounded batch.
+    assert SqlAlchemyProjectStore(db_uri).delete(project, user_id=_OWNER) is True
+    assert agent_store.detach_project_agents(project, owner=_OWNER, max_batches=1) is False
+
+    # The batch committed, and the listing's recovery walks the rest in: the
+    # owner finds every one, across the listing's pages, within a bounded
+    # number of them.
+    _RECOVERY_CURSORS.clear()
+    listed: set[str] = set()
+    for _ in range(3):
+        after: str | None = None
+        while True:
+            page = agent_store.list_user_agents(_OWNER, limit=50, after=after)
+            listed |= {agent.id for agent in page.data}
+            if not page.has_more:
+                break
+            after = page.last_id
+        if {agent.id for agent in project_agents} <= listed:
+            break
+    assert listed == {ordinary.id} | {agent.id for agent in project_agents}
+    for agent in project_agents[:3]:
+        fetched = agent_store.get_for_factory(agent.id)
+        assert fetched is not None and fetched.project_id is None
+    assert agent_store.list_project_agents(_OWNER, project).data == []
+
+    # A project without an owner, on a single-user local server: the detach
+    # names the reserved local owner creation does, where a raw owner-less
+    # lookup would match none of them.
+    unowned = _project(db_uri, owner=None)
+    _turn_on_factory(db_uri, unowned, owner=None)
+    local_agent = _in_project(agent_store, "local role", unowned, owner=RESERVED_USER_LOCAL)
+    assert SqlAlchemyProjectStore(db_uri).delete(unowned, user_id=None) is True
+    assert (
+        agent_store.detach_project_agents(unowned, owner=RESERVED_USER_LOCAL, max_batches=1)
+        is True
+    )
+    fetched = agent_store.get_for_factory(local_agent.id)
+    assert fetched is not None and fetched.project_id is None
+    assert local_agent.id in {
+        agent.id for agent in agent_store.list_user_agents(RESERVED_USER_LOCAL).data
+    }
+
+
+def test_a_deletion_runs_no_agent_work_while_the_factory_flag_is_off(
+    agent_store: SqlAlchemyAgentStore, clock: None, db_uri: str
+) -> None:
+    """With Factory off for the owner, a deletion spends no statement on
+    agents at all — detachment gates itself on the owner's live flag — and
+    the agents stay discoverable once Factory is on again: the listing's
+    recovery returns them to their owner."""
+    _RECOVERY_CURSORS.clear()
+    agent_store.set_factory_available(lambda owner: owner != _OWNER)  # off for this owner
+    project = _project(db_uri)
+    _turn_on_factory(db_uri, project)
+    kept = _in_project(agent_store, "role-agent", project)
+
+    with recorded_statements(db_uri) as captured:
+        assert SqlAlchemyProjectStore(db_uri).delete(project, user_id=_OWNER) is True
+        # The post-commit detach, as the deletion route runs it: gated, it
+        # spends nothing.
+        agent_store.detach_project_agents(project, owner=_OWNER, max_batches=1)
+
+    assert not [statement for statement in captured if "agents" in statement.lower()]
+    stranded = agent_store.get_for_factory(kept.id)
+    assert stranded is not None and stranded.project_id == project
+
+    # The flag-off listing reads the agent as it always did, and Factory on
+    # again recovers it from the deleted project through the listing.
+    assert kept.id in {agent.id for agent in agent_store.list_user_agents(_OWNER).data}
+    agent_store.set_factory_available(lambda owner: True)
+    for _ in range(3):
+        agent_store.list_user_agents(_OWNER)
+        if agent_store.get_for_factory(kept.id).project_id is None:
+            break
+    assert kept.id in {agent.id for agent in agent_store.list_user_agents(_OWNER).data}
+
+
+def test_a_listing_returns_agents_orphaned_by_another_replica(
+    agent_store: SqlAlchemyAgentStore, clock: None, db_uri: str
+) -> None:
+    """A deletion this store's detachment never reached — an older replica's —
+    leaves agents scoped to a project that is gone; a personal listing returns
+    them to their owner instead of hiding them with nothing left to recover
+    them through. The return walks the owner's project-scoped rows in index
+    order, a bounded window at a time, so an orphan behind a full window of
+    live-project agents is still reached, within a bounded number of
+    listings."""
+    _RECOVERY_CURSORS.clear()
+    agent_store.set_factory_available(lambda owner: True)  # as the server registers it
+    # Live projects with more agents than one recovery window, spread so the
+    # orphan never lands in the first one: the walk must make progress.
+    for i in range(5):
+        for j in range(12):
+            _in_project(agent_store, f"role {i}-{j}", _project(db_uri))
+    orphan_project = _project(db_uri)
+    orphaned = _in_project(agent_store, "orphan", orphan_project)
+    # The base deletion path, from before detachment existed: a store whose
+    # detach was never registered deletes the project with the agent still
+    # pointing at it.
+    assert SqlAlchemyProjectStore(db_uri).delete(orphan_project, user_id=_OWNER) is True
+    stranded = agent_store.get_for_factory(orphaned.id)
+    assert stranded is not None and stranded.project_id == orphan_project
+
+    # Sixty-one project-scoped entries and a fifty-entry window: the orphan
+    # is reached once every entry has been walked, wrap included.
+    for _ in range(5):
+        agent_store.list_user_agents(_OWNER)
+        if agent_store.get_for_factory(orphaned.id).project_id is None:
+            break
+
+    returned = agent_store.get_for_factory(orphaned.id)
+    assert returned is not None and returned.project_id is None
+    assert orphaned.id in {agent.id for agent in agent_store.list_user_agents(_OWNER).data}
+
+
+def test_recovery_cursors_take_turns_between_threads() -> None:
+    """Concurrent listings share the cursor table, so one owner's compound
+    step — a read with its touch, a write with its touch — must never
+    interleave with another's: a full table's eviction striking between the
+    steps would raise straight out of a listing."""
+    from omnigent.stores.agent_store import sqlalchemy_store as module
+
+    table = module._RECOVERY_CURSORS
+    original = table.move_to_end
+    entered = threading.Event()
+    release = threading.Event()
+    pausing = threading.local()
+
+    def move_to_end(key, last=True):
+        if getattr(pausing, "hold", False):
+            pausing.hold = False
+            entered.set()
+            assert release.wait(timeout=5), "nothing released the paused step"
+        return original(key, last=last)
+
+    patch = pytest.MonkeyPatch()
+    patch.setattr(table, "move_to_end", move_to_end)
+    try:
+        # The paused step sits inside its compound operation, holding the
+        # table's lock; the same operation for another owner must wait its
+        # turn, whatever that thread does to the table in the meantime.
+        def take_a_turn(step, *args, **kwargs):
+            pausing.hold = True
+            return step(*args, **kwargs)
+
+        def evict_and_take_a_turn(other_done):
+            # A write that evicts: the table is capped at one entry, and this
+            # owner's step can only run once the paused one finished.
+            with pytest.MonkeyPatch.context() as cap_patch:
+                cap_patch.setattr(module, "_RECOVERY_CURSOR_CAP", 1)
+                module._remember_recovery_cursor(1, "other", "other-cursor")
+            other_done.set()
+
+        for step, paused_args in (
+            (module._recovery_cursor, (1, "paused")),
+            (module._remember_recovery_cursor, (1, "paused", "paused-cursor")),
+        ):
+            entered.clear()
+            release.clear()
+            table.clear()
+            module._remember_recovery_cursor(1, "paused", "cursor")
+
+            inside = threading.Thread(target=take_a_turn, args=(step, *paused_args))
+            inside.start()
+            assert entered.wait(timeout=5), "the paused step never reached its touch"
+
+            other_done = threading.Event()
+            other = threading.Thread(target=evict_and_take_a_turn, args=(other_done,))
+            other.start()
+            assert not other_done.wait(timeout=0.2), "the lock let a step interleave"
+            release.set()
+            inside.join(timeout=5)
+            assert other_done.wait(timeout=5), "the waiting step never ran"
+            other.join(timeout=5)
+
+            # The evicted owner reads as unwalked, without an error.
+            assert module._recovery_cursor(1, "paused") is None
+            assert module._recovery_cursor(1, "other") == "other-cursor"
+    finally:
+        patch.undo()
+        table.clear()
+
+
+def test_a_personal_listing_runs_no_recovery_for_an_owner_factory_is_off_for(
+    agent_store: SqlAlchemyAgentStore, clock: None, db_uri: str
+) -> None:
+    """A dynamic flag that resolves Factory off for this owner leaves the
+    listing exactly as it was: no project filter, and none of the recovery's
+    reads or writes."""
+    _RECOVERY_CURSORS.clear()
+    agent_store.set_factory_available(lambda owner: owner != _OWNER)
+    project = _project(db_uri)
+    kept = _in_project(agent_store, "role-agent", project)
+
+    with recorded_statements(db_uri) as captured:
+        page = agent_store.list_user_agents(_OWNER)
+
+    # The owner sees their project agent, as before Factory: no filter.
+    assert kept.id in {agent.id for agent in page.data}
+    # And the listing spent no statement on the project column or the
+    # projects table — recovery never ran.
+    assert not [
+        statement
+        for statement in captured
+        if "project_id" in statement and "agents" in statement.lower()
+    ]
+    assert not [statement for statement in captured if "FROM projects" in statement]
+
+
+def test_get_by_name_reads_at_most_two_rows_and_refuses_a_duplicate(
+    agent_store: SqlAlchemyAgentStore, db_uri: str
+) -> None:
+    """The name lookup is bounded in SQL. Two server rows of one name are refused, not picked."""
+    agent_store.create(agent_id=uuid.uuid4().hex, name="shared-native", bundle_location="b/one")
+    # A legacy row can share a template name that create refuses, so copy the row in SQL.
+    engine = get_or_create_engine(db_uri)
+    with engine.begin() as connection:
+        connection.execute(
+            sa.text(
+                "INSERT INTO agents (id, created_at, name, bundle_location, version, description,"
+                " updated_at, workspace_id, kind, created_by, project_id)"
+                " SELECT :new_id, created_at, name, bundle_location, version, description,"
+                " updated_at, workspace_id, kind, created_by, project_id FROM agents"
+                " WHERE name = :name"
+            ),
+            {"new_id": uuid.uuid4().bytes, "name": "shared-native"},
+        )
+    with recorded_statements(db_uri) as statements:
+        with pytest.raises(sa.exc.MultipleResultsFound):
+            agent_store.get_by_name("shared-native")
+    lookups = [statement for statement in statements if "FROM agents" in statement]
+    assert lookups and all("LIMIT" in statement.upper() for statement in lookups), lookups

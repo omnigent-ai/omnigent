@@ -12,6 +12,9 @@ Settings reads and saves a host's own profile setup setting through
 ``/hosts/{host_id}/chrome_browser/profile_setup``, and turns host-owned Chrome on or
 off through ``/hosts/{host_id}/chrome_browser/host_chrome``, for the host's owner only.
 
+``/chrome_browser/profile_setup`` gives any signed-in user the deployment's profile
+setup setting, with no session or host, for the desktop app's Mac Chrome sign-in.
+
 ``.../chrome_browser/copy_sign_ins`` copies the owner's cookies for chosen sites
 from their everyday Google Chrome on the host into its running Chrome (``POST``),
 or says what a copy would use (``GET``), through ``host.chrome_copy_sign_ins``; a
@@ -32,6 +35,7 @@ from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.host.chrome_profile_setup import INVALID_START_PAGE
 from omnigent.host.frames import (
     CAP_CHROME_BROWSER_CONFIG,
+    CAP_CHROME_COPY_ALL_SIGN_INS,
     CAP_CHROME_COPY_SIGN_INS,
     CAP_CHROME_MANUAL_SIGN_IN,
     CAP_CHROME_PROFILE_SETUP_CONFIG,
@@ -51,7 +55,13 @@ from omnigent.runner.chrome_browser_profile import (
     profile_setup_error,
 )
 from omnigent.server.auth import LEVEL_OWNER, AuthProvider
-from omnigent.server.feature_flags import Feature, FeatureFlags
+from omnigent.server.feature_flags import (
+    CHROME_BROWSER_PROFILE_SETUP_GATE,
+    DeploymentGate,
+    Feature,
+    FeatureFlags,
+    deployment_gate_enabled,
+)
 from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.routes._auth_helpers import is_session_owner, require_access, require_user
 from omnigent.server.routes._host_launch import host_absent_error, resolve_host_owner
@@ -104,6 +114,8 @@ class ChromeBrowserCopySignInsRequest(BaseModel):
     domains: list[str] | None = None
     """Bare domains to copy, each with its subdomains, e.g. ``["example.com"]``;
     the host's ``copy_sign_in_domains`` setting when omitted."""
+    all_sites: bool = False
+    """Copy every site the owner's everyday Chrome has; ``domains`` is ignored."""
 
 
 class ChromeBrowserHostChromeSaveRequest(BaseModel):
@@ -145,6 +157,7 @@ def create_chrome_browser_setup_router(
     auth_provider: AuthProvider | None = None,
     permission_store: PermissionStore | None = None,
     deployment_profile_setup: ChromeBrowserProfileSetup | None = None,
+    chrome_browser_profile_setup_enabled: DeploymentGate = True,
 ) -> APIRouter:
     """
     Build the router for Chrome browser profile setup and reset.
@@ -161,12 +174,33 @@ def create_chrome_browser_setup_router(
     :param permission_store: Session grants; ``None`` disables the owner check.
     :param deployment_profile_setup: The profile setup setting this server sends
         hosts, which wins over a host's own; ``None`` when it sends none.
+    :param chrome_browser_profile_setup_enabled: Static or callable deployment gate,
+        resolved in a worker thread once per profile-setup configuration request.
+        See :func:`omnigent.server.app.create_app` for the callable contract and
+        the effect of gate changes on connected hosts.
     :returns: An :class:`APIRouter` carrying the routes.
     """
-    router = APIRouter(dependencies=[Depends(require_chrome_browser)])
-    deployment = (
+
+    prepared_deployment = (
         deployment_profile_setup.to_json_object() if deployment_profile_setup is not None else None
     )
+    blocks_host_save = (
+        deployment_profile_setup is not None
+        and deployment_profile_setup.guides_sign_in
+        and bool(deployment_profile_setup.copy_sign_in_domains)
+    )
+
+    def current_deployment_profile_setup() -> dict[str, Any] | None:
+        return (
+            prepared_deployment
+            if deployment_gate_enabled(
+                chrome_browser_profile_setup_enabled, CHROME_BROWSER_PROFILE_SETUP_GATE
+            )
+            else None
+        )
+
+    deployment_dependency = Depends(current_deployment_profile_setup)
+    router = APIRouter(dependencies=[Depends(require_chrome_browser)])
 
     async def owned_host(request: Request, session_id: str) -> HostConnection | JSONResponse:
         user_id = require_user(request, auth_provider)
@@ -296,6 +330,8 @@ def create_chrome_browser_setup_router(
             ),
             # The host answered, so it owns its Chrome; the copy says itself if it can't run.
             copy_sign_ins_available=CAP_CHROME_COPY_SIGN_INS in conn.hello.capabilities,
+            # Every site in one copy; without it a pane offers chosen sites only.
+            copy_all_sign_ins_available=CAP_CHROME_COPY_ALL_SIGN_INS in conn.hello.capabilities,
             # A running setup's message is progress, not an error.
             **{"message" if status == "running" else "error": result.get("message")},
         )
@@ -339,7 +375,12 @@ def create_chrome_browser_setup_router(
         return _response(str(result.get("status")), error=result.get("error"))
 
     async def copy_sign_ins(
-        request: Request, session_id: str, *, preview: bool, domains: list[str] | None = None
+        request: Request,
+        session_id: str,
+        *,
+        preview: bool,
+        domains: list[str] | None = None,
+        all_sites: bool = False,
     ) -> JSONResponse:
         conn = await owned_host(request, session_id)
         if isinstance(conn, JSONResponse):
@@ -350,6 +391,17 @@ def create_chrome_browser_setup_router(
                 409,
                 error="This session's host is too old to copy sign-ins. Update Omnigent on it.",
             )
+        if all_sites and CAP_CHROME_COPY_ALL_SIGN_INS not in conn.hello.capabilities:
+            # An older host would read the missing domains as its setting's few sites.
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "status": "refused",
+                    "reason": "all_sites_unsupported",
+                    "error": "This session's host can import chosen sites only. Pick sites, or "
+                    "update Omnigent on the host.",
+                },
+            )
         request_id = secrets.token_hex(8)
         result = await proxy_host_rpc(
             host_registry=host_registry,
@@ -357,7 +409,11 @@ def create_chrome_browser_setup_router(
             request_id=request_id,
             pending=conn.pending_chrome_copy_sign_ins,
             frame=HostChromeCopySignInsFrame(
-                request_id=request_id, session_id=session_id, preview=preview, domains=domains
+                request_id=request_id,
+                session_id=session_id,
+                preview=preview,
+                domains=domains,
+                all_sites=all_sites,
             ),
             timeout_s=_COPY_PREVIEW_TIMEOUT_S if preview else _COPY_TIMEOUT_S,
             action="copy Chrome sign-ins",
@@ -370,6 +426,10 @@ def create_chrome_browser_setup_router(
         if status in {"ok", "failed"}:
             for key in ("copied", "skipped"):
                 content[key] = result.get(key, 0)
+            # A copy of every site: totals, its lists cut to a page of names on receipt.
+            for key in ("sites_total", "sites_copied_total"):
+                if result.get(key) is not None:
+                    content[key] = result[key]
             for key in (
                 "domains",
                 "domains_copied",
@@ -400,6 +460,8 @@ def create_chrome_browser_setup_router(
         Answers ``copied``, ``domains_without_cookies``, ``domains_rejected`` and
         ``skipped``. The host's Chrome keeps running.
         """
+        if body is not None and body.all_sites:
+            return await copy_sign_ins(request, session_id, preview=False, all_sites=True)
         domains = body.domains if body is not None else None
         if domains is not None:
             try:
@@ -434,7 +496,11 @@ def create_chrome_browser_setup_router(
         return conn
 
     async def request_profile_setup_config(
-        conn: HostConnection, *, save: bool = False, profile_setup: dict[str, Any] | None = None
+        conn: HostConnection,
+        deployment: dict[str, Any] | None,
+        *,
+        save: bool = False,
+        profile_setup: dict[str, Any] | None = None,
     ) -> JSONResponse:
         request_id = secrets.token_hex(8)
         result = await proxy_host_rpc(
@@ -463,19 +529,34 @@ def create_chrome_browser_setup_router(
             }
         )
 
+    @router.get("/chrome_browser/profile_setup")
+    async def get_chrome_browser_deployment_profile_setup(
+        request: Request,
+        deployment: dict[str, Any] | None = deployment_dependency,
+    ) -> JSONResponse:
+        """The server's profile setup setting, which wins over a host's own; ``null`` if none
+        or while the deployment gate is off."""
+        require_user(request, auth_provider)
+        return JSONResponse({"deployment": deployment})
+
     @router.get("/hosts/{host_id}/chrome_browser/profile_setup")
     async def get_host_chrome_browser_profile_setup(
-        request: Request, host_id: str
+        request: Request,
+        host_id: str,
+        deployment: dict[str, Any] | None = deployment_dependency,
     ) -> JSONResponse:
         """The host's saved profile setup setting, and the server's, which wins when set."""
         conn = await owned_host_by_id(request, host_id)
         if isinstance(conn, JSONResponse):
             return conn
-        return await request_profile_setup_config(conn)
+        return await request_profile_setup_config(conn, deployment)
 
     @router.put("/hosts/{host_id}/chrome_browser/profile_setup")
     async def save_host_chrome_browser_profile_setup(
-        request: Request, host_id: str, body: ChromeBrowserProfileSetupSaveRequest
+        request: Request,
+        host_id: str,
+        body: ChromeBrowserProfileSetupSaveRequest,
+        deployment: dict[str, Any] | None = deployment_dependency,
     ) -> JSONResponse:
         """Save the host's own profile setup setting, for sessions started afterwards."""
         conn = await owned_host_by_id(request, host_id)
@@ -483,11 +564,7 @@ def create_chrome_browser_setup_router(
             return conn
         # The host takes guided setup and copy sites from separate settings, so a
         # server setting blocks saving only when it sets both.
-        if (
-            deployment_profile_setup is not None
-            and deployment_profile_setup.guides_sign_in
-            and deployment_profile_setup.copy_sign_in_domains
-        ):
+        if deployment is not None and blocks_host_save:
             return _response(
                 "set_by_deployment",
                 error="This server sets the profile setup for every host; it can't change here.",
@@ -500,7 +577,9 @@ def create_chrome_browser_setup_router(
                 ).to_json_object()
             except ValidationError as exc:
                 return _response("invalid", error=profile_setup_error(exc))
-        return await request_profile_setup_config(conn, save=True, profile_setup=profile_setup)
+        return await request_profile_setup_config(
+            conn, deployment, save=True, profile_setup=profile_setup
+        )
 
     async def request_host_chrome(
         request: Request, host_id: str, *, save: bool = False, enabled: bool = False

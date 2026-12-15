@@ -279,3 +279,33 @@ def test_a_template_of_an_old_registration_isnt_usable_after_the_owner_registers
         **({ALICE: "r1767225600"} if ALICE in ids else {}),
     }
     assert access.can_use_template(BOB, template_id, ALICE, None) is False
+
+
+def test_registrations_are_read_a_bounded_number_to_a_statement_and_once_per_block(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The SQL store reads each account as a column of its own, so many accounts are read a
+    # bounded number to a statement; within one block each account is read at most once, and an
+    # account found missing is remembered as missing, not read again.
+    from omnigent.server.accounts_store import SqlAlchemyAccountStore
+    from omnigent.spaces import access as access_module
+    from omnigent.spaces.access import account_registrations, one_registration_read
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+    from tests._helpers.statements import recorded_statements
+
+    store = SqlAlchemyPermissionStore(db_uri)
+    accounts = SqlAlchemyAccountStore(db_uri)
+    users = [f"user{number}@example.com" for number in range(5)]
+    for user in users:
+        accounts.create_user_with_password(user, "password-hash")
+    expected = store.account_registrations(users)
+    monkeypatch.setattr(access_module, "REGISTRATIONS_PER_READ", 2)
+    with recorded_statements(db_uri) as statements, one_registration_read():
+        first = account_registrations(store, [*users, "nobody@example.com"])
+        again = account_registrations(store, [*users, "nobody@example.com"])
+    selects = [
+        statement for statement in statements if statement.lstrip().upper().startswith("SELECT")
+    ]
+
+    assert first == again == expected and set(expected) == set(users)
+    assert len(selects) == 3  # six accounts, two to a statement; the second read reads none

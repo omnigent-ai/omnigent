@@ -68,7 +68,8 @@ export function shortcutPageGroups(
     mac,
     native: context.native,
     desktopMenu: context.desktopCommands,
-    submitWithModEnter: context.submitWithModEnter,
+    // Touch and narrow layouts send with ⌘↵ whatever the setting (plain Enter is a newline).
+    submitWithModEnter: context.submitWithModEnter || context.preventsKeyboardSubmit,
   });
   const rows = new Map<ShortcutGroupId, ShortcutPageRow[]>();
   for (const binding of APP_SHORTCUT_BINDINGS) {

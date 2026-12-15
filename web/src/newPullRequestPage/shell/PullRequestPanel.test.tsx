@@ -53,7 +53,8 @@ import {
   sessionPullRequestsKey,
   startSessionUnlinkRun,
 } from "@/newPullRequestPage/hooks/useSessionPullRequests";
-import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
+import { FALLBACK_SERVER_INFO, type ServerInfo } from "@/lib/capabilities";
+import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import type * as UseWorkspaceChangedFilesModule from "@/hooks/useWorkspaceChangedFiles";
 import type {
   PullRequest,
@@ -710,6 +711,8 @@ function renderPanel(
   prepare?: (client: QueryClient) => void,
   /** A session-free view around the panel, whose scope is the panel's session. */
   sessionFree?: SessionFreePullRequestScope,
+  /** The server's answer the panel reads features from; loading when left out. */
+  serverInfo?: ServerInfo,
 ) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   prepare?.(client);
@@ -723,19 +726,21 @@ function renderPanel(
     client,
     ...render(<PullRequestPanel conversationId="conv_1" active={active} />, {
       wrapper: ({ children }) => (
-        <QueryClientProvider client={client}>
-          <SessionFreePullRequestScopeContext.Provider value={sessionFree ?? null}>
-            {mobile ? (
-              <MobilePanelDrawer open title="Pull Requests" onClose={() => {}}>
-                {children}
-              </MobilePanelDrawer>
-            ) : (
-              children
-            )}
-          </SessionFreePullRequestScopeContext.Provider>
-          {/* Every "Link a PR" entry point opens the one shared picker. */}
-          <AttachPullRequestDialog />
-        </QueryClientProvider>
+        <CapabilitiesProvider info={serverInfo ?? "loading"}>
+          <QueryClientProvider client={client}>
+            <SessionFreePullRequestScopeContext.Provider value={sessionFree ?? null}>
+              {mobile ? (
+                <MobilePanelDrawer open title="Pull Requests" onClose={() => {}}>
+                  {children}
+                </MobilePanelDrawer>
+              ) : (
+                children
+              )}
+            </SessionFreePullRequestScopeContext.Provider>
+            {/* Every "Link a PR" entry point opens the one shared picker. */}
+            <AttachPullRequestDialog />
+          </QueryClientProvider>
+        </CapabilitiesProvider>
       ),
     }),
   };
@@ -2412,6 +2417,37 @@ describe("PullRequestPanel", () => {
     expect(within(byReviewer).queryByText("Author")).toBeNull();
   });
 
+  it("shows a github.com commenter's picture, and initials elsewhere or for a bot", () => {
+    // jsdom never loads images; a finished one lets the avatar swap its initial for it.
+    vi.stubGlobal(
+      "Image",
+      class {
+        complete = true;
+        naturalWidth = 64;
+        addEventListener() {}
+        removeEventListener() {}
+      },
+    );
+    state.info!.data!.pr!.url = "https://github.com/acme/app/pull/6000";
+    state.info!.data!.pr!.comments = [
+      { author: "octocat", body: "Looks good", created_at: null, url: null },
+      { author: "renovate[bot]", body: "Rebased", created_at: null, url: null },
+    ];
+    const { unmount } = renderComments();
+    const [human, bot] = screen.getAllByRole("listitem");
+    expect(
+      within(human).getByTestId("pull-request-author-avatar").querySelector("img"),
+    ).toHaveAttribute("src", "https://avatars.githubusercontent.com/octocat?s=64");
+    expect(bot.querySelector("img")).toBeNull();
+    expect(within(bot).getByText("R")).toBeInTheDocument();
+    unmount();
+
+    state.info!.data!.pr!.url = "https://gitlab.example.com/acme/app/-/merge_requests/6000";
+    renderComments();
+    expect(screen.queryByTestId("pull-request-author-avatar")).toBeNull();
+    expect(screen.getAllByRole("listitem")[0]!.querySelector("img")).toBeNull();
+  });
+
   it("marks incomplete checks and comments without claiming they are empty", () => {
     state.info!.data!.pr!.checks = {
       passing: 0,
@@ -3101,6 +3137,7 @@ describe("PullRequestPanel", () => {
       // The session's PR reads, its own and the shared records of its PRs, by one predicate.
       undefined,
       ["session-pull-requests", "conv_1"],
+      ["branch-pull-request", "conv_1"],
       // The desktop shell's account checks and commit lists; commit diffs never change.
       ["github-fast-track", "account_status"],
       ["github-fast-track", "pull_request_commits"],
@@ -3878,6 +3915,99 @@ describe("on the new pull request page", () => {
     expect(within(activity).getByText("Line 273")).toBeVisible();
     expect(reads.length).toBeGreaterThan(0);
   });
+
+  it("reads review threads again when the details show the PR's updated_at moved", async () => {
+    const reads = serveReviewThreads();
+    state.info!.data!.pr!.updated_at = "2026-01-01T00:00:00Z";
+    const budget = { ...FALLBACK_SERVER_INFO, features: { github_read_budget: true } };
+    const { rerender } = renderPanel(false, undefined, undefined, undefined, budget);
+    await waitFor(() => expect(reads.length).toBeGreaterThan(0));
+    const before = reads.length;
+    rerender(<PullRequestPanel conversationId="conv_1" />);
+    await act(async () => {});
+    expect(reads).toHaveLength(before);
+
+    // A review lands: the next details read names a newer updated_at.
+    state.info!.data!.pr = { ...state.info!.data!.pr!, updated_at: "2026-01-01T00:05:00Z" };
+    rerender(<PullRequestPanel conversationId="conv_1" />);
+    await waitFor(() => expect(reads).toHaveLength(before + 1));
+  });
+
+  it.each(["threads", "details"] as const)(
+    "reads review threads once when they refresh with the details, %s answering first",
+    async (first) => {
+      state.realPrHooks = true;
+      serveReviewThreads();
+      const loaded = {
+        ...state.info!.data!,
+        pr: { ...state.info!.data!.pr!, updated_at: "2026-01-01T00:00:00Z" },
+      };
+      const servedThreads = globalThis.fetch;
+      let details: object = loaded;
+      let hold = false;
+      const held = { threads: [] as (() => void)[], details: [] as (() => void)[] };
+      let threadReads = 0;
+      vi.stubGlobal(
+        "fetch",
+        vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+          const which = String(input).includes("/resources/github/review-threads")
+            ? "threads"
+            : "details";
+          if (which === "threads") threadReads++;
+          const answer = () =>
+            which === "threads"
+              ? servedThreads(input, init)
+              : Promise.resolve(new Response(JSON.stringify(details)));
+          if (!hold) return answer();
+          return new Promise<Response>((resolve) => {
+            held[which].push(() => void answer().then(resolve));
+          });
+        }),
+      );
+      const budget = { ...FALLBACK_SERVER_INFO, features: { github_read_budget: true } };
+      const { client } = renderPanel(false, undefined, undefined, undefined, budget);
+      await waitFor(() => expect(threadReads).toBeGreaterThan(0));
+      await act(async () => {});
+      const before = threadReads;
+
+      // Coming back to the window: the details and the threads refresh together.
+      hold = true;
+      await act(async () => {
+        void client.refetchQueries({ queryKey: ["pr-page-github-info", "conv_1"] });
+        void client.refetchQueries({
+          predicate: (query) => query.queryKey[0] === "pr-page-github-review-threads",
+        });
+      });
+      await waitFor(() => {
+        expect(held.details.length).toBeGreaterThan(0);
+        expect(held.threads).toHaveLength(1);
+      });
+      // A review landed: the threads carry it, and the details name a newer updated_at.
+      details = { ...loaded, pr: { ...loaded.pr, updated_at: "2026-01-01T00:05:00Z" } };
+      hold = false;
+      const answer = async (which: keyof typeof held) => {
+        await act(async () => held[which].splice(0).forEach((release) => release()));
+        await act(async () => {});
+      };
+      await answer(first);
+      await answer(first === "threads" ? "details" : "threads");
+      await waitFor(() =>
+        expect(
+          client
+            .getQueriesData<{ pr?: { updated_at?: string } }>({
+              queryKey: ["pr-page-github-info", "conv_1"],
+            })
+            .some(([, data]) => data?.pr?.updated_at === "2026-01-01T00:05:00Z"),
+        ).toBe(true),
+      );
+      await act(async () => {
+        await new Promise((resolve) => {
+          setTimeout(resolve, 50);
+        });
+      });
+      expect(threadReads).toBe(before + 1);
+    },
+  );
 
   it("starts a conversation on the latest push's lines", async () => {
     pageV2.set(true);
@@ -5700,7 +5830,10 @@ describe("session PR selection", () => {
       renderPanel();
 
       expect(await screen.findByText(message)).toBeInTheDocument();
-      expect(screen.getByText(/No open PR for/)).toBeInTheDocument();
+      expect(screen.getByText("No PR linked to this session")).toBeInTheDocument();
+      expect(screen.getByText(/Workspace checkout:/)).toHaveTextContent(
+        "Workspace checkout: test/pr-view",
+      );
       expect(screen.queryByRole("button", { name: /Link a PR/ })).toBeNull();
     },
   );

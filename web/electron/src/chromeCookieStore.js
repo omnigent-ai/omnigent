@@ -915,6 +915,7 @@ module.exports = {
   importAllSitesCookies,
   listChromeProfiles,
   readCookieRows,
+  readAllSitesRows,
   readScopeTrees,
   readSafeStoragePassword,
   // Pure helpers, exported for unit tests.
@@ -922,7 +923,9 @@ module.exports = {
   cookieScopeCandidates,
   cookieAppliesToScope,
   cookieInScope,
+  cookieAncestorDomains,
   chromeExpirySeconds,
+  selectUnexpiredCookies,
   selectCookiesForScope,
   deriveMacKey,
   decryptChromeValue,

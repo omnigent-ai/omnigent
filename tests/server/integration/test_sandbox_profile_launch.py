@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import json
 import threading
 import uuid
 from types import SimpleNamespace
@@ -12,6 +13,7 @@ from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
+import yaml
 from fastapi import HTTPException
 from httpx import ASGITransport, AsyncClient, Response
 
@@ -21,7 +23,7 @@ from omnigent.onboarding.sandboxes.profiles import (
     SandboxProfileAccessDenied,
     SandboxProfileContext,
 )
-from omnigent.server.managed_hosts import is_move_claim
+from omnigent.server.managed_hosts import ManagedLaunch, is_move_claim
 from omnigent.server.routes import sessions as sessions_routes
 from omnigent.server.routes._sessions.orchestration import _run_managed_launch
 from omnigent.server.routes._workspace_validation import WorkspaceValidationError
@@ -43,6 +45,7 @@ from omnigent.server.scheduled.schedule import (
 from omnigent.server.startup_inputs import STARTUP_LABEL
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 from tests._helpers.polling import poll_until_async
+from tests._helpers.session import bundle_files
 from tests.server.helpers import (
     HostStartInvocation,
     register_test_runner,
@@ -234,6 +237,84 @@ async def test_create_without_a_selection_takes_the_default_profile(env, transpo
     assert env.recording.resumes == [("profile-sandbox-1", _PROVIDER_CONFIG)]
 
 
+@pytest.mark.parametrize("transport", ["json", "multipart"])
+async def test_create_refuses_a_harness_the_profile_does_not_ship(env, transport):
+    env.recording.provider_profile = _PROVIDER_PROFILE.model_copy(
+        update={"harnesses": ("claude-native", "pi-native")}
+    )
+    selection = {
+        "sandbox_profile_id": "build",
+        "sandbox_profile_revision": _PROVIDER_PROFILE.revision,
+    }
+    before = env.persisted()
+    response = await env.create(transport, **selection)
+    assert response.status_code == 412, response.text
+    assert response.json()["error"]["code"] == "harness_not_configured"
+    assert "Provider build sandbox" in response.json()["error"]["message"]
+    assert env.persisted() == before
+    assert env.recording.allocations == []
+
+    # A shipped harness passes the check; the launch itself is covered elsewhere.
+    env.recording.provider_profile = _PROVIDER_PROFILE.model_copy(update={"harnesses": ("codex",)})
+    response = await env.create(transport, **selection)
+    assert response.status_code == 201, response.text
+
+
+def _executor_type_bundle(executor_type: str) -> bytes:
+    # build_agent_bundle always writes config.harness; this agent names its
+    # harness only through executor.type, as SDK agent bundles do.
+    config = {
+        "spec_version": 1,
+        "name": f"{executor_type}-agent",
+        "executor": {"type": executor_type},
+    }
+    return bundle_files({"config.yaml": yaml.dump(config).encode()})
+
+
+@pytest.mark.parametrize(
+    ("executor_type", "shipped", "other"),
+    [("claude_sdk", "claude-sdk", "openai-agents"), ("agents_sdk", "openai-agents", "claude-sdk")],
+)
+async def test_profile_check_matches_executor_type_spellings(env, executor_type, shipped, other):
+    selection = {
+        "host_type": "managed",
+        "sandbox_provider": env.provider,
+        "sandbox_profile_id": "build",
+        "sandbox_profile_revision": _PROVIDER_PROFILE.revision,
+    }
+
+    def upload() -> Any:
+        return env.client.post(
+            "/v1/sessions",
+            data={"metadata": json.dumps(selection)},
+            files={
+                "bundle": (
+                    "agent.tar.gz",
+                    _executor_type_bundle(executor_type),
+                    "application/gzip",
+                )
+            },
+        )
+
+    env.recording.provider_profile = _PROVIDER_PROFILE.model_copy(update={"harnesses": (other,)})
+    refused = await upload()
+    assert refused.status_code == 412, refused.text
+    assert refused.json()["error"]["code"] == "harness_not_configured"
+
+    env.recording.provider_profile = _PROVIDER_PROFILE.model_copy(update={"harnesses": (shipped,)})
+    accepted = await upload()
+    assert accepted.status_code == 201, accepted.text
+    agent_id = accepted.json()["agent_id"]
+
+    # The saved agent goes through the existing-agent create path.
+    for harnesses, status in (((other,), 412), ((shipped,), 201)):
+        env.recording.provider_profile = _PROVIDER_PROFILE.model_copy(
+            update={"harnesses": harnesses}
+        )
+        response = await env.client.post("/v1/sessions", json={"agent_id": agent_id, **selection})
+        assert response.status_code == status, response.text
+
+
 async def _hostless_session(env: _Env) -> str:
     response = await env.client.post("/v1/sessions", json={"agent_id": env.agent_id})
     assert response.status_code == 201, response.text
@@ -244,6 +325,16 @@ async def _attach(env: _Env, session_id: str, **body: Any) -> Response:
     return await env.client.post(
         f"/v1/sessions/{session_id}/managed-host", json={"sandbox_provider": env.provider, **body}
     )
+
+
+async def _attach_and_join(
+    env: _Env, session_id: str, **body: Any
+) -> tuple[Response, ManagedLaunch | None]:
+    # A successful launch leaves the tracker as it settles, so only a watch
+    # opened before the request is sure to see it.
+    with env.app.state.managed_launches.watch(session_id) as watch:
+        response = await _attach(env, session_id, **body)
+    return response, watch.seen
 
 
 async def test_hostless_session_attaches_a_profile_provider_with_its_default_profile(env):
@@ -411,6 +502,109 @@ async def test_retried_attach_reuses_the_saved_profile(
     snapshot = env.catalog.get_session_snapshot(session_id)
     assert snapshot is not None and snapshot["id"] == "build"
     assert env.recording.allocations == [_PROVIDER_CONFIG]
+
+
+async def test_hostless_session_attaches_with_a_chosen_profile(env):
+    """An imported session takes the profile its owner picks when it first gets a sandbox."""
+    session_id = await _hostless_session(env)
+    # With no default profile configured, an attach that names none can't start.
+    unchosen = await _attach(env, session_id)
+    assert unchosen.status_code == 202, unchosen.text
+    launch = env.app.state.managed_launches.get(session_id)
+    assert launch is not None
+    await asyncio.wait_for(launch.settled.wait(), timeout=10)
+    assert launch.error is not None and "Choose a sandbox profile" in launch.error
+    await poll_until_async(
+        lambda: (
+            (failed := env.conversations.get_conversation(session_id)) is not None
+            and (failed.host_id, failed.runner_id) == (None, None)
+        )
+    )
+
+    response, launch = await _attach_and_join(
+        env,
+        session_id,
+        sandbox_profile_id="build",
+        sandbox_profile_revision=_PROVIDER_PROFILE.revision,
+    )
+
+    assert response.status_code == 202, response.text
+    assert launch is not None
+    await asyncio.wait_for(launch.settled.wait(), timeout=10)
+    assert launch.error is None, launch.error
+    conversation = env.conversations.get_conversation(session_id)
+    assert conversation is not None and conversation.host_id is not None
+    assert not is_move_claim(conversation.runner_id)
+    snapshot = env.catalog.get_session_snapshot(session_id)
+    assert snapshot is not None
+    assert (snapshot["id"], snapshot["revision"]) == ("build", _PROVIDER_PROFILE.revision)
+    assert env.recording.allocations == [_PROVIDER_CONFIG]
+    info = await env.client.get("/v1/info")
+    assert info.json().get("managed_host_sandbox_profile") is True
+
+
+async def test_attach_that_fails_to_start_leaves_the_profile_unchosen(env, monkeypatch):
+    """A profile is saved for good, so an attach refused before its launch must not save one."""
+    session_id = await _hostless_session(env)
+    set_labels = env.conversations.set_labels
+
+    def launch_registration_fails(conversation_id: str, labels: dict[str, str], **kwargs: Any):
+        # The launch's own startup write, made while it is being scheduled.
+        if labels == {STARTUP_LABEL: "pending"}:
+            raise RuntimeError("Database call failed")
+        return set_labels(conversation_id, labels, **kwargs)
+
+    monkeypatch.setattr(env.conversations, "set_labels", launch_registration_fails)
+    with pytest.raises(RuntimeError, match="Database call failed"):
+        await _attach(env, session_id, sandbox_profile_id="build")
+    monkeypatch.setattr(env.conversations, "set_labels", set_labels)
+
+    assert env.catalog.get_session_snapshot(session_id) is None
+    refused = env.conversations.get_conversation(session_id)
+    assert refused is not None and (refused.host_id, refused.runner_id) == (None, None)
+    assert env.recording.allocations == []
+
+    retry, launch = await _attach_and_join(env, session_id, sandbox_profile_id="build")
+
+    assert retry.status_code == 202, retry.text
+    assert launch is not None
+    await asyncio.wait_for(launch.settled.wait(), timeout=10)
+    assert launch.error is None, launch.error
+    snapshot = env.catalog.get_session_snapshot(session_id)
+    assert snapshot is not None and snapshot["id"] == "build"
+    assert env.recording.allocations == [_PROVIDER_CONFIG]
+
+
+@pytest.mark.parametrize(
+    "reason",
+    ["has a host", "saved profile differs", "revision changed", "saved revision differs"],
+)
+async def test_attach_refuses_a_profile_the_session_cannot_take(env, reason):
+    session_id = await _hostless_session(env)
+    profile = {"sandbox_profile_id": "build"}
+    if reason == "has a host":
+        host_id = "0123456789abcdef0123456789abcdef"
+        env.hosts.upsert_on_connect(host_id, "laptop", _OWNER)
+        env.conversations.set_host_id(session_id, host_id, "/repo")
+    elif reason == "saved profile differs":
+        env.catalog.bind_session(session_id, env.profile)
+        profile = {"sandbox_profile_id": "other"}
+    elif reason == "saved revision differs":
+        env.catalog.bind_session(session_id, env.profile)
+        profile = {"sandbox_profile_id": "build", "sandbox_profile_revision": "release/2026.09+1"}
+    else:
+        profile["sandbox_profile_revision"] = "release/2026.09+1"
+    before = env.conversations.get_conversation(session_id)
+    saved_before = env.catalog.get_session_snapshot(session_id)
+
+    response = await _attach(env, session_id, **profile)
+
+    conflict = reason in ("revision changed", "saved revision differs")
+    assert response.status_code == (409 if conflict else 400), response.text
+    assert env.conversations.get_conversation(session_id) == before
+    assert env.catalog.get_session_snapshot(session_id) == saved_before
+    assert env.app.state.managed_launches.get(session_id) is None
+    assert env.recording.allocations == []
 
 
 async def test_attach_refuses_a_provider_other_than_the_saved_profile_s(env):
@@ -644,7 +838,7 @@ async def test_shutdown_hands_a_profiled_launch_to_the_host_it_started(
     await asyncio.wait_for(cancel_managed_launch_tasks(), timeout=10)
 
     assert launch.handoff_host is not None
-    host_id, _ = launch.handoff_host
+    host_id = launch.handoff_host.host_id
     conversation = env.conversations.get_conversation(session_id)
     assert conversation is not None and conversation.host_id == host_id
     assert conversation.labels.get(STARTUP_LABEL) != "failed"

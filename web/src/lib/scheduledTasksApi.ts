@@ -14,12 +14,50 @@ import { authenticatedFetch } from "./identity";
 import { resolvedLocalTimezone } from "./timezones";
 import type { JournalEntry, JournalPlanStep } from "./sessionJournal";
 import { startTimedInteraction } from "./analyticsEmit";
+import {
+  omnigentEventTriggerFromWire,
+  type OmnigentEventTriggerConfig,
+} from "./omnigentEventTriggers";
 import { browserAgentToolsRequestHeaders } from "@/components/BrowserPane/agentTools/preferences";
 
 export const RANDOM_WORKTREE_BASE_REF = "HEAD";
 
 /** The most retries an automation can have, and how many a new one starts with, as on the server. */
 export const MAX_SCHEDULED_TASK_RETRIES = 5;
+/** The most policies an automation can give the sessions its runs start. */
+export const MAX_SCHEDULED_TASK_POLICIES = 16;
+
+/** A policy an automation gives every session its runs start. */
+export interface ScheduledTaskPolicy {
+  /** The policy's name in the session, unique within the automation. */
+  name: string;
+  /** Dotted path of a handler in the policy registry. */
+  handler: string;
+  /** Arguments for a handler that is a factory; absent for one called as it is. */
+  factoryParams?: Record<string, unknown>;
+}
+
+interface ScheduledTaskPolicyWire {
+  name: string;
+  handler: string;
+  factory_params?: Record<string, unknown> | null;
+}
+
+function policyFromWire(wire: ScheduledTaskPolicyWire): ScheduledTaskPolicy {
+  return {
+    name: wire.name,
+    handler: wire.handler,
+    ...(wire.factory_params != null ? { factoryParams: wire.factory_params } : {}),
+  };
+}
+
+function policyToWire(policy: ScheduledTaskPolicy): ScheduledTaskPolicyWire {
+  return {
+    name: policy.name,
+    handler: policy.handler,
+    ...(policy.factoryParams !== undefined ? { factory_params: policy.factoryParams } : {}),
+  };
+}
 export const DEFAULT_SCHEDULED_TASK_RETRIES = 2;
 
 /** What a due run does while the previous run is still going. */
@@ -45,12 +83,23 @@ export type ScheduledTaskViewerRole = "owner" | "viewer";
 export type ScheduledTaskRunStatus =
   "scheduled" | "starting" | "running" | "succeeded" | "failed" | "skipped" | "incomplete";
 
+export interface ScheduledTaskManagedBy {
+  kind: "slack_binding" | "connection_rule";
+  project_id: string;
+  connection_id: string;
+  provider: "slack" | "jira" | "linear" | "github" | "pagerduty";
+  watcher: "current" | "retiring";
+  slack_channel_id: string | null;
+  run_blocked_reason: string | null;
+}
+
 /**
  * A scheduled task, camelCased from the server's `_to_response` shape. The
  * server preserves the JSON key `owner_user_id` for the owning user even though
  * the DB column is `user_id`; it's surfaced here as `ownerUserId`.
  */
 export interface ScheduledTask {
+  readonly managedBy?: ScheduledTaskManagedBy | null;
   id: string;
   name: string;
   prompt: string;
@@ -59,6 +108,8 @@ export interface ScheduledTask {
    * Null for a trigger automation when the server decides when it polls (automations v2).
    */
   rrule: string | null;
+  /** The Omnigent events that run the task instead of its schedule; `null` for other tasks. */
+  triggerConfig?: OmnigentEventTriggerConfig | null;
   /** Owning user, or `null` in single-user / auth-disabled deployments. */
   ownerUserId: string | null;
   agentId: string;
@@ -84,6 +135,8 @@ export interface ScheduledTask {
   overlapMode?: ScheduledTaskOverlapMode;
   /** MCP services every session the automation creates starts with. */
   mcpServices: string[];
+  /** Policies every session a run starts is given; absent on servers without them. */
+  policies?: ScheduledTaskPolicy[];
   /** `"continue"` sends every run's prompt into `sessionId` instead of a new session. */
   sessionMode: ScheduledTaskSessionMode;
   /** The session a `"continue"` task sends to; `null` until its first run creates one. */
@@ -211,7 +264,10 @@ export interface CreateScheduledTaskInput {
   workflowId?: string | null;
   /** This run's specifics for `workflowId`. */
   workflowDetails?: string;
-  rrule: string;
+  /** Required unless `triggerConfig` runs the task on events, for which the server sets one. */
+  rrule?: string;
+  /** Runs the task on Omnigent events, on a server with the `session_triggers` feature on. */
+  triggerConfig?: OmnigentEventTriggerConfig;
   agentId: string;
   timezone?: string;
   modelOverride?: string | null;
@@ -231,6 +287,8 @@ export interface CreateScheduledTaskInput {
   overlapMode?: ScheduledTaskOverlapMode;
   /** MCP services every run starts with; omit for none. */
   mcpServices?: string[];
+  /** Policies every session a run starts is given; omit for none. */
+  policies?: ScheduledTaskPolicy[];
   /** `"continue"` keeps one session across runs; omit for a new session per run. */
   sessionMode?: ScheduledTaskSessionMode;
   /** Host directory (requires hostId), or a repository URL for a sandbox. */
@@ -264,6 +322,8 @@ export interface UpdateScheduledTaskInput {
   name?: string;
   prompt?: string;
   rrule?: string;
+  /** Replaces the task's event trigger; a task with one takes no `rrule`. */
+  triggerConfig?: OmnigentEventTriggerConfig;
   /**
    * Rebind the task to a different agent, switching the harness its future
    * firings run. The server clears `modelOverride` / `reasoningEffort` /
@@ -283,6 +343,8 @@ export interface UpdateScheduledTaskInput {
   overlapMode?: ScheduledTaskOverlapMode;
   /** Replaces the MCP services; `[]` clears them. */
   mcpServices?: string[];
+  /** Replaces the policies; `[]` clears them. */
+  policies?: ScheduledTaskPolicy[];
   sessionMode?: ScheduledTaskSessionMode;
   /** `null` makes a `"continue"` task's next run start the session later runs continue. */
   sessionId?: string | null;
@@ -307,10 +369,13 @@ export interface UpdateScheduledTaskInput {
 
 /** Wire shape of a task row (snake_case), matching `_to_response`. */
 interface ScheduledTaskWire {
+  managed_by?: ScheduledTaskManagedBy | null;
   id: string;
   name: string;
   prompt: string;
   rrule: string | null;
+  // Absent on servers that predate event triggers.
+  trigger_config?: Record<string, unknown> | null;
   owner_user_id: string | null;
   agent_id: string;
   timezone: string;
@@ -326,6 +391,8 @@ interface ScheduledTaskWire {
   max_retries?: number;
   overlap_mode?: ScheduledTaskOverlapMode;
   mcp_services?: string[];
+  // Absent on servers that predate automation policies.
+  policies?: ScheduledTaskPolicyWire[];
   session_mode?: ScheduledTaskSessionMode;
   session_id?: string | null;
   workspace: string | null;
@@ -417,7 +484,9 @@ function taskFromWire(wire: ScheduledTaskWire): ScheduledTask {
     name: wire.name,
     prompt: wire.prompt,
     rrule: wire.rrule,
+    triggerConfig: omnigentEventTriggerFromWire(wire.trigger_config),
     ownerUserId: wire.owner_user_id,
+    managedBy: wire.managed_by,
     agentId: wire.agent_id,
     timezone: wire.timezone,
     createdAt: wire.created_at,
@@ -430,6 +499,7 @@ function taskFromWire(wire: ScheduledTaskWire): ScheduledTask {
     maxRetries: wire.max_retries ?? 0,
     overlapMode: wire.overlap_mode ?? "allow",
     mcpServices: wire.mcp_services ?? [],
+    policies: (wire.policies ?? []).map(policyFromWire),
     sessionMode: wire.session_mode ?? "new",
     sessionId: wire.session_id ?? null,
     workspace: wire.workspace,
@@ -494,13 +564,17 @@ export const SHARED_SCHEDULED_TASKS_PAGE_SIZE = 50;
  * group, ordered by ID. Each task's `viewerRole` is `"viewer"`.
  *
  * @param after - The previous page's `nextCursor`, or `null` for the first page.
+ * @param signal - Cancels the page when its list refresh is abandoned.
  */
 export async function listSharedScheduledTasks(
   after: string | null,
+  signal?: AbortSignal,
+  projectId?: string,
 ): Promise<SharedScheduledTasksPage> {
   const params = new URLSearchParams({ limit: String(SHARED_SCHEDULED_TASKS_PAGE_SIZE) });
   if (after !== null) params.set("after", after);
-  const res = await authenticatedFetch(`/v1/scheduled-tasks/shared?${params}`);
+  if (projectId !== undefined) params.set("project_id", projectId);
+  const res = await authenticatedFetch(`/v1/scheduled-tasks/shared?${params}`, { signal });
   const body = await readJsonOrThrow<{
     scheduled_tasks?: ScheduledTaskWire[];
     next_cursor?: string | null;
@@ -719,9 +793,10 @@ export async function listScheduledTaskRunPullRequests(
 export async function createScheduledTask(input: CreateScheduledTaskInput): Promise<ScheduledTask> {
   const body: Record<string, unknown> = {
     name: input.name,
-    rrule: input.rrule,
     agent_id: input.agentId,
   };
+  if (input.triggerConfig !== undefined) body.trigger_config = input.triggerConfig;
+  else if (input.rrule !== undefined) body.rrule = input.rrule;
   if (input.prompt !== undefined) body.prompt = input.prompt;
   if (input.workflowId) body.workflow_id = input.workflowId;
   if (input.workflowDetails) body.workflow_details = input.workflowDetails;
@@ -738,6 +813,8 @@ export async function createScheduledTask(input: CreateScheduledTaskInput): Prom
     body.overlap_mode = input.overlapMode;
   }
   if (input.mcpServices?.length) body.mcp_services = input.mcpServices;
+  // Only sent when there are some, so a server without the field still accepts the create.
+  if (input.policies?.length) body.policies = input.policies.map(policyToWire);
   if (input.sessionMode !== undefined) body.session_mode = input.sessionMode;
   if (input.baseBranch !== undefined) body.base_branch = input.baseBranch;
   if (input.workspace != null) body.workspace = input.workspace;
@@ -821,7 +898,8 @@ export async function updateScheduledTask(
   const body: Record<string, unknown> = {};
   if (input.name !== undefined) body.name = input.name;
   if (input.prompt !== undefined) body.prompt = input.prompt;
-  if (input.rrule !== undefined) body.rrule = input.rrule;
+  if (input.triggerConfig !== undefined) body.trigger_config = input.triggerConfig;
+  else if (input.rrule !== undefined) body.rrule = input.rrule;
   if (input.agentId !== undefined) body.agent_id = input.agentId;
   if (input.timezone !== undefined) body.timezone = input.timezone;
   if (input.modelOverride !== undefined) body.model_override = input.modelOverride;
@@ -832,6 +910,7 @@ export async function updateScheduledTask(
   if (input.maxRetries !== undefined) body.max_retries = input.maxRetries;
   if (input.overlapMode !== undefined) body.overlap_mode = input.overlapMode;
   if (input.mcpServices !== undefined) body.mcp_services = input.mcpServices;
+  if (input.policies !== undefined) body.policies = input.policies.map(policyToWire);
   if (input.sessionMode !== undefined) body.session_mode = input.sessionMode;
   if (input.baseBranch !== undefined) body.base_branch = input.baseBranch;
   if (input.sessionId !== undefined) body.session_id = input.sessionId;

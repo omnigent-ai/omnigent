@@ -73,13 +73,18 @@ export type FeatureKey =
   | "workspace_content_search"
   | "grid_sessions_display_ui"
   | "automations_v2"
+  // Automations can run on Omnigent session and ticket events (`trigger_config`).
+  | "session_triggers"
   | "automation_run_history_chart"
+  | "automation_random_minute"
   | "splittable_terminal_view_ui"
   | "sidebar_windowed_rows"
+  | "sidebar_owner_filter_all_default"
   | "chat_composer_codemirror"
   | "session_orchestration"
   | "workflows"
   | "session_overview"
+  | "side_chat_anchors"
   | "project_kanban"
   | "vega_lite_charts"
   | "project_repository_creation"
@@ -87,12 +92,12 @@ export type FeatureKey =
   | "workspace_api_server_access"
   | "quick_pick_palette"
   | "floating_composer"
+  | "factory_home_ideas"
   | "workspace_sidebar_v2"
-  | "sidebar_saved_views"
   | "chrome_browser"
-  | "floating_panes"
   | "spaces"
   | "pull_requests_v2"
+  | "pull_request_metadata_sdk"
   | "pull_request_open_in_omnigent"
   | "shared_session_updates_socket"
   | "reduced_ui_polling"
@@ -100,7 +105,9 @@ export type FeatureKey =
   | "terminal_theme_colors"
   | "terminal_file_upload"
   | "comparison_patch_diffs"
-  | "github_read_budget";
+  | "github_read_budget"
+  | "inbox_subagent_read_only"
+  | "main_session";
 
 /** Deployment-wide release-feature values advertised by the server. */
 export type FeatureValues = Record<string, boolean>;
@@ -115,9 +122,16 @@ export function parseSiblingSessionDestinations(value: unknown): SiblingSessionD
 
 /** Shape of the response from ``GET /v1/info``. */
 export interface ServerInfo {
+  /** Memory is available to the current user. */
+  memory?: boolean;
+  /** The memory backend supports ranked search. */
+  memory_search?: boolean;
   /** Ticket routes may serve an enabled project owner, independent of the viewer’s flag. */
   factory_available?: boolean;
   ticket_activity_push?: boolean;
+  factory_project_updates?: boolean;
+  /** The per-project updates socket pushes `settings_changed` to an opted-in owner. */
+  factory_project_settings_changes?: boolean;
   /** The server enforces the browser's Admin view cookie; absent on older servers. */
   admin_view?: boolean;
   sibling_sessions?: boolean;
@@ -222,6 +236,12 @@ export interface ServerInfo {
   /** Public permission ceiling; older servers support Read only. */
   public_sharing_max_level?: "read" | "edit";
   /**
+   * Whether comment-level grants (``LEVEL_COMMENT``) may be created. Drives
+   * the Share modal's "Commenter" option; the server rejects the grant when
+   * off. Fails closed to ``false`` — a missing field means an older server.
+   */
+  comment_sharing_enabled: boolean;
+  /**
    * Installed omnigent server version (same value as ``/api/version``),
    * e.g. ``"0.3.0.dev0"``. Shown in the session info popover's version
    * footer. ``null`` only when the probe failed (the OFF sentinel) — a
@@ -311,6 +331,8 @@ export interface ServerInfo {
   project_mute?: boolean;
   /** Project create accepts Factory intent and validates its runtime target. */
   factory_project_runtime_validation?: boolean;
+  /** Factory roles without their own agent or harness inherit the project mode. */
+  factory_project_permission_modes?: boolean;
   /**
    * True when scheduled tasks accept ``session_mode`` and ``session_id``.
    * Older servers reject the fields, so the automation dialog hides its
@@ -372,6 +394,11 @@ export interface ServerInfo {
    * ``false``.
    */
   move_to_managed_sandbox?: boolean;
+  /**
+   * True when ``POST /v1/sessions/{id}/managed-host`` accepts a sandbox profile
+   * for a session with no host; older servers reject the field. Fails to ``false``.
+   */
+  managed_host_sandbox_profile?: boolean;
   /**
    * True when the server stores user agents (``omnigent agent add``,
    * ``GET /v1/agents?scope=user``). Gates the picker's "my agents" source
@@ -483,6 +510,12 @@ export interface ServerInfo {
    */
   inbox_mark_all_read?: boolean;
   /**
+   * The same batch call takes ``dismiss: true`` and closes open (unread or
+   * read) items with the ``not_now`` resolution, atomically open-only; absent
+   * on older servers (off).
+   */
+  inbox_dismiss_all?: boolean;
+  /**
    * Automations shared with the viewer can be listed (``/v1/scheduled-tasks/shared``);
    * absent on older servers (off), including some that advertise sharing.
    */
@@ -507,6 +540,11 @@ export interface ServerInfo {
    * scheduler and the `automation_retries` release feature; absent on older servers (off).
    */
   scheduled_task_retries?: boolean;
+  /**
+   * True when scheduled tasks accept `policies`, which needs the `automation_policies`
+   * release feature; absent on older servers (off).
+   */
+  scheduled_task_policies?: boolean;
   /**
    * The `overlap_mode` values scheduled tasks accept. More than `allow` needs the database
    * scheduler and the `automation_overlap_mode` release feature; absent or empty on older
@@ -650,6 +688,7 @@ export const FALLBACK_SERVER_INFO: ServerInfo = {
   sharing_mode: "on",
   public_sharing_enabled: true,
   public_sharing_max_level: "read",
+  comment_sharing_enabled: false,
   server_version: null,
   smart_routing_enabled: false,
   smart_routing_sources: { external: false, oss: false },
@@ -665,6 +704,7 @@ export const FALLBACK_SERVER_INFO: ServerInfo = {
   session_mute: false,
   project_mute: false,
   factory_project_runtime_validation: false,
+  factory_project_permission_modes: false,
   scheduled_task_session_modes: false,
   session_create_permission_modes: false,
   session_create_workflow_id: false,
@@ -678,6 +718,7 @@ export const FALLBACK_SERVER_INFO: ServerInfo = {
   request_managed_sandbox_host_id: false,
   session_fork_workspaces: false,
   move_to_managed_sandbox: false,
+  managed_host_sandbox_profile: false,
   comment_anchor_metadata: false,
   branding: null,
   picker: UNRESTRICTED_PICKER,
@@ -887,6 +928,8 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
       const smartRoutingEnabled = data.smart_routing_enabled === true;
       const harnessInstallEnabled = data.harness_install_enabled === true;
       cachedServerInfo = {
+        memory: data.memory === true,
+        memory_search: data.memory_search === true,
         factory_available: data.factory_available === true,
         sibling_sessions: data.sibling_sessions === true,
         session_nest_moves: data.session_nest_moves === true,
@@ -903,6 +946,8 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
         durable_initial_input: data.durable_initial_input === true,
         factory_ticket_events_newest_first: data.factory_ticket_events_newest_first === true,
         ticket_activity_push: data.ticket_activity_push === true,
+        factory_project_updates: data.factory_project_updates === true,
+        factory_project_settings_changes: data.factory_project_settings_changes === true,
         sandbox_provider: typeof data.sandbox_provider === "string" ? data.sandbox_provider : null,
         sandbox_providers: Array.isArray(data.sandbox_providers)
           ? data.sandbox_providers.filter((p): p is string => typeof p === "string")
@@ -922,6 +967,7 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
         // Fail open: only an explicit false disables the public toggle.
         public_sharing_enabled: data.public_sharing_enabled !== false,
         public_sharing_max_level: data.public_sharing_max_level === "edit" ? "edit" : "read",
+        comment_sharing_enabled: data.comment_sharing_enabled === true,
         server_version: typeof data.server_version === "string" ? data.server_version : null,
         smart_routing_enabled: smartRoutingEnabled,
         smart_routing_sources: parseSmartRoutingSources(
@@ -942,6 +988,7 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
         session_mute: data.session_mute === true,
         project_mute: data.project_mute === true,
         factory_project_runtime_validation: data.factory_project_runtime_validation === true,
+        factory_project_permission_modes: data.factory_project_permission_modes === true,
         scheduled_task_session_modes: data.scheduled_task_session_modes === true,
         session_create_permission_modes: data.session_create_permission_modes === true,
         session_create_workflow_id: data.session_create_workflow_id === true,
@@ -968,6 +1015,7 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
         request_managed_sandbox_host_id: data.request_managed_sandbox_host_id === true,
         session_fork_workspaces: data.session_fork_workspaces === true,
         move_to_managed_sandbox: data.move_to_managed_sandbox === true,
+        managed_host_sandbox_profile: data.managed_host_sandbox_profile === true,
         agent_install: data.agent_install === true,
         agent_detail: data.agent_detail === true,
         agent_config_edit: data.agent_config_edit === true,
@@ -1001,11 +1049,13 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
         scheduled_task_sharing: data.scheduled_task_sharing === true,
         inbox_items_available: data.inbox_items_available === true,
         inbox_mark_all_read: data.inbox_mark_all_read === true,
+        inbox_dismiss_all: data.inbox_dismiss_all === true,
         scheduled_task_shared_with_me: data.scheduled_task_shared_with_me === true,
         scheduled_task_run_pull_requests: data.scheduled_task_run_pull_requests === true,
         chrome_browser_profile_setup: data.chrome_browser_profile_setup === true,
         scheduled_task_clone: data.scheduled_task_clone === true,
         scheduled_task_retries: data.scheduled_task_retries === true,
+        scheduled_task_policies: data.scheduled_task_policies === true,
         scheduled_task_overlap_modes: Array.isArray(data.scheduled_task_overlap_modes)
           ? data.scheduled_task_overlap_modes.filter(
               (mode): mode is string => typeof mode === "string",
@@ -1098,6 +1148,7 @@ export function isSharingOff(info: ServerInfo | "loading"): boolean {
  * provider still reads sensibly without a frontend change.
  */
 const SANDBOX_PROVIDER_NAMES: Record<string, string> = {
+  agent_sandbox: "Agent",
   modal: "Modal",
   lakebox: "Databricks",
   daytona: "Daytona",
@@ -1115,7 +1166,8 @@ const SANDBOX_PROVIDER_NAMES: Record<string, string> = {
 export function sandboxOptionLabel(provider: string | null): string {
   if (!provider) return "New Sandbox";
   const name =
-    SANDBOX_PROVIDER_NAMES[provider] ?? provider.charAt(0).toUpperCase() + provider.slice(1);
+    SANDBOX_PROVIDER_NAMES[provider] ??
+    provider.replace(/(?:^|_)+([^_]|$)/g, (_, c, i) => `${i && c ? " " : ""}${c.toUpperCase()}`);
   return `${name} Sandbox`;
 }
 

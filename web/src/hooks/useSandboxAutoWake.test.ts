@@ -116,13 +116,17 @@ describe("canAutoWakeSandbox", () => {
 
 describe("useSandboxPrewarmOnTyping", () => {
   /** The open session's auto-wake listener beside a composer's prewarm on typing. */
-  function renderPrewarm(sessionId: string, initialCanWake: boolean | null = true) {
+  function renderPrewarm(
+    sessionId: string,
+    initialCanWake: boolean | null = true,
+    skip?: (typedText: string) => boolean,
+  ) {
     const wake = vi.fn();
     let draft = "";
     const hook = renderHook(
       ({ id, canWake }: Props) => {
         useSandboxAutoWake(id, canWake, wake);
-        return useSandboxPrewarmOnTyping(id, draft);
+        return useSandboxPrewarmOnTyping(id, draft, skip);
       },
       { initialProps: { id: sessionId, canWake: initialCanWake } },
     );
@@ -147,10 +151,19 @@ describe("useSandboxPrewarmOnTyping", () => {
 
   it("warms the sandbox once a typed prompt passes five characters", () => {
     const { wake, type } = renderPrewarm("a");
-    for (const text of ["H", "Hello", "  Hello  ", "/model", "/compact the transcript"]) type(text);
+    for (const text of ["H", "Hello", "  Hello  "]) type(text);
     expect(wake).not.toHaveBeenCalled();
 
     type("Hello!");
+    expect(wake).toHaveBeenCalledTimes(1);
+  });
+
+  it("skips text the caller's predicate accepts without using up the draft's request", () => {
+    const { wake, type } = renderPrewarm("a", true, (text) => text === "/context");
+    type("/context");
+    expect(wake).not.toHaveBeenCalled();
+
+    type("/compact the transcript");
     expect(wake).toHaveBeenCalledTimes(1);
   });
 

@@ -13,7 +13,7 @@ from connectrpc.errors import ConnectError
 
 from omnigent.api.workspace.v1alpha1 import workspace_pb2 as pb
 from omnigent.host.git_worktree import WorktreeError, validate_branch_name
-from omnigent.runner import pr_resource
+from omnigent.runner import github_etag_reads, pr_resource
 from omnigent.runner.github_lookup import MAX_PULL_REQUEST_URLS
 from omnigent.runner.github_review_fields import (
     COMMENT_KINDS,
@@ -127,7 +127,11 @@ def refuse_unserved_request(method: str, request: Any) -> None:
     elif method == "LookupPullRequest":
         reason = _named_url_refusal(request.pr_url)
     elif method == "GetPullRequestListStats":
-        reason = _list_stats_refusal(request.pr_urls)
+        reason = (
+            _list_stats_refusal(request.pr_urls)
+            or _revalidate_refusal(request)
+            or _fields_refusal(request)
+        )
     elif method == "ListBranchPullRequests":
         reason = _branch_refusal(request.branch)
     elif (
@@ -187,6 +191,66 @@ def _list_stats_refusal(pr_urls: Any) -> str | None:
     if not 1 <= len(pr_urls) <= MAX_PULL_REQUEST_URLS:
         return f"Ask for 1 to {MAX_PULL_REQUEST_URLS} pull requests"
     return next(filter(None, (_named_url_refusal(url) for url in pr_urls)), None)
+
+
+def _revalidate_refusal(request: Any) -> str | None:
+    """Why a list-stats call's revalidation fields are malformed, or ``None``."""
+    validators = getattr(request, "validators", None) or {}
+    revalidate = getattr(request, "revalidate", False) is True
+    if (revalidate or validators) and getattr(
+        request, "pull_request_metadata_sdk", False
+    ) is not True:
+        return "Revalidation is only for the pull request metadata client"
+    if validators and not revalidate:
+        return "Validators need revalidate"
+    # Sized before anything walks it: at most one entry per pull request asked about.
+    if len(validators) > MAX_PULL_REQUEST_URLS:
+        return f"Expected at most {MAX_PULL_REQUEST_URLS} validators"
+    urls = set(request.pr_urls)
+    for url, entry in validators.items():
+        if url not in urls:
+            return "Each validator must name a pull request the call asks about"
+        reason = _validators_refusal(entry)
+        if reason is not None:
+            return reason
+    return None
+
+
+# The list fields a cold fill can read, by their enum values.
+_LIST_FIELDS = frozenset(
+    {
+        pb.PULL_REQUEST_LIST_FIELD_TITLE,
+        pb.PULL_REQUEST_LIST_FIELD_AUTHOR,
+        pb.PULL_REQUEST_LIST_FIELD_REVIEWERS,
+        pb.PULL_REQUEST_LIST_FIELD_LABELS,
+    }
+)
+
+
+def _fields_refusal(request: Any) -> str | None:
+    """Why a list-stats call's cold-fill ``fields`` are malformed, or ``None``."""
+    fields = list(getattr(request, "fields", None) or [])
+    if not fields:
+        return None
+    if getattr(request, "pull_request_metadata_sdk", False) is not True:
+        return "List fields are only for the pull request metadata client"
+    if getattr(request, "revalidate", False) is True:
+        return "Ask for list fields or revalidate, not both"
+    if any(field not in _LIST_FIELDS for field in fields):
+        return "Expected each list field to be title, author, reviewers or labels"
+    if len(set(fields)) != len(fields):
+        return "Ask for each list field once"
+    return None
+
+
+def _validators_refusal(entry: Any) -> str | None:
+    if entry.pull and not github_etag_reads.valid_entity_tag(entry.pull):
+        return "Expected the pull ETag to be an entity tag of at most 512 characters"
+    if entry.head_sha and not github_etag_reads.COMMIT_SHA.fullmatch(entry.head_sha):
+        return "Expected head_sha to be a full commit SHA"
+    if entry.base_ref:
+        return _branch_refusal(entry.base_ref)
+    return None
 
 
 def _branch_refusal(branch: str) -> str | None:

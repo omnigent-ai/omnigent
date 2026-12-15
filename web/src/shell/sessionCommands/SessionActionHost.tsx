@@ -200,11 +200,15 @@ function SessionActionRunner({
       {picker === "move-to-project" && commandAvailable && (
         <MoveToProjectPicker
           currentProject={facts?.currentProject ?? null}
-          onPick={(project) => {
+          onPick={(project, projectId) => {
             const current = latest.current.facts;
             if (!current || !sessionCommand(current, "move-to-project").availability.available)
               return;
-            moveToProject.mutate({ id: conversation.id, project });
+            moveToProject.mutate({
+              id: conversation.id,
+              project,
+              ...(projectId ? { projectId } : {}),
+            });
             setPicker(null);
           }}
           onClose={() => setPicker(null)}

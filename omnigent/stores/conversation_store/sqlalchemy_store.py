@@ -24,6 +24,7 @@ from sqlalchemy import (
     case,
     delete,
     desc,
+    false,
     func,
     insert,
     inspect,
@@ -33,6 +34,8 @@ from sqlalchemy import (
     select,
     text,
     tuple_,
+    type_coerce,
+    union_all,
     update,
 )
 from sqlalchemy.engine import CursorResult, Row
@@ -41,6 +44,11 @@ from sqlalchemy.orm import QueryableAttribute, Session, load_only
 from sqlalchemy.orm.attributes import flag_modified
 
 from omnigent._wrapper_labels import UI_MODE_LABEL_KEY, WRAPPER_LABEL_KEY
+from omnigent.chrome_browser_desktop_binding import (
+    FOREIGN_INPUT_LABEL_KEY,
+    PROVENANCE_TRACKED_LABEL_KEY,
+    RETIRED_PROVENANCE_TRACKED_LABEL_KEY,
+)
 from omnigent.db.account_authority import AccountAuthority, require_active_account
 from omnigent.db.compression import encode as compress_text
 from omnigent.db.converters import sql_agent_to_entity
@@ -56,23 +64,28 @@ from omnigent.db.db_models import (
     SqlPolicy,
     SqlPreference,
     SqlProject,
+    SqlProjectIdentity,
     SqlSessionPermission,
     SqlUser,
     SqlUserDailyCost,
     current_workspace_id,
+    id_bytes_to_hex,
     uuid_to_bytes,
 )
 from omnigent.db.enum_codecs import (
+    ITEM_STATUS,
     decode_item_status,
     decode_item_type,
     decode_session_live_status,
     encode_agent_kind,
     encode_conversation_kind,
+    encode_host_status,
     encode_item_status,
     encode_item_type,
     encode_policy_scope,
     encode_session_live_status,
 )
+from omnigent.db.keyset import keyset_after
 from omnigent.db.query_context import query_name_scope
 from omnigent.db.utils import (
     SchemaPolicy,
@@ -95,6 +108,7 @@ from omnigent.db.utils import (
     strip_nul_bytes,
 )
 from omnigent.entities import (
+    Agent,
     Conversation,
     ConversationItem,
     MessageData,
@@ -106,6 +120,7 @@ from omnigent.entities import (
 from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
 from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper_label
 from omnigent.native.session_todos import validate_session_todos
+from omnigent.server.feature_flags import bounded_store_reads_enabled
 from omnigent.session_import.models import IMPORT_SOURCE_LABEL_KEY
 from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL
 from omnigent.session_recovery import (
@@ -118,8 +133,11 @@ from omnigent.stores.automatic_updates import EXPIRED_AUTOMATIC_LABEL
 from omnigent.stores.conversation_store import (
     _FORK_ONLY_DROPPED_LABEL_KEYS,
     _INSTANCE_SCOPED_LABEL_KEYS,
+    _INSTANCE_SCOPED_LABEL_PREFIXES,
     _SANDBOX_REPO_LABEL_KEY,
+    _SANDBOX_REQUESTED_HOST_ID_LABEL_KEY,
     ARCHIVED_AT_LABEL_KEY,
+    AUTO_COMPACT_WINDOW_LABEL_KEY,
     CREATED_BY_SESSION_LABEL_KEY,
     FACTORY_STOPPED_BY_LABEL_KEY,
     FAMILY_PIN_LABEL_PREFIX,
@@ -131,13 +149,15 @@ from omnigent.stores.conversation_store import (
     LOOP_TIMER_SUPERSEDED_LABEL_KEY,
     MAX_PENDING_INPUTS,
     MAX_SESSION_FAMILY_MEMBERS,
+    MAX_STORED_PENDING_INPUTS,
     MUTED_LABEL_KEY,
     PENDING_INPUT_RESPONSE_ID,
     PINNED_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
-    PROJECT_LABEL_KEY,
+    RETIRED_PROJECT_LABEL_KEY,
     ROLE_APPROVAL_REQUIRED_LABEL_KEY,
+    ROLE_LAUNCH_WITHDRAWN_LABEL_KEY,
     RUN_INTERRUPTED_AT_LABEL_KEY,
     SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
     SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
@@ -146,12 +166,18 @@ from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_RUN_LABEL_KEY,
     SIDE_CHAT_COPY_ID_PREFIX_LEN,
     SIDE_CHAT_LABEL_KEY,
+    STARTUP_FAILURE_DETAIL_LABEL_KEYS,
+    STARTUP_FAILURE_SETTLED_BY_LABEL,
     STARTUP_LABEL,
+    STARTUP_SETTLED_BY_LABEL,
+    STARTUP_WITHDRAWN,
     STUCK_LABEL_KEY,
     STUCK_NOTIFIED_LABEL_KEY,
+    BoundedSessionOwner,
     ConcurrentLabelInsert,
     ConversationAlreadyExistsError,
     ConversationNotFoundError,
+    ConversationPlacement,
     ConversationStore,
     ConversationUpdateResult,
     CreatedSession,
@@ -167,7 +193,9 @@ from omnigent.stores.conversation_store import (
     SessionConnectivity,
     SessionTodosUpdate,
     SpawnTreeUsage,
+    StartupAttemptSuperseded,
     family_pinned_label_key,
+    pending_input_is_waiting,
     pinned_label_key,
     runner_seen_is_fresh,
 )
@@ -183,7 +211,26 @@ from omnigent.stores.conversation_store.overrides import (
 from omnigent.stores.conversation_store.overrides import (
     encode_session_overrides as _encode_session_overrides,
 )
-from omnigent.stores.host_store import delete_unused_host_in_session, lock_host_for_binding
+from omnigent.stores.factory_delivery import (
+    RECEIPT_LABEL_PREFIX,
+    RECEIPT_LABEL_PREFIX_END,
+    FactoryDeliveryCollision,
+    FactoryDeliveryDeferred,
+    delivery_fingerprint,
+    delivery_matches,
+    receipt_bucket,
+    receipt_exists,
+    reserve_receipt,
+)
+from omnigent.stores.host_store import (
+    HOST_LIVENESS_TTL_S,
+    Host,
+    delete_host_in_session,
+    delete_unused_host_in_session,
+    host_has_bindings_in_session,
+    host_is_live,
+    lock_host_for_binding,
+)
 from omnigent.stores.sandbox_profile_store import (
     PROFILE_LABEL_KEYS,
     PROFILE_LABEL_PREFIX,
@@ -209,6 +256,11 @@ _logger = logging.getLogger(__name__)
 
 _DELETE_METADATA_BATCH_SIZE = 100
 _DELETE_LABEL_BATCH_SIZE = 100
+_LABEL_KEY_BATCH_SIZE = 500
+_USAGE_METADATA_BATCH_SIZE = 500
+# Remembered external ids checked per call. An id past the bound is not reported present,
+# so its session is read again, which is safe.
+_MAX_EXTERNAL_ID_PROBES = 200
 _FAMILY_READ_BATCH_SIZE = 10
 # Children one sub-agent label lookup statement examines, and matches one hydration reads.
 _CHILD_LABEL_WINDOW = 500
@@ -226,6 +278,7 @@ _RECOVERY_LABEL_KEYS = tuple(
 _SESSION_TODOS_STATE_KEY = "_omnigent_native_plan_snapshot_v1"
 _RUNNER_BINDING_LIMIT = 200
 _RUNNER_HOST_LOOKUP_LIMIT = 10_000
+_RUNNER_HOST_PAGE_SIZE = 500
 
 
 def _decode_session_state(
@@ -665,11 +718,30 @@ def _upsert_labels(
     # writer can overflow ``String(256)`` and raise ``DataError`` on
     # PostgreSQL. Creation paths prepare once before both persistence and
     # response construction; all other writers normalize at this boundary.
-    _upsert_prepared_labels(
-        session,
-        conversation_id,
-        _prepare_label_updates(updates),
-        updated_at,
+    prepared = _prepare_label_updates(updates)
+    clear_claim = (
+        prepared.get(STARTUP_LABEL) == "pending" and prepared.get(STARTUP_SETTLED_BY_LABEL) == ""
+    )
+    if clear_claim:
+        del prepared[STARTUP_SETTLED_BY_LABEL]
+    _upsert_prepared_labels(session, conversation_id, prepared, updated_at)
+    # Launch resets own cleanup. Saving an ordinary message writes ready
+    # only when startup is absent, so it has no failure to clear.
+    if prepared.get(STARTUP_LABEL) == "pending":
+        _clear_launch_failure(session, conversation_id, clear_claim=clear_claim)
+
+
+def _clear_launch_failure(session: Session, conversation_id: str, *, clear_claim: bool) -> None:
+    """Drop the previous attempt's details while holding the startup label lock."""
+    keys = STARTUP_FAILURE_DETAIL_LABEL_KEYS
+    if clear_claim:
+        keys = (*keys, STARTUP_SETTLED_BY_LABEL)
+    session.execute(
+        delete(SqlConversationLabel).where(
+            SqlConversationLabel.workspace_id == current_workspace_id(),
+            SqlConversationLabel.conversation_id == conversation_id,
+            SqlConversationLabel.key.in_(keys),
+        )
     )
 
 
@@ -734,7 +806,7 @@ def _upsert_prepared_labels(
     updates: dict[str, str],
     updated_at: int,
     *,
-    known_changed: bool = False,
+    skip_pre_read: bool = False,
 ) -> None:
     """UPSERT label values already normalized for the persistence schema.
 
@@ -744,13 +816,13 @@ def _upsert_prepared_labels(
     skip the write entirely when the whole batch already matches; other
     dialects' ``merge`` fallback restamps every key in a batch it writes.
 
-    :param known_changed: The caller already read these keys and passes only
-        values that differ, so the pre-write read is skipped.
+    :param skip_pre_read: Write directly when the caller already checked the keys
+        or needs the dialect's atomic upsert regardless of their current values.
     """
     if not updates:
         return
     dialect = session.bind.dialect.name if session.bind is not None else ""
-    if not known_changed and not _upsert_skips_unchanged_rows(dialect):
+    if not skip_pre_read and not _upsert_skips_unchanged_rows(dialect):
         stored = _stored_label_values(session, conversation_id, list(updates))
         if all(
             stored.get(key) == value and not _label_stamp_is_read(key)
@@ -866,6 +938,24 @@ _SELECT_METADATA_ROWS = select(*_row_columns(SqlConversationMetadata)).where(
     _CONVERSATION_METADATA.c.workspace_id == bindparam("workspace_id"),
     _CONVERSATION_METADATA.c.id.in_(bindparam("conversation_ids", expanding=True)),
 )
+
+
+def _external_session_probe(external_session_id: str, workspace_id: int) -> Select:
+    """The metadata lookup for the conversation recording an external session id.
+
+    External ids are not unique, so an ``IN`` lookup could read every duplicate row. One
+    row is enough: the candidate it finds is then read by primary key before it counts.
+    """
+    return (
+        select(SqlConversationMetadata.id)
+        .where(
+            SqlConversationMetadata.workspace_id == workspace_id,
+            SqlConversationMetadata.external_session_id == external_session_id,
+        )
+        .limit(1)
+    )
+
+
 # Policy and Plan writers share one state blob; unrelated metadata stays deferred.
 _SELECT_SESSION_STATE_ROW = (
     select(SqlConversationMetadata)
@@ -875,6 +965,10 @@ _SELECT_SESSION_STATE_ROW = (
         SqlConversationMetadata.id == bindparam("conversation_id"),
     )
 )
+_ORDINARY_LABEL_RANGES = (
+    _CONVERSATION_LABELS.c.key < bindparam("receipt_prefix", RECEIPT_LABEL_PREFIX),
+    _CONVERSATION_LABELS.c.key >= bindparam("receipt_prefix_end", RECEIPT_LABEL_PREFIX_END),
+)
 _SELECT_LABELS = select(_CONVERSATION_LABELS.c.key, _CONVERSATION_LABELS.c.value).where(
     _CONVERSATION_LABELS.c.workspace_id == bindparam("workspace_id"),
     _CONVERSATION_LABELS.c.conversation_id == bindparam("conversation_id"),
@@ -882,16 +976,22 @@ _SELECT_LABELS = select(_CONVERSATION_LABELS.c.key, _CONVERSATION_LABELS.c.value
 _SELECT_LABELS_WITH_KEYS = _SELECT_LABELS.where(
     _CONVERSATION_LABELS.c.key.in_(bindparam("keys", expanding=True))
 )
-_SELECT_BULK_LABELS = select(
-    _CONVERSATION_LABELS.c.conversation_id,
+_SELECT_LABELS = _SELECT_LABELS.where(or_(*_ORDINARY_LABEL_RANGES))
+_SELECT_BULK_LABEL_ROWS = select(
+    # Raw bytes, converted once per conversation instead of once per label row.
+    type_coerce(_CONVERSATION_LABELS.c.conversation_id, LargeBinary),
     _CONVERSATION_LABELS.c.key,
     _CONVERSATION_LABELS.c.value,
 ).where(
     _CONVERSATION_LABELS.c.workspace_id == bindparam("workspace_id"),
     _CONVERSATION_LABELS.c.conversation_id.in_(bindparam("conversation_ids", expanding=True)),
 )
-_SELECT_BULK_LABELS_WITH_KEYS = _SELECT_BULK_LABELS.where(
+_SELECT_BULK_LABELS_WITH_KEYS = _SELECT_BULK_LABEL_ROWS.where(
     _CONVERSATION_LABELS.c.key.in_(bindparam("keys", expanding=True))
+)
+# Separate disjoint ranges keep bulk IN reads from scanning the receipt interval.
+_SELECT_BULK_LABELS = union_all(
+    *(_SELECT_BULK_LABEL_ROWS.where(key_range) for key_range in _ORDINARY_LABEL_RANGES)
 )
 _SELECT_ITEM_ROWS = select(
     _CONVERSATION_ITEMS.c.id,
@@ -907,6 +1007,30 @@ _SELECT_ITEM_ROWS = select(
     _CONVERSATION_ITEMS.c.conversation_id == bindparam("conversation_id"),
     _CONVERSATION_ITEMS.c.response_id != PENDING_INPUT_RESPONSE_ID,
 )
+_SELECT_PENDING_INPUTS_TO_SETTLE = (
+    select(SqlConversationItem)
+    .options(load_only(SqlConversationItem.id, SqlConversationItem.status))
+    .where(
+        SqlConversationItem.workspace_id == bindparam("workspace_id"),
+        SqlConversationItem.conversation_id == bindparam("conversation_id"),
+        SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
+    )
+    .order_by(SqlConversationItem.id)
+    .limit(MAX_STORED_PENDING_INPUTS + 1)
+)
+
+
+def _pending_inputs_to_settle(session: Session, conversation_id: str) -> list[SqlConversationItem]:
+    """Read at most one queue plus an overflow sentinel under the conversation lock."""
+    rows = list(
+        session.scalars(
+            _SELECT_PENDING_INPUTS_TO_SETTLE,
+            {"workspace_id": current_workspace_id(), "conversation_id": conversation_id},
+        )
+    )
+    if len(rows) > MAX_STORED_PENDING_INPUTS:
+        raise OmnigentError("Too many startup inputs to settle", code=ErrorCode.CONFLICT)
+    return rows
 
 
 def _fetch_labels(
@@ -914,6 +1038,7 @@ def _fetch_labels(
     conversation_id: str,
     *,
     keys: tuple[str, ...] | None = None,
+    for_update: bool = False,
 ) -> dict[str, str]:
     """
     Load guardrails labels for a conversation, optionally restricted to exact keys.
@@ -925,6 +1050,7 @@ def _fetch_labels(
     :param session: The active SQLAlchemy session.
     :param conversation_id: Unique conversation identifier,
         e.g. ``"conv_abc123"``.
+    :param for_update: Lock the selected labels until the transaction ends.
     :returns: Mapping from label key to value (string-typed).
         Empty dict when no rows match.
     """
@@ -938,6 +1064,8 @@ def _fetch_labels(
     if keys is not None:
         statement = _SELECT_LABELS_WITH_KEYS
         params["keys"] = list(keys)
+    if for_update:
+        statement = statement.with_for_update()
     with query_name_scope("omnigent.conversation_store.select_conversation_labels"):
         rows = session.execute(statement, params).tuples().all()
     return {key: value for key, value in rows if not key.startswith(RECOVERY_LABEL_PREFIX)}
@@ -1003,7 +1131,7 @@ def _fetch_labels_bulk(
     Load labels for many conversations in a single query.
 
     Used by ``list_conversations`` to avoid an N+1 fan-out.
-    Empty input returns an empty map without touching the
+    Empty input or empty keys return an empty map without touching the
     database.
 
     :param session: The active SQLAlchemy session.
@@ -1016,25 +1144,24 @@ def _fetch_labels_bulk(
         Conversations with no label rows are absent from the
         outer map (callers should default to ``{}``).
     """
-    if not conversation_ids:
+    if not conversation_ids or keys == ():
         return {}
     params: dict[str, Any] = {
         "workspace_id": current_workspace_id(),
         "conversation_ids": list(conversation_ids),
     }
-    statement = _SELECT_BULK_LABELS
+    statement = _SELECT_BULK_LABELS_WITH_KEYS if keys is not None else _SELECT_BULK_LABELS
     if keys is not None:
-        statement = _SELECT_BULK_LABELS_WITH_KEYS
         params["keys"] = list(keys)
     rows = session.execute(statement, params).all()
-    out: dict[str, dict[str, str]] = {}
-    for conv_id, key, value in rows:
+    by_raw_id: dict[bytes, dict[str, str]] = {}
+    for raw_id, key, value in rows:
         # Recovery pages opt into the expiry count; ordinary reads keep it private.
         if not key.startswith(RECOVERY_LABEL_PREFIX) or (
             key == EXPIRED_AUTOMATIC_LABEL and keys is not None and key in keys
         ):
-            out.setdefault(conv_id, {})[key] = value
-    return out
+            by_raw_id.setdefault(raw_id, {})[key] = value
+    return {cast(str, id_bytes_to_hex(raw_id)): labels for raw_id, labels in by_raw_id.items()}
 
 
 def _read_session_recovery(session: Session, conversation_id: str) -> SessionRecovery | None:
@@ -1157,6 +1284,74 @@ def _fetch_search_snippets(
         if snippet is not None:
             out[conv_id] = snippet
     return out
+
+
+def _waiting_input_status_codes(startup_state: str | None) -> list[int]:
+    return [
+        code
+        for status, code in ITEM_STATUS.items()
+        if pending_input_is_waiting(status, startup_state)
+    ]
+
+
+_PENDING_INPUT_TRANSACTION_ROWS = 101
+
+
+def _count_waiting_inputs(
+    session: Session,
+    conversation_id: str,
+    startup_state: str | None,
+    *,
+    limit: int = MAX_PENDING_INPUTS,
+) -> int:
+    count = 0
+    for status in _waiting_input_status_codes(startup_state):
+        count += len(
+            list(
+                session.scalars(
+                    _pending_input_status_query(
+                        conversation_id, status, limit - count
+                    ).with_only_columns(SqlConversationItem.id)
+                )
+            )
+        )
+        if count == limit:
+            break
+    return count
+
+
+def _pending_input_status_query(conversation_id: str, status: int, limit: int) -> Select:
+    return (
+        select(SqlConversationItem)
+        .where(
+            SqlConversationItem.workspace_id == current_workspace_id(),
+            SqlConversationItem.conversation_id == conversation_id,
+            SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
+            SqlConversationItem.status == status,
+        )
+        .order_by(SqlConversationItem.position, SqlConversationItem.id)
+        .limit(limit)
+    )
+
+
+def _read_pending_input_statuses(
+    session: Session, conversation_id: str, statuses: list[int], limit: int, failed_limit: int = 0
+) -> list[SqlConversationItem]:
+    if not statuses:
+        return []
+    queries = [_pending_input_status_query(conversation_id, status, limit) for status in statuses]
+    if failed_limit:
+        queries.append(
+            _pending_input_status_query(
+                conversation_id, encode_item_status("failed"), failed_limit
+            ).order_by(SqlConversationItem.created_at)
+        )
+    combined = union_all(*(select(part.subquery()) for part in queries))
+    if failed_limit:
+        combined = combined.limit(_LIST_ITEMS_MAX_ROWS_PER_STATEMENT)
+    query = select(SqlConversationItem).from_statement(combined)
+    rows = sorted(session.scalars(query), key=lambda row: (row.position, row.id))
+    return rows if failed_limit else rows[:limit]
 
 
 # Per-query bound-parameter ceilings: Cloudflare D1 caps a single query at
@@ -1357,16 +1552,17 @@ def _latest_message_items_query(
 
     Ranks only ``(conversation_id, position)``, which
     ``ix_conversation_items_conv_type_position`` covers, so the window scan never
-    touches item payloads. It then joins the top-N keys back on
-    ``(workspace_id, conversation_id, position)`` to load the projected columns
-    for just those rows. The heavy ``search_text`` column is omitted because the
+    touches item payloads. It then loads the projected columns for just the
+    top-N ``(conversation_id, position)`` keys, each by an exact index lookup.
+    A join, or an ``ORDER BY``, lets SQLite drive from a wider index instead and
+    read every item of the conversations, or of the workspace. Rows come
+    unordered. The heavy ``search_text`` column is omitted because the
     message-preview caller never reads it.
 
     :param conversation_ids: Conversation ids to fetch messages for,
         e.g. ``["conv_child1", "conv_child2"]``.
     :param per_conversation_limit: Maximum message rows per conversation, e.g. ``10``.
-    :returns: Select of the columns :func:`_to_item` needs, ordered by
-        conversation id and then newest message first.
+    :returns: Select of the columns :func:`_to_item` needs, in no set order.
     """
     workspace_id = current_workspace_id()
     message_type = encode_item_type("message")
@@ -1388,31 +1584,37 @@ def _latest_message_items_query(
         )
         .subquery("ranked_positions")
     )
-    return (
-        select(
-            SqlConversationItem.conversation_id,
-            SqlConversationItem.id,
-            SqlConversationItem.response_id,
-            SqlConversationItem.created_at,
-            SqlConversationItem.status,
-            SqlConversationItem.position,
-            SqlConversationItem.type,
-            SqlConversationItem.data,
-            SqlConversationItem.created_by,
-        )
-        .join(
-            ranked_positions,
-            and_(
-                SqlConversationItem.conversation_id == ranked_positions.c.conversation_id,
-                SqlConversationItem.position == ranked_positions.c.position,
-            ),
-        )
-        .where(
-            ranked_positions.c.row_num <= per_conversation_limit,
-            SqlConversationItem.workspace_id == workspace_id,
-            SqlConversationItem.type == message_type,
-        )
-        .order_by(SqlConversationItem.conversation_id, SqlConversationItem.position.desc())
+    newest_positions = select(
+        ranked_positions.c.conversation_id, ranked_positions.c.position
+    ).where(ranked_positions.c.row_num <= per_conversation_limit)
+    return select(
+        SqlConversationItem.conversation_id,
+        SqlConversationItem.id,
+        SqlConversationItem.response_id,
+        SqlConversationItem.created_at,
+        SqlConversationItem.status,
+        SqlConversationItem.position,
+        SqlConversationItem.type,
+        SqlConversationItem.data,
+        SqlConversationItem.created_by,
+    ).where(
+        SqlConversationItem.workspace_id == workspace_id,
+        SqlConversationItem.type == message_type,
+        tuple_(SqlConversationItem.conversation_id, SqlConversationItem.position).in_(
+            newest_positions
+        ),
+    )
+
+
+# Side chats and children read per run by a sandbox retirement; more refuses (fails closed).
+_SATELLITE_LIMIT = 100
+
+
+def _satellite_metadata_blocks(rows: Sequence[Any], now: int) -> bool:
+    """Whether a locked side-chat or child row has an approval or a fresh runner stamp."""
+    return any(
+        row.pending_elicitation_count or runner_seen_is_fresh(row.runner_last_seen, now)
+        for row in rows
     )
 
 
@@ -1475,6 +1677,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             if conv_uri == storage_location
             else get_or_create_conversation_engine(conv_uri, **schema_options(schema_policy))
         )
+        # Routing markers and host bindings must commit in one transaction.
+        self._can_handoff_archived_host = self._conv_engine is self._engine
         self._conv_session = make_named_managed_session_maker(
             self._conv_engine,
             query_name_prefix="omnigent.conversation_store",
@@ -1489,6 +1693,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         # own engine so a mixed-dialect split-DB (e.g. Postgres AP + SQLite
         # Omnigent) gets the correct lock strategy for each table group.
         self._supports_for_update = self._conv_engine.dialect.name != "sqlite"
+        self._supports_no_key_update = self._conv_engine.dialect.name == "postgresql"
         self._meta_supports_for_update = self._engine.dialect.name != "sqlite"
         # SQLite rowid is monotonically increasing absent deletions; it serves
         # as an insertion-ordered tiebreaker for timestamp ties. Note: without
@@ -1587,6 +1792,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         session: Session,
         conversation_id: str,
         label_keys: Sequence[str] = (),
+        *,
+        allow_key_share: bool = False,
     ) -> tuple[SqlConversation | None, dict[str, str]]:
         """
         Lock the conversation like :meth:`_lock_conversation` and load its row
@@ -1600,6 +1807,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         so a label committed while ``FOR UPDATE`` waited is not seen; callers
         that need it must re-read after locking.
 
+        :param allow_key_share: Use PostgreSQL's FOR NO KEY UPDATE when the
+            caller needs to exclude deletes but can allow key-share readers.
         :returns: The locked row (``None`` when it does not exist) and the
             requested labels that are set, keyed by label key.
         """
@@ -1623,7 +1832,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             .execution_options(populate_existing=True)
         )
         if self._supports_for_update:
-            stmt = stmt.with_for_update()
+            stmt = stmt.with_for_update(key_share=allow_key_share)
         else:
             self._lock_conversation(session, conversation_id)
         row = session.execute(stmt).first()
@@ -1983,6 +2192,68 @@ class SqlAlchemyConversationStore(ConversationStore):
                 _fetch_labels(session, conversation_id, keys=label_keys),
             )
 
+    def get_parent_launch_context(self, parent: Conversation) -> tuple[Conversation, Agent | None]:
+        """Read the inference snapshot and bound agent together using both primary keys."""
+        with self._session("get_parent_launch_context") as session:
+            row = session.execute(
+                select(SqlConversationMetadata.inference_snapshot, SqlAgent)
+                .outerjoin(
+                    SqlAgent,
+                    and_(
+                        SqlAgent.workspace_id == SqlConversationMetadata.workspace_id,
+                        SqlAgent.id == parent.agent_id,
+                    ),
+                )
+                .where(
+                    SqlConversationMetadata.workspace_id == current_workspace_id(),
+                    SqlConversationMetadata.id == parent.id,
+                )
+            ).one_or_none()
+            if row is None:
+                return parent, None
+            snapshot, agent = row
+            return (
+                replace(parent, inference_snapshot=json.loads(snapshot) if snapshot else None),
+                sql_agent_to_entity(agent, session_id=parent.id) if agent is not None else None,
+            )
+
+    def get_conversation_placement(self, conversation_id: str) -> ConversationPlacement | None:
+        """Read the session's root, parent, archived flag and side-chat parent alone.
+
+        Unlike :meth:`get_conversation`, this skips the labels and every other
+        metadata column, including the session state, which can grow.
+        """
+        # As in get_conversation, one pool checkout serves both reads when the metadata,
+        # which can live on another engine, shares this one.
+        with shared_read_scope(), self._conv_session("select_conversation_placement") as session:
+            row = session.execute(
+                select(
+                    SqlConversation.id,
+                    SqlConversation.root_conversation_id,
+                    SqlConversation.parent_conversation_id,
+                    SqlConversation.archived,
+                ).where(
+                    SqlConversation.workspace_id == current_workspace_id(),
+                    SqlConversation.id == conversation_id,
+                )
+            ).first()
+            if row is None:
+                return None
+            with self._session("select_conversation_side_chat_parent") as meta_session:
+                side_chat_parent_id = meta_session.scalar(
+                    select(SqlConversationMetadata.side_chat_parent_id).where(
+                        SqlConversationMetadata.workspace_id == current_workspace_id(),
+                        SqlConversationMetadata.id == conversation_id,
+                    )
+                )
+        return ConversationPlacement(
+            id=row.id,
+            root_conversation_id=row.root_conversation_id,
+            parent_conversation_id=row.parent_conversation_id,
+            archived=bool(row.archived),
+            side_chat=side_chat_parent_id is not None,
+        )
+
     def has_stored_conversation(self, conversation_id: str) -> bool:
         """Read an AP primary key in the database id form emitted by delete hooks."""
         with self._conv_session("select_stored_conversation_exists") as session:
@@ -2024,6 +2295,34 @@ class SqlAlchemyConversationStore(ConversationStore):
             key=lambda c: (c.created_at, c.id),
         )
         return matches[0] if matches else None
+
+    def existing_external_session_ids(self, external_session_ids: list[str]) -> set[str]:
+        """Which of these external ids a live conversation still records.
+
+        One ``LIMIT 1`` metadata probe per id, at most :data:`_MAX_EXTERNAL_ID_PROBES` per call.
+        Each candidate is then read by primary key in the conversation store. A delete commits
+        the conversation rows first and its metadata cleanup is best effort, so a metadata row
+        can outlive its conversation; that id must not count as imported. A candidate hidden
+        behind a duplicate row is reported absent too, and its session is then read again.
+        """
+        probed = external_session_ids[:_MAX_EXTERNAL_ID_PROBES]
+        if not probed:
+            return set()
+        workspace_id = current_workspace_id()
+        candidates: dict[str, str] = {}
+        with self._session("select_existing_external_session_ids") as session:
+            for external_session_id in probed:
+                conversation_id = session.scalar(
+                    _external_session_probe(external_session_id, workspace_id)
+                )
+                if conversation_id is not None:
+                    candidates[conversation_id] = external_session_id
+        live = self.get_conversations(list(candidates), label_keys=())
+        return {
+            external_session_id
+            for conversation_id, external_session_id in candidates.items()
+            if conversation_id in live
+        }
 
     def get_runner_ids(self, conversation_ids: list[str]) -> dict[str, str | None]:
         """
@@ -2158,6 +2457,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                     SqlConversationMetadata.session_usage,
                     SqlConversationMetadata.pending_elicitation_count,
                     SqlConversationMetadata.runner_id,
+                    SqlConversationMetadata.blocked_on,
+                    SqlConversationMetadata.runner_last_seen,
                 ).where(
                     SqlConversationMetadata.workspace_id == current_workspace_id(),
                     SqlConversationMetadata.id.in_([row.id for row in updated]),
@@ -2166,6 +2467,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         statuses = {row.id: row.live_status for row in meta_rows}
         pending_counts = {row.id: row.pending_elicitation_count for row in meta_rows}
         runner_ids = {row.id: row.runner_id for row in meta_rows}
+        blocked = {row.id: row.blocked_on for row in meta_rows}
+        runner_seen = {row.id: row.runner_last_seen for row in meta_rows}
         costs = {
             row.id: json.loads(row.session_usage).get("total_cost_usd")
             for row in meta_rows
@@ -2187,6 +2490,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                 runner_id=runner_ids.get(row.id),
                 archived=bool(row.archived),
                 current_run_id=current_runs.get(row.id),
+                blocked_on=blocked.get(row.id) or None,
+                runner_last_seen=runner_seen.get(row.id),
             )
         return activity
 
@@ -2548,6 +2853,252 @@ class SqlAlchemyConversationStore(ConversationStore):
             next_after=ids[-1] if full_page else None,
         )
 
+    def retire_idle_run_sandbox(
+        self,
+        host_id: str,
+        *,
+        expected_host: Any,
+        conversation_id: str | None,
+        offline_before: int,
+        within_budget: Callable[[], bool] | None = None,
+    ) -> Any | None:
+        """
+        Tombstone a managed sandbox host that is offline, and unbind its run.
+
+        Retires only when the host, read under its row lock, is not live and its heartbeat is at
+        or before *offline_before*. The session and every side chat or child of it are refused
+        while one has a pending elicitation, a fresh runner stamp, or pending input, or while a
+        satellite has a satellite of its own. Other sessions and retained tasks bound to the host
+        also refuse.
+
+        Locks are taken in this order: the host row, the session's metadata row, the listed
+        side-chat rows, the listed child metadata rows (all main database), then the session's
+        conversation row, the listed child rows, and their pending input (conversation database).
+        The listed satellite rows are locked unconditionally, so a concurrent approval on one of
+        them waits for this decision. Runs through :func:`run_write_transaction`.
+
+        *within_budget* is checked immediately before the commit. When it is false, nothing is
+        written. The tombstone keeps the sandbox ids and clears every host binding in one commit,
+        so teardown responsibility is recorded before any provider call.
+
+        :param host_id: The run's sandbox host.
+        :param expected_host: The host snapshot the caller read; a replaced generation is refused.
+        :param conversation_id: The run's session, or ``None``.
+        :param offline_before: Epoch seconds; a heartbeat at or after this keeps the host.
+        :param within_budget: Returns whether the caller's time budget still holds.
+        :returns: The tombstone to terminate, or ``None``.
+        """
+        same_engine = self._conv_engine is self._engine
+
+        def attempt(main: Session) -> Any | None:
+            host = main.execute(
+                select(SqlHost)
+                .where(
+                    SqlHost.workspace_id == current_workspace_id(),
+                    SqlHost.host_id == host_id,
+                )
+                .with_for_update()
+            ).scalar_one_or_none()
+            if (
+                host is None
+                or host.deleted_at is not None
+                or host.sandbox_provider is None
+                or host.sandbox_provider != expected_host.sandbox_provider
+                or host.sandbox_id != expected_host.sandbox_id
+            ):
+                return None
+            now = now_epoch()
+            if host.status == encode_host_status("online") and host.updated_at >= (
+                now - HOST_LIVENESS_TTL_S
+            ):
+                return None
+            if host.updated_at > offline_before:
+                return None
+            side_chat_rows: list[Any] = []
+            child_ids: list[str] = []
+            child_rows: list[Any] = []
+            listed_ids: list[str] = []
+            if conversation_id is not None:
+                parent = main.execute(
+                    select(
+                        SqlConversationMetadata.pending_elicitation_count,
+                        SqlConversationMetadata.runner_last_seen,
+                    )
+                    .where(
+                        SqlConversationMetadata.workspace_id == current_workspace_id(),
+                        SqlConversationMetadata.id == conversation_id,
+                    )
+                    .with_for_update()
+                ).one_or_none()
+                if parent is not None and _satellite_metadata_blocks([parent], now):
+                    return None
+                # Locks every listed side chat's metadata row, whatever its state.
+                side_chat_rows = list(
+                    main.execute(
+                        select(
+                            SqlConversationMetadata.id,
+                            SqlConversationMetadata.pending_elicitation_count,
+                            SqlConversationMetadata.runner_last_seen,
+                        )
+                        .where(
+                            SqlConversationMetadata.workspace_id == current_workspace_id(),
+                            SqlConversationMetadata.side_chat_parent_id == conversation_id,
+                        )
+                        .limit(_SATELLITE_LIMIT + 1)
+                        .with_for_update()
+                    )
+                )
+                if len(side_chat_rows) > _SATELLITE_LIMIT:
+                    return None
+                # Child ids are read without a lock here, and verified under the conversation lock
+                # below. Their metadata rows are locked in the main database now.
+                hint = (
+                    nullcontext(main)
+                    if same_engine
+                    else self._conv_session("list_retirement_children")
+                )
+                with hint as hint_session:
+                    child_ids = list(
+                        hint_session.scalars(
+                            select(SqlConversation.id)
+                            .where(
+                                SqlConversation.workspace_id == current_workspace_id(),
+                                SqlConversation.parent_conversation_id == conversation_id,
+                            )
+                            .limit(_SATELLITE_LIMIT + 1)
+                        )
+                    )
+                if len(child_ids) > _SATELLITE_LIMIT:
+                    return None
+                if child_ids:
+                    child_rows = list(
+                        main.execute(
+                            select(
+                                SqlConversationMetadata.id,
+                                SqlConversationMetadata.pending_elicitation_count,
+                                SqlConversationMetadata.runner_last_seen,
+                            )
+                            .where(
+                                SqlConversationMetadata.workspace_id == current_workspace_id(),
+                                SqlConversationMetadata.id.in_(child_ids),
+                            )
+                            .with_for_update()
+                        )
+                    )
+                satellite_rows = [*side_chat_rows, *child_rows]
+                if _satellite_metadata_blocks(satellite_rows, now):
+                    return None
+                listed_ids = [row.id for row in satellite_rows]
+                if listed_ids and (
+                    main.scalar(
+                        select(SqlConversationMetadata.id)
+                        .where(
+                            SqlConversationMetadata.workspace_id == current_workspace_id(),
+                            SqlConversationMetadata.side_chat_parent_id.in_(listed_ids),
+                        )
+                        .limit(1)
+                        .with_for_update()
+                    )
+                    is not None
+                ):
+                    return None
+            conversation_context = (
+                nullcontext(main)
+                if same_engine
+                else self._conv_session_immediate("retire_idle_run_sandbox")
+            )
+            with conversation_context as conv_session:
+                if conversation_id is not None:
+                    conv_session.execute(
+                        select(SqlConversation.id)
+                        .where(
+                            SqlConversation.workspace_id == current_workspace_id(),
+                            SqlConversation.id == conversation_id,
+                        )
+                        .with_for_update()
+                    ).one_or_none()
+                    # Side chats and children are locked by primary key, in id order, before the
+                    # pending-input checks. An append to one of them locks only its own row.
+                    if listed_ids:
+                        list(
+                            conv_session.scalars(
+                                select(SqlConversation.id)
+                                .where(
+                                    SqlConversation.workspace_id == current_workspace_id(),
+                                    SqlConversation.id.in_(sorted(listed_ids)),
+                                )
+                                .order_by(SqlConversation.id)
+                                .with_for_update()
+                            )
+                        )
+                    pending = conv_session.scalar(
+                        select(SqlConversationItem.id)
+                        .where(
+                            SqlConversationItem.workspace_id == current_workspace_id(),
+                            SqlConversationItem.conversation_id == conversation_id,
+                            SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
+                        )
+                        .limit(1)
+                        .with_for_update()
+                    )
+                    if pending is not None:
+                        return None
+                    locked_child_ids = list(
+                        conv_session.scalars(
+                            select(SqlConversation.id)
+                            .where(
+                                SqlConversation.workspace_id == current_workspace_id(),
+                                SqlConversation.parent_conversation_id == conversation_id,
+                            )
+                            .limit(_SATELLITE_LIMIT + 1)
+                            .with_for_update()
+                        )
+                    )
+                    # A child added after the unlocked read is not in the locked set: refuse.
+                    if set(locked_child_ids) != set(child_ids):
+                        return None
+                    if listed_ids:
+                        if (
+                            conv_session.scalar(
+                                select(SqlConversationItem.conversation_id)
+                                .where(
+                                    SqlConversationItem.workspace_id == current_workspace_id(),
+                                    SqlConversationItem.conversation_id.in_(listed_ids),
+                                    SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
+                                )
+                                .limit(1)
+                                .with_for_update()
+                            )
+                            is not None
+                        ):
+                            return None
+                        if (
+                            conv_session.scalar(
+                                select(SqlConversation.id)
+                                .where(
+                                    SqlConversation.workspace_id == current_workspace_id(),
+                                    SqlConversation.parent_conversation_id.in_(listed_ids),
+                                )
+                                .limit(1)
+                                .with_for_update()
+                            )
+                            is not None
+                        ):
+                            return None
+                if host_has_bindings_in_session(
+                    main, host, except_conversation_id=conversation_id
+                ):
+                    return None
+                if within_budget is not None and not within_budget():
+                    main.rollback()
+                    return None
+                tombstone = delete_host_in_session(main, host)
+                # Commit while the conversation locks are still held.
+                main.commit()
+                return tombstone
+
+        return run_write_transaction(self._session_immediate, "retire_idle_run_sandbox", attempt)
+
     def list_side_chat_ids(
         self,
         parent_id: str,
@@ -2572,6 +3123,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         conversation_id: str,
         updates: dict[str, str],
         updated_at: int | None = None,
+        *,
+        require_conversation: bool = False,
     ) -> None:
         """
         Upsert guardrails labels on a conversation.
@@ -2593,13 +3146,81 @@ class SqlAlchemyConversationStore(ConversationStore):
         """
         if not updates:
             return
+        self._write_labels(
+            conversation_id,
+            updates,
+            updated_at,
+            settle_failure=False,
+            require_conversation=require_conversation,
+        )
+
+    def settle_launch_failure(self, conversation_id: str, labels: dict[str, str]) -> bool:
+        if labels.get(STARTUP_LABEL) != "failed":
+            raise ValueError("Only a failed launch can fail pending inputs")
+        return self._write_labels(conversation_id, labels, None, settle_failure=True)
+
+    def _write_labels(
+        self,
+        conversation_id: str,
+        updates: dict[str, str],
+        updated_at: int | None,
+        *,
+        settle_failure: bool,
+        require_conversation: bool = False,
+    ) -> bool:
         stamp = updated_at if updated_at is not None else now_epoch()
         stable_updates = dict(updates)
 
-        def write(session: Session) -> None:
+        def write(session: Session) -> bool:
+            # Labels have no foreign key, so a write racing a delete would leave them
+            # behind; the key share excludes the delete until this commits.
+            if require_conversation and (
+                session.get(
+                    SqlConversation,
+                    (current_workspace_id(), conversation_id),
+                    with_for_update={"key_share": self._supports_no_key_update},
+                )
+                is None
+            ):
+                raise ConversationNotFoundError(conversation_id)
             closing = stable_updates.get("omnigent.closed") == "true"
-            if closing or LOOP_TIMER_SUPERSEDED_LABEL_KEY in stable_updates:
+            recording_failure = stable_updates.get(STARTUP_LABEL) == "failed" or not (
+                stable_updates.keys().isdisjoint(STARTUP_FAILURE_DETAIL_LABEL_KEYS)
+            )
+            if recording_failure or stable_updates.get(STARTUP_LABEL) == "pending":
+                # Exclude deletion but allow a writer holding startup to take
+                # a PostgreSQL key share on the parent before we lock the labels.
+                row = session.get(
+                    SqlConversation,
+                    (current_workspace_id(), conversation_id),
+                    with_for_update={"key_share": self._supports_no_key_update},
+                )
+                if row is None:
+                    raise ConversationNotFoundError(conversation_id)
+            elif closing or LOOP_TIMER_SUPERSEDED_LABEL_KEY in stable_updates:
                 self._lock_conversation(session, conversation_id)
+            if recording_failure:
+                # Read after acquiring the parent lock so a reset that committed
+                # while we waited is visible. A missing claim identifies a create.
+                current = _fetch_labels(
+                    session,
+                    conversation_id,
+                    keys=(STARTUP_LABEL, STARTUP_SETTLED_BY_LABEL),
+                    for_update=True,
+                )
+                state = current.get(STARTUP_LABEL)
+                claim = current.get(STARTUP_SETTLED_BY_LABEL)
+                if STARTUP_LABEL in stable_updates:
+                    if claim != stable_updates.get(STARTUP_SETTLED_BY_LABEL) or state not in (
+                        None,
+                        "pending",
+                        "failed",
+                    ):
+                        raise StartupAttemptSuperseded(conversation_id)
+                elif state != "failed" or (claim or "") != stable_updates.get(
+                    STARTUP_FAILURE_SETTLED_BY_LABEL
+                ):
+                    return False
             if closing:
                 recovery = _read_session_recovery(session, conversation_id)
                 if recovery is not None:
@@ -2607,8 +3228,125 @@ class SqlAlchemyConversationStore(ConversationStore):
                         session, conversation_id, replace(recovery, phase="stopped")
                     )
             _upsert_labels(session, conversation_id, stable_updates, stamp)
+            if not settle_failure:
+                return False
+            # The launch owns the locked startup labels until commit. Appends,
+            # delivery claims and resets all serialize on this conversation.
+            pending_keys = [
+                (row.id, row.created_at)
+                for row in _pending_inputs_to_settle(session, conversation_id)
+                if row.status == encode_item_status("in_progress")
+            ]
+            if not pending_keys:
+                return False
+            result = session.execute(
+                update(SqlConversationItem)
+                .where(
+                    SqlConversationItem.workspace_id == current_workspace_id(),
+                    SqlConversationItem.conversation_id == conversation_id,
+                    tuple_(SqlConversationItem.id, SqlConversationItem.created_at).in_(
+                        pending_keys
+                    ),
+                    SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
+                    SqlConversationItem.status == encode_item_status("in_progress"),
+                )
+                .values(status=encode_item_status("failed"))
+                .execution_options(synchronize_session=False)
+            )
+            return cast("CursorResult[Any]", result).rowcount > 0
 
-        run_write_transaction(self._conv_session_immediate, "set_labels", write)
+        operation = "settle_launch_failure" if settle_failure else "set_labels"
+        return run_write_transaction(self._conv_session_immediate, operation, write)
+
+    def restore_startup_failure(
+        self, conversation_id: str, labels: dict[str, str], *, expected_runner_id: str
+    ) -> bool:
+        """Restore a refused recovery's failure while locking its move claim."""
+        keys = (STARTUP_LABEL, STARTUP_SETTLED_BY_LABEL, *STARTUP_FAILURE_DETAIL_LABEL_KEYS)
+        saved = {key: value for key, value in labels.items() if key in keys}
+        if saved.get(STARTUP_LABEL) != "failed":
+            raise ValueError("Only a failed startup can be restored")
+
+        def write(session: Session) -> bool:
+            meta = session.get(
+                SqlConversationMetadata,
+                (current_workspace_id(), conversation_id),
+                with_for_update=True,
+            )
+            if meta is None or meta.runner_id != expected_runner_id:
+                return False
+            with self._profile_label_session(
+                session, operation="restore_startup_failure"
+            ) as label_session:
+                row, _ = self._lock_and_load_conversation(
+                    label_session, conversation_id, allow_key_share=self._supports_no_key_update
+                )
+                if row is None:
+                    raise ConversationNotFoundError(conversation_id)
+                label_session.execute(
+                    delete(SqlConversationLabel).where(
+                        SqlConversationLabel.workspace_id == current_workspace_id(),
+                        SqlConversationLabel.conversation_id == conversation_id,
+                        SqlConversationLabel.key.in_(keys),
+                    )
+                )
+                _upsert_labels(label_session, conversation_id, saved, now_epoch())
+            return True
+
+        return run_write_transaction(self._session_immediate, "restore_startup_failure", write)
+
+    def set_labels_if_match(
+        self,
+        conversation_id: str,
+        expected: dict[str, str | None],
+        updates: dict[str, str],
+        *,
+        terminal_launch_args: list[str] | None = None,
+        expected_terminal_launch_args: list[str] | None = None,
+    ) -> bool:
+        """Compare launch args in metadata before conditionally writing labels."""
+        if not updates and terminal_launch_args is None:
+            return True
+        stamp = now_epoch()
+
+        if terminal_launch_args is not None:
+
+            def write_metadata(session: Session) -> bool:
+                meta = session.get(
+                    SqlConversationMetadata,
+                    (current_workspace_id(), conversation_id),
+                    with_for_update=self._meta_supports_for_update,
+                )
+                if meta is None:
+                    return False
+                current_args = (
+                    json.loads(meta.terminal_launch_args)
+                    if meta.terminal_launch_args is not None
+                    else None
+                )
+                if current_args != expected_terminal_launch_args:
+                    return False
+                meta.terminal_launch_args = json.dumps(terminal_launch_args)
+                return True
+
+            # Commit arguments first; labels never authorize a launch. A later
+            # label conflict leaves the validated arguments available for retry.
+            if not run_write_transaction(
+                self._session_immediate, "reconcile_role_launch_args", write_metadata
+            ):
+                return False
+
+        def write(session: Session) -> bool:
+            self._lock_conversation(session, conversation_id)
+            current = _fetch_labels(session, conversation_id, keys=tuple(expected))
+            if any(current.get(key) != value for key, value in expected.items()):
+                return False
+            _upsert_labels(session, conversation_id, updates, stamp)
+            return True
+
+        return bool(
+            run_write_transaction(self._conv_session_immediate, "set_labels_if_match", write)
+        )
 
     def set_session_state(
         self,
@@ -2927,7 +3665,6 @@ class SqlAlchemyConversationStore(ConversationStore):
             leaving_ids: list[str],
             label_source_id: str,
             promote_pin: bool,
-            project_id: str | None,
         ) -> None:
             if move_existing:
                 labels_session.execute(
@@ -2939,19 +3676,17 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
             clear_departing_pins(labels_session, leaving_ids)
             source_labels = _fetch_labels(
-                labels_session, label_source_id, keys=(PROJECT_LABEL_KEY, pin_key, family_pin_key)
+                labels_session, label_source_id, keys=(pin_key, family_pin_key)
             )
             updates: dict[str, str] = {}
-            if project_id is None and PROJECT_LABEL_KEY in source_labels:
-                updates[PROJECT_LABEL_KEY] = source_labels[PROJECT_LABEL_KEY]
-            else:
-                labels_session.execute(
-                    delete(SqlConversationLabel).where(
-                        SqlConversationLabel.workspace_id == current_workspace_id(),
-                        SqlConversationLabel.conversation_id.in_(member_ids),
-                        SqlConversationLabel.key == PROJECT_LABEL_KEY,
-                    )
+            # Older servers still file by this label; joining a family clears it until 0.29.0.
+            labels_session.execute(
+                delete(SqlConversationLabel).where(
+                    SqlConversationLabel.workspace_id == current_workspace_id(),
+                    SqlConversationLabel.conversation_id.in_(member_ids),
+                    SqlConversationLabel.key == RETIRED_PROJECT_LABEL_KEY,
                 )
+            )
             if promote_pin and pin_key in source_labels:
                 updates[family_pin_key] = source_labels[pin_key]
                 labels_session.execute(
@@ -3050,7 +3785,6 @@ class SqlAlchemyConversationStore(ConversationStore):
                         leaving_ids=leaving,
                         label_source_id=source_id,
                         promote_pin=source_meta.family_id is None,
-                        project_id=source_meta.project_id,
                     )
             if self._conv_engine is not self._engine and source_meta.family_id is None:
                 family_lock.value = "pending_initial_labels"
@@ -3081,7 +3815,6 @@ class SqlAlchemyConversationStore(ConversationStore):
                         if initialize_labels and family_id in members
                         else source_id,
                         promote_pin=initialize_labels,
-                        project_id=source_meta.project_id,
                     )
                 # Clear only after the separate label transaction commits.
                 family_lock.value = "{}"
@@ -3193,8 +3926,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         File a conversation into a first-class project (or unfile it).
 
         Sets ``omnigent_conversation_metadata.project_id``. ``None`` unfiles the
-        session. The first-class counterpart to moving a session between
-        ``omni_project`` labels.
+        session.
 
         :param conversation_id: The conversation to update, e.g. ``"conv_abc"``.
         :param project_id: The project id to file under, or ``None`` to unfile.
@@ -3240,11 +3972,12 @@ class SqlAlchemyConversationStore(ConversationStore):
             return self._family_member_ids(session, family_id)
 
         def clear_legacy_labels(labels_session: Session, ids: list[str]) -> None:
+            # Clear until 0.29.0 because older servers still file sessions by this label.
             labels_session.execute(
                 delete(SqlConversationLabel).where(
                     SqlConversationLabel.workspace_id == current_workspace_id(),
                     SqlConversationLabel.conversation_id.in_(ids),
-                    SqlConversationLabel.key == PROJECT_LABEL_KEY,
+                    SqlConversationLabel.key == RETIRED_PROJECT_LABEL_KEY,
                 )
             )
 
@@ -3272,7 +4005,7 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         changed = run_write_transaction(self._session_immediate, "move_session_family", write)
         if changed and self._conv_engine is not self._engine:
-            # Commit filing before deleting the only legacy copy in another database.
+
             def clear_labels(session: Session) -> None:
                 self._lock_session_family(session, family_id)
                 ids = family_members(session)
@@ -3703,11 +4436,48 @@ class SqlAlchemyConversationStore(ConversationStore):
         owner = self.get_session_owner_authority(conversation_id, owner_only=owner_only)
         return owner.user_id if owner is not None else None
 
+    def get_session_owner_bounded(self, conversation_id: str) -> BoundedSessionOwner:
+        from omnigent.server.auth import LEVEL_OWNER, RESERVED_USER_PUBLIC
+
+        max_grants = 100
+        grants = (
+            select(SqlSessionPermission.user_id, SqlSessionPermission.level)
+            .where(SqlSessionPermission.workspace_id == current_workspace_id())
+            .where(SqlSessionPermission.conversation_id == conversation_id)
+            .order_by(SqlSessionPermission.user_id)
+            .limit(max_grants + 1)
+            .subquery()
+        )
+        query = select(grants.c.user_id, grants.c.level, SqlUser.deleted_at).outerjoin(
+            SqlUser,
+            and_(
+                SqlUser.workspace_id == current_workspace_id(),
+                SqlUser.id == grants.c.user_id,
+            ),
+        )
+        with self._session("select_session_owner_bounded") as session:
+            rows = session.execute(query).all()
+        if len(rows) > max_grants:
+            return BoundedSessionOwner(user_id=None, complete=False)
+        return BoundedSessionOwner(
+            user_id=next(
+                (
+                    row.user_id
+                    for row in rows
+                    if row.level == LEVEL_OWNER
+                    and row.user_id != RESERVED_USER_PUBLIC
+                    and row.deleted_at is None
+                ),
+                None,
+            ),
+            complete=True,
+        )
+
     def get_session_owner_authority(
         self, conversation_id: str, *, owner_only: bool = False
     ) -> AccountAuthority | None:
         """Read the owner grant and registration together, including external identities."""
-        from omnigent.server.auth import LEVEL_OWNER, RESERVED_USER_PUBLIC
+        from omnigent.server.auth import LEVEL_OWNER, LEVEL_RANKS, RESERVED_USER_PUBLIC
 
         query = (
             select(SqlSessionPermission.user_id, SqlUser.account_generation)
@@ -3722,11 +4492,11 @@ class SqlAlchemyConversationStore(ConversationStore):
             .where(SqlSessionPermission.conversation_id == conversation_id)
             .where(SqlSessionPermission.user_id != RESERVED_USER_PUBLIC)
             .where(SqlUser.deleted_at.is_(None))
-            .order_by(SqlSessionPermission.level.desc())
+            .order_by(case(LEVEL_RANKS, value=SqlSessionPermission.level, else_=0).desc())
             .limit(1)
         )
         if owner_only:
-            query = query.where(SqlSessionPermission.level >= LEVEL_OWNER)
+            query = query.where(SqlSessionPermission.level == LEVEL_OWNER)
         with self._session("select_session_owner") as session:
             row = session.execute(query).one_or_none()
             if row is None:
@@ -4156,50 +4926,234 @@ class SqlAlchemyConversationStore(ConversationStore):
         after: int | None = None,
         limit: int = MAX_PENDING_INPUTS,
     ) -> tuple[list[ConversationItem], int | None]:
-        # The cursor is the last returned position. The response-id index bounds
-        # the read to the conversation's pending rows (append caps them at
-        # MAX_PENDING_INPUTS), so ordering them by position stays small.
         query = select(SqlConversationItem).where(
             SqlConversationItem.workspace_id == current_workspace_id(),
             SqlConversationItem.conversation_id == conversation_id,
             SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
         )
-        if after is not None:
-            query = query.where(SqlConversationItem.position > after)
-        with self._conv_session("list_pending_inputs") as session:
-            rows = list(
-                session.scalars(
-                    query.order_by(SqlConversationItem.position, SqlConversationItem.id).limit(
-                        limit + 1
+        if bounded_store_reads_enabled():
+            # Read the stored queue in response-id index order to avoid a filesort.
+            with self._conv_session("list_pending_inputs") as session:
+                rows = list(
+                    session.scalars(
+                        query.order_by(SqlConversationItem.id).limit(MAX_STORED_PENDING_INPUTS + 1)
                     )
                 )
+            if len(rows) > MAX_STORED_PENDING_INPUTS:
+                raise OmnigentError("Too many startup inputs to read", code=ErrorCode.CONFLICT)
+            rows = sorted(
+                (row for row in rows if after is None or row.position > after),
+                key=lambda row: (row.position, row.id),
             )
+        else:
+            # The cursor is the last returned position. The response-id index bounds
+            # the read to the conversation's pending rows, including retained failures.
+            if after is not None:
+                query = query.where(SqlConversationItem.position > after)
+            with self._conv_session("list_pending_inputs") as session:
+                rows = list(
+                    session.scalars(
+                        query.order_by(SqlConversationItem.position, SqlConversationItem.id).limit(
+                            limit + 1
+                        )
+                    )
+                )
         more = len(rows) > limit
         rows = rows[:limit]
         decoded = self._decode_item_data_batch([row.data for row in rows])
         items = [_to_item(row, data) for row, data in zip(rows, decoded, strict=True)]
         return items, rows[-1].position if more else None
 
+    def list_pending_inputs_by_status(
+        self,
+        conversation_id: str,
+        *,
+        statuses: tuple[str, ...] = ("completed", "in_progress", "incomplete"),
+        limit: int = MAX_PENDING_INPUTS,
+    ) -> list[ConversationItem]:
+        limit = max(1, min(limit, MAX_PENDING_INPUTS))
+        with self._conv_session("list_pending_inputs_by_status") as session:
+            rows = _read_pending_input_statuses(
+                session,
+                conversation_id,
+                list(dict.fromkeys(encode_item_status(status) for status in statuses)),
+                limit,
+            )
+        decoded = self._decode_item_data_batch([row.data for row in rows])
+        return [_to_item(row, data) for row, data in zip(rows, decoded, strict=True)]
+
+    def pending_input_snapshot(
+        self, conversation_id: str, startup_state: str | None
+    ) -> tuple[list[ConversationItem], dict[str, tuple[list[str], list[str]]]]:
+        delivery_enabled = self.saved_message_delivery_enabled
+        if delivery_enabled is None or not delivery_enabled():
+            items = self.list_pending_inputs(conversation_id)
+            neighbors = {}
+            for item in items:
+                if item.status == "failed":
+                    try:
+                        preceding = self.list_items(
+                            conversation_id, limit=20, after=item.id, order="desc"
+                        )
+                        following = self.list_items(
+                            conversation_id, limit=20, after=item.id, order="asc"
+                        )
+                    except StaleCursorError:
+                        continue
+                    neighbors[item.id] = (
+                        [neighbor.id for neighbor in preceding.data],
+                        [neighbor.id for neighbor in following.data],
+                    )
+            return items, neighbors
+        neighbor_limit = 20
+        # Five failures keep their two sets of neighbors within the existing row budget.
+        failed_limit = _LIST_ITEMS_MAX_ROWS_PER_STATEMENT // (2 * neighbor_limit)
+        failed_status = encode_item_status("failed")
+        scope = (
+            SqlConversationItem.workspace_id == current_workspace_id(),
+            SqlConversationItem.conversation_id == conversation_id,
+        )
+        with self._conv_session("pending_input_snapshot") as session:
+            # Read waiting inputs and the first page of failures together.
+            page_size = _LIST_ITEMS_MAX_ROWS_PER_STATEMENT - MAX_PENDING_INPUTS
+            rows = _read_pending_input_statuses(
+                session,
+                conversation_id,
+                _waiting_input_status_codes(startup_state),
+                MAX_PENDING_INPUTS,
+                failed_limit=page_size,
+            )
+            waiting = [row for row in rows if row.status != failed_status][:MAX_PENDING_INPUTS]
+            failures = [row for row in rows if row.status == failed_status]
+            if len(failures) == page_size:
+                last = max(failures, key=lambda row: (row.position, row.id, row.created_at))
+                remaining = MAX_STORED_PENDING_INPUTS + 1 - page_size
+                after = keyset_after(
+                    session.get_bind().dialect.name,
+                    (
+                        SqlConversationItem.position,
+                        SqlConversationItem.id,
+                        SqlConversationItem.created_at,
+                    ),
+                    (last.position, last.id, last.created_at),
+                )
+                page = (
+                    _pending_input_status_query(conversation_id, failed_status, remaining)
+                    .where(after)
+                    .order_by(SqlConversationItem.created_at)
+                )
+                # Skip rows already loaded as waiting if they failed between reads.
+                failures.extend(
+                    row for row in session.scalars(page) if row.status == failed_status
+                )
+                if len(failures) > MAX_STORED_PENDING_INPUTS:
+                    raise OmnigentError("Too many startup inputs to read", code=ErrorCode.CONFLICT)
+        rows = sorted(waiting + failures, key=lambda row: (row.position, row.id))
+        decoded = self._decode_item_data_batch([row.data for row in rows])
+        items = [_to_item(row, data) for row, data in zip(rows, decoded, strict=True)]
+        neighbors: dict[str, tuple[list[str], list[str]]] = {}
+        for batch in batched(failures, failed_limit):
+            with self._conv_session("pending_input_neighbors") as session:
+                anchors = session.execute(
+                    select(SqlConversationItem.id, SqlConversationItem.position).where(
+                        *scope,
+                        tuple_(SqlConversationItem.id, SqlConversationItem.created_at).in_(
+                            [(row.id, row.created_at) for row in batch]
+                        ),
+                        SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
+                        SqlConversationItem.status == failed_status,
+                    )
+                ).all()
+                parts = []
+                for item_id, position in anchors:
+                    neighbors[item_id] = ([], [])
+                    for direction in (0, 1):
+                        part = (
+                            select(
+                                literal(item_id).label("anchor_id"),
+                                SqlConversationItem.id.label("neighbor_id"),
+                                literal(direction).label("direction"),
+                                SqlConversationItem.position.label("neighbor_position"),
+                            )
+                            .where(
+                                *scope,
+                                SqlConversationItem.response_id != PENDING_INPUT_RESPONSE_ID,
+                                SqlConversationItem.position < position
+                                if direction == 0
+                                else SqlConversationItem.position > position,
+                            )
+                            .order_by(
+                                SqlConversationItem.position.desc()
+                                if direction == 0
+                                else SqlConversationItem.position.asc()
+                            )
+                            .limit(neighbor_limit)
+                            .subquery()
+                        )
+                        parts.append(select(part))
+                if parts:
+                    combined = union_all(*parts).subquery()
+                    query = select(combined).order_by(
+                        combined.c.anchor_id,
+                        combined.c.direction,
+                        case(
+                            (combined.c.direction == 0, -combined.c.neighbor_position),
+                            else_=combined.c.neighbor_position,
+                        ),
+                    )
+                    for item_id, neighbor_id, direction, _position in session.execute(query):
+                        neighbors[item_id][direction].append(neighbor_id)
+        return items, neighbors
+
+    def retry_pending_inputs(self, conversation_id: str) -> int:
+        def write(session: Session) -> int:
+            self._lock_conversation(session, conversation_id)
+            label = session.get(
+                SqlConversationLabel, (current_workspace_id(), conversation_id, STARTUP_LABEL)
+            )
+            waiting = _count_waiting_inputs(
+                session,
+                conversation_id,
+                label.value if label is not None else None,
+                limit=_PENDING_INPUT_TRANSACTION_ROWS,
+            )
+            room = min(MAX_PENDING_INPUTS - waiting, _PENDING_INPUT_TRANSACTION_ROWS - waiting)
+            if room <= 0:
+                return 0
+            retried = list(
+                session.scalars(
+                    _pending_input_status_query(
+                        conversation_id, encode_item_status("failed"), room
+                    )
+                )
+            )
+            for row in retried:
+                row.status = encode_item_status("in_progress")
+            return len(retried)
+
+        return run_write_transaction(self._conv_session_immediate, "retry_pending_inputs", write)
+
     def settle_pending_inputs(self, conversation_id: str, *, cancel: bool = False) -> list[str]:
         """Settle startup and queued inputs under the same lock as claims and appends."""
 
         def write(session: Session) -> list[str]:
             self._lock_conversation(session, conversation_id)
-            rows = list(
-                session.scalars(
-                    select(SqlConversationItem)
-                    .where(
-                        SqlConversationItem.workspace_id == current_workspace_id(),
-                        SqlConversationItem.conversation_id == conversation_id,
-                        SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
-                    )
-                    .order_by(SqlConversationItem.id)
-                    .limit(MAX_PENDING_INPUTS + 1)
-                )
-            )
-            if len(rows) > MAX_PENDING_INPUTS:
-                raise OmnigentError("Too many startup inputs to settle", code=ErrorCode.CONFLICT)
+            rows = _pending_inputs_to_settle(session, conversation_id)
             submitted = [row.id for row in rows if row.status == encode_item_status("incomplete")]
+            label = None
+            if cancel or rows:
+                label = session.get(
+                    SqlConversationLabel,
+                    (current_workspace_id(), conversation_id, STARTUP_LABEL),
+                    with_for_update=cancel,
+                )
+            # An interrupt can arrive after the failure commits but before
+            # the launch has marked its undelivered inputs failed.
+            if cancel and label is not None and label.value == "failed":
+                for row in rows:
+                    if row.status == encode_item_status("in_progress"):
+                        row.status = encode_item_status("failed")
+                return submitted
             remaining = rows
             if cancel:
                 remaining = []
@@ -4208,12 +5162,16 @@ class SqlAlchemyConversationStore(ConversationStore):
                         remaining.append(row)
                     else:
                         session.delete(row)
-            label = session.get(
-                SqlConversationLabel, (current_workspace_id(), conversation_id, STARTUP_LABEL)
-            )
             if not remaining:
-                if label is not None:
-                    session.delete(label)
+                session.execute(
+                    delete(SqlConversationLabel).where(
+                        SqlConversationLabel.workspace_id == current_workspace_id(),
+                        SqlConversationLabel.conversation_id == conversation_id,
+                        SqlConversationLabel.key.in_(
+                            (STARTUP_LABEL, *STARTUP_FAILURE_DETAIL_LABEL_KEYS)
+                        ),
+                    )
+                )
             else:
                 cancelled = submitted and (
                     cancel or (label is not None and label.value == "cancelled")
@@ -4224,6 +5182,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                     {STARTUP_LABEL: "cancelled" if cancelled else "ready"},
                     now_epoch(),
                 )
+                if label is not None and label.value == "failed":
+                    _clear_launch_failure(session, conversation_id, clear_claim=False)
             return submitted
 
         return run_write_transaction(self._conv_session_immediate, "settle_pending_inputs", write)
@@ -4302,6 +5262,15 @@ class SqlAlchemyConversationStore(ConversationStore):
         )
         previous = row.value if row is not None else None
         value = change.apply(previous)
+        if change.key == STARTUP_LABEL and value == "pending" and previous != value:
+            # A first prompt can race an ordinary ready write. Only a settled
+            # move relinquishes its claim when the prompt starts a new launch.
+            _upsert_prepared_labels(
+                session, conversation_id, {change.key: value}, now_epoch(), skip_pre_read=True
+            )
+            if previous in ("failed", STARTUP_WITHDRAWN):
+                _clear_launch_failure(session, conversation_id, clear_claim=True)
+            return
         if (
             row is None
             and value is not None
@@ -4398,28 +5367,51 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
             )
 
-    def get_item(self, conversation_id: str, item_id: str) -> ConversationItem | None:
+    def get_item(
+        self, conversation_id: str, item_id: str, *, reject_ambiguous: bool = False
+    ) -> ConversationItem | None:
         """
         Fetch one persisted item by id, or ``None`` when absent.
 
-        A point lookup on the ``(workspace_id, conversation_id, id)`` primary key.
-
         :param conversation_id: The conversation to look in, e.g. ``"conv_abc123"``.
         :param item_id: The item id, e.g. a source-derived ``stable_id``.
+        :param reject_ambiguous: Read at most two candidates in primary-key order,
+            returning ``None`` unless exactly one matches.
         :returns: The item, or ``None``.
         """
         with self._conv_session("get_item") as session:
-            row = session.execute(
-                select(SqlConversationItem).where(
-                    SqlConversationItem.workspace_id == current_workspace_id(),
-                    SqlConversationItem.conversation_id == conversation_id,
-                    SqlConversationItem.id == item_id,
-                )
-            ).scalar_one_or_none()
+            query = select(SqlConversationItem).where(
+                SqlConversationItem.workspace_id == current_workspace_id(),
+                SqlConversationItem.conversation_id == conversation_id,
+                SqlConversationItem.id == item_id,
+            )
+            if reject_ambiguous:
+                rows = session.scalars(
+                    query.order_by(SqlConversationItem.created_at).limit(2)
+                ).all()
+                row = rows[0] if len(rows) == 1 else None
+            else:
+                row = session.execute(query).scalar_one_or_none()
+        if row is None:
+            return None
+        [data] = self._decode_item_data_batch([row.data])
+        return _to_item(row, data)
+
+    def factory_delivery_saved(
+        self, conversation_id: str, item_id: str, *, candidate: NewConversationItem | None = None
+    ) -> bool:
+        with self._conv_session("check_factory_delivery_receipt") as session:
+            row = session.get(
+                SqlConversationLabel,
+                (current_workspace_id(), conversation_id, receipt_bucket(item_id)),
+            )
             if row is None:
-                return None
-            [data] = self._decode_item_data_batch([row.data])
-            return _to_item(row, data)
+                return False
+            return receipt_exists(
+                row.value,
+                item_id,
+                delivery_fingerprint(candidate) if candidate is not None else None,
+            )
 
     def transcript_boundary_after_item(self, conversation_id: str, item_id: str) -> int | None:
         with self._conv_session("capture_transcript_boundary") as session:
@@ -4523,16 +5515,14 @@ class SqlAlchemyConversationStore(ConversationStore):
             has_more = len(rows) > limit
             if has_more:
                 rows = rows[:limit]
-            decoded = self._decode_item_data_batch([r.data for r in rows])
-            items = [
-                _to_item(row, data_json) for row, data_json in zip(rows, decoded, strict=True)
-            ]
-            return PagedList(
-                data=items,
-                first_id=items[0].id if items else None,
-                last_id=items[-1].id if items else None,
-                has_more=has_more,
-            )
+        decoded = self._decode_item_data_batch([r.data for r in rows])
+        items = [_to_item(row, data_json) for row, data_json in zip(rows, decoded, strict=True)]
+        return PagedList(
+            data=items,
+            first_id=items[0].id if items else None,
+            last_id=items[-1].id if items else None,
+            has_more=has_more,
+        )
 
     @staticmethod
     def _resolve_item_cursor_position(
@@ -4600,9 +5590,10 @@ class SqlAlchemyConversationStore(ConversationStore):
             rows = session.execute(
                 _latest_message_items_query(unique_ids, per_conversation_limit)
             ).all()
-            decoded = self._decode_item_data_batch([row.data for row in rows])
-            for row, data_json in zip(rows, decoded, strict=True):
-                result[row.conversation_id].append(_to_item(row, data_json))  # type: ignore[arg-type]
+        rows = sorted(rows, key=lambda row: row.position, reverse=True)
+        decoded = self._decode_item_data_batch([row.data for row in rows])
+        for row, data_json in zip(rows, decoded, strict=True):
+            result[row.conversation_id].append(_to_item(row, data_json))  # type: ignore[arg-type]
         return result
 
     def _encode_item_data(self, data_json: str) -> str:
@@ -4664,6 +5655,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         *,
         delivery_claim: DeliveryClaim | None = None,
         label_change: LabelChange | None = None,
+        startup_failure_claim: str | None = None,
     ) -> list[ConversationItem]:
         """
         Append items to a conversation.
@@ -4699,6 +5691,15 @@ class SqlAlchemyConversationStore(ConversationStore):
         # Postgres text column never sees a NUL (tool output can embed one, e.g.
         # reading a binary file), which would abort the whole INSERT.
         recovery_candidates: dict[int, NewConversationItem] = {}
+        factory_inputs = [
+            (item, delivery_fingerprint(item))
+            for item in items
+            if item.stable_id is not None
+            and item.response_id == PENDING_INPUT_RESPONSE_ID
+            and isinstance(item.data, MessageData)
+            and item.data.startup_options is not None
+            and item.data.startup_options.factory_delivery
+        ]
         input_candidates: set[int] = set()
         interruption_notices: set[int] = set()
         for index, item in enumerate(items):
@@ -4766,6 +5767,13 @@ class SqlAlchemyConversationStore(ConversationStore):
                 values["search_text"] = search
             prepared_rows.append((item, values, search))
 
+        stored_limit = MAX_PENDING_INPUTS
+        delivery_enabled = self.saved_message_delivery_enabled
+        count_waiting = (
+            any(item.response_id == PENDING_INPUT_RESPONSE_ID for item in items)
+            and delivery_enabled is not None
+            and delivery_enabled()
+        )
         # Only agent output latches scheduled-run activity or ends a run interruption,
         # so other appends skip these labels; output racing a run's start predates
         # its prompt, so the snapshot read need not see that run's label.
@@ -4781,26 +5789,25 @@ class SqlAlchemyConversationStore(ConversationStore):
             # Lock the conversation row to serialize position writes, loading
             # the row and scheduled-run labels used below in the same read.
             conv_row, scheduled_run_labels = self._lock_and_load_conversation(
-                session, conversation_id, activity_label_keys
+                session,
+                conversation_id,
+                activity_label_keys,
+                allow_key_share=startup_failure_claim is not None and self._supports_no_key_update,
             )
-            if delivery_claim is not None:
-                # Lock order: destination conversation, then worker receipt label.
-                # Re-pinning locks only the label; it never locks the destination.
-                changed = cast(
-                    "CursorResult[Any]",
-                    session.execute(
-                        update(SqlConversationLabel)
-                        .where(
-                            SqlConversationLabel.workspace_id == current_workspace_id(),
-                            SqlConversationLabel.conversation_id == delivery_claim.conversation_id,
-                            SqlConversationLabel.key == delivery_claim.label_key,
-                            SqlConversationLabel.value == delivery_claim.expected,
-                        )
-                        .values(value=delivery_claim.completed, updated_at=now_epoch())
-                    ),
+            if startup_failure_claim is not None:
+                if conv_row is None:
+                    return []
+                current = _fetch_labels(
+                    session,
+                    conversation_id,
+                    keys=(STARTUP_LABEL, STARTUP_SETTLED_BY_LABEL),
+                    for_update=True,
                 )
-                if changed.rowcount == 0:
-                    raise OmnigentError("Delivery claim changed", code=ErrorCode.CONFLICT)
+                if (
+                    current.get(STARTUP_LABEL) != "failed"
+                    or current.get(STARTUP_SETTLED_BY_LABEL, "") != startup_failure_claim
+                ):
+                    return []
 
             # Idempotent-append probe: rows already stored under a stable id are
             # those items' result. Each id is a bind parameter, so probe in bounded
@@ -4808,7 +5815,6 @@ class SqlAlchemyConversationStore(ConversationStore):
             stable_ids = list(
                 dict.fromkeys(item.stable_id for item in items if item.stable_id is not None)
             )
-            existing_by_id: dict[str, SqlConversationItem] = {}
             deduped_by_id: dict[str, ConversationItem] = {}
             if stable_ids:
                 existing_rows: list[SqlConversationItem] = []
@@ -4833,7 +5839,6 @@ class SqlAlchemyConversationStore(ConversationStore):
                         row.id in replaced_ids and row.response_id == PENDING_INPUT_RESPONSE_ID
                     )
                 ]
-                existing_by_id = {row.id: row for row in existing_rows}
                 decoded = self._decode_item_data_batch([row.data for row in existing_rows])
                 deduped_by_id.update(
                     {
@@ -4841,27 +5846,100 @@ class SqlAlchemyConversationStore(ConversationStore):
                         for row, data in zip(existing_rows, decoded, strict=True)
                     }
                 )
-                if label_change is not None and items[0].stable_id not in existing_by_id:
+                reserved_here: set[str] = set()
+                for item, fingerprint in factory_inputs:
+                    assert item.stable_id is not None
+                    existing = deduped_by_id.get(item.stable_id)
+                    key = receipt_bucket(item.stable_id)
+                    label = session.get(SqlConversationLabel, (workspace_id, conversation_id, key))
+                    try:
+                        value, saved_at = reserve_receipt(
+                            label.value if label else None,
+                            item.stable_id,
+                            fingerprint,
+                            now,
+                            LABEL_VALUE_MAX_LEN,
+                        )
+                    except FactoryDeliveryDeferred:
+                        if existing is None:
+                            raise
+                        if not delivery_matches(existing, item):
+                            raise FactoryDeliveryCollision() from None
+                        continue
+                    if (
+                        saved_at is None
+                        and existing is not None
+                        and not delivery_matches(existing, item)
+                    ):
+                        raise FactoryDeliveryCollision()
+                    if saved_at is not None and item.stable_id not in reserved_here:
+                        deduped_by_id[item.stable_id] = existing or ConversationItem(
+                            id=item.stable_id,
+                            type=item.type,
+                            status="completed",
+                            response_id=item.response_id,
+                            created_at=saved_at,
+                            data=item.data,
+                            created_by=item.created_by,
+                            deduplicated=True,
+                        )
+                    elif label is None:
+                        reserved_here.add(item.stable_id)
+                        session.add(
+                            SqlConversationLabel(
+                                workspace_id=workspace_id,
+                                conversation_id=conversation_id,
+                                key=key,
+                                value=value,
+                                updated_at=now,
+                            )
+                        )
+                    elif saved_at is None:
+                        reserved_here.add(item.stable_id)
+                        label.value, label.updated_at = value, now
+                if label_change is not None and items[0].stable_id not in deduped_by_id:
                     self._apply_label_change(session, conversation_id, label_change)
-                if all(item.stable_id in existing_by_id for item in items):
-                    # Pure duplicate re-post: nothing inserts, so leave
-                    # ``updated_at`` and the position counter untouched — a
-                    # retry must not make an old conversation look active.
-                    # Membership (not a length compare) so a batch repeating
-                    # one persisted stable id still counts as pure.
-                    return [
-                        deduped_by_id[item.stable_id]
-                        for item in items
-                        if item.stable_id is not None
-                    ]
+
+            all_saved = all(item.stable_id in deduped_by_id for item in items)
+            if delivery_claim is not None and (not all_saved or not factory_inputs):
+                # Lock order: destination conversation, then per-conversation claim label.
+                # Re-pinning locks only the label; it never locks the destination.
+                changed = cast(
+                    "CursorResult[Any]",
+                    session.execute(
+                        update(SqlConversationLabel)
+                        .where(
+                            SqlConversationLabel.workspace_id == current_workspace_id(),
+                            SqlConversationLabel.conversation_id == delivery_claim.conversation_id,
+                            SqlConversationLabel.key == delivery_claim.label_key,
+                            SqlConversationLabel.value == delivery_claim.expected,
+                        )
+                        .values(
+                            value=(
+                                delivery_claim.completed
+                                if delivery_claim.complete
+                                else delivery_claim.expected
+                            ),
+                            updated_at=now_epoch(),
+                        )
+                    ),
+                )
+                if changed.rowcount == 0:
+                    raise OmnigentError("Delivery claim changed", code=ErrorCode.CONFLICT)
+
+            if all_saved:
+                # Factory evidence acknowledges a retry even after its claim changes.
+                return [
+                    deduped_by_id[item.stable_id] for item in items if item.stable_id is not None
+                ]
 
             has_new_input = any(
-                index in input_candidates and item.stable_id not in existing_by_id
+                index in input_candidates and item.stable_id not in deduped_by_id
                 for index, item in enumerate(items)
             )
             recovery = _read_session_recovery(session, conversation_id) if has_new_input else None
             append_rows = []
-            seen_stable_ids: set[str] = set(existing_by_id)
+            seen_stable_ids: set[str] = set(deduped_by_id)
             for index, (item, prepared, search) in enumerate(prepared_rows):
                 if item.stable_id is None or item.stable_id not in seen_stable_ids:
                     if (
@@ -4903,10 +5981,14 @@ class SqlAlchemyConversationStore(ConversationStore):
 
             replacements: dict[str, tuple[int, int]] = {}
             for item, prepared, _ in prepared_rows:
-                if item.replaces_pending_id is None or item.stable_id in existing_by_id:
+                if item.replaces_pending_id is None or item.stable_id in deduped_by_id:
                     continue
-                row = session.scalar(
-                    select(SqlConversationItem)
+                row = session.execute(
+                    select(
+                        SqlConversationItem.id,
+                        SqlConversationItem.position,
+                        SqlConversationItem.created_at,
+                    )
                     .where(
                         SqlConversationItem.workspace_id == workspace_id,
                         SqlConversationItem.conversation_id == conversation_id,
@@ -4914,7 +5996,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                         SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
                     )
                     .limit(1)
-                )
+                ).first()
                 if row is not None:
                     replacements[cast(str, prepared["id"])] = (row.position, row.created_at)
                     session.execute(
@@ -4926,32 +6008,51 @@ class SqlAlchemyConversationStore(ConversationStore):
                         )
                     )
 
-            new_pending = {
-                cast(str, values["id"])
-                for item, values, _ in prepared_rows
-                if item.response_id == PENDING_INPUT_RESPONSE_ID
-                and item.stable_id not in existing_by_id
-            }
+            new_pending = {}
+            seen_stable_ids = set(deduped_by_id)
+            for item, values, _ in append_rows:
+                if item.stable_id is not None:
+                    if item.stable_id in seen_stable_ids:
+                        continue
+                    seen_stable_ids.add(item.stable_id)
+                if item.response_id == PENDING_INPUT_RESPONSE_ID:
+                    new_pending[cast(str, values["id"])] = item.status
             if new_pending:
-                queued = list(
-                    session.scalars(
+                stored = session.scalar(
+                    select(func.count()).select_from(
                         select(SqlConversationItem.id)
                         .where(
                             SqlConversationItem.workspace_id == workspace_id,
                             SqlConversationItem.conversation_id == conversation_id,
                             SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
                         )
-                        .limit(MAX_PENDING_INPUTS)
+                        .limit(stored_limit)
+                        .subquery()
                     )
                 )
-                if len(queued) + len(new_pending) > MAX_PENDING_INPUTS:
+                if (stored or 0) + len(new_pending) > stored_limit:
                     raise OmnigentError(
-                        "Too many messages waiting for startup", code=ErrorCode.CONFLICT
+                        "Undelivered messages are piling up. Resend them or start a new session.",
+                        code=ErrorCode.CONFLICT,
                     )
+                if count_waiting:
+                    startup = session.get(
+                        SqlConversationLabel, (workspace_id, conversation_id, STARTUP_LABEL)
+                    )
+                    startup_state = startup.value if startup is not None else None
+                    queued = _count_waiting_inputs(session, conversation_id, startup_state)
+                    new_waiting = sum(
+                        pending_input_is_waiting(status, startup_state)
+                        for status in new_pending.values()
+                    )
+                    if queued + new_waiting > MAX_PENDING_INPUTS:
+                        raise OmnigentError(
+                            "Too many messages waiting for startup", code=ErrorCode.CONFLICT
+                        )
 
             has_new_conversation_activity = any(
                 item.type != "resource_event"
-                and (item.stable_id is None or item.stable_id not in existing_by_id)
+                and (item.stable_id is None or item.stable_id not in deduped_by_id)
                 for item in items
             )
             if conv_row is not None and has_new_conversation_activity:
@@ -4989,7 +6090,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             batch_stable: dict[str, ConversationItem] = {}
             for item, prepared, search in append_rows:
                 if item.stable_id is not None:
-                    if item.stable_id in existing_by_id:
+                    if item.stable_id in deduped_by_id:
                         persisted.append(deduped_by_id[item.stable_id])
                         continue
                     if item.stable_id in batch_stable:
@@ -5026,12 +6127,14 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
                 if item.stable_id is not None:
                     batch_stable[item.stable_id] = persisted[-1]
-            # One executemany for the batch: positions are pre-allocated above so
-            # the rows carry no inter-row dependency, and a single round-trip
-            # persists all N. A per-row ORM add round-trips per item, which
-            # dominates append latency against a remote managed Postgres.
             if row_values:
-                session.execute(insert(SqlConversationItem), row_values)
+                # Otherwise the ORM omits created_by on unattributed items and
+                # splits the batch at each change in attribution.
+                session.execute(
+                    insert(SqlConversationItem),
+                    row_values,
+                    execution_options={"render_nulls": len(row_values) > 1},
+                )
             insert_fts_bulk(session, fts_rows)
             self._fold_latest_activity_error(session, conversation_id, fresh_items, now)
             self._record_scheduled_run_activity(
@@ -5077,7 +6180,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 conversation_id,
                 {SCHEDULED_TASK_ACTIVITY_LABEL_KEY: run_id},
                 stamp,
-                known_changed=True,
+                skip_pre_read=True,
             )
 
     @staticmethod
@@ -5156,121 +6259,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         }
         changed = {key: value for key, value in labels.items() if stored.get(key) != value}
         if changed:
-            _upsert_prepared_labels(session, conversation_id, changed, stamp, known_changed=True)
-
-    def list_projects(
-        self,
-        accessible_by: str | None = None,
-        owned_by: str | None = None,
-    ) -> list[str]:
-        """
-        Return all distinct project names, ordered alphabetically.
-
-        Projects are implicit: they exist as long as at least one
-        *non-archived* ``conversation_labels`` row with ``key="omni_project"``
-        references them. Archived sessions keep their project label (so
-        unarchiving restores a session to its original project), but a project
-        whose every member is archived drops out of this list — that is what
-        makes "Delete project" (which archives all members) remove the folder
-        while leaving the sessions recoverable. The label key is namespaced
-        (``omni_*``) to keep this internal storage key distinct from the
-        user-facing "project" term and from any future reserved keys; it is
-        never surfaced as a label in the UI.
-
-        :param accessible_by: When set, restrict to sessions that
-            ``accessible_by`` has a permission row for (mirrors the
-            ``list_conversations`` ACL filter).
-        :param owned_by: When set, restrict to projects that contain at
-            least one session ``owned_by`` owns (an ``owner``-level grant).
-            Filing into a project is owner-only, so the sidebar renders
-            folders only on "My sessions"; scoping by ownership keeps a
-            project shared *with* the user (but owned by someone else) from
-            surfacing as one of their own folders.
-        :returns: List of project names ordered ascending.
-        """
-        from omnigent.server.auth import LEVEL_OWNER
-
-        # ACL strategy mirrors list_conversations: single-DB pushes the
-        # permission check into the labels query as correlated EXISTS (no
-        # id materialization); split-DB keeps the prefetch fallback since a
-        # cross-DB EXISTS is impossible. Archived lives on the AP
-        # conversations table and is filtered inline below either way.
-        needs_acl = accessible_by is not None or owned_by is not None
-        acl_pushdown = needs_acl and self._conv_engine is self._engine
-
-        permission_ids: list[str] | None = None
-        if needs_acl and not acl_pushdown:
-            with self._session("list_projects") as meta_sess:
-                accessible_set: set[str] | None = None
-                owned_set: set[str] | None = None
-                if accessible_by is not None:
-                    accessible_set = set(
-                        meta_sess.execute(
-                            select(SqlSessionPermission.conversation_id).where(
-                                SqlSessionPermission.workspace_id == current_workspace_id(),
-                                SqlSessionPermission.user_id == accessible_by,
-                            )
-                        ).scalars()
-                    )
-                if owned_by is not None:
-                    owned_set = set(
-                        meta_sess.execute(
-                            select(SqlSessionPermission.conversation_id).where(
-                                SqlSessionPermission.workspace_id == current_workspace_id(),
-                                SqlSessionPermission.user_id == owned_by,
-                                SqlSessionPermission.level >= LEVEL_OWNER,
-                            )
-                        ).scalars()
-                    )
-                if accessible_set is not None and owned_set is not None:
-                    permission_ids = list(accessible_set & owned_set)
-                else:
-                    permission_ids = list(
-                        accessible_set if accessible_set is not None else owned_set or set()
-                    )
-        with self._conv_session("list_projects") as ap_sess:
-            # Non-archived conversations, resolved on the AP table.
-            non_archived_ids = select(SqlConversation.id).where(
-                SqlConversation.workspace_id == current_workspace_id(),
-                SqlConversation.archived.is_(False),
-            )
-            stmt = (
-                select(SqlConversationLabel.value)
-                .where(
-                    SqlConversationLabel.workspace_id == current_workspace_id(),
-                    SqlConversationLabel.key == PROJECT_LABEL_KEY,
-                    SqlConversationLabel.conversation_id.in_(non_archived_ids),
-                )
-                .distinct()
-                .order_by(SqlConversationLabel.value)
-            )
-            if permission_ids is not None:
-                stmt = stmt.where(SqlConversationLabel.conversation_id.in_(permission_ids))
-            if acl_pushdown:
-                if accessible_by is not None:
-                    stmt = stmt.where(
-                        select(SqlSessionPermission.conversation_id)
-                        .where(
-                            SqlSessionPermission.workspace_id == SqlConversationLabel.workspace_id,
-                            SqlSessionPermission.conversation_id
-                            == SqlConversationLabel.conversation_id,
-                            SqlSessionPermission.user_id == accessible_by,
-                        )
-                        .exists()
-                    )
-                if owned_by is not None:
-                    stmt = stmt.where(
-                        select(SqlSessionPermission.conversation_id)
-                        .where(
-                            SqlSessionPermission.workspace_id == SqlConversationLabel.workspace_id,
-                            SqlSessionPermission.conversation_id
-                            == SqlConversationLabel.conversation_id,
-                            SqlSessionPermission.user_id == owned_by,
-                            SqlSessionPermission.level >= LEVEL_OWNER,
-                        )
-                        .exists()
-                    )
-            return [row[0] for row in ap_sess.execute(stmt).all()]
+            _upsert_prepared_labels(session, conversation_id, changed, stamp, skip_pre_read=True)
 
     def delete_label(
         self,
@@ -5283,7 +6272,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         No-op if the label does not exist.
 
         :param conversation_id: The conversation to update.
-        :param key: The label key to remove, e.g. ``"omni_project"``.
+        :param key: The label key to remove, e.g. ``"category"``.
         """
         reject_recovery_labels([key])
 
@@ -5305,7 +6294,10 @@ class SqlAlchemyConversationStore(ConversationStore):
         if not keys:
             return {}
         with self._conv_session("read_labels_by_key") as session:
-            return _fetch_labels(session, conversation_id, keys=keys)
+            labels: dict[str, str] = {}
+            for batch in batched(keys, _LABEL_KEY_BATCH_SIZE):
+                labels.update(_fetch_labels(session, conversation_id, keys=batch))
+            return labels
 
     def arm_loop(self, conversation_id: str, timer_id: str) -> str | None:
         key = LOOP_TIMER_LABEL_KEY
@@ -5573,14 +6565,9 @@ class SqlAlchemyConversationStore(ConversationStore):
         :param include_archived: When ``False`` (default), exclude
             rows where ``archived`` is true. When ``True``, include
             archived rows alongside non-archived ones.
-        :param project: Filter by project NAME, dual-reading both storage
-            paths. A non-empty string returns sessions that EITHER have a
-            first-class membership (``metadata.project_id`` → ``owned_by``'s
-            project of this name) OR carry the legacy ``omni_project`` label
-            with this value. ``""`` returns sessions with NEITHER (unfiled).
-            ``None`` disables the filter. The name→id resolution is scoped to
-            ``owned_by`` (projects are owner-private), so pass ``owned_by``
-            alongside a specific name for the first-class half to resolve.
+        :param project: Filter by the owner's project name through ``project_id``.
+            ``""`` returns sessions with no project id (unfiled); ``None``
+            disables the filter. Pass ``owned_by`` for owner-scoped resolution.
         :param pinned: When ``True``, restrict to sessions ``pinned_owner`` has
             pinned (their per-user ``omnigent.pinned.<user>`` label — the
             sidebar's Pinned section). ``False`` (default) disables the filter.
@@ -5667,7 +6654,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                             select(SqlSessionPermission.conversation_id).where(
                                 SqlSessionPermission.workspace_id == current_workspace_id(),
                                 SqlSessionPermission.user_id == owner_user,
-                                SqlSessionPermission.level >= LEVEL_OWNER,
+                                SqlSessionPermission.level == LEVEL_OWNER,
                             )
                         ).scalars()
                     )
@@ -5690,23 +6677,17 @@ class SqlAlchemyConversationStore(ConversationStore):
                 if cursor_id:
                     self._require_cursor_grant(cursor_id, cursor_viewer)
 
-        agent_ids_for_name: list[str] | None = None
-        if agent_name is not None:
-            # Agents live in the Omnigent DB — resolve to IDs first, then filter
-            # on the conversations.agent_id column directly. Resolved before the
-            # conversation session opens so a single-DB request never holds two
-            # pooled connections at once.
+        # Split databases can't join to agents. Resolve the IDs before opening
+        # the conversation session so the lookups don't overlap.
+        agent_ids_for_name: Sequence[str] | None = None
+        if agent_name is not None and self._conv_engine is not self._engine:
             with self._session("list_conversations") as agent_sess:
-                agent_ids_for_name = list(
-                    agent_sess.execute(
-                        select(SqlAgent.id).where(
-                            SqlAgent.workspace_id == current_workspace_id(),
-                            SqlAgent.name == agent_name,
-                        )
+                agent_ids_for_name = agent_sess.scalars(
+                    select(SqlAgent.id).where(
+                        SqlAgent.workspace_id == current_workspace_id(),
+                        SqlAgent.name == agent_name,
                     )
-                    .scalars()
-                    .all()
-                )
+                ).all()
 
         with self._conv_session("list_conversations") as session:
             # Bound the content-search scan server-side (Postgres only), the only
@@ -5723,7 +6704,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     text(f"SET LOCAL statement_timeout = {int(_SEARCH_STATEMENT_TIMEOUT_MS)}")
                 )
 
-            stmt = select(SqlConversation).where(
+            stmt = select(*_row_columns(SqlConversation)).where(
                 SqlConversation.workspace_id == current_workspace_id()
             )
 
@@ -5737,38 +6718,44 @@ class SqlAlchemyConversationStore(ConversationStore):
                 # owned_by are intersected (both applied), matching the
                 # prefetch path.
                 if accessible_by is not None:
-                    stmt = stmt.where(
-                        select(SqlSessionPermission.conversation_id)
-                        .where(
-                            SqlSessionPermission.workspace_id == SqlConversation.workspace_id,
-                            SqlSessionPermission.conversation_id == SqlConversation.id,
-                            SqlSessionPermission.user_id == accessible_by,
-                        )
-                        .exists()
+                    access_query = select(SqlSessionPermission.conversation_id).where(
+                        SqlSessionPermission.workspace_id == SqlConversation.workspace_id,
+                        SqlSessionPermission.conversation_id == SqlConversation.id,
+                        SqlSessionPermission.user_id == accessible_by,
                     )
+                    # A user's grant is unique per session, so access and
+                    # ownership can use the same primary-key probe.
+                    if owned_by is None or owned_by == accessible_by:
+                        if shared_only:
+                            access_query = access_query.where(
+                                SqlSessionPermission.level != LEVEL_OWNER
+                            )
+                        elif owned_by is not None:
+                            access_query = access_query.where(
+                                SqlSessionPermission.level == LEVEL_OWNER
+                            )
+                    stmt = stmt.where(access_query.exists())
                 if shared_only:
-                    # shared_only = accessible but NOT owned: an anti-semi-join
-                    # (NOT EXISTS on an owner-level grant) mirrors the prefetch
-                    # path's set difference row by row.
                     owner_user = owned_by if owned_by is not None else accessible_by
-                    stmt = stmt.where(
-                        ~select(SqlSessionPermission.conversation_id)
-                        .where(
-                            SqlSessionPermission.workspace_id == SqlConversation.workspace_id,
-                            SqlSessionPermission.conversation_id == SqlConversation.id,
-                            SqlSessionPermission.user_id == owner_user,
-                            SqlSessionPermission.level >= LEVEL_OWNER,
+                    if owner_user != accessible_by:
+                        stmt = stmt.where(
+                            ~select(SqlSessionPermission.conversation_id)
+                            .where(
+                                SqlSessionPermission.workspace_id == SqlConversation.workspace_id,
+                                SqlSessionPermission.conversation_id == SqlConversation.id,
+                                SqlSessionPermission.user_id == owner_user,
+                                SqlSessionPermission.level == LEVEL_OWNER,
+                            )
+                            .exists()
                         )
-                        .exists()
-                    )
-                elif owned_by is not None:
+                elif owned_by is not None and owned_by != accessible_by:
                     stmt = stmt.where(
                         select(SqlSessionPermission.conversation_id)
                         .where(
                             SqlSessionPermission.workspace_id == SqlConversation.workspace_id,
                             SqlSessionPermission.conversation_id == SqlConversation.id,
                             SqlSessionPermission.user_id == owned_by,
-                            SqlSessionPermission.level >= LEVEL_OWNER,
+                            SqlSessionPermission.level == LEVEL_OWNER,
                         )
                         .exists()
                     )
@@ -5784,7 +6771,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             if archived_only:
                 stmt = stmt.where(SqlConversation.archived.is_(True))
             elif not include_archived:
-                stmt = stmt.where(SqlConversation.archived.is_(False))
+                # MySQL needs equality, not IS FALSE, to walk the archived/updated index in order.
+                stmt = stmt.where(SqlConversation.archived == false())
 
             if parent_conversation_id is not None:
                 stmt = stmt.where(
@@ -5798,6 +6786,17 @@ class SqlAlchemyConversationStore(ConversationStore):
                 stmt = stmt.where(SqlConversation.agent_id.is_not(None))
             if agent_ids_for_name is not None:
                 stmt = stmt.where(SqlConversation.agent_id.in_(agent_ids_for_name))
+            elif agent_name is not None:
+                # Session-scoped copies can share a name. Match the bound agent by its
+                # primary key so copies never multiply the sessions on a page.
+                stmt = stmt.join_from(
+                    SqlConversation,
+                    SqlAgent,
+                    and_(
+                        SqlAgent.workspace_id == SqlConversation.workspace_id,
+                        SqlAgent.id == SqlConversation.agent_id,
+                    ),
+                ).where(SqlAgent.name == agent_name)
             if agent_id is not None:
                 # Conversations without an agent binding (legacy rows) correctly
                 # return no results: their agent_id column is NULL.
@@ -5837,27 +6836,17 @@ class SqlAlchemyConversationStore(ConversationStore):
                 else:
                     stmt = stmt.where(or_(title_match, content_match))
             if project is not None:
-                # Dual-read by project NAME: a session is "in <name>" if it has
-                # EITHER the first-class membership (metadata.project_id → the
-                # owner's project of that name) OR the legacy ``omni_project``
-                # label. The label is colocated on the AP DB (inline subquery);
-                # projects + metadata are on the Omnigent DB, so member ids are
-                # resolved there first, then combined with the label subquery.
-                label_filed = select(SqlConversationLabel.conversation_id).where(
-                    SqlConversationLabel.workspace_id == current_workspace_id(),
-                    SqlConversationLabel.key == PROJECT_LABEL_KEY,
-                )
                 if project == "":
-                    # Unfiled: no first-class membership AND no label.
+                    # Unfiled: probe each candidate's keys instead of building
+                    # exclusion lists for every filed session in the workspace.
                     first_class_stmt = select(SqlConversationMetadata.id).where(
                         SqlConversationMetadata.workspace_id == current_workspace_id(),
                         SqlConversationMetadata.project_id.is_not(None),
                     )
                     if self._conv_engine is self._engine:
-                        # Single-DB: metadata is colocated with conversations, so
-                        # push the exclusion down as a NOT IN subquery — no need to
-                        # pull every filed id into Python.
-                        first_class_filed: Any = first_class_stmt
+                        filed: ColumnElement[bool] = first_class_stmt.where(
+                            SqlConversationMetadata.id == SqlConversation.id
+                        ).exists()
                     else:
                         # Split-DB: metadata lives elsewhere, so prefetch the ids.
                         # Bound to qualifying_ids (when permission-scoped) so the
@@ -5867,15 +6856,11 @@ class SqlAlchemyConversationStore(ConversationStore):
                                 SqlConversationMetadata.id.in_(qualifying_ids)
                             )
                         with self._session("list_conversations") as meta_sess:
-                            first_class_filed = list(meta_sess.execute(first_class_stmt).scalars())
-                    stmt = stmt.where(
-                        SqlConversation.id.not_in(first_class_filed),
-                        SqlConversation.id.not_in(label_filed),
-                    )
+                            filed_ids = list(meta_sess.execute(first_class_stmt).scalars())
+                        filed = SqlConversation.id.in_(filed_ids)
+                    stmt = stmt.where(~filed)
                 else:
-                    # Resolve the owner's project of this name → its member ids
-                    # (one join). No such project yields an empty match, so the
-                    # filter collapses to the label match alone (v1 behaviour).
+                    # Resolve the owner's project name to its member ids.
                     member_stmt = (
                         select(SqlConversationMetadata.id)
                         .join(
@@ -5904,14 +6889,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                             )
                         with self._session("list_conversations") as meta_sess:
                             member_match = list(meta_sess.execute(member_stmt).scalars())
-                    stmt = stmt.where(
-                        or_(
-                            SqlConversation.id.in_(member_match),
-                            SqlConversation.id.in_(
-                                label_filed.where(SqlConversationLabel.value == project)
-                            ),
-                        )
-                    )
+                    stmt = stmt.where(SqlConversation.id.in_(member_match))
             if pinned:
                 # Restrict to sessions the caller has pinned. Pins are per-user,
                 # so match the caller's own key (``omnigent.pinned.<user>``), not
@@ -5957,7 +6935,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 sort_fn(sort_col),
                 sort_fn(self._tiebreaker_col),  # insertion-order tiebreaker for timestamp ties
             ).limit(limit + 1)
-            rows = list(session.execute(stmt).scalars().all())
+            rows = list(session.execute(stmt).all())
             has_more = len(rows) > limit
             if has_more:
                 rows = rows[:limit]
@@ -5983,20 +6961,14 @@ class SqlAlchemyConversationStore(ConversationStore):
         meta_by_id: dict[str, SqlConversationMetadata] = {}
         if row_ids:
             with self._session("list_conversations") as meta_sess:
-                meta_rows = (
-                    meta_sess.execute(
-                        select(SqlConversationMetadata).where(
-                            SqlConversationMetadata.workspace_id == current_workspace_id(),
-                            SqlConversationMetadata.id.in_(row_ids),
-                        )
-                    )
-                    .scalars()
-                    .all()
-                )
-                # Access .id inside the session to avoid DetachedInstanceError.
-                meta_by_id = {m.id: m for m in meta_rows}
+                meta_rows = meta_sess.execute(
+                    _SELECT_METADATA_ROWS,
+                    {"workspace_id": current_workspace_id(), "conversation_ids": row_ids},
+                ).all()
+                meta_by_id = {m.id: cast(SqlConversationMetadata, m) for m in meta_rows}
                 convs = [
-                    _to_conversation(r, meta_by_id.get(r.id), labels) for r, labels in ap_entities
+                    _to_conversation(cast(SqlConversation, r), meta_by_id.get(r.id), labels)
+                    for r, labels in ap_entities
                 ]
         else:
             convs = []
@@ -6175,6 +7147,93 @@ class SqlAlchemyConversationStore(ConversationStore):
             has_more=has_more,
         )
 
+    def list_spawn_tree_usage_page(
+        self, root_conversation_id: str, *, limit: int, after: str | None = None
+    ) -> PagedList[SpawnTreeUsage] | None:
+        """Read a paged usage tree without hydrating session labels."""
+        if not type(self).__dict__.get("_POLICY_TREE_WALK", False):
+            return None
+        stored_root_id = self._conversation_storage_id(root_conversation_id)
+        joined = self._conv_engine is self._engine
+        with self._conv_session("list_spawn_tree_usage_page") as session:
+            columns = [SqlConversation.id, SqlConversation.parent_conversation_id]
+            stmt = (
+                select(*columns, SqlConversationMetadata.session_usage).outerjoin(
+                    SqlConversationMetadata,
+                    (SqlConversationMetadata.workspace_id == SqlConversation.workspace_id)
+                    & (SqlConversationMetadata.id == SqlConversation.id),
+                )
+                if joined
+                else select(*columns)
+            ).where(
+                SqlConversation.workspace_id == current_workspace_id(),
+                SqlConversation.root_conversation_id == stored_root_id,
+            )
+            if after is not None:
+                stmt = stmt.where(
+                    keyset_after(
+                        self._conv_engine.dialect.name,
+                        (SqlConversation.id,),
+                        (self._conversation_storage_id(after),),
+                    )
+                )
+                cursor = SqlConversation.__table__.alias("tree_cursor")
+                cursor_exists = (
+                    select(cursor.c.id)
+                    .where(
+                        cursor.c.workspace_id == current_workspace_id(),
+                        cursor.c.id == self._conversation_storage_id(after),
+                        cursor.c.root_conversation_id == stored_root_id,
+                    )
+                    .exists()
+                )
+                stmt = stmt.add_columns(cursor_exists.label("cursor_exists"))
+                members = session.execute(stmt.order_by(SqlConversation.id).limit(limit + 1)).all()
+                cursor_is_current = (
+                    bool(members[0].cursor_exists)
+                    if members
+                    else bool(session.scalar(select(cursor_exists)))
+                )
+                if not cursor_is_current:
+                    raise StaleCursorError(after)
+            else:
+                members = session.execute(stmt.order_by(SqlConversation.id).limit(limit + 1)).all()
+        has_more = len(members) > limit
+        members = members[:limit]
+        usage_by_id: dict[str, str | None] = (
+            {str(row.id): row.session_usage for row in members} if joined else {}
+        )
+        if members and not joined:
+            with self._session("list_spawn_tree_usage_page") as session:
+                for member_ids in batched([row.id for row in members], _USAGE_METADATA_BATCH_SIZE):
+                    for row in session.execute(
+                        select(
+                            SqlConversationMetadata.id, SqlConversationMetadata.session_usage
+                        ).where(
+                            SqlConversationMetadata.workspace_id == current_workspace_id(),
+                            SqlConversationMetadata.id.in_(member_ids),
+                        )
+                    ).all():
+                        usage_by_id[str(row.id)] = row.session_usage
+        rows = [
+            SpawnTreeUsage(
+                id=self._public_conversation_id(str(row.id)),
+                parent_conversation_id=(
+                    self._public_conversation_id(str(row.parent_conversation_id))
+                    if row.parent_conversation_id is not None
+                    else None
+                ),
+                session_usage=json.loads(usage) if (usage := usage_by_id.get(str(row.id))) else {},
+            )
+            for row in members
+        ]
+        return PagedList(
+            data=rows,
+            first_id=rows[0].id if rows else None,
+            last_id=rows[-1].id if rows else None,
+            has_more=has_more,
+        )
+
     def list_spawn_tree_usage(
         self, root_conversation_id: str, *, limit: int
     ) -> PagedList[SpawnTreeUsage]:
@@ -6250,13 +7309,13 @@ class SqlAlchemyConversationStore(ConversationStore):
     @staticmethod
     def _apply_cursor(
         session: Session,
-        stmt: Select[tuple[SqlConversation]],
+        stmt: Select[Any],
         cursor_id: str,
         sort_col: QueryableAttribute[Any],
         is_desc: bool,
         tiebreaker_col: ColumnElement[Any],
         forward: bool,
-    ) -> Select[tuple[SqlConversation]]:
+    ) -> Select[Any]:
         """
         Add a cursor-based WHERE clause to the query.
 
@@ -6397,7 +7456,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             ``"auto"`` sentinel after first-message routing resolves).
         :param share_workspace_files: Whether view-level collaborators may
             browse the workspace. ``True`` stores the share flag, ``False``
-            clears it (back to edit-only), ``None`` leaves it unchanged.
+            clears it (back to the default, where browsing needs comment
+            access), ``None`` leaves it unchanged.
         :param terminal_launch_args: Per-session native-terminal
             pass-through args, e.g.
             ``["--dangerously-skip-permissions"]``. ``None`` leaves
@@ -6480,8 +7540,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             elif harness_override is not None:
                 overrides["harness_override"] = harness_override
                 overrides_changed = True
-            # Two-state flag: True stores ``"on"``, False clears it (edit-only
-            # again), None leaves it untouched.
+            # Two-state flag: True stores ``"on"``, False clears it (back to the
+            # default, where browsing needs comment access), None leaves it untouched.
             if share_workspace_files is not None:
                 overrides["share_workspace_files"] = "on" if share_workspace_files else None
                 overrides_changed = True
@@ -6503,7 +7563,11 @@ class SqlAlchemyConversationStore(ConversationStore):
                             SqlConversationLabel.workspace_id == current_workspace_id(),
                             SqlConversationLabel.conversation_id == conversation_id,
                             SqlConversationLabel.key.in_(
-                                (ARCHIVED_AT_LABEL_KEY, FACTORY_STOPPED_BY_LABEL_KEY)
+                                (
+                                    ARCHIVED_AT_LABEL_KEY,
+                                    FACTORY_STOPPED_BY_LABEL_KEY,
+                                    ROLE_LAUNCH_WITHDRAWN_LABEL_KEY,
+                                )
                             ),
                         )
                     )
@@ -6633,6 +7697,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         expected_runner: Conversation,
         expected_identity: tuple[str, str] | None = None,
         stopped_by: str | None = None,
+        withdraw_startup: bool = False,
     ) -> Conversation | None:
         """Commit archive under the runner lock, returning only Factory lifecycle labels."""
         now = now_epoch()
@@ -6665,26 +7730,35 @@ class SqlAlchemyConversationStore(ConversationStore):
                     (current_workspace_id(), conversation_id),
                     with_for_update=True,
                 )
-                if row is None:
+                # A concurrent ordinary archive retains its undoable launch.
+                if row is None or (withdraw_startup and row.archived):
                     return None
-                identity = session.scalar(
-                    select(SqlConversationLabel.value)
+                keys = [PROJECT_IDENTITY_LABEL_KEY]
+                if withdraw_startup:
+                    keys.append(STARTUP_LABEL)
+                label_query = (
+                    select(SqlConversationLabel.key, SqlConversationLabel.value)
                     .where(
                         SqlConversationLabel.workspace_id == current_workspace_id(),
                         SqlConversationLabel.conversation_id == conversation_id,
-                        SqlConversationLabel.key.in_((PROJECT_IDENTITY_LABEL_KEY,)),
+                        SqlConversationLabel.key.in_(keys),
                     )
                     .with_for_update()
                 )
+                locked_labels = dict(session.execute(label_query).tuples().all())
+                identity = locked_labels.get(PROJECT_IDENTITY_LABEL_KEY)
                 if identity != expected_runner.labels.get(PROJECT_IDENTITY_LABEL_KEY) or (
                     expected_identity is not None and identity != expected_identity[1]
                 ):
                     return None
                 if not row.archived:
                     row.archived, row.updated_at = True, now
-                    _upsert_labels(
-                        session, conversation_id, {ARCHIVED_AT_LABEL_KEY: str(now)}, now
-                    )
+                    archive_labels = {ARCHIVED_AT_LABEL_KEY: str(now)}
+                    if withdraw_startup:
+                        archive_labels[ROLE_LAUNCH_WITHDRAWN_LABEL_KEY] = "1"
+                        if locked_labels.get(STARTUP_LABEL) != "failed":
+                            archive_labels[STARTUP_LABEL] = STARTUP_WITHDRAWN
+                    _upsert_labels(session, conversation_id, archive_labels, now)
                     if expected_identity is not None:
                         if stopped_by is not None:
                             _upsert_labels(
@@ -7318,6 +8392,155 @@ class SqlAlchemyConversationStore(ConversationStore):
             labels = _fetch_labels(ap_sess, conversation_id)
         return _to_conversation(ap_row, meta, labels)
 
+    def handoff_archived_host(
+        self,
+        previous: Conversation,
+        successor: Conversation,
+        host: Host,
+        *,
+        reuse: bool,
+        to_stored: Callable[[str], str | None] | None = None,
+        locally_busy: Callable[[Conversation], bool] | None = None,
+    ) -> bool:
+        """Serialize a stopped session's handoff with other bindings and generation changes."""
+        if not self._can_handoff_archived_host:
+            return False
+        storage_id = to_stored or self._conversation_storage_id
+        source_id, target_id = storage_id(previous.id), storage_id(successor.id)
+        if source_id is None or target_id is None or self.has_runner_dependents(source_id):
+            return False
+        workspace = current_workspace_id()
+
+        def write(session: Session) -> bool:
+            row = session.get(SqlHost, (workspace, host.host_id), with_for_update=True)
+            if (
+                row is None
+                or row.deleted_at is not None
+                or row.user_id != host.user_id
+                or row.account_generation != host.account_generation
+                or not row.sandbox_id
+                or not row.sandbox_provider
+                or row.sandbox_id != host.sandbox_id
+                or row.sandbox_provider != host.sandbox_provider
+                or row.status != encode_host_status(host.status)
+                or (reuse and not host_is_live(replace(host, updated_at=row.updated_at)))
+                or host_has_bindings_in_session(session, row, except_conversation_id=source_id)
+            ):
+                return False
+            source = session.get(
+                SqlConversationMetadata, (workspace, source_id), with_for_update=True
+            )
+            target = session.get(
+                SqlConversationMetadata, (workspace, target_id), with_for_update=True
+            )
+            if (
+                source is None
+                or target is None
+                or source.project_id != successor.project_id
+                or target.project_id != successor.project_id
+                or source.host_id != host.host_id
+                or source.workspace != previous.workspace
+                or source.runner_id != previous.runner_id
+                or runner_seen_is_fresh(source.runner_last_seen)
+                or source.live_status
+                in (
+                    encode_session_live_status("running"),
+                    encode_session_live_status("waiting"),
+                )
+                or (reuse and (target.host_id is not None or target.runner_id is not None))
+                or (not reuse and target.host_id in (None, host.host_id))
+            ):
+                return False
+            active = session.scalar(
+                select(SqlProjectIdentity.active_session_id)
+                .where(
+                    SqlProjectIdentity.workspace_id == workspace,
+                    SqlProjectIdentity.project_id == target.project_id,
+                    SqlProjectIdentity.id == successor.labels.get(PROJECT_IDENTITY_LABEL_KEY),
+                )
+                .with_for_update()
+            )
+            if active != target_id:
+                return False
+            with self._profile_label_session(
+                session, operation="handoff_archived_host"
+            ) as conversations:
+                # Undo and re-archive can renew the grace while leaving archived true.
+                archived_at = (
+                    select(SqlConversationLabel.value)
+                    .where(
+                        SqlConversationLabel.workspace_id == workspace,
+                        SqlConversationLabel.conversation_id == source_id,
+                        SqlConversationLabel.key == ARCHIVED_AT_LABEL_KEY,
+                    )
+                    .with_for_update()
+                    .scalar_subquery()
+                )
+                states = {
+                    row.id: row
+                    for row in conversations.execute(
+                        select(
+                            SqlConversation.id,
+                            SqlConversation.archived,
+                            SqlConversation.next_position,
+                            archived_at.label("archived_at"),
+                        )
+                        .where(
+                            SqlConversation.workspace_id == workspace,
+                            SqlConversation.id.in_((source_id, target_id)),
+                        )
+                        .with_for_update()
+                    )
+                }
+                if (
+                    len(states) != 2
+                    or not states[source_id].archived
+                    or states[source_id].archived_at is None
+                    or states[source_id].archived_at != previous.labels.get(ARCHIVED_AT_LABEL_KEY)
+                    or states[target_id].archived
+                    # Without a relay status, only an empty session is known not to have a turn.
+                    or (source.live_status is None and states[source_id].next_position != 0)
+                    or (locally_busy is not None and locally_busy(previous))
+                ):
+                    return False
+                if reuse:
+                    target.host_id, target.workspace = source.host_id, source.workspace
+                    target.git_branch = source.git_branch
+                    # Move only this host's routing marker so internal wakes keep its shard.
+                    routing_key = _SANDBOX_REQUESTED_HOST_ID_LABEL_KEY
+                    delete_marker = (
+                        delete(SqlConversationLabel)
+                        .where(
+                            SqlConversationLabel.workspace_id == workspace,
+                            SqlConversationLabel.conversation_id == source_id,
+                            SqlConversationLabel.key == routing_key,
+                            SqlConversationLabel.value == host.host_id,
+                        )
+                        .execution_options(synchronize_session=False)
+                    )
+                    if self._conv_engine.dialect.name in ("mysql", "mariadb"):
+                        delete_marker = delete_marker.where(
+                            _mysql_byte_exact(SqlConversationLabel.key)
+                            == _mysql_byte_exact(literal(routing_key)),
+                            _mysql_byte_exact(SqlConversationLabel.value)
+                            == _mysql_byte_exact(literal(host.host_id)),
+                        )
+                    deleted = cast(_RowCountResult, conversations.execute(delete_marker))
+                    if deleted.rowcount == 1:
+                        _upsert_prepared_labels(
+                            conversations,
+                            target_id,
+                            {routing_key: host.host_id},
+                            now_epoch(),
+                            skip_pre_read=True,
+                        )
+                # Deferred archive skips the host runner stop only once no live runner remains.
+                source.host_id = source.workspace = source.git_branch = None
+                _bind_runner(source, None)
+                return True
+
+        return run_write_transaction(self._session_immediate, "handoff_archived_host", write)
+
     def clear_host_binding(
         self,
         conversation_id: str,
@@ -7327,7 +8550,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         expected_runner_id: str | None = None,
         keep_runner: bool = False,
         clear_profile: bool = False,
-    ) -> Conversation:
+        return_conversation: bool = True,
+    ) -> Conversation | None:
         """
         NULL ``host_id``/``workspace``/``git_branch``/``runner_id`` together.
 
@@ -7343,7 +8567,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         :param expected_runner_id: When supplied, clear only if the current
             runner is still this one; otherwise leave every binding field unchanged.
         :param keep_runner: Leave ``runner_id`` in place and clear only the host fields.
-        :returns: The current :class:`Conversation` after the conditional clear.
+        :param return_conversation: Set to false to skip loading the result and its labels.
+        :returns: The current :class:`Conversation` if requested, otherwise ``None``.
         :raises ConversationNotFoundError: If no conversation row
             exists for ``conversation_id``.
         """
@@ -7393,6 +8618,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             return meta
 
         meta = run_write_transaction(self._session_immediate, "clear_host_binding", write)
+        if not return_conversation:
+            return None
         with self._conv_session("clear_host_binding") as ap_sess:
             ap_row = ap_sess.get(SqlConversation, (current_workspace_id(), conversation_id))
             if ap_row is None:
@@ -7802,6 +9029,34 @@ class SqlAlchemyConversationStore(ConversationStore):
             return True
 
         return run_write_transaction(self._session_immediate, "rollback_profiled_runner", write)
+
+    def list_host_ids_for_runner(self, runner_id: str) -> set[str]:
+        """Read the runner's host ids from metadata alone, in keyset pages of the runner index."""
+        host_ids: set[str] = set()
+        after: str | None = None
+        while True:
+            # Filter null hosts here: a host_id predicate lets the planner pick the host index.
+            query = (
+                select(SqlConversationMetadata.id, SqlConversationMetadata.host_id)
+                .where(
+                    SqlConversationMetadata.workspace_id == current_workspace_id(),
+                    SqlConversationMetadata.runner_id == runner_id,
+                )
+                .order_by(SqlConversationMetadata.id)
+                .limit(_RUNNER_HOST_PAGE_SIZE)
+            )
+            if after is not None:
+                query = query.where(
+                    keyset_after(
+                        self._engine.dialect.name, (SqlConversationMetadata.id,), (after,)
+                    )
+                )
+            with self._session("list_runner_host_ids") as session:
+                rows = session.execute(query).all()
+            host_ids.update(host_id for _, host_id in rows if host_id is not None)
+            if len(rows) < _RUNNER_HOST_PAGE_SIZE:
+                return host_ids
+            after = rows[-1][0]
 
     def list_conversations_by_runner_id(
         self,
@@ -8292,6 +9547,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         created_by: str | None = None,
         conversation_id: str | None = None,
         side_chat_parent_id: str | None = None,
+        forked_by_owner: bool | None = None,
+        max_copied_items: int | None = None,
     ) -> Conversation:
         """
         Deep-copy a conversation and its items into a new conversation.
@@ -8448,11 +9705,23 @@ class SqlAlchemyConversationStore(ConversationStore):
             metadata. Its copied items get ids starting with the fork's first
             ``SIDE_CHAT_COPY_ID_PREFIX_LEN`` id characters, so the side chat can
             hide them.
+        :param forked_by_owner: Whether the forking user owns the source's tree,
+            decided by the caller while Mac Chrome provenance is tracked. ``False``
+            gives the fork the foreign-input mark, since its history is another
+            person's input; ``True`` marks it only when the source's root is
+            marked. Either way the fork is tracked when the source's root is.
+            ``None`` (tracking off) reads nothing beyond the source's own labels,
+            so only a fork of a root keeps its tracked stamp.
+        :param max_copied_items: Most items the fork may copy, e.g. ``20000``.
+            Counted with one read of at most this many rows plus one, before any item
+            is loaded; a longer history raises instead of being copied in part.
+            ``None`` copies all of it.
         :returns: The newly created :class:`Conversation`.
         :raises LookupError: If no conversation with
             *source_conversation_id* exists.
         :raises ValueError: If *up_to_response_id* is set but no item in
-            the source conversation has that ``response_id``, if
+            the source conversation has that ``response_id``, if the history to
+            copy has more than *max_copied_items* items, if
             *before_item_id* names no source item, or if both are set.
         """
         return self._fork_conversation_with_id(
@@ -8486,6 +9755,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             file_id_map=file_id_map,
             created_by=created_by,
             side_chat_parent_id=side_chat_parent_id,
+            forked_by_owner=forked_by_owner,
+            max_copied_items=max_copied_items,
         )
 
     def _fork_conversation_with_id(
@@ -8521,6 +9792,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         file_id_map: Mapping[str, str] | None = None,
         created_by: str | None = None,
         side_chat_parent_id: str | None = None,
+        forked_by_owner: bool | None = None,
+        max_copied_items: int | None = None,
     ) -> Conversation:
         """Body of :meth:`fork_conversation` under a caller-supplied
         ``conversation_id``. The public method generates a fresh id; this seam
@@ -8560,7 +9833,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                 # A legacy closed child's title carries the closed marker,
                 # which would seal the fork as well.
                 else (
-                    f"Fork of {title_without_closed_marker(source.title)}"
+                    "Fork of "
+                    + (title_without_closed_marker(source.title, conversation_id=source.id) or "")
                     if source.title
                     else f"Fork of {source_conversation_id[:16]}…"
                 )
@@ -8630,13 +9904,37 @@ class SqlAlchemyConversationStore(ConversationStore):
             truncated = False
             cutoff_position: int | None = None
             if up_to_response_id is not None:
-                cutoff_position = session.execute(
-                    select(func.max(SqlConversationItem.position)).where(
-                        SqlConversationItem.workspace_id == current_workspace_id(),
-                        SqlConversationItem.conversation_id == source_conversation_id,
-                        SqlConversationItem.response_id == up_to_response_id,
+                if max_copied_items is None:
+                    cutoff_position = session.execute(
+                        select(func.max(SqlConversationItem.position)).where(
+                            SqlConversationItem.workspace_id == current_workspace_id(),
+                            SqlConversationItem.conversation_id == source_conversation_id,
+                            SqlConversationItem.response_id == up_to_response_id,
+                        )
+                    ).scalar_one()
+                else:
+                    # A capped copy reads the response's positions through the
+                    # response_id index, at most cap + 1 of them: a response with more
+                    # items than the cap cannot fit, and is refused before anything is
+                    # copied rather than aggregated over in full.
+                    response_positions = (
+                        session.execute(
+                            select(SqlConversationItem.position)
+                            .where(
+                                SqlConversationItem.workspace_id == current_workspace_id(),
+                                SqlConversationItem.conversation_id == source_conversation_id,
+                                SqlConversationItem.response_id == up_to_response_id,
+                            )
+                            .limit(max_copied_items + 1)
+                        )
+                        .scalars()
+                        .all()
                     )
-                ).scalar_one()
+                    if len(response_positions) > max_copied_items:
+                        raise ValueError(
+                            f"history too large to copy: more than {max_copied_items} items"
+                        )
+                    cutoff_position = max(response_positions, default=None)
                 if cutoff_position is None:
                     raise ValueError(
                         f"response not found in conversation "
@@ -8684,6 +9982,11 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
             if cutoff_position is not None:
                 items_query = items_query.where(SqlConversationItem.position <= cutoff_position)
+            if copy_items and max_copied_items is not None:
+                # The candidates are read once, one past the cap: an overflow is refused
+                # from that same result, so the copy is exactly what was checked even
+                # while a pending input is replaced in range by a concurrent writer.
+                items_query = items_query.limit(max_copied_items + 1)
             if session.get_bind().dialect.driver == "mysqldb":
                 # mysqlclient's buffered cursor keeps the whole native result while it
                 # builds the rows, about doubling a long history's peak memory; streamed,
@@ -8691,6 +9994,12 @@ class SqlAlchemyConversationStore(ConversationStore):
                 # so it keeps its default cursor.
                 items_query = items_query.execution_options(stream_results=True)
             source_items = session.execute(items_query).scalars().all() if copy_items else []
+            if (
+                copy_items
+                and max_copied_items is not None
+                and len(source_items) > max_copied_items
+            ):
+                raise ValueError(f"history too large to copy: more than {max_copied_items} items")
             # The fork carries the journal its history wrote: all of it, or for a
             # truncated fork what was written by its last copied item. A side chat
             # is about the session, not a continuation, so it starts with none, as
@@ -8949,7 +10258,13 @@ class SqlAlchemyConversationStore(ConversationStore):
                 key: value
                 for key, value in source_labels.items()
                 if not key.startswith(PROFILE_LABEL_PREFIX)
-                if key not in {PROJECT_IDENTITY_LABEL_KEY, PROJECT_IDENTITY_PENDING_LABEL_KEY}
+                if not key.startswith(_INSTANCE_SCOPED_LABEL_PREFIXES)
+                if key
+                not in {
+                    PROJECT_IDENTITY_LABEL_KEY,
+                    PROJECT_IDENTITY_PENDING_LABEL_KEY,
+                    AUTO_COMPACT_WINDOW_LABEL_KEY,
+                }
                 if key
                 not in (
                     _INSTANCE_SCOPED_LABEL_KEYS
@@ -8965,6 +10280,28 @@ class SqlAlchemyConversationStore(ConversationStore):
                 and not key.startswith(f"{_SANDBOX_REPO_LABEL_KEY}.")
                 and not (source_workspace_missing and key.startswith("omnigent.last_task_error_"))
             }
+            # The fork's history is its source tree's, whose root carries every mark and the
+            # tracked stamp: it is tracked only when that root is, and marked when the root
+            # is or when someone other than its owner forks it.
+            source_is_root = source.root_conversation_id == source_conversation_id
+            # The retired key proves nothing; a fork doesn't carry it on.
+            fork_labels.pop(RETIRED_PROVENANCE_TRACKED_LABEL_KEY, None)
+            if not source_is_root:
+                fork_labels.pop(PROVENANCE_TRACKED_LABEL_KEY, None)
+            if forked_by_owner is not None:
+                root_labels = (
+                    fork_labels
+                    if source_is_root
+                    else _fetch_labels(
+                        session,
+                        source.root_conversation_id,
+                        keys=(FOREIGN_INPUT_LABEL_KEY, PROVENANCE_TRACKED_LABEL_KEY),
+                    )
+                )
+                if not source_is_root and PROVENANCE_TRACKED_LABEL_KEY in root_labels:
+                    fork_labels[PROVENANCE_TRACKED_LABEL_KEY] = "1"
+                if not forked_by_owner or FOREIGN_INPUT_LABEL_KEY in root_labels:
+                    fork_labels[FOREIGN_INPUT_LABEL_KEY] = "1"
             source_workspace = source_meta_ref.workspace if source_meta_ref else None
             source_ext_session = source_meta_ref.external_session_id if source_meta_ref else None
             # ``terminal_launch_args`` are CLI-specific launch flags. A fork
@@ -9380,12 +10717,6 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
             )
             ap_sess.execute(
-                delete(SqlConversationLabel).where(
-                    SqlConversationLabel.workspace_id == current_workspace_id(),
-                    SqlConversationLabel.conversation_id.in_(subtree_ids),
-                )
-            )
-            ap_sess.execute(
                 delete(SqlConversation).where(
                     SqlConversation.workspace_id == current_workspace_id(),
                     SqlConversation.id.in_(subtree_ids),
@@ -9393,6 +10724,15 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
             )
             ap_sess.delete(row)
+            # Failure writers lock the conversation before its labels. Delete
+            # and flush every conversation first so a waiting writer finds none.
+            ap_sess.flush()
+            ap_sess.execute(
+                delete(SqlConversationLabel).where(
+                    SqlConversationLabel.workspace_id == current_workspace_id(),
+                    SqlConversationLabel.conversation_id.in_(subtree_ids),
+                )
+            )
             return subtree_ids, retained_tasks, deleted_labels
 
         def delete_metadata(

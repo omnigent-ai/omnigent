@@ -23,12 +23,15 @@ folder permissions grants nothing on those folders.
 
 from __future__ import annotations
 
+import contextlib
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Literal
+from typing import Final, Literal
 
 from omnigent.db.db_models import DEFAULT_WORKSPACE_ID, current_workspace_id
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ, RESERVED_USER_LOCAL
 from omnigent.server.session_sharing import LEVEL_SPACE_TEMPLATE, SPACE_GRANT_LEVELS_BY_MODE
 from omnigent.stores.permission_store import MAX_SHARED_SPACES_PAGE_SIZE, PermissionStore
@@ -106,11 +109,95 @@ def workspace_registration(registration: str | None) -> str | None:
     return f"w{workspace}" if registration is None else f"w{workspace}:{registration}"
 
 
+# Within :func:`one_registration_read`: each user's registration as read so far, or
+# ``_UNREGISTERED`` for one read with none. A user absent from it has not been read.
+_registration_reads: ContextVar[dict[str, object] | None] = ContextVar(
+    "space_registration_reads", default=None
+)
+_UNREGISTERED: Final = object()
+
+
+@contextlib.contextmanager
+def one_registration_read() -> Iterator[None]:
+    """Read each user's account registration from the store at most once in the block, so one
+    admission's identity check and its access check share the answer (no registration
+    included) instead of reading it twice. Each block starts afresh."""
+    token = _registration_reads.set({})
+    try:
+        yield
+    finally:
+        _registration_reads.reset(token)
+
+
+# Accounts one statement reads at most: a store may read each as a column of its own, and this
+# stays well under every database's column limit (PostgreSQL's is 1,664).
+REGISTRATIONS_PER_READ = 500
+
+
+def _read_registrations(store: PermissionStore, user_ids: Sequence[str]) -> dict[str, str]:
+    found: dict[str, str] = {}
+    for start in range(0, len(user_ids), REGISTRATIONS_PER_READ):
+        found.update(store.account_registrations(user_ids[start : start + REGISTRATIONS_PER_READ]))
+    return found
+
+
+def account_registrations(store: PermissionStore, user_ids: Sequence[str]) -> dict[str, str]:
+    """:meth:`PermissionStore.account_registrations`, reading only users the enclosing
+    :func:`one_registration_read` has not read yet, at most :data:`REGISTRATIONS_PER_READ` to a
+    statement."""
+    reads = _registration_reads.get()
+    if reads is None:
+        return _read_registrations(store, list(dict.fromkeys(user_ids)))
+    unread = [user_id for user_id in dict.fromkeys(user_ids) if user_id not in reads]
+    if unread:
+        found = _read_registrations(store, unread)
+        for user_id in unread:
+            reads[user_id] = found.get(user_id, _UNREGISTERED)
+    return {
+        user_id: registration
+        for user_id in user_ids
+        if isinstance(registration := reads[user_id], str)
+    }
+
+
+def account_space_registration(store: PermissionStore | None, user_id: str) -> str | None:
+    """The registration under which *user_id*'s spaces are owned in this workspace.
+
+    A database read, unless an enclosing :func:`one_registration_read` already read one for
+    the user (then only the gone check remains). Spaces belong to the account's registration,
+    which a password change keeps.
+    An account without one (activated from a sharing placeholder, or an SSO identity) is
+    still itself and gets none. Whether the account is gone comes from the same read.
+
+    :raises OmnigentError: ``UNAUTHORIZED`` when the account is gone (deleted, or its name
+        registered again since): its writes would land where no cleanup looks, or under
+        the new account.
+    """
+    if store is None:
+        return workspace_registration(None)
+    reads = _registration_reads.get()
+    if reads is not None and isinstance(known := reads.get(user_id), str):
+        return workspace_registration(known)
+    if reads is not None and reads.get(user_id) is _UNREGISTERED:
+        # The block's batch read found no registration: only whether the account is gone is left.
+        raw = None
+        gone = user_id in store.outlived_accounts([user_id]) or user_id in store.deleted_accounts(
+            [user_id]
+        )
+    else:
+        raw, gone = store.account_registration_state(user_id)
+    if gone:
+        raise OmnigentError("This account was deleted; sign in again", code=ErrorCode.UNAUTHORIZED)
+    if reads is not None:
+        reads[user_id] = raw if raw is not None else _UNREGISTERED
+    return workspace_registration(raw)
+
+
 def workspace_registrations(
     store: PermissionStore | None, user_ids: Sequence[str]
 ) -> dict[str, str | None]:
     """:func:`workspace_registration` for each of *user_ids*, from *store*'s accounts."""
-    found = store.account_registrations(user_ids) if store is not None else {}
+    found = account_registrations(store, user_ids) if store is not None else {}
     return {user_id: workspace_registration(found.get(user_id)) for user_id in user_ids}
 
 

@@ -41,7 +41,10 @@ implements them separately, so a fix for one harness does not reach the others.
   sessions start with a note on the `memory_*` tools and a quoted index of up to
   100 saved memories (path, short description, last-updated date; the session's
   project first), and can save and recall memories across sessions and
-  harnesses. Claude Code's own auto memory is off in those sessions. With memory off, or against an older server, they get neither the
+  harnesses. In **Settings > Manage memory**, you can view and delete saved
+  notes. When the server offers **Use managed memory**, you can turn it off
+  for your workspace without deleting your notes. With memory off, or against
+  a server without memory support, new sessions get neither the
   tools nor the note. `memory_search` is offered only when the server's memory
   backend can search; the default backend cannot.
 - `pi-host-mcp`: managed Pi sessions (pi-native with an Omnigent provider, and the
@@ -133,6 +136,21 @@ implements them separately, so a fix for one harness does not reach the others.
   the harness declares it. The web picker should offer what the CLI offers.
 - `smart-routing`: Pi applies the chosen route before inference from the
   composer or native terminal; a tool turn and follow-up retain history.
+- `genie-permission-modes`: a `genie` session starts in the mode New Chat
+  picked (Ask for approval, Approve for me, or Full Access; see
+  [composer](composer.md)), and Genie's own sandbox enforces it. Approve for me
+  lets Genie's reviewer decide; without one the user is asked, and an
+  automation refuses instead of waiting. An automation set to Ask for approval
+  still waits for its owner, as can Full Access under an admin policy that
+  forces approval. Sessions an agent or an automation
+  starts ask, except that an automation with no saved mode uses Approve for me.
+  The host's Genie admin policy (`/etc/genie/requirements.toml`) still bounds
+  the mode at session start. Genie's command, file-change and question cards
+  name Genie, not Codex.
+  Coverage: `tests/inner/test_genie_executor.py` (thread settings, admin policy,
+  reviewer fallback), `tests/server/scheduled/test_fire.py` (automation defaults),
+  and `web/src/shell/NewChatDialog.test.tsx` (the picker). Drive it live in a
+  lane with Genie 0.6.0 against the mock workspace.
 - `approvals`: tool calls the harness gates show an approval card in chat, and
   the answer reaches the harness. Shared relay calls exclude their own human
   approval waits from the five-minute execution budget. A pending approval
@@ -151,13 +169,25 @@ implements them separately, so a fix for one harness does not reach the others.
   to `prompt`; it reads memory without a card but asks before `memory_write`.
   `sys_scheduled_task_delete` and `sys_session_update` keep the harness's prompt,
   since they can delete another automation or archive another session. In a
-  session a person started in auto or in a mode that skips approval, the
-  scheduled-task review allows some changes without asking (see
-  `docs/AUTOMATIONS.md`).
+  person-started automatic or full-access session, including Claude SDK with
+  a verified live worker, routine edits and continuations in another owned
+  session in the same project can proceed without a second prompt. Target
+  permissions and administrator policies still apply (see
+  [Automations](../docs/AUTOMATIONS.md)). Pi has no approval prompts of its
+  own. In Omnigent's `ask` mode (`--omnigent-approval=ask`, where Factory roles
+  on Pi start; see
+  `project-create-run-on` in [sessions](sessions.md)), the server asks before
+  Pi's own tools except reads and `manage_todo_list`, and before
+  `sys_terminal_launch`, `sys_terminal_send`, `sys_session_create` and filing on
+  another board. In this mode Pi also keeps the scheduled-task review.
 - `questions`: Claude's questions show an answer form in chat. An answer
   submitted during a brief Omnigent outage still reaches Claude. If the web
   question can't be shown or its wait expires, Claude receives a request to
   ask in chat text.
+- `parent-questions`: the live default-off `child_questions_to_parent` flag lets
+  Claude native and Codex native children send `child_question` for a direct
+  parent's `sys_session_answer_question` answer within 60 seconds. Claude SDK
+  shares this flow; pass-up, expiry or failed delivery preserves the human card.
 - `devin-questions`: Devin's native question picker appears in Chat and Inbox;
   selected options and custom answers return to the running tool.
 - `resume`: resume a previous conversation from the CLI (`--resume`, or a bare
@@ -236,6 +266,25 @@ implements them separately, so a fix for one harness does not reach the others.
   session's pane is neither rewound nor stopped: it keeps the full
   conversation, a message sent there resumes it, and otherwise it closes on
   idle reap. Unlike a native `/clear`, the terminal does not move to the new session.
+- `claude-terminal-rewind`: Claude Code's own `/rewind` run in the terminal
+  (Restore conversation) opens a fork of the session up to the last kept
+  reply, moves the terminal to it, and sends chat viewers there with a notice on
+  the old session, which keeps the full conversation. Claude writes nothing to
+  its transcript when it rewinds, and the pane's dialog and restored draft are
+  not trusted (a cancelled dialog looks the same), so the chat follows one
+  prompt later: when the next prompt continues from an earlier record. A rewind
+  to before the first prompt continues in an empty fork of the same session,
+  shared as it is. Rewinding only the code or summarizing is not a rewind. Needs
+  the server feature `terminal_rewind_continuation`; off, or on an older server,
+  a rewind is left as it was. If the terminal transfer's result is lost, or a
+  repeated rewind finds the terminal already moved, the session stops forwarding
+  and logs an error until someone checks which fork owns the terminal; another
+  rewind does not clear it, and a runner restart forwards again, so check the
+  newest fork first. To drive it: in the session's Terminal run `/rewind`, pick a
+  message, choose Restore conversation and confirm, then send the next prompt.
+  Check that the chat moves to a new session holding history up to that point and
+  the new prompt, and that the old session shows a notice linking to it. Cancelling
+  the dialog instead must leave the chat where it is.
 - `idle-reap`: a finished native pane left alone past the idle window closes
   with its forwarder, helper server and tool relay; the next message brings it
   back with the conversation. Kimi is exempt; live work and open prompts stay.
@@ -329,6 +378,15 @@ only with `memory_list` (or `memory_search` on a backend that can search). With
 memory off, the same sessions show no memory tools and no note. A session shared
 with someone who can add input refuses the memory tools.
 
+Open **Settings > Manage memory**, or search Settings for "memory" and select
+**Managed memory**. View the saved note. On a backend that supports search, enter
+words to find ranked matches or a leading `/` to filter by path prefix. Other
+backends offer path-prefix filtering. Turn off **Use managed memory**. The
+current session can no longer read or write memories, but its chat history stays
+intact. New Claude Code and Codex sessions follow their own memory settings and
+skip the offer to import local notes. You can still view notes, select them
+across pages and delete them in Settings.
+
 **Managed MCP config (Claude):** on a disposable machine whose Claude Code
 reads an enterprise `managed-mcp.json` containing the documented `omnigent`
 entry, start a Claude Code session from New Chat and another with
@@ -377,7 +435,11 @@ and
 Real-provider history compatibility requires a separate live check.
 
 **CLI:** run `omnigent <name>` from the matrix below; add `--resume` with or
-without a session ID to resume.
+without a session ID to resume. `omnigent claude` and `omnigent codex` accept
+`--project NAME` to file the new session in that project when it is created,
+creating the project if none has that name; the launch directory stays the
+workspace. It cannot be combined with `--resume` or the deprecated `--session`,
+and it needs server 0.22.0 or later; an older server stops the launch before any write.
 
 **Picker visibility:** open Settings → Appearance → **Show in agent pickers**.
 The row summarizes what is shown ("Showing 15 of 17. Hidden: …"). Press
@@ -402,7 +464,12 @@ before entering the harness menu. Then start a new CLI or web session.
 
 **Approval inbox:** open Inbox in the sidebar to answer a pending permission
 without opening its session. Antigravity's Chat and Inbox cards both offer
-the advertised session and saved-rule choices.
+the advertised session and saved-rule choices. A closed sub-agent's or a
+Claude Code sub-agent's pending approval stays visible without answer
+controls in its own chat, on Cmd/Ctrl+Enter, and, with
+`OMNIGENT_FEATURES=inbox_subagent_read_only`, in Inbox. In those sessions a
+failed turn's error shows no **Retry** or **Resume session**, and a code block
+offers no **Run in a new shell**.
 
 **Devin questions:** start Devin from the CLI or the new-session picker and ask
 it to use `ask_user_question` with selectable options. Answer in Chat or open Inbox
@@ -412,7 +479,9 @@ continues with the answer and the session no longer needs a response.
 **Approval links:** open a pending permission's standalone approval link.
 Claude directory requests show the exact directories in Chat, Inbox, and the
 standalone page. Approve once, reject, or allow those directories for the
-session; the directory choice preserves the current permission mode.
+session; the directory choice preserves the current permission mode. The page
+offers no answer for a closed or Claude Code sub-agent ("This session is
+read-only."), and if it can't check the session it says so with a Retry.
 
 **Skill contents:** Settings → Harnesses → configured harness card (or gear),
 then Skills → a skill, or Plugins → a plugin → a skill. Back returns to the
@@ -858,12 +927,24 @@ Cross-harness journeys:
   `tests/runner/test_runner_entry.py::test_runner_offers_memory_tools_only_when_the_server_says_memory_is_available`,
   `tests/runner/test_memory_tool_dispatch.py::test_without_backend_search_memory_search_is_neither_offered_nor_proxied`
   and `tests/server/integration/test_memory_routes.py::test_by_default_the_routes_and_the_capability_are_off`
-  cover the tools following the server's memory and search settings. No test
+  cover the tools following the server's memory and search settings.
+  `tests/server/integration/test_managed_memory_settings.py` covers opt-out in
+  running sessions and on native launches.
+  `tests/server/integration/test_memory_routes.py::test_native_launch_refreshes_preference_and_preserves_inherited_native_memory`
+  checks launch preference refresh against the real app. The component tests in
+  `web/src/pages/settings/ManagedMemorySettingsGroup.test.tsx` cover the switch,
+  pagination, search, and retrying failed deletions.
+  `web/src/shell/settingsSearch/useSettingsSearchTargets.test.tsx` covers the
+  Settings search entry. No test
   drives a live cross-harness recall. By hand: in a Claude Code session ask it
   to remember a preference, and confirm the entry with `GET /v1/memory/entries`.
   Then, in a new Codex session, ask about it without mentioning memory. The
   reply should name the preference after a `memory_get` call on the saved path,
   and the Codex session's startup instructions should list that path.
+  Turn off **Use managed memory** in **Settings > Manage memory**. Ask the
+  same session to save a different preference and check that the tool call
+  fails. Reopen Settings and confirm that the switch stays off and the
+  original note is still there. Turn the switch back on and retry the save.
 - **`side-chat`, Codex:**
   `tests/e2e_ui/chat/test_native_codex_side_chat.py::test_native_codex_side_chat_inherits_context_and_closes_independently`
   uses a real Codex CLI/app-server and the local mock model. It verifies inherited
@@ -985,7 +1066,10 @@ Cross-harness journeys:
 - **`model-and-effort`:**
   `tests/e2e_ui/start_session/test_native_picker_cli_parity.py::test_claude_picker_omits_aliases_the_cli_picker_does_not_offer`,
   `tests/e2e_ui/start_session/test_native_picker_cli_parity.py::test_codex_picker_offers_the_clis_catalog_and_default`
-  (real host API and Codex CLI, with custom/bundled catalogs and a hidden default; desktop and mobile);
+  (real host API and Codex CLI, with custom/bundled catalogs and a hidden default; desktop and mobile),
+  `tests/e2e_ui/start_session/test_cursor_native_prelaunch_picker.py::test_new_chat_offers_the_hosts_cursor_models_before_launch`
+  (the host answers `GET /v1/hosts/{id}/harnesses/cursor-native/model-options` from `cursor-agent models`;
+  a missing or signed-out CLI is a failed lookup with a reason — the cursor cases in `tests/host/test_connect.py`);
   see also [composer](./composer.md) for effort.
 - **`model-and-effort`, managed sandbox before a host exists:**
   `tests/e2e_ui/start_session/test_sandbox_gateway_models_without_binding.py::test_sandbox_codex_picker_offers_gateway_models_before_a_host_exists`,
@@ -1214,7 +1298,9 @@ Cross-harness journeys:
   `tests/e2e/test_pi_extension_ui_round_trip.py::test_real_pi_dialog_answers_and_continues`
   runs real SDK and native Pi through an isolated server/runner with a scripted
   provider, sandbox disabled: all four dialog types, confirmation decline,
-  literal editor text, editor rejection and later-turn history. Pending cards
+  literal editor text, editor rejection and later-turn history. Native Pi first
+  asks in Chat to trust the workspace; that answer resolves Pi's own startup
+  trust picker before the project extension loads. Pending cards
   and the API sidebar count must clear after answers and native cancellation
   (after the reconnect grace period).
   `tests/e2e_ui/approvals/test_pi_extension_ui.py` checks confirmation layout
@@ -1643,7 +1729,7 @@ accounting is covered by `tests/runtime/test_tool_call_deadline.py`.
 
 For a human check in an isolated instance, use a native session in Chat, in a mode
 that asks for approval (in a session you started, automatic modes, modes that skip
-approval and Pi create it unreviewed), to ask
+approval and Pi outside Omnigent's `ask` mode create it unreviewed), to ask
 for an automation named "Approval deadline check" with harmless instructions
 and a first run well after the test. Leave its create approval pending for
 more than five minutes:
@@ -1709,10 +1795,13 @@ against the real app, including retries and independent calls that share a call 
   the relay cancels its pending approval when the client disconnects. A timeout
   after execution starts has an unknown outcome and cannot undo a committed write.
 
-- Long-term memory is separate from a harness's own memory. With memory on,
-  Claude Code launches with its own auto memory off, but a
-  `CLAUDE_CODE_DISABLE_AUTO_MEMORY` value already in the runner's environment is
-  kept, and a Claude Code session started outside Omnigent still uses its own. Its
+- Long-term memory is separate from a harness's own memory. With managed memory
+  on, Omnigent disables Codex memory and turns off Claude Code auto memory
+  unless the runner already sets `CLAUDE_CODE_DISABLE_AUTO_MEMORY`. After opting
+  out, new sessions preserve the harness's own defaults and settings, including
+  `CLAUDE_CODE_DISABLE_AUTO_MEMORY` and `features.memories`. Claude Code started
+  outside Omnigent still uses its own
+  memory. Its
   host-local notes can then answer a recall question by themselves and make
   `long-term-memory` look like it works when it doesn't, so recall from a
   different harness for a cross-harness check. The built-in `memory_get`,

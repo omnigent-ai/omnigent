@@ -2,8 +2,7 @@
 
 The settings API and advisory policy readers share this document. Ticket filing,
 classification authority and stage moves remain independent of it. Start rules
-are guidance text. Sign-off authority and risk/outside-requester gates are never
-configurable here.
+are guidance text. Approval conditions are configurable.
 """
 
 from __future__ import annotations
@@ -15,69 +14,192 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Annotated, Any, Literal
+from uuid import uuid4
 
 from pydantic import (
+    AfterValidator,
     BaseModel,
     ConfigDict,
     Field,
+    TypeAdapter,
     ValidationError,
     field_validator,
     model_validator,
 )
 
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.stages import STAGES_MAX, StageId, project_stages, review_stage
 from omnigent.factory.ticket_kinds import (
-    DEFAULT_KINDS,
-    DEFAULT_LANDING_KINDS,
     is_kind_id,
     normalize_kind,
 )
 
-# Version 1's required registry stays stable when later versions add built-ins.
-V1_KINDS = ("feature", "bug", "chore", "design", "docs", "ops", "fix", "perf", "ux")
+SOFTWARE_KINDS = ("feature", "bug", "chore", "design", "docs", "ops", "fix", "perf", "ux")
 _logger = logging.getLogger(__name__)
 WORK_RULES_SETTING = "work_rules"
+# Storage only. A legacy settings writer replaces work_rules but preserves its siblings.
+_APPROVALS_KEY = "work_rules_approvals"
+RETIRED_KINDS_KEY = "work_rules_retired_kinds"
 WORK_RULES_MAX_KINDS = 32
+MAX_APPROVALS = 20
+OWNER_CONFIRMATION_KEY = hashlib.sha256(b"factory-saved-requester-restrictions").hexdigest()[:32]
 WORK_RULES_MAX_STORED = 12_000
 START_INSTRUCTIONS_MAX_BYTES = 512
-Requirement = Literal["approved", "product-ok", "risk-ok", "owner-ok"]
+
+
+def approval_id_input(value: Any) -> Any:
+    # Deprecated key request alias; remove in 0.30.0. Equal id and key pass for round-trips.
+    if isinstance(value, dict) and "key" in value:
+        if "id" in value and value["id"] != value["key"]:
+            raise ValueError("id and key must match when both are sent")
+        value = dict(value)
+        value["id"] = value.pop("key")
+    return value
+
+
+def reject_legacy_work_rules_edit(document: object) -> None:
+    # Deprecated format-2 editor reload response; remove in 0.30.0.
+    if isinstance(document, dict) and document.get("format") == 2:
+        raise OmnigentError(
+            "Reload the approvals editor before saving work rules", code=ErrorCode.CONFLICT
+        )
 
 
 class _Rule(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
 
-class LandingProfile(_Rule):
-    """An explicit landing decision and its cumulative sign-off requirements."""
+class LabelFilter(_Rule):
+    key: str = Field(min_length=1, max_length=64)
+    value: str | None = Field(default=None, max_length=256)
+    exclude: bool = False
 
-    allowed: bool
-    requires: list[Requirement] = Field(min_length=1, max_length=4)
+    def matches(self, values: Mapping[str, str]) -> bool:
+        found = self.key in values and (self.value is None or values[self.key] == self.value)
+        return found != self.exclude
+
+
+class ApprovalCondition(_Rule):
+    """All filters in one condition must match. An empty kind list means any kind."""
+
+    kinds: list[str] = Field(default_factory=list, max_length=WORK_RULES_MAX_KINDS)
+    stages: list[StageId] = Field(default_factory=list, max_length=STAGES_MAX)
+    no_kind: bool = False
+    requester: Literal["any", "owner", "non_owner", "external"] = "any"
+    risk: bool | None = None
+    labels: list[LabelFilter] | None = Field(
+        default=None, max_length=20, exclude_if=lambda value: value is None
+    )
 
     @model_validator(mode="after")
-    def _requirements(self) -> LandingProfile:
-        if len(set(self.requires)) != len(self.requires):
-            raise ValueError("requires must not repeat a sign-off")
-        if "approved" not in self.requires:
-            raise ValueError("requires must include approved; review cannot be disabled")
+    def _label_keys(self) -> ApprovalCondition:
+        from omnigent.factory.signoffs import SIGN_OFFS
+        from omnigent.factory.stall import NEEDS_HUMAN_LABEL, WAITING_LABEL
+
+        keys = [item.key for item in self.labels or ()]
+        if any(key in SIGN_OFFS or key in (NEEDS_HUMAN_LABEL, WAITING_LABEL) for key in keys):
+            raise ValueError("Sign-offs, needs-human and waiting cannot be approval filters")
+        if self.risk is not None:
+            keys.append("risk")
+        if any(key.strip() != key for key in keys) or len(set(keys)) != len(keys):
+            raise ValueError("Choose each label once and trim surrounding whitespace")
         return self
 
 
-class LandingRules(_Rule):
-    """Null non_owner means unconfigured, which blocks non-owner landing."""
+APPROVAL_NAMES = {
+    "approved": "Technical review",
+    "product-ok": "Product approval",
+    "risk-ok": "Risk approval",
+    "owner-ok": "Owner approval",
+}
 
-    owner: LandingProfile = Field(
-        default_factory=lambda: LandingProfile(allowed=True, requires=["approved"])
+
+class Approvers(_Rule):
+    """Any one selected person or exact project role may approve."""
+
+    roles: list[Literal["owner", "manager", "editor"]] = Field(default_factory=list, max_length=3)
+    members: list[Annotated[str, Field(min_length=1, max_length=128)]] = Field(
+        default_factory=list, max_length=20
     )
-    non_owner: LandingProfile | None = None
+    revision: str = Field(default="", pattern="^([a-f0-9]{32})?$")
+
+    @model_validator(mode="after")
+    def check_choices(self) -> Approvers:
+        if not self.roles and not self.members:
+            raise ValueError("select at least one approver")
+        if len(set(self.roles)) != len(self.roles) or len(set(self.members)) != len(self.members):
+            raise ValueError("choose each approver once")
+        return self
 
 
-def _builtin_landing(kind: str) -> LandingRules:
-    return LandingRules(
-        non_owner=LandingProfile(
-            allowed=kind in DEFAULT_LANDING_KINDS,
-            requires=["approved", "product-ok"] if kind == "feature" else ["approved"],
+class _ApprovalFields(_Rule):
+    """Fields shared by current and stored legacy approvals."""
+
+    name: str = Field(min_length=1, max_length=80)
+    ask_at: Literal["start", "completion"] = "completion"
+    approvers: Approvers | None = Field(default=None, exclude_if=lambda value: value is None)
+    when: list[ApprovalCondition] = Field(min_length=1, max_length=8)
+
+
+class ApprovalRule(_ApprovalFields):
+    """Stable decision identity, independent of display name and applicability."""
+
+    id: str = Field(default="", pattern=r"^(approved|product-ok|risk-ok|owner-ok|[0-9a-f]{32})?$")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _identity_alias(cls, value: Any) -> Any:
+        # Deprecated enabled/required request aliases, true only; remove in 0.30.0.
+        value = approval_id_input(value)
+        if isinstance(value, dict) and ("enabled" in value or "required" in value):
+            if value.get("enabled", True) is not True or value.get("required", True) is not True:
+                raise ValueError("Optional approvals were removed; send only required approvals")
+            value = {
+                key: item for key, item in value.items() if key not in ("enabled", "required")
+            }
+        return value
+
+
+class _LegacyApprovalRule(_ApprovalFields):
+    key: str = Field(pattern=r"^(approved|product-ok|risk-ok|owner-ok|[0-9a-f]{32})$")
+    enabled: bool = True
+    required: bool = False
+
+    @field_validator("when", mode="before")
+    @classmethod
+    def _legacy_conditions(cls, value: Any) -> Any:
+        if isinstance(value, list) and any(
+            isinstance(item, dict) and "stages" in item for item in value
+        ):
+            raise ValueError("Legacy approval conditions cannot contain stages")
+        return value
+
+    def current(self) -> ApprovalRule:
+        return ApprovalRule.model_validate(
+            {
+                **self.model_dump(exclude={"key", "enabled", "required"}),
+                "id": self.key,
+            }
         )
-    )
+
+
+def _distinct_approvals(rules: list[ApprovalRule]) -> list[ApprovalRule]:
+    names: set[str] = set()
+    keys: set[str] = set()
+    for rule in rules:
+        name = rule.name.strip().casefold()
+        if not name or name in names or (rule.id and rule.id in keys):
+            raise ValueError("give each approval a distinct name and id")
+        names.add(name)
+        keys.add(rule.id)
+    if len(rules) > MAX_APPROVALS and OWNER_CONFIRMATION_KEY not in keys:
+        raise ValueError("at most 20 approvals plus converted owner confirmation")
+    return rules
+
+
+ApprovalList = Annotated[
+    list[ApprovalRule], Field(max_length=MAX_APPROVALS + 1), AfterValidator(_distinct_approvals)
+]
 
 
 class StartRules(_Rule):
@@ -96,20 +218,11 @@ class StartRules(_Rule):
 
 
 class KindRule(_Rule):
-    """A stable kind label, its display name and separate start/landing rules."""
+    """A stable kind label, its display name and optional instructions."""
 
     id: str = Field(min_length=1, max_length=64)
     name: str = Field(min_length=1, max_length=80)
-    file_by: Literal["existing_editors", "owner"] = "existing_editors"
     start: StartRules = Field(default_factory=StartRules)
-    land: LandingRules = Field(default_factory=LandingRules)
-
-    @model_validator(mode="before")
-    @classmethod
-    def _builtin_defaults(cls, value: Any) -> Any:
-        if isinstance(value, dict) and value.get("id") in V1_KINDS and "land" not in value:
-            return {**value, "land": _builtin_landing(value["id"]).model_dump()}
-        return value
 
     @field_validator("id")
     @classmethod
@@ -129,28 +242,21 @@ class KindRule(_Rule):
 class WorkRules(_Rule):
     """One complete registry; unknown versions and fields never fall back to defaults."""
 
-    format: Annotated[int, Field(ge=1, le=1)]
-    kinds: list[KindRule] = Field(min_length=1, max_length=WORK_RULES_MAX_KINDS)
+    format: Literal[3]
+    approvals: ApprovalList
+    kinds: list[KindRule] = Field(max_length=WORK_RULES_MAX_KINDS)
 
     @model_validator(mode="after")
     def _registry(self) -> WorkRules:
         ids = [kind.id for kind in self.kinds]
         if len(set(ids)) != len(ids):
             raise ValueError("kind IDs must be unique")
-        for kind_id in V1_KINDS:
-            if kind_id not in ids:
-                raise ValueError(
-                    f"keep built-in kind {kind_id}; removal needs the later reset flow"
-                )
-            kind = self.kind(kind_id)
-            if kind.land.non_owner is None:
-                raise ValueError(
-                    f"kind {kind_id} is missing land.non_owner; keep an explicit profile"
-                )
-            if _landing_weakened(_builtin_landing(kind_id), kind.land):
-                raise ValueError(
-                    f"kind {kind_id} lowers built-in requirements; use the later reset flow"
-                )
+        for rule in self.approvals or ():
+            for condition in rule.when:
+                if condition.no_kind and condition.kinds:
+                    raise ValueError("choose no kind or specific kinds")
+                if not set(condition.kinds) <= set(ids):
+                    raise ValueError("choose registered ticket kinds")
         return self
 
     def kind(self, kind_id: str) -> KindRule:
@@ -171,26 +277,66 @@ class WorkRules(_Rule):
         """The canonical JSON document used by settings storage and API reads."""
         return self.model_dump(mode="json")
 
+    def api_document(self) -> dict[str, Any]:
+        document = self.document()
+        # Deprecated response aliases; remove in 0.30.0.
+        for rule in document["approvals"]:
+            rule.update(key=rule["id"], enabled=True, required=True)
+        return document
 
-def _profile_weakened(before: LandingProfile | None, after: LandingProfile | None) -> bool:
-    if before is None:
-        # Only an unconfigured custom kind permits a first profile selection.
-        return False
-    return (
-        after is None
-        or (not before.allowed and after.allowed)
-        or not set(before.requires) <= set(after.requires)
-    )
-
-
-def _landing_weakened(before: LandingRules, after: LandingRules) -> bool:
-    return _profile_weakened(before.owner, after.owner) or _profile_weakened(
-        before.non_owner, after.non_owner
-    )
+    def approval_rules(self) -> list[ApprovalRule]:
+        return self.approvals
 
 
-def validate_work_rules(document: object) -> WorkRules:
+class _LegacyWorkRules(_Rule):
+    format: Literal[2]
+    kinds: list[KindRule] = Field(max_length=WORK_RULES_MAX_KINDS)
+    approvals: list[_LegacyApprovalRule] = Field(max_length=MAX_APPROVALS + 1)
+
+    @model_validator(mode="after")
+    def _registry(self) -> _LegacyWorkRules:
+        # Validate every entry before optional approvals are removed.
+        validate_work_rules(
+            {
+                "format": 3,
+                "kinds": [kind.model_dump() for kind in self.kinds],
+                "approvals": [rule.current().model_dump() for rule in self.approvals],
+            }
+        )
+        if _approvals_too_large(self.approvals):
+            raise ValueError("Legacy approval list exceeds its storage limit")
+        return self
+
+
+def _exceeds_storage_limit(part: object) -> bool:
+    return len(json.dumps(part, separators=(",", ":"))) > WORK_RULES_MAX_STORED
+
+
+def _approvals_too_large(rules: list[ApprovalRule] | list[_LegacyApprovalRule]) -> bool:
+    # Measure the original payload without the fixed timing and No-kind defaults.
+    regular = []
+    for rule in rules:
+        identity = rule.id if isinstance(rule, ApprovalRule) else rule.key
+        if identity == OWNER_CONFIRMATION_KEY:
+            if _exceeds_storage_limit(rule.model_dump()):
+                return True
+            continue
+        data = rule.model_dump()
+        if rule.ask_at == "completion":
+            del data["ask_at"]
+        for condition in data["when"]:
+            if not condition["stages"]:
+                del condition["stages"]
+            if not condition["no_kind"]:
+                del condition["no_kind"]
+        regular.append(data)
+    return _exceeds_storage_limit(regular)
+
+
+def validate_work_rules(document: object, *, draft: bool = False) -> WorkRules:
     """Validate a complete document, naming the field to repair on failure."""
+    if draft:
+        reject_legacy_work_rules_edit(document)
     try:
         rules = WorkRules.model_validate(document)
     except ValidationError as exc:
@@ -201,9 +347,16 @@ def validate_work_rules(document: object) -> WorkRules:
             f"Invalid work_rules{f' at {where}' if where else ''}: {message}",
             code=ErrorCode.INVALID_INPUT,
         ) from exc
-    if len(json.dumps(rules.document(), separators=(",", ":"))) > WORK_RULES_MAX_STORED:
+    if not draft and any(not rule.id for rule in rules.approvals or ()):
+        raise OmnigentError("Missing stored approval id", code=ErrorCode.INVALID_INPUT)
+    if not draft and any(
+        rule.approvers and not rule.approvers.revision for rule in rules.approvals
+    ):
+        raise OmnigentError("Missing approver revision", code=ErrorCode.INVALID_INPUT)
+    registry = rules.model_dump(exclude={"approvals"})
+    if _exceeds_storage_limit(registry) or _approvals_too_large(rules.approvals):
         raise OmnigentError(
-            f"Invalid work_rules: shorten names or start instructions to fit "
+            f"Invalid work_rules: shorten the registry or approval list to fit "
             f"{WORK_RULES_MAX_STORED} stored characters; non-ASCII text takes more room",
             code=ErrorCode.INVALID_INPUT,
         )
@@ -211,24 +364,44 @@ def validate_work_rules(document: object) -> WorkRules:
 
 
 def default_work_rules() -> WorkRules:
-    """Describe today's nine kinds without changing filing or landing enforcement."""
+    return WorkRules(format=3, kinds=[], approvals=[])
+
+
+def software_template(settings: Mapping[str, Any] | None = None) -> WorkRules:
+    settings = settings or {}
+    reviewed = review_stage(settings, project_stages(settings))
+    conditions = {
+        "approved": ApprovalCondition(
+            stages=[reviewed.id] if reviewed and not reviewed.is_complete else []
+        ),
+        "product-ok": ApprovalCondition(kinds=["feature"], requester="non_owner"),
+        "risk-ok": ApprovalCondition(risk=True),
+        "owner-ok": ApprovalCondition(requester="external"),
+    }
     return WorkRules(
-        format=1,
+        format=3,
         kinds=[
             KindRule(id=kind, name="UX" if kind == "ux" else kind.title())
-            for kind in DEFAULT_KINDS
+            for kind in SOFTWARE_KINDS
+        ],
+        approvals=[
+            ApprovalRule(id=key, name=APPROVAL_NAMES[key], when=[condition])
+            for key, condition in conditions.items()
         ],
     )
 
 
 @dataclass(frozen=True)
 class InvalidWorkRules:
-    """Readable invalid settings, with no usable landing policy."""
+    """Invalid stored settings remain visible for owner repair."""
 
     error: str
     kinds: tuple[KindRule, ...] = ()
 
     def document(self) -> None:
+        return None
+
+    def api_document(self) -> None:
         return None
 
 
@@ -239,99 +412,286 @@ def _log_invalid(fingerprint: str) -> None:
     )
 
 
+def work_rules_fingerprint(settings: Mapping[str, Any]) -> str:
+    """Identify the saved registry independently of JSON key order and other settings."""
+    document = settings.get(WORK_RULES_SETTING)
+    if _APPROVALS_KEY in settings:
+        document = [document, settings[_APPROVALS_KEY]]
+    if RETIRED_KINDS_KEY in settings:
+        document = [document, settings[RETIRED_KINDS_KEY]]
+    return hashlib.sha256(json.dumps(document, sort_keys=True).encode()).hexdigest()
+
+
+def _active_approvals(saved: object, retired: set[str]) -> list[ApprovalRule]:
+    """A removed filter must never become an all-ticket requirement."""
+    legacy = TypeAdapter(list[_LegacyApprovalRule]).validate_python(saved, strict=True)
+    active = []
+    for item in legacy:
+        if not item.required:
+            continue
+        rule = item.current()
+        conditions = []
+        for condition in rule.when:
+            ids = [key for key in condition.kinds if key not in retired]
+            if ids or not condition.kinds:
+                conditions.append(condition.model_copy(update={"kinds": ids}))
+        if conditions:
+            active.append(rule.model_copy(update={"when": conditions}))
+    return active
+
+
+def _saved_profiles(stored: dict[str, Any], settings: Mapping[str, Any]) -> dict[str, Any]:
+    """Translate saved requester restrictions once, without changing unsaved projects."""
+    retired = set(settings.get(RETIRED_KINDS_KEY, ()))
+    active = [kind for kind in stored["kinds"] if kind["id"] not in retired]
+    kinds = [{k: v for k, v in kind.items() if k not in ("land", "file_by")} for kind in active]
+    if _APPROVALS_KEY in settings:
+        approvals = _active_approvals(settings[_APPROVALS_KEY], retired)
+    else:
+        approvals = software_template(settings).approvals
+        for rule in approvals[1:]:
+            if rule.id == "product-ok":
+                rule.when.clear()
+            for requester in ("owner", "non_owner"):
+                ids = [
+                    kind["id"]
+                    for kind in active
+                    if rule.id in (kind["land"][requester] or {}).get("requires", [])
+                ]
+                if ids:
+                    rule.when.append(ApprovalCondition(requester=requester, kinds=ids))
+
+    restrictions = []
+    for requester in ("owner", "non_owner"):
+        blocked = [
+            kind["id"] for kind in active if not (kind["land"][requester] or {}).get("allowed")
+        ]
+        if blocked:
+            restrictions.append(ApprovalCondition(requester=requester, kinds=blocked))
+    if restrictions:
+        owner_rule = next((rule for rule in approvals if rule.id == "owner-ok"), None)
+        if owner_rule and len(owner_rule.when) + len(restrictions) <= 8:
+            owner_rule.when.extend(restrictions)
+            if _approvals_too_large(approvals):
+                del owner_rule.when[-len(restrictions) :]
+            else:
+                restrictions = []
+        if restrictions:
+            # Keep any separately configured commit rule and its decisions intact.
+            names = {rule.name.strip().casefold() for rule in approvals}
+            name = "Project owner confirmation"
+            suffix = 1
+            while name.casefold() in names:
+                suffix += 1
+                name = f"Project owner confirmation ({suffix})"
+            approvals.append(
+                ApprovalRule(
+                    id=OWNER_CONFIRMATION_KEY,
+                    name=name,
+                    when=restrictions,
+                )
+            )
+    return {
+        "format": 3,
+        "kinds": kinds,
+        "approvals": [rule.model_dump() for rule in approvals if rule.when],
+    }
+
+
 def project_work_rules(settings: Mapping[str, Any]) -> WorkRules | InvalidWorkRules:
     """Read versioned policy without breaking project reads or granting fallback authority."""
-    if WORK_RULES_SETTING not in settings:
+    if WORK_RULES_SETTING not in settings and _APPROVALS_KEY not in settings:
         return default_work_rules()
-    document = settings[WORK_RULES_SETTING]
     try:
-        return validate_work_rules(document)
-    except OmnigentError as exc:
-        fingerprint = hashlib.sha256(json.dumps(document, sort_keys=True).encode()).hexdigest()[
-            :16
-        ]
-        _log_invalid(fingerprint)
+        stored = settings.get(WORK_RULES_SETTING)
+        if isinstance(stored, dict) and stored.get("format") == 1:
+            stored = _saved_profiles(stored, settings)
+        elif isinstance(stored, dict) and stored.get("format") == 2:
+            _LegacyWorkRules.model_validate(stored)
+            stored = {
+                **stored,
+                "format": 3,
+                "approvals": [
+                    rule.model_dump() for rule in _active_approvals(stored["approvals"], set())
+                ],
+            }
+        rules = validate_work_rules(stored)
+        stages = project_stages(settings)
+        reviewed = review_stage(settings, stages)
+        active_stages = {stage.id for stage in stages.stages if not stage.is_complete}
+        converting = settings.get(WORK_RULES_SETTING, {}).get("format") in (1, 2)
+        approvals = []
+        for rule in rules.approvals:
+            conditions = []
+            for condition in rule.when:
+                stage_ids = (
+                    [reviewed.id]
+                    if converting
+                    and rule.id == "approved"
+                    and reviewed
+                    and reviewed.id in active_stages
+                    else [stage_id for stage_id in condition.stages if stage_id in active_stages]
+                )
+                conditions.append(condition.model_copy(update={"stages": stage_ids}))
+            approvals.append(rule.model_copy(update={"when": conditions}))
+        return rules.model_copy(update={"approvals": approvals})
+    except (OmnigentError, ValidationError, KeyError, TypeError, AttributeError):
+        _log_invalid(work_rules_fingerprint(settings)[:16])
         return InvalidWorkRules(
-            f"{exc}; the owner must repair work_rules with a complete valid document. "
-            "Without a valid prior policy, every profile must be blocked, require all four "
-            "sign-offs, and use file_by=owner; relaxing requirements needs the later reset flow"
+            "Invalid work_rules. Ask the project owner to repair the configuration."
         )
 
 
-def check_work_rules_change(settings: Mapping[str, Any], document: object) -> None:
-    """Check a policy replacement under the project lock, preserving explicit gates."""
-    if document is None:
-        if WORK_RULES_SETTING not in settings:
-            return
-        raise OmnigentError(
-            "Removing work_rules needs the later reset flow; keep the existing document",
-            code=ErrorCode.CONFLICT,
-        )
+def check_work_rules_change(
+    settings: Mapping[str, Any], document: object, *, owner: bool = True
+) -> dict[str, Any]:
     before = project_work_rules(settings)
-    after = validate_work_rules(document)
-    if isinstance(before, InvalidWorkRules):
-        if any(
-            kind.file_by != "owner"
-            or any(
-                profile is None
-                or profile.allowed
-                or set(profile.requires) != {"approved", "product-ok", "risk-ok", "owner-ok"}
-                for profile in (kind.land.owner, kind.land.non_owner)
+    after = validate_work_rules(document, draft=True)
+    if not owner and (not isinstance(before, WorkRules) or before.approvals != after.approvals):
+        raise OmnigentError("Only the project owner can edit approvals", code=ErrorCode.FORBIDDEN)
+    known = {r.id for r in before.approvals} if isinstance(before, WorkRules) else set()
+    if any(r.id and r.id not in APPROVAL_NAMES and r.id not in known for r in after.approvals):
+        raise OmnigentError("Unknown approval id", code=ErrorCode.INVALID_INPUT)
+    previous = {kind.id: kind.name.strip().casefold() for kind in before.kinds}
+    names = [kind.name.strip().casefold() for kind in after.kinds]
+    for kind, name in zip(after.kinds, names, strict=True):
+        if previous.get(kind.id) != name and names.count(name) > 1:
+            raise OmnigentError("Choose a distinct ticket kind name", code=ErrorCode.INVALID_INPUT)
+    existing = set(previous)
+    if isinstance(before, InvalidWorkRules) and owner:
+        raw = settings.get(WORK_RULES_SETTING)
+        if isinstance(raw, dict) and isinstance(raw.get("kinds"), list):
+            existing.update(
+                kind["id"]
+                for kind in raw["kinds"]
+                if isinstance(kind, dict) and isinstance(kind.get("id"), str)
             )
-            for kind in after.kinds
-        ):
-            raise OmnigentError(before.error, code=ErrorCode.CONFLICT)
-        return
-    for old in before.kinds:
-        new = next((kind for kind in after.kinds if kind.id == old.id), None)
+    if any(
+        kind.id not in existing and (not owner or kind.id not in SOFTWARE_KINDS)
+        for kind in after.kinds
+    ):
+        raise OmnigentError("Add a ticket kind by name", code=ErrorCode.INVALID_INPUT)
+    active_stages = {
+        stage.id for stage in project_stages(settings).stages if not stage.is_complete
+    }
+    for rule in after.approvals:
+        for condition in rule.when:
+            if not set(condition.stages) <= active_stages:
+                raise OmnigentError(
+                    "Choose current non-end stages for approvals", code=ErrorCode.INVALID_INPUT
+                )
+    saved = after.document()
+    prior = {r.id: r for r in before.approvals} if isinstance(before, WorkRules) else {}
+    for candidate, rule in zip(after.approvals, saved["approvals"], strict=True):
+        old = prior.get(candidate.id)
+        # Older editors rebuild a condition from known fields. Require an explicit
+        # empty selection when clearing the last label filter on a retained rule.
         if (
-            new is None
-            or _landing_weakened(old.land, new.land)
-            or (old.file_by == "owner" and new.file_by != "owner")
+            old
+            and any(item.labels for item in old.when)
+            and all(item.labels is None for item in candidate.when)
         ):
             raise OmnigentError(
-                f"Changing kind {old.id} lowers its requirements; a relaxing change "
-                "needs the later reset flow",
-                code=ErrorCode.CONFLICT,
+                "Reload the approval editor to change label filters", code=ErrorCode.CONFLICT
             )
+        # An explicit clear is a write instruction, never persist it on older readers.
+        for condition in rule["when"]:
+            if condition.get("labels") == []:
+                del condition["labels"]
+        choices = candidate.approvers
+        if old and old.approvers and not choices:
+            raise OmnigentError("Select approvers for this rule", code=ErrorCode.INVALID_INPUT)
+        if choices:
+            unchanged = (
+                old
+                and old.approvers
+                and set(old.approvers.roles) == set(choices.roles)
+                and set(old.approvers.members) == set(choices.members)
+                and [item.model_dump(mode="json") for item in old.when] == rule["when"]
+                and old.ask_at == candidate.ask_at
+            )
+            rule["approvers"]["revision"] = (
+                old.approvers.revision if unchanged and old and old.approvers else uuid4().hex
+            )
+        rule["id"] = rule["id"] or uuid4().hex
+        rule["name"] = rule["name"].strip()
+    return validate_work_rules(saved).document()
 
 
-def landing_policy(
-    kind_id: str, requested_by: str | None, owner: str | None, settings: Mapping[str, Any]
-) -> tuple[LandingProfile, str | None]:
-    """The exact requester-class profile, with a blocking diagnostic for unusable policy."""
+class TicketKindChange(_Rule):
+    """Add by display name or explicitly remove by stable ID under the work rules lock."""
+
+    action: Literal["add", "remove"]
+    value: str = Field(min_length=1, max_length=80)
+    start: StartRules = Field(default_factory=StartRules)
+
+
+class NewTicketKind(_Rule):
+    """A ticket kind before the server assigns its stable ID."""
+
+    name: str = Field(min_length=1, max_length=80)
+    start: StartRules = Field(default_factory=StartRules)
+
+
+class AddTicketKinds(_Rule):
+    """Create selected kinds together under the work rules lock."""
+
+    action: Literal["add_kinds"]
+    kinds: list[NewTicketKind] = Field(min_length=1, max_length=WORK_RULES_MAX_KINDS)
+
+
+KindEdit = TicketKindChange | AddTicketKinds
+
+
+def _change_kind(settings: dict[str, Any], change: KindEdit) -> dict[str, Any]:
     rules = project_work_rules(settings)
-    blocked = LandingProfile(allowed=False, requires=["approved"])
     if isinstance(rules, InvalidWorkRules):
-        return blocked, rules.error
-    explicit = WORK_RULES_SETTING in settings and not has_default_landing(settings)
-    try:
-        kind = rules.kind(kind_id)
-    except OmnigentError:
-        if not explicit:
-            return LandingProfile(allowed=requested_by == owner, requires=["approved"]), None
-        return (
-            blocked,
-            f"Unknown work_rules kind {normalize_kind(kind_id)!r}; ask the owner to configure it",
+        raise OmnigentError(rules.error, code=ErrorCode.CONFLICT)
+    document = rules.document()
+    kinds = document["kinds"]
+    if change.action != "remove":
+        additions = (
+            change.kinds
+            if isinstance(change, AddTicketKinds)
+            else [NewTicketKind(name=change.value, start=change.start)]
         )
-    profile = kind.land.owner if requested_by == owner else kind.land.non_owner
-    if profile is None:
-        return blocked, f"Kind {kind.id!r} has no owner-chosen non-owner landing profile"
-    issue = (
-        f"Work rules block landing kind {kind.id!r} for this requester"
-        if explicit and not profile.allowed
-        else None
+        names = {kind.name.strip().casefold() for kind in rules.kinds}
+        for addition in additions:
+            name = addition.name.strip()
+            if not name or name.casefold() in names:
+                raise OmnigentError(
+                    "Choose a distinct ticket kind name", code=ErrorCode.INVALID_INPUT
+                )
+            names.add(name.casefold())
+            # Kind IDs can appear in the plain filter column. Keep user text out of them.
+            kind = KindRule(id=f"kind-{uuid4().hex}", name=name, start=addition.start)
+            kinds.append(kind.model_dump(mode="json"))
+        return validate_work_rules(document).document()
+
+    target = change.value
+    if not any(kind.id == target for kind in rules.kinds):
+        raise OmnigentError("Ticket kind no longer exists", code=ErrorCode.CONFLICT)
+    affected = [
+        rule.name
+        for rule in rules.approvals or ()
+        if any(target in condition.kinds for condition in rule.when)
+    ]
+    if affected:
+        raise OmnigentError(
+            "Remove this kind from these approvals first: " + ", ".join(affected),
+            code=ErrorCode.CONFLICT,
+        )
+    document["kinds"] = [kind for kind in kinds if kind["id"] != target]
+    return document
+
+
+def store_work_rules(settings: dict[str, Any], document: object, *, owner: bool = True) -> None:
+    """Persist a validated edit under the project lock."""
+    saved = (
+        _change_kind(settings, document)
+        if isinstance(document, KindEdit)
+        else check_work_rules_change(settings, document, owner=owner)
     )
-    return profile, issue
-
-
-def has_default_landing(settings: Mapping[str, Any]) -> bool:
-    """Whether the registry has the original profiles, independent of names and start text."""
-    rules = project_work_rules(settings)
-    if rules.error or {kind.id for kind in rules.kinds} != set(V1_KINDS):
-        return False
-    for kind in rules.kinds:
-        default = _builtin_landing(kind.id)
-        if _landing_weakened(kind.land, default) or _landing_weakened(default, kind.land):
-            return False
-    return True
+    settings[WORK_RULES_SETTING] = saved
+    settings.pop(_APPROVALS_KEY, None)
+    settings.pop(RETIRED_KINDS_KEY, None)

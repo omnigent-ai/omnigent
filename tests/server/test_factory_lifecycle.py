@@ -7,7 +7,8 @@ import contextlib
 import json
 import re
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
+from functools import partial
 from pathlib import Path
 from typing import Any, cast
 
@@ -17,7 +18,13 @@ import pytest_asyncio
 import sqlalchemy as sa
 from fastapi import FastAPI
 
-from omnigent.db.db_models import SqlPreference, SqlProject, SqlProjectShare, current_workspace_id
+from omnigent.db.db_models import (
+    SqlPreference,
+    SqlProject,
+    SqlProjectShare,
+    SqlUser,
+    current_workspace_id,
+)
 from omnigent.db.utils import get_or_create_engine
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
@@ -33,12 +40,13 @@ from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.ticket_store import EventActor, SqlAlchemyProjectTicketStore
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
-from omnigent.server.auth import LEVEL_EDIT, RESERVED_USER_LOCAL, UnifiedAuthProvider
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, RESERVED_USER_LOCAL, UnifiedAuthProvider
 from omnigent.server.feature_flags import (
     Feature,
     FeatureFlags,
     resolve_feature_flags,
 )
+from omnigent.server.permissions import session_owner_id
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -572,12 +580,16 @@ async def test_the_server_starts_and_stops_beta_retention_with_the_flag(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("opens_later", [False, True], ids=["closed", "opens-later"])
+@pytest.mark.parametrize(
+    ("opens_later", "owned"),
+    [(False, True), (True, None), (True, True), (True, False)],
+    ids=["closed", "no-hook", "owned", "foreign"],
+)
 async def test_retention_asks_the_gate_before_each_run(
-    db_uri: str, beta_doc_kind: str, opens_later: bool
+    db_uri: str, beta_doc_kind: str, opens_later: bool, owned: bool | None
 ) -> None:
     # Real retention must gate every pass and retire managers before their bindings vanish.
-    from omnigent.db.beta_factory_models import SqlBetaFactoryDoc
+    from omnigent.db.beta_factory_models import SqlBetaFactoryDoc, SqlBetaFactoryEvent
     from omnigent.factory.beta.slack_manager import manager_configuration
     from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 
@@ -587,6 +599,7 @@ async def test_retention_asks_the_gate_before_each_run(
     store = SqlAlchemyBetaFactoryStore(db_uri, gate=lambda _project: True)
     for project in (expired, orphan):
         assert store.put_doc(project, beta_doc_kind, "k", {"v": 1})
+    assert store.append_events(orphan, "usage", [{"v": 1}]) == 1
     tasks = SqlAlchemyScheduledTaskStore(db_uri)
     binding, manager = uuid.uuid4().hex, uuid.uuid4().hex
     tasks.create(
@@ -638,12 +651,22 @@ async def test_retention_asks_the_gate_before_each_run(
             pass_finished.set()
         return False
 
-    task = runtime.start_beta_retention(enabled=enabled, interval_seconds=0.01)
+    checked = []
+
+    async def owned_projects(project_ids: Sequence[str]) -> set[str]:
+        checked.append(list(project_ids))
+        return {orphan} if owned else set()
+
+    task = runtime.start_beta_retention(
+        enabled=enabled,
+        owned_projects=owned_projects if owned is not None else None,
+        interval_seconds=0.01,
+    )
     try:
         assert task is not None
         with recorded_statements(engines=[sa.Engine]) as statements:
             await asyncio.wait_for(closed_ticks.wait(), 5)
-            assert statements == [] and runtime._stores == {} and not ran
+            assert statements == [] and runtime._stores == {} and not checked and not ran
             if opens_later:
                 gate_open = True
                 await asyncio.wait_for(pass_finished.wait(), 5)
@@ -665,13 +688,75 @@ async def test_retention_asks_the_gate_before_each_run(
                 ),
             )
         )
-    assert remaining == (0 if opens_later else 3)
+        event = connection.scalar(
+            sa.select(SqlBetaFactoryEvent.id).where(SqlBetaFactoryEvent.project_id == orphan)
+        )
+        claim = connection.scalar(
+            sa.select(SqlBetaFactoryDoc.doc_key).where(
+                SqlBetaFactoryDoc.kind == kinds.DOC_KINDS["slack_channel"].code
+            )
+        )
+    swept = opens_later and owned is not False
+    assert checked == ([[orphan]] if opens_later and owned is not None else [])
+    assert remaining == int(not opens_later) + 2 * int(not swept)
+    assert (event is None) == swept
+    assert (claim is None) == opens_later
     saved = tasks.get(manager)
-    if opens_later:
+    if swept:
         assert saved is None
     else:
         assert saved is not None and saved.state == "active"
     assert task is not None and task.cancelled()
+
+
+@pytest.mark.asyncio
+async def test_owned_sweep_resumes_after_foreign_pages(
+    db_uri: str, beta_doc_kind: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.factory.background import ProjectOwnership
+    from omnigent.factory.beta import store as beta_store
+    from omnigent.factory.beta.workers import PROJECT_PAGES_PER_PASS, run_sweep
+    from tests.factory._beta_helpers import FakeClock
+
+    clock = FakeClock()
+    monkeypatch.setattr(beta_store, "SWEEP_PAGE_MAX", 1)
+    store = SqlAlchemyBetaFactoryStore(db_uri, gate=lambda _: True, clock=clock)
+    projects = sorted(uuid.uuid4().hex for _ in range(PROJECT_PAGES_PER_PASS + 1))
+    for project in projects:
+        assert store.put_doc(project, beta_doc_kind, "k", {"v": 1})
+    legacy = {"cursor": [1]}
+    assert store.acquire_lease("sweep", "other", 120, state=legacy) == legacy
+    checked: list[str] = []
+
+    ownership = ProjectOwnership()
+
+    async def owned_projects(project_ids: Sequence[str]) -> set[str]:
+        checked.extend(project_ids)
+        if projects[0] in project_ids:
+            raise RuntimeError("ownership unavailable")
+        return {projects[-1]}
+
+    async def sweep() -> None:
+        await asyncio.to_thread(
+            run_sweep,
+            store,
+            holder="local",
+            filter_projects=ownership.for_sweep(owned_projects),
+            sleep=lambda _: None,
+        )
+
+    with recorded_statements(db_uri) as statements:
+        await sweep()
+    assert checked == projects[:-1]
+    assert not any("FROM projects" in sql for sql in statements)
+    store.release_lease("sweep", "other")
+    await sweep()
+    assert checked == projects
+    assert store.get_doc(projects[-1], beta_doc_kind, "k") is None
+    clock.now += runtime_module.BETA_RETENTION_INTERVAL_SECONDS
+    assert store.acquire_lease("sweep", "other", 120) == legacy
+    await sweep()
+    assert checked == projects + projects[:-1]
 
 
 @pytest.mark.asyncio
@@ -1035,3 +1120,73 @@ async def test_post_delete_failure_keeps_success_and_removes_sql_read_markers(
         )
     assert "Post-delete Factory cleanup failed" in caplog.text
     assert "private failure details" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "owner_state", ["external-owner", "deleted-owner", "reader", "queued-callback"]
+)
+def test_bounded_session_reads_restore_the_default_policy(db_uri: str, owner_state: str) -> None:
+    conversations = SqlAlchemyConversationStore(db_uri)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    root = conversations.create_conversation()
+    child = conversations.create_conversation(
+        kind="sub_agent",
+        parent_conversation_id=root.id,
+        labels={"needed": "projected", "unrelated": "full read"},
+    )
+    permissions.grant(OWNER, root.id, LEVEL_EDIT if owner_state == "reader" else LEVEL_OWNER)
+    if owner_state == "deleted-owner":
+        permissions.ensure_user(OWNER)
+        with get_or_create_engine(db_uri).begin() as connection:
+            connection.execute(
+                sa.update(SqlUser)
+                .where(SqlUser.workspace_id == current_workspace_id(), SqlUser.id == OWNER)
+                .values(deleted_at=1)
+            )
+    expected_owner = None if owner_state in {"deleted-owner", "reader"} else OWNER
+    factory = FactoryRuntime(
+        db_uri,
+        enabled_for=lambda _owner: True,
+        access_provider=SqlProjectShareProvider(db_uri),
+        conversation_store=conversations,
+        session_owner=partial(session_owner_id, conversations, permissions),
+    )
+    try:
+        with pytest.raises(RuntimeError, match="End operation"):
+            with factory.bounded_session_reads(("needed",)):
+                projected = factory.session_conversation(child.id)
+                assert projected is not None and projected.labels == {"needed": "projected"}
+                with recorded_statements(db_uri) as statements:
+                    assert factory.owner_of_session(projected) == expected_owner
+                    assert factory.owner_of_session(root) == expected_owner
+                owner_reads = [
+                    query for query in statements if "FROM session_permissions" in query
+                ]
+                assert len(owner_reads) == 1
+                assert "ORDER BY session_permissions.user_id" in owner_reads[0]
+                assert "LIMIT" in owner_reads[0]
+                if owner_state == "queued-callback":
+                    from omnigent.factory.beta.usage import UsageDelivery
+
+                    delivery = UsageDelivery()
+                    try:
+                        observed = []
+                        delivery.submit(
+                            lambda: observed.append(factory.session_conversation(child.id))
+                        )
+                        assert delivery.flush()
+                        assert observed[0].labels == child.labels
+                        assert factory.session_conversation(child.id).labels == {
+                            "needed": "projected"
+                        }
+                    finally:
+                        delivery.close()
+                raise RuntimeError("End operation")
+        with recorded_statements(db_uri) as statements:
+            complete = factory.session_conversation(child.id)
+            assert complete is not None and complete.labels["unrelated"] == "full read"
+            assert factory.owner_of_session(complete) == expected_owner
+        # The default read ranks grants, so its ORDER BY is the level's rank.
+        assert any("ORDER BY CASE session_permissions.level WHEN" in query for query in statements)
+    finally:
+        factory.close()

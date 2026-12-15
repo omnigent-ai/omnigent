@@ -124,6 +124,31 @@ describe("ErrorBanner", () => {
     expect(screen.queryByText("Expand for details")).toBeNull();
   });
 
+  it("offers Retry for a send refused while the sandbox started, but not on the chat's hold notice", () => {
+    const { unmount } = render(
+      <ErrorBanner
+        message="The session's sandbox is still starting; try again shortly."
+        source=""
+        code="sandbox_starting"
+        onRetry={vi.fn()}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "Resume session" })).toBeInTheDocument();
+    unmount();
+
+    render(
+      <ErrorBanner
+        message="The session's sandbox is still starting. Your message will be sent when it is ready."
+        source=""
+        code="sandbox_starting"
+        level="info"
+        title="Waiting for sandbox"
+        onRetry={vi.fn()}
+      />,
+    );
+    expect(screen.queryByRole("button", { name: "Resume session" })).toBeNull();
+  });
+
   it("replaces the full banner during recovery and restores it after failure", async () => {
     let rejectRetry: ((error: Error) => void) | undefined;
     const onRetry = vi.fn(
@@ -289,6 +314,10 @@ describe("ErrorBanner", () => {
     ["databricks_sign_in_pending", "The agent is waiting for a Databricks sign-in."],
     ["agent_startup_pending", "The agent is still starting in the session terminal."],
     ["codex_thread_not_started", "Codex stopped before it could start, so this turn never ran."],
+    [
+      "host_process_limit",
+      "The agent stopped because the host ran out of processes, so this turn never ran.",
+    ],
     [
       "transient_upstream_error",
       "The model service hit a temporary error mid-response; retrying usually continues the turn.",
@@ -536,6 +565,19 @@ describe("ErrorBanner", () => {
     );
   });
 
+  it("names a refused Claude Code message in the headline", () => {
+    render(
+      <ErrorBanner
+        message="inner executor error: Answer the pending Claude question or permission request before sending a message."
+        source="harness"
+        code="claude_prompt_pending"
+      />,
+    );
+    expect(screen.getByTestId("error-headline")).toHaveTextContent(
+      "Message not sent: Claude Code is waiting for you to answer a prompt in its terminal.",
+    );
+  });
+
   it("dismisses only the visible banner", () => {
     render(
       <div>
@@ -632,7 +674,9 @@ describe("ErrorBanner", () => {
       ),
     );
     expect(screen.getByRole("button", { name: "Resume session" })).toBeEnabled();
-    expect(screen.getByRole("button", { name: "Dismiss error message" })).toHaveFocus();
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Dismiss error message" })).toHaveFocus(),
+    );
     // The retry-error status row must not toggle the pill when clicked.
     fireEvent.click(screen.getByRole("status"));
     expect(screen.queryByText("Message")).toBeNull();

@@ -293,9 +293,8 @@ apply on the next terminal launch; explicit native CLI arguments remain availabl
 `harness: copilot` runs the agent through the
 [GitHub Copilot SDK](https://pypi.org/project/github-copilot-sdk/)
 (`pip install "omnigent[copilot]"`). The SDK bundles the Copilot CLI it drives
-as a backing server, so no separate CLI install is needed. Like cursor and
-antigravity it talks only to GitHub's Copilot backend — there is no Databricks
-gateway / `auth.type: databricks` path. Authenticate with a **GitHub token** that
+as a backing server, so no separate CLI install is needed. By default it talks
+to GitHub's Copilot backend. Authenticate with a **GitHub token** that
 carries Copilot access: a fine-grained PAT with the "Copilot Requests"
 permission, or an OAuth token from the GitHub CLI (`gh auth token`) / Copilot
 CLI. Resolution: spec `auth.api_key` → a token registered via `omnigent setup`
@@ -313,10 +312,15 @@ executor:
     api_key: ${GH_TOKEN}       # a GitHub token with Copilot access
 ```
 
-To route through OpenRouter / a gateway, declare a key/gateway provider in
+To route through a LiteLLM proxy, OpenRouter or another Anthropic- or
+OpenAI-compatible endpoint, declare a `key`, `gateway` or `local` provider in
 `~/.omnigent/config.yaml` and reference it (`auth: {type: provider, name: …}`),
-or set `auth.base_url` to the OpenAI-compatible endpoint alongside the key.
-For Databricks, use `auth: {type: databricks, profile: …}`.
+or set `copilot: {backend: provider, provider: <name>}` to make it Copilot's
+default. Copilot then uses the SDK's bring-your-own-key mode: no GitHub token is
+used, the model id is the provider's own (a Claude model uses the provider's
+`anthropic` family and others `openai`; a provider with only one of the two
+serves every model through it), and the provider's `wire_api` selects Chat
+Completions or Responses. For Databricks, use `auth: {type: databricks, profile: …}`.
 
 ### Kimi Code
 
@@ -338,6 +342,22 @@ declares no `executor.auth` block. To route through a gateway, either set
 shell, declare a key/gateway provider in `~/.omnigent/config.yaml`, or use
 `executor.auth: {type: databricks, profile: …}` and let Omnigent resolve
 the workspace.
+
+Tool-call policies on Kimi turns need Kimi Code 2.6.0 or newer. With that version,
+a turn that has policies to apply runs through `kimi acp` instead of
+`kimi -p`, so each native tool call (shell, file read and edit, web fetch) goes
+through the TOOL_CALL policy and approval cards before it runs. On those turns:
+
+- Sub-agent tools (`Agent`, `AgentSwarm`) are not available.
+- User-level MCP servers and Kimi hooks are not loaded; the turn starts from a
+  private Kimi home that keeps only the model and provider settings.
+- Skills come from `HARNESS_KIMI_SKILLS_DIRS`, not from the user's Kimi home.
+- `HARNESS_KIMI_CONTINUE_LAST` is ignored.
+
+On Kimi older than 2.6.0, or when the installed version cannot be read, a turn with
+policies to apply runs `kimi -p` without them and logs one warning per session. Setting
+`KIMI_UNSUPPORTED_POLICY_MODE` to `"refuse"` in `omnigent/inner/kimi_executor.py`
+fails those turns instead.
 
 CLI flags such as `--harness` and `--model` can override or supply missing
 executor values for a run. Databricks credentials come from the spec's
@@ -1020,10 +1040,29 @@ that support a stdin/stdout proxy can run
 sandboxed terminal. For example, OpenSSH can use
 `ssh -o 'ProxyCommand=omnigent-egress-connect git_host' git@github.com`
 with the `git_host` route above, a separately available SSH credential, and
-its own pinned host key. A
-plain `psql -h db.internal.example` cannot use this connector directly;
-PostgreSQL client wiring and secretless credentials require the separate
-PostgreSQL capability. Native Codex workers and sandbox backends other than
+its own pinned host key.
+
+On `linux_bwrap`, hostname routes on unprivileged ports (`>= 1024`) also work
+for clients that connect directly to `host:port` without `HTTP(S)_PROXY` or
+`omnigent-egress-connect`:
+
+- Each distinct hostname gets its own loopback IPv4 address from
+  `127.254.0.0/16` in a read-only `/etc/hosts` overlay (a launch-time snapshot
+  preserving the host's original `/etc/hosts` entries, or `127.0.0.1 localhost`
+  if `/etc/hosts` is unreadable), with an in-namespace TCP relay bound on each
+  granted port.
+- Multiple hostnames can share the same port, multiple ports on one hostname
+  share its loopback IP, and TLS SNI / server certificate verification stay
+  intact end-to-end (no MITM).
+- Redirected hostnames resolve to loopback for all ports inside the sandbox;
+  the broker's existing concurrency, idle, session, and transfer limits still
+  apply.
+- Raw IP routes, privileged ports (`< 1024`), ambiguous duplicate `(host, port)`
+  routes (logged as a warning), and `darwin_seatbelt` (macOS) continue using
+  `omnigent-egress-connect`.
+
+Secretless PostgreSQL credentials still require the separate PostgreSQL
+capability. Native Codex workers and sandbox backends other than
 `linux_bwrap` and `darwin_seatbelt` reject `tcp_egress` rather than silently
 discarding the route. Native launchers that have not started a TCP broker
 also fail at spawn rather than retaining direct network access. Git SSH

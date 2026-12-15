@@ -13,10 +13,13 @@ import { isThemeMode, type ResolvedThemeMode, type ThemeMode } from "./themeMode
 function NativeThemeSync() {
   const { theme } = useTheme();
   const previewMode = useThemeModePreview();
+  const hostTheme = useHostTheme();
   const savedRef = useRef<ThemeMode | null>(null);
   const sentRef = useRef<ThemeMode | null>(null);
-  savedRef.current = isThemeMode(theme) ? theme : null;
-  const shown = previewMode ?? savedRef.current;
+  // In an embed, System shows the host page's theme, so the shell must match the host, not the OS.
+  const forShell = (mode: ThemeMode | null) => (mode === "system" && hostTheme) || mode;
+  savedRef.current = forShell(isThemeMode(theme) ? theme : null);
+  const shown = forShell(previewMode) ?? savedRef.current;
   useEffect(() => {
     if (shown === null) return;
     sentRef.current = shown;

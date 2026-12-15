@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
@@ -28,6 +29,7 @@ from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server import spaces as spaces_routes
 from omnigent.server.app import create_app
 from omnigent.server.auth import (
+    LEVEL_COMMENT,
     LEVEL_EDIT,
     LEVEL_OWNER,
     LEVEL_READ,
@@ -43,7 +45,17 @@ from omnigent.stores.space_store.local import LocalSpaceStore
 from omnigent.telemetry.anon import anon_user_id
 from omnigent.telemetry.installation_id import get_installation_id
 from omnigent.util.uuid import normalize_uuid
+from tests._helpers.home_space import (
+    as_user,
+    files_by_content,
+    home_project,
+    home_space_app,
+    share_project,
+    share_session,
+)
 from tests._helpers.polling import poll_until_async
+from tests._helpers.statements import is_write_statement, recorded_statements
+from tests.server.helpers import create_test_session
 from tests.spaces.grant_store import SpaceGrantStore
 
 pytestmark = pytest.mark.asyncio
@@ -80,7 +92,13 @@ def _app(
     features: str = "spaces",
     with_store: bool = True,
     space_access: object | None = None,
+    ownership: object | None = None,
+    single_process: bool = True,
+    auth: UnifiedAuthProvider | None = None,
 ) -> FastAPI:
+    """The app under test. *ownership* is the provider the owner cache asks (None: this process
+    owns every space), *single_process* attests to the default provider's write fence, and
+    *auth* replaces the header-mode provider (None: header mode)."""
     artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
     return create_app(
         agent_store=SqlAlchemyAgentStore(stores.db_uri),
@@ -89,9 +107,13 @@ def _app(
         artifact_store=artifacts,
         agent_cache=AgentCache(artifact_store=artifacts, cache_dir=tmp_path / "cache"),
         permission_store=stores.permissions,
-        auth_provider=UnifiedAuthProvider(source="header", local_single_user=False),
+        auth_provider=auth
+        if auth is not None
+        else UnifiedAuthProvider(source="header", local_single_user=False),
         feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": features}),
         space_store=stores.spaces if with_store else None,
+        space_ownership=ownership,
+        owner_cache_single_process=single_process,
         **({"space_access": space_access} if space_access is not None else {}),
     )
 
@@ -679,6 +701,33 @@ async def test_an_agent_writes_only_from_a_private_session(
     assert (await client.get(f"/v1/spaces/{space_id}", headers=_as(ALICE))).status_code == 200
 
 
+async def test_an_agent_reads_no_spaces_once_its_session_is_shared_for_comment(
+    client: httpx.AsyncClient, stores: SimpleNamespace
+) -> None:
+    session = stores.conversations.create_conversation(runner_id=token_bound_runner_id(_TOKEN))
+    stores.permissions.grant(ALICE, session.id, LEVEL_OWNER)
+    agent = _as(
+        ALICE, **{ORCHESTRATION_SOURCE_HEADER: session.id, RUNNER_TUNNEL_TOKEN_HEADER: _TOKEN}
+    )
+    created = await client.post("/v1/spaces", json={"name": "From agent"}, headers=agent)
+    assert created.status_code == 201, created.text
+    space_id = created.json()["id"]
+
+    # Bob's comments reach Alice's agent, so a Comment grant closes her spaces to it.
+    stores.permissions.grant(BOB, session.id, LEVEL_COMMENT)
+    for method, path in (
+        ("POST", "/v1/spaces"),
+        ("GET", "/v1/spaces"),
+        ("GET", f"/v1/spaces/{space_id}"),
+    ):
+        refused = await client.request(
+            method, path, json={"name": "Again"} if method == "POST" else None, headers=agent
+        )
+        assert refused.status_code == 403, (method, path, refused.text)
+        assert refused.json()["error"]["code"] == "PERMISSION_DENIED"
+    assert (await client.get(f"/v1/spaces/{space_id}", headers=_as(ALICE))).status_code == 200
+
+
 async def test_deleting_a_space_deletes_who_it_was_shared_with(
     client: httpx.AsyncClient, stores: SimpleNamespace
 ) -> None:
@@ -927,6 +976,194 @@ async def test_a_space_is_shown_only_beside_a_session_its_viewer_can_read(
     stores.permissions.grant(BOB, private, LEVEL_EDIT)
     current = await client.get(f"{base}/session", headers=_as(ALICE))
     assert current.json()["session_id"] is None
+
+
+async def test_a_home_lookup_names_the_router_session_and_registers_nothing(
+    runtime_init: None, db_uri: str, tmp_path: Path
+) -> None:
+    app = home_space_app(db_uri, tmp_path)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test", headers=as_user(ALICE)
+    ) as client:
+        ids = await home_project(client, app, db_uri)
+        base = f"/v1/spaces/{ids['space']}"
+        before = files_by_content(tmp_path / "spaces")
+        with recorded_statements(db_uri) as statements:
+            lookup = await client.get(f"{base}/session?project_id={ids['project']}")
+        assert lookup.status_code == 200, lookup.text
+        assert lookup.json() == {
+            "session_id": None,
+            "version": None,
+            "home_session_id": ids["lead"],
+        }
+        # A lookup changes nothing: no write statement, and no stored byte. Its reads are the
+        # request's viewer/account reads (2), the resolver's six (see test_home_router.py), and
+        # the router's eligibility check (2), which reuses the loaded conversation and project
+        # and reads its grants on a bounded scan.
+        reads = [s for s in statements if not s.startswith("PRAGMA")]
+        assert [s for s in statements if is_write_statement(s)] == []
+        assert len(reads) == 10, len(reads)
+        # Every label read is restricted to the keys the lookup needs, never a whole-session scan.
+        label_reads = [s for s in reads if "conversation_labels" in s]
+        assert label_reads and all('"key" IN (' in s for s in label_reads), label_reads
+        assert files_by_content(tmp_path / "spaces") == before
+        plain = (await client.get(f"{base}/session")).json()
+        assert plain == {"session_id": None, "version": None}
+
+        # A distinct registration in this project reuses the resolver's project-policy check.
+        other = (await create_test_session(client))["id"]
+        SqlAlchemyConversationStore(db_uri).set_conversation_project(other, ids["project"])
+        registered = await client.put(f"{base}/session", json={"session_id": other})
+        assert registered.status_code == 200, registered.text
+        before = files_by_content(tmp_path / "spaces")
+        with recorded_statements(db_uri) as statements:
+            lookup = await client.get(f"{base}/session?project_id={ids['project']}")
+        assert lookup.status_code == 200, lookup.text
+        assert lookup.json()["session_id"] == other
+        assert lookup.json()["home_session_id"] == ids["lead"]
+        reads = [s for s in statements if not s.startswith("PRAGMA")]
+        assert not [s for s in statements if is_write_statement(s)]
+        for table in ("projects", "project_shares", "project_identities"):
+            assert len([s for s in reads if re.search(rf"\bFROM\s+{table}\b", s)]) == 1
+        assert len(reads) == 17, len(reads)
+        assert files_by_content(tmp_path / "spaces") == before
+        # Reusing the project check never bypasses the session's own editor grants.
+        share_session(db_uri, other, BOB, LEVEL_EDIT)
+        lookup = await client.get(f"{base}/session?project_id={ids['project']}")
+        assert lookup.status_code == 200, lookup.text
+        assert lookup.json()["session_id"] is None
+        assert lookup.json()["home_session_id"] == ids["lead"]
+
+        # A registration in another project still gets its own project policy check.
+        different = await home_project(client, app, db_uri, name="Other board")
+        registered = await client.put(f"{base}/session", json={"session_id": different["lead"]})
+        assert registered.status_code == 200, registered.text
+        share_project(db_uri, different["project"], BOB, LEVEL_EDIT)
+        lookup = await client.get(f"{base}/session?project_id={ids['project']}")
+        assert lookup.status_code == 200, lookup.text
+        assert lookup.json()["session_id"] is None
+        assert lookup.json()["home_session_id"] == ids["lead"]
+
+        # Sharing the project invalidates an ordinary session's earlier private registration.
+        non_router = (await create_test_session(client))["id"]
+        SqlAlchemyConversationStore(db_uri).set_conversation_project(non_router, ids["project"])
+        registered = await client.put(f"{base}/session", json={"session_id": non_router})
+        assert registered.status_code == 200, registered.text
+        share_project(db_uri, ids["project"], BOB, LEVEL_EDIT)
+        lookup = await client.get(f"{base}/session?project_id={ids['project']}")
+        assert lookup.status_code == 200, lookup.text
+        assert lookup.json()["home_session_id"] == ids["lead"]
+        refused = await client.put(f"{base}/session", json={"session_id": non_router})
+        assert refused.status_code == 403, refused.text
+
+        revision = await client.post(
+            f"{base}/revisions",
+            json={"html": "<main>Home</main>", "sdk_version": 1, "actions": [_ACTION]},
+        )
+        assert revision.status_code == 201, revision.text
+        publication = await client.post(
+            f"{base}/publish", json={"revision_id": revision.json()["id"], "if_version": None}
+        )
+        assert publication.status_code == 200, publication.text
+        action_body = {
+            "action": "run_card",
+            "params": {"cardId": "first"},
+            "operation_id": "home-action",
+        }
+        action = await client.post(f"{base}/actions", json=action_body)
+        assert action.status_code == 201, action.text
+        # The old registration remains stored, so delivery must recheck the exact target session.
+        refused = await client.post(
+            f"{base}/actions/{action.json()['id']}/delivery", json={"session_id": non_router}
+        )
+        assert refused.status_code == 403, refused.text
+        replay = await client.post(f"{base}/actions", json=action_body)
+        assert replay.status_code == 201, replay.text
+        assert replay.json()["delivered"] is False
+
+        # Read access to another owner's project session cannot borrow the router's authority.
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test", headers=as_user(BOB)
+        ) as bob_client:
+            read_only = (await create_test_session(bob_client))["id"]
+        SqlAlchemyConversationStore(db_uri).set_conversation_project(read_only, ids["project"])
+        share_session(db_uri, read_only, ALICE, LEVEL_READ)
+        refused = await client.put(f"{base}/session", json={"session_id": read_only})
+        assert refused.status_code == 403, refused.text
+
+        # The browser's shared-Home lifecycle uses the same session_id-only write.
+        registered = await client.put(
+            f"{base}/session", json={"session_id": ids["lead"]}, headers=as_user(ALICE)
+        )
+        assert registered.status_code == 200, registered.text
+        assert (await client.get(f"{base}/session")).json()["session_id"] == ids["lead"]
+
+        # The Home authorization belongs to this Space, never another Space owned by Alice.
+        unrelated = await client.put(
+            f"/v1/spaces/{different['space']}/session", json={"session_id": ids["lead"]}
+        )
+        assert unrelated.status_code == 403, unrelated.text
+        delivery = await client.post(
+            f"{base}/actions/{action.json()['id']}/delivery", json={"session_id": ids["lead"]}
+        )
+        assert delivery.status_code == 200, delivery.text
+        replay = await client.post(f"{base}/actions", json=action_body)
+        assert replay.status_code == 201, replay.text
+        assert replay.json()["delivered"] is True
+
+        # Changing the linked Home invalidates this Space's existing registration.
+        from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+
+        settings = SqlAlchemyFactorySettingsStore(db_uri)
+        settings.update(
+            ids["project"], actor_user_id=ALICE, changes={"home_space_id": different["space"]}
+        )
+        assert (await client.get(f"{base}/session")).json()["session_id"] is None
+        refused = await client.put(f"{base}/session", json={"session_id": ids["lead"]})
+        assert refused.status_code == 403, refused.text
+        settings.update(
+            ids["project"], actor_user_id=ALICE, changes={"home_space_id": ids["space"]}
+        )
+
+        # Caps and a stale binding also invalidate an existing browser registration.
+        from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
+        from omnigent.session_level_cap import TURN_LEVEL_CAP_LABEL
+
+        conversations = SqlAlchemyConversationStore(db_uri)
+        conversations.set_labels(ids["lead"], {TURN_LEVEL_CAP_LABEL: str(LEVEL_EDIT)})
+        with recorded_statements(db_uri) as statements:
+            capped_lookup = await client.get(f"{base}/session")
+        assert capped_lookup.status_code == 200, capped_lookup.text
+        assert capped_lookup.json()["session_id"] is None
+        for table in ("conversations", "projects"):
+            object_reads = [sql for sql in statements if re.search(rf"\bFROM\s+{table}\b", sql)]
+            assert len(object_reads) == 1, (table, object_reads)
+        assert not [sql for sql in statements if is_write_statement(sql)]
+        refused = await client.put(f"{base}/session", json={"session_id": ids["lead"]})
+        assert refused.status_code == 403, refused.text
+        conversations.delete_label(ids["lead"], TURN_LEVEL_CAP_LABEL)
+        assert app.state.factory.identities.set_active_session(
+            ids["project"], LEAD_IDENTITY_UUID, None
+        )
+        assert (await client.get(f"{base}/session")).json()["session_id"] is None
+        refused = await client.post(
+            f"{base}/actions/{action.json()['id']}/delivery", json={"session_id": ids["lead"]}
+        )
+        assert refused.status_code == 403, refused.text
+        assert app.state.factory.identities.set_active_session(
+            ids["project"], LEAD_IDENTITY_UUID, ids["lead"]
+        )
+
+        # Once the router session is shared with an editor, it is no longer eligible: the lookup
+        # routes nowhere, and the viewer's registration of it stops taking actions.
+        share_session(db_uri, ids["lead"], BOB, LEVEL_EDIT)
+        refused = (await client.get(f"{base}/session?project_id={ids['project']}")).json()
+        assert refused["home_session_id"] is None
+        assert (await client.get(f"{base}/session")).json()["session_id"] is None
+        refused_delivery = await client.post(
+            f"{base}/actions/{action.json()['id']}/delivery", json={"session_id": ids["lead"]}
+        )
+        assert refused_delivery.status_code == 403, refused_delivery.text
 
 
 async def test_viewers_read_only_the_published_revision(client: httpx.AsyncClient) -> None:

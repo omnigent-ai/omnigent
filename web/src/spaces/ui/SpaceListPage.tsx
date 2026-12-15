@@ -2,6 +2,7 @@
  * Space page (`/space`): the viewer's spaces and those shared with them, laid out like the
  * Automations page. New opens the New space dialog; a row opens its space full screen.
  */
+import { useDocumentTitle } from "@/lib/documentTitle";
 import { toast } from "sonner";
 import { type FormEvent, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
@@ -41,15 +42,17 @@ import { useNavigate } from "@/lib/routing";
 import { cn } from "@/lib/utils";
 import { type SharedSpace, type Space, getSpace } from "@/spaces/api/spaceApi";
 import { composeSpaceBuildPrompt } from "@/spaces/host/spaceBuild";
-import { spaceBoardNewSessionUrl, spaceBoardPath } from "@/spaces/host/spacePages";
+import { spaceBoardNewSessionUrl } from "@/spaces/host/spacePages";
 import { markSpaceSessionPending } from "@/spaces/host/spaceSession";
 import { DeleteSpaceDialog } from "./DeleteSpaceDialog";
 import { SpaceErrorNotice } from "./SpaceErrorNotice";
 import { SPACE_INTRO, SpaceStartDialog } from "./SpaceStart";
+import { onSpaceOpenStart, supersedeSpaceOpens, useOpenSpaceInPlace } from "./useOpenSpaceInPlace";
 import { MAX_SPACE_NAME_LENGTH } from "./SpaceTemplateGallery";
-import { IN_APP_SPACE_OPEN, appPathFromUrl, spaceErrorMessage } from "./spaceNavigation";
+import { appPathFromUrl, spaceErrorMessage } from "./spaceNavigation";
 import {
   invalidateSpaces,
+  useLinkedSpacesSync,
   usePinSpace,
   useRenameSpace,
   useSharedSpaces,
@@ -93,6 +96,8 @@ async function resumeDraft(
   queryClient: QueryClient,
 ): Promise<void> {
   cancelPendingResume();
+  // The build it opens replaces any space still being opened from the menu.
+  supersedeSpaceOpens();
   const request = new AbortController();
   pendingResume = request;
   let current: Space;
@@ -138,6 +143,8 @@ function SpaceRow({
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const pin = usePinSpace();
+  const { open, openingId } = useOpenSpaceInPlace();
+  const opening = openingId === space.id;
   const hasMenu = onDelete !== undefined || onRename !== undefined || pinned !== undefined;
   const draft = space.draft !== undefined && space.draft !== null;
   return (
@@ -156,16 +163,20 @@ function SpaceRow({
         type="button"
         data-row-open
         aria-label={draft ? `Resume building ${space.name}` : `Open ${space.name}`}
-        onClick={() =>
-          draft
-            ? void resumeDraft(space, navigate, queryClient)
-            : navigate(spaceBoardPath(space.id), { state: IN_APP_SPACE_OPEN })
-        }
+        aria-busy={opening || undefined}
+        onClick={() => (draft ? void resumeDraft(space, navigate, queryClient) : open(space))}
         className="flex min-w-0 flex-1 cursor-pointer flex-col gap-0.5 text-left outline-none after:absolute after:inset-0 after:content-['']"
       >
         <span className="flex min-w-0 items-center gap-2">
           <span className="truncate text-[15px] font-semibold">{space.name}</span>
           {space.share_mode === "template" && <Badge variant="secondary">Template</Badge>}
+          {opening && (
+            <Loader2Icon
+              aria-hidden
+              data-testid="space-row-opening"
+              className="size-3.5 shrink-0 animate-spin text-muted-foreground"
+            />
+          )}
         </span>
         <span className="truncate text-ui text-muted-foreground">{subtitle}</span>
       </button>
@@ -370,9 +381,14 @@ function EmptyState({ onCreate }: { onCreate: () => void }) {
 }
 
 export function SpaceListPage() {
+  useDocumentTitle("Spaces");
   const spaces = useSpaces();
-  // Leaving the list cancels a Resume still waiting on the server.
+  // A row's space opens beside a session, which must list it before the page moves there.
+  useLinkedSpacesSync();
+  // Leaving the list, or opening a space from it or the sidebar, cancels a Resume still waiting
+  // on the server.
   useEffect(() => cancelPendingResume, []);
+  useEffect(() => onSpaceOpenStart(cancelPendingResume), []);
   const info = useServerInfo();
   // Shared with you needs something that can share with the viewer, not the grants this
   // server keeps: a deployment's own access rules can share without them.

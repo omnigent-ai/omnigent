@@ -766,7 +766,8 @@ export declare type ComparisonUnavailable = Message<"omnigent.api.workspace.v1al
   shallow: boolean;
 
   /**
-   * For GIT_FAILED: Git's last error line, or the signal that stopped it.
+   * For GIT_FAILED: the command and exit code, a known problem, or the signal
+   * that stopped it. Git's output is included only when verbose errors are enabled.
    *
    * @generated from field: string detail = 4;
    */
@@ -1905,6 +1906,14 @@ export declare type GetPullRequestRequest = Message<"omnigent.api.workspace.v1al
    * @generated from field: string pr_url = 1;
    */
   prUrl: string;
+
+  /**
+   * Set by the web's pull request metadata client: the answer then names when, and as
+   * which GitHub login, the host read it.
+   *
+   * @generated from field: bool pull_request_metadata_sdk = 2;
+   */
+  pullRequestMetadataSdk: boolean;
 };
 
 /**
@@ -2538,6 +2547,14 @@ export declare type UpdatePullRequestDetailsRequest = Message<"omnigent.api.work
    * @generated from field: optional string body = 3;
    */
   body?: string | undefined;
+
+  /**
+   * Set by the web's pull request metadata client: the answer then names when, and as
+   * which GitHub login, the host read it.
+   *
+   * @generated from field: bool pull_request_metadata_sdk = 4;
+   */
+  pullRequestMetadataSdk: boolean;
 };
 
 /**
@@ -2580,6 +2597,14 @@ export declare type UpdateLabelsRequest = Message<"omnigent.api.workspace.v1alph
    * @generated from field: repeated string remove = 3;
    */
   remove: string[];
+
+  /**
+   * Set by the web's pull request metadata client: the answer then names when, and as
+   * which GitHub login, the host read it.
+   *
+   * @generated from field: bool pull_request_metadata_sdk = 4;
+   */
+  pullRequestMetadataSdk: boolean;
 };
 
 /**
@@ -2645,6 +2670,14 @@ export declare type UpdateReviewersRequest = Message<"omnigent.api.workspace.v1a
    * @generated from field: repeated omnigent.api.workspace.v1alpha1.Reviewer remove = 3;
    */
   remove: Reviewer[];
+
+  /**
+   * Set by the web's pull request metadata client: the answer then names when, and as
+   * which GitHub login, the host read it.
+   *
+   * @generated from field: bool pull_request_metadata_sdk = 4;
+   */
+  pullRequestMetadataSdk: boolean;
 };
 
 /**
@@ -2740,6 +2773,14 @@ export declare type MergePullRequestRequest = Message<"omnigent.api.workspace.v1
    * @generated from field: string expected_head_oid = 3;
    */
   expectedHeadOid: string;
+
+  /**
+   * Set by the web's pull request metadata client: the answer then names when, and as
+   * which GitHub login, the host read it.
+   *
+   * @generated from field: bool pull_request_metadata_sdk = 4;
+   */
+  pullRequestMetadataSdk: boolean;
 };
 
 /**
@@ -2789,6 +2830,14 @@ export declare type MergePullRequestAsAccountRequest = Message<"omnigent.api.wor
    * @generated from field: string account = 4;
    */
   account: string;
+
+  /**
+   * Set by the web's pull request metadata client: the answer then names when, and as
+   * which GitHub login, the host read it.
+   *
+   * @generated from field: bool pull_request_metadata_sdk = 5;
+   */
+  pullRequestMetadataSdk: boolean;
 };
 
 /**
@@ -2853,6 +2902,38 @@ export declare type GetPullRequestListStatsRequest = Message<"omnigent.api.works
    * @generated from field: repeated string pr_urls = 1;
    */
   prUrls: string[];
+
+  /**
+   * Set by the web's pull request metadata client: the answer then names when, and as
+   * which GitHub login, the host read it.
+   *
+   * @generated from field: bool pull_request_metadata_sdk = 2;
+   */
+  pullRequestMetadataSdk: boolean;
+
+  /**
+   * Revalidate instead of reading: probe each pull request's pulls/<n> with the validators
+   * the web kept for it, and read CI with GraphQL where it may have changed. Needs
+   * pull_request_metadata_sdk.
+   *
+   * @generated from field: bool revalidate = 3;
+   */
+  revalidate: boolean;
+
+  /**
+   * By a URL in pr_urls; a pull request without an entry is probed with no validators.
+   *
+   * @generated from field: map<string, omnigent.api.workspace.v1alpha1.PullRequestValidators> validators = 4;
+   */
+  validators: { [key: string]: PullRequestValidators };
+
+  /**
+   * Cold fill: list fields to read beside today's, grouped by the account each URL is read
+   * as. Needs pull_request_metadata_sdk, and not revalidate; no field twice.
+   *
+   * @generated from field: repeated omnigent.api.workspace.v1alpha1.PullRequestListField fields = 5;
+   */
+  fields: PullRequestListField[];
 };
 
 /**
@@ -2860,6 +2941,48 @@ export declare type GetPullRequestListStatsRequest = Message<"omnigent.api.works
  * Use `create(GetPullRequestListStatsRequestSchema)` to create a new message.
  */
 export declare const GetPullRequestListStatsRequestSchema: GenMessage<GetPullRequestListStatsRequest>;
+
+/**
+ * What the web kept from a pull request's last answers, for one revalidation.
+ *
+ * @generated from message omnigent.api.workspace.v1alpha1.PullRequestValidators
+ */
+export declare type PullRequestValidators = Message<"omnigent.api.workspace.v1alpha1.PullRequestValidators"> & {
+  /**
+   * ETag of pulls/<n>.
+   *
+   * @generated from field: string pull = 1;
+   */
+  pull: string;
+
+  /**
+   * The head commit the web last recorded: 40 or 64 lowercase hex characters.
+   *
+   * @generated from field: string head_sha = 2;
+   */
+  headSha: string;
+
+  /**
+   * The base branch the web last recorded.
+   *
+   * @generated from field: string base_ref = 3;
+   */
+  baseRef: string;
+
+  /**
+   * Read CI with GraphQL in this pass even when pulls/<n> is unchanged, as when the web's
+   * CI for the head is unknown, pending or due.
+   *
+   * @generated from field: bool read_ci = 4;
+   */
+  readCi: boolean;
+};
+
+/**
+ * Describes the message omnigent.api.workspace.v1alpha1.PullRequestValidators.
+ * Use `create(PullRequestValidatorsSchema)` to create a new message.
+ */
+export declare const PullRequestValidatorsSchema: GenMessage<PullRequestValidators>;
 
 /**
  * @generated from message omnigent.api.workspace.v1alpha1.GetPullRequestListStatsResponse
@@ -3522,6 +3645,14 @@ export declare type SetPullRequestStateRequest = Message<"omnigent.api.workspace
    * @generated from field: string state = 2;
    */
   state: string;
+
+  /**
+   * Set by the web's pull request metadata client: the answer then names when, and as
+   * which GitHub login, the host read it.
+   *
+   * @generated from field: bool pull_request_metadata_sdk = 3;
+   */
+  pullRequestMetadataSdk: boolean;
 };
 
 /**
@@ -3561,6 +3692,14 @@ export declare type SetPullRequestDraftRequest = Message<"omnigent.api.workspace
    * @generated from field: bool draft = 2;
    */
   draft: boolean;
+
+  /**
+   * Set by the web's pull request metadata client: the answer then names when, and as
+   * which GitHub login, the host read it.
+   *
+   * @generated from field: bool pull_request_metadata_sdk = 3;
+   */
+  pullRequestMetadataSdk: boolean;
 };
 
 /**
@@ -4924,6 +5063,45 @@ export enum PushUnresolved {
  * Describes the enum omnigent.api.workspace.v1alpha1.PushUnresolved.
  */
 export declare const PushUnresolvedSchema: GenEnum<PushUnresolved>;
+
+/**
+ * A list field the cold fill can read beside today's stats.
+ *
+ * @generated from enum omnigent.api.workspace.v1alpha1.PullRequestListField
+ */
+export enum PullRequestListField {
+  /**
+   * @generated from enum value: PULL_REQUEST_LIST_FIELD_UNSPECIFIED = 0;
+   */
+  UNSPECIFIED = 0,
+
+  /**
+   * @generated from enum value: PULL_REQUEST_LIST_FIELD_TITLE = 1;
+   */
+  TITLE = 1,
+
+  /**
+   * @generated from enum value: PULL_REQUEST_LIST_FIELD_AUTHOR = 2;
+   */
+  AUTHOR = 2,
+
+  /**
+   * Requested reviewers and teams, and each reviewer's latest review.
+   *
+   * @generated from enum value: PULL_REQUEST_LIST_FIELD_REVIEWERS = 3;
+   */
+  REVIEWERS = 3,
+
+  /**
+   * @generated from enum value: PULL_REQUEST_LIST_FIELD_LABELS = 4;
+   */
+  LABELS = 4,
+}
+
+/**
+ * Describes the enum omnigent.api.workspace.v1alpha1.PullRequestListField.
+ */
+export declare const PullRequestListFieldSchema: GenEnum<PullRequestListField>;
 
 /**
  * What an editor completion searches for.

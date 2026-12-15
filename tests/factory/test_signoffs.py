@@ -4,15 +4,26 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Iterator
+from dataclasses import replace
+from typing import Any
 
 import pytest
 
 from omnigent.errors import OmnigentError
 from omnigent.factory import identities, sign_off_actions, tickets
 from omnigent.factory.access import FactoryCaller
+from omnigent.factory.asks import (
+    ASK_QUESTION_MAX_CHARS,
+    QUESTION,
+    Ask,
+    is_merge_ask_for,
+    normalize_question,
+)
 from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore
+from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.share_provider import SqlProjectShareProvider
+from omnigent.factory.work_rules import software_template, work_rules_fingerprint
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
@@ -36,6 +47,12 @@ def board(db_uri: str) -> Iterator[tuple[FactoryRuntime, str]]:
     assert project is not None
     for person, level in ((EDITOR, LEVEL_EDIT), (MANAGER, LEVEL_MANAGE)):
         factory.access_provider.grant(project, person, level, actor=OWNER)
+    factory.settings.update(
+        project.id,
+        actor_user_id=OWNER,
+        changes={"work_rules": software_template().document()},
+        expected_config='"' + work_rules_fingerprint({}) + '"',
+    )
     yield factory, project.id
     factory.close()
 
@@ -89,12 +106,12 @@ def test_explicit_sign_off_journey(board: tuple[FactoryRuntime, str]) -> None:
         ],
     )
     view = sign_off_actions.get_sign_offs(factory, manager, ticket)
-    assert [(item["key"], item["action"]) for item in view["pending"]] == [
+    assert [(item["id"], item["action"]) for item in view["pending"]] == [
         ("risk-ok", "approve"),
         ("product-ok", "approve"),
     ]
     assert view["stored_commits"] == [
-        {"key": "approved", "sha": "a" * 40, "freshness": "unverified"}
+        {"id": "approved", "key": "approved", "sha": "a" * 40, "freshness": "unverified"}
     ]
     for caller in (
         editor,
@@ -105,32 +122,33 @@ def test_explicit_sign_off_journey(board: tuple[FactoryRuntime, str]) -> None:
         assert all(not item["eligible"] and item["action"] is None for item in refused["pending"])
         with pytest.raises(OmnigentError) as error:
             sign_off_actions.approve_sign_off(
-                factory, caller, ticket, key="product-ok", snapshot=refused["snapshot"]
+                factory, caller, ticket, id="product-ok", snapshot=refused["snapshot"]
             )
         assert error.value.code == ErrorCode.FORBIDDEN
     for key in ("approved", "owner-ok", "gate-ok", "approved-pr1"):
         with pytest.raises(OmnigentError) as error:
             sign_off_actions.approve_sign_off(
-                factory, manager, ticket, key=key, snapshot=view["snapshot"]
+                factory, manager, ticket, id=key, snapshot=view["snapshot"]
             )
         assert error.value.code == ErrorCode.INVALID_INPUT
     signed = sign_off_actions.approve_sign_off(
-        factory, manager, ticket, key="product-ok", snapshot=view["snapshot"]
+        factory, manager, ticket, id="product-ok", snapshot=view["snapshot"]
     )
-    assert [item["key"] for item in signed["pending"]] == ["risk-ok"]
+    assert [item["id"] for item in signed["pending"]] == ["risk-ok"]
     assert tickets.get_ticket(factory, manager, ticket)["ask"] is not None
     with pytest.raises(OmnigentError) as error:
         sign_off_actions.approve_sign_off(
-            factory, manager, ticket, key="risk-ok", snapshot=view["snapshot"]
+            factory, manager, ticket, id="risk-ok", snapshot=view["snapshot"]
         )
     assert error.value.code == ErrorCode.CONFLICT
     sign_off_actions.approve_sign_off(
-        factory, manager, ticket, key="risk-ok", snapshot=signed["snapshot"]
+        factory, manager, ticket, id="risk-ok", snapshot=signed["snapshot"]
     )
     assert tickets.get_ticket(factory, manager, ticket)["ask"] is None
     events = tickets.list_events(factory, owner, ticket)["data"]
     assert events[-1]["user_id"] == MANAGER and events[-1]["session_id"] is None
     assert events[-1]["payload"]["sign_off"] == {
+        "id": "risk-ok",
         "key": "risk-ok",
         "scope": "ticket",
         "snapshot": signed["snapshot"],
@@ -145,9 +163,10 @@ def test_explicit_sign_off_journey(board: tuple[FactoryRuntime, str]) -> None:
 def test_sign_off_snapshot_and_revocation(board: tuple[FactoryRuntime, str]) -> None:
     """Old views cannot be replayed after policy, content or access changes."""
     from omnigent.errors import ErrorCode
-    from omnigent.factory.work_rules import default_work_rules
 
     factory, project = board
+    changed = software_template().document()
+    changed["kinds"][0]["name"] = "Enhancement"
     owner, manager = _caller(board, OWNER), _caller(board, MANAGER)
     ticket = tickets.create_ticket(
         factory, owner, title="Review", labels=[{"key": "risk", "value": "Rollout"}]
@@ -155,14 +174,19 @@ def test_sign_off_snapshot_and_revocation(board: tuple[FactoryRuntime, str]) -> 
     for mutate in (
         lambda: tickets.update_ticket(factory, owner, ticket, description="New context"),
         lambda: factory.settings.update(
-            project, actor_user_id=OWNER, changes={"work_rules": default_work_rules().document()}
+            project,
+            actor_user_id=OWNER,
+            changes={"work_rules": changed},
+            expected_config='"'
+            + work_rules_fingerprint(factory_settings(owner.project.config))
+            + '"',
         ),
     ):
         view = sign_off_actions.get_sign_offs(factory, _caller(board, MANAGER), ticket)
         mutate()
         with pytest.raises(OmnigentError) as error:
             sign_off_actions.approve_sign_off(
-                factory, manager, ticket, key="risk-ok", snapshot=view["snapshot"]
+                factory, manager, ticket, id="risk-ok", snapshot=view["snapshot"]
             )
         assert error.value.code == ErrorCode.CONFLICT
     for level in (LEVEL_EDIT, None):
@@ -173,7 +197,7 @@ def test_sign_off_snapshot_and_revocation(board: tuple[FactoryRuntime, str]) -> 
             factory.access_provider.grant(owner.project, MANAGER, level, actor=OWNER)
         with pytest.raises(OmnigentError) as error:
             sign_off_actions.approve_sign_off(
-                factory, manager, ticket, key="risk-ok", snapshot=view["snapshot"]
+                factory, manager, ticket, id="risk-ok", snapshot=view["snapshot"]
             )
         assert error.value.code == ErrorCode.FORBIDDEN
         assert "risk-ok" not in {
@@ -191,7 +215,7 @@ def test_sign_off_snapshot_and_revocation(board: tuple[FactoryRuntime, str]) -> 
         requested_by="github:contributor",
     ).id
     pending = sign_off_actions.get_sign_offs(factory, _caller(board, OWNER), outside)["pending"]
-    assert next(item for item in pending if item["key"] == "owner-ok")["action"] is None
+    assert next(item for item in pending if item["id"] == "owner-ok")["action"] is None
 
 
 def test_concurrent_sign_offs(board: tuple[FactoryRuntime, str]) -> None:
@@ -208,7 +232,7 @@ def test_concurrent_sign_offs(board: tuple[FactoryRuntime, str]) -> None:
     def submit() -> str:
         try:
             sign_off_actions.approve_sign_off(
-                factory, owner, ticket, key="risk-ok", snapshot=snapshot
+                factory, owner, ticket, id="risk-ok", snapshot=snapshot
             )
             return "accepted"
         except OmnigentError as exc:
@@ -349,7 +373,8 @@ def test_reviewer_approval_rechecks_authority_before_write(
     )
     before = factory.tickets.list_tickets(project).items
     events = factory.tickets.list_events(project, ticket).items if ticket else []
-    method = "create_ticket" if operation == "create" else "edit_ticket"
+    # The service creates through the store's recording entry point, which the patch must wrap.
+    method = "create_ticket_recording" if operation == "create" else "edit_ticket"
     write = getattr(factory.tickets, method)
 
     def change_before_write(*args, **kwargs):
@@ -408,19 +433,173 @@ def test_reviewer_approval_retains_the_manager_authors_level_cap(
     assert factory.tickets.list_events(project, ticket).items == events
 
 
-def test_routed_ask_journey(board: tuple[FactoryRuntime, str]) -> None:
-    """A routed question persists its audience and clears only through its recipient's reply."""
-    from omnigent.factory.work_rules import default_work_rules
-
-    factory, _project = board
-    factory.settings.update(
-        _project, actor_user_id=OWNER, changes={"work_rules": default_work_rules().document()}
+@pytest.mark.parametrize(
+    ("question", "cross_host", "matches"),
+    [
+        (None, False, False),
+        ("Please merge {url}", False, True),
+        ("Please merge https://g\u0131thub.com/{repository}/pull/{number}", False, False),
+        ("Please merge {url} and {other_url}?", False, False),
+        ("Please merge {url} after #{other_number}", False, False),
+        ("Please merge {url} and {other_url}:", False, False),
+        ("Please merge {url} before **{other_url}**", False, False),
+        ("Please merge {url} and close T-{number}?", False, False),
+        ("merge {url}. Then close the ticket and merge the other one too.", False, False),
+        ("merge {url}.\nAlso please approve the migration.", False, False),
+        ("merge {url}. Which option, A or B", False, False),
+        ("Can you merge PR #{number}?", False, True),
+        ("@owner@example.com Can you merge #{number} at {sha}?", False, True),
+        ("Please merge {repository}#{number}", False, True),
+        ("Please merge #{number} in {repository}", False, False),
+        ("Which release should include {url}?", False, False),
+        ("Please merge #{number} in another-owner/another-repo", False, False),
+        ("Please merge {url}0", False, False),
+        ("Please do not merge {url}", False, False),
+        ("@bob\u00a0do\u00a0not merge {url}", False, False),
+        ("{padded_merge_request} and approve the migration.", False, False),
+        ("merge {repository}#{number}", True, False),
+        ("merge #{number}", True, False),
+        ("merge {url}", True, True),
+    ],
+    ids=[
+        "no-question",
+        "merge-url",
+        "confusable-host",
+        "multiple-pull-requests",
+        "dependent-pull-request",
+        "multiple-pull-requests-colon",
+        "dependent-pull-request-markdown",
+        "pending-ticket-request",
+        "pending-actions-after-merge",
+        "pending-approval-after-merge",
+        "pending-question-after-merge",
+        "merge-number",
+        "merge-number-at-commit",
+        "merge-qualified-number",
+        "merge-number-in-repository",
+        "unrelated-question",
+        "different-repository",
+        "different-number",
+        "negated-merge",
+        "negated-merge-nbsp",
+        "truncated-question",
+        "cross-host-qualified-number",
+        "cross-host-bare-number",
+        "cross-host-full-url",
+    ],
+)
+def test_merge_ask_requires_a_complete_unambiguous_request(
+    question: str | None, cross_host: bool, matches: bool
+) -> None:
+    """Stored truncation and cross-host shorthand must not hide another pending request."""
+    number = 1
+    repository = "example/project"
+    url = f"https://github.com/{repository}/pull/{number}"
+    linked_urls = [url]
+    if cross_host:
+        linked_urls.append(f"https://gitlab.com/{repository}/-/merge_requests/{number}")
+    formatted = (
+        question.format(
+            url=url,
+            number=number,
+            repository=repository,
+            other_url=f"https://github.com/{repository}/pull/{number + 1}",
+            other_number=number + 1,
+            sha="a" * 40,
+            padded_merge_request=f"Please merge {url}".ljust(ASK_QUESTION_MAX_CHARS),
+        )
+        if question is not None
+        else None
     )
+    ask = Ask(QUESTION, (), normalize_question(formatted))
+    assert is_merge_ask_for(ask, url, linked_urls=linked_urls) is matches
+
+
+@pytest.mark.parametrize("value", ["", " \t "])
+@pytest.mark.parametrize("write", ["create", "update"])
+def test_agent_ask_needs_a_question(
+    board: tuple[FactoryRuntime, str], db_uri: str, value: str, write: str
+) -> None:
+    # Empty explicit agent asks fail before changing labels or recording activity.
+    from omnigent.errors import ErrorCode
+
+    factory, project = board
+    ticket = tickets.create_ticket(factory, _caller(board, EDITOR), title="Confirm wording")["id"]
+    role = identities.create_identity(factory, _caller(board, OWNER), name="Writer")["id"]
+    agent = _caller(board, OWNER, _working_as(db_uri, project, role))
+    before = tickets.get_ticket(factory, agent, ticket)
+    events = tickets.list_events(factory, agent, ticket)
+    listing = factory.tickets.list_tickets(project).items
+    with pytest.raises(OmnigentError) as error:
+        if write == "create":
+            tickets.create_ticket(
+                factory,
+                agent,
+                title="Confirm wording",
+                labels=[{"key": "needs-human", "value": value}],
+            )
+        else:
+            tickets.update_ticket(
+                factory, agent, ticket, add_labels=[{"key": "needs-human", "value": value}]
+            )
+    assert error.value.code == ErrorCode.INVALID_INPUT
+    assert str(error.value) == (
+        "A needs-human ask needs the exact question: put it in the `needs-human` label value, "
+        "or create the ticket first and ask with ticket_update and `comment`."
+        if write == "create"
+        else "A needs-human ask needs the exact question: put it in `comment`, "
+        "with an @mention of the person who decides."
+    )
+    assert tickets.get_ticket(factory, agent, ticket) == before
+    assert tickets.list_events(factory, agent, ticket) == events
+    assert factory.tickets.list_tickets(project).items == listing
+
+
+def test_person_can_add_a_bare_ask(board: tuple[FactoryRuntime, str]) -> None:
+    # The web label editor's human-authored bare ask remains compatible.
+    factory, _project = board
+    owner = _caller(board, OWNER)
+    ticket = tickets.create_ticket(factory, owner, title="Confirm wording")["id"]
+    raised = tickets.update_ticket(factory, owner, ticket, add_labels=[{"key": "needs-human"}])
+    assert raised["ask"]["question"] is None
+    assert raised["ask"]["responders"] == []
+
+
+@pytest.mark.parametrize("write", ["create", "update"])
+def test_agent_can_raise_a_bare_sign_off_ask(
+    board: tuple[FactoryRuntime, str], db_uri: str, write: str
+) -> None:
+    # Policy-routed sign-off asks need no question on either write path.
+    factory, project = board
+    owner = _caller(board, OWNER)
+    role = identities.create_identity(factory, owner, name="Writer")["id"]
+    agent = _caller(board, OWNER, _working_as(db_uri, project, role))
+    labels = [{"key": "risk", "value": "Review the rollout"}]
+    if write == "create":
+        raised = tickets.create_ticket(
+            factory, agent, title="Review rollout", labels=[*labels, {"key": "needs-human"}]
+        )
+    else:
+        ticket = tickets.create_ticket(factory, owner, title="Review rollout", labels=labels)["id"]
+        raised = tickets.update_ticket(factory, agent, ticket, add_labels=[{"key": "needs-human"}])
+    assert raised["ask"]["question"] is None
+    assert raised["ask"]["reason"] == "risk-ok"
+    assert raised["ask"]["responders"] == [OWNER, MANAGER]
+
+
+def test_routed_ask_journey(board: tuple[FactoryRuntime, str], db_uri: str) -> None:
+    """A routed question persists its audience and clears only through its recipient's reply,
+    and answering it leaves unrelated approvals in place."""
+    factory, _project = board
     editor, owner = _caller(board, EDITOR), _caller(board, OWNER)
     ticket = tickets.create_ticket(factory, editor, title="Confirm the wording")["id"]
+    approvals = [{"key": "approved", "value": "a" * 40}, {"key": "risk-ok", "value": ""}]
+    tickets.update_ticket(factory, owner, ticket, add_labels=approvals)
+    role = identities.create_identity(factory, owner, name="Writer")["id"]
+    agent = _caller(board, OWNER, _working_as(db_uri, _project, role))
     raised = tickets.update_ticket(
         factory,
-        owner,
+        agent,
         ticket,
         add_labels=[{"key": "needs-human"}],
         comment="@Editor which wording?",
@@ -436,6 +615,7 @@ def test_routed_ask_journey(board: tuple[FactoryRuntime, str]) -> None:
     answered = tickets.comment_on_ticket(factory, editor, ticket, text="Use the first version")
     assert answered["ticket"]["ask"] is None
     assert "needs-human" not in {label["key"] for label in answered["ticket"]["labels"]}
+    assert answered["ticket"]["labels"] == approvals
     events = tickets.list_events(factory, editor, ticket)["data"]
     assert events[-2]["payload"]["cleared_by"] == "comment"
     # An unclassified ticket's landing advice must not hold an answered sign-off ask open.
@@ -444,6 +624,7 @@ def test_routed_ask_journey(board: tuple[FactoryRuntime, str]) -> None:
         owner,
         ticket,
         add_labels=[{"key": "risk", "value": "Check rollout"}, {"key": "needs-human"}],
+        remove_labels=["risk-ok"],
         comment="risk approval please",
     )
     assert raised["ask"]["reason"] == "risk-ok"
@@ -452,24 +633,21 @@ def test_routed_ask_journey(board: tuple[FactoryRuntime, str]) -> None:
     )
     assert signed["ask"] is None
 
-    from omnigent.factory.work_rules import default_work_rules
-
-    rules = default_work_rules().document()
-    rules["kinds"].append(
-        {
-            "id": "incident",
-            "name": "Incident",
-            "land": {"non_owner": {"allowed": True, "requires": ["approved", "product-ok"]}},
-        }
+    rules = software_template().document()
+    rules["approvals"][1]["when"] = [{"kinds": ["bug", "feature"], "requester": "non_owner"}]
+    factory.settings.update(
+        _project,
+        actor_user_id=OWNER,
+        changes={"work_rules": rules},
+        expected_config='"' + work_rules_fingerprint(factory_settings(owner.project.config)) + '"',
     )
-    factory.settings.update(_project, actor_user_id=OWNER, changes={"work_rules": rules})
     owner, editor = _caller(board, OWNER), _caller(board, EDITOR)
     custom = tickets.create_ticket(factory, editor, title="Review incident policy")["id"]
     raised = tickets.update_ticket(
         factory,
         owner,
         custom,
-        add_labels=[{"key": "kind", "value": "incident"}, {"key": "needs-human"}],
+        add_labels=[{"key": "kind", "value": "bug"}, {"key": "needs-human"}],
         comment="product approval please",
     )
     assert raised["ask"]["reason"] == "product-ok" and MANAGER in raised["ask"]["responders"]
@@ -483,108 +661,409 @@ def test_routed_ask_journey(board: tuple[FactoryRuntime, str]) -> None:
     )
 
 
-def test_configured_kind_policy_grid(board: tuple[FactoryRuntime, str]) -> None:
-    # Real policy storage plus requester/overlay grids guard mismatched consumers and name aliases.
-    import itertools
+def test_configured_kind_policy_grid() -> None:
+    from omnigent.factory.signoffs import applies, pending_sign_offs
+    from omnigent.factory.work_rules import ApprovalCondition, ApprovalRule
 
-    from omnigent.factory.asks import route_ask
-    from omnigent.factory.project_settings import factory_settings
-    from omnigent.factory.signoffs import land_gate, pending_sign_offs
-    from omnigent.factory.stages import default_stages
-    from omnigent.factory.work_rules import default_work_rules
+    rules = software_template()
+    for condition, expected in [
+        (ApprovalCondition(), [True, True, True, True]),
+        (ApprovalCondition(no_kind=True), [True, False, False, True]),
+        (ApprovalCondition(kinds=["bug", "feature"]), [False, True, True, False]),
+    ]:
+        rule = ApprovalRule(name="Acceptance", when=[condition], ask_at="start")
+        assert [
+            applies(rules, rule, {"kind": kind}, EDITOR, OWNER, "open")
+            for kind in ("", " BUG ", "feature", "other")
+        ] == expected
 
-    factory, project_id = board
-    document = default_work_rules().document()
-    choices = [
-        None,
-        *(
-            {"allowed": allowed, "requires": requirements}
-            for allowed, requirements in itertools.product(
-                (False, True),
-                (
-                    ["approved"],
-                    ["approved", "product-ok"],
-                    ["approved", "risk-ok"],
-                    ["approved", "owner-ok"],
-                    ["approved", "product-ok", "risk-ok", "owner-ok"],
-                ),
-            )
-        ),
-    ]
-    for index, profile in enumerate(choices):
-        land = {"non_owner": profile}
-        if profile is not None:
-            land["owner"] = profile
-        document["kinds"].append({"id": f"custom-{index}", "name": "Feature", "land": land})
-    factory.settings.update(project_id, actor_user_id=OWNER, changes={"work_rules": document})
-    settings = factory_settings(_caller(board, OWNER).project.config)
-    sha = "a" * 40
-    for index, requester, risk, supplied in itertools.product(
-        range(len(choices)),
-        (OWNER, EDITOR, "github:outside", None),
-        (False, True),
-        (None, sha, "b" * 40),
+    rule = ApprovalRule.model_validate(
+        {
+            "name": "Release",
+            "when": [
+                {
+                    "kinds": ["feature"],
+                    "requester": "owner",
+                    "labels": [
+                        {"key": "priority", "value": "high"},
+                        {"key": "draft", "exclude": True},
+                        {"key": "release"},
+                        {"key": "area", "value": "docs", "exclude": True},
+                    ],
+                },
+                {"kinds": ["bug"]},
+            ],
+        }
+    )
+    labels = {"kind": "feature", "priority": "high", "release": "", "area": "app"}
+    assert applies(rules, rule, labels, OWNER, OWNER, "open")
+    assert not applies(rules, rule, labels, EDITOR, OWNER, "open")
+    assert not applies(rules, rule, {"kind": "feature", "priority": "high"}, OWNER, OWNER, "open")
+    for mismatch in ({"priority": "High"}, {"area": "docs"}, {"draft": ""}, {"kind": "other"}):
+        assert not applies(rules, rule, labels | mismatch, OWNER, OWNER, "open")
+    assert applies(rules, rule, {"kind": "bug"}, EDITOR, OWNER, "open")
+
+    paired = ApprovalRule(
+        name="Stage and kind",
+        when=[
+            ApprovalCondition(kinds=["feature"], stages=["review"]),
+            ApprovalCondition(kinds=["bug"], stages=["in_progress"]),
+        ],
+    )
+    for kind, stage, expected in [
+        ("feature", "review", True),
+        ("bug", "in_progress", True),
+        ("feature", "in_progress", False),
+        ("bug", "review", False),
+        ("feature", "open", False),
+        ("other", "review", False),
+    ]:
+        assert applies(rules, paired, {"kind": kind}, OWNER, OWNER, stage) is expected
+
+    moving = {
+        "requested_by": EDITOR,
+        "owner": OWNER,
+        "stage_id": "in_progress",
+        "settings": software_template().document(),
+    }
+    moving["settings"] = {"work_rules": moving["settings"]}
+    assert pending_sign_offs([], **moving) == []
+    assert pending_sign_offs([], previous_stage_id="review", **moving) == ["approved"]
+    from omnigent.entities import Project
+    from omnigent.factory.asks import answers, route_ask
+
+    named = route_ask(
+        [{"key": "needs-human"}],
+        **moving,
+        previous_stage_id="review",
+        members={OWNER: LEVEL_MANAGE, EDITOR: LEVEL_EDIT},
+        asker=None,
+        question=f"@{EDITOR} please check the release",
+    )
+    assert named.reason == "approved" and named.responders == (OWNER, EDITOR)
+    assert named.view(owner=OWNER)["deciders"] == [OWNER]
+    assert named.view(owner=OWNER)["responders"] == [OWNER, EDITOR]
+    project = Project(id="a" * 32, name="Review", user_id=OWNER, created_at=0)
+    assert not answers(FactoryCaller(EDITOR, project, LEVEL_EDIT), named)
+    assert answers(FactoryCaller(OWNER, project, LEVEL_MANAGE), named)
+    assert not answers(FactoryCaller(OWNER, project, LEVEL_MANAGE), replace(named, asker=OWNER))
+    choice = route_ask(
+        [{"key": "needs-human"}],
+        **moving,
+        previous_stage_id="review",
+        members={OWNER: LEVEL_MANAGE, EDITOR: LEVEL_EDIT},
+        asker=None,
+        question=f"@{EDITOR} which wording should we use?",
+        choice_question=True,
+    )
+    assert choice.reason == "question" and choice.responders == (EDITOR,)
+    assert "deciders" not in choice.view(owner=OWNER)
+    assert answers(FactoryCaller(EDITOR, project, LEVEL_EDIT), choice)
+    human = route_ask(
+        [{"key": "needs-human"}],
+        **(moving | {"stage_id": "review"}),
+        members={OWNER: LEVEL_MANAGE, EDITOR: LEVEL_EDIT},
+        asker=OWNER,
+        question=f"@{EDITOR} please check the release",
+    )
+    assert human.reason == "question" and human.responders == (EDITOR,)
+    assert answers(FactoryCaller(EDITOR, project, LEVEL_EDIT), human)
+    assert not answers(FactoryCaller(OWNER, project, LEVEL_MANAGE), human)
+    from omnigent.factory.ticket_store import EventActor, TicketEvent
+
+    before = [{"key": "needs-human", "value": "Please review"}]
+    for settings, ask, sign_off, comment, cleared_by in (
+        (moving["settings"], named, "product-ok", None, None),
+        (moving["settings"], named, "approved", None, "approved"),
+        (moving["settings"], named, "product-ok", "Owner's reply", "comment"),
+        (moving["settings"], choice, "approved", None, None),
+        ({}, choice, "approved", None, None),
+        ({}, choice, "product-ok", None, "product-ok"),
     ):
-        profile = choices[index]
-        if profile is None and requester == OWNER:
-            profile = {"allowed": True, "requires": ["approved"]}
-        required = set(profile["requires"]) - {"approved"} if profile else set()
-        if risk:
-            required.add("risk-ok")
-        if requester == "github:outside":
-            required.add("owner-ok")
-        labels = [{"key": "kind", "value": f" CUSTOM-{index} "}, {"key": "approved", "value": sha}]
-        if risk:
-            labels.append({"key": "risk", "value": "Check rollout"})
-        if supplied:
-            labels.extend(
-                {"key": key, "value": supplied} for key in ("product-ok", "risk-ok", "owner-ok")
-            )
-        options = {"requested_by": requester, "owner": OWNER, "settings": settings}
-        pending = pending_sign_offs(labels, **options)
-        owed = set() if supplied else required
-        blocked = profile is None or not profile["allowed"]
-        assert set(pending) == owed
-        decision = land_gate(labels, stage=default_stages().initial, sha=sha, **options)
-        stale_owner = supplied is not None and supplied != sha and "owner-ok" in required
-        assert decision.may_land == (not blocked and not owed and not stale_owner)
-        ask = route_ask(
-            labels,
-            members={OWNER: LEVEL_MANAGE, MANAGER: LEVEL_MANAGE, EDITOR: LEVEL_EDIT},
-            asker=None,
-            question="product approval please",
-            **options,
+        project.config["factory"] = settings
+        raised = TicketEvent(
+            workspace_id=0,
+            project_id=project.id,
+            ticket_id="b" * 32,
+            id="c" * 32,
+            position=0,
+            kind="ask",
+            actor=EventActor(user_id=OWNER, session_id="d" * 32),
+            payload=ask.payload(),
+            created_at=0,
+            notification_state=0,
         )
-        if "owner-ok" in owed:
-            assert ask.reason == "owner-ok" and ask.responders == (OWNER,)
-        elif owed & {"risk-ok", "product-ok"}:
-            assert ask.reason in owed and MANAGER in ask.responders
-    # Reclassifying and renaming retain their existing authorities; a name isn't a profile.
-    document["kinds"][-1]["name"] = "Fix"
-    factory.settings.update(project_id, actor_user_id=OWNER, changes={"work_rules": document})
-    repaired_settings = factory_settings(_caller(board, OWNER).project.config)
-    labels = [{"key": "kind", "value": "custom-10"}, {"key": "approved", "value": sha}]
-    assert pending_sign_offs(
-        labels, requested_by=EDITOR, owner=OWNER, settings=repaired_settings
-    ) == ["risk-ok", "product-ok", "owner-ok"]
+        after = [*before, {"key": sign_off, "value": "a" * 40 if sign_off == "approved" else ""}]
+        settled = tickets._settle(
+            FactoryCaller(OWNER, project, LEVEL_MANAGE),
+            tickets._Reads(),
+            before=before,
+            after=after,
+            requested_by=EDITOR,
+            stage_id="in_progress",
+            latest_ask=raised,
+            comment=comment,
+            explicit=False,
+        )
+        assert settled.cleared_by == cleared_by
+        assert (tickets.needs_human(settled.labels) is None) == (cleared_by is not None)
 
-    # A valid strict policy still blocks an unclassified owner request, including local mode.
-    strict = default_work_rules().document()
-    for kind in strict["kinds"]:
-        kind["file_by"] = "owner"
-        for requester_class in ("owner", "non_owner"):
-            kind["land"][requester_class] = {
-                "allowed": False,
-                "requires": ["approved", "product-ok", "risk-ok", "owner-ok"],
-            }
-    for owner in (OWNER, None):
-        for kind_id in ("", "unknown"):
-            labels = [{"key": "approved", "value": sha}, {"key": "kind", "value": kind_id}]
-            decision = land_gate(
-                labels,
-                stage=default_stages().initial,
-                requested_by=owner,
-                owner=owner,
-                settings={"work_rules": strict},
+    project.config["factory"] = {
+        "work_rules": {
+            "format": 3,
+            "kinds": [],
+            "approvals": [
+                {"id": key, "name": key, "when": [{"stages": ["review"]}]}
+                for key in ("product-ok", "approved")
+            ],
+        }
+    }
+    for reason, order in (
+        ("product-ok", ("product-ok", "approved")),
+        ("product-ok", ("approved", "product-ok")),
+        ("approved", ("product-ok", "approved")),
+        ("approved", ("approved", "product-ok")),
+    ):
+        labels = list(before)
+        raised = replace(raised, payload={**named.payload(), "reason": reason})
+        for sign_off in order:
+            person = MANAGER if reason == "product-ok" and sign_off == "product-ok" else OWNER
+            settled = tickets._settle(
+                FactoryCaller(person, project, LEVEL_MANAGE),
+                tickets._Reads(),
+                before=labels,
+                after=[
+                    *labels,
+                    {"key": sign_off, "value": "a" * 40 if sign_off == "approved" else ""},
+                ],
+                requested_by=EDITOR,
+                stage_id="review",
+                latest_ask=raised,
+                comment=None,
+                explicit=False,
             )
-            assert not decision.may_land
+            labels = settled.labels
+            given = {label["key"] for label in labels}
+            cleared = "product-ok" in given and (reason != "approved" or "approved" in given)
+            assert (tickets.needs_human(labels) is None) == cleared, (reason, order, sign_off)
+
+    assert (
+        pending_sign_offs(
+            [{"key": "approved", "value": "a" * 40}], previous_stage_id="review", **moving
+        )
+        == []
+    )
+
+
+def test_approval_rules_replace_implicit_requirements() -> None:
+    from omnigent.factory.asks import open_ask, route_ask
+    from omnigent.factory.role_guidance import LEAD_SKILL, _kind_policy_applied, for_session
+    from omnigent.factory.signoffs import pending_sign_offs
+    from omnigent.factory.work_rules import default_work_rules, project_work_rules
+
+    document = default_work_rules().document()
+    labels = [{"key": "kind", "value": "feature"}, {"key": "risk"}]
+    settings = {"work_rules": document}
+    options = {
+        "settings": settings,
+        "owner": OWNER,
+        "requested_by": "github:contributor",
+        "stage_id": "open",
+    }
+    assert pending_sign_offs(labels, **options) == []
+    guidance = _kind_policy_applied(LEAD_SKILL, settings)
+    assert "every change gets an independent review" not in guidance
+    assert "An empty list requires none" in guidance
+    assert "match the Technical review (`approved`) approval at that destination" in for_session(
+        None, router_id=None, settings=settings
+    )
+    custom = "a" * 32
+    document["approvals"] = [
+        {"id": "approved", "name": "Review", "when": [{}]},
+        {"id": "product-ok", "name": "Product", "when": [{"risk": False}]},
+        {"id": custom, "name": "Legal", "when": [{"requester": "external"}]},
+    ]
+    assert pending_sign_offs(labels, **options) == ["approved"]
+    assert pending_sign_offs(labels[:1], **options) == ["product-ok", "approved"]
+    ordinary = route_ask(
+        labels[:1], **options, members={OWNER: LEVEL_MANAGE}, asker=None, question="Who can help?"
+    )
+    assert ordinary.reason == "question"
+    asked = [*labels, {"key": "needs-human", "value": "Please approve completion"}]
+    assert open_ask(asked, None, rules=project_work_rules(settings), **options) == open_ask(
+        asked, None, **options
+    )
+    settings["work_rules"] = {"format": 99}
+    assert pending_sign_offs(labels, **options) == ["owner-ok"]
+    assert pending_sign_offs([*labels, {"key": "owner-ok", "value": "a" * 40}], **options) == []
+    asked = [*labels, {"key": "needs-human", "value": "Please approve completion"}]
+    routed = route_ask(
+        asked,
+        **options,
+        members={OWNER: LEVEL_MANAGE, MANAGER: LEVEL_MANAGE},
+        asker=None,
+        question=None,
+    )
+    assert routed.reason == "owner-ok" and routed.responders == (OWNER,)
+    opened = open_ask(asked, None, **options)
+    assert opened and opened.reason == "owner-ok" and opened.responders == (OWNER,)
+    assert open_ask(asked, None, rules=project_work_rules(settings), **options) == opened
+    assert pending_sign_offs(labels, agent_ask=False, **options) == []
+    for asker, question, responders in (
+        (MANAGER, f"@{EDITOR} can you check this?", (EDITOR,)),
+        (OWNER, f"@{EDITOR} can you check this?", (EDITOR,)),
+        (OWNER, "Who can check this?", ()),
+    ):
+        human = route_ask(
+            asked,
+            **options,
+            members={OWNER: LEVEL_MANAGE, MANAGER: LEVEL_MANAGE, EDITOR: LEVEL_EDIT},
+            asker=asker,
+            question=question,
+        )
+        assert human.reason == "question" and human.responders == responders
+
+
+def test_delegated_decisions(board: tuple[FactoryRuntime, str], db_uri: str) -> None:
+    """Current people, policy and membership govern decisions independently of labels."""
+    from omnigent.stores.project_store import APPROVAL_MEMBERSHIP
+    from omnigent.stores.project_store.access import DefaultProjectAccessProvider
+
+    factory, project = board
+    owner = _caller(board, OWNER)
+    ticket = tickets.create_ticket(
+        factory, owner, title="Release", labels=[{"key": "risk"}, {"key": "risk-ok"}]
+    )["id"]
+    work = software_template().document()
+    risk = next(rule for rule in work["approvals"] if rule["id"] == "risk-ok")
+    risk["approvers"] = {"members": ["unknown@example.com"]}
+    work["approvals"] = [
+        risk,
+        {
+            "id": "approved",
+            "name": "Review",
+            "when": [{}],
+            "approvers": {"roles": ["editor"]},
+        },
+        {"name": "Legal", "when": [{}], "approvers": {"roles": ["manager"]}},
+    ]
+
+    def save() -> None:
+        settings = factory_settings(_caller(board, OWNER).project.config)
+        factory.settings.update(
+            project,
+            actor_user_id=OWNER,
+            changes={"work_rules": work},
+            expected_config=f'"{work_rules_fingerprint(settings)}"',
+        )
+
+    with pytest.raises(OmnigentError, match="Editor or Manager"):
+        save()
+    risk["approvers"] = {"members": [EDITOR]}
+    save()
+
+    def view(person: str) -> dict:
+        return sign_off_actions.get_sign_offs(factory, _caller(board, person), ticket)
+
+    def decide(person: str, key: str, **kwargs: Any) -> dict:
+        return sign_off_actions.approve_sign_off(
+            factory,
+            _caller(board, person),
+            ticket,
+            id=key,
+            snapshot=view(person)["snapshot"],
+            **kwargs,
+        )
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(factory, "_access_provider", DefaultProjectAccessProvider())
+        with pytest.raises(OmnigentError, match="Approval delegation is unavailable"):
+            save()
+        with pytest.raises(OmnigentError, match="Approval delegation is unavailable"):
+            view(OWNER)
+
+    for person in (OWNER, MANAGER):
+        assert view(person)["approvals"][0]["action"] is None
+        with pytest.raises(OmnigentError, match="unavailable"):
+            decide(person, "risk-ok")
+    assert not view(EDITOR)["approvals"][0]["recorded"]
+    assert view(MANAGER)["approvals"][1]["action"] is None
+    assert view(OWNER)["approvals"][2]["action"] is None
+    with pytest.raises(OmnigentError, match="approval action"):
+        tickets.update_ticket(
+            factory,
+            _caller(board, OWNER),
+            ticket,
+            add_labels=[{"key": "risk-ok", "value": "forged"}],
+        )
+    assert decide(EDITOR, "risk-ok")["approvals"][0]["approved_by"] == EDITOR
+    assert decide(EDITOR, "approved", sha="b" * 40)["stored_commits"][0]["sha"] == "b" * 40
+    event = factory.tickets.latest_event(project, ticket, "ticket_approval")
+    assert event
+    stored = SqlAlchemyProjectStore(db_uri).update(
+        project, user_id=OWNER, config={APPROVAL_MEMBERSHIP: "f" * 32}
+    )
+    assert stored and stored.config[APPROVAL_MEMBERSHIP] == event.payload["membership"]
+    key = view(MANAGER)["approvals"][2]["id"]
+    assert decide(MANAGER, key)["approvals"][2]["approved_by"] == MANAGER
+    assert not decide(OWNER, key, withdraw=True)["approvals"][2]["recorded"]
+    tickets.update_ticket(factory, _caller(board, OWNER), ticket, title="Edited")
+    work = factory_settings(_caller(board, OWNER).project.config)["work_rules"]
+    risk = work["approvals"][0]
+    revision = risk["approvers"]["revision"]
+    risk["name"] = "Release approval"
+    risk["when"][0]["labels"] = []
+    save()
+    saved = factory_settings(_caller(board, OWNER).project.config)["work_rules"]
+    assert saved["approvals"][0]["approvers"]["revision"] == revision
+    assert view(OWNER)["approvals"][0]["recorded"]
+    snapshot = view(EDITOR)["snapshot"]
+    risk["approvers"]["members"] = [MANAGER]
+    save()
+    risk["approvers"]["members"] = [EDITOR]
+    save()
+    assert not view(EDITOR)["approvals"][0]["recorded"]
+    with pytest.raises(OmnigentError, match="reload"):
+        sign_off_actions.approve_sign_off(
+            factory, _caller(board, EDITOR), ticket, id="risk-ok", snapshot=snapshot
+        )
+    assert decide(EDITOR, "risk-ok")["approvals"][0]["recorded"]
+    editor = _caller(board, EDITOR)
+    factory.access_provider.grant(owner.project, EDITOR, LEVEL_EDIT, actor=OWNER)
+    assert view(OWNER)["approvals"][0]["recorded"]
+    factory.access_provider.revoke(owner.project, EDITOR, actor=OWNER)
+    with pytest.raises(OmnigentError):
+        sign_off_actions.approve_sign_off(
+            factory, editor, ticket, id="risk-ok", snapshot=view(OWNER)["snapshot"]
+        )
+    factory.access_provider.grant(owner.project, EDITOR, LEVEL_EDIT, actor=OWNER)
+    assert not any(row["recorded"] for row in view(EDITOR)["approvals"])
+
+    # Label filters determine applicability without changing ordinary edit permissions.
+    editor = _caller(board, EDITOR)
+    risk["when"] = [
+        {"labels": [{"key": "priority", "value": "high"}, {"key": "draft", "exclude": True}]}
+    ]
+    risk["approvers"] = {"members": [MANAGER]}
+    save()
+
+    def release_approval() -> dict:
+        return next(row for row in view(EDITOR)["approvals"] if row["id"] == "risk-ok")
+
+    high = {"key": "priority", "value": "high"}
+    tickets.update_ticket(factory, editor, ticket, add_labels=[high])
+    assert release_approval()["action"] is None
+    tickets.update_ticket(
+        factory, editor, ticket, add_labels=[{"key": "priority", "value": "low"}]
+    )
+    assert not any(row["id"] == "risk-ok" for row in view(EDITOR)["pending"])
+    tickets.update_ticket(factory, editor, ticket, add_labels=[high])
+    assert any(row["id"] == "risk-ok" for row in view(EDITOR)["pending"])
+    assert decide(MANAGER, "risk-ok")["approvals"][0]["recorded"]
+    tickets.update_ticket(factory, editor, ticket, add_labels=[{"key": "draft"}])
+    assert not release_approval()["applies"]
+    tickets.update_ticket(factory, editor, ticket, remove_labels=["draft"])
+    restored = release_approval()
+    assert restored["applies"] and restored["approved_by"] == MANAGER
+    tickets.update_ticket(factory, editor, ticket, remove_labels=["priority"])
+    assert not release_approval()["applies"]

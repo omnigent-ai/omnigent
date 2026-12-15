@@ -110,8 +110,59 @@ function launchNoteSubscriber() {
   };
 }
 
+// contextBridge can't carry MessagePorts, so each Mac Chrome viewer port is re-posted to the page.
+ipcRenderer.on("omnigent:mac-chrome-viewer-port", (event, message) => {
+  const attachId = typeof message?.attachId === "string" ? message.attachId : null;
+  if (!attachId || event.ports.length !== 1) return;
+  window.postMessage({ type: "omnigent:mac-chrome-viewer-port", attachId }, "/", [event.ports[0]]);
+});
+
+/** The Chrome browser tab's view of, and sign-ins for, the desktop's Mac Chrome (macChromeViewerIpc.js). */
+function macChromeViewerBridge() {
+  return {
+    // `userId`: the account the page is signed in as, whose own Chrome profile this is.
+    attachViewer: (sessionId, viewport, { userId } = {}) =>
+      ipcRenderer.invoke("omnigent:mac-chrome:viewer-attach", { sessionId, viewport, userId }),
+    signInStatus: ({ userId } = {}) =>
+      ipcRenderer.invoke("omnigent:mac-chrome:sign-in-status", { userId }),
+    signIn: (startUrl, { userId } = {}) =>
+      ipcRenderer.invoke("omnigent:mac-chrome:sign-in-start", { startUrl, userId }),
+    cancelSignIn: ({ userId } = {}) =>
+      ipcRenderer.invoke("omnigent:mac-chrome:sign-in-cancel", { userId }),
+    previewCopySignIns: (domains, { userId } = {}) =>
+      ipcRenderer.invoke("omnigent:mac-chrome:copy-sign-ins-preview", { domains, userId }),
+    // Its importer takes every site (`all`), so the pane may offer "All sites".
+    copyAllSites: true,
+    copySignIns: (domains, { userId, all } = {}) =>
+      ipcRenderer.invoke("omnigent:mac-chrome:copy-sign-ins", {
+        domains,
+        userId,
+        all: all === true,
+      }),
+    resetBrowser: ({ userId } = {}) => ipcRenderer.invoke("omnigent:mac-chrome:reset", { userId }),
+    // A host Chrome's Okta Verify link, for a session whose host is this Mac; main checks the scheme.
+    openOktaVerify: (url) => ipcRenderer.invoke("omnigent:mac-chrome:open-okta-verify", { url }),
+  };
+}
+
 contextBridge.exposeInMainWorld("omnigentDesktop", {
   kind: "electron",
+  /** The desktop's own Mac Chrome for the user's agents and the Chrome browser tab; absent off macOS. */
+  macChrome:
+    process.platform === "darwin"
+      ? {
+          version: 1,
+          // The Mac's loopback is open to every session; the relay sends no session host.
+          loopbackAnyHost: true,
+          deviceId: () => ipcRenderer.invoke("omnigent:mac-chrome:device-id"),
+          // "get", "ask" (main's own dialog; { again } re-asks after a no) or "revoke".
+          consent: (sessionId, op, options = {}) =>
+            ipcRenderer.invoke("omnigent:mac-chrome:consent", { sessionId, op, ...options }),
+          available: () => ipcRenderer.invoke("omnigent:mac-chrome:available"),
+          agent: (request) => ipcRenderer.invoke("omnigent:mac-chrome:agent", request),
+          ...macChromeViewerBridge(),
+        }
+      : undefined,
   /** Paint the dock/taskbar badge; 0 clears it. Fire-and-forget. */
   setBadgeCount: (count) => {
     ipcRenderer.send("omnigent:set-badge-count", count);

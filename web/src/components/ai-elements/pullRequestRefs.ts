@@ -3,6 +3,7 @@
 
 import type { PullRequestAssociation, PullRequestInfo } from "@/hooks/usePullRequests";
 import { canonicalPullRequestUrl, pullRequestKey } from "@/lib/pullRequestReference";
+import { createOpaqueHtmlTracker } from "@/lib/markdownOpaqueTags";
 
 /**
  * Href prefix of a parked reference, then `1234`, `pr-1234` or `owner/repo/12`. The per-load
@@ -72,9 +73,6 @@ interface MarkdownNode {
 
 // Their text is already a link. Code and raw HTML carry a `value`, not text children.
 const LINK_NODE_TYPES = new Set(["link", "linkReference"]);
-// Track raw anchor and code-like tags; their text parses as sibling nodes, while an
-// HTML block holds its own closers. As in a browser, `<a/>` still opens its element.
-const HTML_OPAQUE_TAG = /<(\/?)(a|code|pre|kbd|samp)(?=[\s/>])/gi;
 
 // Tokens of a text node's source, in order. Each `#` of the value is a literal `#`
 // or an escaped one; other escapes and references (`&#1234;`) hold no `#`.
@@ -87,6 +85,8 @@ export interface PullRequestRefOptions {
   allowRepositoryPaths?: boolean;
   /** Source offset where the server may have cut a reference short. */
   incompleteAt?: number;
+  /** Trusted mentions take precedence over references within their text ranges. */
+  protectedRanges?: (text: string) => readonly { start: number; end: number }[];
 }
 
 /** Remark plugin parking every pull request reference in a text node on a fragment link. */
@@ -123,17 +123,9 @@ function linkifyChildren(
   options: PullRequestRefOptions,
 ): void {
   if (!node.children || LINK_NODE_TYPES.has(node.type)) return;
-  const openOpaqueTags = new Map<string, number>();
+  const opaque = createOpaqueHtmlTracker();
   node.children = node.children.flatMap((child) => {
-    if (child.type === "html" && typeof child.value === "string") {
-      for (const [, closing, tagName] of child.value.matchAll(HTML_OPAQUE_TAG)) {
-        const name = tagName.toLowerCase();
-        const open = openOpaqueTags.get(name) ?? 0;
-        openOpaqueTags.set(name, closing ? Math.max(0, open - 1) : open + 1);
-      }
-      return [child];
-    }
-    if ([...openOpaqueTags.values()].some((open) => open > 0)) return [child];
+    if (opaque(child)) return [child];
     if (child.type === "text" && typeof child.value === "string") {
       const end = child.position?.end.offset;
       const incompleteAt = options.incompleteAt;
@@ -163,11 +155,15 @@ export function splitPullRequestRefs(
 ): MarkdownNode[] {
   if (!MAY_HOLD_REF.test(text)) return [{ type: "text", value: text }];
   const nodes: MarkdownNode[] = [];
+  const protectedRanges = options.protectedRanges?.(text) ?? [];
   let last = 0;
   // `#`s before `scanned`; matches only move forward, so counting stays one pass.
   let hashesBefore = 0;
   let scanned = 0;
   const park = (start: number, value: string, href: string) => {
+    if (protectedRanges.some((range) => start < range.end && start + value.length > range.start)) {
+      return;
+    }
     if (
       options.incompleteAt !== undefined &&
       start + value.length >= options.incompleteAt - REFERENCE_LOOKAHEAD_CHARACTERS

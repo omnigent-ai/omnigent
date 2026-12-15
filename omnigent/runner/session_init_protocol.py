@@ -3,13 +3,20 @@
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
+from enum import Enum
 from typing import Literal, TypeAlias
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
+from omnigent.automation_permissions import FACTORY_ROLE_AUTOMATION_KEY
 from omnigent.entities import Conversation
 from omnigent.runner.identity import EXECUTION_SOURCES
+from omnigent.stores.conversation_store import (
+    AUTO_COMPACT_WINDOW_LABEL_KEY,
+    PROJECT_IDENTITY_LABEL_KEY,
+)
 
 SessionInitProtocolVersion: TypeAlias = Literal[2]
 SESSION_INIT_PROTOCOL_VERSION: SessionInitProtocolVersion = 2
@@ -27,6 +34,8 @@ class RunnerSessionInitSnapshot(BaseModel):  # type: ignore[explicit-any]  # Pyd
     labels: dict[str, str] = Field(default_factory=dict)
     reasoning_effort: str | None = None
     model_override: str | None = None
+    # The model the harness last reported running; a Default resume relaunches on it.
+    reported_model: str | None = None
     harness_override: str | None = None
     cost_control_mode_override: str | None = None
     terminal_launch_args: list[str] | None = None
@@ -92,6 +101,11 @@ class RunnerSessionInitEnvelope(BaseModel):  # type: ignore[explicit-any]  # Pyd
     # The server's live answer for agents' browser tools in host Chrome; older servers
     # leave it out, and the runner then keeps what it knew.
     chrome_browser_agent_tools: bool | None = None
+    # The server's live ``chrome_browser`` answer, which gates the owner's Mac Chrome;
+    # older servers leave it out, and the runner then keeps what it knew.
+    chrome_browser: bool | None = None
+    # The server's informational child-question gate; absence means off.
+    child_questions_to_parent: bool | None = None
     # Extra instructions from registered features, for native launches. The server sends
     # the text, or "" to clear it. It leaves the field out when a provider read fails, and
     # older servers never send it; either way, the runner keeps the text it already has.
@@ -115,6 +129,81 @@ class RunnerSessionInitEnvelope(BaseModel):  # type: ignore[explicit-any]  # Pyd
         return value if isinstance(value, str) and value in EXECUTION_SOURCES else "unknown"
 
 
+def _launch_labels(conversation: Conversation, auto_compact_window: int | None) -> dict[str, str]:
+    """The labels the runner launches with, with only an identity session's window set.
+
+    A stored window label on any other session, copied by a fork or set by an older
+    server, is dropped, so it never applies. An identity session without a resolved
+    window keeps its stored label.
+    """
+    labels = dict(conversation.labels)
+    if auto_compact_window is not None:
+        labels[AUTO_COMPACT_WINDOW_LABEL_KEY] = str(auto_compact_window)
+    elif PROJECT_IDENTITY_LABEL_KEY not in labels:
+        labels.pop(AUTO_COMPACT_WINDOW_LABEL_KEY, None)
+    return labels
+
+
+class LaunchWindowState(Enum):
+    """How a session's launch window was read: not read, resolved, or explicitly off."""
+
+    UNREAD = "unread"
+    RESOLVED = "resolved"
+    DISABLED = "disabled"
+
+
+@dataclass
+class SessionInitLaunch:
+    """Launch settings a provider resolves in the same read as its instructions."""
+
+    state: LaunchWindowState = LaunchWindowState.UNREAD
+    auto_compact_window: int | None = None
+    permission_labels: dict[str, str] | None = None
+    permission_launch_args: list[str] | None = None
+    permission_error: Exception | None = None
+
+
+def with_launch_window(payload: dict[str, object], launch: SessionInitLaunch) -> dict[str, object]:
+    """*payload* with its snapshot labels set to the launch's window, or stripped when off.
+
+    A launch that wasn't read keeps the stored window. Only a successful active
+    Factory read lets a role session delegate automation consent to server policy.
+    """
+    if launch.permission_error is not None:
+        raise launch.permission_error
+    payload = {**payload}
+    payload.pop(FACTORY_ROLE_AUTOMATION_KEY, None)
+    envelope = payload.get(SESSION_INIT_PAYLOAD_KEY)
+    if launch.state is LaunchWindowState.UNREAD or not isinstance(envelope, dict):
+        return payload
+    snapshot = envelope.get("snapshot")
+    if not isinstance(snapshot, dict):
+        return payload
+    labels = dict(snapshot.get("labels", {}))
+    labels.update(launch.permission_labels or {})
+    if launch.state is LaunchWindowState.DISABLED or launch.auto_compact_window is None:
+        labels.pop(AUTO_COMPACT_WINDOW_LABEL_KEY, None)
+    else:
+        labels[AUTO_COMPACT_WINDOW_LABEL_KEY] = str(launch.auto_compact_window)
+    if launch.state is LaunchWindowState.RESOLVED and labels.get(PROJECT_IDENTITY_LABEL_KEY):
+        payload[FACTORY_ROLE_AUTOMATION_KEY] = True
+    return {
+        **payload,
+        SESSION_INIT_PAYLOAD_KEY: {
+            **envelope,
+            "snapshot": {
+                **snapshot,
+                "labels": labels,
+                **(
+                    {"terminal_launch_args": launch.permission_launch_args}
+                    if launch.permission_launch_args is not None
+                    else {}
+                ),
+            },
+        },
+    }
+
+
 def build_runner_session_init_payload(
     conversation: Conversation,
     *,
@@ -127,6 +216,8 @@ def build_runner_session_init_payload(
     smart_routing_available: bool | None = None,
     agent_revision: str | None = None,
     chrome_browser_agent_tools: bool | None = None,
+    chrome_browser: bool | None = None,
+    child_questions_to_parent: bool | None = None,
 ) -> dict[str, object]:
     """Build the versioned initialization fields appended to the legacy body.
 
@@ -138,6 +229,8 @@ def build_runner_session_init_payload(
         process that can route, so no call site has to remember to pass it.
     :param chrome_browser_agent_tools: The host-Chrome answer to stamp; ``None``
         stamps this server's live one.
+    :param chrome_browser: The ``chrome_browser`` answer to stamp; ``None`` stamps
+        this server's live one.
     """
     from omnigent.inference_config import snapshot_runtime_config
 
@@ -151,6 +244,14 @@ def build_runner_session_init_payload(
         from omnigent.server.feature_flags import host_chrome_agent_tools_stamp
 
         chrome_browser_agent_tools = host_chrome_agent_tools_stamp()
+    if chrome_browser is None:
+        from omnigent.server.feature_flags import chrome_browser_stamp
+
+        chrome_browser = chrome_browser_stamp()
+    if child_questions_to_parent is None:
+        from omnigent.server.feature_flags import child_questions_to_parent_stamp
+
+        child_questions_to_parent = child_questions_to_parent_stamp()
     envelope = RunnerSessionInitEnvelope(
         protocol_version=SESSION_INIT_PROTOCOL_VERSION,
         server_version=server_version,
@@ -167,13 +268,16 @@ def build_runner_session_init_payload(
         smart_routing_available=smart_routing_available,
         agent_revision=agent_revision,
         chrome_browser_agent_tools=chrome_browser_agent_tools,
+        chrome_browser=chrome_browser,
+        child_questions_to_parent=child_questions_to_parent,
         snapshot=RunnerSessionInitSnapshot(
             created_at=conversation.created_at,
             updated_at=conversation.updated_at,
             workspace=conversation.workspace,
-            labels=conversation.labels,
+            labels=_launch_labels(conversation, None),
             reasoning_effort=conversation.reasoning_effort,
             model_override=conversation.model_override,
+            reported_model=conversation.reported_model,
             harness_override=conversation.harness_override,
             cost_control_mode_override=conversation.cost_control_mode_override,
             terminal_launch_args=conversation.terminal_launch_args,

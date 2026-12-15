@@ -24,17 +24,6 @@ export const TERMINAL_THEME_ENTRY = settingsEntry({
   choices: ["Match app", "Light", "Dark"],
 });
 
-export const PANE_CORNERS_ENTRY = settingsEntry({
-  id: "pane-corners",
-  section: "appearance",
-  label: "Pane corners",
-  description: "Show the chat and workspace sidebar as rounded cards, or edge to edge.",
-  keywords: ["floating panes", "sharp corners", "rounded", "cards", "layout"],
-  // The select's base labels; it shows Automatic with what it gives now, e.g. "Automatic (Floating panes)".
-  choices: ["Automatic", "Floating panes", "Sharp corners"],
-  available: (availability) => availability.floatingPanes,
-});
-
 export const COLOR_THEME_ENTRY = settingsEntry({
   id: "color-theme",
   section: "appearance",
@@ -199,6 +188,15 @@ export const SHOW_FINAL_ANSWER_ENTRY = settingsEntry({
   keywords: ["fold", "progress", "narration", "worked", "transcript", "collapse"],
 });
 
+export const FULL_WIDTH_CHAT_ENTRY = settingsEntry({
+  id: "full-width-chat",
+  section: "appearance",
+  label: "Full-width chat",
+  description:
+    "Let messages and the composer use the full width of the chat pane instead of a centered reading column.",
+  keywords: ["width", "wide", "column", "layout", "transcript", "reading", "stretch"],
+});
+
 export const WORKSPACE_PANEL_DEFAULT_ENTRY = settingsEntry({
   id: "workspace-panel-default",
   section: "appearance",
@@ -300,7 +298,6 @@ export const APPEARANCE_SETTINGS = [
   THEME_MODE_ENTRY,
   TERMINAL_THEME_ENTRY,
   COLOR_THEME_ENTRY,
-  PANE_CORNERS_ENTRY,
   UI_FONT_SIZE_ENTRY,
   UI_FONT_FAMILY_ENTRY,
   CODE_FONT_SIZE_ENTRY,
@@ -312,6 +309,7 @@ export const APPEARANCE_SETTINGS = [
   PICKER_VISIBILITY_ENTRY,
   SHOW_FINAL_ANSWER_ENTRY,
   PEER_SESSION_MESSAGES_ENTRY,
+  FULL_WIDTH_CHAT_ENTRY,
   WORKSPACE_PANEL_DEFAULT_ENTRY,
   WORKSPACE_TABS_ENTRY,
   DEFAULT_WORKSPACE_TAB_ENTRY,

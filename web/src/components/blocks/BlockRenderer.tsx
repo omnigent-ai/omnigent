@@ -38,11 +38,15 @@ import { ReasoningView } from "./ReasoningView";
 import { OutboundSessionMessageCard } from "./SessionMessageCard";
 import { SlashCommandCard } from "./SlashCommandCard";
 import { SmartRoutingCard } from "./SmartRoutingCard";
+import { renderFactoryFenceCard } from "./factoryFenceCards";
+import { FactoryReplyItemContext, FactoryReplyTextContext } from "@/lib/factoryQuestionAnswer";
+import { FenceCardContext } from "@/components/ai-elements/message";
 import { readTaskActivity, showsTaskActivity } from "@/lib/taskActivity";
 import { ActivityNotice } from "./TaskActivityMessage";
 import { TerminalCommandCard } from "./TerminalCommandCard";
 import { ErrorBanner, PolicyDeniedBanner, RetryIndicator } from "./StatusBlocks";
 import { ToolCard, ToolGroupSummary } from "./ToolCard";
+import { foldNoticeRuns, type TaskMarkerItem, type TurnSegment } from "./turnSegments";
 
 // Re-exported for the existing import sites; it lives in ./ChatMarkdown so
 // surfaces rendered *by* this module can use it without an import cycle.
@@ -478,14 +482,6 @@ interface TurnPartition {
   latest: { items: RenderItem[]; startIndex: number } | null;
 }
 
-type TaskMarkerItem = Extract<RenderItem, { kind: "subagent_activity" }>;
-
-type TurnSegment =
-  | { kind: "work" | "text"; items: RenderItem[]; startIndex: number }
-  | { kind: "exempt"; item: RenderItem; index: number }
-  // A task marker outlines the turn: it stays in view, and the work on either side folds apart.
-  | { kind: "marker"; item: TaskMarkerItem; index: number };
-
 // A trailing `turn_diff` belongs with earlier work, after the last message.
 const TRAILING_WRAPUP_TOOLS = new Set(["turn_diff"]);
 
@@ -604,40 +600,6 @@ function latestNewsStart(items: RenderItem[]): number {
 
 function isNoticeOrUncommitted(item: RenderItem): boolean {
   return item.kind === "subagent_activity" || (!isFailureItem(item) && isProvisionalItem(item));
-}
-
-/**
- * A run of only notices folds with the nearest work between the same task
- * markers, earlier first. With no work there to fold into, the notices stay
- * visible where they landed.
- */
-function foldNoticeRuns(segments: TurnSegment[]): TurnSegment[] {
-  const isNoticeRun = (segment: TurnSegment): boolean =>
-    segment.kind === "work" && segment.items.every((item) => item.kind === "subagent_activity");
-  let markersSoFar = 0;
-  const stretchOf = segments.map((segment) => {
-    if (segment.kind === "marker") markersSoFar += 1;
-    return markersSoFar;
-  });
-  const workRuns = segments.flatMap((segment, index) =>
-    segment.kind === "work" && !isNoticeRun(segment) ? [{ segment, index }] : [],
-  );
-  return segments.flatMap((segment, index): TurnSegment[] => {
-    if (segment.kind !== "work" || !isNoticeRun(segment)) return [segment];
-    const sameStretch = workRuns.filter((run) => stretchOf[run.index] === stretchOf[index]);
-    const earlier = sameStretch.findLast((run) => run.index < index)?.segment;
-    const target = earlier ?? sameStretch[0]?.segment;
-    if (target?.kind !== "work") {
-      return segment.items.map((item, k) => ({
-        kind: "exempt",
-        item,
-        index: segment.startIndex + k,
-      }));
-    }
-    if (earlier) target.items.push(...segment.items);
-    else target.items.unshift(...segment.items);
-    return [];
-  });
 }
 
 /**
@@ -955,20 +917,28 @@ function renderItem(
           data-testid="assistant-text-section"
           className={cn("min-w-0", followsText && "mt-2")}
         >
-          <FilePathAwareMessageResponse
-            className="chat-markdown text-message"
-            allowWorkspaceImages
-            allowShellCommands
-            allowCharts
-            mode={isTextStreaming || keepsStreamingMode(item) ? "streaming" : "static"}
-            isStreaming={isTextStreaming}
-            linkPullRequestRefs
-            // Harnesses like Claude Code emit terminal-style bullets (• lines)
-            // with single newlines; keep those lines from merging into a paragraph.
-            breaks
-          >
-            {item.text}
-          </FilePathAwareMessageResponse>
+          {/* A Factory role's reply can show a card through a fenced block. */}
+          <FenceCardContext.Provider value={renderFactoryFenceCard}>
+            <FactoryReplyTextContext.Provider value={item.text}>
+              <FactoryReplyItemContext.Provider value={item.itemId}>
+                <FilePathAwareMessageResponse
+                  className="chat-markdown text-message"
+                  allowWorkspaceImages
+                  allowShellCommands
+                  allowCharts
+                  mode={isTextStreaming || keepsStreamingMode(item) ? "streaming" : "static"}
+                  isStreaming={isTextStreaming}
+                  linkPullRequestRefs
+                  linkFactoryTicketRefs
+                  // Harnesses like Claude Code emit terminal-style bullets (• lines)
+                  // with single newlines; keep those lines from merging into a paragraph.
+                  breaks
+                >
+                  {item.text}
+                </FilePathAwareMessageResponse>
+              </FactoryReplyItemContext.Provider>
+            </FactoryReplyTextContext.Provider>
+          </FenceCardContext.Provider>
           {item.previewInterrupted && item.itemId?.startsWith("live:") && (
             <div
               role="status"
@@ -1022,6 +992,7 @@ function renderItem(
           arguments={item.execution.arguments}
           output={item.output}
           state={item.state}
+          explicitlyCancelled={item.explicitlyCancelled}
           startedAt={item.startedAt}
           duration={item.duration}
         />

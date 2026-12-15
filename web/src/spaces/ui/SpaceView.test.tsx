@@ -852,6 +852,61 @@ describe("a space with nothing published", () => {
   const draft = spaceFixture({ id: "draft", published_revision: null });
 
   it.each([
+    ["running", 3_000],
+    ["idle", 10_000],
+  ] as const)("pauses both build polls while hidden (session: %s)", async (status, interval) => {
+    vi.mocked(getSpaceSessionStatus).mockResolvedValue({ sessionId: "conv_1", status });
+    const published = { ...draft, published_revision: "rev-2" };
+    let finishPoll!: (space: Space) => void;
+    const inFlight = new Promise<Space>((resolve) => {
+      finishPoll = resolve;
+    });
+    vi.mocked(getSpace)
+      .mockResolvedValueOnce(draft)
+      .mockReturnValueOnce(inFlight)
+      .mockResolvedValue(published);
+    const onReload = vi.fn();
+    const panel = (shown: boolean) => (
+      <SpaceView
+        space={draft}
+        sessionId="conv_1"
+        ticketsActive={shown}
+        onReloadSpace={onReload}
+        toolbarTarget={null}
+        renderToolbar={(button) => button}
+      />
+    );
+
+    vi.useFakeTimers();
+    try {
+      const { rerender } = renderWithSpaces(panel(false));
+      expect(getSpaceSessionStatus).not.toHaveBeenCalled();
+      expect(getSpace).not.toHaveBeenCalled();
+
+      rerender(panel(true));
+      await act(() => vi.advanceTimersByTimeAsync(0));
+      await act(() => vi.advanceTimersByTimeAsync(interval));
+      expect(getSpaceSessionStatus).toHaveBeenCalledTimes(2);
+      expect(getSpace).toHaveBeenCalledTimes(2);
+
+      rerender(panel(false));
+      finishPoll(published);
+      await act(() => vi.advanceTimersByTimeAsync(60_000));
+      expect(getSpaceSessionStatus).toHaveBeenCalledTimes(2);
+      expect(getSpace).toHaveBeenCalledTimes(2);
+      expect(onReload).not.toHaveBeenCalled();
+
+      rerender(panel(true));
+      await act(() => vi.advanceTimersByTimeAsync(0));
+      expect(getSpaceSessionStatus).toHaveBeenCalledTimes(3);
+      expect(getSpace).toHaveBeenCalledTimes(3);
+      expect(onReload).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
     ["running", "Building your space…"],
     ["needs_input", "Your space session is waiting for you."],
     ["unknown", /may still be working on it; not all of its sessions could be checked/],

@@ -30,7 +30,7 @@ async function loadFresh(): Promise<Mod> {
 async function reloadKeepingStorage(): Promise<Mod> {
   vi.resetModules();
   authFetch.mockReset();
-  authFetch.mockResolvedValue({ ok: true, status: 204, json: async () => ({}) });
+  authFetch.mockResolvedValue(new Response(null, { status: 204 }));
   return import("./useUnseenConversations");
 }
 
@@ -46,6 +46,12 @@ function lastPutBody(): { last_seen: number; unread: boolean } | undefined {
 function putCount(): number {
   return authFetch.mock.calls.filter(([, i]) => (i as { method?: string })?.method === "PUT")
     .length;
+}
+
+async function settlePuts(): Promise<void> {
+  await new Promise<void>((resolve) => {
+    setTimeout(resolve, 0);
+  });
 }
 
 function setWindowFocused(focused: boolean): void {
@@ -71,7 +77,7 @@ describe("seedReadState", () => {
     expect(mod.isExplicitlyUnread("conv-2")).toBe(true);
   });
 
-  it("seeds a session only once — a later list value can't clobber a local write", async () => {
+  it("ignores a later list value without a newer revision — it can't clobber a local write", async () => {
     const mod = await loadFresh();
     mod.seedReadState([{ id: "conv-1", viewer_last_seen: 1_000 }]);
     // User marks it unread locally (optimistic).
@@ -285,6 +291,7 @@ describe("markConversationRead", () => {
     const mod = await loadFresh();
     mod.seedReadState([]);
     mod.markConversationUnread("conv-1", 5_000);
+    await settlePuts();
     authFetch.mockClear();
     // Client wall clock (4000) lags the row's updated_at (5000) — the
     // baseline must still clear the dot by anchoring at updated_at.
@@ -464,6 +471,36 @@ describe("useMarkConversationSeen", () => {
     expect(lastPutBody()).toEqual({ last_seen: 6_000, unread: false });
   });
 
+  it("marks the thread seen on window focus as a focus_refresh host task", async () => {
+    const mod = await loadFresh();
+    // The module and host are loaded from the same fresh registry, so this
+    // config is the one the hook's focus listener reads.
+    const host = await import("@/lib/host");
+    mod.seedReadState([]);
+    setWindowFocused(false);
+    vi.useFakeTimers({ now: 5_000_000 });
+    const kinds: string[] = [];
+    host.setOmnigentHostConfig({
+      runBackgroundTask: (kind, task) => {
+        kinds.push(kind);
+        task();
+      },
+    });
+    onTestFinished(() => host.setOmnigentHostConfig({}));
+
+    renderHook(() => mod.useMarkConversationSeen("conv-1", 4_000));
+    expect(kinds).toEqual([]);
+
+    setWindowFocused(true);
+    act(() => {
+      window.dispatchEvent(new Event("focus"));
+    });
+
+    expect(mod.isConversationUnseen("conv-1", 4_000, "idle")).toBe(false);
+    expect(lastPutBody()).toEqual({ last_seen: 5_000, unread: false });
+    expect(kinds).toEqual(["focus_refresh"]);
+  });
+
   it("does NOT mark seen while the window is blurred", async () => {
     const mod = await loadFresh();
     mod.seedReadState([]);
@@ -488,6 +525,43 @@ describe("useMarkConversationSeen", () => {
     expect(mod.isConversationUnseen("conv-1", 5_000, "idle")).toBe(true);
   });
 
+  it("clears an explicit unread when opening from Inbox mounts a new chat view", async () => {
+    const mod = await loadFresh();
+    const rows = [{ id: "conv-1", viewer_last_seen: 4_999, viewer_unread: true }];
+    setWindowFocused(true);
+    vi.useFakeTimers({ now: 9_000_000 });
+    const observer = renderHook(
+      ({ id }: { id: string | undefined }) => mod.useSeedReadState(rows, id),
+      { initialProps: { id: undefined as string | undefined } },
+    );
+
+    observer.rerender({ id: "conv-1" });
+    renderHook(() => mod.useMarkConversationSeen("conv-1", 5_000));
+
+    expect(mod.isExplicitlyUnread("conv-1")).toBe(false);
+    expect(mod.isConversationUnseen("conv-1", 5_000, "idle")).toBe(false);
+  });
+
+  it("keeps a reloaded thread explicitly unread until a later navigation reopens it", async () => {
+    const mod = await loadFresh();
+    const rows = [{ id: "conv-1", viewer_last_seen: 4_999, viewer_unread: true }];
+    setWindowFocused(true);
+    vi.useFakeTimers({ now: 9_000_000 });
+    const observer = renderHook(
+      ({ id }: { id: string | undefined }) => mod.useSeedReadState(rows, id),
+      { initialProps: { id: "conv-1" as string | undefined } },
+    );
+    const chat = renderHook(() => mod.useMarkConversationSeen("conv-1", 5_000));
+    expect(mod.isExplicitlyUnread("conv-1")).toBe(true);
+
+    chat.unmount();
+    observer.rerender({ id: undefined });
+    observer.rerender({ id: "conv-1" });
+    renderHook(() => mod.useMarkConversationSeen("conv-1", 5_000));
+    expect(mod.isExplicitlyUnread("conv-1")).toBe(false);
+    expect(mod.isConversationUnseen("conv-1", 5_000, "idle")).toBe(false);
+  });
+
   it("clears the override on a genuine in-app reopen (id changes while mounted)", async () => {
     const mod = await loadFresh();
     mod.seedReadState([{ id: "conv-1", viewer_last_seen: 4_999, viewer_unread: true }]);
@@ -502,6 +576,342 @@ describe("useMarkConversationSeen", () => {
     rerender({ id: "conv-2" }); // navigate away
     rerender({ id: "conv-1" }); // reopen → override cleared, marked seen
 
+    expect(mod.isExplicitlyUnread("conv-1")).toBe(false);
+    expect(mod.isConversationUnseen("conv-1", 5_000, "idle")).toBe(false);
+  });
+});
+
+describe("cross-device read-state (server revisions)", () => {
+  function revisionResponse(revision: number): Response {
+    return new Response(null, {
+      status: 204,
+      headers: { "X-Omnigent-Read-State-Revision": String(revision) },
+    });
+  }
+
+  function respondWithRevision(revision: number): void {
+    authFetch.mockResolvedValue(revisionResponse(revision));
+  }
+
+  it("applies a newer read from another device to an already-seeded session", async () => {
+    const mod = await loadFresh();
+    mod.seedReadState([
+      { id: "conv-1", viewer_last_seen: 4_999, viewer_unread: true, viewer_read_state_revision: 1 },
+    ]);
+    expect(mod.isConversationUnseen("conv-1", 5_000, "idle")).toBe(true);
+
+    mod.seedReadState([
+      {
+        id: "conv-1",
+        viewer_last_seen: 6_000,
+        viewer_unread: false,
+        viewer_read_state_revision: 2,
+      },
+    ]);
+
+    expect(mod.isConversationUnseen("conv-1", 5_000, "idle")).toBe(false);
+    expect(mod.isExplicitlyUnread("conv-1")).toBe(false);
+  });
+
+  it("applies a newer Mark as unread from another device below this device's baseline", async () => {
+    const mod = await loadFresh();
+    mod.seedReadState([{ id: "conv-1", viewer_last_seen: 6_000, viewer_read_state_revision: 1 }]);
+    expect(mod.isConversationUnseen("conv-1", 5_000, "idle")).toBe(false);
+
+    mod.seedReadState([
+      { id: "conv-1", viewer_last_seen: 4_999, viewer_unread: true, viewer_read_state_revision: 2 },
+    ]);
+
+    expect(mod.isConversationUnseen("conv-1", 5_000, "idle")).toBe(true);
+    expect(mod.isExplicitlyUnread("conv-1")).toBe(true);
+
+    for (const revision of [2, 1]) {
+      mod.seedReadState([
+        {
+          id: "conv-1",
+          viewer_last_seen: 6_000,
+          viewer_unread: false,
+          viewer_read_state_revision: revision,
+        },
+      ]);
+      expect(mod.isExplicitlyUnread("conv-1")).toBe(true);
+      expect(mod.isConversationUnseen("conv-1", 5_000, "idle")).toBe(true);
+    }
+
+    mod.seedReadState([
+      {
+        id: "conv-1",
+        viewer_last_seen: 6_000,
+        viewer_unread: false,
+        viewer_read_state_revision: 3,
+      },
+    ]);
+    expect(mod.isExplicitlyUnread("conv-1")).toBe(false);
+    mod.seedReadState([
+      { id: "conv-1", viewer_last_seen: null, viewer_unread: true, viewer_read_state_revision: 4 },
+    ]);
+    expect(mod.isExplicitlyUnread("conv-1")).toBe(true);
+    expect(mod.isConversationUnseen("conv-1", 6_000, "idle")).toBe(false);
+    expect(mod.isConversationUnseen("conv-1", 6_001, "idle")).toBe(true);
+  });
+
+  it("never lowers this device's baseline for a newer read", async () => {
+    const mod = await loadFresh();
+    mod.seedReadState([{ id: "conv-1", viewer_last_seen: 6_000, viewer_read_state_revision: 1 }]);
+
+    mod.seedReadState([{ id: "conv-1", viewer_last_seen: 3_000, viewer_read_state_revision: 2 }]);
+
+    expect(mod.isConversationUnseen("conv-1", 5_000, "idle")).toBe(false);
+  });
+
+  it("keeps a local write over list values that are in flight or predate its PUT", async () => {
+    const mod = await loadFresh();
+    mod.seedReadState([{ id: "conv-1", viewer_last_seen: 6_000, viewer_read_state_revision: 1 }]);
+    let resolvePut: (response: unknown) => void = () => {};
+    authFetch.mockReturnValue(
+      new Promise((resolve) => {
+        resolvePut = resolve;
+      }),
+    );
+
+    mod.markConversationUnread("conv-1", 5_000);
+    // An earlier write's echo arrives while this PUT is still in flight.
+    mod.seedReadState([{ id: "conv-1", viewer_last_seen: 6_000, viewer_read_state_revision: 2 }]);
+    expect(mod.isExplicitlyUnread("conv-1")).toBe(true);
+
+    resolvePut(revisionResponse(3));
+    await settlePuts();
+    mod.seedReadState([{ id: "conv-1", viewer_last_seen: 6_000, viewer_read_state_revision: 2 }]);
+
+    expect(mod.isExplicitlyUnread("conv-1")).toBe(true);
+    expect(mod.isConversationUnseen("conv-1", 5_000, "idle")).toBe(true);
+  });
+
+  it("applies a newer value that arrived while this device's PUT was in flight", async () => {
+    const mod = await loadFresh();
+    mod.seedReadState([{ id: "conv-1", viewer_last_seen: 6_000, viewer_read_state_revision: 1 }]);
+    let resolvePut: (response: unknown) => void = () => {};
+    authFetch.mockReturnValue(
+      new Promise((resolve) => {
+        resolvePut = resolve;
+      }),
+    );
+
+    mod.markConversationUnread("conv-1", 5_000);
+    // Another device's read lands after this write and streams in before its PUT returns.
+    mod.seedReadState([{ id: "conv-1", viewer_last_seen: 7_000, viewer_read_state_revision: 3 }]);
+    expect(mod.isExplicitlyUnread("conv-1")).toBe(true);
+
+    resolvePut(revisionResponse(2));
+    await settlePuts();
+
+    expect(mod.isExplicitlyUnread("conv-1")).toBe(false);
+    expect(mod.isConversationUnseen("conv-1", 5_000, "idle")).toBe(false);
+  });
+
+  it("replays the highest-revision value held while this device's PUT was in flight", async () => {
+    const mod = await loadFresh();
+    mod.seedReadState([{ id: "conv-1", viewer_last_seen: 6_000, viewer_read_state_revision: 1 }]);
+    let resolvePut: (response: unknown) => void = () => {};
+    authFetch.mockReturnValue(
+      new Promise((resolve) => {
+        resolvePut = resolve;
+      }),
+    );
+
+    mod.markConversationUnread("conv-1", 5_000);
+    mod.seedReadState([{ id: "conv-1", viewer_last_seen: 7_000, viewer_read_state_revision: 3 }]);
+    // Older list responses, from another replica or a server without revisions, arrive after it.
+    mod.seedReadState([
+      { id: "conv-1", viewer_last_seen: 4_999, viewer_unread: true, viewer_read_state_revision: 2 },
+    ]);
+    mod.seedReadState([{ id: "conv-1", viewer_last_seen: 4_999, viewer_unread: true }]);
+
+    resolvePut(revisionResponse(2));
+    await settlePuts();
+
+    expect(mod.isExplicitlyUnread("conv-1")).toBe(false);
+    expect(mod.isConversationUnseen("conv-1", 5_000, "idle")).toBe(false);
+  });
+
+  it.each([
+    ["fails", { ok: false, status: 503, json: async () => ({}) }],
+    ["returns a bodiless 204", new Response(null, { status: 204 })],
+    [
+      "returns a malformed revision header",
+      new Response(null, {
+        status: 204,
+        headers: { "X-Omnigent-Read-State-Revision": "not-a-revision" },
+      }),
+    ],
+    [
+      "returns an unsafe revision header",
+      new Response(null, {
+        status: 204,
+        headers: { "X-Omnigent-Read-State-Revision": "9007199254740992" },
+      }),
+    ],
+  ])(
+    "applies a newer value held during a PUT that %s before the first seed",
+    async (_, response) => {
+      const mod = await loadFresh();
+      let resolvePut: (response: unknown) => void = () => {};
+      authFetch.mockReturnValue(
+        new Promise((resolve) => {
+          resolvePut = resolve;
+        }),
+      );
+
+      mod.markConversationUnread("conv-1", 5_000);
+      mod.seedReadState([{ id: "conv-1", viewer_last_seen: 7_000, viewer_read_state_revision: 3 }]);
+      expect(mod.isExplicitlyUnread("conv-1")).toBe(true);
+
+      resolvePut(response);
+      await settlePuts();
+
+      expect(mod.isExplicitlyUnread("conv-1")).toBe(false);
+      expect(mod.isConversationUnseen("conv-1", 5_000, "idle")).toBe(false);
+    },
+  );
+
+  it("applies a Mark as unread made elsewhere while this device was closed", async () => {
+    const mod = await loadFresh();
+    respondWithRevision(1);
+    mod.seedReadState([{ id: "conv-1", viewer_last_seen: 1_000 }]);
+    mod.markConversationSeen("conv-1", 6_000);
+    await settlePuts();
+
+    const reloaded = await reloadKeepingStorage();
+    reloaded.seedReadState([
+      { id: "conv-1", viewer_last_seen: 4_999, viewer_unread: true, viewer_read_state_revision: 2 },
+    ]);
+
+    expect(reloaded.isConversationUnseen("conv-1", 5_000, "idle")).toBe(true);
+    expect(reloaded.isExplicitlyUnread("conv-1")).toBe(true);
+  });
+
+  it("keeps the stored read-state when a reload sees a revision it already applied", async () => {
+    const mod = await loadFresh();
+    mod.seedReadState([
+      { id: "conv-1", viewer_last_seen: 4_999, viewer_unread: true, viewer_read_state_revision: 1 },
+    ]);
+    respondWithRevision(2);
+    mod.markConversationRead("conv-1", 6_000);
+    await settlePuts();
+
+    const stored = JSON.parse(localStorage.getItem("omnigent.readState.v1") ?? "{}") as {
+      lastSeen: Record<string, number>;
+      revisions: Record<string, unknown>;
+    };
+    stored.lastSeen["conv-2"] = 6_000;
+    stored.revisions["conv-2"] = "invalid";
+    localStorage.setItem("omnigent.readState.v1", JSON.stringify(stored));
+
+    // The serving replica still holds the older unread write.
+    const reloaded = await reloadKeepingStorage();
+    reloaded.seedReadState([
+      { id: "conv-1", viewer_last_seen: 4_999, viewer_unread: true, viewer_read_state_revision: 1 },
+      { id: "conv-2", viewer_last_seen: 4_999, viewer_unread: true, viewer_read_state_revision: 1 },
+    ]);
+
+    expect(reloaded.isConversationUnseen("conv-1", 5_000, "idle")).toBe(false);
+    expect(reloaded.isExplicitlyUnread("conv-1")).toBe(false);
+    expect(reloaded.isConversationUnseen("conv-2", 5_000, "idle")).toBe(true);
+    expect(reloaded.isExplicitlyUnread("conv-2")).toBe(true);
+  });
+
+  it("applies another device's Mark as unread to a session this device only seeded", async () => {
+    const mod = await loadFresh();
+    mod.seedReadState([{ id: "conv-1", viewer_last_seen: null, updated_at: 5_000 }]);
+
+    const reloaded = await reloadKeepingStorage();
+    reloaded.seedReadState([
+      { id: "conv-1", viewer_last_seen: 4_999, viewer_unread: true, viewer_read_state_revision: 1 },
+    ]);
+
+    expect(reloaded.isConversationUnseen("conv-1", 5_000, "idle")).toBe(true);
+  });
+
+  it("records no revision from a failed PUT", async () => {
+    const mod = await loadFresh();
+    mod.seedReadState([{ id: "conv-1", viewer_last_seen: 6_000, viewer_read_state_revision: 1 }]);
+    authFetch.mockResolvedValue(
+      new Response(null, {
+        status: 503,
+        headers: { "X-Omnigent-Read-State-Revision": "9" },
+      }),
+    );
+    mod.markConversationUnread("conv-1", 5_000);
+    await settlePuts();
+
+    mod.seedReadState([{ id: "conv-1", viewer_last_seen: 6_000, viewer_read_state_revision: 1 }]);
+    expect(mod.isExplicitlyUnread("conv-1")).toBe(true);
+
+    mod.seedReadState([{ id: "conv-1", viewer_last_seen: 7_000, viewer_read_state_revision: 2 }]);
+    expect(mod.isExplicitlyUnread("conv-1")).toBe(false);
+  });
+
+  it("keeps the applied revision when a PUT returns an older one", async () => {
+    const mod = await loadFresh();
+    mod.seedReadState([{ id: "conv-1", viewer_last_seen: 6_000, viewer_read_state_revision: 5 }]);
+    // A replica whose clock lags assigns this later write a lower revision.
+    respondWithRevision(3);
+    mod.markConversationUnread("conv-1", 5_000);
+    await settlePuts();
+
+    mod.seedReadState([{ id: "conv-1", viewer_last_seen: 7_000, viewer_read_state_revision: 4 }]);
+
+    expect(mod.isExplicitlyUnread("conv-1")).toBe(true);
+  });
+
+  it("sends a conversation's writes one at a time, so the latest action reaches the server last", async () => {
+    const mod = await loadFresh();
+    mod.seedReadState([{ id: "conv-1", viewer_last_seen: 1_000, viewer_read_state_revision: 1 }]);
+    const resolvers: ((response: unknown) => void)[] = [];
+    authFetch.mockImplementation(
+      (_url, init: RequestInit) =>
+        new Promise((resolve, reject) => {
+          resolvers.push(resolve);
+          init.signal?.addEventListener(
+            "abort",
+            () => {
+              reject(new DOMException("Aborted", "AbortError"));
+            },
+            { once: true },
+          );
+        }),
+    );
+    mod.markConversationUnread("conv-1", 5_000);
+    mod.markConversationRead("conv-1", 6_000);
+    expect(putCount()).toBe(1);
+    expect(lastPutBody()?.unread).toBe(true);
+
+    await settlePuts();
+    expect(putCount()).toBe(2);
+    expect(lastPutBody()?.unread).toBe(false);
+    // The first write's echo arrives while the second is in flight.
+    mod.seedReadState([
+      {
+        id: "conv-1",
+        viewer_last_seen: 4_999,
+        viewer_unread: true,
+        viewer_read_state_revision: 10,
+      },
+    ]);
+    resolvers[1](revisionResponse(20));
+    await settlePuts();
+
+    // Another device's unread landed between this device's two writes.
+    mod.seedReadState([
+      {
+        id: "conv-1",
+        viewer_last_seen: 4_999,
+        viewer_unread: true,
+        viewer_read_state_revision: 15,
+      },
+    ]);
+
+    expect(putCount()).toBe(2);
     expect(mod.isExplicitlyUnread("conv-1")).toBe(false);
     expect(mod.isConversationUnseen("conv-1", 5_000, "idle")).toBe(false);
   });

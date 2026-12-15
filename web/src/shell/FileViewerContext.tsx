@@ -98,6 +98,13 @@ interface FileViewerContextType {
    * against {@link workspaceRoot}. Null when unknown.
    */
   workspaceHome: string | null;
+  /**
+   * The bound workspace chat file links alone resolve against while {@link workspaceRoot}
+   * is unknown; null for a viewer who can't browse the workspace.
+   */
+  pendingWorkspaceRoot?: string | null;
+  /** Whether this session's managed sandbox can be resumed from the web. */
+  sandboxResumable?: boolean;
   /** Host running the session, so desktop-only file actions can check it is this machine. */
   sessionHostId?: string | null;
 }
@@ -176,4 +183,18 @@ export function useFileViewerConversationId(): string | undefined {
 export function useWorkspacePaths(): { root: string | null; home: string | null } {
   const ctx = useContext(FileViewerContext);
   return { root: ctx?.workspaceRoot ?? null, home: ctx?.workspaceHome ?? null };
+}
+
+/** The root and home chat file links resolve against, falling back to the pending root. */
+export function useChatLinkWorkspacePaths(): { root: string | null; home: string | null } {
+  const ctx = useContext(FileViewerContext);
+  return {
+    root: ctx?.workspaceRoot ?? ctx?.pendingWorkspaceRoot ?? null,
+    home: ctx?.workspaceHome ?? null,
+  };
+}
+
+/** Whether an unavailable workspace can be brought back by an explicit file action. */
+export function useWorkspaceSandboxResumable(): boolean {
+  return useContext(FileViewerContext)?.sandboxResumable ?? false;
 }

@@ -11,6 +11,7 @@ import asyncio
 import contextlib
 import json
 import math
+import os
 import re
 import secrets
 import threading
@@ -30,6 +31,7 @@ from collections.abc import (
 )
 from dataclasses import dataclass
 from datetime import UTC
+from functools import partial
 from pathlib import PurePath
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
@@ -44,8 +46,9 @@ from pydantic import ValidationError
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError, StatementError
 from starlette.datastructures import UploadFile
 
+from omnigent.chrome_browser_desktop_binding import SERVER_OWNED_LABEL_PREFIX
 from omnigent.codex_approval_modes import CODEX_NATIVE_PERMISSION_VALUES
-from omnigent.db.utils import generate_task_id
+from omnigent.db.utils import generate_task_id, now_epoch_us
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.debug_logging import debug_event, runner_log_scope
 from omnigent.entities import (
@@ -100,18 +103,19 @@ from omnigent.native.native_coding_agents import (
     native_coding_agent_for_wrapper_label,
 )
 from omnigent.native.permission_modes import (
-    PERMISSION_LAUNCH_ARGS,
+    SPEC_PERMISSION_MODE_KEYS,
     created_session_launch_args,
     inherited_permission_mode,
     without_codex_permission_args,
 )
 from omnigent.native.session_todos import validate_session_todos
+from omnigent.planes.session_harness import resolve_session_harness
 from omnigent.policies.types import EvaluationContext
 from omnigent.runner.identity import (
     token_bound_runner_id,
 )
 from omnigent.runner.launch_failure import classify_native_turn_error, diagnose_model_unavailable
-from omnigent.runner.routing import RunnerRouter
+from omnigent.runner.routing import ROUTING_LABEL_KEYS, RoutedRunner, RunnerRouter
 from omnigent.runner.session_init_protocol import build_runner_session_init_payload
 from omnigent.runner.subagent_routing import ROUTING_DECISION_LABEL_KEY
 from omnigent.runner.transports.ws_tunnel.registry import RunnerSession, TunnelRegistry
@@ -122,6 +126,25 @@ from omnigent.runtime import (
     pending_inputs,
 )
 from omnigent.runtime.agent_cache import AgentCache
+from omnigent.runtime.conversation_events import (
+    _optional_error_text as _optional_error_text,
+)
+from omnigent.runtime.conversation_events import (
+    assistant_text_item,
+    normalized_assistant_text,
+)
+from omnigent.runtime.conversation_events import (
+    error_item_from_event as _error_item_from_sse,
+)
+from omnigent.runtime.conversation_events import (
+    persistent_item_from_event as _extract_persistent_item_from_sse,
+)
+from omnigent.runtime.conversation_events import (
+    resource_item_from_event as _resource_event_item_from_sse,
+)
+from omnigent.runtime.conversation_events import (
+    routing_item_from_event as _routing_decision_item_from_sse,
+)
 from omnigent.runtime.policies.engine import PolicyEngine
 from omnigent.runtime.tool_output import cap_tool_output
 from omnigent.server import (
@@ -146,6 +169,7 @@ from omnigent.server.auth import (
     env_var_is_truthy,
 )
 from omnigent.server.background_session_titles import saved_workflow_run_title
+from omnigent.server.child_questions import child_questions_turn_flag
 from omnigent.server.creation_logging import record_runner_connect_wait
 from omnigent.server.host_registry import (
     HostConnection,
@@ -154,6 +178,17 @@ from omnigent.server.host_registry import (
     RunnerExitReports,
 )
 from omnigent.server.journal_markers import record_todo_markers
+from omnigent.server.launch_resolver import (  # noqa: F401
+    AUTO_HARNESS_SENTINEL,
+    _derive_terminal_launch_args_from_spec,
+    _spec_config_flag_explicitly_disabled,
+    _spec_config_flag_explicitly_enabled,
+    _spec_harness,
+    _validate_terminal_launch_args,
+    _validated_spec_smart_routing_harness,
+    canonical_harness_override,
+    require_harness_override_executor,
+)
 from omnigent.server.managed_hosts import (
     MANAGED_SANDBOX_LABEL_NAMESPACE,
     ManagedHostLaunch,
@@ -165,6 +200,7 @@ from omnigent.server.managed_hosts import (
 from omnigent.server.routes._auth_helpers import (
     require_access as _require_access,
 )
+from omnigent.server.routes._errors import session_not_found as _session_not_found
 from omnigent.server.routes._host_worktree import CreatedWorktree
 from omnigent.server.routes._session_create_validation import (
     validate_existing_host_workspace,
@@ -194,7 +230,10 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _CLAUDE_NATIVE_DESCRIPTION_LABEL_KEY,
     _CLAUDE_NATIVE_EDIT_TOOLS,
     _CLAUDE_NATIVE_HARNESS,
+    _CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY,
+    _CLAUDE_NATIVE_OWNER_PERMISSION_MODES,
     _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,
+    _CLAUDE_NATIVE_PERMISSION_MODE_REVISION_LABEL_KEY,
     _CLAUDE_NATIVE_PERMISSION_MODES,
     _CLAUDE_NATIVE_READABLE_PERMISSION_MODES,
     _CLAUDE_NATIVE_REMEMBER_INELIGIBLE_TOOLS,
@@ -281,6 +320,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _pushed_model_options_cache,
     _read_explicit_unread,
     _read_last_seen,
+    _read_state_revision,
     _session_active_response_cache,
     _session_background_agents_cache,
     _session_background_task_count_cache,
@@ -301,6 +341,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _unbound_managed_launch_tasks,
     build_policy_engine,
     deny_sentinel,
+    genie_permission_turn_fields,
     get_agent_cache,
     get_caps,
     get_server_host_registry,
@@ -309,6 +350,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     set_server_runner_router,
     user_session_stream,
 )
+from omnigent.server.runner_session_init import complete_session_init
 from omnigent.server.scheduled import session_triggers
 from omnigent.server.schemas import (
     BackgroundTaskInfo,
@@ -359,12 +401,17 @@ from omnigent.server.schemas import (
     ToolOutputDeltaEvent,
 )
 from omnigent.server.session_instructions import (
+    SessionInstructionsRead,
     current_session_skills,
-    with_session_instructions,
+    read_session_init_payload,
 )
 from omnigent.server.session_metadata_logging import harness_attributes
 from omnigent.server.session_provenance import with_execution_source
-from omnigent.server.startup_inputs import ManagedStartupInputs, StartupInputContext
+from omnigent.server.startup_inputs import (
+    ManagedStartupInputs,
+    StartupInputContext,
+    failed_managed_launch_reason,
+)
 from omnigent.spec.types import (
     AgentSpec,
     Phase,
@@ -377,14 +424,21 @@ from omnigent.stores.conversation_store import (
     FORK_SOURCE_LABEL_KEY,
     MUTED_LABEL_KEY,
     PINNED_LABEL_KEY,
+    PROJECT_IDENTITY_LABEL_KEY,
+    ROLE_LAUNCH_WITHDRAWN_LABEL_KEY,
     RUN_INTERRUPTED_AT_LABEL_KEY,
+    STARTUP_FAILURE_DETAIL_LABEL_KEYS,
+    STARTUP_LABEL,
+    STARTUP_SETTLED_BY_LABEL,
     ConversationNotFoundError,
     NameAlreadyExistsError,
     muted_label_key,
+    runner_seen_is_fresh,
 )
 from omnigent.stores.file_store import FileStore
 from omnigent.stores.host_store import Host, HostStore
 from omnigent.stores.permission_store import PermissionStore
+from omnigent.tools.builtins.session_message import LAUNCH_FAILED_MESSAGE_PREFIX
 from omnigent.util.cost_plan import (
     COST_CONTROL_LABEL_NAMESPACE,
     reserved_cost_control_keys,
@@ -663,23 +717,26 @@ def _claude_native_remember_host(tool_name: str, tool_input: Any) -> str | None:
     return host
 
 
-def _read_state_entry(user_id: str | None, session_id: str) -> tuple[int | None, bool]:
+def _read_state_entry(user_id: str | None, session_id: str) -> tuple[int | None, bool, int | None]:
     """
     Read the caller's read-state for one session, for embedding in the
     per-user ``GET /v1/sessions`` list items.
 
     :param user_id: Authenticated user id, or ``None`` in single-user mode.
     :param session_id: Session/conversation identifier.
-    :returns: ``(last_seen, unread)`` — the wall-clock baseline (or ``None``
-        when the user has never seen the session) and the explicit-unread flag.
+    :returns: ``(last_seen, unread, revision)`` — the wall-clock baseline (or
+        ``None`` when the user has never seen the session), the explicit-unread
+        flag, and the epoch-microsecond revision of the latest write (or
+        ``None`` when there is none).
     """
     key = _discovery_key(user_id)
     last_seen = _read_last_seen.get(key, {}).get(session_id)
     unread = session_id in _read_explicit_unread.get(key, set())
-    return last_seen, unread
+    revision = _read_state_revision.get(session_id, {}).get(key)
+    return last_seen, unread, revision
 
 
-def _set_read_state(user_id: str | None, session_id: str, last_seen: int, unread: bool) -> None:
+def _set_read_state(user_id: str | None, session_id: str, last_seen: int, unread: bool) -> int:
     """
     Set the caller's read-state for one session.
 
@@ -687,15 +744,21 @@ def _set_read_state(user_id: str | None, session_id: str, last_seen: int, unread
     :param session_id: Session/conversation identifier.
     :param last_seen: Wall-clock baseline in seconds.
     :param unread: Whether the session is explicitly flagged unread.
+    :returns: The epoch-microsecond revision assigned to this write, strictly
+        greater than the session's previous revision for this user.
     """
     key = _discovery_key(user_id)
     _read_last_seen.setdefault(key, {})[session_id] = last_seen
+    revisions = _read_state_revision.setdefault(session_id, {})
+    revision = max(now_epoch_us(), revisions.get(key, 0) + 1)
+    revisions[key] = revision
     if unread:
         _read_explicit_unread.setdefault(key, set()).add(session_id)
     else:
         unread_set = _read_explicit_unread.get(key)
         if unread_set is not None:
             unread_set.discard(session_id)
+    return revision
 
 
 def _prune_session_read_state(session_id: str) -> None:
@@ -716,6 +779,7 @@ def _prune_session_read_state(session_id: str) -> None:
         seen.pop(session_id, None)
     for unread in _read_explicit_unread.values():
         unread.discard(session_id)
+    _read_state_revision.pop(session_id, None)
 
 
 def _discovery_key(user_id: str | None) -> str:
@@ -1236,6 +1300,33 @@ def _client_supplied_hook_elicitation_id(
     return raw
 
 
+def _refuse_foreign_harness_elicitation(elicitation_id: str, session_id: str) -> None:
+    """
+    Refuse a hook call whose ``elicitation_id`` another session has pending.
+
+    Called by the shared harness wait before it registers the id, so every hook
+    route that passes a caller-chosen id is covered. Re-parking under the same
+    session is allowed.
+
+    :param elicitation_id: The id the call would park, e.g. ``"elicit_agy_" + 32 hex``.
+    :param session_id: The calling session, e.g. ``"conv_abc123"``.
+    :raises OmnigentError: 400 when another session owns the id.
+    """
+    owner = _harness_elicitation_owners.get(elicitation_id)
+    if owner is None or owner == session_id:
+        return
+    _logger.warning(
+        "Harness elicitation hook for session %s named elicitation_id %r pending for session %s",
+        session_id,
+        elicitation_id,
+        owner,
+    )
+    raise OmnigentError(
+        "Hook 'elicitation_id' is pending for another session.",
+        code=ErrorCode.INVALID_INPUT,
+    )
+
+
 #: The Claude permission hook mints this id from 128 random bits for each prompt
 #: and re-sends it only for that prompt, so a verdict stored under it answers it.
 _PER_PROMPT_ELICITATION_ID_RE = re.compile(r"^elicit_claude_[0-9a-f]{32}$")
@@ -1318,6 +1409,10 @@ def _consume_pre_resolved_harness_elicitation(
         # fails closed too: drop the tombstone and let the new prompt be
         # published — the safe cost is one re-ask, never a stale
         # approval gating a new question.
+        return None
+    # Parent verdicts remain provisional until runner delivery commits the claim.
+    if tombstone.question_claim is not None:
+        _harness_pre_resolved_elicitations[elicitation_id] = tombstone
         return None
     # A Claude hook mints a unique ID for each prompt. Keep its original
     # verdict through multiple lost replies without extending its lifetime.
@@ -1429,21 +1524,46 @@ class _SharedSseEncodings:
         self._max_entries = max_entries
         self._max_chars = max_chars
         self._chars = 0
-        self._entries: OrderedDict[int, tuple[dict[str, Any], str]] = OrderedDict()
+        self._entries: OrderedDict[tuple[int, bool], tuple[dict[str, Any], str]] = OrderedDict()
 
-    def encode(self, event: dict[str, Any], event_type: str) -> str:
+    def encode(
+        self, event: dict[str, Any], event_type: str, *, without_bound_device: bool = False
+    ) -> str:
         """Validate and format *event* once; return the cached string after that.
 
         :param event: A published session-stream event dict.
         :param event_type: Its ``type``.
+        :param without_bound_device: Encode the view of a browser action for viewers who
+            don't own the session, without its bound desktop. A browser action naming a
+            device is encoded once, without it; the owner's view swaps in just the device.
         :returns: The SSE message for the wire, as :func:`_format_sse` writes it.
         """
-        key = id(event)
+        device = event.get("bound_device") if event_type == "browser.action_request" else None
+        if device is None:
+            return self._cached(event, False, lambda: self._format(event, event_type))
+        redacted = self._cached(
+            event, True, lambda: self._format(event, event_type, bound_device=None)
+        )
+        if without_bound_device:
+            return redacted
+        return self._cached(
+            event,
+            False,
+            lambda: _with_bound_device(redacted, device) or self._format(event, event_type),
+        )
+
+    @staticmethod
+    def _format(event: dict[str, Any], event_type: str, **overrides: Any) -> str:
+        payload = _SERVER_STREAM_EVENT_ADAPTER.validate_python(event).model_dump()
+        payload.update(overrides)
+        return _format_sse(event_type, payload)
+
+    def _cached(self, event: dict[str, Any], variant: bool, build: Callable[[], str]) -> str:
+        key = (id(event), variant)
         entry = self._entries.get(key)
         if entry is not None and entry[0] is event:
             return entry[1]
-        validated = _SERVER_STREAM_EVENT_ADAPTER.validate_python(event)
-        wire = _format_sse(event_type, validated.model_dump())
+        wire = build()
         if len(wire) <= self._max_chars:
             if entry is not None:
                 self._chars -= len(self._entries.pop(key)[1])
@@ -1452,6 +1572,19 @@ class _SharedSseEncodings:
             while len(self._entries) > self._max_entries or self._chars > self._max_chars:
                 self._chars -= len(self._entries.popitem(last=False)[1][1])
         return wire
+
+
+# ``bound_device`` is the browser action's last field, so its device-free encoding ends
+# with this, and the owner's view replaces only it.
+_UNBOUND_DEVICE_SUFFIX: Final[str] = '"bound_device": null}\n\n'
+
+
+def _with_bound_device(redacted: str, device: str) -> str | None:
+    """The owner's encoding of a browser action, from the one without its device;
+    ``None`` if that encoding doesn't end with the field."""
+    if not redacted.endswith(_UNBOUND_DEVICE_SUFFIX):
+        return None
+    return redacted[: -len(_UNBOUND_DEVICE_SUFFIX)] + f'"bound_device": {json.dumps(device)}}}\n\n'
 
 
 _shared_sse_encodings = _SharedSseEncodings(max_entries=256, max_chars=64 * 1024 * 1024)
@@ -1527,10 +1660,10 @@ def _owner_from_grants(grants: list[SessionPermission]) -> str | None:
 
     :param grants: All grants for the session, as returned by
         ``permission_store.list_for_sessions()[conv_id]``.
-    :returns: The ``user_id`` of the first grant whose level is at least
+    :returns: The ``user_id`` of the first grant whose level is
         :data:`LEVEL_OWNER`, or ``None`` if no such grant exists.
     """
-    return next((g.user_id for g in grants if g.level >= LEVEL_OWNER), None)
+    return next((g.user_id for g in grants if g.level == LEVEL_OWNER), None)
 
 
 def _session_status_from_cache(
@@ -1957,6 +2090,33 @@ class SessionLiveness:
     host_version: str | None = None
 
 
+def runner_tunnel_is_up(
+    runner_id: str | None,
+    runner_last_seen: int | None,
+    tunnel_registry: Any,
+    *,
+    now: int | None = None,
+) -> bool:
+    """Whether a bound runner's tunnel is registered here or fresh on the row.
+
+    The strict ``runner_online`` signal of :class:`SessionLiveness`.
+
+    :param runner_id: The session's runner binding, or ``None`` when unbound.
+    :param runner_last_seen: The row's ``runner_last_seen`` stamp, epoch seconds.
+    :param tunnel_registry: This replica's runner tunnel registry.
+    :param now: Epoch seconds to judge freshness against; defaults to now.
+    :returns: ``True`` when a runner is bound and its tunnel is up.
+    """
+    if runner_id is None:
+        return False
+    if tunnel_registry.get(runner_id) is not None:
+        return True
+    # Another replica may hold the tunnel: it stamps ``runner_last_seen`` on
+    # connect and a periodic sweep, and clears it on graceful disconnect. An
+    # ungraceful death goes stale and self-corrects after the TTL.
+    return runner_seen_is_fresh(runner_last_seen, now=now)
+
+
 async def _apply_liveness_to_items(
     items: list[SessionListItem],
     liveness_lookup: Callable[[list[str]], dict[str, SessionLiveness]] | None,
@@ -2048,11 +2208,32 @@ def _targeted_elicitation_event(
     return mirrored
 
 
+def _untargeted_elicitation_event(event: dict[str, Any]) -> dict[str, Any]:
+    """
+    Return ``event`` without an externally supplied ``params.target_session_id``.
+
+    Runner streams are not trusted to name a resolve target; only
+    :func:`_targeted_elicitation_event` sets one.
+
+    :param event: ``response.elicitation_request`` event received from
+        outside the server, e.g. from a runner stream.
+    :returns: ``event`` itself when it names no target, else a shallow
+        copy whose ``params`` omit the target.
+    """
+    params = event.get("params")
+    if not isinstance(params, dict) or params.get("target_session_id") is None:
+        return event
+    untargeted = dict(event)
+    untargeted["params"] = {k: v for k, v in params.items() if k != "target_session_id"}
+    return untargeted
+
+
 def _ancestor_session_ids(
     conv_store: ConversationStore,
     session_id: str,
     *,
     roots: dict[str, str] | None = None,
+    conversations: dict[str, Conversation] | None = None,
 ) -> list[str]:
     """
     Return ancestor session ids for a session, nearest parent first.
@@ -2062,12 +2243,15 @@ def _ancestor_session_ids(
         ``"conv_child123"``.
     :param roots: When given, receives the ``root_conversation_id`` of
         each session the walk reads, keyed by the id it was read under.
+    :param conversations: Receives loaded rows for reuse by the publication's caller.
     :returns: Ancestor ids in parent-to-root order. Empty when the
         session is top-level or missing.
     """
     ancestors: list[str] = []
     seen = {session_id}
     current = conv_store.get_conversation(session_id)
+    if conversations is not None and current is not None:
+        conversations[current.id] = current
     if roots is not None and current is not None:
         roots[session_id] = current.root_conversation_id
     while current is not None and current.parent_conversation_id is not None:
@@ -2077,6 +2261,8 @@ def _ancestor_session_ids(
         ancestors.append(parent_id)
         seen.add(parent_id)
         current = conv_store.get_conversation(parent_id)
+        if conversations is not None and current is not None:
+            conversations[current.id] = current
         if roots is not None and current is not None:
             roots[parent_id] = current.root_conversation_id
     return ancestors
@@ -2091,7 +2277,9 @@ def _publish_elicitation_request_to_ancestors(
     conv_store: ConversationStore,
     session_id: str,
     event: dict[str, Any],
-) -> None:
+    *,
+    conversations: dict[str, Conversation] | None = None,
+) -> list[str]:
     """
     Mirror a child elicitation request into each ancestor stream.
 
@@ -2100,14 +2288,18 @@ def _publish_elicitation_request_to_ancestors(
         e.g. ``"conv_child123"``.
     :param event: Event whose ``elicitation_id`` selects the child's current
         entry; mirrored as-is only when it has no id.
+    :param conversations: Receives the rows loaded while finding ancestors.
+    :returns: Ancestors that received the card, reused for assignment updates.
     """
     roots: dict[str, str] = {}
-    ancestor_ids = _ancestor_session_ids(conv_store, session_id, roots=roots)
+    ancestor_ids = _ancestor_session_ids(
+        conv_store, session_id, roots=roots, conversations=conversations
+    )
     # A recorded root lets snapshots of other trees skip a pending session unread.
     if session_id in roots:
         pending_elicitations.record_root(session_id, roots[session_id])
     if not ancestor_ids:
-        return
+        return []
     elicitation_id = event.get("elicitation_id")
     with _ancestor_elicitation_mirror_lock:
         if isinstance(elicitation_id, str) and elicitation_id:
@@ -2115,13 +2307,14 @@ def _publish_elicitation_request_to_ancestors(
             # resolution may have landed while this mirror waited for a thread.
             current = pending_elicitations.lookup(elicitation_id, conversation_id=session_id)
             if current is None:
-                return
+                return []
             event = current[1]
         mirrored = _targeted_elicitation_event(event, target_session_id=session_id)
         for ancestor_id in ancestor_ids:
             session_stream.publish(ancestor_id, mirrored)
             if ancestor_id in roots:
                 pending_elicitations.record_root(ancestor_id, roots[ancestor_id])
+    return ancestor_ids
 
 
 def _publish_elicitation_resolved_to_ancestors(
@@ -2130,6 +2323,8 @@ def _publish_elicitation_resolved_to_ancestors(
     elicitation_id: str,
     action: str | None = None,
     reason: str | None = None,
+    *,
+    ancestor_ids: tuple[str, ...] | None = None,
 ) -> None:
     """
     Mirror an elicitation-resolved event into each ancestor stream.
@@ -2144,11 +2339,13 @@ def _publish_elicitation_resolved_to_ancestors(
     :param reason: Optional no-verdict reason carried through to the
         mirrors; see :func:`_publish_elicitation_resolved`.
     """
-    ancestor_ids = _ancestor_session_ids(conv_store, session_id)
+    ancestors = (
+        _ancestor_session_ids(conv_store, session_id) if ancestor_ids is None else ancestor_ids
+    )
     with _ancestor_elicitation_mirror_lock:
         if pending_elicitations.lookup(elicitation_id, conversation_id=session_id) is not None:
             return  # The child re-asked under this id; its request mirror owns the card.
-        for ancestor_id in ancestor_ids:
+        for ancestor_id in ancestors:
             _publish_elicitation_resolved(
                 ancestor_id, elicitation_id, action=action, reason=reason
             )
@@ -2486,94 +2683,7 @@ def _resolve_harness(*args: Any, **kwargs: Any) -> str | None:
     return _facade._resolve_harness(*args, **kwargs)
 
 
-def _resolve_harness_impl(
-    conv: Conversation | None,
-    *,
-    agent_store: AgentStore | None = None,
-    agent_cache: AgentCache | None = None,
-    agents_by_id: Mapping[str, Agent] | None = None,
-    agent: Agent | None = None,
-) -> str | None:
-    """
-    Resolve the canonical harness for a conversation's bound agent.
-
-    Mirrors :func:`_resolve_llm_model`: loads the parsed spec via the agent
-    cache and returns the executor's harness
-    (``executor.config["harness"]``, else ``executor.type``), canonicalized.
-    Surfacing this on :class:`SessionResponse` lets the REPL render the
-    active credential for the correct provider *family* — anthropic for
-    claude-sdk, openai for codex / openai-agents — instead of guessing the
-    family from the model string (which is wrong when the agent declares no
-    model, e.g. a generic-provider launcher).
-
-    :param conv: The conversation entity, or ``None``.
-    :param agent_store: Optional store for resolving the bound agent.
-    :param agent_cache: Optional cache for loading the bound agent spec.
-    :param agents_by_id: Optional preloaded agents, avoiding per-session store reads.
-    :param agent: The bound agent row when the caller already holds it, so
-        the store is not read again. Ignored unless it is ``conv``'s agent.
-    :returns: The canonical harness (e.g. ``"openai-agents"`` or
-        ``"claude-sdk"``), or ``None`` when unavailable.
-    """
-    if conv is None:
-        return None
-    # A persisted per-session override (validated + canonicalized at
-    # create) wins over the spec's declared harness, so the snapshot
-    # reports what the runner actually spawns.
-    if conv.harness_override:
-        return conv.harness_override
-    if conv.agent_id is None:
-        return None
-    try:
-        from omnigent.harness_aliases import canonicalize_harness
-        from omnigent.runtime import get_agent_cache
-
-        if agents_by_id is not None:
-            agent = agents_by_id.get(conv.agent_id)
-        elif agent is None or agent.id != conv.agent_id:
-            if agent_store is None:
-                from omnigent.runtime._globals import _agent_store
-
-                agent_store = _agent_store
-            if agent_store is None:
-                return None
-            agent = agent_store.get(conv.agent_id)
-        if agent is None:
-            return None
-        if agent_cache is None:
-            agent_cache = get_agent_cache()
-        spec = agent_cache.load_spec(
-            agent.id, agent.bundle_location, expand_env=agent.operator_authored
-        )
-        executor = spec.executor
-        # For a bundled-agent head sub-agent, report the HEAD's own harness,
-        # not the bundle brain's — `harness` is this session's provider family
-        # (a gpt head runs codex, not the claude-sdk brain). Falls back to the
-        # brain harness when the head declares none or can't be matched.
-        if conv.sub_agent_name:
-            from omnigent.runtime.workflow import _find_spec_by_name
-
-            sub = _find_spec_by_name(spec, conv.sub_agent_name)
-            if sub is not None:
-                executor = sub.executor
-        harness = (
-            executor.config.get("harness") or spec.executor.config.get("harness") or executor.type
-        )
-        return canonicalize_harness(harness) or harness
-    # UUID bind failures are wrapped by SQLAlchemy; do not hide broader DB errors.
-    except (
-        KeyError,
-        AttributeError,
-        ValueError,
-        ImportError,
-        OSError,
-        RuntimeError,
-        StatementError,
-        # A corrupt/unparseable cached bundle (e.g. a spec-load race) must
-        # degrade the same as a missing agent, not crash the caller.
-        OmnigentError,
-    ):
-        return None
+_resolve_harness_impl = resolve_session_harness
 
 
 def _validated_harness_override(value: str | None, agent: Agent) -> str | None:
@@ -2595,27 +2705,9 @@ def _validated_harness_override(value: str | None, agent: Agent) -> str | None:
     """
     if value is None:
         return None
-    from omnigent.harness_aliases import canonicalize_harness
     from omnigent.runtime import get_agent_cache
-    from omnigent.spec._omnigent_compat import (
-        OMNIGENT_EXECUTOR_TYPE,
-        OMNIGENT_HARNESSES,
-    )
 
-    canonical = canonicalize_harness(value) or value
-    if canonical not in OMNIGENT_HARNESSES:
-        raise OmnigentError(
-            f"invalid harness_override: must be one of "
-            f"{sorted(OMNIGENT_HARNESSES)}, got {value!r}",
-            code=ErrorCode.INVALID_INPUT,
-        )
-    # The runner owns ACP configuration; the server only validates its syntax.
-    namespaced_acp = value.startswith("acp:")
-    if namespaced_acp and not re.fullmatch(r"acp:[a-z0-9]+(?:-[a-z0-9]+)*", value):
-        raise OmnigentError(
-            f"invalid harness_override: invalid ACP agent identifier {value!r}",
-            code=ErrorCode.INVALID_INPUT,
-        )
+    canonical = canonical_harness_override(value)
     try:
         loaded = get_agent_cache().load(
             agent.id, agent.bundle_location, expand_env=agent.operator_authored
@@ -2626,15 +2718,8 @@ def _validated_harness_override(value: str | None, agent: Agent) -> str | None:
             f"agent {agent.name!r} failed to load: {exc}",
             code=ErrorCode.INVALID_INPUT,
         ) from exc
-    executor_type = loaded.spec.executor.type
-    if executor_type != OMNIGENT_EXECUTOR_TYPE:
-        raise OmnigentError(
-            f"harness_override only applies to executor.type "
-            f"{OMNIGENT_EXECUTOR_TYPE!r} agents; agent {agent.name!r} "
-            f"declares executor.type {executor_type!r}",
-            code=ErrorCode.INVALID_INPUT,
-        )
-    return value if namespaced_acp else canonical
+    require_harness_override_executor(agent, loaded.spec)
+    return canonical
 
 
 def _validated_harness_override_executor_type(agent: Agent) -> None:
@@ -2648,7 +2733,6 @@ def _validated_harness_override_executor_type(agent: Agent) -> None:
         omnigent executor type or the bundle cannot be loaded.
     """
     from omnigent.runtime import get_agent_cache
-    from omnigent.spec._omnigent_compat import OMNIGENT_EXECUTOR_TYPE
 
     try:
         loaded = get_agent_cache().load(
@@ -2660,61 +2744,7 @@ def _validated_harness_override_executor_type(agent: Agent) -> None:
             f"agent {agent.name!r} failed to load: {exc}",
             code=ErrorCode.INVALID_INPUT,
         ) from exc
-    executor_type = loaded.spec.executor.type
-    if executor_type != OMNIGENT_EXECUTOR_TYPE:
-        raise OmnigentError(
-            f"harness_override 'auto' only applies to executor.type "
-            f"{OMNIGENT_EXECUTOR_TYPE!r} agents; agent {agent.name!r} "
-            f"declares executor.type {executor_type!r}",
-            code=ErrorCode.INVALID_INPUT,
-        )
-
-
-#: ``executor.config`` key by which a spec hands its brain harness to Smart
-#: Routing. ``auto`` is the only accepted value.
-SMART_ROUTING_HARNESS_CONFIG_KEY = "smart_routing_harness"
-
-#: The ``harness_override`` sentinel meaning "the router picks the harness".
-AUTO_HARNESS_SENTINEL = "auto"
-
-
-def _validated_spec_smart_routing_harness(spec: AgentSpec) -> str | None:
-    """
-    Read a spec's opt-in for routing its own brain harness.
-
-    A spec that pins ``executor.config.harness`` also pins the family every
-    sub-agent is routed within, so a cross-family sub-agent cannot stay on its
-    declared harness. ``smart_routing_harness: auto`` lets such a spec keep its
-    pin for a normal session and hand the harness to the router when Smart
-    Routing is on.
-
-    Validated on the same rules as :func:`_validated_harness_override`: the
-    value must be the ``"auto"`` sentinel, and only an ``executor.type:
-    omnigent`` spec has a swappable brain harness to give away.
-
-    :param spec: The bound agent's parsed spec.
-    :returns: ``"auto"`` when the spec opts in, else ``None``.
-    :raises OmnigentError: ``invalid_input`` for any other value, or for the
-        key on a non-omnigent executor type.
-    """
-    from omnigent.spec._omnigent_compat import OMNIGENT_EXECUTOR_TYPE
-
-    value = spec.executor.config.get(SMART_ROUTING_HARNESS_CONFIG_KEY)
-    if value is None:
-        return None
-    key = f"executor.config.{SMART_ROUTING_HARNESS_CONFIG_KEY}"
-    if value != AUTO_HARNESS_SENTINEL:
-        raise OmnigentError(
-            f"invalid {key}: must be {AUTO_HARNESS_SENTINEL!r}, got {value!r}",
-            code=ErrorCode.INVALID_INPUT,
-        )
-    if spec.executor.type != OMNIGENT_EXECUTOR_TYPE:
-        raise OmnigentError(
-            f"{key} only applies to executor.type {OMNIGENT_EXECUTOR_TYPE!r} "
-            f"agents; this spec declares executor.type {spec.executor.type!r}",
-            code=ErrorCode.INVALID_INPUT,
-        )
-    return AUTO_HARNESS_SENTINEL
+    require_harness_override_executor(agent, loaded.spec, auto=True)
 
 
 def _utc_day(epoch_seconds: int) -> str:
@@ -3414,17 +3444,22 @@ async def _persist_external_permission_mode_change(
     """
     Persist a pane-observed claude-native permission mode as a session label.
 
-    The forwarder reports startup and observed shifts separately: a saved
-    label can outlive the process that observed it. Unlike the PATCH path,
-    this needs no runner confirmation because the pane is the source.
+    For ordinary sessions a pane report is not an owner action. It may update the displayed mode,
+    report ``unknown`` after the debounce, and persist a downgrade to a safe
+    mode (``default``/``plan``). It never writes the owner launch memory or an
+    approval-skipping launch mode, which only an authenticated owner action
+    grants. A failed revision compare-and-set raises a conflict so the forwarder
+    retries, and the launch-args write re-reads the row first.
+    Identity roles persist only observed narrowing of their stored approval-asking mode.
 
     :param session_id: Session/conversation identifier, e.g. ``"conv_abc123"``.
     :param conv: Conversation row for ``session_id`` at the route boundary.
-    :param body: Event body; ``data.permission_mode`` must be a mode the pane
-        footer can report (the switchable modes plus ``bypassPermissions``).
+    :param body: Event body; ``data.permission_mode`` must be ``unknown`` or a
+        mode the pane footer can report (the switchable modes plus ``bypassPermissions``).
     :param conversation_store: Store used to upsert the mode label.
     :returns: None.
-    :raises OmnigentError: If ``data.permission_mode`` is missing or unsupported.
+    :raises OmnigentError: If ``data.permission_mode`` is missing or unsupported,
+        or the stored mode changed under the report (a retryable conflict).
     """
     raw_mode = body.data.get("permission_mode")
     if not isinstance(raw_mode, str) or not raw_mode.strip():
@@ -3434,20 +3469,24 @@ async def _persist_external_permission_mode_change(
             code=ErrorCode.INVALID_INPUT,
         )
     mode = raw_mode.strip()
-    if mode not in _CLAUDE_NATIVE_READABLE_PERMISSION_MODES:
+    if mode != "unknown" and mode not in _CLAUDE_NATIVE_READABLE_PERMISSION_MODES:
         raise OmnigentError(
             "external_permission_mode_change requires data.permission_mode in "
             f"{sorted(_CLAUDE_NATIVE_READABLE_PERMISSION_MODES)}; got {mode!r}",
             code=ErrorCode.INVALID_INPUT,
         )
     from omnigent.factory.role_launch import (
+        ROLE_PERMISSION_MODE_LABEL_KEY,
+        role_observed_permission_args,
         role_permission_args,
         role_relaunch_args,
         role_requires_approval,
     )
 
     if role_requires_approval(conv.labels):
-        role_permission_args("claude-native", mode)
+        # ``unknown`` is not a launch mode; the role's stored args are still validated.
+        if mode != "unknown":
+            role_permission_args("claude-native", mode)
         role_relaunch_args("claude-native", conv.labels, conv.terminal_launch_args)
 
     # Legacy forwarders omit provenance; their reports may be passive startup
@@ -3458,25 +3497,84 @@ async def _persist_external_permission_mode_change(
             "external_permission_mode_change requires data.initial_observation to be a boolean",
             code=ErrorCode.INVALID_INPUT,
         )
+    if mode == "unknown":
+        if conv.labels.get(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY) != mode:
+            changed = await asyncio.to_thread(
+                conversation_store.set_labels_if_match,
+                session_id,
+                {
+                    _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY: conv.labels.get(
+                        _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY
+                    ),
+                    _CLAUDE_NATIVE_PERMISSION_MODE_REVISION_LABEL_KEY: conv.labels.get(
+                        _CLAUDE_NATIVE_PERMISSION_MODE_REVISION_LABEL_KEY
+                    ),
+                },
+                {
+                    _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY: mode,
+                    _CLAUDE_NATIVE_PERMISSION_MODE_REVISION_LABEL_KEY: secrets.token_hex(16),
+                },
+            )
+            if not changed:
+                raise OmnigentError(
+                    "external_permission_mode_change was based on a stale mode; retry",
+                    code=ErrorCode.CONFLICT,
+                )
+            _publish_permission_mode(session_id, mode)
+        return
+    # Observations may narrow a role; only the owner picker may persist escalation.
     merged_args = _merge_claude_permission_launch_args(
         conv.terminal_launch_args,
         mode,
         add_if_missing=not initial_observation,
     )
+    identity_role = (
+        PROJECT_IDENTITY_LABEL_KEY in conv.labels and conv.parent_conversation_id is None
+    )
+    if identity_role:
+        merged_args = role_observed_permission_args(
+            "claude-native", conv.labels, conv.terminal_launch_args, mode
+        )
+    labels_to_set: dict[str, str] = {
+        _CLAUDE_NATIVE_PERMISSION_MODE_REVISION_LABEL_KEY: secrets.token_hex(16)
+    }
+    if identity_role and merged_args != conv.terminal_launch_args:
+        labels_to_set[_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY] = mode
+        labels_to_set[ROLE_PERMISSION_MODE_LABEL_KEY] = mode
+    if conv.labels.get(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY) != mode:
+        labels_to_set[_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY] = mode
+    changed = await asyncio.to_thread(
+        conversation_store.set_labels_if_match,
+        session_id,
+        {
+            _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY: conv.labels.get(
+                _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY
+            ),
+            _CLAUDE_NATIVE_PERMISSION_MODE_REVISION_LABEL_KEY: conv.labels.get(
+                _CLAUDE_NATIVE_PERMISSION_MODE_REVISION_LABEL_KEY
+            ),
+        },
+        labels_to_set,
+    )
+    if not changed:
+        raise OmnigentError(
+            "external_permission_mode_change was based on a stale mode; retry",
+            code=ErrorCode.CONFLICT,
+        )
+    if conv.terminal_launch_args != merged_args:
+        # Re-read after the label commit so args derived from the pre-commit
+        # snapshot cannot overwrite a newer owner selection.
+        fresh = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+        if fresh is None or fresh.terminal_launch_args != conv.terminal_launch_args:
+            merged_args = conv.terminal_launch_args
     if conv.terminal_launch_args != merged_args:
         await asyncio.to_thread(
-            conversation_store.update_conversation,
+            conversation_store.update_conversation_with_changes,
             session_id,
             terminal_launch_args=merged_args,
         )
-    if conv.labels.get(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY) == mode:
-        return
-    await asyncio.to_thread(
-        conversation_store.set_labels,
-        session_id,
-        {_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY: mode},
-    )
-    _publish_permission_mode(session_id, mode)
+    if _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY in labels_to_set:
+        _publish_permission_mode(session_id, mode)
 
 
 async def _persist_external_codex_approval_mode_change(
@@ -3502,16 +3600,27 @@ async def _persist_external_codex_approval_mode_change(
             code=ErrorCode.INVALID_INPUT,
         )
     from omnigent.factory.role_launch import (
+        ROLE_PERMISSION_CONFIG_LABEL_KEY,
+        ROLE_PERMISSION_MODE_LABEL_KEY,
         role_codex_report_args,
+        role_observed_permission_args,
         role_permission_args,
         role_relaunch_args,
         role_requires_approval,
     )
+    from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
 
     is_role = role_requires_approval(conv.labels)
     if is_role and raw_mode is not None:
         role_permission_args("codex-native", raw_mode)
+        if (
+            raw_args is None
+            and PROJECT_IDENTITY_LABEL_KEY in conv.labels
+            and conv.parent_conversation_id is None
+        ):
+            raw_args = role_permission_args("codex-native", raw_mode)
 
+    terminal_launch_args = conv.terminal_launch_args
     if raw_args is not None:
         if not isinstance(raw_args, list):
             raise OmnigentError(
@@ -3537,13 +3646,47 @@ async def _persist_external_codex_approval_mode_change(
             terminal_launch_args = role_relaunch_args(
                 "codex-native", conv.labels, terminal_launch_args
             )
+            if PROJECT_IDENTITY_LABEL_KEY in conv.labels and conv.parent_conversation_id is None:
+                observed_mode = next(
+                    mode
+                    for mode, canonical in PERMISSION_LAUNCH_ARGS["codex-native"].items()
+                    if canonical == terminal_launch_args
+                )
+                terminal_launch_args = role_observed_permission_args(
+                    "codex-native", conv.labels, conv.terminal_launch_args, observed_mode
+                )
         if conv.terminal_launch_args != terminal_launch_args:
-            await asyncio.to_thread(
-                conversation_store.update_conversation,
-                session_id,
-                terminal_launch_args=terminal_launch_args,
-            )
+            if is_role:
+                changed = await asyncio.to_thread(
+                    conversation_store.set_labels_if_match,
+                    session_id,
+                    {},
+                    {},
+                    terminal_launch_args=terminal_launch_args,
+                    expected_terminal_launch_args=conv.terminal_launch_args,
+                )
+                if not changed:
+                    return
+            else:
+                await asyncio.to_thread(
+                    conversation_store.update_conversation,
+                    session_id,
+                    terminal_launch_args=terminal_launch_args,
+                )
+    identity_role = (
+        PROJECT_IDENTITY_LABEL_KEY in conv.labels and conv.parent_conversation_id is None
+    )
+    launch_labels = {}
+    if identity_role and ROLE_PERMISSION_CONFIG_LABEL_KEY in conv.labels and raw_args is not None:
+        for mode, canonical in PERMISSION_LAUNCH_ARGS["codex-native"].items():
+            if canonical == terminal_launch_args:
+                launch_labels[ROLE_PERMISSION_MODE_LABEL_KEY] = mode
+                break
     if raw_mode is None:
+        if launch_labels and any(
+            conv.labels.get(key) != value for key, value in launch_labels.items()
+        ):
+            await asyncio.to_thread(conversation_store.set_labels, session_id, launch_labels)
         return
     if raw_mode not in CODEX_NATIVE_PERMISSION_VALUES:
         raise OmnigentError(
@@ -3551,12 +3694,14 @@ async def _persist_external_codex_approval_mode_change(
             f"{sorted(CODEX_NATIVE_PERMISSION_VALUES)}; got {raw_mode!r}",
             code=ErrorCode.INVALID_INPUT,
         )
-    if conv.labels.get(_CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY) == raw_mode:
+    if conv.labels.get(_CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY) == raw_mode and all(
+        conv.labels.get(key) == value for key, value in launch_labels.items()
+    ):
         return
     await asyncio.to_thread(
         conversation_store.set_labels,
         session_id,
-        {_CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY: raw_mode},
+        {_CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY: raw_mode, **launch_labels},
     )
     _publish_codex_approval_mode(session_id, raw_mode)
 
@@ -3605,24 +3750,78 @@ def _strip_claude_permission_launch_arg(args: list[str]) -> tuple[list[str], boo
     return stripped, had_flag
 
 
+def _claude_native_args_pin_mode(args: list[str] | None) -> str | None:
+    """Return the mode Claude Code launches in with *args*, using the launcher's parser."""
+    from omnigent.harnesses.claude_native.bridge import (  # noqa: FlagLocalImports
+        claude_launch_permission_mode,
+    )
+
+    return claude_launch_permission_mode(args)
+
+
+def _claude_native_owner_mode_from_args(args: list[str] | None) -> str | None:
+    """Return the approval-skipping or auto-accept mode explicitly selected in args, if any."""
+    mode = _claude_native_args_pin_mode(args)
+    return mode if mode in _CLAUDE_NATIVE_OWNER_PERMISSION_MODES else None
+
+
+def _labels_with_remembered_launch_mode(
+    labels: dict[str, str] | None, args: list[str] | None, *, explicitly_selected: bool
+) -> dict[str, str] | None:
+    """
+    Merge the remembered owner mode into a create's label map.
+
+    Only a trusted owner-controlled choice can create launch memory; launch
+    args alone do not establish it.
+
+    :param labels: The create's label map, or ``None``.
+    :param args: The create's validated launch args.
+    :param explicitly_selected: Whether the request supplied the choice.
+    :returns: The merged label map, or ``None`` when both are empty.
+    """
+    merged = dict(labels or {})
+    merged.pop(_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY, None)
+    owner_mode = _claude_native_owner_mode_from_args(args) if explicitly_selected else None
+    if owner_mode is not None:
+        merged[_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY] = owner_mode
+    return merged or None
+
+
+def _remembered_claude_continuation_mode(
+    labels: dict[str, str], args: list[str] | None
+) -> str | None:
+    """Keep continuation provenance only while the source args still pin that mode."""
+    mode = labels.get(_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY)
+    return mode if mode and _claude_native_owner_mode_from_args(args) == mode else None
+
+
+def _claude_launch_memory_labels_for_mode(conv: Conversation, mode: str) -> dict[str, str] | None:
+    """Remember a confirmed owner selection, clearing memory for safe modes."""
+    wanted = mode if mode in _CLAUDE_NATIVE_OWNER_PERMISSION_MODES else ""
+    current = conv.labels.get(_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY) or ""
+    return {_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY: wanted} if current != wanted else None
+
+
 def _merge_claude_permission_launch_args(
     existing_args: list[str] | None,
     mode: str,
     *,
     add_if_missing: bool = False,
 ) -> list[str] | None:
-    """Persist a Claude permission mode in the args used for relaunch.
+    """Persist only a safe-mode downgrade observed in the pane.
 
-    Explicit selections and observed live transitions add the flag even if
-    launch used a settings default. An initial footer observation only updates
-    an existing flag, so merely observing startup does not pin that default.
-    Selecting Manual pins ``default`` too: a selection overrides later settings edits.
+    An observed mode other than ``default`` or ``plan`` never reaches the launch
+    args: it is honored for the live session alone, and relaunching into it
+    needs the owner's authenticated choice. ``add_if_missing`` is false for a
+    startup observation, which must not pin a mode the owner never selected.
 
     :param existing_args: Current launch args, or ``None``.
-    :param mode: Confirmed permission mode, e.g. ``"auto"``.
+    :param mode: Observed permission mode, e.g. ``"plan"``.
     :param add_if_missing: Whether a mode selection requires adding the flag.
     :returns: Updated args preserving other flags, or the unchanged input.
     """
+    if mode not in {"default", "plan"}:
+        return existing_args
     stripped, had_flag = _strip_claude_permission_launch_arg(list(existing_args or ()))
     if not had_flag and not add_if_missing:
         return existing_args
@@ -3682,13 +3881,43 @@ def _drop_claude_launch_args_from_another_host(
     source_host_id = routing_host_id(source, conversation_store)
     if copied != source_args or source_host_id is None or source_host_id == conv.host_id:
         return conv
-    mode = conv.labels.get(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY)
-    kept: list[str] = (
-        ["--permission-mode", mode]
-        if mode is not None and mode in _CLAUDE_NATIVE_PERMISSION_MODES
-        else []
+    # The pane's observed mode can only lower the rebuilt mode. An approval-skipping
+    # mode comes from owner memory that matches the stored args, or from the stored
+    # args alone when no memory exists.
+    observed = conv.labels.get(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY)
+    stored_mode = _claude_native_args_pin_mode(conv.terminal_launch_args)
+    remembered = conv.labels.get(_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY)
+    memory_absent = _CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY not in conv.labels
+    if observed in {"default", "plan"}:
+        mode: str | None = observed
+    elif (
+        remembered
+        and remembered in _CLAUDE_NATIVE_PERMISSION_MODES
+        and remembered == _claude_native_owner_mode_from_args(conv.terminal_launch_args)
+    ):
+        mode = remembered
+    elif (memory_absent and stored_mode in {"auto", "acceptEdits"}) or stored_mode in {
+        "default",
+        "plan",
+    }:
+        mode = stored_mode
+    else:
+        mode = None
+    kept: list[str] = ["--permission-mode", mode] if mode is not None else []
+    # Absent memory is not revoked: an explicit revocation would turn a retained legacy
+    # auto or acceptEdits into default. Any other rebuild clears the memory so a grant
+    # never outlives the args it matches.
+    keeps_memory = mode is not None and mode == remembered
+    result = conversation_store.update_conversation_with_changes(
+        conv.id,
+        terminal_launch_args=kept,
+        label_updates=(
+            {}
+            if keeps_memory or memory_absent
+            else {_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY: ""}
+        ),
     )
-    return conversation_store.update_conversation(conv.id, terminal_launch_args=kept) or conv
+    return (result.conversation if result is not None else None) or conv
 
 
 def _pin_claude_permission_launch_args(
@@ -3954,6 +4183,8 @@ def _publish_elicitation_resolved(
     elicitation_id: str,
     action: str | None = None,
     reason: str | None = None,
+    *,
+    pending_condition: Callable[[dict[str, Any] | None], bool] | None = None,
 ) -> None:
     """
     Universal "approval done" signal — single publish drives both
@@ -3984,14 +4215,32 @@ def _publish_elicitation_resolved(
         payload["action"] = action
     elif reason in _VALID_ELICITATION_RESOLVED_REASONS:
         payload["reason"] = reason
-    session_stream.publish(session_id, payload)
+    if pending_condition is None:
+        session_stream.publish(session_id, payload)
+    else:
+        session_stream.publish(session_id, payload, pending_condition=pending_condition)
+
+
+# switch for attributing deferred runner wakes to
+# the responsible actor. On unless OMNIGENT_DEFERRED_WAKE_ACTOR is "0" (the runner reads the
+# same variable); "0" restores the owner attribution and drops the forwarded resolver.
+_DEFERRED_WAKE_ACTOR_ENV_VAR = "OMNIGENT_DEFERRED_WAKE_ACTOR"
+
+
+def deferred_wake_actor_enforced() -> bool:
+    """Whether deferred runner wakes are attributed to the actor responsible for them."""
+    return os.environ.get(_DEFERRED_WAKE_ACTOR_ENV_VAR, "1").strip() != "0"
 
 
 async def _forward_approval_to_runner(
     session_id: str,
     data: dict[str, Any],
     runner_router: RunnerRouter | None,
-) -> None:
+    *,
+    resolved_by: str | None = None,
+    conversation: Conversation | None = None,
+    agents_by_id: Mapping[str, Agent] | None = None,
+) -> bool:
     """
     Forward an approval verdict to the session's bound runner.
 
@@ -4011,25 +4260,47 @@ async def _forward_approval_to_runner(
         "action": "accept"}``.
     :param runner_router: Router used to resolve the bound runner, or
         ``None`` in in-process setups (forward skipped).
+    :param resolved_by: Authenticated user who resolved it, sent beside ``data``
+        (which the client supplies) rather than inside it.
+    :returns: Whether a runner confirmed receipt with a successful HTTP response.
     """
+    conversation_arguments: dict[str, Any] = (
+        {"conversation": conversation} if conversation is not None else {}
+    )
+    if agents_by_id is not None:
+        conversation_arguments["agents_by_id"] = agents_by_id
     if data.get("action") in ("decline", "cancel"):
-        runner_client = await _get_runner_client(session_id, runner_router, for_control=True)
+        runner_client = await _get_runner_client(
+            session_id, runner_router, for_control=True, **conversation_arguments
+        )
     else:
-        runner_client = await _get_runner_client(session_id, runner_router)
+        runner_client = await _get_runner_client(
+            session_id, runner_router, **conversation_arguments
+        )
     if runner_client is None:
-        return
+        return False
     try:
-        await runner_client.post(
+        response = await runner_client.post(
             f"/v1/sessions/{session_id}/events",
-            json={"type": _APPROVAL_TYPE, "data": data},
+            json={
+                "type": _APPROVAL_TYPE,
+                "data": data,
+                **(
+                    {"resolved_by": resolved_by}
+                    if resolved_by and deferred_wake_actor_enforced()
+                    else {}
+                ),
+            },
             timeout=10.0,
         )
+        return 200 <= response.status_code < 300
     except (httpx.HTTPError, ConnectionError):
         _logger.exception(
             "Approval forward failed for %r",
             session_id,
             extra={"session_id": session_id},
         )
+        return False
 
 
 # ``conversation_items.response_id`` is ``String(64)``; a longer id fails the insert.
@@ -6756,27 +7027,16 @@ def _codex_side_chat_resume_supported(
     return host is not None and CAP_CODEX_SIDE_CHAT_RESUME in host.hello.capabilities
 
 
-async def _runner_supports_side_chat_settings(
-    conv: Conversation,
-    conversation_store: ConversationStore,
+def _runner_supports_side_chat_settings(
+    parent: Conversation | None,
     tunnel_registry: TunnelRegistry | None,
 ) -> bool:
-    """Read the parent runner's advertised support; a child's runner binding may be stale."""
+    """Use the parent runner's advertised support; a child's runner binding may be stale."""
     from omnigent.harnesses.codex_native.side_chat import CAP_SIDE_CHAT_SETTINGS
 
-    if (
-        tunnel_registry is None
-        or not _is_codex_native_subagent(conv)
-        or not is_side_chat_child(conv.labels)
-        or not conv.parent_conversation_id
-    ):
+    if tunnel_registry is None or parent is None or not parent.runner_id:
         return False
-    parent = await asyncio.to_thread(
-        conversation_store.get_conversation, conv.parent_conversation_id
-    )
-    connection = (
-        tunnel_registry.get(parent.runner_id) if parent is not None and parent.runner_id else None
-    )
+    connection = tunnel_registry.get(parent.runner_id)
     return connection is not None and CAP_SIDE_CHAT_SETTINGS in connection.hello.capabilities
 
 
@@ -6798,6 +7058,10 @@ async def _get_runner_client_impl(
     *,
     conversation: Conversation | None = None,
     for_control: bool = False,
+    label_keys: tuple[str, ...] | None = None,
+    raise_wrong_replica: bool = False,
+    ancestry: dict[str, Conversation | None] | None = None,
+    agents_by_id: Mapping[str, Agent] | None = None,
 ) -> httpx.AsyncClient | None:
     """
     Get an HTTP client for the runner bound to a session.
@@ -6811,6 +7075,8 @@ async def _get_runner_client_impl(
         ``None`` for in-process setups.
     :param conversation: An already-loaded conversation to reuse for routing.
     :param for_control: Route stop, interrupt, and teardown without admitting execution.
+    :param label_keys: Labels for control routing, including ancestor lookups.
+    :param raise_wrong_replica: Re-raise wrong-replica errors and default to routing labels.
     :returns: An ``httpx.AsyncClient`` pointed at the runner,
         or ``None`` if no runner is available.
     """
@@ -6819,17 +7085,28 @@ async def _get_runner_client_impl(
 
     if runner_router is not None:
         try:
-            resolve = (
+            resolve: Callable[..., RoutedRunner] = (
                 runner_router.client_for_session_control
                 if for_control
                 else runner_router.client_for_session_resources
             )
+            if not for_control and agents_by_id is not None:
+                resolve = partial(resolve, agents_by_id=agents_by_id)
+            if for_control:
+                if ancestry is not None:
+                    resolve = partial(resolve, ancestry=ancestry)
+                if label_keys is None and raise_wrong_replica:
+                    label_keys = ROUTING_LABEL_KEYS
+                if label_keys is not None:
+                    resolve = partial(resolve, label_keys=label_keys)
             if conversation is None:
                 routed = await asyncio.to_thread(resolve, session_id)
             else:
                 routed = await asyncio.to_thread(resolve, session_id, conversation=conversation)
             return routed.client
         except (LookupError, httpx.HTTPError, OmnigentError) as exc:
+            if raise_wrong_replica and isinstance(exc, WrongReplicaError):
+                raise
             if isinstance(exc, RuntimeSupportError) or (
                 isinstance(exc, OmnigentError) and exc.code == ErrorCode.RUNNER_CAPABILITY_MISMATCH
             ):
@@ -7792,11 +8069,124 @@ async def _launch_runner_on_host_locked(
         return _HostLaunchAttempt(runner_id=new_runner_id, acknowledged=True)
 
 
+class _ManagedLaunchSuperseded(Exception):
+    """The session was rebound or its launch withdrawn during provisioning."""
+
+
+def _role_launch_withdrawn(conv: Conversation) -> bool:
+    """A role restart withdrew this launch under the binding lock."""
+    return (
+        conv.archived
+        and PROJECT_IDENTITY_LABEL_KEY in conv.labels
+        and conv.labels.get(ROLE_LAUNCH_WITHDRAWN_LABEL_KEY) == "1"
+    )
+
+
+def _persist_managed_binding(
+    session_id: str,
+    managed: ManagedHostLaunch,
+    conversation_store: ConversationStore,
+    *,
+    sandbox_profiles: Any,
+    sandbox_profile: dict[str, Any] | None = None,
+    relaunch_host: Host | None = None,
+    held_runner_id: str | None = None,
+    reused_session: Conversation | None = None,
+) -> Conversation:
+    """Bind and check withdrawal on the resulting row, including during shutdown."""
+    if reused_session is not None:
+        from dataclasses import replace
+
+        bound = conversation_store.get_conversation(session_id, label_keys=())
+        if bound is None:
+            raise ConversationNotFoundError(f"conversation {session_id!r} does not exist")
+        if bound.host_id != managed.host_id:
+            raise _ManagedLaunchSuperseded
+        conv = replace(
+            reused_session,
+            host_id=bound.host_id,
+            workspace=bound.workspace,
+            git_branch=bound.git_branch,
+            runner_id=bound.runner_id,
+            runner_last_seen=bound.runner_last_seen,
+        )
+        return _drop_claude_launch_args_from_another_host(conversation_store, conv)
+
+    snapshot = sandbox_profile or (
+        sandbox_profiles.get_session_snapshot(session_id) if sandbox_profiles is not None else None
+    )
+    if snapshot is None and held_runner_id is not None:
+        try:
+            conv = conversation_store.set_host_id(
+                session_id,
+                managed.host_id,
+                managed.workspace,
+                expected_runner_id=held_runner_id,
+            )
+        except ValueError as exc:
+            raise _ManagedLaunchSuperseded from exc
+    elif snapshot is None:
+        conv = conversation_store.set_host_id(session_id, managed.host_id, managed.workspace)
+    else:
+        try:
+            conversation_store.bind_profiled_host(
+                session_id,
+                managed.host_id,
+                managed.workspace,
+                snapshot,
+                expected_runner_id=held_runner_id,
+            )
+        except ValueError as exc:
+            if held_runner_id is None:
+                raise
+            raise _ManagedLaunchSuperseded from exc
+        conv = conversation_store.get_conversation(session_id)
+        if conv is None:
+            raise ConversationNotFoundError(f"conversation {session_id!r} does not exist")
+    if relaunch_host is None and held_runner_id is None and _role_launch_withdrawn(conv):
+        raise _ManagedLaunchSuperseded
+    return _drop_claude_launch_args_from_another_host(conversation_store, conv)
+
+
+async def _rollback_fresh_managed_host(
+    session_id: str,
+    managed: ManagedHostLaunch,
+    conversation_store: ConversationStore,
+    host_store: HostStore,
+    sandbox_config: ManagedSandboxDeployment,
+    *,
+    clear_profile: bool,
+) -> None:
+    """Release this launch's binding and sandbox without touching a newer generation."""
+    from omnigent.server.managed_hosts import terminate_managed_host
+
+    with contextlib.suppress(ConversationNotFoundError):
+        await asyncio.to_thread(
+            conversation_store.clear_host_binding,
+            session_id,
+            expected_host_id=managed.host_id,
+            expected_sandbox_id=managed.sandbox_id,
+            clear_profile=clear_profile,
+            return_conversation=False,
+        )
+    host = await asyncio.to_thread(host_store.get_host, managed.host_id)
+    if host is not None and (
+        managed.sandbox_id is None
+        or (
+            host.sandbox_id == managed.sandbox_id
+            and host.sandbox_provider == managed.sandbox_provider
+        )
+    ):
+        await terminate_managed_host(host, host_store, sandbox_config, keep_if_bound=True)
+
+
 def _start_managed_launch_task(
     session_id: str,
     launch: Coroutine[Any, Any, None],
     *,
     conversation_store: ConversationStore,
+    host_store: HostStore,
+    sandbox_config: ManagedSandboxDeployment,
     tracker: ManagedLaunchTracker,
     startup: ManagedStartupInputs | None,
     held_runner_id: str | None = None,
@@ -7813,6 +8203,8 @@ def _start_managed_launch_task(
     :param launch: The :func:`_run_managed_launch` coroutine (or a wrapper
         that awaits it).
     :param conversation_store: Store holding the session row.
+    :param host_store: Host registrations for a withdrawn shutdown handoff.
+    :param sandbox_config: Deployment used to release a withdrawn sandbox.
     :param tracker: The app's launch tracker; a settled failure is read here.
     :param startup: The server's saved-input service, or ``None`` when the
         server has none.
@@ -7825,9 +8217,13 @@ def _start_managed_launch_task(
     """
     # Read before the launch settles, which forgets a superseded entry.
     entry = tracker.get(session_id)
+    if entry is not None:
+        entry.move_claim = held_runner_id
     superseded_note = (
         "The message wasn't sent: the session's move to a new sandbox was cancelled "
         "before the sandbox was ready. Send it again."
+        if held_runner_id is not None
+        else "The message wasn't sent because the sandbox launch was cancelled. Send it again."
     )
 
     async def hold_to_settle(*, unbound_only: bool = False) -> str:
@@ -7924,7 +8320,7 @@ def _start_managed_launch_task(
 
     async def hand_off_to_sandbox_host(conv: Conversation) -> bool:
         """
-        Bind the session to the host its launch started; return whether it did.
+        Return whether shutdown handed off or withdrew the started host.
 
         That host can still connect once this server is gone, and the replica it
         connects to starts the runner of a bound session whose startup is pending,
@@ -7936,26 +8332,37 @@ def _start_managed_launch_task(
             return False
         if entry is None or entry.handoff_host is None or entry.error is not None:
             return False
-        if held_runner_id is not None or conv.archived:
+        if held_runner_id is not None:
             return False
-        host_id, workspace = entry.handoff_host
-
-        def bind() -> None:
-            snapshot = (
-                sandbox_profiles.get_session_snapshot(session_id)
-                if sandbox_profiles is not None
-                else None
-            )
-            if snapshot is None:
-                bound = conversation_store.set_host_id(session_id, host_id, workspace)
-            else:
-                conversation_store.bind_profiled_host(session_id, host_id, workspace, snapshot)
-                bound = conversation_store.get_conversation(session_id)
-            if bound is not None:
-                _drop_claude_launch_args_from_another_host(conversation_store, bound)
-
+        managed = entry.handoff_host
+        host_id = managed.host_id
         try:
-            await asyncio.to_thread(bind)
+            if conv.archived:
+                if not _role_launch_withdrawn(conv):
+                    return False
+                raise _ManagedLaunchSuperseded
+            await asyncio.to_thread(
+                _persist_managed_binding,
+                session_id,
+                managed,
+                conversation_store,
+                sandbox_profiles=sandbox_profiles,
+            )
+        except _ManagedLaunchSuperseded:
+            if not entry.superseded:
+                await _rollback_fresh_managed_host(
+                    session_id,
+                    managed,
+                    conversation_store,
+                    host_store,
+                    sandbox_config,
+                    clear_profile=sandbox_profiles is not None,
+                )
+                entry.superseded = True
+                tracker.finish(session_id)
+            if startup is not None:
+                await startup.release_held_inputs(session_id, superseded_note, move_claim=None)
+            return True
         except Exception:  # noqa: BLE001 — failing the launch is still the fallback.
             _logger.warning(
                 "Shutdown could not hand session %s's managed launch to host %s",
@@ -8022,11 +8429,17 @@ def _start_managed_launch_task(
             await settle(await hold_to_settle(), record_failure(failed.error))
 
     launch_task = asyncio.create_task(launch_and_record_failure())
+    if entry is not None and startup is not None:
+        entry.settlement_pending = True
+
+        def settlement_done(_task: asyncio.Task[None], attempt: ManagedLaunch = entry) -> None:
+            attempt.settlement_pending = False
+
+        launch_task.add_done_callback(settlement_done)
     _managed_launch_tasks.add(launch_task)
     _unbound_managed_launch_tasks.add(launch_task)
     launch_task.add_done_callback(_managed_launch_tasks.discard)
     launch_task.add_done_callback(_unbound_managed_launch_tasks.discard)
-    launch_task.add_done_callback(_shutdown_cancelled_managed_launch_tasks.discard)
     return launch_task
 
 
@@ -8041,16 +8454,15 @@ async def cancel_managed_launch_tasks(drain_s: float = 0.0) -> None:
     starts the runner and delivers them, so only the bind is waited for.
     A launch still unbound after *drain_s* is cancelled: one whose host has
     already started binds the session to that host, and any other records
-    itself failed. Cancellation stops the TASK only — an already-provisioned
-    sandbox is reaped by the provider lifetime cap.
+    itself failed. A role restart that withdrew the launch releases its sandbox
+    instead of handing it off.
 
     :param drain_s: Longest wait for unbound launches, in seconds — the
         deployment's :attr:`ManagedSandboxDeployment.shutdown_drain_s`.
-    :returns: None once every task has settled (cancellations and any
-        in-flight failures are absorbed via ``return_exceptions``).
+    :returns: None once launches settle or the cancellation wait expires.
+        The launch registry keeps unfinished tasks alive until they complete.
     """
-    tasks = list(_managed_launch_tasks)
-    if not tasks:
+    if not _managed_launch_tasks:
         return
     loop = asyncio.get_running_loop()
     deadline = loop.time() + drain_s
@@ -8068,11 +8480,26 @@ async def cancel_managed_launch_tasks(drain_s: float = 0.0) -> None:
             len(_unbound_managed_launch_tasks),
             drain_s,
         )
+
+    def launch_done(task: asyncio.Task[None]) -> None:
+        _shutdown_cancelled_managed_launch_tasks.discard(task)
+        if not task.cancelled():
+            task.exception()  # Consume failures even if the launch outlives shutdown.
+
     tasks = list(_managed_launch_tasks)
+    if not tasks:
+        return
     for task in tasks:
         _shutdown_cancelled_managed_launch_tasks.add(task)
+        task.add_done_callback(launch_done)
         task.cancel()
-    await asyncio.gather(*tasks, return_exceptions=True)
+    _, pending = await asyncio.wait(tasks, timeout=_MANAGED_LAUNCH_FAILURE_RECORD_TIMEOUT_S)
+    if pending:
+        _logger.warning(
+            "%d managed launch task(s) still running %gs after shutdown cancellation",
+            len(pending),
+            _MANAGED_LAUNCH_FAILURE_RECORD_TIMEOUT_S,
+        )
 
 
 # The longest launcher refusal a session's sandbox status shows.
@@ -8332,7 +8759,39 @@ async def _wait_for_managed_runner_tunnel(
     return False
 
 
-async def _await_settled_managed_launch(launch: ManagedLaunch) -> None:
+class ManagedLaunchWaitTimeoutError(OmnigentError):
+    """A wait on a managed launch ran out while the launch was still running.
+
+    A ``runner_unavailable`` error like any other rendezvous failure; its own type
+    lets a caller tell "still starting" from a launch that failed.
+
+    :param message: The user-facing reason, e.g. ``"The session's managed sandbox
+        is still provisioning; try again shortly"``.
+    :param provider_hint: The provider's recovery guidance read at the timeout, or
+        ``None`` when it offered none.
+    """
+
+    def __init__(self, message: str, *, provider_hint: str | None) -> None:
+        super().__init__(message, code=ErrorCode.RUNNER_UNAVAILABLE)
+        self.provider_hint = provider_hint
+
+
+def _managed_launch_failed(reason: str) -> OmnigentError:
+    """Report the current unbound failure, including legacy launches without detail."""
+    return OmnigentError(
+        LAUNCH_FAILED_MESSAGE_PREFIX
+        + (f": {reason}" if reason else "; choose a sandbox to try again."),
+        code=ErrorCode.MANAGED_LAUNCH_FAILED,
+    )
+
+
+async def _await_settled_managed_launch(
+    launch: ManagedLaunch,
+    conv: Conversation | None = None,
+    conversation_store: ConversationStore | None = None,
+    *,
+    timeout_s: float | None = None,
+) -> None:
     """
     Block until a managed launch settles, raising its failure.
 
@@ -8345,8 +8804,14 @@ async def _await_settled_managed_launch(launch: ManagedLaunch) -> None:
     with the provider's recovery guidance when it offers some.
 
     :param launch: The session's tracker entry.
-    :raises OmnigentError: 503 when the launch failed or is still
+    :param conv: Session as read before the wait, or ``None`` for a wake-only wait.
+    :param conversation_store: Store to check for a newer binding or startup claim on
+        failure, omitted for a wake-only wait.
+    :param timeout_s: The wait's budget, or ``None`` for the rendezvous budget.
+    :raises ManagedLaunchWaitTimeoutError: 503 when the launch is still
         running at the timeout.
+    :raises OmnigentError: 503 for a wake or superseded failure, 409 for the current
+        unbound failure, or 404 if the session was deleted.
     """
     from omnigent.server.managed_hosts import (
         MANAGED_LAUNCH_RENDEZVOUS_TIMEOUT_S,
@@ -8356,10 +8821,11 @@ async def _await_settled_managed_launch(launch: ManagedLaunch) -> None:
     try:
         await asyncio.wait_for(
             launch.settled.wait(),
-            timeout=MANAGED_LAUNCH_RENDEZVOUS_TIMEOUT_S,
+            timeout=MANAGED_LAUNCH_RENDEZVOUS_TIMEOUT_S if timeout_s is None else timeout_s,
         )
     except TimeoutError:
         message = "The session's managed sandbox is still provisioning; try again shortly"
+        hint = None
         # The hint is bound only while a provisioned sandbox's host registers.
         if (hint_callback := launch.host_online_failure_hint) is not None:
             hint = await read_provider_recovery_hint(hint_callback)
@@ -8367,12 +8833,33 @@ async def _await_settled_managed_launch(launch: ManagedLaunch) -> None:
                 "The host in the session's managed sandbox has not connected to the server"
                 + (f" — {hint}" if hint else " yet; try again shortly")
             )
-        raise OmnigentError(message, code=ErrorCode.RUNNER_UNAVAILABLE) from None
-    if launch.error is not None:
+        # Provider advice can outlast the launch; its settled outcome takes precedence.
+        if not launch.settled.is_set():
+            raise ManagedLaunchWaitTimeoutError(message, provider_hint=hint) from None
+    if launch.error is None:
+        return
+    if conv is None or conv.host_id is not None or conversation_store is None:
         raise OmnigentError(
-            f"The session's managed sandbox failed to launch: {launch.error}",
+            f"{LAUNCH_FAILED_MESSAGE_PREFIX}: {launch.error}",
             code=ErrorCode.RUNNER_UNAVAILABLE,
         )
+
+    # Another replica can replace the attempt while this waiter is parked.
+    current = await asyncio.to_thread(
+        conversation_store.get_conversation,
+        conv.id,
+        label_keys=(STARTUP_LABEL, STARTUP_SETTLED_BY_LABEL, *STARTUP_FAILURE_DETAIL_LABEL_KEYS),
+    )
+    if current is None:
+        raise _session_not_found()
+    if (reason := failed_managed_launch_reason(current)) is not None:
+        raise _managed_launch_failed(reason)
+    if launch.owns_startup_failure(current):
+        raise _managed_launch_failed(launch.error)
+    raise OmnigentError(
+        "The session's sandbox changed while starting. Try again.",
+        code=ErrorCode.RUNNER_UNAVAILABLE,
+    )
 
 
 async def _get_runner_client_for_resource_access(
@@ -8402,7 +8889,7 @@ async def _get_runner_client_for_resource_access_impl(
 
     runner_router = get_runner_router()
     if runner_router is not None:
-        resolve = (
+        resolve: Callable[..., RoutedRunner] = (
             runner_router.client_for_session_control
             if for_control
             else runner_router.client_for_session_resources
@@ -8544,7 +9031,9 @@ async def _proxy_get_session_resources_to_runner(
         ) from exc
 
 
-def _native_coding_agent_for_session(conv: Conversation) -> NativeCodingAgent | None:
+def _native_coding_agent_for_session(
+    conv: Conversation, *, agent: Agent | None = None
+) -> NativeCodingAgent | None:
     """
     Resolve native terminal metadata for a session, by wrapper label OR harness.
 
@@ -8567,6 +9056,7 @@ def _native_coding_agent_for_session(conv: Conversation) -> NativeCodingAgent | 
       harnesses resolve to ``None``.
 
     :param conv: Conversation row for the target session.
+    :param agent: The session's already-loaded agent, when available.
     :returns: The :class:`NativeCodingAgent` for the session's harness, or
         ``None`` when it is not a native terminal harness.
     """
@@ -8574,7 +9064,8 @@ def _native_coding_agent_for_session(conv: Conversation) -> NativeCodingAgent | 
     native_agent = native_coding_agent_for_wrapper_label(wrapper)
     if native_agent is not None:
         return native_agent
-    return native_coding_agent_for_harness(_resolve_harness(conv))
+    harness = _resolve_harness(conv, agent=agent) if agent is not None else _resolve_harness(conv)
+    return native_coding_agent_for_harness(harness)
 
 
 def _native_terminal_name_for_harness(harness: str) -> str:
@@ -8904,6 +9395,54 @@ async def _persist_native_policy_notice(
         _publish_error_event(session_id, error)
 
 
+_DEFERRED_WAKE_NOT_RUN_CODE = "deferred_wake_not_run"
+_DEFERRED_WAKE_NOT_RUN_MESSAGE = (
+    "A wake-up set earlier in this session (a timer, background task, sub-agent result or "
+    "workflow answer) was not run, because the user it would run as can no longer edit this "
+    "session. Any results it would have announced are still in the session's inbox."
+)
+
+
+async def _persist_deferred_wake_not_run_notice(
+    session_id: str,
+    conversation_store: ConversationStore,
+) -> None:
+    """
+    Persist + publish the advisory recorded in place of a deferred wake that was not run.
+
+    Like :func:`_persist_native_policy_notice` it consumes no queued input and fails no
+    turn; it renders as a neutral notice (``level="info"``). It names no one, so other
+    readers of the session don't learn who lost access. Repeats collapse until the next
+    user message (see :func:`_relay_persist_error_once`).
+
+    :param session_id: Session/conversation identifier, e.g. ``"conv_abc123"``.
+    :param conversation_store: Store used for the durable append.
+    :returns: None.
+    """
+    error = ErrorData(
+        source="execution",
+        code=_DEFERRED_WAKE_NOT_RUN_CODE,
+        message=_DEFERRED_WAKE_NOT_RUN_MESSAGE,
+        # A notice, not a failure: no error card or sidebar error badge.
+        level="info",
+    )
+    persisted = await _relay_persist_error_once(
+        conversation_store,
+        session_id,
+        NewConversationItem(type="error", response_id=generate_task_id(), data=error),
+    )
+    if persisted != "persisted":
+        return
+    # Published as the stored item, like the workspace-recreated notice, so live clients
+    # render it at its info level rather than as a turn error.
+    latest = await asyncio.to_thread(
+        conversation_store.list_items, session_id, limit=1, order="desc"
+    )
+    for item in latest.data:
+        if isinstance(item.data, ErrorData) and item.data.code == _DEFERRED_WAKE_NOT_RUN_CODE:
+            _publish_external_conversation_item(session_id, item)
+
+
 def _extract_claude_native_runner_failure(resp: httpx.Response) -> str | None:
     """
     Return a harness failure message from a runner SSE response.
@@ -9081,6 +9620,27 @@ async def _forward_session_change_to_runner_impl(
     return _RunnerForwardResult(status_code=resp.status_code, body=resp.text)
 
 
+async def _session_change_runner_resolvable(
+    session_id: str,
+    runner_router: Any,
+) -> bool:
+    """
+    Whether :func:`_forward_session_change_to_runner` would find a runner.
+
+    Separates "no runner bound yet" (e.g. the sandbox is still starting, so the
+    next spawn reads the persisted value) from a forward that failed in transit.
+
+    :param session_id: Session/conversation identifier, e.g. ``"conv_abc123"``.
+    :param runner_router: The session's ``RunnerRouter``, or ``None``.
+    :returns: ``True`` when a runner client resolves for the session.
+    """
+    from omnigent.runtime import get_runner_client
+
+    if await _get_runner_client(session_id, runner_router) is not None:
+        return True
+    return get_runner_client() is not None
+
+
 async def _stop_session_via_runner(*args: Any, **kwargs: Any) -> bool:
     """Call-time proxy so a facade patch of this symbol is honored here."""
     from omnigent.server.routes import sessions as _facade
@@ -9091,6 +9651,8 @@ async def _stop_session_via_runner(*args: Any, **kwargs: Any) -> bool:
 async def _stop_session_via_runner_impl(
     session_id: str,
     runner_router: Any,
+    *,
+    conversation: Conversation | None = None,
 ) -> bool:
     """
     Forward a ``stop_session`` request to the bound runner, surfacing
@@ -9106,8 +9668,8 @@ async def _stop_session_via_runner_impl(
     helper therefore raises on a transport error or non-2xx runner
     response.
 
-    Runner-client resolution mirrors the best-effort helper's fallback
-    chain: prefer the per-session router binding, fall back to the
+    Without a supplied conversation, resolution mirrors the best-effort
+    helper's fallback chain: prefer the per-session router binding, fall back to the
     global runner client (in-process / test setups). When neither
     resolves to a client there is no live runner bound — the session is
     not running on any runner, so the stop is a no-op success and this
@@ -9119,6 +9681,7 @@ async def _stop_session_via_runner_impl(
         ``"conv_abc123"``.
     :param runner_router: The session's ``RunnerRouter`` (may be
         ``None`` in tests / in-process setups).
+    :param conversation: Pin control routing to this validated binding, without fallback.
     :returns: ``True`` if the stop was delivered to a runner (2xx),
         ``False`` if no runner client resolved (nothing forwarded).
     :raises OmnigentError: ``RUNNER_UNAVAILABLE`` (HTTP 503) if the
@@ -9129,8 +9692,13 @@ async def _stop_session_via_runner_impl(
     """
     from omnigent.runtime import get_runner_client
 
-    runner_client = await _get_runner_client(session_id, runner_router, for_control=True)
-    if runner_client is None:
+    if conversation is None:
+        runner_client = await _get_runner_client(session_id, runner_router, for_control=True)
+    else:
+        runner_client = await _get_runner_client(
+            session_id, runner_router, conversation=conversation, for_control=True
+        )
+    if runner_client is None and conversation is None:
         runner_client = cast("httpx.AsyncClient | None", get_runner_client())
     if runner_client is None:
         return False
@@ -9332,7 +9900,13 @@ def _build_new_item(
         item_data["startup_options"] = {
             key: value
             for key, value in item_data["startup_options"].items()
-            if key not in {"factory_level_cap", "factory_source_session_id"}
+            if key
+            not in {
+                "user_authored",
+                "factory_level_cap",
+                "factory_source_session_id",
+                "factory_delivery",
+            }
         }
 
     if body.type == "terminal_command":
@@ -9405,6 +9979,9 @@ def _stable_id_reuse_is_exact_retry(
         )
     persisted_payload = persisted.data.model_dump(mode="json", by_alias=True)
     request_payload = item.data.model_dump(mode="json", by_alias=True)
+    for payload in (persisted_payload, request_payload):
+        if isinstance(options := payload.get("startup_options"), dict):
+            options.pop("user_authored", None)
     # A server stamps the runtime origin and an older or newer one may not, so a
     # retry must not read as a different body over that stamp alone.
     if {persisted_payload.get("origin"), request_payload.get("origin")} <= {
@@ -9587,6 +10164,7 @@ async def _dispatch_skill_slash_command_to_runner(
     created_by: str | None,
     legacy_skill_names: Mapping[str, str] | None = None,
     startup_input: StartupInputContext | None = None,
+    runs_genie: bool = False,
 ) -> str:
     """
     Persist a skill slash command and forward hidden skill context.
@@ -9714,6 +10292,7 @@ async def _dispatch_skill_slash_command_to_runner(
         "browser_renderer_available": session_stream.has_subscribers(session_id),
         **browser_agent_tools_turn_flag(conv.labels),
         **host_chrome_turn_flag(),
+        **child_questions_turn_flag(),
         # The forwarded message carries ``meta_content`` — i.e. the
         # META item (persisted_items[1]), not the user-visible item.
         # Hand the runner that id so a cold-cache reload drops the
@@ -9731,6 +10310,7 @@ async def _dispatch_skill_slash_command_to_runner(
     # time and never forwarded verbatim.
     if conv.harness_override is not None and conv.harness_override != "auto":
         runner_body["harness_override"] = conv.harness_override
+    runner_body.update(genie_permission_turn_fields(conv, runs_genie=runs_genie))
 
     try:
         await runner_client.post(
@@ -9990,266 +10570,6 @@ class _SessionEventDispatchResult:
     pending_id: str | None
     accepted: bool = True
     rejected: str | None = None
-
-
-def _extract_persistent_item_from_sse(
-    event: dict[str, Any],
-    response_id: str | None = None,
-) -> NewConversationItem | None:
-    """
-    Extract a persistable conversation item from a runner SSE event.
-
-    Returns a ``NewConversationItem`` for:
-
-    - ``response.output_item.done`` events carrying an assistant
-      message, function_call, or function_call_output.
-    - ``compaction`` events carrying a conversation summary from
-      the runner's compaction system.
-
-    Returns ``None`` for all other events (transient deltas, turn
-    lifecycle, compaction progress indicators, etc.).
-
-    :param event: Parsed SSE event dict from the runner stream.
-    :param response_id: Turn-scoped id from the most recent
-        ``response.in_progress`` event. All items persisted within
-        the same turn share this id so the web UI can group them
-        into a single bubble and pair function_calls with their
-        outputs. Falls back to a fresh uuid when unavailable.
-    :returns: A ``NewConversationItem`` ready for
-        ``conv_store.append()``, or ``None``.
-    """
-    import uuid
-
-    evt_type = event.get("type")
-
-    if evt_type == "compaction":
-        try:
-            data = parse_item_data("compaction", event)
-        except (ValueError, TypeError):
-            _logger.warning("Failed to parse compaction item from SSE")
-            return None
-
-        return NewConversationItem(
-            type="compaction",
-            response_id=f"compact_{uuid.uuid4().hex}",
-            data=data,
-        )
-
-    if evt_type != "response.output_item.done":
-        return None
-    item = event.get("item")
-    if not isinstance(item, dict):
-        return None
-    item_type = item.get("type")
-    if item_type not in ("message", "function_call", "function_call_output"):
-        return None
-    # Skip transient observed function_call events (status
-    # ``in_progress`` / ``action_required``).  Only ``completed``
-    # function_calls are durable — the scaffold emits them after
-    # the dispatch Future resolves.  Persisting interim statuses
-    # creates orphan conversation items whose spinners never
-    # resolve in the web UI.
-    if item_type == "function_call" and item.get("status") != "completed":
-        return None
-    try:
-        data = parse_item_data(item_type, item)
-    except (ValueError, TypeError):
-        _logger.warning(
-            "Failed to parse persistent item from SSE: %s",
-            item_type,
-        )
-        return None
-
-    return NewConversationItem(
-        type=item_type,
-        response_id=response_id or f"turn_{uuid.uuid4().hex}",
-        data=data,
-    )
-
-
-def _resource_event_item_from_sse(
-    session_id: str,
-    event: dict[str, Any],
-) -> NewConversationItem | None:
-    """
-    Build a ``resource_event`` conversation item from a runner SSE event.
-
-    The runner emits ``session.resource.created`` /
-    ``session.resource.deleted`` when an agent tool
-    (``sys_terminal_launch`` / ``sys_terminal_close``) materializes or
-    tears down a session resource mid-turn. The relay republishes the
-    raw event onto the live ``session_stream`` (so connected clients
-    update instantly); this helper produces the durable conversation
-    item so a client that reconnects mid-turn rediscovers the resource
-    in the snapshot — matching the REST resource path
-    (:func:`_publish_and_persist_resource_event`).
-
-    Returns ``None`` for every other event type, and for malformed
-    resource events (missing id / type) so a bad frame can't poison
-    the relay.
-
-    :param session_id: Session/conversation identifier,
-        e.g. ``"conv_abc123"``.
-    :param event: Parsed SSE event dict from the runner stream.
-    :returns: A ``resource_event`` :class:`NewConversationItem`, or
-        ``None``.
-    """
-    from omnigent.entities.conversation import ResourceEventData
-
-    evt_type = event.get("type")
-    if evt_type == "session.resource.created":
-        resource = event.get("resource")
-        if not isinstance(resource, dict):
-            return None
-        resource_id = resource.get("id")
-        resource_type = resource.get("type")
-    elif evt_type == "session.resource.deleted":
-        resource = None
-        resource_id = event.get("resource_id")
-        resource_type = event.get("resource_type")
-    else:
-        return None
-
-    # Require non-empty id/type. ``isinstance(x, str)`` alone admits
-    # ``""``, which would persist a malformed resource_event item the
-    # snapshot can't resolve back to a real resource. Drop the frame
-    # instead — the snapshot endpoint stays the source of truth.
-    if not resource_id or not isinstance(resource_id, str):
-        return None
-    if not resource_type or not isinstance(resource_type, str):
-        return None
-
-    return NewConversationItem(
-        type="resource_event",
-        response_id=session_id,
-        data=ResourceEventData(
-            event_type=evt_type,
-            resource_id=resource_id,
-            resource_type=resource_type,
-            resource=resource,
-        ),
-    )
-
-
-def _routing_decision_item_from_sse(
-    event: dict[str, Any],
-) -> NewConversationItem | None:
-    """
-    Build a ``routing_decision`` conversation item from a runner SSE event.
-
-    The runner's cost advisor emits a ``response.output_item.done`` with a
-    ``routing_decision`` item at the START of an advised turn (the
-    intelligent model router's pick). This produces the durable,
-    display-only transcript item so the pick survives reload at the right
-    position (BEFORE the turn's assistant output); the relay also
-    re-publishes a live event carrying the persisted item id so the live
-    chip and a turn-start snapshot refetch dedup by the same id (no
-    double render).
-
-    Returns ``None`` for every other event, and for a malformed routing
-    item (empty model) so a bad frame can't poison the relay.
-
-    :param event: Parsed SSE event dict from the runner stream.
-    :returns: A ``routing_decision`` :class:`NewConversationItem`, or
-        ``None``.
-    """
-    if event.get("type") != "response.output_item.done":
-        return None
-    item = event.get("item")
-    if not isinstance(item, dict) or item.get("type") != "routing_decision":
-        return None
-    try:
-        data = parse_item_data("routing_decision", item)
-    except (ValueError, TypeError):
-        _logger.warning("Failed to parse routing_decision item from SSE")
-        return None
-    # No turn response_id exists yet (emitted before response.in_progress),
-    # so stamp a fresh routing id — the chip renders as its own standalone
-    # line at turn start.
-    import uuid
-
-    return NewConversationItem(
-        type="routing_decision",
-        response_id=f"routing_{uuid.uuid4().hex}",
-        data=data,
-    )
-
-
-def _optional_error_text(value: object) -> str | None:
-    """Return *value* when it is a non-empty string, else ``None``."""
-    return value if isinstance(value, str) and value.strip() else None
-
-
-def _error_item_from_sse(
-    event: dict[str, Any],
-    response_id: str | None = None,
-) -> NewConversationItem | None:
-    """
-    Build a durable ``error`` item from a runner error SSE event.
-
-    The web UI already renders live ``response.error`` and
-    ``response.failed`` error payloads as real error banners. This
-    helper mirrors turn-scoped payloads into conversation history so the
-    banner survives refresh/reconnect.
-
-    A bare ``response.error`` emitted before ``response.in_progress`` is
-    a session/startup signal, not a transcript turn. Leaving it live-only
-    avoids creating an orphan banner at the top of the transcript; when
-    a user sends a message into the failed native terminal, the AP-side
-    fast-fail path records that user item and its sibling error in order.
-
-    :param event: Parsed runner SSE event.
-    :param response_id: Current response id, e.g. ``"resp_abc123"``.
-        ``None`` means no turn is active.
-    :returns: A ``type="error"`` item, or ``None`` when the event has
-        no structured error payload or is not tied to a turn.
-    """
-    evt_type = event.get("type")
-    raw_error: Any
-    source = event.get("source")
-    if evt_type == "response.error":
-        if response_id is None:
-            return None
-        raw_error = event.get("error")
-    elif evt_type == "response.failed":
-        raw_response = event.get("response")
-        raw_error = raw_response.get("error") if isinstance(raw_response, dict) else None
-        if raw_error is None:
-            raw_error = event.get("error")
-        source = event.get("source") or "execution"
-        if response_id is None and isinstance(raw_response, dict):
-            raw_response_id = raw_response.get("id")
-            if isinstance(raw_response_id, str) and raw_response_id:
-                response_id = raw_response_id
-    else:
-        return None
-    if response_id is None:
-        return None
-    if not isinstance(raw_error, dict):
-        return None
-    raw_code = raw_error.get("code")
-    raw_message = raw_error.get("message")
-    if not isinstance(raw_code, str) or not raw_code.strip():
-        return None
-    if not isinstance(raw_message, str) or not raw_message.strip():
-        return None
-    if source not in ("llm", "execution", "tool", "harness"):
-        source = "execution"
-    return NewConversationItem(
-        type="error",
-        response_id=response_id,
-        data=ErrorData(
-            source=source,
-            code=raw_code,
-            message=raw_message,
-            # A classified failure's headline and next step must survive a
-            # reload, or the card loses its sign-in link once it comes from
-            # history instead of the live stream.
-            title=_optional_error_text(raw_error.get("title")),
-            cause=_optional_error_text(raw_error.get("cause")),
-            remediation=_optional_error_text(raw_error.get("remediation")),
-        ),
-    )
 
 
 async def _relay_persist_error_once(
@@ -10516,8 +10836,8 @@ async def _flush_relay_text(
     """
     if not text_acc:
         return None
-    text = "".join(text_acc)
-    if not text.strip():
+    text = normalized_assistant_text(text_acc)
+    if not text:
         # Whitespace-only: nothing worth persisting. Drop it so it neither
         # accumulates into the next segment nor replays as an empty bubble.
         text_acc.clear()
@@ -10547,22 +10867,8 @@ async def _flush_relay_text(
         # DENY could flip to ALLOW and leak the original text.
         text_acc[:] = [text]
         _publish_policy_deny(session_id, deny_reason)
-    import uuid
-
     try:
-        item = NewConversationItem(
-            type="message",
-            response_id=response_id or f"turn_{uuid.uuid4().hex}",
-            data=parse_item_data(
-                "message",
-                {
-                    "type": "message",
-                    "role": "assistant",
-                    "agent": model_id or "unknown",
-                    "content": [{"type": "output_text", "text": text}],
-                },
-            ),
-        )
+        item = assistant_text_item(text, response_id, model_id)
         persisted = await asyncio.to_thread(conversation_store.append, session_id, [item])
     except Exception:  # noqa: BLE001
         # Keep text_acc + the in-flight buffer so the narration isn't lost:
@@ -10791,8 +11097,14 @@ def _filesystem_attachment_in_history(
     retained = up_to_response_id is None and before_item_id is None
     items_after: str | None = None
     while True:
+        # A fork cutoff can land on any item. Once inside the retained
+        # history, only messages can reference the files we check here.
         page = conversation_store.list_items(
-            session_id, limit=1000, after=items_after, order="desc"
+            session_id,
+            limit=1000,
+            after=items_after,
+            order="desc",
+            type="message" if retained else None,
         )
         for item in page.data:
             if item.response_id == up_to_response_id:
@@ -10902,6 +11214,11 @@ def _build_policy_engine_from_spec_impl(
     session_id: str,
     conversation_store: ConversationStore,
     conversation: Conversation | None = None,
+    *,
+    automation_factory: Any = None,
+    automation_owner: str | None = None,
+    automation_task: Any = None,
+    automation_delete_review: bool = False,
 ) -> PolicyEngine:
     """Build an engine for *spec*, reusing a conversation row when held.
 
@@ -10928,6 +11245,10 @@ def _build_policy_engine_from_spec_impl(
         policy_store=get_policy_store(),
         server_llm=caps.llm,
         host_connection=host_connection,
+        automation_factory=automation_factory,
+        automation_owner=automation_owner,
+        automation_task=automation_task,
+        automation_delete_review=automation_delete_review,
     )
 
 
@@ -11031,6 +11352,13 @@ def _build_actor(user_id: str | None) -> dict[str, str] | None:
     return {"run_as": user_id}
 
 
+# Tool calls whose forwarded session cwd reaches the policies, for worktree_guard.
+CWD_PLACED_TOOLS = frozenset({"apply_patch", "write_text_file"})
+
+# Decode argument strings up to 64 KiB only; longer ones reach policies as ``{"input": ...}``.
+_TOOL_ARGUMENT_DECODE_MAX_CHARS = 64 * 1024
+
+
 def _build_evaluation_context(
     phase: Phase,
     data: dict[str, Any] | str,
@@ -11081,10 +11409,26 @@ def _build_evaluation_context(
         raw_tool_name = structured_data.get("name")
         tool_name = raw_tool_name if isinstance(raw_tool_name, str) else ""
         raw_args = structured_data.get("arguments")
+        # String arguments are kept, so a freeform tool's input (Codex's apply_patch
+        # text) still reaches the policies, with the forwarded session cwd.
         args = raw_args if isinstance(raw_args, dict) else {}
+        if isinstance(raw_args, str) and len(raw_args) <= _TOOL_ARGUMENT_DECODE_MAX_CHARS:
+            try:
+                decoded = json.loads(raw_args)
+            except (ValueError, RecursionError):
+                decoded = None
+            args = decoded if isinstance(decoded, dict) else {"input": raw_args}
+        elif isinstance(raw_args, str):
+            args = {"input": raw_args}
+        tool_call_content: dict[str, Any] = {"name": tool_name, "arguments": args}
+        raw_cwd = structured_data.get("cwd")
+        # Only the write tools whose absolute paths worktree_guard places get it, so
+        # policies that read every event's data (the prompt classifier) see no new field.
+        if isinstance(raw_cwd, str) and raw_cwd and tool_name in CWD_PLACED_TOOLS:
+            tool_call_content["cwd"] = raw_cwd
         return EvaluationContext(
             phase=phase,
-            content={"name": tool_name, "arguments": args},
+            content=tool_call_content,
             tool_name=tool_name or None,
             actor=actor,
             model=hook_model,
@@ -11455,6 +11799,7 @@ async def _stream_live_events(
     viewer_user_id: str | None = None,
     viewer_idle: bool = False,
     presence_root_id: str | None = None,
+    viewer_owns_session: Callable[[], Awaitable[bool]] | None = None,
 ) -> AsyncIterator[str]:
     """
     Yield SSE-formatted events from the conversation's live stream.
@@ -11523,6 +11868,9 @@ async def _stream_live_events(
         viewers of different agents/sub-agents in one session see
         each other. Required when *viewer_user_id* is set; ignored
         otherwise.
+    :param viewer_owns_session: Whether this viewer owns the session, asked at most
+        once, when a browser action names its bound desktop. Only the owner sees that
+        device; ``None`` shows it to no one.
     :returns: An async iterator of SSE message strings.
     :raises ValueError: If *viewer_user_id* is set without
         *presence_root_id* — a per-conversation presence scope would
@@ -11539,6 +11887,7 @@ async def _stream_live_events(
         presence_token = presence.connect(
             presence_root_id, session_id, viewer_user_id, viewer_idle
         )
+    owns_session: bool | None = None
     try:
         # ``aclosing`` propagates outer ``aclose`` into ``subscribe``;
         # a bare ``async for`` would leave the subscriber slot until GC.
@@ -11565,6 +11914,16 @@ async def _stream_live_events(
                 # Validated and encoded once per published event, then shared
                 # by every viewer of the session.
                 wire = _shared_sse_encodings.encode(event, event_type)
+                if event_type == "browser.action_request" and event.get("bound_device"):
+                    if owns_session is None:
+                        owns_session = viewer_owns_session is not None and (
+                            await viewer_owns_session()
+                        )
+                    if not owns_session:
+                        # A read-only viewer or an editor doesn't learn the owner's device.
+                        wire = _shared_sse_encodings.encode(
+                            event, event_type, without_bound_device=True
+                        )
                 if event_type == "session.child_session.updated":
                     try:
                         await require_session_scope(
@@ -11595,39 +11954,6 @@ async def _stream_live_events(
             and presence_root_id is not None
         ):
             presence.disconnect(presence_root_id, viewer_user_id, presence_token)
-
-
-def _validate_terminal_launch_args(value: list[str] | None) -> list[str] | None:
-    """
-    Validate per-session native-terminal pass-through args.
-
-    Enforces a flat list of strings within bounded count / length.
-    The flat-list shape is the security boundary: there is no key for
-    a caller to smuggle internal launch wiring (bridge dir, Omnigent URL,
-    auth) through — those stay runner-owned (see
-    designs/NATIVE_RUNNER_SERVER_LAUNCH.md).
-
-    :param value: The candidate args, e.g.
-        ``["--dangerously-skip-permissions"]``, or ``None`` to leave
-        unset / unchanged.
-    :returns: The validated list unchanged, or ``None`` when *value*
-        is ``None``.
-    :raises ValueError: If *value* is not a list of strings, exceeds
-        :data:`_MAX_TERMINAL_LAUNCH_ARGS` entries, or any entry
-        exceeds :data:`_MAX_TERMINAL_LAUNCH_ARG_LEN` characters.
-    """
-    if value is None:
-        return None
-    if not isinstance(value, list) or not all(isinstance(arg, str) for arg in value):
-        raise ValueError("terminal_launch_args must be a list of strings")
-    if len(value) > _MAX_TERMINAL_LAUNCH_ARGS:
-        raise ValueError(f"terminal_launch_args exceeds {_MAX_TERMINAL_LAUNCH_ARGS} entries")
-    for arg in value:
-        if len(arg) > _MAX_TERMINAL_LAUNCH_ARG_LEN:
-            raise ValueError(
-                f"terminal_launch_args entry exceeds {_MAX_TERMINAL_LAUNCH_ARG_LEN} characters"
-            )
-    return value
 
 
 def _validated_cost_control_mode_override(value: str | None) -> str | None:
@@ -12051,21 +12377,16 @@ def _require_declared_subagent(
     """
     Reject a ``sub_agent_name`` the parent's spec does not declare.
 
-    ``POST /v1/sessions`` persists ``sub_agent_name`` verbatim, and no
-    downstream spec-swap site rejects an unresolvable one: each warns and
-    runs the session against the PARENT spec instead. An undeclared name
-    would therefore be stored once and answered by the parent for the
-    session's whole life, with a warning as the only sign. This gate rejects
-    it up front, before any row is persisted, mirroring normal dispatch
-    (``tool_dispatch`` rejects an undeclared ``agent``) and the
-    ``AGENTSPEC.md`` contract that unlisted names are rejected.
+    ``POST /v1/sessions`` persists ``sub_agent_name`` verbatim. The runner
+    refuses an unresolvable name with ``sub_agent_unresolved`` on every
+    turn, so this gate rejects it up front instead, before any row is
+    persisted, mirroring normal dispatch (``tool_dispatch`` rejects an
+    undeclared ``agent``) and the ``AGENTSPEC.md`` contract that unlisted
+    names are rejected.
 
-    It narrows, but does not bound, what can reach the downstream fallback.
     The check runs only when the bundle LOADS and the name is positively
     absent: with no agent cache, or on any load failure, it returns without
-    adjudicating, so a never-declared name still reaches a swap site by
-    either route. What the gate guarantees is one direction only — a name
-    this check REJECTED never gets persisted.
+    adjudicating and leaves the refusal to the runner.
 
     :param agent: The parent agent row whose bundle declares the
         sub-agents.
@@ -12084,30 +12405,14 @@ def _require_declared_subagent(
             agent.id, agent.bundle_location, expand_env=agent.operator_authored
         ).spec
     except Exception:  # noqa: BLE001
-        # Can't load the bundle -> can't prove the name is undeclared.
-        # Leave it to the runner, which warns and runs the session on the
-        # parent spec, rather than rejecting a create we cannot adjudicate.
+        # Can't load the bundle -> can't prove the name is undeclared. Leave
+        # it to the runner, which refuses an undeclared sub-agent on its turns.
         return
     if _find_spec_by_name(parent_spec, sub_agent_name) is None:
         raise OmnigentError(
             f"Sub-agent not declared in parent spec: {sub_agent_name!r}",
             code=ErrorCode.NOT_FOUND,
         )
-
-
-def _spec_harness(spec: AgentSpec) -> str:
-    """
-    Return the canonical harness identifier for a resolved spec.
-
-    :param spec: A parsed agent / sub-agent spec.
-    :returns: The canonical harness id, e.g. ``"claude-native"`` or
-        ``"codex-native"``; falls back to ``executor.type`` when no
-        ``harness`` is declared.
-    """
-    from omnigent.harness_aliases import canonicalize_harness
-
-    harness = spec.executor.config.get("harness") or spec.executor.type
-    return canonicalize_harness(harness) or harness
 
 
 def _session_model_and_context_window(
@@ -12137,264 +12442,51 @@ def _session_model_and_context_window(
     return model, window
 
 
-def _spec_config_flag_explicitly_disabled(spec: AgentSpec, key: str) -> bool:
+def _session_live_permission_mode(
+    conv: Conversation, *, agent: Agent | None = None
+) -> tuple[str, str] | None:
     """
-    Return whether an ``executor.config`` flag is explicitly set false.
+    The harness and permission mode a Claude Code, Codex or Genie session reports.
 
-    The spec parser stringifies every ``executor.config`` value (see
-    ``omnigent/spec/parser.py`` — ``{str(k): str(v) ...}``), so a YAML
-    ``yolo: false`` arrives here as the string ``"False"``. A naive
-    ``not bool(value)`` is wrong: ``bool("False")`` is ``True`` (so a
-    naive truthiness test would read ``"False"`` as enabled). This
-    compares against the falsey spellings explicitly so only an
-    intentional ``false`` / ``False`` counts as disabled — an absent key
-    or any other value is NOT disabled.
+    Claude Code's reported mode wins over launch flags, while Codex's preset counts
+    only when launch settings agree. Genie names its mode in its launch flags.
 
-    Used for opt-OUT semantics: the relevant flag defaults to enabled and
-    an explicit ``false`` is the escape hatch (see the codex-native branch
-    of :func:`_derive_terminal_launch_args_from_spec`).
-
-    :param spec: A parsed sub-agent spec.
-    :param key: The ``executor.config`` key to read, e.g. ``"yolo"``.
-    :returns: ``True`` only when the value is the boolean ``False`` or the
-        string ``"false"`` (case-insensitive); ``False`` otherwise
-        (including when the key is absent).
+    :param conv: The session row, e.g. a sub-agent's parent.
+    :param agent: The session's already-loaded agent, when available.
+    :returns: ``(harness, mode)``, e.g. ``("claude-native", "auto")``, or ``None``
+        when the session has no supported, known mode.
     """
-    value = spec.executor.config.get(key)
-    if isinstance(value, bool):
-        return value is False
-    return isinstance(value, str) and value.strip().lower() == "false"
+    from omnigent.harnesses.claude_native.bridge import claude_launch_permission_mode
+    from omnigent.native.permission_modes import genie_permission_mode_from_launch_args
+    from omnigent.server.scheduled.harness_settings import codex_confirmed_permission_mode
 
-
-def _spec_config_flag_explicitly_enabled(spec: AgentSpec, key: str) -> bool:
-    """
-    Return whether an ``executor.config`` flag is explicitly set true.
-
-    The mirror of :func:`_spec_config_flag_explicitly_disabled`, used for
-    opt-IN semantics: the flag defaults to off and only an intentional
-    ``true`` / ``True`` enables it. Enabling values are matched without
-    whitespace tolerance (the value-matching policy of
-    :func:`_derive_terminal_launch_args_from_spec`), so ``" true"`` does
-    not enable.
-
-    :param spec: A parsed agent / sub-agent spec.
-    :param key: The ``executor.config`` key to read, e.g. ``"yolo"``.
-    :returns: ``True`` only when the value is the boolean ``True`` or the
-        case-insensitive string ``"true"``; ``False`` otherwise (including
-        when the key is absent).
-    """
-    value = spec.executor.config.get(key)
-    if isinstance(value, bool):
-        return value is True
-    return isinstance(value, str) and value.lower() == "true"
-
-
-def _derive_terminal_launch_args_from_spec(
-    spec: AgentSpec, *, headless_defaults: bool = True
-) -> list[str] | None:
-    """
-    Derive native-terminal YOLO pass-through args from a trusted sub-spec.
-
-    polly's native workers (claude-native / codex-native / cursor-native /
-    kimi-native / antigravity-native)
-    launch in a headless pane where no human can answer an ApprovalCard, so
-    every Edit/Write/Bash that prompts stalls the worker. This translates a
-    worker bundle's declared full-bypass intent into the per-session
-    ``terminal_launch_args`` the runner already appends to the native CLI
-    argv:
-
-    - claude-native + ``executor.config.permission_mode`` set ->
-      ``["--permission-mode", "<value>"]``. The value is passed through
-      verbatim so non-YOLO modes (``acceptEdits``, ``plan``, ...) work too;
-      YOLO uses ``bypassPermissions``.
-    - codex-native -> ``["--dangerously-bypass-approvals-and-sandbox"]``
-      by DEFAULT. A headless codex worker has no human to answer codex's
-      approval prompts, and codex's own command sandbox often cannot even
-      start (e.g. inside a hardened container), so codex's default
-      ``approval_policy=on-request`` + own-sandbox stance stalls the
-      worker on its first Edit/Write/Bash. Full bypass is the only
-      non-stalling stance for the headless seam (the container / worktree
-      is the real boundary, matching claude-native's ``bypassPermissions``
-      and the codex-sdk executor's ``approvalPolicy="never"``). An explicit
-      ``executor.config.yolo: false`` opts back out for a read-only / must
-      -keep-prompting sub-agent. See issue #171. An
-      ``executor.config.permission_mode`` naming a codex-native mode in
-      :data:`~omnigent.native.permission_modes.PERMISSION_LAUNCH_ARGS`
-      (e.g. ``approve-for-me``) maps to that mode's args instead and takes
-      precedence over ``yolo`` and the headless default; ``default`` leaves
-      args unset. ``bypass`` is not mapped here; use ``yolo: true``.
-    - cursor-native -> ``["--yolo"]`` by DEFAULT. Headless cursor workers
-      otherwise stall on cursor-agent's in-terminal approval prompts (also
-      mirrored as web elicitation cards). ``--yolo`` is cursor-agent's
-      don't-ask / full-bypass flag (``--auto-review`` still prompts for
-      some calls). An explicit ``executor.config.yolo: false`` opts back
-      out. When ``executor.config.permission_mode`` / ``exec_mode`` is set
-      to ``auto`` or ``auto-review``, emit ``["--auto-review"]`` instead
-      (Smart Auto) so a bundle can choose Claude-style auto without full
-      yolo.
-    - kimi-native + ``executor.config.yolo: true`` -> ``["--yolo"]``
-      (kimi's auto-approve-tools flag; ``--auto`` full autonomy is NOT
-      mapped). Opt-IN: absent / false leaves args unset.
-    - antigravity-native + ``executor.config.permission_mode:
-      bypassPermissions`` -> ``["--dangerously-skip-permissions"]``, agy's
-      only pre-emptive permission control. Opt-IN like claude-native;
-      other / absent modes leave args unset.
-
-    Value-matching policy: enabling values are matched without whitespace
-    tolerance. Flag-valued keys (``yolo``) accept a real bool or the
-    case-insensitive strings ``"true"`` / ``"false"``. Mode-valued keys
-    (``permission_mode``) are matched exactly, mirroring claude-native's
-    verbatim pass-through and the runner's exact ``bypassPermissions``
-    comparison (``should_skip_permissions`` in
-    :mod:`omnigent.harnesses.antigravity_native.launch`). A present-but-unrecognized
-    value logs at debug and leaves args unset, except codex-native, which
-    falls back to its ``yolo`` / headless default.
-
-    Only those native harnesses are translated; for any other harness
-    (e.g. ``claude-sdk`` / ``cursor``, whose bypass is set via the SDK
-    ``permissionMode`` / ``auto_review`` spawn path, not a terminal flag)
-    this returns ``None`` so no terminal args are set. ``None`` is also
-    returned when the relevant field is absent / falsey.
-
-    ``headless_defaults`` selects the stance for a spec that declares
-    nothing: named-worker / bundled-child creates keep the headless
-    default above (codex-native / cursor-native bypass by DEFAULT, because
-    nobody can answer their prompts). Top-level and self-resolved-agent
-    creates pass ``headless_defaults=False``: those sessions are
-    interactive — a human can answer an ApprovalCard — so only the spec's
-    EXPLICIT declarations are honored (``yolo: true``, a
-    ``permission_mode`` / ``exec_mode`` value) and an undeclared spec
-    keeps the harness's own default approval stance.
-
-    :param spec: A trusted, server-loaded spec: a named worker's sub-spec
-        (via :func:`_resolve_subagent_spec`), a bundled child's spec, or —
-        with ``headless_defaults=False`` — the session's own agent spec.
-    :param headless_defaults: Whether an undeclared codex-native /
-        cursor-native spec falls back to the headless full-bypass default.
-        ``True`` for headless worker creates; ``False`` for top-level /
-        self-resolved creates, where only explicit opt-ins translate.
-    :returns: A flat CLI-arg list to store as the child session's
-        ``terminal_launch_args``, or ``None`` when nothing should be set.
-    :raises ValueError: If a spec-derived argument violates the same
-        bounds enforced for request-supplied ``terminal_launch_args``.
-    """
-    harness = _spec_harness(spec)
-    if harness == _CLAUDE_NATIVE_HARNESS:
-        permission_mode = spec.executor.config.get("permission_mode")
-        if permission_mode:
-            return _validate_terminal_launch_args(["--permission-mode", str(permission_mode)])
+    claude_mode = conv.labels.get(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY)
+    if claude_mode == "unknown":
+        claude_mode = "default"
+    claude_mode = claude_mode or claude_launch_permission_mode(
+        list(conv.terminal_launch_args or [])
+    )
+    codex_mode = codex_confirmed_permission_mode(conv)
+    genie_mode = genie_permission_mode_from_launch_args(conv.terminal_launch_args)
+    if not claude_mode and not codex_mode and genie_mode is None:
         return None
-    if harness == _CODEX_NATIVE_HARNESS:
-        # Headless default: full bypass. The terminal_launch_args set the
-        # codex --remote TUI's launch flags, which is what creates the
-        # app-server thread and fixes its approval/sandbox stance for the
-        # session; the omnigent executor's later turn/start inherits that
-        # stance (codex_native_executor.run_turn carries no per-turn
-        # approval/sandbox). Without the flag the thread is created at
-        # codex's on-request + own-sandbox default and a headless worker
-        # stalls. An explicit ``yolo: false`` is the opt-out. See #171.
-        # An explicit permission_mode, the harness default included, wins.
-        mode = spec.executor.config.get("permission_mode")
-        codex_modes = PERMISSION_LAUNCH_ARGS[_CODEX_NATIVE_HARNESS]
-        if isinstance(mode, str) and mode in codex_modes and mode != "bypass":
-            return _validate_terminal_launch_args(list(codex_modes[mode]) or None)
-        if mode is not None:
-            _logger.debug(
-                "codex-native spec has unsupported permission_mode=%r; "
-                "falling back to the yolo / headless default.",
-                mode,
-            )
-        if _spec_config_flag_explicitly_disabled(spec, "yolo"):
-            return None
-        if not headless_defaults and not _spec_config_flag_explicitly_enabled(spec, "yolo"):
-            return None
-        return _validate_terminal_launch_args(["--dangerously-bypass-approvals-and-sandbox"])
-    if harness == _CURSOR_NATIVE_HARNESS:
-        # Prefer an explicit Smart Auto mode when the bundle asks for it
-        # (mirrors Claude's ``permission_mode: auto``), else full --yolo
-        # by default so headless polly workers don't stall on mirrored
-        # approval cards. ``yolo: false`` is the keep-prompting opt-out.
-        mode = (
-            spec.executor.config.get("permission_mode")
-            or spec.executor.config.get("exec_mode")
-            or ""
-        )
-        mode_norm = str(mode).strip().lower()
-        if mode_norm in ("auto", "auto-review"):
-            return _validate_terminal_launch_args(["--auto-review"])
-        if _spec_config_flag_explicitly_disabled(spec, "yolo"):
-            return None
-        if not headless_defaults and not _spec_config_flag_explicitly_enabled(spec, "yolo"):
-            return None
-        return _validate_terminal_launch_args(["--yolo"])
-    if harness == _KIMI_NATIVE_HARNESS:
-        # Opt-IN (unlike codex/cursor's headless default-bypass). The bool
-        # arm covers programmatically built specs; the string arm covers the
-        # parser's stringified ``"True"`` (see the value-matching policy).
-        yolo = spec.executor.config.get("yolo")
-        if yolo is True or (isinstance(yolo, str) and yolo.lower() == "true"):
-            return _validate_terminal_launch_args(["--yolo"])
-        if (
-            yolo is not None
-            and yolo is not False
-            and not _spec_config_flag_explicitly_disabled(spec, "yolo")
-        ):
-            _logger.debug(
-                "kimi-native sub-spec has unrecognized yolo=%r; launching without --yolo.",
-                yolo,
-            )
-        return None
-    if harness == _ANTIGRAVITY_NATIVE_HARNESS:
-        # Opt-IN, matched exactly like the runner's should_skip_permissions;
-        # other modes have no agy analogue and leave args unset.
-        mode = spec.executor.config.get("permission_mode")
-        if isinstance(mode, str):
-            if mode == "bypassPermissions":
-                return _validate_terminal_launch_args(["--dangerously-skip-permissions"])
-            if mode:
-                _logger.debug(
-                    "antigravity-native sub-spec permission_mode=%r has no agy analogue; "
-                    "launching without --dangerously-skip-permissions.",
-                    mode,
-                )
-        elif mode is not None:
-            _logger.debug(
-                "antigravity-native sub-spec has unrecognized permission_mode=%r; "
-                "launching without --dangerously-skip-permissions.",
-                mode,
-            )
-        return None
+    native_agent = _native_coding_agent_for_session(conv, agent=agent)
+    if native_agent is None:
+        # Genie isn't a native CLI; its flag names the harness, as only Genie reads it.
+        return ("genie", genie_mode) if genie_mode is not None else None
+    if native_agent.harness == _CODEX_NATIVE_HARNESS and codex_mode:
+        return _CODEX_NATIVE_HARNESS, codex_mode
+    if native_agent.harness == _CLAUDE_NATIVE_HARNESS and claude_mode:
+        return _CLAUDE_NATIVE_HARNESS, claude_mode
     return None
 
 
-# Spec keys that declare a native session's own approval stance.
-_SPEC_PERMISSION_KEYS = ("permission_mode", "exec_mode", "yolo")
-
-
-def _session_live_permission_mode(conv: Conversation) -> tuple[str, str] | None:
-    """
-    The harness and permission mode a Claude Code session is running in now.
-
-    The mode label tracks switches made after launch, so it wins over the launch
-    flags it may have replaced. Other harnesses, Codex included, report nothing:
-    their recorded mode can go stale or be left to config, so it isn't passed on.
-
-    :param conv: The session row, e.g. a sub-agent's parent.
-    :returns: ``(harness, mode)``, e.g. ``("claude-native", "auto")``, or ``None``
-        when the session isn't a Claude Code session with a known mode.
-    """
-    from omnigent.harnesses.claude_native.bridge import claude_launch_permission_mode
-
-    native_agent = _native_coding_agent_for_session(conv)
-    if native_agent is None or native_agent.harness != _CLAUDE_NATIVE_HARNESS:
-        return None
-    mode = conv.labels.get(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY)
-    mode = mode or claude_launch_permission_mode(list(conv.terminal_launch_args or []))
-    return (_CLAUDE_NATIVE_HARNESS, mode) if mode else None
-
-
 def _inherited_parent_permission_launch_args(
-    parent: Conversation | None, harness: str | None, spec: AgentSpec | None
+    parent: Conversation | None,
+    harness: str | None,
+    spec: AgentSpec | None,
+    *,
+    parent_agent: Agent | None = None,
 ) -> list[str] | None:
     """
     Launch args that start a sub-agent in the closest match to its parent's mode.
@@ -12405,14 +12497,15 @@ def _inherited_parent_permission_launch_args(
     :param parent: The child's parent session, or ``None``.
     :param harness: The child's canonical harness, e.g. ``"codex-native"``.
     :param spec: The child's own agent spec, when it loaded.
+    :param parent_agent: The parent's already-loaded agent, when available.
     :returns: The CLI args, or ``None`` to keep the harness default.
     """
     if parent is None or harness is None:
         return None
     if spec is not None and _spec_harness(spec) == harness:
-        if any(spec.executor.config.get(key) is not None for key in _SPEC_PERMISSION_KEYS):
+        if any(spec.executor.config.get(key) is not None for key in SPEC_PERMISSION_MODE_KEYS):
             return None
-    live = _session_live_permission_mode(parent)
+    live = _session_live_permission_mode(parent, agent=parent_agent)
     if live is None:
         return None
     mode = inherited_permission_mode(live[0], live[1], harness)
@@ -12549,21 +12642,38 @@ def _reject_server_reserved_label_seed(
 
     :param labels: The client-supplied label mapping, or ``None``.
     :param at_creation: Whether a session is being created, when a continuation
-        may carry its predecessor's browser-tool label and copied loop and
+        may carry its predecessor's browser-tool label and copied startup, loop and
         lifecycle attribution labels are discarded.
     :raises OmnigentError: 400 when any reserved key is present.
     """
     if not labels:
         return
-    from omnigent.server.startup_inputs import SENT_AT_LABEL
-    from omnigent.stores.conversation_store import STUCK_LABEL_KEY, STUCK_NOTIFIED_LABEL_KEY
+    from omnigent.chrome_browser_desktop_binding import SERVER_OWNED_LABEL_PREFIX
+    from omnigent.stores.conversation_store import (
+        CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY,
+        STUCK_LABEL_KEY,
+        STUCK_NOTIFIED_LABEL_KEY,
+    )
 
-    if SENT_AT_LABEL in labels:
-        if not at_creation:
-            # The drain holds later saved inputs behind this time, so a client may not set it.
-            raise OmnigentError("Startup send time is server-owned", code=ErrorCode.INVALID_INPUT)
-        # A /clear snapshot taken from an older server still carries the key.
-        del labels[SENT_AT_LABEL]
+    for key in list(labels):
+        normalized_key = key.casefold()
+        if normalized_key == STARTUP_LABEL or normalized_key.startswith(f"{STARTUP_LABEL}."):
+            if not at_creation:
+                raise OmnigentError("Startup state is server-owned", code=ErrorCode.INVALID_INPUT)
+            # Native /clear copies its predecessor's snapshot labels.
+            del labels[key]
+        elif normalized_key.startswith(SERVER_OWNED_LABEL_PREFIX):
+            # The Chrome browser's labels (binding, provenance marks and stamps) are all
+            # server-owned.
+            if not at_creation:
+                raise OmnigentError(
+                    "The Chrome browser's desktop binding is set through its own route"
+                    if key == CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY
+                    else f"label {key!r} is server-internal and cannot be set by clients",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            # A /clear copies the source's labels; the server sets these on a new session.
+            del labels[key]
     if STUCK_LABEL_KEY in labels or STUCK_NOTIFIED_LABEL_KEY in labels:
         raise OmnigentError(
             "Tool monitoring labels are server-owned", code=ErrorCode.INVALID_INPUT
@@ -12605,20 +12715,21 @@ def _reject_server_reserved_label_seed(
         SCHEDULED_TASK_LAUNCH_LABEL_KEY,
         SCHEDULED_TASK_ORIGIN_LABEL_KEY,
         SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX,
+        SCHEDULED_TASK_POLICIES_LABEL_KEY,
         SCHEDULED_TASK_RUN_LABEL_KEY,
         SCHEDULED_TASK_SOURCE_LABEL_KEY,
         SCHEDULED_TASK_WORKTREE_SOURCE_LABEL_KEY,
         SIDE_CHAT_SOURCE_LABEL_KEY,
+        SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY,
     )
 
     if any(key.startswith(FAMILY_PIN_LABEL_PREFIX) for key in labels):
         raise OmnigentError("Family pins are server-owned", code=ErrorCode.INVALID_INPUT)
     from omnigent.stores.conversation_store import (
+        AUTO_COMPACT_WINDOW_LABEL_KEY,
         FACTORY_STARTED_BY_LABEL_KEY,
         FACTORY_STOPPED_BY_LABEL_KEY,
-        PROJECT_IDENTITY_LABEL_KEY,
-        PROJECT_IDENTITY_PENDING_LABEL_KEY,
-        ROLE_APPROVAL_REQUIRED_LABEL_KEY,
+        PROJECT_IDENTITY_LABEL_KEYS,
     )
 
     for key in (FACTORY_STARTED_BY_LABEL_KEY, FACTORY_STOPPED_BY_LABEL_KEY):
@@ -12629,17 +12740,17 @@ def _reject_server_reserved_label_seed(
                     code=ErrorCode.INVALID_INPUT,
                 )
             del labels[key]
-    if any(
-        key in labels
-        for key in (
-            PROJECT_IDENTITY_LABEL_KEY,
-            PROJECT_IDENTITY_PENDING_LABEL_KEY,
-            ROLE_APPROVAL_REQUIRED_LABEL_KEY,
-        )
-    ):
+    if any(key.casefold() in PROJECT_IDENTITY_LABEL_KEYS for key in labels):
         raise OmnigentError(
             "The project identity label is server-owned", code=ErrorCode.INVALID_INPUT
         )
+    if AUTO_COMPACT_WINDOW_LABEL_KEY in labels:
+        if not at_creation:
+            raise OmnigentError(
+                "The auto-compaction window is server-owned", code=ErrorCode.INVALID_INPUT
+            )
+        # Clients copy a snapshot's labels on /clear; the server sets the window itself.
+        del labels[AUTO_COMPACT_WINDOW_LABEL_KEY]
     for key in list(labels):
         if key.startswith(LOOP_TIMER_LABEL_PREFIX):
             if not at_creation:
@@ -12662,6 +12773,8 @@ def _reject_server_reserved_label_seed(
         SCHEDULED_TASK_WORKTREE_SOURCE_LABEL_KEY,
         # Launches from a session carrying it are shared with that automation's grantees.
         SCHEDULED_TASK_LAUNCH_LABEL_KEY,
+        # Clearing it would stop runs from removing policies the automation dropped.
+        SCHEDULED_TASK_POLICIES_LABEL_KEY,
         CREATED_BY_SESSION_LABEL_KEY,
     ):
         if key in labels:
@@ -12677,6 +12790,13 @@ def _reject_server_reserved_label_seed(
             code=ErrorCode.INVALID_INPUT,
         )
 
+    if SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY in labels:
+        raise OmnigentError(
+            f"label {SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY!r} is server-internal"
+            " and cannot be set by clients",
+            code=ErrorCode.INVALID_INPUT,
+        )
+
     if WORKTREE_ROOT_LABEL_KEY in labels:
         raise OmnigentError(
             f"label {WORKTREE_ROOT_LABEL_KEY!r} is server-internal and cannot be set by clients",
@@ -12688,6 +12808,28 @@ def _reject_server_reserved_label_seed(
         raise OmnigentError(
             f"label {_TURN_ACTOR_LABEL!r} is server-internal and cannot be set by clients",
             code=ErrorCode.INVALID_INPUT,
+        )
+    # Permission state is server-owned: a copied value on create grants nothing,
+    # and a client may not set it on an existing session.
+    from omnigent.factory.role_launch import (
+        ROLE_PERMISSION_CONFIG_LABEL_KEY,
+        ROLE_PERMISSION_MODE_LABEL_KEY,
+    )
+
+    server_permission_keys = (
+        ROLE_PERMISSION_CONFIG_LABEL_KEY,
+        ROLE_PERMISSION_MODE_LABEL_KEY,
+        _CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY,
+        _CLAUDE_NATIVE_PERMISSION_MODE_REVISION_LABEL_KEY,
+    )
+    if at_creation:
+        for key in server_permission_keys:
+            labels.pop(key, None)
+    elif _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY in labels or any(
+        key in labels for key in server_permission_keys
+    ):
+        raise OmnigentError(
+            "permission-mode labels are server-internal", code=ErrorCode.INVALID_INPUT
         )
     reject_level_cap_labels(labels)
     # The browser-tool mode is fixed at creation: from the app's header, or the
@@ -13061,6 +13203,7 @@ async def _authorize_bundled_parent_and_inherit_runner(
     permission_store: PermissionStore | None,
     conversation_store: ConversationStore,
     runner_router: RunnerRouter | None,
+    reuse_authorized_parent: bool = False,
 ) -> tuple[Conversation | None, str | None]:
     """
     Authorize a bundled create's parent link and resolve runner affinity.
@@ -13081,22 +13224,24 @@ async def _authorize_bundled_parent_and_inherit_runner(
     :param conversation_store: Store for the parent-conversation read.
     :param runner_router: Router for the runner-ownership check;
         ``None`` skips it.
+    :param reuse_authorized_parent: Reuse the row read for this access check.
     :returns: The authorized parent and inherited runner id. The runner id
         is ``None`` when absent or ownership disallows inheritance.
     :raises OmnigentError: 403/404 when the caller may not access the
         parent session.
     """
-    await _require_access(
+    parent_conv = await _require_access(
         user_id,
         parent_session_id,
         LEVEL_READ,
         permission_store,
         conversation_store,
+        read_conversation=reuse_authorized_parent,
     )
-    parent_conv = await asyncio.to_thread(
-        conversation_store.get_conversation,
-        parent_session_id,
-    )
+    if parent_conv is None:
+        parent_conv = await asyncio.to_thread(
+            conversation_store.get_conversation, parent_session_id
+        )
     if parent_conv is None:
         return None, None
     inherited_runner_id = await _inheritable_parent_runner_id(
@@ -13151,6 +13296,7 @@ async def _notify_runner_of_bundled_child(
         "sub_agent_name": None,
     }
     enveloped = False
+    instructions_read = SessionInstructionsRead()
     if conversation is not None or conversation_store is not None:
         try:
             if conversation is None and conversation_store is not None:
@@ -13160,17 +13306,16 @@ async def _notify_runner_of_bundled_child(
             if conversation is not None:
                 # The route forwards any initial input itself right after
                 # this notify, so a recovery turn would run it twice.
-                body = await with_execution_source(
-                    await with_session_instructions(
-                        build_runner_session_init_payload(
-                            conversation,
-                            server_version=VERSION,
-                            suppress_recovery_turn=True,
-                        ),
+                body, instructions_read = await read_session_init_payload(
+                    build_runner_session_init_payload(
                         conversation,
+                        server_version=VERSION,
+                        suppress_recovery_turn=True,
                     ),
                     conversation,
-                    conversations=conversation_store,
+                )
+                body = await with_execution_source(
+                    body, conversation, conversations=conversation_store
                 )
                 enveloped = True
         except Exception:  # noqa: BLE001 — must not fail the create, as on the JSON path.
@@ -13185,7 +13330,9 @@ async def _notify_runner_of_bundled_child(
         send = runner_client.post("/v1/sessions", json=body, timeout=10.0)
         # An id-only fallback isn't a full setup, so it isn't recorded.
         if initializer is not None and conversation is not None and enveloped:
-            send = initializer.record(conversation, runner_client, send)
+            send = initializer.record(conversation, runner_client, send, read=instructions_read)
+        else:
+            send = complete_session_init(session_id, send, instructions_read, initializer)
         # A tunnel-backed runner client ignores httpx timeouts, so the deadline is
         # enforced here, as on the JSON path. A slow init goes on in the runner.
         await asyncio.wait_for(send, 10.0)
@@ -13356,7 +13503,7 @@ def _child_session_summary_from_conversation(
         repeated.
     :returns: A populated :class:`ChildSessionSummary`.
     """
-    display_title = title_without_closed_marker(conv.title)
+    display_title = title_without_closed_marker(conv.title, conversation_id=conv.id)
     # Child sessions aren't pinnable (the pin affordance lives on top-level
     # sidebar rows only), but strip any per-user ``omnigent.pinned.<user>`` keys
     # defensively so a shared child's summary can never expose another viewer's
@@ -13364,9 +13511,12 @@ def _child_session_summary_from_conversation(
     raw_labels = {
         k: v
         for k, v in conv.labels.items()
-        if not k.startswith((f"{PINNED_LABEL_KEY}.", f"{MUTED_LABEL_KEY}."))
+        # Nor the Chrome browser's server-owned labels, the owner's desktop among them.
+        if not k.startswith(
+            (f"{PINNED_LABEL_KEY}.", f"{MUTED_LABEL_KEY}.", SERVER_OWNED_LABEL_PREFIX)
+        )
     }
-    labels = labels_with_closed_status(raw_labels, conv.title)
+    labels = labels_with_closed_status(raw_labels, conv.title, conversation_id=conv.id)
     tool: str | None
     session_name: str | None
     if _is_codex_native_subagent(conv):
@@ -14453,6 +14603,7 @@ async def _load_model_options_from_host(
 __all__ = [
     "FACTORY_FILE_CONTENT_CACHE_CONTROL",
     "FILE_CONTENT_CACHE_CONTROL",
+    "ManagedLaunchWaitTimeoutError",
     "SessionLiveness",
     "_HostLaunchAttempt",
     "_NativeTerminalEnsureOutcome",
@@ -14488,6 +14639,9 @@ __all__ = [
     "_canonical_tool_input",
     "_child_session_current_task_status_from_cached_status",
     "_child_session_summary_from_conversation",
+    "_claude_launch_memory_labels_for_mode",
+    "_claude_native_args_pin_mode",
+    "_claude_native_owner_mode_from_args",
     "_claude_native_remember_host",
     "_claude_subagent_display_tool",
     "_clear_model_options_hold",
@@ -14546,6 +14700,7 @@ __all__ = [
     "_is_codex_native_subagent",
     "_is_devin_native_subagent",
     "_is_kiro_native_session",
+    "_labels_with_remembered_launch_mode",
     "_last_task_error_from_labels",
     "_last_task_error_runner_id_from_labels",
     "_latest_assistant_text_from_store",
@@ -14555,6 +14710,7 @@ __all__ = [
     "_load_agent_spec_for_session",
     "_load_model_options",
     "_load_model_options_from_host",
+    "_managed_launch_failed",
     "_mcp_error_response",
     "_mcp_input_required_response",
     "_mcp_ok_response",
@@ -14646,6 +14802,7 @@ __all__ = [
     "_reject_server_reserved_label_seed",
     "_relay_persist",
     "_relay_persist_error_once",
+    "_remembered_claude_continuation_mode",
     "_remove_session_worktree_best_effort",
     "_repl_terminal_ui_labels",
     "_replace_text_in_message_body",
@@ -14669,6 +14826,7 @@ __all__ = [
     "_scope_muted_label_seed",
     "_seed_missing_title",
     "_seed_missing_title_from_user_message",
+    "_session_change_runner_resolvable",
     "_session_status_from_cache",
     "_session_status_with_child_rollup",
     "_set_background_tasks",
@@ -14706,4 +14864,5 @@ __all__ = [
     "cancel_managed_launch_tasks",
     "cost_display_hidden",
     "prefetch_session_routing_catalogs",
+    "runner_tunnel_is_up",
 ]

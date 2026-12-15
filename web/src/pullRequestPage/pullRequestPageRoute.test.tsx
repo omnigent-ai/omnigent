@@ -1,5 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, renderHook, waitFor } from "@testing-library/react";
+import { Code, ConnectError } from "@connectrpc/connect";
 import type { ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -19,6 +20,7 @@ import {
   pullRequestPageDecision,
   PULL_REQUEST_PAGE_METHODS,
   usePullRequestMethodServed,
+  usePullRequestNewPage,
   usePullRequestPageRoute,
 } from "./pullRequestPageRoute";
 
@@ -86,13 +88,52 @@ describe("pullRequestPageDecision", () => {
         serving: [serving("server", ["GetPullRequest", "ListPullRequestFiles"])],
         failures: [],
       }),
-    ).toEqual({ route: null, answered: true });
+    ).toEqual({ route: null, answered: true, offline: false });
   });
 
   it("marks a decision no route answered, so it's checked again", () => {
     expect(
       pullRequestPageDecision({ serving: [], failures: [new TypeError("fetch failed")] }),
-    ).toEqual({ route: null, answered: false });
+    ).toEqual({ route: null, answered: false, offline: false });
+  });
+
+  it.each([
+    ["isn't connected", Code.Unavailable, true],
+    ["refuses a confined session", Code.FailedPrecondition, false],
+    ["refuses the caller", Code.PermissionDenied, false],
+  ])("marks the host offline only where the server says it %s", (_label, code, offline) => {
+    const failures = [new TypeError("no local socket"), new ConnectError("no", code)];
+    expect(pullRequestPageDecision({ serving: [], failures })).toMatchObject({ offline });
+  });
+});
+
+describe("usePullRequestNewPage", () => {
+  it("shows the new page for an offline host, then classic once it returns without the PR methods", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      api.servingRoutes.mockResolvedValueOnce({
+        serving: [],
+        failures: [new ConnectError("not connected", Code.Unavailable)],
+      });
+      api.servingRoutes.mockResolvedValue({ serving: [serving("server", [])], failures: [] });
+      const client = new QueryClient();
+      const wrapper = ({ children }: { children: ReactNode }) => (
+        <QueryClientProvider client={client}>{children}</QueryClientProvider>
+      );
+      const { result } = renderHook(
+        () => ({
+          newPage: usePullRequestNewPage("conv_1"),
+          reads: usePullRequestMethodServed("conv_1", "getPullRequest"),
+        }),
+        { wrapper },
+      );
+      expect(result.current.newPage).toBe("loading");
+      await waitFor(() => expect(result.current).toEqual({ newPage: true, reads: false }));
+      await act(async () => vi.advanceTimersByTimeAsync(60_000));
+      await waitFor(() => expect(result.current).toEqual({ newPage: false, reads: false }));
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
@@ -117,6 +158,20 @@ describe("usePullRequestPageRoute", () => {
     await waitFor(() =>
       expect(result.current).toMatchObject({ route: "server", key: "server:conv_1" }),
     );
+  });
+
+  it("stops waiting on later routes once one serves every read the page makes", async () => {
+    api.servingRoutes.mockResolvedValue({
+      serving: [serving("server", PAGE_METHODS)],
+      failures: [],
+    });
+    renderRoute();
+    await waitFor(() => expect(api.servingRoutes).toHaveBeenCalled());
+
+    const enough = api.servingRoutes.mock.calls[0][2] as (answer: unknown) => boolean;
+    expect(enough(serving("direct", PAGE_METHODS))).toBe(true);
+    // A route missing one read isn't enough: a later one may serve the page.
+    expect(enough(serving("direct", PAGE_METHODS.slice(1)))).toBe(false);
   });
 
   it("gives the classic page to a host without the PR methods", async () => {

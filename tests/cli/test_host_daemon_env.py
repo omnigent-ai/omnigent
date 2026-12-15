@@ -31,6 +31,12 @@ _PROXY_ENV: Final = {
     "https_proxy": "http://lower-https-proxy.example.com:3128",
     "all_proxy": "socks5://lower-proxy.example.com:1080",
     "no_proxy": "localhost,127.0.0.2",
+    "Http_Proxy": "http://mixed-http-proxy.example.com:3128",
+    "Https_Proxy": "http://mixed-https-proxy.example.com:3128",
+    "All_Proxy": "http://mixed-proxy.example.com:3128",
+    "No_Proxy": "direct.example.com",
+    "HTTP_proxy": "",
+    "NO_proxy": "",
 }
 
 
@@ -166,6 +172,7 @@ def test_host_daemon_env_preserves_proxy_vars_and_provider_secret_split(
         monkeypatch.setenv(name, value)
     monkeypatch.setenv("DATABRICKS_CONFIG_PROFILE", "corp")
     monkeypatch.setenv("OPENAI_API_KEY", "local-provider-secret")
+    monkeypatch.setenv("UNRELATED_PROXY", "private-value")
 
     # When
     env = _build_host_daemon_env(server_url=server_url)
@@ -176,6 +183,7 @@ def test_host_daemon_env_preserves_proxy_vars_and_provider_secret_split(
     assert env.get("OPENAI_API_KEY") == (
         "local-provider-secret" if keeps_provider_secret else None
     )
+    assert "UNRELATED_PROXY" not in env
 
 
 def test_runner_env_excludes_proxy_vars_by_default() -> None:
@@ -200,7 +208,7 @@ def test_runner_env_excludes_proxy_vars_by_default() -> None:
 def test_runner_env_explicit_proxy_passthrough_remains_available() -> None:
     """Runner proxy forwarding remains opt-in through the existing passthrough."""
     # Given
-    explicit_names = {"HTTPS_PROXY", "http_proxy"}
+    explicit_names = {"HTTPS_PROXY", "http_proxy", "Http_Proxy", "HTTP_proxy", "NO_proxy"}
     base_env = {
         "PATH": "/usr/bin",
         **_PROXY_ENV,
@@ -298,33 +306,34 @@ def test_idle_poll_backoff_switch_reaches_daemon_and_runner(
     assert runner_env["OMNIGENT_TERMINAL_IDLE_POLL_BACKOFF"] == "0"
 
 
-_CLAUDE_TOOL_SEARCH_ENV: Final = {
+_CLAUDE_CODE_FLAG_ENV: Final = {
     "CLAUDE_CODE_USE_GATEWAY": "1",
     "ENABLE_TOOL_SEARCH": "true",
+    "CLAUDE_CODE_SUBAGENT_MODEL": "haiku",
 }
 
 
 @pytest.mark.parametrize("server_url", [None, _REMOTE_SERVER_URL])
-def test_host_daemon_env_preserves_claude_tool_search_flags(
+def test_host_daemon_env_preserves_claude_code_flags(
     monkeypatch: pytest.MonkeyPatch,
     server_url: str | None,
 ) -> None:
-    """USE_GATEWAY / ENABLE_TOOL_SEARCH reach the daemon in both modes (Gate 1)."""
+    """Non-secret Claude Code flags reach the daemon in both modes (Gate 1)."""
     # Given
-    for name, value in _CLAUDE_TOOL_SEARCH_ENV.items():
+    for name, value in _CLAUDE_CODE_FLAG_ENV.items():
         monkeypatch.setenv(name, value)
 
     # When
     env = _build_host_daemon_env(server_url=server_url)
 
     # Then
-    assert {name: env.get(name) for name in _CLAUDE_TOOL_SEARCH_ENV} == _CLAUDE_TOOL_SEARCH_ENV
+    assert {name: env.get(name) for name in _CLAUDE_CODE_FLAG_ENV} == _CLAUDE_CODE_FLAG_ENV
 
 
-def test_runner_env_preserves_claude_tool_search_flags() -> None:
-    """USE_GATEWAY / ENABLE_TOOL_SEARCH reach the runner subprocess (Gate 2)."""
+def test_runner_env_preserves_claude_code_flags() -> None:
+    """Non-secret Claude Code flags reach the runner subprocess (Gate 2)."""
     # Given
-    base_env = {"PATH": "/usr/bin", **_CLAUDE_TOOL_SEARCH_ENV}
+    base_env = {"PATH": "/usr/bin", **_CLAUDE_CODE_FLAG_ENV}
 
     # When
     env = _build_runner_env(
@@ -337,7 +346,7 @@ def test_runner_env_preserves_claude_tool_search_flags() -> None:
     )
 
     # Then
-    assert {name: env.get(name) for name in _CLAUDE_TOOL_SEARCH_ENV} == _CLAUDE_TOOL_SEARCH_ENV
+    assert {name: env.get(name) for name in _CLAUDE_CODE_FLAG_ENV} == _CLAUDE_CODE_FLAG_ENV
 
 
 # The gcloud ADC auth selectors the Antigravity CLI (agy) reads. Non-secret

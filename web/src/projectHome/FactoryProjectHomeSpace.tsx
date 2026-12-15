@@ -16,6 +16,7 @@ import { Link } from "@/lib/routing";
 import { cn } from "@/lib/utils";
 import { useViewerId } from "@/hooks/useViewerId";
 import { SpaceView } from "@/spaces/ui/SpaceView";
+import { FactoryHomeSpaceComposer } from "./FactoryHomeSpaceComposer";
 import { SPACES_KEY, isSpaceUnavailable, useSpace } from "@/spaces/ui/spaceQueries";
 
 export function FactoryProjectHomeSpace({
@@ -119,6 +120,8 @@ export function FactoryProjectHomeSpace({
         ticketsProject={{ id: projectId, name: projectName }}
         ticketsViewerId={viewerId}
         ticketsActive={active}
+        // Reply to a selection keeps Home, with the space session's composer over the space.
+        hostedComposer={FactoryHomeSpaceComposer}
         renderToolbar={(commentsButton) => (
           <>
             <span className="min-w-0 truncate text-sm font-medium text-foreground">
@@ -160,7 +163,7 @@ export function FactoryProjectHomeSpace({
                   </Button>
                 </DropdownMenuTrigger>
                 <DropdownMenuContent align="end">
-                  <DropdownMenuItem onSelect={onChangeSpace}>Change space…</DropdownMenuItem>
+                  <DropdownMenuItem onSelect={onChangeSpace}>Change space</DropdownMenuItem>
                   <DropdownMenuItem variant="destructive" disabled={unlinking} onSelect={onUnlink}>
                     Remove Home space
                   </DropdownMenuItem>

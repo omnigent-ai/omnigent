@@ -140,6 +140,14 @@ class PushUnresolved(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     PUSH_UNRESOLVED_PUSH_URL: _ClassVar[PushUnresolved]
     PUSH_UNRESOLVED_PUSH_DEFAULT: _ClassVar[PushUnresolved]
 
+class PullRequestListField(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = ()
+    PULL_REQUEST_LIST_FIELD_UNSPECIFIED: _ClassVar[PullRequestListField]
+    PULL_REQUEST_LIST_FIELD_TITLE: _ClassVar[PullRequestListField]
+    PULL_REQUEST_LIST_FIELD_AUTHOR: _ClassVar[PullRequestListField]
+    PULL_REQUEST_LIST_FIELD_REVIEWERS: _ClassVar[PullRequestListField]
+    PULL_REQUEST_LIST_FIELD_LABELS: _ClassVar[PullRequestListField]
+
 class CompletionKind(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     __slots__ = ()
     COMPLETION_KIND_UNSPECIFIED: _ClassVar[CompletionKind]
@@ -226,6 +234,11 @@ PUSH_UNRESOLVED_UNSPECIFIED: PushUnresolved
 PUSH_UNRESOLVED_REFSPEC: PushUnresolved
 PUSH_UNRESOLVED_PUSH_URL: PushUnresolved
 PUSH_UNRESOLVED_PUSH_DEFAULT: PushUnresolved
+PULL_REQUEST_LIST_FIELD_UNSPECIFIED: PullRequestListField
+PULL_REQUEST_LIST_FIELD_TITLE: PullRequestListField
+PULL_REQUEST_LIST_FIELD_AUTHOR: PullRequestListField
+PULL_REQUEST_LIST_FIELD_REVIEWERS: PullRequestListField
+PULL_REQUEST_LIST_FIELD_LABELS: PullRequestListField
 COMPLETION_KIND_UNSPECIFIED: CompletionKind
 COMPLETION_KIND_MENTION: CompletionKind
 COMPLETION_KIND_REFERENCE: CompletionKind
@@ -801,10 +814,12 @@ class ResolveRepositoryContextResponse(_message.Message):
     def __init__(self, problem: _Optional[_Union[RepositoryContextProblem, str]] = ..., branch: _Optional[str] = ..., head_sha: _Optional[str] = ..., push: _Optional[_Union[PushTarget, _Mapping]] = ..., push_unresolved: _Optional[_Union[PushUnresolved, str]] = ..., upstream_ref: _Optional[str] = ..., remotes: _Optional[_Iterable[_Union[RepositoryRemote, _Mapping]]] = ..., unsupported_remote_count: _Optional[int] = ..., truncated_remotes: _Optional[bool] = ..., workspace_prefix: _Optional[str] = ...) -> None: ...
 
 class GetPullRequestRequest(_message.Message):
-    __slots__ = ("pr_url",)
+    __slots__ = ("pr_url", "pull_request_metadata_sdk")
     PR_URL_FIELD_NUMBER: _ClassVar[int]
+    PULL_REQUEST_METADATA_SDK_FIELD_NUMBER: _ClassVar[int]
     pr_url: str
-    def __init__(self, pr_url: _Optional[str] = ...) -> None: ...
+    pull_request_metadata_sdk: bool
+    def __init__(self, pr_url: _Optional[str] = ..., pull_request_metadata_sdk: _Optional[bool] = ...) -> None: ...
 
 class GetPullRequestResponse(_message.Message):
     __slots__ = ("payload",)
@@ -1029,14 +1044,16 @@ class ReplyToReviewThreadResponse(_message.Message):
     def __init__(self, payload: _Optional[_Union[_struct_pb2.Struct, _Mapping]] = ...) -> None: ...
 
 class UpdatePullRequestDetailsRequest(_message.Message):
-    __slots__ = ("pr_url", "title", "body")
+    __slots__ = ("pr_url", "title", "body", "pull_request_metadata_sdk")
     PR_URL_FIELD_NUMBER: _ClassVar[int]
     TITLE_FIELD_NUMBER: _ClassVar[int]
     BODY_FIELD_NUMBER: _ClassVar[int]
+    PULL_REQUEST_METADATA_SDK_FIELD_NUMBER: _ClassVar[int]
     pr_url: str
     title: str
     body: str
-    def __init__(self, pr_url: _Optional[str] = ..., title: _Optional[str] = ..., body: _Optional[str] = ...) -> None: ...
+    pull_request_metadata_sdk: bool
+    def __init__(self, pr_url: _Optional[str] = ..., title: _Optional[str] = ..., body: _Optional[str] = ..., pull_request_metadata_sdk: _Optional[bool] = ...) -> None: ...
 
 class UpdatePullRequestDetailsResponse(_message.Message):
     __slots__ = ("payload",)
@@ -1045,14 +1062,16 @@ class UpdatePullRequestDetailsResponse(_message.Message):
     def __init__(self, payload: _Optional[_Union[_struct_pb2.Struct, _Mapping]] = ...) -> None: ...
 
 class UpdateLabelsRequest(_message.Message):
-    __slots__ = ("pr_url", "add", "remove")
+    __slots__ = ("pr_url", "add", "remove", "pull_request_metadata_sdk")
     PR_URL_FIELD_NUMBER: _ClassVar[int]
     ADD_FIELD_NUMBER: _ClassVar[int]
     REMOVE_FIELD_NUMBER: _ClassVar[int]
+    PULL_REQUEST_METADATA_SDK_FIELD_NUMBER: _ClassVar[int]
     pr_url: str
     add: _containers.RepeatedScalarFieldContainer[str]
     remove: _containers.RepeatedScalarFieldContainer[str]
-    def __init__(self, pr_url: _Optional[str] = ..., add: _Optional[_Iterable[str]] = ..., remove: _Optional[_Iterable[str]] = ...) -> None: ...
+    pull_request_metadata_sdk: bool
+    def __init__(self, pr_url: _Optional[str] = ..., add: _Optional[_Iterable[str]] = ..., remove: _Optional[_Iterable[str]] = ..., pull_request_metadata_sdk: _Optional[bool] = ...) -> None: ...
 
 class UpdateLabelsResponse(_message.Message):
     __slots__ = ("payload",)
@@ -1069,14 +1088,16 @@ class Reviewer(_message.Message):
     def __init__(self, login: _Optional[str] = ..., kind: _Optional[str] = ...) -> None: ...
 
 class UpdateReviewersRequest(_message.Message):
-    __slots__ = ("pr_url", "add", "remove")
+    __slots__ = ("pr_url", "add", "remove", "pull_request_metadata_sdk")
     PR_URL_FIELD_NUMBER: _ClassVar[int]
     ADD_FIELD_NUMBER: _ClassVar[int]
     REMOVE_FIELD_NUMBER: _ClassVar[int]
+    PULL_REQUEST_METADATA_SDK_FIELD_NUMBER: _ClassVar[int]
     pr_url: str
     add: _containers.RepeatedCompositeFieldContainer[Reviewer]
     remove: _containers.RepeatedCompositeFieldContainer[Reviewer]
-    def __init__(self, pr_url: _Optional[str] = ..., add: _Optional[_Iterable[_Union[Reviewer, _Mapping]]] = ..., remove: _Optional[_Iterable[_Union[Reviewer, _Mapping]]] = ...) -> None: ...
+    pull_request_metadata_sdk: bool
+    def __init__(self, pr_url: _Optional[str] = ..., add: _Optional[_Iterable[_Union[Reviewer, _Mapping]]] = ..., remove: _Optional[_Iterable[_Union[Reviewer, _Mapping]]] = ..., pull_request_metadata_sdk: _Optional[bool] = ...) -> None: ...
 
 class UpdateReviewersResponse(_message.Message):
     __slots__ = ("payload",)
@@ -1101,14 +1122,16 @@ class SetPullRequestAccountResponse(_message.Message):
     def __init__(self, payload: _Optional[_Union[_struct_pb2.Struct, _Mapping]] = ...) -> None: ...
 
 class MergePullRequestRequest(_message.Message):
-    __slots__ = ("pr_url", "merge_method", "expected_head_oid")
+    __slots__ = ("pr_url", "merge_method", "expected_head_oid", "pull_request_metadata_sdk")
     PR_URL_FIELD_NUMBER: _ClassVar[int]
     MERGE_METHOD_FIELD_NUMBER: _ClassVar[int]
     EXPECTED_HEAD_OID_FIELD_NUMBER: _ClassVar[int]
+    PULL_REQUEST_METADATA_SDK_FIELD_NUMBER: _ClassVar[int]
     pr_url: str
     merge_method: str
     expected_head_oid: str
-    def __init__(self, pr_url: _Optional[str] = ..., merge_method: _Optional[str] = ..., expected_head_oid: _Optional[str] = ...) -> None: ...
+    pull_request_metadata_sdk: bool
+    def __init__(self, pr_url: _Optional[str] = ..., merge_method: _Optional[str] = ..., expected_head_oid: _Optional[str] = ..., pull_request_metadata_sdk: _Optional[bool] = ...) -> None: ...
 
 class MergePullRequestResponse(_message.Message):
     __slots__ = ("payload",)
@@ -1117,16 +1140,18 @@ class MergePullRequestResponse(_message.Message):
     def __init__(self, payload: _Optional[_Union[_struct_pb2.Struct, _Mapping]] = ...) -> None: ...
 
 class MergePullRequestAsAccountRequest(_message.Message):
-    __slots__ = ("pr_url", "merge_method", "expected_head_oid", "account")
+    __slots__ = ("pr_url", "merge_method", "expected_head_oid", "account", "pull_request_metadata_sdk")
     PR_URL_FIELD_NUMBER: _ClassVar[int]
     MERGE_METHOD_FIELD_NUMBER: _ClassVar[int]
     EXPECTED_HEAD_OID_FIELD_NUMBER: _ClassVar[int]
     ACCOUNT_FIELD_NUMBER: _ClassVar[int]
+    PULL_REQUEST_METADATA_SDK_FIELD_NUMBER: _ClassVar[int]
     pr_url: str
     merge_method: str
     expected_head_oid: str
     account: str
-    def __init__(self, pr_url: _Optional[str] = ..., merge_method: _Optional[str] = ..., expected_head_oid: _Optional[str] = ..., account: _Optional[str] = ...) -> None: ...
+    pull_request_metadata_sdk: bool
+    def __init__(self, pr_url: _Optional[str] = ..., merge_method: _Optional[str] = ..., expected_head_oid: _Optional[str] = ..., account: _Optional[str] = ..., pull_request_metadata_sdk: _Optional[bool] = ...) -> None: ...
 
 class MergePullRequestAsAccountResponse(_message.Message):
     __slots__ = ("payload",)
@@ -1147,10 +1172,37 @@ class DisableAutoMergeResponse(_message.Message):
     def __init__(self, payload: _Optional[_Union[_struct_pb2.Struct, _Mapping]] = ...) -> None: ...
 
 class GetPullRequestListStatsRequest(_message.Message):
-    __slots__ = ("pr_urls",)
+    __slots__ = ("pr_urls", "pull_request_metadata_sdk", "revalidate", "validators", "fields")
+    class ValidatorsEntry(_message.Message):
+        __slots__ = ("key", "value")
+        KEY_FIELD_NUMBER: _ClassVar[int]
+        VALUE_FIELD_NUMBER: _ClassVar[int]
+        key: str
+        value: PullRequestValidators
+        def __init__(self, key: _Optional[str] = ..., value: _Optional[_Union[PullRequestValidators, _Mapping]] = ...) -> None: ...
     PR_URLS_FIELD_NUMBER: _ClassVar[int]
+    PULL_REQUEST_METADATA_SDK_FIELD_NUMBER: _ClassVar[int]
+    REVALIDATE_FIELD_NUMBER: _ClassVar[int]
+    VALIDATORS_FIELD_NUMBER: _ClassVar[int]
+    FIELDS_FIELD_NUMBER: _ClassVar[int]
     pr_urls: _containers.RepeatedScalarFieldContainer[str]
-    def __init__(self, pr_urls: _Optional[_Iterable[str]] = ...) -> None: ...
+    pull_request_metadata_sdk: bool
+    revalidate: bool
+    validators: _containers.MessageMap[str, PullRequestValidators]
+    fields: _containers.RepeatedScalarFieldContainer[PullRequestListField]
+    def __init__(self, pr_urls: _Optional[_Iterable[str]] = ..., pull_request_metadata_sdk: _Optional[bool] = ..., revalidate: _Optional[bool] = ..., validators: _Optional[_Mapping[str, PullRequestValidators]] = ..., fields: _Optional[_Iterable[_Union[PullRequestListField, str]]] = ...) -> None: ...
+
+class PullRequestValidators(_message.Message):
+    __slots__ = ("pull", "head_sha", "base_ref", "read_ci")
+    PULL_FIELD_NUMBER: _ClassVar[int]
+    HEAD_SHA_FIELD_NUMBER: _ClassVar[int]
+    BASE_REF_FIELD_NUMBER: _ClassVar[int]
+    READ_CI_FIELD_NUMBER: _ClassVar[int]
+    pull: str
+    head_sha: str
+    base_ref: str
+    read_ci: bool
+    def __init__(self, pull: _Optional[str] = ..., head_sha: _Optional[str] = ..., base_ref: _Optional[str] = ..., read_ci: _Optional[bool] = ...) -> None: ...
 
 class GetPullRequestListStatsResponse(_message.Message):
     __slots__ = ("payload",)
@@ -1385,12 +1437,14 @@ class DiscardPendingReviewResponse(_message.Message):
     def __init__(self, payload: _Optional[_Union[_struct_pb2.Struct, _Mapping]] = ...) -> None: ...
 
 class SetPullRequestStateRequest(_message.Message):
-    __slots__ = ("pr_url", "state")
+    __slots__ = ("pr_url", "state", "pull_request_metadata_sdk")
     PR_URL_FIELD_NUMBER: _ClassVar[int]
     STATE_FIELD_NUMBER: _ClassVar[int]
+    PULL_REQUEST_METADATA_SDK_FIELD_NUMBER: _ClassVar[int]
     pr_url: str
     state: str
-    def __init__(self, pr_url: _Optional[str] = ..., state: _Optional[str] = ...) -> None: ...
+    pull_request_metadata_sdk: bool
+    def __init__(self, pr_url: _Optional[str] = ..., state: _Optional[str] = ..., pull_request_metadata_sdk: _Optional[bool] = ...) -> None: ...
 
 class SetPullRequestStateResponse(_message.Message):
     __slots__ = ("payload",)
@@ -1399,12 +1453,14 @@ class SetPullRequestStateResponse(_message.Message):
     def __init__(self, payload: _Optional[_Union[_struct_pb2.Struct, _Mapping]] = ...) -> None: ...
 
 class SetPullRequestDraftRequest(_message.Message):
-    __slots__ = ("pr_url", "draft")
+    __slots__ = ("pr_url", "draft", "pull_request_metadata_sdk")
     PR_URL_FIELD_NUMBER: _ClassVar[int]
     DRAFT_FIELD_NUMBER: _ClassVar[int]
+    PULL_REQUEST_METADATA_SDK_FIELD_NUMBER: _ClassVar[int]
     pr_url: str
     draft: bool
-    def __init__(self, pr_url: _Optional[str] = ..., draft: _Optional[bool] = ...) -> None: ...
+    pull_request_metadata_sdk: bool
+    def __init__(self, pr_url: _Optional[str] = ..., draft: _Optional[bool] = ..., pull_request_metadata_sdk: _Optional[bool] = ...) -> None: ...
 
 class SetPullRequestDraftResponse(_message.Message):
     __slots__ = ("payload",)

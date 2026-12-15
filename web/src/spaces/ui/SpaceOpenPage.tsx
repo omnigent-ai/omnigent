@@ -2,6 +2,7 @@
  * A space's link (`/space/:spaceId`). It opens the space in the mode the viewer last chose for it
  * (default full screen), and never changes the sidebar.
  */
+import { joinTitle, useDocumentTitle } from "@/lib/documentTitle";
 import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Loader2Icon } from "lucide-react";
@@ -16,20 +17,15 @@ import {
   spaceOpensFullScreen,
   withSpaceFullScreen,
 } from "@/lib/spaceRailTabs";
-import type { Space } from "@/spaces/api/spaceApi";
-import {
-  knownSpaceSession,
-  openSpaceAtKnownSession,
-  openSpaceFullScreen,
-} from "@/spaces/host/spaceSession";
+import { startSpaceOpen } from "./openSpace";
+import { onSpaceOpenStart } from "./useOpenSpaceInPlace";
 import { SpaceUnavailable } from "./SpaceUnavailable";
 import { appPathFromUrl, spaceOpenIsInApp } from "./spaceNavigation";
-import { sessionSpacesKey, spaceContentQuery, useLinkedSpacesSync, useSpace } from "./spaceQueries";
+import { useLinkedSpacesSync, useSpace } from "./spaceQueries";
 
 export function SpaceOpenPage() {
   const { spaceId = "" } = useParams<{ spaceId: string }>();
   const location = useLocation();
-  const inApp = spaceOpenIsInApp(location);
   const isMobile = useIsMobileViewport();
   const fullScreen = useMemo(
     () => (isMobile ? true : spaceOpensFullScreen(spaceId)),
@@ -38,6 +34,7 @@ export function SpaceOpenPage() {
     [isMobile, spaceId, location.key],
   );
   const space = useSpace(spaceId);
+  useDocumentTitle(joinTitle(space.data?.name, "Spaces"));
   // Showing the space here links it to the session it opens; that session's panel must list it
   // before the page moves there, so the link's answer is kept in the cache.
   useLinkedSpacesSync();
@@ -55,6 +52,18 @@ export function SpaceOpenPage() {
   // The sessions the sidebar has loaded, read as the open begins: a session among them exists.
   const loadedRows = useContext(SidebarDataContext)?.loadedRows;
   const loadedRowsRef = useRef(loadedRows);
+  // A menu open started while this page is up wins; each navigation here, or Retry, starts over.
+  const supersededRef = useRef(false);
+  useEffect(() => {
+    supersededRef.current = false;
+  }, [location.key]);
+  useEffect(
+    () =>
+      onSpaceOpenStart(() => {
+        supersededRef.current = true;
+      }),
+    [],
+  );
   loadedRowsRef.current = loadedRows;
 
   const data = space.data;
@@ -62,48 +71,49 @@ export function SpaceOpenPage() {
   const failed = error !== undefined;
   // A link opened in this tab shows the opening screen until the space is on screen beside its
   // session, instead of the session it moves to (see `opening` in the space rail's store). Each
-  // attempt begins it again, so Retry is covered too.
+  // attempt begins it again, so Retry is covered too. Read in the effect, after the app root
+  // records the committed path in its layout effect.
   useEffect(() => {
-    if (!inApp && !failed) beginSpaceOpening(spaceId, data?.name ?? null);
-  }, [spaceId, inApp, data?.name, attempt, failed]);
+    if (!failed && !spaceOpenIsInApp(location)) beginSpaceOpening(spaceId, data?.name ?? null);
+  }, [spaceId, location, data?.name, attempt, failed]);
   useEffect(() => {
     if (failed) endSpaceOpening(spaceId);
   }, [failed, spaceId]);
-  // The content loads while the viewer's session is looked up, so its frame finds it there.
-  useEffect(() => {
-    if (data?.published_revision) {
-      void queryClient.prefetchQuery(spaceContentQuery(data, data.published_revision));
-    }
-  }, [data, queryClient]);
   useEffect(() => {
     if (data === undefined) return undefined;
     let cancelled = false;
+    // A space opened from the Spaces menu meanwhile wins: this open then changes nothing more.
+    // Watched past this page's unmount too, for the open's remembered-session correction.
+    let supersededLater = false;
+    const stopWatching = onSpaceOpenStart(() => {
+      supersededLater = true;
+    });
+    const superseded = () => supersededRef.current || supersededLater;
     setOpenError(undefined);
-    const open = (url: string) => {
-      if (!cancelled) go(url);
-    };
-    // The session this tab last opened the space beside: when it still exists and still shows
-    // the space, the page goes there at once, and the server is asked afterwards.
-    const known = data.permissions.publish ? knownSpaceSession(spaceId) : null;
-    const shownThere =
-      known !== null &&
-      (loadedRowsRef.current ?? []).some((row) => row.id === known) &&
-      (queryClient.getQueryData<Space[]>(sessionSpacesKey(known)) ?? []).some(
-        (shown) => shown.id === spaceId,
-      );
-    if (known !== null && shownThere) {
-      // No cleanup: this page unmounts once the session opens, and that must not cancel the call.
-      // The call itself checks whether the viewer has moved on before it opens the current session.
-      void openSpaceAtKnownSession(data, known, open, { fullScreen });
-      return undefined;
-    }
-    openSpaceFullScreen(data, open, { fullScreen }).catch((failure: unknown) => {
-      if (!cancelled) setOpenError(failure);
+    const { atKnownSession, done } = startSpaceOpen(
+      data,
+      (url) => {
+        if (!cancelled && !superseded()) go(url);
+      },
+      {
+        fullScreen,
+        loadedRows: loadedRowsRef.current,
+        queryClient,
+        wanted: () => !superseded(),
+      },
+    );
+    void done.finally(stopWatching).catch(() => {});
+    // No cleanup at a known session: this page unmounts once the session opens, and that must
+    // not cancel the call. The call itself checks whether the viewer has moved on.
+    if (atKnownSession) return undefined;
+    done.catch((failure: unknown) => {
+      if (!cancelled && !superseded()) setOpenError(failure);
     });
     return () => {
       cancelled = true;
     };
-  }, [data, go, fullScreen, spaceId, attempt, queryClient]);
+    // Each navigation to this page opens the space again, even when its details are cached.
+  }, [data, go, fullScreen, attempt, queryClient, location.key]);
 
   if (error === undefined) {
     return (
@@ -124,6 +134,8 @@ export function SpaceOpenPage() {
         spaceId={spaceId}
         error={error}
         onRetry={() => {
+          // The viewer asks for this space again, over any earlier choice.
+          supersededRef.current = false;
           if (space.isError) void space.refetch();
           else {
             // Cleared here, so the opening screen begins before the attempt opens the space.

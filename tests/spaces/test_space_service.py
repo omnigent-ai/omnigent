@@ -5,18 +5,25 @@ from __future__ import annotations
 import contextlib
 import json
 import re
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
 
+from omnigent.runtime.space_data_stream import SpaceUpdateHub
 from omnigent.spaces import constraints as constraints_module
 from omnigent.spaces import documents as documents_module
 from omnigent.spaces import service as service_module
 from omnigent.spaces.constraints import ConstraintGuard, ConstraintViolation
 from omnigent.spaces.documents import StoreLimits, WriteOutcome
-from omnigent.spaces.service import SpaceError, SpaceService, SpaceViewer
+from omnigent.spaces.service import (
+    FrontendRevisionChanged,
+    SpaceError,
+    SpaceService,
+    SpaceViewer,
+)
 from omnigent.stores.space_store import (
     CapacityExceeded,
     Conflict,
@@ -25,7 +32,18 @@ from omnigent.stores.space_store import (
     NotFound,
 )
 from omnigent.stores.space_store.local import LocalSpaceFiles
-from tests.spaces.conftest import DATA_EDIT, EDIT, READ, Fixture, HookedFiles, person
+from tests._helpers.file_access import posix_path
+from tests.spaces.conftest import (
+    DATA_EDIT,
+    EDIT,
+    ON_PRODUCTION_HANDLES,
+    READ,
+    Fixture,
+    HookedFiles,
+    delivered,
+    person,
+    watch,
+)
 
 CARDS = {
     "cards": {"type": "object", "required": ["title"], "properties": {"title": {"type": "string"}}}
@@ -447,6 +465,43 @@ def test_new_server_capabilities_do_not_automatically_expand_an_existing_publica
     assert "sessions.read" in service.content(app["id"])["capabilities"]
 
 
+@ON_PRODUCTION_HANDLES
+def test_a_data_read_check_needs_a_revision_id_its_publication_and_its_read_approval(
+    spaces: Fixture,
+) -> None:
+    # What a push socket's subscribe is checked against before anything is read: the answers a
+    # data.v1 read call gives, for each way the check can fail. Access is the real owner check,
+    # with no grants: an outsider cannot read a private space.
+    from omnigent.spaces.access import PermissionStoreSpaceAccess
+
+    access = PermissionStoreSpaceAccess(spaces.store, None)
+    service = SpaceService(spaces.store, access, SpaceViewer(person(1)), None)
+    app = publish_board(service)
+    service.require_data_read(app["id"], app["published_revision"])
+    with pytest.raises(InvalidInput):
+        service.require_data_read(app["id"], "not a revision")
+    write_only = service.create_revision(
+        app["id"],
+        {
+            "html": "<main>Synthetic write-only revision</main>",
+            "sdk_version": 1,
+            "capabilities": ["data.write"],
+            "collections": CARDS,
+        },
+    )
+    with pytest.raises(FrontendRevisionChanged):
+        service.require_data_read(app["id"], write_only["id"])  # not the published one
+    republished = service.publish(
+        app["id"], {"revision_id": write_only["id"], "if_version": app["version"]}
+    )
+    with pytest.raises(SpaceError) as denied:
+        service.require_data_read(app["id"], republished["published_revision"])
+    assert (denied.value.code, denied.value.status) == ("PERMISSION_DENIED", 403)
+    outsider = SpaceService(spaces.store, access, SpaceViewer(person(2)), None)
+    with pytest.raises(NotFound):
+        outsider.require_data_read(app["id"], app["published_revision"])
+
+
 def test_external_frontend_changes_are_detected_before_serving(spaces: Fixture) -> None:
     service = spaces.service()
     app = publish_board(service)
@@ -460,7 +515,7 @@ def test_external_frontend_changes_are_detected_before_serving(spaces: Fixture) 
 
 def _forget_verified_revisions() -> None:
     service_module._verified_revisions.clear()
-    service_module._verified_revision_bytes = 0
+    service_module._described_revisions.clear()
 
 
 def test_a_verified_revision_is_read_again_only_when_its_publication_changes(
@@ -547,7 +602,7 @@ def test_the_verified_revision_memo_stays_within_its_byte_budget(
         service_module._remember_verified_revision(
             "space", f"rev{index}", "digest", json.dumps({"id": index, "pad": "x" * 40}).encode()
         )
-    assert service_module._verified_revision_bytes <= 2 * len(content)
+    assert service_module._verified_revisions.held_bytes <= 2 * len(content)
     assert service_module._verified_revision("space", "rev0", "digest") is None
     assert service_module._verified_revision("space", "rev2", "digest") == {
         "id": 2,
@@ -1492,6 +1547,55 @@ def _put(service: SpaceService, app: dict, collection: str, record_id: str, valu
     )
 
 
+@ON_PRODUCTION_HANDLES
+async def test_a_cascaded_delete_reaches_a_watching_socket_and_removes_both_records(
+    spaces: Fixture,
+) -> None:
+    # A delete that cascades pushes both its own committed change and the dependent's, in
+    # commit order, to a socket watching the space; both records are then gone from storage.
+    hub = SpaceUpdateHub()
+    viewer = SpaceViewer(person(1))
+    service = SpaceService(spaces.store, spaces.access, viewer, None, publish=hub.publish)
+    rule = {
+        "name": "item_parent",
+        "kind": "reference",
+        "collection": "items",
+        "field": "parent",
+        "target": "parents",
+        "on_delete": "cascade",
+    }
+    app = _publish_any_board(service, [rule], _ITEMS_WITH_PARENT)
+    parent = _put(service, app, "parents", "p", {"name": "P"}, "p")
+    _put(service, app, "items", "i", {"parent": "p", "n": 1}, "i")
+    cursor = watch(hub, app["id"], viewer)
+
+    deleted = rpc(
+        service,
+        app,
+        "delete",
+        collection="parents",
+        id="p",
+        if_version=parent["version"],
+        operation_id="p-del",
+    )
+
+    events = await delivered(cursor)
+    assert [(scope, name, record, gone) for scope, name, record, _, gone in events] == [
+        ("shared", "parents", "p", True),
+        ("shared", "items", "i", True),
+    ]
+    # Each names the tombstone it committed: the parent's is the delete's answer, and the
+    # cascaded item's is the version its stored history holds for the delete.
+    assert events[0][3] == deleted["version"]
+    history = documents_module.ImmutableDocumentStore(
+        spaces.store.space_files(app["id"]), "data", limits=StoreLimits()
+    )
+    assert history.get_version("items", "i", events[1][3]) is None  # a tombstone
+    later = SpaceService(spaces.store, spaces.access, viewer)  # a later request reads storage
+    assert rpc(later, app, "get", collection="parents", id="p") is None
+    assert rpc(later, app, "get", collection="items", id="i") is None
+
+
 @pytest.mark.parametrize("on_delete", ["restrict", "cascade", "unset"])
 def test_a_reference_to_a_record_whose_value_is_null_follows_its_delete_rule(
     spaces: Fixture, on_delete: str
@@ -1550,6 +1654,68 @@ def test_a_reference_to_a_record_whose_value_is_null_follows_its_delete_rule(
         assert left is None
     else:
         assert left["value"] == {"n": 1}
+
+
+@ON_PRODUCTION_HANDLES
+def test_a_cascade_whose_deadline_passes_between_its_commits_is_finished_by_its_retry(
+    spaces: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Expire after the parent's tombstone commits; reads leave the dependent intact, and retrying
+    # the delete finishes the cascade.
+    import os
+    from types import SimpleNamespace
+
+    from omnigent.stores.space_store import deadline as deadline_module
+    from omnigent.stores.space_store.deadline import WriteDeadlineExceeded, write_fence
+
+    service = spaces.service()
+    rule = {
+        "name": "item_parent",
+        "kind": "reference",
+        "collection": "items",
+        "field": "parent",
+        "target": "parents",
+        "on_delete": "cascade",
+    }
+    app = _publish_any_board(service, [rule], _ITEMS_WITH_PARENT)
+    parent = _put(service, app, "parents", "p", {"name": "P"}, "p")
+    _put(service, app, "items", "i", {"parent": "p", "n": 1}, "i")
+    clock = [1000.0]
+    monkeypatch.setattr(deadline_module, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    real_link = os.link
+
+    def late_after_the_parent(source, target, *args, **keywords):  # type: ignore[no-untyped-def]
+        real_link(source, target, *args, **keywords)
+        if "/data/parents/p/" in posix_path(target) and clock[0] == 1000.0:
+            clock[0] += 60  # the parent's tombstone committed; the deadline passes now
+
+    monkeypatch.setattr(os, "link", late_after_the_parent)
+    with pytest.raises(WriteDeadlineExceeded), write_fence(5.0, admitted_at=1000.0):
+        rpc(
+            service,
+            app,
+            "delete",
+            collection="parents",
+            id="p",
+            if_version=parent["version"],
+            operation_id="p-del",
+        )
+    monkeypatch.undo()
+    assert clock[0] == 1060.0  # the deadline passed after the parent's commit, as intended
+
+    assert rpc(service, app, "get", collection="parents", id="p") is None
+    assert rpc(service, app, "get", collection="items", id="i")["value"] == {"parent": "p", "n": 1}
+    retried = rpc(
+        service,
+        app,
+        "delete",
+        collection="parents",
+        id="p",
+        if_version=parent["version"],
+        operation_id="p-del",
+    )
+    assert retried["deleted"] is True
+    assert rpc(service, app, "get", collection="items", id="i") is None
 
 
 _NUMBERED = {"type": "object", "properties": {"n": {}}}
@@ -1999,7 +2165,7 @@ def test_a_late_index_removal_from_a_finished_change_keeps_a_newer_entry(
     resume = threading.Event()
     late = threading.current_thread()
 
-    def apply(self, operation):
+    def apply(self, operation, lookup=None):
         if (
             operation["kind"] == "ref_remove"
             and threading.current_thread() is not late
@@ -2007,7 +2173,7 @@ def test_a_late_index_removal_from_a_finished_change_keeps_a_newer_entry(
         ):
             paused.set()
             assert resume.wait(10)
-        return real_apply(self, operation)
+        return real_apply(self, operation, lookup)
 
     monkeypatch.setattr(ConstraintGuard, "_apply", apply)
     late_writer = spaces.service()
@@ -2051,7 +2217,7 @@ def test_a_late_rule_update_leaves_a_dependent_created_again_alone(
     resume = threading.Event()
     late = threading.current_thread()
 
-    def apply(self, operation):
+    def apply(self, operation, lookup=None):
         if (
             operation["kind"] in ("delete", "unset")
             and operation["collection"] == "runs"
@@ -2060,7 +2226,7 @@ def test_a_late_rule_update_leaves_a_dependent_created_again_alone(
         ):
             paused.set()
             assert resume.wait(10)
-        return real_apply(self, operation)
+        return real_apply(self, operation, lookup)
 
     monkeypatch.setattr(ConstraintGuard, "_apply", apply)
     late_writer = spaces.service()
@@ -2207,7 +2373,7 @@ def test_a_late_unset_checks_the_collection_its_deleted_record_was_in(
     resume = threading.Event()
     late = threading.current_thread()
 
-    def apply(self, operation):
+    def apply(self, operation, lookup=None):
         if (
             operation["kind"] == "unset"
             and operation["id"] == "d"
@@ -2216,7 +2382,7 @@ def test_a_late_unset_checks_the_collection_its_deleted_record_was_in(
         ):
             paused.set()
             assert resume.wait(10)
-        return real_apply(self, operation)
+        return real_apply(self, operation, lookup)
 
     monkeypatch.setattr(ConstraintGuard, "_apply", apply)
     space = spaces.store.get(app["id"])
@@ -2277,7 +2443,7 @@ def test_a_late_unset_leaves_a_reference_restored_to_a_card_created_again(
     resume = threading.Event()
     late = threading.current_thread()
 
-    def apply(self, operation):
+    def apply(self, operation, lookup=None):
         if (
             operation["kind"] == "unset"
             and operation["collection"] == "runs"
@@ -2286,7 +2452,7 @@ def test_a_late_unset_leaves_a_reference_restored_to_a_card_created_again(
         ):
             paused.set()
             assert resume.wait(10)
-        return real_apply(self, operation)
+        return real_apply(self, operation, lookup)
 
     monkeypatch.setattr(ConstraintGuard, "_apply", apply)
     late_writer = spaces.service()
@@ -2351,7 +2517,7 @@ def test_a_dependent_removed_while_its_rule_update_waited_counts_as_done(
     )
     original_run = ConstraintGuard._run
 
-    def stop_after_recording(self, epoch, started):
+    def stop_after_recording(self, epoch, started, lookup=None):
         raise RuntimeError("writer stopped")
 
     monkeypatch.setattr(ConstraintGuard, "_run", stop_after_recording)
@@ -2475,7 +2641,7 @@ def test_a_rule_update_that_fails_when_resumed_stays_pending_for_the_next_writer
     )
     original_run = ConstraintGuard._run
 
-    def stop_after_recording(self, epoch, started):
+    def stop_after_recording(self, epoch, started, lookup=None):
         raise RuntimeError("writer stopped")
 
     monkeypatch.setattr(ConstraintGuard, "_run", stop_after_recording)
@@ -3084,6 +3250,82 @@ def test_deleting_a_referenced_record_reads_only_the_records_that_name_it(
     assert len(entries) == constraints_module.MAX_PLAN_OPERATIONS + 1
 
 
+def _card_with_revisions(service: SpaceService, app: dict, count: int) -> dict:
+    document = card(service, app, "a", "todo")
+    for number in range(2, count + 1):
+        document = move(service, app, document, f"column-{number}", f"m-{number}")
+    return document
+
+
+def _history_reads(
+    monkeypatch: pytest.MonkeyPatch, record_id: str, newest: int
+) -> Callable[[], int]:
+    """Count reads of the card's revisions older than its newest two, which every head read
+    brings, and newer than its first, which every head read probes."""
+    revision = re.compile(rf"/cards/{record_id}/(?:s\d+/)?(\d+)\.json$")
+    numbers: list[int] = []
+    original_read = LocalSpaceFiles.read_json
+
+    def counting_read(self, path, *args, **kwargs):  # type: ignore[no-untyped-def]
+        if found := revision.search(path):
+            numbers.append(int(found.group(1)))
+        return original_read(self, path, *args, **kwargs)
+
+    monkeypatch.setattr(LocalSpaceFiles, "read_json", counting_read)
+    return lambda: sum(1 < number < newest - 1 for number in numbers)
+
+
+def test_a_ruled_write_reads_the_records_recent_history_once(
+    spaces: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service = spaces.service()
+    unique = {"name": "one_title", "kind": "unique", "collection": "cards", "fields": ["title"]}
+    app = publish_ruled_board(service, [unique])
+    document = _card_with_revisions(service, app, 20)
+    history_reads = _history_reads(monkeypatch, "a", 20)
+
+    moved = move(service, app, document, "done", "m-new")
+
+    # The rules' answer and the write search the same 16 newest revisions for the operation;
+    # the newest two come with the head, so 14 are read, once.
+    assert history_reads() == 14
+    # A retry is still answered from the record, writing nothing.
+    before = spaces.snapshot()
+    assert move(service, app, document, "done", "m-new") == moved
+    assert spaces.snapshot() == before
+
+
+def test_a_ruled_write_whose_record_changed_after_its_answer_searches_again(
+    spaces: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service = spaces.service()
+    unique = {"name": "one_title", "kind": "unique", "collection": "cards", "fields": ["title"]}
+    app = publish_ruled_board(service, [unique])
+    document = _card_with_revisions(service, app, 20)
+    real_apply = ConstraintGuard._apply
+    finished: list[dict] = []
+
+    def apply(self, operation, lookup=None):  # type: ignore[no-untyped-def]
+        if operation["kind"] == "replace" and not finished:
+            # Another writer finishes this same change between the answer and the write.
+            finished.append(real_apply(self, operation))
+        return real_apply(self, operation, lookup)
+
+    monkeypatch.setattr(ConstraintGuard, "_apply", apply)
+
+    moved = move(service, app, document, "done", "m-new")
+
+    # The write found the record moved past what its answer searched, searched again and
+    # replayed the other writer's revision instead of refusing a stale version.
+    assert moved["version"] == finished[0]["version"]
+    assert rpc(service, app, "get", id="a")["version"] == moved["version"]
+    space = spaces.store.get(app["id"])
+    store = documents_module.ImmutableDocumentStore(
+        service._files(space), "data", limits=service_module._DATA_STORE_LIMITS
+    )
+    assert store.revision_count("cards", "a") == 21
+
+
 _RUN_CARD_RESTRICT = {
     "name": "run_card",
     "kind": "reference",
@@ -3277,7 +3519,7 @@ def test_a_change_left_half_done_is_finished_by_the_next_writer(
     app = publish_ruled_board(service, [WIP_LIMIT])
     original_run = ConstraintGuard._run
 
-    def stop_after_recording(self, epoch, started):
+    def stop_after_recording(self, epoch, started, lookup=None):
         raise RuntimeError("writer stopped")
 
     monkeypatch.setattr(ConstraintGuard, "_run", stop_after_recording)

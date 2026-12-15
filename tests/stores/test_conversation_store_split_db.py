@@ -360,11 +360,7 @@ def test_list_conversations_project_name_filter_crosses_dbs(
     store: SqlAlchemyConversationStore,
     omnigent_db: Path,
 ) -> None:
-    """The dual-read ``project`` (by name) filter resolves the first-class
-    member ids from the Omnigent DB (``projects`` JOIN ``conversation_metadata``,
-    both colocated there) and ORs them with the ``omni_project`` label on the AP
-    DB — the cross-DB path a single-DB test can't exercise.
-    """
+    """Project-name membership crosses databases without consulting AP labels."""
     from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 
     # projects lives on the Omnigent DB, so create it against that URI.
@@ -378,14 +374,13 @@ def test_list_conversations_project_name_filter_crosses_dbs(
     store.set_labels(labelled.id, {"omni_project": "Work"})
 
     members = store.list_conversations(project="Work", owned_by=None)
-    assert {c.id for c in members.data} == {first_class.id, labelled.id}
+    assert {c.id for c in members.data} == {first_class.id}
 
-    # Empty string means "unfiled" — the loose session, excluding both members,
-    # even though first-class membership lives in the other physical DB.
+    # Unfiled includes stale labels even when membership lives in another DB.
     unfiled_ids = {c.id for c in store.list_conversations(project="", owned_by=None).data}
     assert unfiled.id in unfiled_ids
     assert first_class.id not in unfiled_ids
-    assert labelled.id not in unfiled_ids
+    assert labelled.id in unfiled_ids
 
 
 # ── conversation items ─────────────────────────────────
@@ -755,6 +750,7 @@ def test_agent_store_resolves_session_id_across_dbs(
         agent_bundle_location="112c4ebea353b873df12de9d02f539ab/bundle",
         agent_description=None,
         title="split session",
+        inference_snapshot={"runtime_config": {}},
     )
     # Agent row lands in the Omnigent DB; the binding on the AP DB's
     # conversations.agent_id column.
@@ -768,6 +764,10 @@ def test_agent_store_resolves_session_id_across_dbs(
     agent = agent_store.get("112c4ebea353b873df12de9d02f539ab")
     assert agent is not None
     assert agent.session_id == created.conversation.id
+
+    parent, bound_agent = store.get_parent_launch_context(created.conversation)
+    assert parent.inference_snapshot == {"runtime_config": {}}
+    assert bound_agent == agent
 
     updated = agent_store.update(
         "112c4ebea353b873df12de9d02f539ab", "112c4ebea353b873df12de9d02f539ab/bundle2"
@@ -964,31 +964,6 @@ def test_split_db_acl_filters_over_one_grant_graph(
     ]
     assert prefetch, "expected a standalone session_permissions prefetch"
     assert not any("session_permissions" in s for s in captured["conv"])
-
-
-def test_list_projects_acl_split_db_prefetch_fallback(
-    omnigent_db: Path, store: SqlAlchemyConversationStore
-) -> None:
-    """Split binds: list_projects keeps the id-prefetch ACL and scopes
-    projects to the caller's grants."""
-    mine = store.create_conversation(title="mine")
-    other = store.create_conversation(title="other")
-    read_only = store.create_conversation(title="read-only")
-    store.set_labels(mine.id, {"omni_project": "Mine"})
-    store.set_labels(other.id, {"omni_project": "Other"})
-    store.set_labels(read_only.id, {"omni_project": "ReadOnly"})
-    perms = _perms(omnigent_db)
-    perms.grant("alice@example.com", mine.id, 4)
-    perms.grant("bob@example.com", other.id, 4)
-    # Alice can read this project's session but does not own it.
-    perms.grant("alice@example.com", read_only.id, 1)
-
-    assert store.list_projects(accessible_by="alice@example.com") == ["Mine", "ReadOnly"]
-    assert store.list_projects(owned_by="bob@example.com") == ["Other"]
-    # owned_by must require owner level, not merely a grant: lowering the
-    # threshold here would add "ReadOnly".
-    assert store.list_projects(owned_by="alice@example.com") == ["Mine"]
-    assert store.list_projects(accessible_by="nobody@example.com") == []
 
 
 # ── Connection-checkout budget ─────────────────────────
@@ -1252,19 +1227,30 @@ def test_session_interruption_time_uses_error_label_timestamp_and_workspace_scop
     assert store.get_session_interruption_time("0" * 32) is None
 
 
-def test_recovery_labels_are_private_and_cannot_be_overwritten_or_forked(
+@pytest.mark.asyncio
+async def test_recovery_labels_are_private_and_cannot_be_overwritten_or_forked(
     store: SqlAlchemyConversationStore, conv_db: Path
 ) -> None:
+    import time
+    import uuid
     from dataclasses import replace
+    from types import SimpleNamespace
+
+    from sqlalchemy import event
 
     from omnigent.errors import OmnigentError
+    from omnigent.server.feature_flags import Feature, FeatureFlags
+    from omnigent.server.host_registry import HostRegistry
+    from omnigent.server.startup_inputs import ManagedStartupInputs, deliver_turn
     from omnigent.session_recovery import RECOVERY_LABEL_PREFIX, SessionRecovery
+    from omnigent.stores.factory_delivery import RECEIPT_LABEL_PREFIX, receipt_bucket
 
-    conv = store.create_conversation(labels={"team": "platform"})
+    conv = store.create_conversation(
+        agent_id=uuid.uuid4().hex, runner_id="receipt-runner", labels={"team": "platform"}
+    )
     intent = SessionRecovery(
         "a" * 64, "b" * 64, 100, attempt_id="c" * 64, attempts=3, launch_runner_id="replacement"
     )
-    assert store.replace_session_recovery(conv.id, None, intent)
     with sqlite3.connect(conv_db) as connection:
         connection.execute(
             "INSERT INTO conversation_labels "
@@ -1272,9 +1258,115 @@ def test_recovery_labels_are_private_and_cannot_be_overwritten_or_forked(
             "VALUES (0, ?, ?, 'private', 100)",
             (bytes.fromhex(conv.id), RECOVERY_LABEL_PREFIX + "future"),
         )
+    other = store.create_conversation(
+        agent_id=uuid.uuid4().hex, runner_id="receipt-runner", labels={"team": "delivery"}
+    )
+    store.touch_runner_liveness(["receipt-runner"], int(time.time()))
+    inputs = ManagedStartupInputs(store, HostRegistry())
+    app = SimpleNamespace(
+        state=SimpleNamespace(
+            host_sharded=True,
+            tunnel_registry={},
+            feature_flags=FeatureFlags(
+                frozenset({Feature.FACTORY, Feature.FACTORY_DIGEST_WRITES})
+            ),
+        )
+    )
+    input_ids = [f"{index:032x}" for index in range(4)]
+    assert len({receipt_bucket(input_id) for input_id in input_ids}) == 4
+    try:
+        for destination in (conv, other):
+            for input_id in input_ids:
+                assert await deliver_turn(
+                    app,
+                    inputs,
+                    destination,
+                    "Saved turn",
+                    user_id=None,
+                    stable_id=input_id,
+                    factory_delivery=True,
+                )
+                assert store.transition_pending_input(
+                    destination.id, input_id, expected="in_progress", status=None
+                )
+        app.state.feature_flags = FeatureFlags(frozenset({Feature.FACTORY}))
+        assert await deliver_turn(
+            app,
+            inputs,
+            other,
+            "Writer off",
+            user_id=None,
+            stable_id="f" * 32,
+            factory_delivery=True,
+        )
+        [ordinary] = store.list_pending_inputs(other.id)
+        assert not ordinary.data.startup_options.factory_delivery
+    finally:
+        await inputs.shutdown()
+    for destination in (conv, other):
+        store.delete_label(destination.id, "omnigent.startup")
+    assert store.replace_session_recovery(conv.id, None, intent)
     assert store.get_session_recovery(conv.id) == intent
-    assert store.get_conversation(conv.id).labels == {"team": "platform"}
-    assert store.list_conversations().data[0].labels == {"team": "platform"}
+    with sqlite3.connect(conv_db) as connection:
+        labels = connection.execute(
+            "SELECT conversation_id, key FROM conversation_labels"
+        ).fetchall()
+    assert sum(key.startswith(RECEIPT_LABEL_PREFIX) for _, key in labels) == 8
+    counts = {
+        "single": sum(
+            owner == bytes.fromhex(conv.id) and not key.startswith(RECEIPT_LABEL_PREFIX)
+            for owner, key in labels
+        ),
+        "list": sum(not key.startswith(RECEIPT_LABEL_PREFIX) for _, key in labels),
+    }
+    reads = []
+    read_kind = "single"
+
+    def record_rows(_connection, cursor, statement, parameters, _context, _many):
+        if (
+            not statement.lstrip().upper().startswith("SELECT")
+            or "conversation_labels" not in statement
+        ):
+            return
+        # A separate DBAPI cursor observes results without consuming the caller's cursor.
+        observer = cursor.connection.cursor()
+        try:
+            rows = observer.execute(statement, parameters).fetchall()
+            plan = observer.execute("EXPLAIN QUERY PLAN " + statement, parameters).fetchall()
+        finally:
+            observer.close()
+        reads.append((read_kind, statement, parameters, rows, plan))
+
+    event.listen(store._conv_engine, "after_cursor_execute", record_rows)
+    try:
+        assert store.get_conversation(conv.id).labels == {"team": "platform"}
+        read_kind = "list"
+        assert {row.id: row.labels for row in store.list_conversations().data} == {
+            conv.id: {"team": "platform"},
+            other.id: {"team": "delivery"},
+        }
+        read_kind = "explicit"
+        assert (
+            store.get_conversation(conv.id, label_keys=(receipt_bucket(input_ids[0]),)).labels
+            == {}
+        )
+    finally:
+        event.remove(store._conv_engine, "after_cursor_execute", record_rows)
+    assert [kind for kind, *_ in reads] == ["single", "list", "explicit"]
+    for kind, sql, parameters, rows, plan in reads:
+        if kind == "explicit":
+            assert len(rows) == 1 and rows[0][0] == receipt_bucket(input_ids[0])
+            continue
+        assert len(rows) == counts[kind]
+        assert not any(row[-2].startswith(RECEIPT_LABEL_PREFIX) for row in rows)
+        assert RECEIPT_LABEL_PREFIX in parameters
+        assert RECEIPT_LABEL_PREFIX[:-1] + chr(ord(RECEIPT_LABEL_PREFIX[-1]) + 1) in parameters
+        assert "NOT LIKE" not in sql.upper()
+        shape = str(plan)
+        assert "sqlite_autoindex_conversation_labels_1" in shape
+        assert "workspace_id=? AND conversation_id=? AND key<?" in shape, shape
+        assert "workspace_id=? AND conversation_id=? AND key>?" in shape, shape
+    assert all(store.factory_delivery_saved(conv.id, input_id) for input_id in input_ids)
     fork = store.fork_conversation(conv.id)
     assert store.get_session_recovery(fork.id) is None
 

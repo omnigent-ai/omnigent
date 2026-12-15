@@ -32,6 +32,7 @@ from omnigent.server.auth import (
     RESERVED_USER_LOCAL,
     RESERVED_USER_PUBLIC,
 )
+from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.managed_hosts import ManagedLaunchTracker
 from omnigent.server.scheduled import fire as fire_mod
 from omnigent.server.scheduled import telemetry
@@ -43,6 +44,7 @@ from omnigent.server.scheduled.dispatch_scheduler import (
 )
 from omnigent.server.scheduled.fire import ClaimedRunExecutor, FireDeps, RunnerConnectRateLimited
 from omnigent.server.scheduled.schedule import (
+    DEFERRED_START_DEADLINE_S,
     continued_sandbox_host_id,
     host_ownership_key,
     manual_trigger_key,
@@ -1429,6 +1431,171 @@ async def test_owner_identity_failure_fails_before_creating_a_session(
     assert (after.status, after.error_code) == expected
 
 
+def _timer_identity_retries(enabled: bool) -> SimpleNamespace:
+    """An app state whose ``timer_identity_retries`` release feature is *enabled* or not."""
+    features = "timer_identity_retries" if enabled else ""
+    return SimpleNamespace(feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": features}))
+
+
+def _claim_deferred_timer(store: SqlAlchemyScheduledTaskStore, claimed: _Claimed) -> _Claimed:
+    """Claim *claimed*'s timer again once its deferred firing is due, as a later poll would."""
+    task = store.get(claimed.task.id)
+    assert task is not None and task.next_run_at is not None
+    claimed.clock.advance(task.next_run_at - claimed.clock.now())
+    now = int(claimed.clock.now())
+    run = store.claim_scheduled_run(
+        task,
+        now=now,
+        next_run_at=next_scheduled_time(task, now),
+        host_id=_HOST_ID,
+        lease_seconds=_LEASE_SECONDS,
+    )
+    assert run is not None
+    lease = StartupLease(store, run, now=claimed.clock.now, lease_seconds=_LEASE_SECONDS)
+    return _Claimed(task=task, lease=lease, clock=claimed.clock)
+
+
+async def test_a_one_shot_timer_whose_owner_cannot_be_acted_for_is_deferred(store) -> None:
+    """The firing goes unsent and is due again later on the same host, instead of being lost."""
+    claimed = _claim_timer(store, repeat=False)
+    woken: list[str] = []
+
+    async def dispatch(conv: Any, task: ScheduledTask) -> None:
+        woken.append(conv.id)
+
+    deps = _timer_deps(store, app_state=_timer_identity_retries(True))
+    executor = ClaimedRunExecutor(
+        deps,
+        fire_identity=_failing_identity(ConnectionError("token service unavailable")),
+        launch_dispatch=dispatch,
+        now=claimed.clock.now,
+    )
+    await executor.fire(claimed.task, claimed.lease)
+
+    assert woken == []
+    [run] = _runs(store, claimed.task)
+    assert (run.status, run.error_code) == ("skipped", "owner_identity_unavailable")
+    deferred = store.get(claimed.task.id)
+    assert deferred is not None and (deferred.state, deferred.host_id) == ("active", _HOST_ID)
+    # The first wait is the first deferred-start step, jittered between half and all of it.
+    due = claimed.task.next_run_at
+    assert due + 15 <= deferred.next_run_at <= due + 30
+
+    # Once the owner can be acted for again, the next claim wakes the session once.
+    retry = _claim_deferred_timer(store, claimed)
+    await ClaimedRunExecutor(deps, launch_dispatch=dispatch, now=claimed.clock.now).fire(
+        retry.task, retry.lease
+    )
+    assert woken == [_CONV_ID]
+    assert store.get(claimed.task.id) is None
+
+
+@pytest.mark.parametrize("deferred_before", [False, True], ids=["first-firing", "deferred-before"])
+async def test_with_timer_identity_retries_off_a_one_shot_timer_fails_as_before(
+    store, monkeypatch, caplog, deferred_before
+) -> None:
+    """Off, the firing fails without writing a deferral, even for a timer already deferred once."""
+    caplog.set_level(logging.INFO, logger="omnigent.server.scheduled.dispatch_scheduler")
+    claimed = _claim_timer(store, repeat=False)
+    failing = _failing_identity(ConnectionError("token service unavailable"))
+    app_state = _timer_identity_retries(deferred_before)
+    deps = _timer_deps(store, app_state=app_state)
+    if deferred_before:
+        await ClaimedRunExecutor(
+            deps, fire_identity=failing, launch_dispatch=AsyncMock(), now=claimed.clock.now
+        ).fire(claimed.task, claimed.lease)
+        claimed = _claim_deferred_timer(store, claimed)
+        # The gate is read at each firing, so turning it off reaches a waiting retry.
+        app_state.feature_flags = _timer_identity_retries(False).feature_flags
+    deferrals: list[int] = []
+    defer = store.defer_timer_firing
+
+    def counting_defer(run: ScheduledTaskRun, **kwargs: Any) -> ScheduledTaskRun | None:
+        deferrals.append(kwargs["retry_at"])
+        return defer(run, **kwargs)
+
+    monkeypatch.setattr(store, "defer_timer_firing", counting_defer)
+    caplog.clear()
+
+    await ClaimedRunExecutor(
+        deps, fire_identity=failing, launch_dispatch=AsyncMock(), now=claimed.clock.now
+    ).fire(claimed.task, claimed.lease)
+
+    assert deferrals == []
+    assert _startup_outcomes(caplog) == [("failed", "owner_identity_unavailable")]
+    # The spent one-shot leaves nothing behind, as a failed firing did before retries.
+    assert store.get(claimed.task.id) is None
+
+
+async def test_a_one_shot_timer_whose_deferral_commits_at_its_deadline_fails(
+    store, caplog
+) -> None:
+    """The deadline holds at the deferral's commit, which can come long after the retry was
+    chosen, e.g. after a slow feature read or a wait for the lease lock."""
+    caplog.set_level(logging.INFO, logger="omnigent.server.scheduled.dispatch_scheduler")
+    task = _set_timer(store, repeat=False)
+    assert task.next_run_at is not None
+    deadline = task.next_run_at + DEFERRED_START_DEADLINE_S
+    # Claimed late, with its lease still live at the deadline.
+    clock = FakeClock(deadline - 100)
+    claimed_at = int(clock.now())
+    run = store.claim_scheduled_run(
+        task,
+        now=claimed_at,
+        next_run_at=next_scheduled_time(task, claimed_at),
+        host_id=_HOST_ID,
+        lease_seconds=_LEASE_SECONDS,
+    )
+    assert run is not None
+    lease = StartupLease(store, run, now=clock.now, lease_seconds=_LEASE_SECONDS)
+    clock.advance(100)
+    # The retry is chosen 300 s before the commit, so even the longest last wait lands
+    # within the deadline; but the commit is at the deadline, and a second later is past it.
+    executor = ClaimedRunExecutor(
+        _timer_deps(store, app_state=_timer_identity_retries(True)),
+        fire_identity=_failing_identity(ConnectionError("token service unavailable")),
+        launch_dispatch=AsyncMock(),
+        now=lambda: deadline - 300,
+    )
+    await executor.fire(task, lease)
+
+    assert _startup_outcomes(caplog) == [("failed", "owner_identity_unavailable")]
+    # The spent one-shot leaves nothing behind, as when the retry itself would be too late.
+    assert store.get(task.id) is None
+    assert _runs(store, task) == []
+
+
+async def test_a_repeating_timer_whose_owner_cannot_be_acted_for_fails(store) -> None:
+    claimed = _claim_timer(store, repeat=True)
+    executor = ClaimedRunExecutor(
+        _timer_deps(store),
+        fire_identity=_failing_identity(ConnectionError("token service unavailable")),
+        launch_dispatch=AsyncMock(),
+        now=claimed.clock.now,
+    )
+    await executor.fire(claimed.task, claimed.lease)
+
+    [run] = _runs(store, claimed.task)
+    assert (run.status, run.error_code) == ("failed", "owner_identity_unavailable")
+    saved = store.get(claimed.task.id)
+    assert saved is not None and (saved.state, saved.host_id) == ("active", _HOST_ID)
+
+
+async def test_a_revoked_identity_is_not_deferred_for_a_one_shot_timer(store) -> None:
+    claimed = _claim_timer(store, repeat=False)
+    executor = ClaimedRunExecutor(
+        _timer_deps(store),
+        fire_identity=_failing_identity(FireIdentityRevoked("delegation revoked")),
+        launch_dispatch=AsyncMock(),
+        now=claimed.clock.now,
+    )
+    await executor.fire(claimed.task, claimed.lease)
+
+    # Trying again can't fix a revoked identity, so the spent one-shot leaves nothing behind.
+    assert store.get(claimed.task.id) is None
+    assert _runs(store, claimed.task) == []
+
+
 async def test_revoked_identity_pauses_the_task_when_the_owner_check_fails(
     store, monkeypatch
 ) -> None:
@@ -2286,9 +2453,12 @@ class _RecoveryConversationStore:
             live_status=self.live_status,
         )
 
-    def clear_host_binding(self, conversation_id: str, **kwargs: Any) -> None:
+    def clear_host_binding(
+        self, conversation_id: str, *, return_conversation: bool = True, **kwargs: Any
+    ) -> _FakeConversation | None:
         if self.conversation and self.conversation.host_id == kwargs["expected_host_id"]:
             self.conversation.host_id = None
+        return self.conversation if return_conversation else None
 
     def list_items(
         self, conversation_id: str, limit: int = 100, order: str = "asc", **_: Any
@@ -3259,6 +3429,35 @@ async def test_a_timer_firing_wakes_its_session(store, repeat, session) -> None:
     assert (saved.state, saved.last_run_at, saved.host_id) == ("active", None, _HOST_ID)
 
 
+@pytest.mark.parametrize(
+    ("late_s", "wait_s"),
+    [(0, (15, 30)), (45, (30, 60)), (100, (60, 120)), (130, (120, 240)), (900, (150, 300))],
+)
+def test_the_identity_retry_wait_grows_with_how_late_the_timer_is(store, late_s, wait_s) -> None:
+    timer = _set_timer(store, repeat=False)
+    due = timer.next_run_at
+    retry_at = fire_mod._timer_identity_retry_at(timer, due + late_s)
+    assert retry_at is not None
+    assert due + late_s + wait_s[0] <= retry_at <= due + late_s + wait_s[1]
+
+
+def test_a_timer_too_late_to_try_again_gives_up_at_the_deadline(store) -> None:
+    timer = _set_timer(store, repeat=False)
+    due = timer.next_run_at
+    # The shortest last wait would land after the deadline.
+    assert fire_mod._timer_identity_retry_at(timer, due + DEFERRED_START_DEADLINE_S - 100) is None
+    # The longest last wait still lands within it.
+    late = fire_mod._timer_identity_retry_at(timer, due + DEFERRED_START_DEADLINE_S - 1000)
+    assert late is not None and late <= due + DEFERRED_START_DEADLINE_S
+
+
+def test_only_a_one_shot_timer_retries_its_identity(store) -> None:
+    repeating = _set_timer(store, repeat=True)
+    assert fire_mod._timer_identity_retry_at(repeating, repeating.next_run_at) is None
+    reminder = _claim(store, one_time=True).task
+    assert fire_mod._timer_identity_retry_at(reminder, reminder.next_run_at) is None
+
+
 async def test_a_cancel_during_a_firing_stops_later_ticks_but_not_this_one(store, caplog) -> None:
     caplog.set_level(logging.INFO, logger="omnigent.server.scheduled.dispatch_scheduler")
     claimed = _claim_timer(store, repeat=True)
@@ -3392,7 +3591,7 @@ async def test_a_timer_stops_without_waking_a_session_it_may_no_longer_wake(
             _timer_session(
                 archived=problem == "archived",
                 labels=labels,
-                title="researcher:auth:closed:conv_abc123" if problem == "closed_title" else None,
+                title=f"researcher:auth:closed:{_CONV_ID}" if problem == "closed_title" else None,
             )
         )
     )

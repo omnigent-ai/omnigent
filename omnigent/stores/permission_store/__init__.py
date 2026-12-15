@@ -1,7 +1,8 @@
 """Permission store — manages session-level access grants.
 
 Each grant is a ``(user_id, conversation_id, level)`` triple where
-level is an integer: 1=read, 2=edit, 3=manage. The ``"__public__"``
+level is an integer: 1=read, 2=edit, 3=manage, 4=owner, 5=comment (ranked
+between read and edit; see :func:`omnigent.server.auth.level_rank`). The ``"__public__"``
 sentinel user ID represents public link access, capped by the live server policy.
 
 Scheduled tasks (automations) have grants of the same shape, keyed by
@@ -13,7 +14,7 @@ and so do spaces, keyed by ``space_id``, behind
 """
 
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from typing import TypeVar
 
 from omnigent.entities import (
@@ -353,6 +354,23 @@ class PermissionStore(ABC):
         """
         return {}
 
+    def account_registration_state(self, user_id: str) -> tuple[str | None, bool]:
+        """One account's registration, and whether the account is gone, from one lookup.
+
+        The registration is what :meth:`account_registrations` names for it. It is gone
+        when it has no registration and :meth:`deleted_accounts` or :meth:`outlived_accounts`
+        names it. The default composes those three batch reads; a store that can answer
+        from one row overrides it.
+
+        :returns: ``(registration, gone)``, e.g. ``("r1767225600", False)``.
+        """
+        registration = self.account_registrations([user_id]).get(user_id)
+        gone = registration is None and (
+            user_id in self.outlived_accounts([user_id])
+            or user_id in self.deleted_accounts([user_id])
+        )
+        return registration, gone
+
     @abstractmethod
     def user_exists(self, user_id: str) -> bool:
         """Check whether a user row exists, without creating it.
@@ -625,6 +643,19 @@ class PermissionStore(ABC):
         :raises OmnigentError: ``INVALID_INPUT`` when *limit* is out of range.
         """
         return [], None
+
+    def scheduled_task_ids_with_grants(
+        self, scheduled_task_ids: Collection[str]
+    ) -> frozenset[str]:
+        """Return the ids among *scheduled_task_ids* that anyone holds a grant on.
+
+        This default reads each task's first grant; stores override it with one query.
+        """
+        return frozenset(
+            task_id
+            for task_id in dict.fromkeys(scheduled_task_ids)
+            if self.list_for_scheduled_task(task_id, limit=1)[0]
+        )
 
     def resolve_scheduled_task_access(
         self,

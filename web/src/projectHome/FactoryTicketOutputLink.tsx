@@ -1,6 +1,6 @@
 import { ExternalLinkIcon, LinkIcon } from "lucide-react";
 import { parseHttpUrl } from "@/lib/openLinkInApp";
-import { safeProjectLinkUrl } from "@/lib/projectLinkUrl";
+import { projectLinkHref } from "@/lib/projectLinkUrl";
 import { TicketPullRequestLink } from "./TicketPullRequestLink";
 import { FactoryTicketMedia } from "./FactoryTicketMedia";
 import { FactoryTicketFileLink } from "./FactoryTicketFileLink";
@@ -48,7 +48,7 @@ export function FactoryTicketOutputLink({
   if (typeof payload.url !== "string") return null;
   const url = payload.url;
   if (payload.type === "link") {
-    const destination = safeProjectLinkUrl(url);
+    const destination = projectLinkHref(url);
     if (!destination) return null;
     const parsed = new URL(destination);
     return (

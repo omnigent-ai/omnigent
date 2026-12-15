@@ -1,10 +1,12 @@
 """Real queue and transport grids guard lost acknowledgements and tenant isolation."""
 
 import json
+import threading
 import time
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -15,15 +17,19 @@ from omnigent.planes.api import (
     PLANE_API_HEADER,
     PLANE_API_VERSION,
     RoleSessionRequest,
+    SessionInterruptRequest,
     TurnDeliveryRequest,
 )
 from omnigent.planes.http_client import HttpTurnDelivery
 from omnigent.planes.inprocess import InProcessTurnDelivery
+from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, UnifiedAuthProvider
 from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.host_registry import HostRegistry
 from omnigent.server.startup_inputs import ManagedStartupInputs
 from omnigent.stores.conversation_store import STUCK_NOTIFIED_LABEL_KEY, DeliveryClaim
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.factory_delivery import receipt_bucket
+from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.statements import recorded_statements
 from tests.planes._fixtures import assert_fixture_hashes, fixture_pairs
@@ -63,25 +69,70 @@ FIXTURE_HASHES = {
 
 
 @pytest.mark.asyncio
+async def test_a_session_closed_after_an_earlier_delivery_is_refused_at_delivery(
+    runtime_init: None, db_uri: str, tmp_path: Path
+) -> None:
+    # The outbox may hold an answer read before the close; the delivery re-reads the session.
+    with workspace_scope(WORKSPACE):
+        store = SqlAlchemyConversationStore(db_uri)
+        conv = store.create_conversation(
+            project_id=PROJECT, agent_id=uuid.uuid4().hex, runner_id="plane-runner"
+        )
+        inputs = ManagedStartupInputs(store, HostRegistry())
+        app = _app(db_uri, tmp_path, "factory,factory_digest_writes", host_sharded=True)
+        app.state.session_inputs = inputs
+        app.state.tunnel_registry = {"plane-runner": object()}
+        SqlAlchemyProjectStore(db_uri).create(PROJECT, "Delivery project", None)
+        app.state.factory.settings.update(PROJECT, actor_user_id=None, changes={"enabled": True})
+        delivery = InProcessTurnDelivery(app, inputs)
+
+        def request(stable_id: str) -> TurnDeliveryRequest:
+            return TurnDeliveryRequest(
+                workspace_id=WORKSPACE,
+                project_id=PROJECT,
+                stable_id=stable_id,
+                text="A saved turn",
+                user_id=None,
+                automatic="ticket_update",
+            )
+
+        assert await delivery.deliver(conv.id, request("c" * 32)) is True
+        store.set_labels(conv.id, {"omnigent.closed": "true"})
+        assert await delivery.deliver(conv.id, request("e" * 32)) is False
+        assert len(store.list_pending_inputs(conv.id)) == 1
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("form", ["inprocess", "http"])
 @pytest.mark.parametrize(
-    "target,expected",
+    "target,expected,status,pending_count",
     [
-        ("local", True),
-        ("remote", True),
-        ("claim", True),
-        ("lost-claim", None),
-        ("offline", None),
-        ("stored-decode", None),
-        ("other-project", False),
-        ("archived", False),
-        ("no-agent", False),
-        ("other-workspace", False),
-        ("missing", False),
+        ("local", True, 200, 1),
+        ("remote", True, 200, 0),
+        ("collision-text", True, 409, 1),
+        ("collision-author", True, 409, 0),
+        ("claim", True, 200, 1),
+        ("lost-claim", None, 503, 0),
+        ("offline", None, 503, 0),
+        ("stored-decode", None, 503, 0),
+        ("other-project", False, 404, 0),
+        ("archived", False, 404, 0),
+        ("closed", False, 404, 0),
+        ("no-agent", False, 404, 0),
+        ("other-workspace", False, 404, 0),
+        ("missing", False, 404, 0),
     ],
 )
 async def test_delivery_acceptance_grid(
-    runtime_init: None, db_uri: str, tmp_path: Path, form: str, target: str, expected: bool | None
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    form: str,
+    target: str,
+    expected: bool | None,
+    status: int,
+    pending_count: int,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # Acknowledgements can arrive after persistence; real retries must not duplicate input.
     with workspace_scope(WORKSPACE):
@@ -93,7 +144,9 @@ async def test_delivery_acceptance_grid(
         )
         if target == "archived":
             store.update_conversation(conv.id, archived=True)
-        if target in {"remote", "claim", "lost-claim"}:
+        if target == "closed":
+            store.set_labels(conv.id, {"omnigent.closed": "true"})
+        if target in {"remote", "claim", "lost-claim"} or target.startswith("collision-"):
             store.touch_runner_liveness(["plane-runner"], int(time.time()))
         if target == "stored-decode":
             # Version-skewed stored enums must not become terminal request refusals.
@@ -104,11 +157,11 @@ async def test_delivery_acceptance_grid(
                 assert meta is not None
                 meta.live_status = 32767
         inputs = ManagedStartupInputs(store, HostRegistry())
-        app = _app(db_uri, tmp_path, "factory", host_sharded=True)
+        app = _app(db_uri, tmp_path, "factory,factory_digest_writes", host_sharded=True)
         app.state.session_inputs = inputs
         app.state.tunnel_registry = (
             {"plane-runner": object()}
-            if target in ("local", "other-project", "archived", "no-agent")
+            if target in ("local", "other-project", "archived", "closed", "no-agent")
             else {}
         )
         SqlAlchemyProjectStore(db_uri).create(PROJECT, "Delivery project", None)
@@ -117,9 +170,10 @@ async def test_delivery_acceptance_grid(
             workspace_id=WORKSPACE if target != "other-workspace" else WORKSPACE + 1,
             project_id=PROJECT if target != "other-project" else "b" * 32,
             stable_id="c" * 32,
-            text="A saved turn",
-            user_id=None,
+            text="x" * 65_537 if target == "local" else "A saved turn",
+            user_id="u" * 128 if target == "local" else None,
             automatic="ticket_update",
+            label_keys=() if target == "closed" else None,
         )
         source = None
         pin = f"{request.stable_id}:{conv.id}"
@@ -156,10 +210,13 @@ async def test_delivery_acceptance_grid(
                     await delivery.deliver(session_id, request)
                 assert store.list_pending_inputs(conv.id) == []
                 return
-            for _ in range(2):
+            for attempt in range(2):
+                if target == "local" and attempt:
+                    request = request.model_copy(update={"user_id": "u" * 129})
+                    expected, status = False, 422
                 with recorded_statements(db_uri) as queries:
                     assert await delivery.deliver(session_id, request) is expected
-                if source is not None:
+                if source is not None or target == "remote":
                     for sql in queries:
                         if (
                             sql.lstrip().upper().startswith("SELECT")
@@ -172,6 +229,165 @@ async def test_delivery_acceptance_grid(
                                 "conversation_labels.key in (" in normalized
                                 or "conversation_labels.key =" in normalized
                             ), sql
+                if attempt == 0 and target.startswith("collision-"):
+                    if target == "collision-author":
+                        from omnigent.entities.conversation import NewConversationItem
+                        from omnigent.server import startup_inputs
+
+                        [saved] = store.list_pending_inputs(conv.id)
+                        store.append(
+                            conv.id,
+                            [
+                                NewConversationItem(
+                                    type="message",
+                                    response_id="native-turn",
+                                    stable_id=saved.id,
+                                    replaces_pending_id=saved.id,
+                                    data=saved.data,
+                                    created_by=saved.created_by,
+                                )
+                            ],
+                        )
+                        assert await delivery.deliver(session_id, request) is True
+                        large_id = "e" * 32
+                        large_text = "x" * 1_000_000
+                        store.append(
+                            conv.id,
+                            [
+                                NewConversationItem(
+                                    type="message",
+                                    response_id="native-turn",
+                                    stable_id=large_id,
+                                    data=saved.data.model_copy(
+                                        update={
+                                            "content": [{"type": "input_text", "text": large_text}]
+                                        }
+                                    ),
+                                    created_by=saved.created_by,
+                                )
+                            ],
+                        )
+                        loop_thread = threading.get_ident()
+                        serialized_on_loop = []
+                        dumps = json.dumps
+                        comparison_threads = []
+                        matches = startup_inputs.delivery_matches
+
+                        def record_matches(
+                            saved,
+                            candidate,
+                            comparison_threads=comparison_threads,
+                            matches=matches,
+                        ):
+                            comparison_threads.append(threading.get_ident())
+                            return matches(saved, candidate)
+
+                        def record_dumps(
+                            value,
+                            *args,
+                            loop_thread=loop_thread,
+                            serialized_on_loop=serialized_on_loop,
+                            dumps=dumps,
+                            **kwargs,
+                        ):
+                            if threading.get_ident() == loop_thread and isinstance(value, list):
+                                serialized_on_loop.append(True)
+                            return dumps(value, *args, **kwargs)
+
+                        with monkeypatch.context() as audit:
+                            audit.setattr(json, "dumps", record_dumps)
+                            audit.setattr(startup_inputs, "delivery_matches", record_matches)
+                            assert (
+                                await delivery.deliver(
+                                    session_id, request.model_copy(update={"stable_id": large_id})
+                                )
+                                is True
+                            )
+                            assert (
+                                await delivery.deliver(
+                                    session_id,
+                                    request.model_copy(
+                                        update={"stable_id": large_id, "text": large_text}
+                                    ),
+                                )
+                                is True
+                            )
+                        assert serialized_on_loop == []
+                        assert comparison_threads and loop_thread not in comparison_threads
+                        assert (
+                            await delivery.deliver(
+                                session_id,
+                                request.model_copy(update={"user_id": "another@example.com"}),
+                            )
+                            is True
+                        )
+                        store.set_labels(conv.id, {"omnigent.closed": "true"})
+                        status = 200
+                    request = request.model_copy(
+                        update={
+                            "text": "Another message"
+                            if target == "collision-text"
+                            else request.text,
+                            "user_id": "another@example.com"
+                            if target == "collision-author"
+                            else None,
+                        }
+                    )
+                    expected = True
+                if attempt == 0 and target == "remote":
+                    assert store.transition_pending_input(
+                        conv.id, request.stable_id, expected="in_progress", status=None
+                    )
+                    store.clear_runner_liveness("plane-runner")
+                    # A previous receipt codec still acknowledges a saved, removed input.
+                    import hashlib
+
+                    from omnigent.db.db_models import LABEL_VALUE_MAX_LEN, SqlConversationLabel
+                    from omnigent.stores.factory_delivery import reserve_receipt
+
+                    previous_fingerprint = hashlib.sha256(
+                        json.dumps(
+                            [
+                                request.user_id,
+                                "user",
+                                [{"type": "input_text", "text": request.text}],
+                            ],
+                            ensure_ascii=False,
+                            sort_keys=True,
+                            separators=(",", ":"),
+                        ).encode()
+                    ).digest()[:16]
+                    with store._conv_session("restore_previous_receipt_codec") as session:
+                        label = session.get(
+                            SqlConversationLabel,
+                            (WORKSPACE, conv.id, receipt_bucket(request.stable_id)),
+                        )
+                        assert label is not None
+                        label.value, _ = reserve_receipt(
+                            None,
+                            request.stable_id,
+                            previous_fingerprint,
+                            int(time.time()),
+                            LABEL_VALUE_MAX_LEN,
+                        )
+                    assert await delivery.deliver(session_id, request) is True
+                    if form == "http":
+                        response = await delivery._client.post(
+                            f"/internal/v1/sessions/{session_id}/turns", json=request.model_dump()
+                        )
+                        assert (
+                            response.status_code == 409 and response.json()["code"] == "conflict"
+                        )
+                    store.set_labels(conv.id, {"omnigent.closed": "true"})
+            if target == "remote":
+                for changed in (
+                    {"text": "An incompatible retry"},
+                    {"user_id": "another@example.com"},
+                ):
+                    assert (
+                        await delivery.deliver(session_id, request.model_copy(update=changed))
+                        is True
+                    )
             if source is not None:
                 assert store.get_conversation(source.id).labels[STUCK_NOTIFIED_LABEL_KEY] == (
                     request.stable_id if target == "claim" else "another-pin"
@@ -187,16 +403,40 @@ async def test_delivery_acceptance_grid(
                         headers={"X-Omnigent-Plane-Token": TOKEN},
                     )
                 assert response.headers["X-Omnigent-Plane-Api"] == PLANE_API_VERSION
-                assert response.status_code == (
-                    200 if expected else 404 if expected is False else 503
-                )
-                if expected is not True:
-                    assert response.json()["code"] == ("gone" if expected is False else "retry")
+                assert response.status_code == status
+                if status != 200:
+                    assert (
+                        response.json()["code"]
+                        == {404: "gone", 409: "conflict", 422: "invalid", 503: "retry"}[status]
+                    )
+                    if status in (404, 422):
+                        assert response.json()["delivery_refused"] is True
+                    if status == 409:
+                        assert "delivery_refused" not in response.json()
             pending = store.list_pending_inputs(conv.id)
-            assert len(pending) == int(expected is True)
-            if expected:
+            assert len(pending) == pending_count
+            if pending:
                 assert pending[0].id == request.stable_id
+                assert pending[0].created_by == ("u" * 128 if target == "local" else None)
                 assert pending[0].data.startup_options.automatic == "ticket_update"
+            if target == "lost-claim":
+                store.set_labels(source.id, {STUCK_NOTIFIED_LABEL_KEY: pin})
+                assert await delivery.deliver(session_id, request) is True
+                assert len(store.list_pending_inputs(conv.id)) == 1
+                assert store.get_labels(source.id, (STUCK_NOTIFIED_LABEL_KEY,)) == {
+                    STUCK_NOTIFIED_LABEL_KEY: request.stable_id
+                }
+            if target == "remote" and form == "http":
+                key = receipt_bucket(request.stable_id)
+                assert store.factory_delivery_saved(conv.id, request.stable_id)
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app), base_url="http://test"
+                ) as client:
+                    response = await client.get(f"/v1/sessions/{conv.id}")
+                assert response.status_code == 200, response.text
+                assert key not in response.json()["labels"]
+                fork = store.fork_conversation(conv.id)
+                assert not store.factory_delivery_saved(fork.id, request.stable_id)
             if form == "http":
                 await delivery.aclose()
         finally:
@@ -354,8 +594,10 @@ async def test_golden_requests_and_replies(
         (403, None, 1),
         (404, False, 1),
         (409, True, 1),
-        (422, False, 1),
+        (422, None, 1),
         ("invalid-reply", None, 1),
+        ("capacity-negative", None, 1),
+        ("capacity-overlong", None, 1),
     ],
 )
 async def test_transport_outcomes_are_bounded(
@@ -399,7 +641,7 @@ async def test_transport_outcomes_are_bounded(
                 headers={
                     "X-Omnigent-Plane-Api": "2.0"
                     if failure == "foreign-version"
-                    else "1.1"
+                    else "1.99"
                     if failure == "future-minor"
                     else "1.0"
                 },
@@ -410,6 +652,16 @@ async def test_transport_outcomes_are_bounded(
             )
         if failure == "invalid-reply":
             return httpx.Response(200, json={"result": "unknown"})
+        if failure in ("capacity-negative", "capacity-overlong"):
+            return httpx.Response(
+                429,
+                headers={PLANE_API_HEADER: PLANE_API_VERSION},
+                json={
+                    "code": "capacity",
+                    "message": "Full",
+                    "retry_after": -1 if failure == "capacity-negative" else 10**9,
+                },
+            )
         if failure == 200:
             return httpx.Response(200, json={"result": "saved"})
         return httpx.Response(
@@ -431,6 +683,16 @@ async def test_transport_outcomes_are_bounded(
     async with HttpTurnDelivery(
         token=TOKEN, transport=httpx.MockTransport(server), clock=lambda: clock[0]
     ) as client:
+        if failure in ("capacity-negative", "capacity-overlong"):
+            from omnigent.stores.factory_delivery import RECEIPT_MAX_AGE, FactoryDeliveryDeferred
+
+            with pytest.raises(FactoryDeliveryDeferred) as deferred:
+                await client.deliver("d" * 32, request)
+            assert deferred.value.retry_after == (
+                0 if failure == "capacity-negative" else RECEIPT_MAX_AGE
+            )
+            assert len(attempts) == budget
+            return
         assert await client.deliver("d" * 32, request) is expected
         assert len(attempts) == budget
         if failure in (401, 403):
@@ -878,6 +1140,43 @@ async def test_an_older_session_plane_skips_withdrawing_forwards(
         else:
             assert await client.withdraw_forwards("d" * 32, WORKSPACE, PROJECT, "e" * 32) == 0
     assert ("can't withdraw queued forwards" in caplog.text) is reply.endswith("missing")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["project", "workspace", "grant-limit"])
+async def test_interrupt_receiver_refuses_other_scope(
+    runtime_init: None, db_uri: str, tmp_path: Path, scope: str
+) -> None:
+    with workspace_scope(WORKSPACE):
+        permissions = SqlAlchemyPermissionStore(db_uri)
+        app = _app(
+            db_uri,
+            tmp_path,
+            "factory",
+            auth_provider=UnifiedAuthProvider(source="header"),
+            permission_store=permissions,
+        )
+        inputs = app.state.session_inputs
+        target = inputs.conversations.create_conversation(project_id=PROJECT)
+        try:
+            if scope == "grant-limit":
+                permissions.grant("owner@example.test", target.id, LEVEL_OWNER)
+                for index in range(100):
+                    permissions.grant(f"reader{index}@example.test", target.id, LEVEL_READ)
+            saved = await _queue_forward(inputs, target.id, "e" * 32)
+            app.state.session_interrupt = AsyncMock()
+            body = SessionInterruptRequest(
+                workspace_id=WORKSPACE + 1 if scope == "workspace" else WORKSPACE,
+                project_id="b" * 32 if scope == "project" else PROJECT,
+                session_id=target.id,
+            )
+            with pytest.raises(OmnigentError) as error:
+                await app.state.turn_delivery.interrupt(body)
+            assert error.value.code == ErrorCode.FORBIDDEN
+            app.state.session_interrupt.assert_not_called()
+            assert inputs.conversations.get_item(target.id, saved) is not None
+        finally:
+            await inputs.shutdown()
 
 
 @pytest.mark.asyncio

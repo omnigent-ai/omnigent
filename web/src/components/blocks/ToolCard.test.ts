@@ -1231,10 +1231,13 @@ describe("ToolCard shell terminal theme", () => {
     expect(terminal.style.getPropertyValue("--background")).toBe("#0a0a0a");
     // Selected text keeps the terminal's light text, not the light app's dark one.
     expect(terminal.style.getPropertyValue("--selection-foreground")).toBe("#e4e4e7");
+    // Setting the selection tokens makes the block a highlight root, so its selections use them.
+    expect(terminal).toHaveAttribute("data-highlight-root");
 
     act(() => writeTerminalThemeMode("light"));
     expect(terminal).toHaveAttribute("data-terminal-theme", "light");
     expect(terminal.style.getPropertyValue("--background")).toBe("");
+    expect(terminal).not.toHaveAttribute("data-highlight-root");
   });
 
   it("repaints a pinned block in the theme's own colors with terminal_theme_colors on", () => {
@@ -1275,6 +1278,30 @@ describe("ToolGroupSummary", () => {
     fireEvent.click(container.querySelector<HTMLElement>('[data-slot="collapsible-trigger"]')!);
     expect(screen.getByText("Alpha tool")).toBeInTheDocument();
     expect(screen.getByText("Beta tool")).toBeInTheDocument();
+  });
+
+  it("labels cancelled commands without counting them as executed", () => {
+    const cancelled = {
+      ...toolItem("t1", "Bash"),
+      state: "cancelled",
+      explicitlyCancelled: true,
+    } as RenderItem;
+    const { container, rerender } = render(
+      createElement(TooltipProvider, null, createElement(ToolGroupSummary, { tools: [cancelled] })),
+    );
+    expect(screen.getByText("Cancelled 1 tool")).toBeInTheDocument();
+    fireEvent.click(container.querySelector<HTMLElement>('[data-slot="collapsible-trigger"]')!);
+    expect(screen.getByText("cancelled")).toBeInTheDocument();
+    rerender(
+      createElement(
+        TooltipProvider,
+        null,
+        createElement(ToolGroupSummary, {
+          tools: [cancelled, toolItem("t2", "Bash")],
+        }),
+      ),
+    );
+    expect(screen.getByText("Ran 1 shell command, cancelled 1 tool")).toBeInTheDocument();
   });
 
   it("uses the singular 'tool' for one hidden unrecognized tool", () => {

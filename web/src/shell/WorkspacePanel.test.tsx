@@ -31,6 +31,7 @@ import type * as UseTerminalsModule from "@/hooks/useTerminals";
 import type * as SpaceRailTabsModule from "@/spaces/ui/SpaceRailTabs";
 import { useCreateTerminal, useTerminals } from "@/hooks/useTerminals";
 import { readSessionWorkspaceState, writeSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
+import { readSideChatNames, saveSideChatNames } from "@/lib/sideChatNames";
 import { AGENT_BROWSER_TAB_ID, browserViewId } from "@/lib/browserTabs";
 import { emitBrowserActionRequest } from "@/lib/browserActionBus";
 import { subagentTabId } from "@/lib/subagentTabs";
@@ -240,11 +241,6 @@ vi.mock("@/hooks/usePermissions", async (importOriginal) => ({
 }));
 const isMobileMock = vi.hoisted(() => vi.fn(() => false));
 vi.mock("@/hooks/useIsMobileViewport", () => ({ useIsMobileViewport: () => isMobileMock() }));
-const floatingPanesMock = vi.hoisted(() => vi.fn(() => false));
-vi.mock("./useFloatingPanes", () => ({
-  useFloatingPanes: () => floatingPanesMock(),
-  useFloatingPanesShown: () => floatingPanesMock(),
-}));
 
 const useTerminalsMock = vi.mocked(useTerminals);
 const useCreateTerminalMock = vi.mocked(useCreateTerminal);
@@ -263,7 +259,6 @@ afterEach(() => {
   vi.clearAllMocks();
   vi.restoreAllMocks();
   isMobileMock.mockReturnValue(false);
-  floatingPanesMock.mockReturnValue(false);
   canEditMock.mockReturnValue(true);
   isSessionOwnerMock.mockReturnValue(true);
   Reflect.deleteProperty(window, "omnigentDesktop");
@@ -523,32 +518,6 @@ describe("WorkspacePanel render failures", () => {
       }
     },
   );
-});
-
-describe("WorkspacePanel beside floating panes", () => {
-  const gutter = () => document.querySelector<HTMLElement>("[data-workspace-rail-gutter-handle]");
-
-  it("drags the docked rail from a band in the gutter, with one separator inside the rail", () => {
-    floatingPanesMock.mockReturnValue(true);
-    renderWorkspace({ open: true });
-    const rail = document.querySelector('aside[aria-label="Workspace"]')!;
-    expect(rail.nextElementSibling).toBe(gutter());
-    expect(gutter()).toHaveAttribute("aria-hidden", "true");
-    expect(gutter()!.style.right).toBe("355px");
-    expect(screen.getAllByRole("separator", { name: "Resize panel", hidden: true })).toHaveLength(
-      1,
-    );
-  });
-
-  it.each([
-    ["without floating panes", false, {}],
-    ["full screen", true, { maximized: true }],
-    ["in a grid cell", true, { contained: true }],
-  ])("has no band %s", (_case, floating, overrides) => {
-    floatingPanesMock.mockReturnValue(floating);
-    renderWorkspace({ open: true, ...overrides });
-    expect(gutter()).toBeNull();
-  });
 });
 
 describe("WorkspacePanel warm-switch mask", () => {
@@ -1293,7 +1262,7 @@ describe("WorkspacePanel open-file tabs", () => {
 
     // No open files → no per-tab close buttons. A failure means the strip
     // rendered for an empty list.
-    expect(screen.queryByRole("button", { name: /^Close / })).toBeNull();
+    expect(screen.queryByRole("button", { name: /^Close (?!right panel$)/ })).toBeNull();
   });
 
   it("marks the active file tab and leaves the Files tab inactive", () => {
@@ -1578,6 +1547,15 @@ describe('WorkspacePanel "+" new-tab menu', () => {
     // No declared terminals (default mock: data undefined) → nothing to open.
     renderWorkspace({ showBrowserTab: false });
     expect(screen.queryByRole("button", { name: "Open new" })).toBeNull();
+  });
+
+  it("keeps browser viewing but hides shell creation at read permission", async () => {
+    declaresShell();
+    renderWorkspace({ showBrowserTab: true, permissionLevel: 1 });
+
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Open new" }), { button: 0 });
+    expect(await screen.findByRole("menuitem", { name: "Browser" })).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: /shell/i })).toBeNull();
   });
 
   it("leaves the Chrome browser out of the menu where the server doesn't offer it", async () => {
@@ -1980,7 +1958,9 @@ describe('WorkspacePanel "+" new-tab menu', () => {
     isSessionOwnerMock.mockReturnValue(sessionOwner);
     declaresShell();
     writeSessionWorkspaceState("conv_ws", { chromeBrowserOpen: true });
+    // A reader gets no shell entry, so the Browser item shows that the menu opened.
     renderWorkspace({
+      showBrowserTab: true,
       showChromeBrowser: true,
       rightRailTab: "chrome-browser",
       permissionLevel,
@@ -1989,7 +1969,7 @@ describe('WorkspacePanel "+" new-tab menu', () => {
     expect(screen.queryByRole("tab", { name: "Chrome browser" })).toBeNull();
     expect(screen.queryByTestId("chrome-browser-pane-stub")).toBeNull();
     fireEvent.pointerDown(screen.getByRole("button", { name: "Open new" }), { button: 0 });
-    await screen.findByRole("menuitem", { name: /shell \(zsh\)/i });
+    await screen.findByRole("menuitem", { name: "Browser" });
     expect(screen.queryByRole("menuitem", { name: "Chrome browser" })).toBeNull();
   });
 
@@ -2310,6 +2290,20 @@ describe("WorkspacePanel maximize", () => {
     fireEvent.click(toggle);
 
     expect(onToggleMaximized).toHaveBeenCalledTimes(1);
+  });
+
+  it("ends the header with a Close right panel X after Full screen, only when it can hide", () => {
+    const { rerender } = renderWorkspace();
+
+    const fullScreen = screen.getByRole("button", { name: "Full screen" });
+    const close = screen.getByRole("button", { name: "Close right panel" });
+    expect(close.querySelector(".lucide-x")).not.toBeNull();
+    // The X's tooltip wrapper sits in the header's control group, which ends Full screen, X.
+    const controls = within(close.parentElement!.parentElement!).getAllByRole("button");
+    expect(controls.slice(-2)).toEqual([fullScreen, close]);
+
+    rerender({ withHide: false });
+    expect(screen.queryByRole("button", { name: "Close right panel" })).toBeNull();
   });
 
   it("swaps to the exit-full-screen affordance and covers the content region when maximized", () => {
@@ -2674,6 +2668,31 @@ describe("WorkspacePanel restored side chats", () => {
       useChatStore.setState({ sessionHarness: before.sessionHarness });
     }
   });
+
+  it.each([
+    { viewer: "a reader", permissionLevel: 1, readOnly: "true" },
+    { viewer: "an editor", permissionLevel: 2, readOnly: null },
+  ])(
+    "opens a restored side chat read-only only below edit access ($viewer)",
+    ({ permissionLevel, readOnly }) => {
+      const before = useChatStore.getState();
+      useChatStore.setState({ sessionHarness: "codex-native" });
+      try {
+        writeSessionWorkspaceState("conv_ws", {
+          openSideChats: ["conv_codex_side"],
+          selectedSideChatId: "conv_codex_side",
+        });
+        renderWorkspace({ rightRailTab: "sidechat", permissionLevel });
+
+        const pane = screen.getByTestId("side-chat-pane-stub");
+        expect(pane).toHaveTextContent("conv_codex_side");
+        // An editor leaves the decision to the pane, which knows whether the chat is closed.
+        expect(pane.getAttribute("data-read-only")).toBe(readOnly);
+      } finally {
+        useChatStore.setState({ sessionHarness: before.sessionHarness });
+      }
+    },
+  );
 });
 
 describe("WorkspacePanel side chat start", () => {
@@ -2717,6 +2736,163 @@ describe("WorkspacePanel side chat start", () => {
       });
     }
   });
+
+  it.each([
+    ["new child", false, undefined, "pending", true, "Enter"],
+    ["existing unnamed child", false, null, "pending", false, "Enter"],
+    ["existing named child in drawer", true, "Saved", "pending", true, "Enter"],
+    ["cancel with named child", false, "Saved", "pending", false, "Escape"],
+    ["cancel with unnamed child in drawer", true, null, "pending", true, "Escape"],
+    ["existing destination editor", false, "Saved", "destination", false, "Enter"],
+    ["existing destination editor in drawer", true, null, "destination", false, "Escape"],
+    ["untouched pending editor Enter", false, "Saved", "pending", false, "Enter", "untouched"],
+    ["untouched pending editor blur", false, "Saved", "pending", false, "blur", "untouched"],
+    [
+      "remote destination rename untouched",
+      false,
+      "Saved",
+      "destination",
+      false,
+      "Enter",
+      "remote",
+    ],
+    [
+      "remote destination rename edited",
+      false,
+      "Saved",
+      "destination",
+      false,
+      "Enter",
+      "remote edited",
+    ],
+  ] as const)(
+    "keeps a name being typed while the pending tab's child is created (%s)",
+    async (
+      _scenario,
+      mobile,
+      destinationName,
+      editor,
+      selected,
+      finish,
+      edit: "typed" | "untouched" | "remote" | "remote edited" = "typed",
+    ) => {
+      vi.spyOn(identity, "getCurrentUserId").mockReturnValue("user_a");
+      isMobileMock.mockReturnValue(mobile);
+      const previousHarness = useChatStore.getState().sessionHarness;
+      useChatStore.setState({
+        sessionHarness: "openai-agents",
+        sideChatComposers: { "pending:one": { text: "question", files: [] } },
+        sideChatDrafts: {},
+      });
+      // Hold only the fork's HTTP response; creation and runner binding stay real.
+      let finishCreate = (_response: Response) => {};
+      const forkResponse = new Promise<Response>((resolve) => {
+        finishCreate = resolve;
+      });
+      const child = { id: "conv_fork", agent_id: "agent", status: "idle", created_at: 0 };
+      const requests = vi
+        .spyOn(identity, "authenticatedFetch")
+        .mockImplementation(async (url, init) => {
+          if (url === "/v1/sessions/conv_ws/fork") return forkResponse;
+          if (url === "/v1/sessions/conv_ws")
+            return new Response(
+              JSON.stringify({
+                id: "conv_ws",
+                agent_id: "agent",
+                status: "idle",
+                created_at: 0,
+                runner_id: "runner_parent",
+                runner_online: true,
+                side_chat_allowed: true,
+              }),
+            );
+          if (url === "/v1/sessions/conv_fork" && init?.method === "PATCH") {
+            return new Response(JSON.stringify({ ...child, runner_id: "runner_parent" }));
+          }
+          if (String(url).includes("/side_chats?"))
+            return new Response(JSON.stringify({ data: [] }));
+          throw new Error(`Unexpected request: ${String(url)}`);
+        });
+      try {
+        writeSessionWorkspaceState("conv_ws", {
+          openSideChats: ["pending:one"],
+          selectedSideChatId: "pending:one",
+        });
+        renderWorkspace({ rightRailTab: "sidechat", mobileSideChatsOpen: true });
+        const surface = mobile
+          ? screen.getByTestId("side-chats-panel-drawer")
+          : screen.getByRole("complementary", { name: "Workspace" });
+        fireEvent.click(screen.getByRole("button", { name: "Start side chat" }));
+        await waitFor(() =>
+          expect(requests).toHaveBeenCalledWith("/v1/sessions/conv_ws/fork", expect.anything()),
+        );
+        if (destinationName !== undefined) {
+          // Another window discovers the child; a local selection absorbs its stored tab.
+          writeSessionWorkspaceState("conv_ws", {
+            openSideChats: ["pending:one", "conv_fork"],
+            selectedSideChatId: "pending:one",
+          });
+          if (destinationName !== null)
+            saveSideChatNames("user_a", "conv_ws", { conv_fork: destinationName });
+          fireEvent.click(within(surface).getByRole("tab", { name: "Side chat 1" }));
+          if (!selected)
+            fireEvent.click(
+              within(surface).getByRole("tab", { name: destinationName ?? "Side chat 2" }),
+            );
+        }
+        const editingLabel =
+          editor === "pending" ? "Side chat 1" : (destinationName ?? "Side chat 2");
+        const editingTab = within(surface).getByRole("tab", { name: editingLabel });
+        if (!mobile && !selected) {
+          fireEvent.contextMenu(editingTab);
+          fireEvent.click(await screen.findByRole("menuitem", { name: "Rename" }));
+        } else {
+          fireEvent.doubleClick(editingTab);
+        }
+        const input = within(surface).getByRole("textbox", { name: "Side chat name" });
+        await waitFor(() => expect(input).toHaveFocus());
+        const edited = edit === "typed" || edit === "remote edited";
+        if (edited) fireEvent.change(input, { target: { value: "Half typed" } });
+        if (!selected)
+          expect(readSessionWorkspaceState("conv_ws").selectedSideChatId).toBe("conv_fork");
+        const savedName = edit.startsWith("remote") ? "Renamed elsewhere" : destinationName;
+        if (edit.startsWith("remote")) {
+          saveSideChatNames("user_a", "conv_ws", { conv_fork: "Renamed elsewhere" });
+        }
+
+        await act(async () => finishCreate(new Response(JSON.stringify(child))));
+        await waitFor(() =>
+          expect(readSessionWorkspaceState("conv_ws").openSideChats).toEqual(["conv_fork"]),
+        );
+        expect(within(surface).getByRole("textbox", { name: "Side chat name" })).toBe(input);
+        expect(input).toHaveValue(edited ? "Half typed" : editingLabel);
+        expect(input).toHaveFocus();
+        const savedNames = savedName ? { conv_fork: savedName } : {};
+        expect(readSideChatNames("user_a", "conv_ws")).toEqual(savedNames);
+        if (finish === "blur") {
+          const control = within(surface).getByRole("button", { name: "Full screen" });
+          await userEvent.setup().click(control);
+          await waitFor(() => expect(control).toHaveFocus());
+        } else {
+          fireEvent.keyDown(input, { key: finish });
+        }
+        const committed = finish !== "Escape" && edited;
+        const label = committed ? "Half typed" : (savedName ?? "Side chat 1");
+        const tab = within(surface).getByRole("tab", { name: label });
+        if (finish !== "blur") await waitFor(() => expect(tab).toHaveFocus());
+        expect(readSideChatNames("user_a", "conv_ws")).toEqual(
+          committed ? { conv_fork: "Half typed" } : savedNames,
+        );
+      } finally {
+        requests.mockRestore();
+        useChatStore.setState({
+          sessionHarness: previousHarness,
+          sideChatComposers: {},
+          sideChatDrafts: {},
+        });
+      }
+    },
+  );
 });
 
 describe("WorkspacePanel mobile side chats", () => {
@@ -2784,11 +2960,13 @@ describe("WorkspacePanel mobile side chats", () => {
     },
   );
 
-  // Owner level either way: an admin has it without owning the session.
+  // At owner level the server decides: an admin has the level without owning the session.
+  // A read-level panel (a viewer, or a closed or read-only sub-agent session) offers none.
   it.each([
-    [true, true],
-    [false, false],
-  ])("offers a new side chat when the server allows it (%s)", (sideChatAllowed, offered) => {
+    [true, 4, true],
+    [false, 4, false],
+    [true, 1, false],
+  ])("offers a new side chat if the server allows it (%s, level %i)", (allowed, level, offered) => {
     isMobileMock.mockReturnValue(true);
     const before = useChatStore.getState();
     useChatStore.setState({ sessionHarness: "claude-native" });
@@ -2800,13 +2978,13 @@ describe("WorkspacePanel mobile side chats", () => {
       createdAt: 0,
       labels: {},
       permissionLevel: 4,
-      sideChatAllowed,
+      sideChatAllowed: allowed,
     });
     try {
       renderWorkspace({
         rightRailTab: "sidechat",
         mobileSideChatsOpen: true,
-        permissionLevel: 4,
+        permissionLevel: level,
         queryClient,
       });
 
@@ -2817,6 +2995,73 @@ describe("WorkspacePanel mobile side chats", () => {
     } finally {
       useChatStore.setState({ sessionHarness: before.sessionHarness });
     }
+  });
+
+  it.each(["rail double-click", "drawer button"])("renames a side chat tab (%s)", async (entry) => {
+    vi.spyOn(identity, "getCurrentUserId").mockReturnValue("user_a");
+    const mobile = entry.startsWith("drawer");
+    isMobileMock.mockReturnValue(mobile);
+    openTabs();
+    renderWorkspace({ rightRailTab: "sidechat", mobileSideChatsOpen: true });
+    const surface = mobile
+      ? screen.getByTestId("side-chats-panel-drawer")
+      : screen.getByRole("complementary", { name: "Workspace" });
+    const startRename = async (name: string) => {
+      const tab = within(surface).getByRole("tab", { name });
+      if (entry === "drawer button") {
+        fireEvent.click(within(surface).getByRole("button", { name: `Rename ${name}` }));
+      } else {
+        fireEvent.doubleClick(tab);
+      }
+      return within(surface).findByRole("textbox", { name: "Side chat name" });
+    };
+
+    const input = await startRename("Side chat 2");
+    await waitFor(() => expect(input).toHaveFocus());
+    fireEvent.change(input, { target: { value: "Auth bug" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+
+    // The other tab keeps its number; the name is saved for this account only.
+    const renamed = within(surface).getByRole("tab", { name: "Auth bug" });
+    await waitFor(() => expect(renamed).toHaveFocus());
+    expect(within(surface).getByRole("tab", { name: "Side chat 1" })).toBeInTheDocument();
+    expect(readSideChatNames("user_a", "conv_ws")).toEqual({ conv_side_b: "Auth bug" });
+    expect(readSessionWorkspaceState("conv_ws")).not.toHaveProperty("sideChatNames");
+
+    // Escape leaves the name unchanged and returns to the tab.
+    const again = await startRename("Auth bug");
+    fireEvent.change(again, { target: { value: "Discarded" } });
+    fireEvent.keyDown(again, { key: "Escape" });
+    const tab = within(surface).getByRole("tab", { name: "Auth bug" });
+    await waitFor(() => expect(tab).toHaveFocus());
+    if (entry === "rail double-click") {
+      const blurred = await startRename("Auth bug");
+      fireEvent.change(blurred, { target: { value: "Saved on blur" } });
+      const control = within(surface).getByRole("button", { name: "Full screen" });
+      await userEvent.setup().click(control);
+      expect(within(surface).getByRole("tab", { name: "Saved on blur" })).toBeInTheDocument();
+      expect(readSideChatNames("user_a", "conv_ws")).toEqual({ conv_side_b: "Saved on blur" });
+      await waitFor(() => expect(control).toHaveFocus());
+    }
+  });
+
+  it("gates rename until identity resolves and cancels it when the account changes", () => {
+    const userId = vi.spyOn(identity, "getCurrentUserId").mockReturnValue(null);
+    openTabs();
+    const { rerender } = renderWorkspace({ rightRailTab: "sidechat" });
+    fireEvent.doubleClick(screen.getByRole("tab", { name: "Side chat 2" }));
+    expect(screen.queryByRole("textbox", { name: "Side chat name" })).toBeNull();
+    userId.mockReturnValue("user_a");
+    rerender({});
+    fireEvent.doubleClick(screen.getByRole("tab", { name: "Side chat 2" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Side chat name" }), {
+      target: { value: "Private draft" },
+    });
+    userId.mockReturnValue("user_b");
+    rerender({});
+    expect(screen.queryByRole("textbox", { name: "Side chat name" })).toBeNull();
+    expect(screen.getByRole("tab", { name: "Side chat 2" })).toBeInTheDocument();
+    expect(readSideChatNames("user_b", "conv_ws")).toEqual({});
   });
 
   it("shows the selected side chat in the drawer, not the hidden rail", () => {
@@ -3072,6 +3317,47 @@ describe("WorkspacePanel sub-agent tabs", () => {
         sessionHarness: before.sessionHarness,
         boundAgentId: before.boundAgentId,
         send: before.send,
+      });
+    }
+  });
+
+  it("still fills a pending native side chat when the rail remounts during the fork", async () => {
+    const before = useChatStore.getState();
+    const send = vi.fn(() => Promise.resolve());
+    useChatStore.setState({
+      sessionHarness: "codex-native",
+      boundAgentId: "agent_x",
+      send,
+      sideChatComposers: { "pending:one": { text: "", files: [], starting: true } },
+      awaitingSideChatDrafts: [],
+    });
+    try {
+      writeSessionWorkspaceState("conv_ws", {
+        openSideChats: ["pending:one"],
+        selectedSideChatId: "pending:one",
+      });
+      const first = renderWorkspace({ rightRailTab: "sidechat" });
+      fireEvent.click(screen.getByRole("button", { name: "Start side chat" }));
+      await waitFor(() => expect(send).toHaveBeenCalled());
+      first.view.unmount();
+      renderWorkspace({ rightRailTab: "sidechat" });
+
+      act(() => {
+        useChatStore.setState({ sideChatToOpen: { childId: "conv_fork", parentId: "conv_ws" } });
+      });
+
+      const rail = screen.getByRole("complementary", { name: "Workspace" });
+      expect(within(rail).queryByRole("tab", { name: "Side chat 2" })).not.toBeInTheDocument();
+      expect(screen.getByTestId("side-chat-pane-stub")).toHaveTextContent("conv_fork");
+      // Its composer goes with it, so no tab is left showing Working.
+      expect(useChatStore.getState().sideChatComposers["pending:one"]).toBeUndefined();
+    } finally {
+      useChatStore.setState({
+        sessionHarness: before.sessionHarness,
+        boundAgentId: before.boundAgentId,
+        send: before.send,
+        sideChatComposers: {},
+        awaitingSideChatDrafts: [],
       });
     }
   });

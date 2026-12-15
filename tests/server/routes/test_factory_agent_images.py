@@ -1,7 +1,8 @@
-"""Workspace images reach tickets through the real Factory attachment route."""
+"""Workspace images and files reach tickets through the real Factory attachment routes."""
 
 from __future__ import annotations
 
+import base64
 import json
 from io import BytesIO
 from pathlib import Path
@@ -12,9 +13,12 @@ import pytest
 from PIL import Image
 
 from omnigent.factory import files
+from omnigent.factory.tools import FactoryTools
 from omnigent.mcp_selection import FACTORY_MCP_SELECTION, selected_mcp_spec
+from omnigent.planes.routes import iter_effective_routes, retain_routes, route_identity
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runner.tool_dispatch import _execute_file_tool, build_native_relay_tool_schemas
+from omnigent.runtime.mcp_tool_result import mcp_response_from_tool_result
 from omnigent.server.auth import LEVEL_READ
 from omnigent.server.routes._sessions.common import _TURN_LEVEL_CAP_LABEL
 from omnigent.spec.types import AgentSpec
@@ -55,6 +59,7 @@ async def _send(
     project_id: str,
     ticket_id: str,
     path: str = "capture.txt",
+    attachment_route: str = "attachments/images/v1",
     **arguments: Any,
 ) -> str:
     requests: list[httpx.Request] = []
@@ -80,8 +85,7 @@ async def _send(
     assert len(requests) <= 1
     assert all(
         request.method == "POST"
-        and request.url.path
-        == f"/v1/projects/{project_id}/tickets/{ticket_id}/attachments/images/v1"
+        and request.url.path == f"/v1/projects/{project_id}/tickets/{ticket_id}/{attachment_route}"
         for request in requests
     )
     return result
@@ -115,6 +119,25 @@ async def test_workspace_image_is_a_ticket_output_with_detected_type(
     stored = app.state.factory.file_store.get(result["file_id"])
     assert stored.content_type == content_type
     assert app.state.factory.artifact_store.get(stored.blob_key or stored.id) == content
+    conversations = SqlAlchemyConversationStore(db_uri)
+    session_id = headers[ORCHESTRATION_SOURCE_HEADER]
+    assert conversations.set_conversation_project(session_id, project_id)
+    source = conversations.get_conversation(session_id)
+    assert source is not None
+    viewed = await FactoryTools(app.state.factory).call(
+        source, "file_view", {"file_id": result["file_id"]}, {"run_as": ALICE}
+    )
+    assert not viewed["isError"], viewed
+    native = mcp_response_from_tool_result(json.loads(viewed["result"]["output"]))
+    blocks = native["content"]
+    assert isinstance(blocks, list)
+    metadata, image = blocks
+    assert "capture.txt" in metadata["text"]
+    assert image == {
+        "type": "image",
+        "mimeType": content_type,
+        "data": base64.b64encode(content).decode("ascii"),
+    }
     attachments = await client.get(
         f"/v1/projects/{project_id}/tickets/{ticket_id}/attachments", headers=AS_ALICE
     )
@@ -135,6 +158,46 @@ async def test_workspace_image_is_a_ticket_output_with_detected_type(
             headers=AS_ALICE,
         )
         assert response.status_code in (200, 201), response.text
+
+
+@pytest.mark.parametrize(
+    ("filename", "content", "content_type"),
+    [("report.txt", b"Results", "text/plain"), ("report.pdf", b"%PDF-1.4\n", "application/pdf")],
+)
+async def test_workspace_file_is_a_ticket_output_with_link_markdown(
+    board: Any,  # noqa: F811
+    db_uri: str,
+    tmp_path: Path,
+    filename: str,
+    content: bytes,
+    content_type: str,
+) -> None:
+    client, app, project_id = board
+    ticket_id = await _ticket(client, project_id)
+    headers = _from_agent(db_uri, ALICE)
+    (tmp_path / filename).write_bytes(content)
+    result = json.loads(
+        await _send(
+            client,
+            headers,
+            tmp_path,
+            project_id,
+            ticket_id,
+            filename,
+            attachment_route="attachments",
+        )
+    )
+    assert result["markdown"] == f"[{filename}]({result['url']})"
+    stored = app.state.factory.file_store.get(result["file_id"])
+    assert stored.content_type == content_type
+    assert (await client.get(result["url"], headers=AS_ALICE)).content == content
+    attachments = await client.get(
+        f"/v1/projects/{project_id}/tickets/{ticket_id}/attachments", headers=AS_ALICE
+    )
+    [entry] = attachments.json()["data"]
+    assert entry["file"]["kind"] == "artifact"
+    assert entry["session_id"] == headers[ORCHESTRATION_SOURCE_HEADER]
+    assert entry["output"]["file_id"] == result["file_id"]
 
 
 @pytest.mark.parametrize("content", [b"PK\x03\x04archive", b"<svg/>", b"\x89PNG\r\n\x1a\ninvalid"])
@@ -338,6 +401,44 @@ async def test_factory_selection_does_not_grant_session_uploads(
             assert "url" in json.loads(attached), attached
 
 
+async def test_image_route_refusal_returns_its_error_without_falling_back(
+    board: Any,  # noqa: F811
+    db_uri: str,
+    tmp_path: Path,
+) -> None:
+    client, app, project_id = board
+    ticket_id = await _ticket(client, project_id)
+    headers = _from_agent(db_uri, ALICE)
+    # PNG magic bytes send it to the image route, which refuses the broken body.
+    (tmp_path / "capture.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"not an image")
+    posts: list[str] = []
+
+    async def record(request: httpx.Request) -> None:
+        posts.append(request.url.path)
+
+    async with httpx.AsyncClient(
+        transport=client._transport,
+        base_url="http://test",
+        headers=headers,
+        event_hooks={"request": [record]},
+    ) as runner_client:
+        refused = await _execute_file_tool(
+            "sys_files_upload",
+            {
+                "path": "capture.png",
+                "factory_project_id": project_id,
+                "factory_ticket_id": ticket_id,
+            },
+            runner_client,
+            conversation_id=headers[ORCHESTRATION_SOURCE_HEADER],
+            agent_spec=_spec(),
+            session_workspace=tmp_path,
+        )
+    assert refused.startswith("Error:"), refused
+    assert posts == [f"/v1/projects/{project_id}/tickets/{ticket_id}/attachments/images/v1"]
+    assert app.state.factory.file_store.list(session_id=files.files_scope(project_id)).data == []
+
+
 async def test_older_server_refuses_image_upload_without_saving(
     board: Any,  # noqa: F811
     db_uri: str,
@@ -346,12 +447,16 @@ async def test_older_server_refuses_image_upload_without_saving(
     client, app, project_id = board
     ticket_id = await _ticket(client, project_id)
     headers = _from_agent(db_uri, ALICE)
-    app.router.routes[:] = [
-        route
-        for route in app.router.routes
-        if getattr(route, "path", "")
-        != "/v1/projects/{project_id}/tickets/{ticket_id}/attachments/images/v1"
-    ]
+    # Simulate an older server without the upload endpoint. The route lives in
+    # an included router (one marker per router on fastapi 0.162), so prune via
+    # retain_routes rather than a top-level list filter — with an identity
+    # predicate, since retain_routes judges routes by object identity.
+    dropped = {
+        route_identity(route)
+        for route in iter_effective_routes(app.router.routes)
+        if route.path == "/v1/projects/{project_id}/tickets/{ticket_id}/attachments/images/v1"
+    }
+    retain_routes(app.router.routes, lambda route: route_identity(route) not in dropped)
     (tmp_path / "capture.txt").write_bytes(_image())
     result = await _send(client, headers, tmp_path, project_id, ticket_id)
     assert result.startswith("Error:") and "does not support agent image uploads" in result, result

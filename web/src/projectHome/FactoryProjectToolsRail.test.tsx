@@ -210,7 +210,9 @@ it("shows the Lead's avatar, falling back to the chat icon, without requests of 
   await waitFor(() => expect(lead).toHaveAttribute("aria-pressed", "true"));
   expect(within(lead).getByTestId("rail-lead-avatar")).toBeInTheDocument();
   // Only the open's own roster read; the avatar and its badge add none.
-  expect(requests).toEqual([`/v1/projects/${PROJECT_ID}/identities?limit=100`]);
+  expect(requests).toEqual([
+    `/v1/projects/${PROJECT_ID}/identities?limit=100&include_sessions=true`,
+  ]);
 });
 
 function LeadChatProbe() {

@@ -49,6 +49,8 @@ export interface AppShellWorkspacePanelsProps {
   setContentSearchPanelOpen: (open: boolean) => void;
   openContentSearchResult: (path: string, options?: OpenFileOptions) => void;
   setMobileFileTarget: (element: HTMLDivElement | null) => void;
+  /** Session is read-only by its labels (e.g. a sub-agent), whatever the grant. */
+  structurallyReadOnly?: boolean;
 }
 
 /**
@@ -91,6 +93,7 @@ export const AppShellWorkspacePanels = memo(function AppShellWorkspacePanels({
   setContentSearchPanelOpen,
   openContentSearchResult,
   setMobileFileTarget,
+  structurallyReadOnly = false,
 }: AppShellWorkspacePanelsProps) {
   return (
     <>
@@ -107,7 +110,7 @@ export const AppShellWorkspacePanels = memo(function AppShellWorkspacePanels({
           fluid={panelOpen}
           // Non-owners attach read-only: a shared PTY can't attribute
           // input per-user, so only the owner may type (server-enforced).
-          readOnly={!isOwnerLevel(permissionLevel)}
+          readOnly={!isOwnerLevel(permissionLevel) || structurallyReadOnly}
           onClose={() => setPanelInitialKey(null)}
         />
       )}
@@ -157,7 +160,7 @@ export const AppShellWorkspacePanels = memo(function AppShellWorkspacePanels({
             onExpand={openTerminalsPanel}
             // Mobile has no tab strip "+" menu, so the drawer carries
             // the "+ New shell" create row.
-            showNewShell
+            showNewShell={isOwnerLevel(permissionLevel) && !structurallyReadOnly}
           />
         </MobilePanelDrawer>
       )}

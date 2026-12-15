@@ -6,7 +6,7 @@ route consults the injected provider.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -17,7 +17,7 @@ import sqlalchemy as sa
 from fastapi import FastAPI
 
 from omnigent.db.db_models import SqlProject
-from omnigent.entities import Project
+from omnigent.entities import Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.sharing_policy import SharingPolicyProvider, require_factory_sharing_allowed
@@ -170,7 +170,13 @@ class _StructuralProvider:
     def revoke(self, project: Project, user_id: str, *, actor: str) -> None:
         self.inner.revoke(project, user_id, actor=actor)
 
-    def session_levels(self, user_id: str, session_ids: Sequence[str]) -> dict[str, int]:
+    def session_levels(
+        self,
+        user_id: str,
+        session_ids: Sequence[str],
+        *,
+        sessions: Mapping[str, Conversation] | None = None,
+    ) -> dict[str, int]:
         return self.inner.session_levels(user_id, session_ids)
 
     def on_project_created(self, project: Project) -> None:
@@ -202,16 +208,25 @@ def _build_app(
     *,
     project_store: SqlAlchemyProjectStore | None = None,
     plane: str | None = None,
+    scheduled_task_store: Any = None,
+    scheduled_task_dispatch: Any = None,
+    without_project_store: bool = False,
+    ticket_activity_peer: Any = None,
 ) -> FastAPI:
     artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
     return create_app(
+        ticket_activity_peer=ticket_activity_peer,
         agent_store=SqlAlchemyAgentStore(db_uri),
         file_store=SqlAlchemyFileStore(db_uri),
         conversation_store=SqlAlchemyConversationStore(db_uri),
         artifact_store=artifacts,
         agent_cache=AgentCache(artifact_store=artifacts, cache_dir=tmp_path / "cache"),
-        project_store=project_store or SqlAlchemyProjectStore(db_uri),
+        project_store=None
+        if without_project_store
+        else project_store or SqlAlchemyProjectStore(db_uri),
         permission_store=SqlAlchemyPermissionStore(db_uri),
+        scheduled_task_store=scheduled_task_store,
+        scheduled_task_dispatch=scheduled_task_dispatch,
         auth_provider=UnifiedAuthProvider(source="header"),
         feature_flags=(
             features
@@ -235,16 +250,34 @@ def _build_app(
         (lambda owner_id: 1 / 0, True),
     ],
 )
+@pytest.mark.parametrize(
+    ("actor", "message"),
+    [
+        (
+            "owner@example.com",
+            "Sharing isn't available for your projects yet. You aren't in the sharing pilot.",
+        ),
+        (
+            "manager@example.com",
+            "Sharing isn't available for this project yet. Its owner isn't in the sharing pilot.",
+        ),
+        (
+            None,
+            "Sharing isn't available for this project yet. Its owner isn't in the sharing pilot.",
+        ),
+    ],
+)
 def test_pilot_hook_refuses_unless_it_answers_true(
-    hook: Callable[..., Any] | None, refused: bool
+    hook: Callable[..., Any] | None, refused: bool, actor: str | None, message: str
 ) -> None:
     state = SimpleNamespace(factory_sharing_allowed=hook)
     if refused:
         with pytest.raises(OmnigentError) as caught:
-            require_factory_sharing_allowed(state, "owner@example.com")
+            require_factory_sharing_allowed(state, "owner@example.com", actor=actor)
         assert caught.value.code == ErrorCode.FORBIDDEN
+        assert caught.value.message == message
     else:
-        require_factory_sharing_allowed(state, "owner@example.com")
+        require_factory_sharing_allowed(state, "owner@example.com", actor=actor)
 
 
 def test_create_app_caps_the_project_shares_provider_or_an_injected_one(

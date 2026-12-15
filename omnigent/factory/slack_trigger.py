@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
@@ -89,6 +89,7 @@ class ManagerPlacement:
     host_id: str | None = None
     execution_target: str = "connected_host"
     guard: Callable[[ScheduledTask | None], None] | None = None
+    configured_harnesses: Mapping[str, object] | None = None
 
 
 @dataclass(frozen=True)
@@ -110,12 +111,6 @@ class ManagerHostUnavailableError(OmnigentError):
         )
 
 
-def manager_marker_policy(prompt: str, operation: Literal["share", "clone", "private"]) -> bool:
-    """Keep saved manager markers private during rollback, without any store access."""
-    if factory_target(prompt) is None:
-        return False
-    if operation == "share":
-        raise OmnigentError("Slack managers must remain private", code=ErrorCode.FORBIDDEN)
-    if operation == "clone":
-        raise OmnigentError("Slack managers cannot be cloned", code=ErrorCode.INVALID_INPUT)
-    return True
+def manager_marker_policy(prompt: str, operation: Literal["private"]) -> bool:
+    """Keep saved Slack manager continuations private during rollback."""
+    return operation == "private" and factory_target(prompt) is not None

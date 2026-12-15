@@ -57,7 +57,7 @@ _CKSUM32 = LargeBinary(32).with_variant(MySQLBinary(32), "mysql")
 _MYSQL_BLOB_TEXT = CompressedText().with_variant(CompressedText(max_stored_bytes=65_535), "mysql")
 
 
-def _id_bytes_to_hex(value: bytes | memoryview | str | None) -> str | None:
+def id_bytes_to_hex(value: bytes | memoryview | str | None) -> str | None:
     """Convert a stored 16-byte id to bare hex; see :class:`Uuid16`."""
     if type(value) is bytes:  # what drivers normally return, so no copy is needed
         return value.hex()
@@ -101,13 +101,16 @@ class Uuid16(TypeDecorator[str]):
         self, value: bytes | memoryview | str | None, dialect: object
     ) -> str | None:
         del dialect
-        return _id_bytes_to_hex(value)
+        return id_bytes_to_hex(value)
 
     def result_processor(self, dialect: Dialect, coltype: Any) -> _ResultProcessorType[str]:
         # Runs once per row for every id column, so hand SQLAlchemy the converter
         # itself instead of its per-value wrapper around process_result_value.
-        del dialect, coltype
-        return _id_bytes_to_hex
+        to_bytes = self.impl_instance.result_processor(dialect, coltype)
+        if to_bytes is None:  # the driver returns bytes: sqlite, pymysql, psycopg
+            return id_bytes_to_hex
+        # D1 returns blobs as base64 text, which its LargeBinary processor decodes.
+        return lambda value: id_bytes_to_hex(to_bytes(value))
 
 
 class OmnigentBase(DeclarativeBase):
@@ -212,9 +215,10 @@ class SqlAgent(OmnigentBase):
         column existed (an unowned session-scoped agent is admin-only to
         mutate).
     :param project_id: The project a project-scoped agent belongs to, or
-        ``None`` for a personal or server agent. Only Factory code uses it, and
-        some databases don't have the column yet, so ordinary agent queries
-        must never name it. The column is deferred: agent reads don't select
+        ``None`` for a personal or server agent. Some databases don't have the
+        column yet, so agent queries name it only under the Factory gate, which
+        promises it exists: Factory code, and the personal listing's project
+        filter. The column is deferred: agent reads don't select
         it, Factory code loads it with ``undefer``, and reading it without
         loading it raises an error instead of running another query. It has no
         default, and ``evaluates_none()`` leaves it out of an INSERT when it
@@ -633,8 +637,10 @@ class SqlSessionPermission(OmnigentBase):
     :param conversation_id: The session being shared, e.g.
         ``"conv_e4f5a6b7..."``.
     :param level: Numeric permission level: ``1`` = read,
-        ``2`` = edit, ``3`` = manage. Each level subsumes the
-        ones below it (comparison is ``>=``).
+        ``2`` = edit, ``3`` = manage, ``4`` = owner, ``5`` = comment.
+        Each level subsumes the ones ranked below it; ``5`` ranks between
+        read and edit, so compare levels by rank, never by their stored
+        integers.
     """
 
     __tablename__ = "session_permissions"
@@ -658,7 +664,7 @@ class SqlSessionPermission(OmnigentBase):
     level: Mapped[int] = mapped_column(Integer, nullable=False)
 
     __table_args__ = (
-        CheckConstraint("level IN (1, 2, 3, 4)", name="ck_session_permissions_level"),
+        CheckConstraint("level IN (1, 2, 3, 4, 5)", name="ck_session_permissions_level"),
         # Lookups by conversation (get_session_owner) filter workspace_id +
         # conversation_id; user_id trails to complete the PK.
         Index(
@@ -889,8 +895,7 @@ class SqlConversationMetadata(OmnigentBase):
     # Why a running session's agent is parked on a terminal prompt; NULL = not parked.
     blocked_on: Mapped[str | None] = mapped_column(String(128), nullable=True)
     # First-class project membership. Relates to projects.id; no DB FK
-    # (Rule R032). NULL = unfiled. Coexists with the implicit ``omni_project``
-    # label via the store's dual-read until labels are consolidated.
+    # (Rule R032). NULL = unfiled.
     project_id: Mapped[str | None] = mapped_column(Uuid16(), nullable=True)
     # Independent peers share a stable ID; NULL means a standalone session.
     family_id: Mapped[str | None] = mapped_column(Uuid16(), nullable=True)
@@ -953,8 +958,7 @@ class SqlProject(OmnigentBase):
 
     A user-defined, owner-private container that groups sessions (see
     ``designs/PROJECTS_PRD.md``). A project row exists independently of its
-    member sessions, so it can be empty, renamed, and carry its own config —
-    the things the implicit ``omni_project`` label could not. Session
+    member sessions, so it can be empty, renamed, and carry its own config. Session
     membership lives on ``omnigent_conversation_metadata.project_id``, not
     here; there is no DB foreign key (Rule R032).
 
@@ -969,6 +973,8 @@ class SqlProject(OmnigentBase):
     :param user_id: Owning user, or ``None`` in single-user mode.
     :param created_at: Unix epoch seconds at row creation.
     :param updated_at: Unix epoch seconds of the last write, or ``None``.
+    :param owner_team: The team that owns the project, while ``user_id`` stays its
+        creator. ``None`` when no team owns it.
     """
 
     __tablename__ = "projects"
@@ -996,8 +1002,15 @@ class SqlProject(OmnigentBase):
     # can always override. Opaque and never SQL-filtered — stored compressed
     # (CompressedText).
     config: Mapped[str | None] = mapped_column(CompressedText, nullable=True)
+    # The team that owns the project; user_id stays its creator. Sized like user_id.
+    # Deferred, like project_tickets' filter columns, so a project read never names it
+    # unless asked, and a database migrated before it keeps serving project reads.
+    owner_team: Mapped[str | None] = mapped_column(
+        String(128), nullable=True, deferred=True, deferred_raiseload=True
+    )
 
     __table_args__ = (
+        *sqlite_value_checks("projects", text_chars={"owner_team": 128}),
         # "list my projects" — prefix scan on (workspace_id, user_id) with
         # created_at in the key so the ORDER BY created_at, id is served by the
         # index (no filesort). Personal display order lives in preferences.
@@ -1038,6 +1051,10 @@ PROJECT_TICKET_SESSION_INVOLVEMENT_MAX_STORED_BYTES = 2_048
 PROJECT_IDENTITY_NAME_MAX_STORED_BYTES = 1_024
 PROJECT_IDENTITY_INSTRUCTIONS_MAX_STORED_BYTES = 16_383
 PROJECT_IDENTITY_SESSION_OVERRIDES_MAX_STORED_BYTES = 16_383
+SCHEDULED_TASK_POLICIES_MAX_STORED_BYTES = 8_191
+# Largest serialized ``scheduled_tasks.policies`` value before compression, which
+# also bounds what reading the column expands.
+SCHEDULED_TASK_POLICIES_MAX_SERIALIZED_BYTES = 32_768
 
 
 class SqlProjectTicket(OmnigentBase):
@@ -1631,6 +1648,16 @@ class SqlConversationItem(ConversationBase):
             "response_id",
             "id",
         ),
+        Index(
+            "ix_conversation_items_pending_status_position",
+            "workspace_id",
+            "conversation_id",
+            "response_id",
+            "status",
+            "position",
+            "id",
+            "created_at",
+        ),
         # Latest-message previews scan one type per conversation ordered by
         # position DESC (list_latest_message_items_for_conversations). Ordering
         # type before position lets the scan seek to (workspace_id,
@@ -1671,8 +1698,8 @@ class SqlConversationLabel(ConversationBase):
     earlier turns have been folded into a summary.
 
     :param conversation_id: The conversation this label belongs
-        to. Composite PK member. Deleted with the conversation
-        via ``ON DELETE CASCADE``.
+        to. Composite PK member. The conversation store deletes
+        these labels when deleting the conversation.
     :param key: The label key, e.g. ``"integrity"``,
         ``"sensitivity"``. Composite PK member.
     :param value: The label value as a string, e.g. ``"0"``,
@@ -2162,6 +2189,10 @@ class SqlScheduledTask(OmnigentBase):
         own schedule arithmetic and delivery.
     :param smart_routing: Whether the task's runs use Smart Routing instead of
         a fixed model: on (1) or off (2). ``None`` until the owner chooses.
+    :param policies: The policies every session a run starts is given, as a
+        compressed JSON list of policy specs. ``None`` means none.
+    :param owner_team: The team that owns the task, while ``user_id`` stays its
+        creator. ``None`` when no team owns it.
     :param notifications: Whether the sessions the task's runs start notify its
         owner; ``False`` starts them muted. Defaults to ``True``.
     :param max_retries: How many times a run whose startup failed is started
@@ -2201,6 +2232,8 @@ class SqlScheduledTask(OmnigentBase):
     # session_permissions.user_id (the column the LEVEL_OWNER grant is
     # written into) and every other user-identity column in this schema.
     user_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    # The team that owns the task; user_id stays its creator. Sized like user_id.
+    owner_team: Mapped[str | None] = mapped_column(String(128), nullable=True)
     # Relates to agents.id. No DB foreign key (Rule R032); cascade is app-owned.
     agent_id: Mapped[str] = mapped_column(Uuid16, nullable=False)
     # Per-task overrides — None means fall back to the agent default. Widths
@@ -2216,6 +2249,16 @@ class SqlScheduledTask(OmnigentBase):
     # Per-firing cost budget in USD. When set, the fire path attaches a
     # cost_budget policy to each spawned session. NULL = no per-firing cap.
     max_cost_usd: Mapped[float | None] = mapped_column(Float, nullable=True)
+    # Compressed JSON list of the policies every fired session is given. Never
+    # SQL-filtered. NULL = none.
+    policies: Mapped[str | None] = mapped_column(
+        CompressedText(
+            max_stored_bytes=SCHEDULED_TASK_POLICIES_MAX_STORED_BYTES,
+            bounded_binary=True,
+            max_decoded_bytes=SCHEDULED_TASK_POLICIES_MAX_SERIALIZED_BYTES,
+        ),
+        nullable=True,
+    )
     workspace: Mapped[str | None] = mapped_column(String(2048), nullable=True)
     # Git base ref a firing branches from when it creates a worktree at fire
     # time (mirrors session-create's git.base_branch input). None when unset.
@@ -2281,6 +2324,11 @@ class SqlScheduledTask(OmnigentBase):
         CheckConstraint(
             "typeof(max_retries) = 'integer'", name="ck_scheduled_tasks_max_retries_integer"
         ).ddl_if(callable_=_on_sqlite_family),
+        *sqlite_value_checks(
+            "scheduled_tasks",
+            text_chars={"owner_team": 128},
+            binary_bytes={"policies": SCHEDULED_TASK_POLICIES_MAX_STORED_BYTES},
+        ),
         Index("ix_scheduled_tasks_due", "state", "next_run_at", "workspace_id", "id"),
         # Covers a user's task listing ordered by creation time.
         Index(

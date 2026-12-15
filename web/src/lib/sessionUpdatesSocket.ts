@@ -22,7 +22,12 @@ import {
   resolveServerInfo,
   refreshServerInfoIfStale,
 } from "@/lib/capabilities";
-import { getOmnigentServerIdentity, isHostRoutingEnabled, resolveWebSocketUrl } from "@/lib/host";
+import {
+  getOmnigentServerIdentity,
+  isHostRoutingEnabled,
+  resolveWebSocketUrl,
+  runHostBackgroundTask,
+} from "@/lib/host";
 import { getCurrentUserId, resolveIdentity } from "@/lib/identity";
 import { randomUUID } from "@/lib/randomUUID";
 import { isPageHidden, nextReconnectDelay, RECONNECT_MAX_MS } from "@/lib/reconnectBackoff";
@@ -59,8 +64,16 @@ export type SessionUpdatesFrame =
   | { type: "heartbeat" }
   // Local control: a different socket now owns this tab's subscriptions.
   | { type: "ticket_subscriptions_reset" }
-  | { type: "ticket_activity"; project_id: string; ticket_id: string; position: number }
-  | { type: "ticket_removed"; project_id: string; ticket_id: string };
+  | {
+      type: "ticket_activity";
+      project_id: string;
+      ticket_id: string;
+      position: number;
+      approval_membership?: string | null;
+    }
+  | { type: "ticket_removed"; project_id: string; ticket_id: string }
+  // Sent only to a project's owner on a socket that opted in with `changes`.
+  | { type: "settings_changed"; project_id: string };
 
 type FrameListener = (frame: SessionUpdatesFrame) => void;
 
@@ -79,11 +92,23 @@ export const HEARTBEAT_WATCHDOG_MS = 70_000;
 
 // The server closes a rate-limited socket with 1013, try again later.
 const RATE_LIMITED_CLOSE_CODE = 1013;
+/**
+ * The server's application close for a project's settings subscription that has ended for
+ * good (refused, or the project or Factory is off). A settings socket stops on it and waits
+ * for its watchers or project to change, instead of reconnecting.
+ */
+export const SETTINGS_ENDED_CLOSE_CODE = 4020;
+const MAX_FAILED_PROJECT_OPENS = 3;
+const FACTORY_UPDATES_PATH = "/v1/factory/updates";
+let factoryProjectId: string | null = null;
 
 // A socket must stay open this long before its close resets the backoff ramp
 // (and, while hidden, earns the fast retry), so a server that accepts and then
 // drops every socket still backs off.
 export const HEALTHY_CONNECTION_MS = 5_000;
+
+/** The socket URL parameter that stands in for `PERMISSION_LEVELS_HEADER`. */
+const PERMISSION_LEVELS_PARAM = "omnigent_permission_levels";
 
 /**
  * Build the `ws(s)://` URL for the session-updates endpoint.
@@ -109,11 +134,16 @@ export const HEALTHY_CONNECTION_MS = 5_000;
  *
  * @returns The fully-qualified WebSocket URL.
  */
-function buildUpdatesUrl(path = "/v1/sessions/updates"): string {
-  if (!isHostRoutingEnabled()) return resolveWebSocketUrl(path);
-  return resolveWebSocketUrl(
-    `${path}?omnigent_slice_key=${encodeURIComponent(updatesRoutingKey())}`,
-  );
+function buildUpdatesUrl(path = "/v1/sessions/updates", projectId = factoryProjectId): string {
+  if (path === FACTORY_UPDATES_PATH && projectId !== null) {
+    const key = encodeURIComponent(projectId);
+    return resolveWebSocketUrl(`/v1/projects/${key}/factory/updates?${SLICE_KEY_PARAM}=${key}`);
+  }
+  // A browser WebSocket can't send PERMISSION_LEVELS_HEADER, so the comment
+  // level is advertised as a query parameter; without it commenters read as read.
+  const params = new URLSearchParams({ [PERMISSION_LEVELS_PARAM]: "comment" });
+  if (isHostRoutingEnabled()) params.set(SLICE_KEY_PARAM, updatesRoutingKey());
+  return resolveWebSocketUrl(`${path}?${params.toString()}`);
 }
 
 /**
@@ -134,6 +164,7 @@ export class SessionUpdatesSocket implements UpdatesTransport {
   private readonly statusListeners = new Set<() => void>();
   private connected = false;
   private failedAttempts = 0;
+  private failedProjectOpens = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   // When the pending reconnect was scheduled, and when it is due.
   private reconnectScheduledAt = 0;
@@ -159,27 +190,48 @@ export class SessionUpdatesSocket implements UpdatesTransport {
   private serverWatched: ReadonlySet<string> = new Set();
 
   private readonly path: string;
+  // Project change kinds this socket opts in to; sent only on a per-project route.
+  private readonly changes: readonly string[];
 
-  constructor(path = "/v1/sessions/updates") {
+  constructor(path = "/v1/sessions/updates", changes: readonly string[] = []) {
     this.path = path;
+    this.changes = changes;
+  }
+
+  /** Whether this socket is currently routed to a project (not the root fallback). */
+  routesToProject(): boolean {
+    return this.routedProjectId !== null;
+  }
+
+  // A restart and a rejected upgrade look alike. Retry on the root route with
+  // the same watches and backoff, keeping the tab-sharing group project-specific.
+  private get routedProjectId(): string | null {
+    // A settings socket has no root form, so it keeps retrying the project route.
+    const fallsBack =
+      this.failedProjectOpens >= MAX_FAILED_PROJECT_OPENS && this.changes.length === 0;
+    return this.path === FACTORY_UPDATES_PATH && !fallsBack ? factoryProjectId : null;
   }
 
   /** Open the connection (idempotent). */
   start(): void {
     if (this.started) return;
-    if (this.path === "/v1/factory/updates" && getCachedServerInfo()?.ticket_activity_push !== true)
+    if (this.path === FACTORY_UPDATES_PATH && getCachedServerInfo()?.ticket_activity_push !== true)
       return;
+    // A settings socket never dials the root route, so with no project route it stays stopped.
+    if (this.changes.length > 0 && this.routedProjectId === null) return;
     this.started = true;
     if (typeof document !== "undefined") {
       document.addEventListener("visibilitychange", this.onVisibilityChange);
     }
     this.unsubscribeRecovered = subscribeServerRecovered(this.onServerRecovered);
-    this.connect();
+    if (this.routedProjectId !== null) this.redial();
+    else this.connect();
   }
 
   /** Close the connection and stop reconnecting. */
   stop(): void {
     this.started = false;
+    this.failedProjectOpens = 0;
     // A later start() ramps from the base again instead of inheriting a
     // saturated delay from an outage that may be long over.
     this.failedAttempts = 0;
@@ -189,14 +241,7 @@ export class SessionUpdatesSocket implements UpdatesTransport {
     this.unsubscribeRecovered?.();
     this.unsubscribeRecovered = null;
     this.clearWatchdog();
-    if (this.reconnectTimer !== null) {
-      clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
-    this.hiddenRetryPending = false;
-    this.redialDeferred = false;
-    this.waitingOutWindow = false;
-    this.recoveredAtRefusals = null;
+    this.clearReconnect();
     const ws = this.ws;
     this.ws = null;
     if (ws) {
@@ -299,19 +344,28 @@ export class SessionUpdatesSocket implements UpdatesTransport {
    * Reconnect right away when the routing key changed since this connection
    * opened (the modal host resolves after the socket may already be up), so the
    * stream lands on the replica that receives the user's discovery events.
-   * A no-op when stopped, between connections, or when the key is unchanged.
+   * A project switch skips the old route's backoff but still waits out rate limits.
    */
   refreshRouting(): void {
-    const ws = this.ws;
-    if (!this.started || ws === null || this.connectedUrl === buildUpdatesUrl(this.path)) return;
+    if (!this.started || this.connectedUrl === buildUpdatesUrl(this.path)) return;
+    this.failedProjectOpens = 0;
+    if (this.reconnectTimer !== null) {
+      if (this.path !== FACTORY_UPDATES_PATH) return;
+      this.failedAttempts = 0;
+      this.clearReconnect();
+      this.redial();
+      return;
+    }
     this.stop();
     this.start();
   }
 
   private connect(): void {
+    this.openedAt = null;
+    const projectId = this.routedProjectId;
     let ws: WebSocket;
     try {
-      this.connectedUrl = buildUpdatesUrl(this.path);
+      this.connectedUrl = buildUpdatesUrl(this.path, projectId);
       ws = new WebSocket(this.connectedUrl);
     } catch (err) {
       // Construction can throw on a malformed URL / blocked context; treat
@@ -321,12 +375,12 @@ export class SessionUpdatesSocket implements UpdatesTransport {
       return;
     }
     this.ws = ws;
-    this.openedAt = null;
     // A new connection starts with the server watching nothing.
     this.unansweredWatches = [];
     this.serverWatched = new Set();
     ws.onopen = () => {
       this.openedAt = Date.now();
+      if (projectId !== null) this.failedProjectOpens = 0;
       this.setConnected(true);
       // Start the silence watchdog: from here we expect at least a
       // heartbeat within the window or we treat the link as dead.
@@ -342,6 +396,10 @@ export class SessionUpdatesSocket implements UpdatesTransport {
       if (event.code === RATE_LIMITED_CLOSE_CODE) {
         noteRateLimited(closeReasonRetryAfterMs(event.reason));
       }
+      if (event.code === SETTINGS_ENDED_CLOSE_CODE && this.changes.length > 0) {
+        this.stop();
+        return;
+      }
       const wasHealthy =
         this.openedAt !== null && Date.now() - this.openedAt >= HEALTHY_CONNECTION_MS;
       this.ws = null;
@@ -350,7 +408,8 @@ export class SessionUpdatesSocket implements UpdatesTransport {
       // Only a connection that stayed up restarts the ramp; one dropped right
       // after opening keeps backing off instead of redialing every 250 ms.
       if (wasHealthy) this.failedAttempts = 0;
-      if (this.started) this.scheduleReconnect(wasHealthy);
+      if (!this.started) return;
+      this.scheduleReconnect(wasHealthy);
     };
   }
 
@@ -430,6 +489,17 @@ export class SessionUpdatesSocket implements UpdatesTransport {
     this.reconnectTimer = setTimeout(this.redial, Math.max(0, usualDueAt - Date.now()));
   };
 
+  private clearReconnect(): void {
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.hiddenRetryPending = false;
+    this.redialDeferred = false;
+    this.waitingOutWindow = false;
+    this.recoveredAtRefusals = null;
+  }
+
   private readonly redial = (): void => {
     this.reconnectTimer = null;
     this.hiddenRetryPending = false;
@@ -459,6 +529,7 @@ export class SessionUpdatesSocket implements UpdatesTransport {
    */
   private scheduleReconnect(afterHealthyConnection = false): void {
     if (!this.started || this.reconnectTimer !== null) return;
+    if (this.routedProjectId !== null && this.openedAt === null) this.failedProjectOpens += 1;
     this.failedAttempts += 1;
     const hidden = !afterHealthyConnection && isPageHidden();
     this.hiddenRetryPending = hidden;
@@ -475,8 +546,11 @@ export class SessionUpdatesSocket implements UpdatesTransport {
         JSON.stringify({
           type: "watch",
           session_ids: this.watched,
-          ...(this.path === "/v1/factory/updates" && this.ticketsEnabled
+          ...(this.path === FACTORY_UPDATES_PATH && this.ticketsEnabled
             ? { tickets: this.tickets }
+            : {}),
+          ...(this.changes.length > 0 && this.routedProjectId !== null
+            ? { changes: this.changes }
             : {}),
         }),
       );
@@ -499,16 +573,25 @@ export class SessionUpdatesSocket implements UpdatesTransport {
       const answered = this.unansweredWatches.shift();
       if (answered !== undefined) this.serverWatched = new Set(answered);
     }
-    for (const listener of this.listeners) listener(frame);
+    const dispatch = () => {
+      for (const listener of this.listeners) listener(frame);
+    };
+    // A heartbeat only proves liveness. Any other frame can make listeners
+    // refetch, so it runs as its own host task.
+    if (frame.type === "heartbeat") dispatch();
+    else runHostBackgroundTask("session_update", dispatch);
   }
 }
 
 const SHARED_UPDATES_FEATURE = "shared_session_updates_socket";
 
 /**
- * The part of a socket URL that says which tabs may share it: the endpoint and
- * the routing key, which picks the replica. Anything else a host appends (a
- * CSRF token, say) differs between tabs and must not reach a lock or channel name.
+ * The part of a socket URL that says which tabs may share it: the endpoint, the
+ * routing key, which picks the replica, and the permission levels the socket
+ * asks for. A tab whose socket doesn't ask for the comment level, such as one
+ * still running an older build, reads a commenter as read, so it never shares
+ * with a tab whose socket does. Anything else a host appends (a CSRF token, say)
+ * differs between tabs and must not reach a lock or channel name.
  */
 function sharingScopeUrl(url: string): string | null {
   let parsed: URL;
@@ -517,8 +600,11 @@ function sharingScopeUrl(url: string): string | null {
   } catch {
     return null;
   }
+  const endpoint = parsed.origin + parsed.pathname;
   const routingKey = parsed.searchParams.get(SLICE_KEY_PARAM);
-  return JSON.stringify([parsed.origin + parsed.pathname, routingKey]);
+  const levels = parsed.searchParams.get(PERMISSION_LEVELS_PARAM);
+  // A socket that asks for no levels keeps the scope older builds compute.
+  return JSON.stringify(levels === null ? [endpoint, routingKey] : [endpoint, routingKey, levels]);
 }
 
 /**
@@ -577,10 +663,27 @@ sessionUpdatesSocket.subscribeStatus(() => {
 
 /** Factory watches use their own connection and tab-sharing scope. */
 export const factoryUpdatesSocket = new SharedSessionUpdates(
-  new SessionUpdatesSocket("/v1/factory/updates"),
-  () => sharedUpdatesEnvironment("/v1/factory/updates"),
+  new SessionUpdatesSocket(FACTORY_UPDATES_PATH),
+  () => sharedUpdatesEnvironment(FACTORY_UPDATES_PATH),
   sharedUpdatesEligibilityPending,
 );
+
+/**
+ * An owner board's own per-project connection for settings changes. It is not
+ * tab-shared: each tab that shows the owner's board opens one, with no ticket watches.
+ */
+export const factorySettingsSocket = new SessionUpdatesSocket(FACTORY_UPDATES_PATH, ["settings"]);
+
+/** Move both the transport and its tab-sharing group to the displayed project. */
+export function setFactoryUpdatesProject(projectId: string | null): void {
+  const route = getCachedServerInfo()?.factory_project_updates ? projectId : null;
+  if (factoryProjectId === route) return;
+  factoryProjectId = route;
+  factoryUpdatesSocket.refreshRouting();
+  // Stop first: a started socket reroutes by starting again, which would dial the root route.
+  if (route === null) factorySettingsSocket.stop();
+  else factorySettingsSocket.refreshRouting();
+}
 
 /**
  * Resolve with the first pushed session row matching `match`.

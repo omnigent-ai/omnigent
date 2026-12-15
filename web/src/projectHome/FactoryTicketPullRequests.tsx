@@ -290,7 +290,14 @@ function PullRequestRows({
       ["rate_limited", "timeout", "provider_error"].includes(status.reason);
     return (
       <li key={url}>
-        <TicketPullRequestLink url={url} parsed={parsed} status={status} />
+        <TicketPullRequestLink
+          url={url}
+          parsed={parsed}
+          status={status}
+          statusReadComplete={
+            statuses.isSuccess && !statuses.isFetching && !statuses.isPlaceholderData
+          }
+        />
         {retryable && (
           <Button
             variant="ghost"

@@ -29,6 +29,7 @@ from omnigent.factory.helper_limit import (
 from omnigent.factory.identity_store import (
     EXTRA_REVIEWERS_SETTING,
     LEAD_IDENTITY_UUID,
+    REVIEWER_CHOICE_OPEN_SETTING,
     REVIEWER_SETTING,
     SqlAlchemyProjectIdentityStore,
 )
@@ -91,6 +92,30 @@ def _tickets_in(tickets: SqlAlchemyProjectTicketStore, project_id: str, stage: s
     return sorted(ticket.id for ticket in tickets.list_tickets(project_id, stage_id=stage).items)
 
 
+def test_home_space_mismatch_preserves_the_stored_link(
+    projects: SqlAlchemyProjectStore, settings: SqlAlchemyFactorySettingsStore
+) -> None:
+    project_id = uuid.uuid4().hex
+    projects.create(project_id, "Board", OWNER)
+    settings.update(project_id, actor_user_id=OWNER, changes={"enabled": True})
+    settings.update(project_id, actor_user_id=OWNER, changes={"home_space_id": "ops_2"})
+    conflict = None
+    try:
+        settings.update(
+            project_id,
+            actor_user_id=OWNER,
+            changes={"home_space_id": None},
+            expected_home_space_id="overview_1",
+        )
+    except OmnigentError as error:
+        conflict = error
+    stored = projects.get(project_id, user_id=OWNER)
+    assert stored is not None
+    assert factory_settings(stored.config).get("home_space_id") == "ops_2"
+    assert conflict is not None and conflict.code == ErrorCode.CONFLICT
+    assert conflict.details == {"home_space_id": "ops_2"}
+
+
 def test_a_ticket_with_a_full_history_still_moves_when_its_stage_is_removed(
     projects: SqlAlchemyProjectStore,
     settings: SqlAlchemyFactorySettingsStore,
@@ -133,12 +158,11 @@ def test_generic_config_writes_keep_the_factory_namespace(
         user_id=OWNER,
         config={"model": "m2", "factory": {"enabled": False, "mandate": "stale"}},
     )
-    assert replaced is not None and replaced.config == {
-        "model": "m2",
-        "factory": {"enabled": True, "mandate": "M"},
-    }
+    # Turning Factory on first also opens the Lead's one choice of reviewers.
+    stored = {"enabled": True, "mandate": "M", REVIEWER_CHOICE_OPEN_SETTING: True}
+    assert replaced is not None and replaced.config == {"model": "m2", "factory": stored}
     cleared = projects.update(project_id, user_id=OWNER, config={})
-    assert cleared is not None and cleared.config == {"factory": {"enabled": True, "mandate": "M"}}
+    assert cleared is not None and cleared.config == {"factory": stored}
     from concurrent.futures import ThreadPoolExecutor
     from contextvars import copy_context
     from threading import Event
@@ -253,7 +277,10 @@ def test_identity_settings_name_the_projects_identities_and_stay_bounded(
         assert identities.delete_identity(project_id, identity_id, actor_user_id=OWNER)
         assert not identities.identity_exists(project_id, identity_id)
     stored = projects.get(project_id, user_id=OWNER)
-    assert stored is not None and stored.config["factory"] == {"enabled": True}
+    assert stored is not None and stored.config["factory"] == {
+        "enabled": True,
+        REVIEWER_CHOICE_OPEN_SETTING: True,
+    }
 
 
 def test_a_retired_identity_keeps_its_name_and_slot_and_needs_room_to_be_recorded(
@@ -720,7 +747,10 @@ def test_writes_change_only_the_keys_they_name(
         settings.update(project_id, actor_user_id=OWNER, changes={"unknown_setting": True})
     assert refused.value.code == ErrorCode.INVALID_INPUT
     cleared = settings.update(project_id, actor_user_id=OWNER, changes={"mandate": None})
-    assert cleared is not None and factory_settings(cleared.config) == {"enabled": True}
+    assert cleared is not None and factory_settings(cleared.config) == {
+        "enabled": True,
+        REVIEWER_CHOICE_OPEN_SETTING: True,
+    }
     # A key only another server knows can't be written here, by anyone.
     for actor in (OWNER, MANAGER):
         with pytest.raises(OmnigentError) as unknown:
@@ -754,6 +784,7 @@ def test_writes_change_only_the_keys_they_name(
     )
     assert edited is not None and factory_settings(edited.config) == {
         "enabled": True,
+        REVIEWER_CHOICE_OPEN_SETTING: True,
         "from_a_newer_server": {"keep": 1},
         "mandate": "Be.",
     }
@@ -784,11 +815,13 @@ def test_manager_settings_need_manage_from_anyone_but_the_owner(
     projects.create(project_id, "Board", OWNER)
     settings.update(project_id, actor_user_id=OWNER, changes={"enabled": True})
     assert NON_OWNER_SETTINGS == {
+        "work_rules": LEVEL_MANAGE,
         "stages": LEVEL_EDIT,
         "mandate": LEVEL_MANAGE,
         "router_identity": LEVEL_MANAGE,
         REVIEWER_SETTING: LEVEL_MANAGE,
         EXTRA_REVIEWERS_SETTING: LEVEL_MANAGE,
+        REVIEWER_CHOICE_OPEN_SETTING: LEVEL_MANAGE,
         "retired_roles": LEVEL_MANAGE,
         MAX_CONCURRENT_HELPERS_SETTING: LEVEL_MANAGE,
     }
@@ -808,6 +841,7 @@ def test_manager_settings_need_manage_from_anyone_but_the_owner(
             }
         },
         {MAX_CONCURRENT_HELPERS_SETTING: 4},
+        {REVIEWER_CHOICE_OPEN_SETTING: None},
     ):
         if allowed:
             assert settings.update(
@@ -979,264 +1013,223 @@ def test_reviewers_keep_the_first_scalar_and_bind_extras_to_it(
 def test_work_rules_settings_validation_grid(
     projects: SqlAlchemyProjectStore, settings: SqlAlchemyFactorySettingsStore
 ) -> None:
-    # Guards atomic, fail-closed policy validation across schema, limits and owner authority.
-    from copy import deepcopy
-
     from omnigent.factory.work_rules import (
-        check_work_rules_change,
+        OWNER_CONFIRMATION_KEY,
+        TicketKindChange,
         default_work_rules,
         project_work_rules,
+        software_template,
+        store_work_rules,
         validate_work_rules,
+        work_rules_fingerprint,
     )
 
     project_id = uuid.uuid4().hex
     projects.create(project_id, "Rules", OWNER)
     original = settings.update(project_id, actor_user_id=OWNER, changes={"enabled": True})
     assert original is not None
-    rules = default_work_rules()
-    with pytest.raises(OmnigentError, match="Unknown work_rules kind"):
-        rules.kind("not_configured")
-    document = rules.document()
-    boundary = document["kinds"] + [{"id": f"custom_{n}", "name": "Custom"} for n in range(24)]
-    assert len(validate_work_rules({"format": 1, "kinds": boundary[:-1]}).kinds) == 32
-
-    def changed_at(source: Any, path: tuple[Any, ...], value: Any) -> Any:
-        changed = deepcopy(source)
-        target = changed
-        for part in path[:-1]:
-            target = target[part]
-        target[path[-1]] = value
-        return changed
-
-    invalid: list[tuple[tuple[Any, ...], Any]] = [
-        (("format",), 2),
-        (("format",), True),
-        (("format",), "1"),
-        (("approvers",), [MANAGER]),
-        (("kinds",), []),
-        (("kinds",), boundary),
-        (("kinds",), document["kinds"] + [document["kinds"][0]]),
-        (("kinds", 0, "id"), "Feature"),
-        (("kinds", 0, "id"), "x" * 65),
-        (("kinds", 0, "id"), None),
-        (("kinds", 0, "id"), []),
-        (("kinds", 0, "name"), " "),
-        (("kinds", 0, "name"), "n" * 81),
-        (("kinds", 0, "file_by"), "anyone"),
-        (("kinds", 0, "start", "instructions"), "é" * 257),
-        (("kinds", 0, "start", "mode"), "allowed"),
-        (("kinds", 0, "land", "non_owner"), None),
-        (("kinds", 0, "land", "owner", "allowed"), "true"),
-        (("kinds", 0, "land", "owner", "requires"), ["product-ok"]),
-        (("kinds", 0, "land", "owner", "requires"), ["approved", "push-ok"]),
-        (("kinds", 0, "land", "owner", "requires"), ["approved", "approved"]),
-        (("kinds", 0, "land", "non_owner", "requires"), ["approved"]),
-    ]
-    # Each entry fits its field limit, but their combined stored document is too large.
-    oversized = deepcopy(document)
-    oversized["kinds"] += [
-        {"id": f"custom_{n}", "name": "Name", "start": {"instructions": "x" * 512}}
-        for n in range(23)
-    ]
-    for path, value in invalid:
-        changed = changed_at(document, path, value)
-        with pytest.raises(OmnigentError) as refused:
-            settings.update(project_id, actor_user_id=OWNER, changes={"work_rules": changed})
-        assert refused.value.code == ErrorCode.INVALID_INPUT, (path, value)
-        assert "work_rules" in str(refused.value)
-        if path == ("kinds", 0, "land", "non_owner") and value is None:
-            # Generic rejection does not protect the field-specific repair instructions.
-            assert "kind feature" in str(refused.value) and "land.non_owner" in str(refused.value)
-    with pytest.raises(OmnigentError, match="shorten") as too_large:
-        settings.update(project_id, actor_user_id=OWNER, changes={"work_rules": oversized})
-    assert too_large.value.code == ErrorCode.INVALID_INPUT
-    assert projects.get(project_id, user_id=OWNER) == original
-    for level in (LEVEL_READ, LEVEL_EDIT, LEVEL_MANAGE):
-        with pytest.raises(OmnigentError) as refused:
-            settings.update(
-                project_id,
-                actor_user_id=MANAGER,
-                actor_level=level,
-                changes={"work_rules": document},
-            )
-        assert refused.value.code == ErrorCode.FORBIDDEN
-    accepted = settings.update(project_id, actor_user_id=OWNER, changes={"work_rules": document})
-    assert accepted is not None and project_work_rules(factory_settings(accepted.config)) == rules
-    for bad_stored in (None, {}, {"format": 2, "kinds": []}):
-        assert project_work_rules({"work_rules": bad_stored}).error
-
-    # Each independent relaxation must fail even when every other repair safeguard holds.
-    strict = deepcopy(document)
-    requirements = ["approved", "product-ok", "risk-ok", "owner-ok"]
-    for kind in strict["kinds"]:
-        kind["file_by"] = "owner"
-        kind["land"] = {
-            who: {"allowed": False, "requires": requirements} for who in ("owner", "non_owner")
-        }
-    strict["kinds"].append({**deepcopy(strict["kinds"][0]), "id": "incident"})
-    relaxations = [
-        (("kinds", -1, "file_by"), "existing_editors"),
-        (("kinds", -1, "land", "non_owner"), None),
-        *((("kinds", -1, "land", who, "allowed"), True) for who in ("owner", "non_owner")),
-        *(
-            (
-                ("kinds", -1, "land", who, "requires"),
-                [key for key in requirements if key != removed],
-            )
-            for who in ("owner", "non_owner")
-            for removed in requirements[1:]
-        ),
-    ]
-    for before in ({"work_rules": strict}, {"work_rules": {}}):
-        check_work_rules_change(before, strict)
-        for path, value in relaxations:
-            replacement = changed_at(strict, path, value)
-            validate_work_rules(replacement)
-            with pytest.raises(OmnigentError) as refused:
-                check_work_rules_change(before, replacement)
-            assert refused.value.code == ErrorCode.CONFLICT, (path, value)
-
-
-def test_absent_work_rules_preserve_the_legacy_kind_and_landing_contract() -> None:
-    # Guards the nine-index/four-landing distinction, requester gates and legacy label spelling.
-    from omnigent.factory.signoffs import land_gate, pending_sign_offs
-    from omnigent.factory.ticket_kinds import project_kinds
-    from omnigent.factory.work_rules import project_work_rules
-
-    expected = {
-        "feature": (True, True),
-        "bug": (False, False),
-        "chore": (False, False),
-        "design": (False, False),
-        "docs": (False, False),
-        "ops": (False, False),
-        "fix": (True, False),
-        "perf": (True, False),
-        "ux": (True, False),
-    }
-    assert project_kinds({}) == frozenset(expected)
-    assert project_kinds({"factory": {"kinds": ["incident"]}}) == {"incident"}
-    rules = project_work_rules({})
-    # Display names are a public default independent of the kind-ID policy grid.
-    assert rules.kind("ux").name == "UX"
-    assert rules.kind(" FEATURE ").id == "feature"
-    stage = default_stages().initial
-    sha = "a" * 40
-    for kind, (allowed, product) in expected.items():
-        profile = rules.kind(kind).land.non_owner
-        assert profile is not None
-        assert (profile.allowed, "product-ok" in profile.requires) == (allowed, product)
-        for requester in (OWNER, MANAGER, "github:contributor"):
-            labels = [{"key": "kind", "value": kind}, {"key": "approved", "value": sha}]
-            pending = pending_sign_offs(labels, requested_by=requester, owner=OWNER)
-            assert ("product-ok" in pending) == (product and requester != OWNER)
-            assert ("owner-ok" in pending) == requester.startswith("github:")
-            decision = land_gate(labels, stage=stage, requested_by=requester, owner=OWNER)
-            assert decision.may_land == (
-                requester == OWNER or (requester == MANAGER and allowed and not product)
-            )
-    assert land_gate(
-        [
-            {"key": "kind", "value": " FEATURE "},
-            {"key": "approved", "value": sha},
-            {"key": "product-ok"},
-        ],
-        stage=stage,
-        requested_by=MANAGER,
-        owner=OWNER,
-    ).may_land
-    for kind in ("unknown prose", ""):
-        labels = [{"key": "kind", "value": kind}, {"key": "approved", "value": sha}]
-        assert land_gate(labels, stage=stage, requested_by=OWNER, owner=OWNER).may_land
-        assert not land_gate(labels, stage=stage, requested_by=MANAGER, owner=OWNER).may_land
-    assert land_gate(
-        [{"key": "approved", "value": sha}], stage=stage, requested_by=None, owner=None
-    ).may_land
-
-    # Preserve legacy decisions, asks and guidance across default-policy inputs.
-    import dataclasses
-    import hashlib
-    import itertools
-
-    from omnigent.factory import asks, role_guidance
-    from omnigent.factory.ticket_kinds import DEFAULT_KINDS
-
-    def read(labels: Any, options: Any, question: Any, settings: Any) -> list[Any]:
-        return [
-            pending_sign_offs(labels, **options, settings=settings),
-            dataclasses.asdict(
-                land_gate(labels, stage=default_stages().initial, **options, settings=settings)
-            ),
-            asks.open_ask(
-                [*labels, {"key": "needs-human"}], None, **options, settings=settings
-            ).payload(),
-            asks.route_ask(
-                labels,
-                members={"owner@example.com": LEVEL_MANAGE, "editor@example.com": LEVEL_EDIT},
-                asker=None,
-                question=question,
-                **options,
-                settings=settings,
-            ).payload(),
-        ]
-
-    saved_defaults = {"work_rules": rules.document()}
-    rows = []
-    for kind, spelling, requester, owner, risk, supplied, question in itertools.product(
-        (*DEFAULT_KINDS, "unknown prose", ""),
-        range(3),
-        ("owner@example.com", "editor@example.com", "github:contributor", None),
-        ("owner@example.com", None),
-        (False, True),
-        (False, True),
-        (None, "product approval please", "@Editor which wording?"),
+    assert project_work_rules(factory_settings(original.config)) == default_work_rules()
+    assert default_work_rules().document() == {"format": 3, "kinds": [], "approvals": []}
+    template = software_template().document()
+    boundary = [{"id": f"kind_{i}", "name": str(i)} for i in range(32)]
+    assert len(validate_work_rules({**template, "kinds": boundary, "approvals": []}).kinds) == 32
+    for invalid in (
+        {"format": 99},
+        {"kinds": []},
+        {"kinds": [*boundary, boundary[0]], "approvals": []},
+        {"kinds": [{"id": "Feature", "name": "Feature"}], "approvals": []},
+        {"kinds": [{"id": "feature", "name": " "}], "approvals": []},
+        {
+            "kinds": [{"id": "feature", "name": "Feature", "start": {"instructions": "é" * 257}}],
+            "approvals": [],
+        },
+        {
+            "kinds": [{**kind, "start": {"instructions": "x" * 512}} for kind in boundary],
+            "approvals": [],
+        },
+        {
+            "approvals": [
+                {
+                    "id": "approved",
+                    "name": "Review",
+                    "when": [{"no_kind": True, "kinds": ["feature"]}],
+                }
+            ]
+        },
     ):
-        value = (kind, kind.upper(), f" {kind.upper()} ")[spelling]
-        labels = [{"key": "kind", "value": value}, {"key": "approved", "value": "a" * 40}]
-        if risk:
-            labels.append({"key": "risk", "value": "review needed"})
-        if supplied:
-            labels.extend(
-                {"key": key, "value": "a" * 40} for key in ("product-ok", "risk-ok", "owner-ok")
-            )
-        options = {"requested_by": requester, "owner": owner}
+        with pytest.raises(OmnigentError):
+            validate_work_rules({**template, **invalid})
+    with pytest.raises(OmnigentError, match="Reload work rules before saving") as refused:
+        settings.update(project_id, actor_user_id=OWNER, changes={"work_rules": template})
+    assert refused.value.code == ErrorCode.CONFLICT
+    unchanged = projects.get(project_id, user_id=OWNER)
+    assert (
+        unchanged
+        and project_work_rules(factory_settings(unchanged.config)) == default_work_rules()
+    )
+    saved = settings.update(
+        project_id,
+        actor_user_id=OWNER,
+        changes={"work_rules": template},
+        expected_config='"' + work_rules_fingerprint({}) + '"',
+    )
+    assert saved and project_work_rules(factory_settings(saved.config)) == software_template()
+    for stage_id in ("missing", "done"):
+        invalid_stage = {
+            **template,
+            "approvals": [
+                {
+                    "id": "approved",
+                    "name": "Review",
+                    "when": [{"stages": [stage_id]}],
+                }
+            ],
+        }
+        with pytest.raises(OmnigentError, match="non-end stages"):
+            store_work_rules({}, invalid_stage)
+    stored = {"work_rules": template}
+    with pytest.raises(OmnigentError, match="Product approval"):
+        store_work_rules(stored, TicketKindChange(action="remove", value="feature"))
+    store_work_rules(stored, TicketKindChange(action="remove", value="bug"))
+    assert len(stored["work_rules"]["kinds"]) == 8
+    # A Manager's first kind edit must preserve saved restrictions as explicit rules.
+    from omnigent.factory.signoffs import pending_sign_offs
 
-        row = read(labels, options, question, None)
-        assert row == read(labels, options, question, {})
-        # Saving compatibility defaults must preserve human sign-offs and all ask bytes.
-        saved = read(labels, options, question, saved_defaults)
-        assert row == saved
-        # Invalid stored policy must not drop human gates while landing remains blocked.
-        for bad in (None, {}, {"format": 99, "kinds": []}):
-            invalid = read(labels, options, question, {"work_rules": bad})
-            assert [invalid[index] for index in (0, 2, 3)] == [row[index] for index in (0, 2, 3)]
-            assert not invalid[1]["may_land"]
-        rows.append(row)
-    rows.append(
+    saved_profiles = []
+    for kind in template["kinds"]:
+        key = kind["id"]
+        saved_profiles.append(
+            {
+                **kind,
+                "land": {
+                    "owner": {"allowed": True, "requires": ["approved"]},
+                    "non_owner": {
+                        "allowed": key in ("feature", "fix", "perf", "ux"),
+                        "requires": ["approved", "product-ok"]
+                        if key == "feature"
+                        else ["approved"],
+                    },
+                },
+            }
+        )
+    saved_profiles.append(
+        {
+            "id": "brief",
+            "name": "Brief",
+            "land": {"owner": {"allowed": True, "requires": ["approved"]}, "non_owner": None},
+        }
+    )
+    configured = {"work_rules": {"format": 1, "kinds": saved_profiles}}
+    before = project_work_rules(configured).document()
+    assert before
+    store_work_rules(configured, TicketKindChange(action="add", value="Memo"), owner=False)
+    assert configured["work_rules"]["approvals"] == before["approvals"]
+    for key in ("bug", "brief"):
+        assert pending_sign_offs(
+            [{"key": "kind", "value": key}],
+            requested_by=MANAGER,
+            owner=OWNER,
+            stage_id="open",
+            settings=configured,
+        ) == ["owner-ok"]
+    configured = {"work_rules": {"format": 1, "kinds": saved_profiles}, "work_rules_approvals": []}
+    explicit = project_work_rules(configured).document()
+    assert explicit and explicit["approvals"][0]["id"]
+    store_work_rules(configured, TicketKindChange(action="add", value="Memo"), owner=False)
+    assert configured["work_rules"]["approvals"] == explicit["approvals"]
+    # A full saved list still has room for the converted owner requirement.
+    full = [
+        {
+            "key": f"{index:032x}",
+            "name": f"Review {index}" if index else "Project owner confirmation",
+            "required": True,
+            "when": [{}],
+        }
+        for index in range(20)
+    ]
+    configured = {
+        "work_rules": {"format": 1, "kinds": saved_profiles},
+        "work_rules_approvals": full,
+    }
+    converted = project_work_rules(configured).document()
+    assert converted
+    assert [rule["id"] for rule in converted["approvals"][:-1]] == [rule["key"] for rule in full]
+    confirmation = converted["approvals"][-1]
+    assert confirmation["id"]
+    assert "bug" in confirmation["when"][0]["kinds"]
+    store_work_rules(configured, TicketKindChange(action="add", value="Memo"), owner=False)
+    assert configured["work_rules"]["approvals"] == converted["approvals"]
+    with pytest.raises(OmnigentError):
+        validate_work_rules(
+            {
+                **template,
+                "approvals": [
+                    {"id": rule["key"], "name": rule["name"], "when": rule["when"]}
+                    for rule in full
+                ]
+                + [{"id": "approved", "name": "Extra", "when": [{}]}],
+            }
+        )
+    # New owner restrictions stay separate when merging would overflow the registry.
+    for index, rule in enumerate(full):
+        rule.update(name=f"{index}" + "é" * 77, required=True)
+    full[0]["key"] = "owner-ok"
+    for rule in full[1:3]:
+        rule["when"] = [{} for _ in range(8)]
+    configured = {
+        "work_rules": {"format": 1, "kinds": saved_profiles},
+        "work_rules_approvals": full,
+    }
+    store_work_rules(configured, TicketKindChange(action="add", value="Memo"), owner=False)
+    approvals = configured["work_rules"]["approvals"]
+    assert approvals[0]["id"] == "owner-ok" and len(approvals[0]["when"]) == 1
+    assert len(approvals) == 21 and approvals[-1]["id"] == OWNER_CONFIRMATION_KEY
+    assert "bug" in approvals[-1]["when"][0]["kinds"]
+    # A saved registry must not lose explicit decisions or acquire fresh defaults.
+    previous = {
+        "work_rules": {
+            "format": 1,
+            "kinds": [
+                {
+                    "id": "feature",
+                    "name": "Feature",
+                    "file_by": "owner",
+                    "land": {
+                        "owner": {"allowed": True, "requires": ["approved"]},
+                        "non_owner": {"allowed": True, "requires": ["approved", "product-ok"]},
+                    },
+                }
+            ],
+        }
+    }
+    assert project_work_rules(previous).document() == {**template, "kinds": template["kinds"][:1]}
+    previous["work_rules_approvals"] = []
+    assert project_work_rules(previous).document() == {
+        **template,
+        "kinds": template["kinds"][:1],
+        "approvals": [],
+    }
+    previous["work_rules"]["kinds"].extend(
         [
-            role_guidance.LEAD_SKILL,
-            role_guidance.ROUTER_GUIDANCE,
-            role_guidance.for_session(None, router_id=None),
+            {"id": "removed", "name": "Removed kind"},
+            {"id": "brief", "name": "feature", "land": previous["work_rules"]["kinds"][0]["land"]},
         ]
     )
-    digest = hashlib.sha256(
-        json.dumps(rows, sort_keys=True, separators=(",", ":")).encode()
-    ).hexdigest()
-    assert digest == "00f6348ec7834f515adb6d2c60fdb105b85e47c55c1a87fc7e73b39ae0e5c19e"
-
-    # Review/SHA diagnostics belong to landing, not the human question's routing.
-    for approved in (None, "b" * 40):
-        labels = [
-            {"key": "kind", "value": "feature"},
-            {"key": "owner-ok", "value": "a" * 40},
-            {"key": "product-ok"},
-        ]
-        if approved:
-            labels.append({"key": "approved", "value": approved})
-        options = {"requested_by": "github:contributor", "owner": OWNER}
-        before = read(labels, options, "@Editor which wording?", None)
-        after = read(labels, options, "@Editor which wording?", saved_defaults)
-        assert before == after
+    previous["work_rules_retired_kinds"] = ["removed"]
+    previous["work_rules_approvals"] = [
+        {
+            "key": "product-ok",
+            "name": "Product",
+            "required": True,
+            "when": [{"kinds": ["removed"]}],
+        }
+    ]
+    reopened = project_work_rules(previous).document()
+    assert reopened and not reopened["approvals"]
+    assert [item["id"] for item in reopened["kinds"]] == ["feature", "brief"]
+    store_work_rules(previous, reopened)
+    assert project_work_rules(previous).document() == reopened
+    assert project_work_rules({"work_rules": {"format": 99}}).error
 
 
 class _CountingCipher(_XorCipher):

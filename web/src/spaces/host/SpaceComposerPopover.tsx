@@ -4,16 +4,22 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  type ComponentType,
   type CSSProperties,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type PointerEvent as ReactPointerEvent,
+  type ReactNode,
   type RefObject,
 } from "react";
-import { Minimize2Icon } from "lucide-react";
+import { GripHorizontalIcon, Minimize2Icon, XIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { useConversationEntryState } from "@/hooks/useConversationEntryState";
 import { useIOSNativeKeyboardInset } from "@/hooks/useIOSNativeKeyboardInset";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import {
+  clampSpaceComposerPosition,
   closeSpaceComposerDock,
+  moveSpaceComposerDock,
   spaceComposerPosition,
   spaceDraftLabel,
   reopenSpaceComposerDock,
@@ -26,6 +32,8 @@ import {
   type SpaceComposerScrollBudget,
   useSpaceComposerDock,
 } from "@/lib/spaceComposerDock";
+import { isImeCompositionKeyEvent } from "@/lib/ime";
+import { Link } from "@/lib/routing";
 import { exitSpaceRailFullScreen, useSpaceRailRequest } from "@/lib/spaceRailTabs";
 import { cn } from "@/lib/utils";
 import { useSessionControlSlotRef } from "@/shell/MobileHeaderControlsSlot";
@@ -34,6 +42,12 @@ const WIDTH = 576;
 
 // How many frames of each session and space pair are mounted, for closing on navigation.
 const mountedFrames = new Map<string, number>();
+
+// Controls in the popover's top row: pressing one uses it rather than moving the popover.
+const ROW_CONTROLS = 'button, a, input, textarea, select, [role="button"], [contenteditable]';
+// How far an arrow key moves the popover, and with Shift.
+const KEY_STEP = 16;
+const KEY_STEP_LARGE = 64;
 
 // Menus and dialogs the composer opens render outside the popover; a click there stays in it.
 const COMPOSER_LAYERS =
@@ -87,6 +101,142 @@ export function SpaceComposerPopover({
   return <PopoverFrame sessionId={sessionId} areaRef={areaRef} />;
 }
 
+/** A session's composer, rendered by a page that shows a space outside any session. */
+export type HostedSpaceComposer = ComponentType<{
+  sessionId: string;
+  /** Called once a message is sent or queued: the popover closes. */
+  onSent: () => void;
+  /** Told the stable id of each message it sends, so only its own failures reopen the popover. */
+  onSubmission: (stableId: string) => void;
+}>;
+
+/**
+ * The same popover over a space a page shows outside any session (a project's Home): Reply opens
+ * it next to the selection, holding `Composer` for the space's session. Escape, a click
+ * elsewhere, sending, or leaving the page closes it.
+ */
+export function HostedSpaceComposerPopover({
+  spaceId,
+  areaRef,
+  Composer,
+  active = true,
+}: {
+  spaceId: string;
+  areaRef: RefObject<HTMLElement | null>;
+  Composer: HostedSpaceComposer;
+  /** Whether the page shows the space; while it doesn't, the popover closes and failures wait. */
+  active?: boolean;
+}) {
+  // The session it last opened for, kept while closed so a failed send can bring it back.
+  const dockSession = useSpaceComposerDock((state) =>
+    state.spaceId === spaceId ? state.sessionId : null,
+  );
+  const open = useSpaceComposerDock((state) => state.open && state.spaceId === spaceId);
+  // Sending closes the popover before the send settles; a failure of a message it sent opens it
+  // again, with a notice. A failed upload waits in the session; a failed text send comes back
+  // into the draft. Failures of messages sent elsewhere (the session's own panel) stay there.
+  const ownSends = useRef(new Set<string>());
+  const onSubmission = useCallback((stableId: string) => {
+    ownSends.current.add(stableId);
+  }, []);
+  const entry = useConversationEntryState(dockSession);
+  const ownUploadFailures = entry.failedUploads
+    .map((upload) => upload.stableId ?? upload.uploadFailure?.stableId)
+    .filter((id): id is string => id !== undefined && ownSends.current.has(id));
+  const uploadFailureKey = ownUploadFailures.join(" ");
+  const failedSend =
+    entry.failedSendDraft?.stableId !== undefined &&
+    ownSends.current.has(entry.failedSendDraft.stableId)
+      ? entry.failedSendDraft
+      : null;
+  const restored = entry.restoredSendDraft;
+  const known = useRef({ uploadFailureKey, failedSend, restored });
+  // The failed send the composer hasn't taken yet, to tell whether it put the text back.
+  const awaitedSend = useRef<typeof failedSend>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  // A failure while the page was hidden, shown once it is back.
+  const [deferred, setDeferred] = useState(false);
+  useEffect(() => {
+    const before = known.current;
+    known.current = { uploadFailureKey, failedSend, restored };
+    if (dockSession === null) return;
+    const earlier = new Set(before.uploadFailureKey.split(" "));
+    let reopen =
+      uploadFailureKey !== "" && uploadFailureKey.split(" ").some((id) => !earlier.has(id));
+    if (failedSend !== null && before.failedSend === null) {
+      awaitedSend.current = failedSend;
+      reopen = true;
+    }
+    const awaited = awaitedSend.current;
+    if (entry.failedSendDraft === null && awaited !== null) {
+      awaitedSend.current = null;
+      const returned =
+        restored !== before.restored && restored !== null && restored.stableId === awaited.stableId;
+      setNotice(
+        returned
+          ? "Couldn’t send the message; it’s back in the draft."
+          : "Couldn’t send the message.",
+      );
+    }
+    if (!reopen) return;
+    if (active) reopenSpaceComposerDock(dockSession, spaceId);
+    else setDeferred(true);
+  }, [dockSession, uploadFailureKey, failedSend, entry.failedSendDraft, restored, spaceId, active]);
+  useEffect(() => {
+    if (!active) {
+      if (useSpaceComposerDock.getState().spaceId === spaceId) closeSpaceComposerDock();
+      return;
+    }
+    if (!deferred || dockSession === null) return;
+    setDeferred(false);
+    reopenSpaceComposerDock(dockSession, spaceId);
+  }, [active, deferred, dockSession, spaceId]);
+  // Kept while the page is hidden, for when it opens again there.
+  if (!open && !deferred && notice !== null) setNotice(null);
+  // Leaving the page while it's open closes it, after a tick, as the session popover does.
+  useEffect(
+    () => () => {
+      window.setTimeout(() => {
+        if (useSpaceComposerDock.getState().spaceId === spaceId) closeSpaceComposerDock();
+      }, 0);
+    },
+    [spaceId],
+  );
+  if (!open || !active || dockSession === null) return null;
+  const sessionId = dockSession;
+  return (
+    <PopoverFrame
+      sessionId={sessionId}
+      areaRef={areaRef}
+      notice={notice ?? undefined}
+      // Its Retry and Remove are in the session's transcript.
+      retryAction={
+        <Link
+          to={`/c/${sessionId}`}
+          className="font-medium text-destructive underline-offset-4 hover:underline"
+        >
+          Open session to retry
+        </Link>
+      }
+      headerAction={
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon-xs"
+          aria-label="Close, keeping the draft"
+          title="Close, keeping the draft"
+          componentId="spaces.composer_popover.close_hosted"
+          onClick={closeSpaceComposerDock}
+        >
+          <XIcon className="size-3.5" />
+        </Button>
+      }
+    >
+      <Composer sessionId={sessionId} onSent={closeSpaceComposerDock} onSubmission={onSubmission} />
+    </PopoverFrame>
+  );
+}
+
 /** The session composer's own controls, in the phone sheet's header. */
 function SheetControls({ sessionId }: { sessionId: string }) {
   const host = useSessionControlSlotRef(sessionId, "host");
@@ -107,9 +257,21 @@ function SheetControls({ sessionId }: { sessionId: string }) {
 function PopoverFrame({
   sessionId,
   areaRef,
+  headerAction,
+  retryAction,
+  notice,
+  children,
 }: {
   sessionId: string;
   areaRef: RefObject<HTMLElement | null>;
+  /** Replaces Leave full screen to retry, for a send that couldn't upload. */
+  retryAction?: ReactNode;
+  /** A failure to show when no upload is parked. */
+  notice?: ReactNode;
+  /** Replaces the Exit full screen button, for a space shown outside a session. */
+  headerAction?: ReactNode;
+  /** The composer to hold; without it, the session page renders its own into the body. */
+  children?: ReactNode;
 }) {
   const anchor = useSpaceComposerDock((state) => state.anchor);
   const isMobile = useIsMobileViewport();
@@ -117,6 +279,7 @@ function PopoverFrame({
   const keyboardInset = useIOSNativeKeyboardInset(isMobile);
   const parked = useConversationEntryState(sessionId).failedUploads.length > 0;
   const frameRef = useRef<HTMLDivElement>(null);
+  const composingRef = useRef(false);
   const [area, setArea] = useState({ width: 0, height: 0 });
   const [size, setSize] = useState({ width: WIDTH, height: 0 });
   // Caps for the composer's scrolling regions, so a tall draft keeps Send in view.
@@ -125,9 +288,13 @@ function PopoverFrame({
   );
 
   // The composer renders into the body through a portal from the session page.
-  const bodyRef = useCallback((element: HTMLDivElement | null) => {
-    setSpaceComposerDockElement(element);
-  }, []);
+  const hosted = children !== undefined;
+  const bodyRef = useCallback(
+    (element: HTMLDivElement | null) => {
+      if (!hosted) setSpaceComposerDockElement(element);
+    },
+    [hosted],
+  );
 
   useLayoutEffect(() => {
     const areaElement = areaRef.current;
@@ -203,7 +370,53 @@ function PopoverFrame({
     };
   }, []);
 
-  const position = spaceComposerPosition(area, anchor, size);
+  // Moved by the viewer, it stays where they put it, kept inside the space as that resizes.
+  const moved = useSpaceComposerDock((state) => state.moved);
+  const position = moved
+    ? clampSpaceComposerPosition(moved, area, size)
+    : spaceComposerPosition(area, anchor, size);
+  const drag = useRef<{ pointerId: number; x: number; y: number; left: number; top: number }>(null);
+  const moveTo = (left: number, top: number) =>
+    moveSpaceComposerDock(clampSpaceComposerPosition({ left, top }, area, size));
+  const startDrag = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (isMobile || event.button !== 0) return;
+    const target = event.target instanceof Element ? event.target : null;
+    if (target?.closest(ROW_CONTROLS) && !target.closest("[data-composer-grip]")) return;
+    // Keeps the drag from selecting text; the grip still takes focus for its arrow keys.
+    event.preventDefault();
+    if (target?.closest("[data-composer-grip]")) (target.closest("button") as HTMLElement).focus();
+    event.currentTarget.setPointerCapture?.(event.pointerId);
+    drag.current = {
+      pointerId: event.pointerId,
+      x: event.clientX,
+      y: event.clientY,
+      left: position.left,
+      top: position.top,
+    };
+  };
+  const continueDrag = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const start = drag.current;
+    if (start?.pointerId !== event.pointerId) return;
+    moveTo(start.left + event.clientX - start.x, start.top + event.clientY - start.y);
+  };
+  const endDrag = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (drag.current?.pointerId !== event.pointerId) return;
+    drag.current = null;
+    event.currentTarget.releasePointerCapture?.(event.pointerId);
+  };
+  const moveByKey = (event: ReactKeyboardEvent<HTMLButtonElement>) => {
+    const step = event.shiftKey ? KEY_STEP_LARGE : KEY_STEP;
+    const delta: Record<string, [number, number]> = {
+      ArrowLeft: [-step, 0],
+      ArrowRight: [step, 0],
+      ArrowUp: [0, -step],
+      ArrowDown: [0, step],
+    };
+    const by = delta[event.key];
+    if (!by) return;
+    event.preventDefault();
+    moveTo(position.left + by[0], position.top + by[1]);
+  };
   return (
     <div
       ref={frameRef}
@@ -211,9 +424,17 @@ function PopoverFrame({
       aria-label="Reply"
       data-testid="space-composer-popover"
       data-composer-budget={!isMobile && budget ? "" : undefined}
+      onCompositionStart={() => {
+        composingRef.current = true;
+      }}
+      onCompositionEnd={() => {
+        composingRef.current = false;
+      }}
       onKeyDown={(event) => {
         // The composer closes it on Escape itself; this covers the popover's own buttons.
         if (event.key !== "Escape" || event.defaultPrevented) return;
+        // An Escape that cancels IME composition stays with the input method.
+        if (isImeCompositionKeyEvent(event, composingRef.current)) return;
         event.preventDefault();
         closeSpaceComposerDock();
       }}
@@ -243,38 +464,80 @@ function PopoverFrame({
     >
       {/* A phone has no Open session menu over the space: the composer's host, permission and
       harness controls show in the sheet instead. */}
-      {isMobile && <SheetControls sessionId={sessionId} />}
-      <div className="flex items-center gap-2 px-3 pt-2 text-sm text-muted-foreground">
+      {isMobile && !hosted && <SheetControls sessionId={sessionId} />}
+      {/* On a desktop the whole top row moves the popover, so the space under it can be read.
+      A double-click puts it back by the selection. */}
+      <div
+        data-testid="space-composer-drag-handle"
+        title={isMobile ? undefined : "Drag to move · double-click puts it back"}
+        onPointerDown={startDrag}
+        onPointerMove={continueDrag}
+        onPointerUp={endDrag}
+        onPointerCancel={endDrag}
+        onDoubleClick={(event) => {
+          if (isMobile) return;
+          const target = event.target instanceof Element ? event.target : null;
+          if (target?.closest(ROW_CONTROLS) && !target.closest("[data-composer-grip]")) return;
+          moveSpaceComposerDock(null);
+        }}
+        className={cn(
+          "flex items-center gap-2 px-3 pt-2 text-sm text-muted-foreground",
+          !isMobile && "cursor-grab touch-none select-none active:cursor-grabbing",
+        )}
+      >
+        {/* The row is the handle; this shows only on keyboard focus, for the arrow keys. */}
+        {!isMobile && (
+          <button
+            type="button"
+            data-composer-grip
+            aria-label="Move the reply box"
+            title="Arrow keys move it · double-click puts it back"
+            onKeyDown={moveByKey}
+            className="sr-only shrink-0 items-center justify-center rounded-sm text-muted-foreground focus-visible:not-sr-only focus-visible:-ml-1 focus-visible:flex focus-visible:h-5 focus-visible:w-6 focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:outline-none"
+          >
+            <GripHorizontalIcon aria-hidden className="size-3.5" />
+          </button>
+        )}
         <span className="min-w-0 flex-1 truncate">
           {parked ? (
             <span role="alert" className="text-destructive">
               Couldn’t send a message ·{" "}
-              <Button
-                type="button"
-                variant="link"
-                size="xs"
-                className="h-auto p-0 text-destructive"
-                componentId="spaces.composer_popover.retry_after_exit"
-                onClick={() => exitSpaceRailFullScreen(sessionId)}
-              >
-                Leave full screen to retry
-              </Button>
+              {retryAction ?? (
+                <Button
+                  type="button"
+                  variant="link"
+                  size="xs"
+                  className="h-auto p-0 text-destructive"
+                  componentId="spaces.composer_popover.retry_after_exit"
+                  onClick={() => exitSpaceRailFullScreen(sessionId)}
+                >
+                  Leave full screen to retry
+                </Button>
+              )}
+            </span>
+          ) : notice ? (
+            <span role="alert" className="text-destructive">
+              {notice}
             </span>
           ) : null}
         </span>
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon-xs"
-          aria-label="Exit full screen, keeping the draft"
-          title="Exit full screen, keeping the draft"
-          componentId="spaces.composer_popover.exit_full_screen"
-          onClick={() => exitSpaceRailFullScreen(sessionId)}
-        >
-          <Minimize2Icon className="size-3.5" />
-        </Button>
+        {headerAction ?? (
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-xs"
+            aria-label="Exit full screen, keeping the draft"
+            title="Exit full screen, keeping the draft"
+            componentId="spaces.composer_popover.exit_full_screen"
+            onClick={() => exitSpaceRailFullScreen(sessionId)}
+          >
+            <Minimize2Icon className="size-3.5" />
+          </Button>
+        )}
       </div>
-      <div ref={bodyRef} data-testid="space-composer-popover-body" />
+      <div ref={bodyRef} data-testid="space-composer-popover-body">
+        {children}
+      </div>
     </div>
   );
 }

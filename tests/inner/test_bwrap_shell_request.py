@@ -19,12 +19,18 @@ from unittest.mock import MagicMock, call
 
 import pytest
 
+from omnigent.inner import _bwrap_request_init as request_init
 from omnigent.inner import _bwrap_shell_request as shell_request
 from omnigent.inner import os_env as os_env_module
 from omnigent.inner._bounded_output import CapturedOutput, _TextPrefix
 from omnigent.inner._bwrap_request_control import BwrapRequestResult, RequestCancelled
 from omnigent.inner._bwrap_shell_request import request_launcher
-from omnigent.inner.datamodel import CredentialProxySpec, OSEnvSandboxSpec, OSEnvSpec
+from omnigent.inner.datamodel import (
+    CredentialProxySpec,
+    OSEnvSandboxSpec,
+    OSEnvSpec,
+    TcpEgressLoopbackBinding,
+)
 from omnigent.inner.os_env import CallerProcessOSEnvironment, _HelperProcessClient, _PreparedHelper
 from omnigent.inner.sandbox import SandboxPolicy
 from tests._helpers.polling import poll_until_async
@@ -327,6 +333,55 @@ def test_launch_delivers_private_config_and_preserves_the_relay_until_owner_comp
     for descriptor in case.descriptors:
         with pytest.raises(OSError):
             os.fstat(descriptor)
+
+
+def test_launch_delivers_tcp_relays_config(
+    launch_case: _LaunchCase, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bindings = [
+        TcpEgressLoopbackBinding("db_a", "db-a.example.test", "127.254.0.1", 5432),
+        TcpEgressLoopbackBinding("db_b", "db-b.example.test", "127.254.0.2", 5432),
+    ]
+    hosts_file = tmp_path / "hosts"
+    hosts_file.write_text("127.0.0.1 localhost\n", encoding="utf-8")
+    policy = replace(
+        _policy(tmp_path),
+        tcp_egress_socket_path="/private/.tcp-egress.sock",
+        tcp_egress_hosts_path=str(hosts_file),
+        tcp_egress_loopback_bindings=bindings,
+    )
+    wire_source = str(Path(shell_request.__file__).resolve().with_name("tcp_egress_wire.py"))
+    launch_case.request.run(
+        argv=["/bin/sh", "-c", "printf done"],
+        cwd=tmp_path,
+        policy=policy,
+        command_env={"OMNIGENT_TCP_EGRESS_TOKEN": "broker-token"},
+        timeout=7,
+        max_output=17,
+        output_encoding="utf-8",
+        spawn=launch_case.spawn,
+    )
+    assert launch_case.config["tcp_relays"] == {
+        "source": wire_source,
+        "socket_path": "/private/.tcp-egress.sock",
+        "bindings": [
+            {"name": "db_a", "loopback_ip": "127.254.0.1", "port": 5432},
+            {"name": "db_b", "loopback_ip": "127.254.0.2", "port": 5432},
+        ],
+    }
+    # Verify the emitted JSON contract parses cleanly in the isolated init.
+    monkeypatch.setattr(
+        request_init.os, "fdopen", lambda *_a, **_k: io.StringIO(json.dumps(launch_case.config))
+    )
+    parsed = request_init._read_request_config(41)
+    assert parsed.tcp_relays == request_init._TcpRelaysConfig(
+        wire_source,
+        "/private/.tcp-egress.sock",
+        (
+            request_init._TcpRelayBinding("db_a", "127.254.0.1", 5432),
+            request_init._TcpRelayBinding("db_b", "127.254.0.2", 5432),
+        ),
+    )
 
 
 @pytest.mark.parametrize(

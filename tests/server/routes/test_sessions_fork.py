@@ -23,11 +23,17 @@ from omnigent.entities import (
     Conversation,
     ConversationItem,
     MessageData,
+    NewConversationItem,
     PagedList,
     StoredFile,
 )
 from omnigent.errors import SESSION_AGENT_BUNDLE_MISSING_MESSAGE, OmnigentError
-from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
+from omnigent.runner.identity import (
+    ORCHESTRATION_SOURCE_HEADER,
+    RUNNER_TUNNEL_TOKEN_HEADER,
+    token_bound_runner_id,
+)
+from omnigent.server.agent_session_scope import AgentSessionScope
 from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_OWNER,
@@ -36,6 +42,7 @@ from omnigent.server.auth import (
     AuthProvider,
     UnifiedAuthProvider,
 )
+from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.managed_hosts import (
     MANAGED_REPO_LABEL_KEY,
     REQUESTED_HOST_ID_LABEL_KEY,
@@ -56,6 +63,7 @@ from omnigent.stores.conversation_store import (
     ROLE_APPROVAL_REQUIRED_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
+    SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
@@ -181,7 +189,9 @@ class _ConversationStore:
         if conv is not None:
             conv.labels.update(updates)
 
-    def get_conversation(self, conversation_id: str) -> Conversation | None:
+    def get_conversation(
+        self, conversation_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> Conversation | None:
         """
         Return the conversation or None.
 
@@ -221,6 +231,7 @@ class _ConversationStore:
         created_by: str | None = None,
         conversation_id: str | None = None,
         side_chat_parent_id: str | None = None,
+        forked_by_owner: bool | None = None,
     ) -> Conversation:
         """
         Record the fork call and return a fixed new conversation.
@@ -265,6 +276,8 @@ class _ConversationStore:
         :param file_id_map: Source file id → fork-owned file id for the
             file resources the route copies into the fork (empty when
             the source has none, or when no file store is configured).
+        :param forked_by_owner: Mac Chrome provenance the route decided;
+            ignored.
         :returns: A new Conversation with a deterministic ID.
         :raises LookupError: If source is not in our map.
         :raises ValueError: If *up_to_response_id* matches no item.
@@ -688,7 +701,11 @@ def test_side_chat_records_its_source_without_a_persisted_workspace(
 
 def test_normal_fork_does_not_copy_side_chat_routing_source() -> None:
     source = _make_conversation(
-        labels={SIDE_CHAT_LABEL_KEY: "1", SIDE_CHAT_SOURCE_LABEL_KEY: "original"}
+        labels={
+            SIDE_CHAT_LABEL_KEY: "1",
+            SIDE_CHAT_SOURCE_LABEL_KEY: "original",
+            SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY: "resp_001",
+        }
     )
     store = _ConversationStore({source.id: source})
     client = TestClient(_build_app(store))
@@ -697,8 +714,158 @@ def test_normal_fork_does_not_copy_side_chat_routing_source() -> None:
 
     assert response.status_code == 201, response.text
     assert SIDE_CHAT_SOURCE_LABEL_KEY not in response.json()["labels"]
+    assert SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY not in response.json()["labels"]
     assert store.fork_calls[-1]["side_chat_parent_id"] is None
     assert response.json()["side_chat_parent_id"] is None
+
+
+def _turn(
+    item_id: str, text: str, response_id: str, *, assistant: bool = False
+) -> ConversationItem:
+    """A persisted message; a user turn has a ``turn_`` id, an assistant reply a ``resp_`` one."""
+    return ConversationItem(
+        id=item_id,
+        type="message",
+        status="completed",
+        response_id=response_id,
+        created_at=1,
+        data=MessageData(
+            role="assistant" if assistant else "user",
+            agent="assistant" if assistant else None,
+            content=[{"type": "output_text" if assistant else "input_text", "text": text}],
+        ),
+    )
+
+
+def _side_chat_source_store() -> _ConversationStore:
+    """A source with two answered turns: replies ``resp_001`` and ``resp_002``."""
+    source = _make_conversation()
+    items = [
+        _turn("9980c8a9248139f14f4165e5d53088aa", "Q1", "turn_001"),
+        _turn("0fd4e86b2daa009cd9929641dbd7dab6", "A1", "resp_001", assistant=True),
+        _turn("8b30166735242c192258d4974f662a5f", "Q2", "turn_002"),
+        _turn("5d1d3b4e0a7c4c6c9a2f7a3b7e0c1d11", "A2", "resp_002", assistant=True),
+    ]
+    return _ConversationStore({source.id: source}, {source.id: items})
+
+
+def test_side_chat_from_a_response_is_truncated_and_anchored_to_it() -> None:
+    store = _side_chat_source_store()
+    source_id = "e9f8f58523cec9a57d3bdf93be543e8c"
+    client = TestClient(_build_app(store))
+
+    response = client.post(
+        f"/v1/sessions/{source_id}/fork",
+        json={"side_chat": True, "up_to_response_id": "resp_001"},
+    )
+
+    assert response.status_code == 201, response.text
+    labels = response.json()["labels"]
+    assert labels[SIDE_CHAT_LABEL_KEY] == "1"
+    assert labels[SIDE_CHAT_SOURCE_LABEL_KEY] == source_id
+    assert labels[SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY] == "resp_001"
+    assert store.fork_calls[-1]["up_to_response_id"] == "resp_001"
+    assert [item["response_id"] for item in response.json()["items"]] == ["turn_001", "resp_001"]
+
+
+@pytest.mark.asyncio
+async def test_side_chat_without_a_response_has_no_anchor(
+    client: httpx.AsyncClient, db_uri: str
+) -> None:
+    """Only a named response anchors a side chat; otherwise the whole history is copied."""
+    store = SqlAlchemyConversationStore(db_uri)
+    agent = await create_test_agent(client, name="side-chat-no-default-anchor")
+    parent = store.create_conversation(agent_id=agent["id"])
+    for response_id, role in (("turn_1", "user"), ("resp_1", "assistant"), ("turn_2", "user")):
+        store.append(
+            parent.id,
+            [
+                NewConversationItem(
+                    type="message",
+                    response_id=response_id,
+                    data=MessageData(
+                        role=role,
+                        agent="assistant" if role == "assistant" else None,
+                        content=[
+                            {
+                                "type": "output_text" if role == "assistant" else "input_text",
+                                "text": response_id,
+                            }
+                        ],
+                    ),
+                    status="completed",
+                )
+            ],
+        )
+
+    response = await client.post(f"/v1/sessions/{parent.id}/fork", json={"side_chat": True})
+
+    assert response.status_code == 201, response.text
+    started = response.json()
+    assert SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY not in started["labels"]
+    copied = [item["response_id"] for item in started["items"]]
+    assert "turn_2" in copied and "resp_1" in copied
+
+
+@pytest.mark.asyncio
+async def test_side_chat_listing_carries_each_anchor_for_the_owner_alone(
+    auth_client: httpx.AsyncClient, client: httpx.AsyncClient, db_uri: str
+) -> None:
+    """Anchors ride the owner-only side-chat list; a viewer of a shared parent gets no entries."""
+    owner, reader, public = "owner@example.com", "reader@example.com", RESERVED_USER_PUBLIC
+    headers = {user: {"X-Forwarded-Email": user} for user in (owner, reader)}
+    store = SqlAlchemyConversationStore(db_uri)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    agent = await create_test_agent(client, name="side-chat-anchors")
+    parent = store.create_conversation(agent_id=agent["id"])
+    for user in (owner, reader, public):
+        permissions.ensure_user(user)
+    permissions.grant(owner, parent.id, LEVEL_OWNER)
+    permissions.grant(reader, parent.id, LEVEL_READ)
+    permissions.grant(public, parent.id, LEVEL_READ)
+    for response_id in ("resp_first", "resp_second"):
+        store.append(
+            parent.id,
+            [
+                NewConversationItem(
+                    type="message",
+                    response_id=response_id,
+                    data=MessageData(
+                        role="assistant",
+                        agent="assistant",
+                        content=[{"type": "output_text", "text": response_id}],
+                    ),
+                    status="completed",
+                )
+            ],
+        )
+
+    async def side_chat(body: dict[str, Any]) -> str:
+        response = await auth_client.post(
+            f"/v1/sessions/{parent.id}/fork",
+            json={"side_chat": True, **body},
+            headers=headers[owner],
+        )
+        assert response.status_code == 201, response.text
+        return response.json()["id"]
+
+    earlier = await side_chat({"up_to_response_id": "resp_first"})
+    latest = await side_chat({})
+    # A side chat stored before the anchor existed, or started without a response, has no label.
+    legacy = store.create_conversation(
+        agent_id=agent["id"],
+        labels={SIDE_CHAT_LABEL_KEY: "1", SIDE_CHAT_SOURCE_LABEL_KEY: parent.id},
+        side_chat_parent_id=parent.id,
+    )
+
+    listed = await auth_client.get(f"/v1/sessions/{parent.id}/side_chats", headers=headers[owner])
+    assert listed.status_code == 200, listed.text
+    anchors = {row["id"]: row["source_response_id"] for row in listed.json()["data"]}
+    assert anchors == {earlier: "resp_first", latest: None, legacy.id: None}
+    for viewer in (headers[reader], {}):
+        hidden = await auth_client.get(f"/v1/sessions/{parent.id}/side_chats", headers=viewer)
+        assert hidden.status_code == 200, hidden.text
+        assert hidden.json()["data"] == []
 
 
 async def _side_chat_ids(client: httpx.AsyncClient, parent_id: str, **kwargs: Any) -> set[str]:
@@ -1049,7 +1216,7 @@ async def test_runnerless_side_chat_preserves_source_workspace_requirement(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("project_state", ["none", "missing", "owned", "missing-human"])
+@pytest.mark.parametrize("project_state", ["none", "missing", "owned", "scoped-missing"])
 async def test_fork_session_happy_path(
     monkeypatch: pytest.MonkeyPatch, project_state: str, db_uri: str
 ) -> None:
@@ -1083,22 +1250,18 @@ async def test_fork_session_happy_path(
             ),
         }
     )
-    from types import SimpleNamespace
-    from unittest.mock import Mock
-
-    from omnigent.server.feature_flags import resolve_feature_flags
-
-    scope_project = "e" * 32 if project_state in {"missing", "owned"} else None
-    if project_state == "missing-human":
-        conv.project_id = "e" * 32
+    scope_project = "e" * 32 if project_state != "none" else None
+    conv.project_id = scope_project
     projects = SqlAlchemyProjectStore(db_uri) if project_state == "owned" else None
     if projects is not None:
         projects.create("e" * 32, "Owned project", None)
     app = _build_app(conv_store, agent_store=agent_store, project_store=projects)
-    if scope_project:
+    if project_state == "scoped-missing":
+        conv.runner_id = token_bound_runner_id("local-token")
         app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
-        app.state.agent_session_scope = SimpleNamespace(
-            project_for_create=Mock(return_value=scope_project)
+        app.state.runner_tunnel_tokens = None
+        app.state.agent_session_scope = AgentSessionScope(
+            conv_store, permission_store=None, auth_provider=None
         )
     client = TestClient(app)
     original_resolver = create_validation.resolve_project_session_create
@@ -1114,13 +1277,18 @@ async def test_fork_session_happy_path(
     resp = client.post(
         "/v1/sessions/e9f8f58523cec9a57d3bdf93be543e8c/fork",
         json={"title": "My Fork"},
-        headers={RUNNER_TUNNEL_TOKEN_HEADER: "local-token"} if scope_project else {},
+        headers={
+            ORCHESTRATION_SOURCE_HEADER: conv.id,
+            RUNNER_TUNNEL_TOKEN_HEADER: "local-token",
+        }
+        if project_state == "scoped-missing"
+        else {},
     )
 
-    if project_state == "missing":
+    if project_state == "scoped-missing":
         assert resp.status_code == 404, resp.text
+        assert chokepoint_calls == 1
         assert not conv_store.fork_calls
-        app.state.agent_session_scope.project_for_create.assert_called_once()
         return
 
     assert resp.status_code == 201, f"Expected 201 Created, got {resp.status_code}: {resp.text}"
@@ -1146,8 +1314,6 @@ async def test_fork_session_happy_path(
     assert body["title"] == "My Fork"
     assert chokepoint_calls == 1
     assert body["project_id"] == (scope_project if project_state == "owned" else None)
-    if scope_project:
-        app.state.agent_session_scope.project_for_create.assert_called_once()
 
     assert len(agent_store.create_calls) == 0, "A fork must not create agent rows"
 
@@ -1494,7 +1660,8 @@ async def test_fork_response_is_bounded_to_newest_item_page() -> None:
 
 
 @pytest.mark.asyncio
-async def test_fork_session_400_unknown_up_to_response_id() -> None:
+@pytest.mark.parametrize("side_chat", [False, True])
+async def test_fork_session_400_unknown_up_to_response_id(side_chat: bool) -> None:
     """An ``up_to_response_id`` matching no response returns 400.
 
     The store raises ValueError for an unknown response id (stale
@@ -1514,7 +1681,7 @@ async def test_fork_session_400_unknown_up_to_response_id() -> None:
 
     resp = client.post(
         "/v1/sessions/e9f8f58523cec9a57d3bdf93be543e8c/fork",
-        json={"up_to_response_id": "resp_nope"},
+        json={"up_to_response_id": "resp_nope", "side_chat": side_chat},
     )
 
     assert resp.status_code == 400, (
@@ -3081,6 +3248,56 @@ async def test_failed_cross_user_fork_removes_its_copied_bundle() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("child_proxy", [True, False], ids=["proxy-refused", "no-proxy-copies"])
+async def test_cross_user_fork_inspects_a_child_this_server_cannot_run(
+    child_proxy: bool,
+) -> None:
+    """A child naming a harness this server does not recognize is pruned from the
+    spec the server runs, but a cross-user copy keeps the bundle's original
+    bytes, so the credential-proxy check must still cover that child."""
+    agent_id = "30f9aa4d441e344d3eb273f8cc13e4a5"
+    child: dict[str, Any] = {
+        "name": "child",
+        "executor": {"type": "omnigent", "config": {"harness": "unsupported-harness"}},
+    }
+    if child_proxy:
+        child["os_env"] = {
+            "type": "caller_process",
+            "sandbox": {
+                "type": "linux_bwrap",
+                "egress_rules": ["GET example.test/**"],
+                "credential_proxy": [
+                    {
+                        "type": "https_bearer",
+                        "target": "example.test",
+                        "source": {"env": "TEST_CREDENTIAL"},
+                    }
+                ],
+            },
+        }
+    bundle = build_agent_bundle("orion", sub_agents=[child])
+    artifacts = _ArtifactStore({f"{agent_id}/e70dc208": bundle})
+    client, conv_store = _cross_user_fork(artifact_store=artifacts)
+
+    resp = client.post(
+        "/v1/sessions/e9f8f58523cec9a57d3bdf93be543e8c/fork",
+        json={},
+        headers={"X-Forwarded-Email": "forker@example.com"},
+    )
+
+    if child_proxy:
+        assert resp.status_code == 403, resp.text
+        assert "Select a different agent" in resp.json()["error"]["message"]
+        assert conv_store.fork_calls == []
+        assert set(artifacts.blobs) == {f"{agent_id}/e70dc208"}
+    else:
+        assert resp.status_code == 201, resp.text
+        call = conv_store.fork_calls[0]
+        assert call["agent_id"] != agent_id
+        assert artifacts.blobs[call["cloned_agent_bundle_location"]] == bundle
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("caller", "source_owner"),
     [
@@ -3368,3 +3585,48 @@ def test_fork_counts_files_recorded_for_filesystem_delivery(
         assert [f.source_metadata for f in copied if f.filename == "trace.gz"] == [recorded]
     else:
         assert not conv_store.fork_calls
+
+
+@pytest.mark.asyncio
+async def test_continuation_fork_refuses_more_files_than_its_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A continuation copies a bounded number of files, refusing the rest before any fork exists.
+
+    The item cap alone leaves a session with few items and arbitrarily many files
+    unbounded; an ordinary fork keeps copying every file.
+    """
+    from omnigent.server.feature_flags import FEATURES_ENV_VAR, resolve_feature_flags
+    from omnigent.server.routes.sessions import routes_core
+
+    monkeypatch.setattr(routes_core, "FORK_CONTINUATION_MAX_FILES", 1)
+    source_id = "e9f8f58523cec9a57d3bdf93be543e8c"
+    files = {
+        file_id: StoredFile(
+            id=file_id,
+            created_at=1,
+            filename=f"{file_id}.png",
+            bytes=4,
+            content_type="image/png",
+            session_id=source_id,
+        )
+        for file_id in ("aa11bb22cc33dd44ee55ff6677889900", "bb22cc33dd44ee55ff66778899001122")
+    }
+    conv_store = _ConversationStore(conversations={source_id: _make_conversation()})
+    app = _build_app(
+        conv_store, file_store=_FileStore(files=files), artifact_store=_ArtifactStore(blobs={})
+    )
+    app.state.feature_flags = resolve_feature_flags(
+        {FEATURES_ENV_VAR: "terminal_rewind_continuation"}
+    )
+    client = TestClient(app)
+
+    refused = client.post(
+        f"/v1/sessions/{source_id}/fork", json={"continuation": True, "empty": False}
+    )
+
+    assert refused.status_code == 400, refused.text
+    assert "too many to copy" in refused.text
+    assert conv_store.fork_calls == []
+    assert client.post(f"/v1/sessions/{source_id}/fork", json={}).status_code == 201

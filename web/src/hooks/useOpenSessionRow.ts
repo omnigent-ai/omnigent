@@ -1,6 +1,6 @@
 // The open session's sidebar row, for when no loaded list page holds it.
 
-import { type QueryClient, useQuery, useQueryClient } from "@tanstack/react-query";
+import { type Query, type QueryClient, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useSyncExternalStore } from "react";
 import type { Conversation } from "@/hooks/useConversations";
 import { authenticatedFetch } from "@/lib/identity";
@@ -22,6 +22,20 @@ export function sessionReadSucceeded(queryClient: QueryClient, id: string | null
     .getQueryCache()
     .find({ queryKey: ["conversation-backfill", id], exact: true });
   return query !== undefined && sessionReadOutcomes.get(query) === true;
+}
+
+/** A refusal survives transient errors. Once detail observation stops, a newer
+ * detail can supplement an active list until the list next updates. */
+export function liveSessionDetail(
+  query: Query,
+  listedAt: number | undefined,
+): Conversation | null | undefined {
+  const readable = sessionReadOutcomes.get(query);
+  if (readable === false || query.state.data === null) return null;
+  if (!readable) return undefined;
+  if (!query.isActive() && (listedAt === undefined || query.state.dataUpdatedAt < listedAt))
+    return undefined;
+  return query.state.data as Conversation | undefined;
 }
 
 /**

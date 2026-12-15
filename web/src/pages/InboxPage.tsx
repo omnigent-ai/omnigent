@@ -41,12 +41,13 @@
  * what clears an approval.
  */
 
+import { useDocumentTitle } from "@/lib/documentTitle";
 import type { AutomationFailure } from "@/lib/scheduledTasksApi";
 import { describeRunFailure } from "@/lib/scheduleText";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isFeatureEnabled } from "@/lib/capabilities";
 import { useEffect, useId, useState, type ReactNode } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQueries, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangleIcon,
   ArrowRightIcon,
@@ -81,6 +82,7 @@ import { approvalActionSummary } from "@/lib/approvalSubject";
 import { PageScroll } from "@/components/PageScroll";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
+import { ButtonGroup } from "@/components/ui/button-group";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { showToast } from "@/components/ui/toast";
 import { markCommentsSeen } from "@/hooks/useSeenComments";
@@ -103,6 +105,7 @@ import {
 import { newSessionLocation } from "@/lib/newSessionHandoff";
 import {
   DISMISS_REASONS,
+  DISMISS_WITHOUT_REASON,
   listSuggestions,
   OPEN_SUGGESTION_STATUSES,
   PROACTIVE_AGENT_DISPLAY_NAME,
@@ -118,19 +121,24 @@ import { isEditorLevel } from "@/lib/permissionsApi";
 import { randomUUID } from "@/lib/randomUUID";
 import { relativeTime } from "@/lib/relativeTime";
 import { describeSendFailure } from "@/lib/sendFailure";
-import { ApiError, HOST_OFFLINE_CODE, postEvent } from "@/lib/sessionsApi";
+import { ApiError, HOST_OFFLINE_CODE, SANDBOX_STARTING_CODE, postEvent } from "@/lib/sessionsApi";
 import { Link, useNavigate } from "@/lib/routing";
+import { readOnlyReasonForSessionLabels } from "@/lib/sessionCapabilities";
 import { useOmnigentAnalytics } from "@/lib/analytics";
 import { userColor, userInitials } from "@/lib/userBadge";
 import { cn } from "@/lib/utils";
 import { FileViewerContext } from "@/shell/FileViewerContext";
 import type { Conversation } from "@/hooks/useConversations";
+import { sessionQueryOptions } from "@/hooks/useSession";
 import { conversationDisplayLabel, getConversationAgentType } from "@/shell/sidebarNav";
 import { InboxPaletteCommands } from "./inboxPaletteCommands";
 
 // The server's hold message promises a resend the Inbox doesn't do.
 const HOST_OFFLINE_RESUME_MESSAGE =
   "The host for this session is still offline, so the run can’t resume yet. Try again once it reconnects.";
+// The Inbox doesn't resend a send refused while the sandbox starts, either.
+const SANDBOX_STARTING_RESUME_MESSAGE =
+  "The session's sandbox is still starting, so the run can’t resume yet. Try again shortly.";
 const INTERRUPTED_RUN_PREVIEW = "The host disconnected before the agent finished.";
 const INTERRUPTED_RUN_DETAIL =
   "The host disconnected while the agent was working, so the run stopped before it finished. Resume asks the agent to continue from where it left off.";
@@ -140,6 +148,9 @@ const INTERRUPTED_RUN_HOST_OFFLINE_DETAIL =
 /** Per-interruption Resume state; absent means idle. `retryStableId` lets a retry dedupe. */
 type ResumeStatus =
   { state: "sending" } | { state: "failed"; message: string; retryStableId: string };
+
+// The per-item fallback lists only unread items to mark read.
+const UNREAD_ONLY = ["unread"] as const;
 
 const INBOX_TABS: { value: InboxFilter; label: string }[] = [
   { value: "all", label: "All" },
@@ -162,10 +173,9 @@ const EMPTY_STATES: Record<InboxFilter, { title: string; body: string }> = {
   },
 };
 
-const UNREAD_ONLY = ["unread"] as const;
-// "Mark all as read" lists at most this many pages of unread suggestions per click.
+// "Mark all as read" lists at most this many pages of open suggestions per click.
 const MARK_ALL_SUGGESTION_PAGES = 20;
-// A capped run, on either path; on the advisor tab it may have passed only other
+// A capped run; on the advisor tab it may have passed only other
 // agents' items, so it says where it stopped rather than what is still unread.
 const MARK_ALL_STOPPED_PARTWAY =
   "Stopped partway through your suggestions. Click Mark all as read again to continue.";
@@ -191,6 +201,7 @@ const PRIMARY_ACTION =
   "mobile-touch-target mobile-app:h-auto mobile-app:whitespace-normal rounded-md bg-foreground text-ui text-card hover:bg-foreground/80 [&_svg]:text-card";
 
 export function InboxPage() {
+  useDocumentTitle("Inbox");
   const queryClient = useQueryClient();
   const { trackClick } = useOmnigentAnalytics();
   useEffect(() => {
@@ -247,6 +258,39 @@ export function InboxPage() {
   // One snapshot fetch per session that reports pending prompts (see `usePendingApprovalItems`);
   // persistent failures surface in the error banner below.
   const { items, snapshotQueries } = usePendingApprovalItems(allRows);
+  // Off, the Inbox reads no sub-agent sessions: a mirrored prompt follows its listed session.
+  const subagentReadOnlyChecks = isFeatureEnabled(serverInfo, "inbox_subagent_read_only");
+  const targetSessionQueries = useQueries({
+    queries: subagentReadOnlyChecks
+      ? items.map((item) => ({
+          ...sessionQueryOptions(item.resolveSessionId),
+          enabled: item.resolveSessionId !== item.row.id,
+        }))
+      : [],
+  });
+  // Kept apart so the card can say whether the session or the viewer's access stops an answer.
+  // The server authorizes a sub-agent's approval through its parent, so the listed row's
+  // access decides it, not the sub-agent's own grant.
+  const approvalAccess = items.map((item, index) => {
+    const answerable = isEditorLevel(item.row.permission_level);
+    if (item.resolveSessionId === item.row.id) {
+      return {
+        structurallyReadOnly: readOnlyReasonForSessionLabels(null, item.row) !== null,
+        answerable,
+      };
+    }
+    if (!subagentReadOnlyChecks) {
+      return { structurallyReadOnly: false, answerable };
+    }
+    const target = targetSessionQueries[index]?.data;
+    return {
+      structurallyReadOnly: target == null || readOnlyReasonForSessionLabels(target, null) !== null,
+      answerable,
+    };
+  });
+  const approvalAccessById = new Map(
+    items.map((item, index) => [item.elicitation.elicitationId, approvalAccess[index]]),
+  );
 
   const showApprovals = filter === "all" || filter === "awaiting";
   // File comments, automation results, and interrupted runs.
@@ -301,15 +345,16 @@ export function InboxPage() {
     .join(" · ");
   const emptyState = EMPTY_STATES[filter];
 
-  // "Mark all as read" covers what the current tab lists as unread; approvals
-  // stay, since only an answer clears them.
-  const unreadSuggestions = visibleSuggestions.filter((item) => item.status === "unread");
+  // With batch dismiss, close every open suggestion in scope; otherwise mark
+  // unread ones read. Approvals stay until answered.
   // A run whose Resume is sending stays: a failed send hands it back.
   const interruptedToDismiss = visibleInterrupted.filter(
     (item) => resumeStatuses[interruptedRunKey(item)]?.state !== "sending",
   );
-  // Outside the advisor tab the server's unread total covers what the tab
-  // lists, so it also counts unread suggestions past the loaded pages.
+  const unreadSuggestions = visibleSuggestions.filter((item) => item.status === "unread");
+  // The server's unread total covers the pages past the loaded ones for every
+  // capability level, so the button stays up when the loaded suggestions are
+  // all read but older ones are still unread.
   const unloadedUnreadSuggestions =
     showSuggestions && proactiveInbox.hasNextPage && !advisorOnly
       ? Math.max(0, proactiveInbox.unreadCount - unreadSuggestions.length)
@@ -318,25 +363,55 @@ export function InboxPage() {
     visibleComments.length +
     visibleAutomations.length +
     interruptedToDismiss.length +
-    unreadSuggestions.length +
-    unloadedUnreadSuggestions;
+    (proactiveInbox.canDismissAll
+      ? visibleSuggestions.length + unloadedUnreadSuggestions
+      : unreadSuggestions.length + unloadedUnreadSuggestions);
+  // The agent whose suggestions this tab lists (null on All); the bulk run's
+  // scope and its saved continuation are both keyed by it.
+  const scopeAgentId = advisorOnly && advisorSettings ? advisorSettings.agent_id : null;
   // Tabs stay switchable while a click is still marking, but Awaiting response
-  // lists only approvals, so it never offers the action.
-  const showMarkAllRead = filter !== "awaiting" && (markAllReadCount > 0 || markingAll);
+  // lists only approvals, so it never offers the action. A saved continuation
+  // keeps the button up even when nothing in scope is counted: clicking
+  // resumes the walk. The Advisor tab names no scope until its settings load.
+  const resumingMarkAll =
+    showSuggestions &&
+    !(advisorOnly && advisorSettings === undefined) &&
+    proactiveInbox.hasMarkAllContinuation(scopeAgentId);
+  const showMarkAllRead =
+    filter !== "awaiting" && (markAllReadCount > 0 || markingAll || resumingMarkAll);
+  /** Refetch, then report that the walk stopped partway: its remaining rows
+      may hold open items or only closed history — the walk stopped either
+      way. */
+  const reportStoppedPartway = async () => {
+    await queryClient.refetchQueries({
+      queryKey: [PROACTIVE_INBOX_QUERY_ROOT],
+      type: "active",
+    });
+    showToast(MARK_ALL_STOPPED_PARTWAY);
+  };
+
   const markSuggestionsRead = async () => {
-    // The server marks across every page; on the advisor tab, only that agent's items.
-    if (proactiveInbox.canMarkAllRead) {
+    const advisorAgentId = scopeAgentId;
+    // The server closes or reads the items in bounded batches, and each write
+    // only touches items still open, so a response recorded meanwhile — in
+    // this tab or another — keeps its resolution.
+    if (proactiveInbox.canDismissAll) {
       if (advisorOnly && advisorSettings === undefined) return;
-      const outcome = await proactiveInbox.markAllRead(
-        advisorOnly && advisorSettings ? advisorSettings.agent_id : null,
-      );
-      if (outcome === "failed") showToast("Couldn’t mark every suggestion as read. Try again.");
-      else if (outcome === "partial") {
-        showToast(MARK_ALL_STOPPED_PARTWAY);
-      }
+      const outcome = await proactiveInbox.markAllRead(advisorAgentId, true);
+      if (outcome === "failed") showToast("Couldn’t dismiss every suggestion. Try again.");
+      else if (outcome === "partial") await reportStoppedPartway();
       return;
     }
-    // Older servers mark one suggestion at a time, so list those past the loaded pages.
+    if (proactiveInbox.canMarkAllRead) {
+      if (advisorOnly && advisorSettings === undefined) return;
+      const outcome = await proactiveInbox.markAllRead(advisorAgentId, false);
+      if (outcome === "failed") showToast("Couldn’t mark every suggestion as read. Try again.");
+      else if (outcome === "partial") await reportStoppedPartway();
+      return;
+    }
+    // Servers without a batch call mark one suggestion at a time, so list
+    // those past the loaded pages. Items are only ever marked read here — a
+    // server that cannot dismiss in batches is never asked to.
     const targets = new Set(unreadSuggestions.map((item) => item.id));
     let listingFailed = false;
     let listingCapped = false;
@@ -378,7 +453,16 @@ export function InboxPage() {
     markCommentsSeen(visibleComments.map(({ comment }) => comment.id));
     for (const item of visibleAutomations) automationInbox.markRead(item.runId);
     for (const item of interruptedToDismiss) dismissInterruptedRun(item);
-    if (unreadSuggestions.length > 0 || (showSuggestions && proactiveInbox.hasNextPage)) {
+    // A saved continuation counts as work even when nothing is listed and no
+    // page remains: the walk stopped partway and clicking resumes it.
+    const suggestionWork =
+      resumingMarkAll ||
+      (proactiveInbox.canDismissAll
+        ? visibleSuggestions.length > 0 || (showSuggestions && proactiveInbox.hasNextPage)
+        : unreadSuggestions.length > 0 ||
+          unloadedUnreadSuggestions > 0 ||
+          (showSuggestions && proactiveInbox.hasNextPage));
+    if (suggestionWork) {
       setMarkingAll(true);
       void markSuggestionsRead().finally(() => setMarkingAll(false));
     }
@@ -497,10 +581,13 @@ export function InboxPage() {
         showToast(`Resumed ${title}`);
       },
       (error: unknown) => {
+        const code = error instanceof ApiError ? error.code : null;
         const message =
-          error instanceof ApiError && error.code === HOST_OFFLINE_CODE
+          code === HOST_OFFLINE_CODE
             ? HOST_OFFLINE_RESUME_MESSAGE
-            : describeSendFailure(error).message;
+            : code === SANDBOX_STARTING_CODE
+              ? SANDBOX_STARTING_RESUME_MESSAGE
+              : describeSendFailure(error).message;
         setResumeStatuses((prev) => ({
           ...prev,
           [statusKey]: { state: "failed", message, retryStableId: stableId },
@@ -565,31 +652,45 @@ export function InboxPage() {
             />
           )}
           <InboxActions>
-            <DropdownMenu>
-              <DropdownMenuTrigger asChild>
-                <Button
-                  variant="outline"
-                  size="xs"
-                  className={OUTLINE_ACTION}
-                  componentId="inbox.suggestion.dismiss"
-                >
-                  Dismiss <ChevronDownIcon className="size-3.5" />
-                </Button>
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="end" className="min-w-52">
-                {DISMISS_REASONS.map((reason) => (
-                  <DropdownMenuItem
-                    key={reason.resolution}
-                    onSelect={() => {
-                      trackClick(`inbox.suggestion.dismiss.${reason.resolution}`, "button");
-                      resolve({ resolution: reason.resolution });
-                    }}
+            {/* Split button: Dismiss closes the item at once; the caret opens
+                the reason menu for a dismissal that says why. */}
+            <ButtonGroup>
+              <Button
+                variant="outline"
+                size="xs"
+                className={OUTLINE_ACTION}
+                componentId="inbox.suggestion.dismiss"
+                onClick={() => resolve(DISMISS_WITHOUT_REASON)}
+              >
+                Dismiss
+              </Button>
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button
+                    variant="outline"
+                    size="xs"
+                    className={OUTLINE_ACTION}
+                    aria-label="More dismiss options"
+                    componentId="inbox.suggestion.dismiss_options"
                   >
-                    {reason.label}
-                  </DropdownMenuItem>
-                ))}
-              </DropdownMenuContent>
-            </DropdownMenu>
+                    <ChevronDownIcon className="size-3.5" />
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end" className="min-w-52">
+                  {DISMISS_REASONS.map((reason) => (
+                    <DropdownMenuItem
+                      key={reason.resolution}
+                      onSelect={() => {
+                        trackClick(`inbox.suggestion.dismiss.${reason.resolution}`, "button");
+                        resolve({ resolution: reason.resolution });
+                      }}
+                    >
+                      {reason.label}
+                    </DropdownMenuItem>
+                  ))}
+                </DropdownMenuContent>
+              </DropdownMenu>
+            </ButtonGroup>
             {item.actions.map((action, index) => (
               <Button
                 // Agent actions are a fixed list per item; the label can repeat.
@@ -730,6 +831,9 @@ export function InboxPage() {
     if (entry.kind === "approval") {
       const { item } = entry;
       const verdict = verdictFor(item);
+      const access = approvalAccessById.get(item.elicitation.elicitationId);
+      const structurallyReadOnly = access?.structurallyReadOnly ?? true;
+      const answerable = access?.answerable ?? false;
       // Same display mapping the sidebar uses: native-wrapper sessions read
       // "Claude Code" / "Codex", never the internal agent name. Hidden when
       // it would just repeat the title (untitled native sessions).
@@ -757,7 +861,9 @@ export function InboxPage() {
             item={item}
             verdict={verdict}
             sendFailure={failureFor(item)}
-            onSubmit={makeSubmit(item)}
+            onSubmit={structurallyReadOnly || !answerable ? () => {} : makeSubmit(item)}
+            readOnly={structurallyReadOnly}
+            answerable={answerable}
             className="border-0 bg-transparent p-0"
           />
           <InboxActions>

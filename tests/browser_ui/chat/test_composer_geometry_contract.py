@@ -1560,6 +1560,10 @@ def test_scrollbar_thumb_drags_by_touch(
     open_live(page, chat, {"width": 1200, "height": 1280})
     tag_scroller(page)
     expect(page.get_by_test_id("transcript-scrollbar-thumb")).to_be_visible()
+    # The first drag over rows replaces their estimated heights with measured ones, which
+    # shrinks the scroll range under it. Warm them up so both drags travel the same range.
+    park_at_bottom(page)
+    drag_thumb_with_mouse(page, -200)
     bottom = park_at_bottom(page)
     drag_thumb_with_mouse(page, -200)
     mouse_delta = bottom["scrollTop"] - scroll_state(page)["scrollTop"]

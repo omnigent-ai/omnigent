@@ -363,13 +363,13 @@ async def test_bundle_replacement_requires_owner(
 
 
 @pytest.mark.parametrize("level", _LEVELS)
-async def test_live_mcp_reads_need_read_and_reconnects_need_edit(
+async def test_live_mcp_reads_need_read_and_controls_need_edit(
     client: httpx.AsyncClient,
     db_uri: str,
     level: int,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Readers may see live MCP status; reconnecting a running harness needs edit access."""
+    """Readers may see live MCP status; reconnecting or toggling a server needs edit access."""
     from omnigent.server.routes import session_mcp_servers
 
     forwarded: list[str] = []
@@ -386,6 +386,228 @@ async def test_live_mcp_reads_need_read_and_reconnects_need_edit(
     assert status.status_code == 200, status.text
     reconnect = await client.post(f"{url}/reconnect", headers=headers, json={"name": "service"})
     assert reconnect.status_code == (403 if level == LEVEL_READ else 200), reconnect.text
-    assert forwarded == (["GET"] if level == LEVEL_READ else ["GET", "POST"])
+    toggle = await client.post(
+        f"{url}/enabled", headers=headers, json={"name": "service", "enabled": False}
+    )
+    assert toggle.status_code == (403 if level == LEVEL_READ else 200), toggle.text
+    assert forwarded == (["GET"] if level == LEVEL_READ else ["GET", "POST", "POST"])
     outsider = await client.get(url, headers={"X-Forwarded-Email": "outsider@example.com"})
     assert outsider.status_code in (403, 404), outsider.text
+
+
+async def test_live_mcp_toggle_reuses_authorized_conversation_for_routing(
+    client: httpx.AsyncClient,
+    app: FastAPI,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.runner.transports.ws_tunnel.frames import HelloFrame
+
+    session_id, headers = await _create_session(client, db_uri, _bundle(), LEVEL_OWNER)
+    store = SqlAlchemyConversationStore(db_uri)
+    assert store.set_runner_id(session_id, "runner-test")
+    router = app.state.runner_router
+    router._registry.register(
+        "runner-test",
+        object(),
+        HelloFrame(
+            runner_version="0.1.0-test",
+            frame_protocol_version=1,
+            harnesses=["claude-sdk"],
+            envs=["os_sandbox"],
+            capabilities=[],
+        ),
+    )
+    original_read = SqlAlchemyConversationStore.get_conversation
+    reads = 0
+
+    def counted_read(self: SqlAlchemyConversationStore, key: str, **kwargs: Any) -> Any:
+        nonlocal reads
+        if key == session_id:
+            reads += 1
+        return original_read(self, key, **kwargs)
+
+    monkeypatch.setattr(SqlAlchemyConversationStore, "get_conversation", counted_read)
+    # Replace the runner transport while retaining the real router and access check.
+    async with httpx.AsyncClient(
+        base_url="http://runner.example.invalid",
+        transport=httpx.MockTransport(
+            lambda _request: httpx.Response(200, json={"running": True, "servers": []})
+        ),
+    ) as runner_client:
+        monkeypatch.setattr(router, "_client_for_runner", lambda _runner_id: runner_client)
+        response = await client.post(
+            f"/v1/sessions/{session_id}/live-mcp-servers/enabled",
+            headers=headers,
+            json={"name": "service", "enabled": False},
+        )
+    assert response.status_code == 200, response.text
+    assert response.json()["live"] is True
+    # The route's one read, plus the Mac Chrome write middleware's first look at this
+    # session's provenance stamp, which it remembers for the session's later writes.
+    assert reads == 2
+
+
+@pytest.mark.parametrize("oversize", ["body", "no-length", "content-length", "server-count"])
+async def test_live_mcp_rejects_oversized_runner_responses(
+    client: httpx.AsyncClient,
+    app: FastAPI,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    oversize: str,
+) -> None:
+    from omnigent.runner.transports.ws_tunnel.frames import HelloFrame
+
+    session_id, headers = await _create_session(client, db_uri, _bundle(), LEVEL_OWNER)
+    assert SqlAlchemyConversationStore(db_uri).set_runner_id(session_id, "runner-test")
+    router = app.state.runner_router
+    router._registry.register(
+        "runner-test",
+        object(),
+        HelloFrame(
+            runner_version="0.1.0-test",
+            frame_protocol_version=1,
+            harnesses=["claude-sdk"],
+            envs=["os_sandbox"],
+            capabilities=[],
+        ),
+    )
+    decoded = 0
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal decoded
+        if oversize == "server-count":
+            runner_response = httpx.Response(
+                200,
+                json={"running": True, "servers": [{"name": "x"}] * 101},
+            )
+        else:
+            body = b" " * 17000 if oversize in {"body", "no-length"} else b"{}"
+            response_headers = {"Content-Length": "17000" if oversize == "content-length" else "1"}
+            runner_response = httpx.Response(200, content=body, headers=response_headers)
+            if oversize == "no-length":
+                runner_response.headers.pop("content-length")
+        original_json = runner_response.json
+
+        def counted_json(**kwargs: Any) -> Any:
+            nonlocal decoded
+            decoded += 1
+            if oversize != "server-count":
+                raise AssertionError("oversized response must not be decoded")
+            return original_json(**kwargs)
+
+        monkeypatch.setattr(runner_response, "json", counted_json)
+        return runner_response
+
+    async with httpx.AsyncClient(
+        base_url="http://runner.example.invalid", transport=httpx.MockTransport(handler)
+    ) as runner_client:
+        monkeypatch.setattr(router, "_client_for_runner", lambda _runner_id: runner_client)
+        url = f"/v1/sessions/{session_id}/live-mcp-servers"
+        status = await client.get(url, headers=headers)
+        toggle = await client.post(
+            f"{url}/enabled", headers=headers, json={"name": "service", "enabled": False}
+        )
+    assert status.status_code == 200, status.text
+    assert status.json()["reason"] == "unavailable"
+    assert "limit" in status.json()["detail"].lower()
+    assert toggle.status_code == 503, toggle.text
+    assert "limit" in toggle.text.lower()
+    assert decoded == (2 if oversize == "server-count" else 0)
+
+
+async def test_live_mcp_forwards_persisted_inventory_overflow(
+    client: httpx.AsyncClient,
+    app: FastAPI,
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from collections.abc import AsyncIterator
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+
+    from omnigent.harnesses.claude_native import mcp_controls
+    from omnigent.runner import claude_native_mcp_controls as controls_module
+    from omnigent.runner.live_mcp_routes import register_live_mcp_routes
+    from omnigent.runner.transports.ws_tunnel.frames import HelloFrame
+
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir(mode=0o700)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path)
+    mcp_controls.record_mcp_launch_context(
+        bridge_dir,
+        cwd=workspace,
+        env={"HOME": str(tmp_path), "CLAUDE_CONFIG_DIR": str(config_dir)},
+    )
+    import json
+
+    (config_dir / ".claude.json").write_text(
+        json.dumps(
+            {
+                "projects": {
+                    str(workspace.resolve()): {
+                        "disabledMcpServers": [f"server-{index}" for index in range(101)]
+                    }
+                }
+            }
+        )
+    )
+
+    @asynccontextmanager
+    async def admit_input(_session_id: str) -> AsyncIterator[bool]:
+        yield True
+
+    async def live_bridge(_session_id: str) -> Path:
+        return bridge_dir
+
+    def reject_command(*_args: Any, **_kwargs: Any) -> None:
+        raise AssertionError("the oversized inventory must be rejected before input")
+
+    controls = controls_module.ClaudeNativeMcpControls(
+        session_harness_name=lambda _sid: "claude-native",
+        native_pane_status={},
+        resource_registry=SimpleNamespace(
+            session_activity_epoch=lambda _sid: 0,
+            session_turn_is_active=lambda _sid: False,
+        ),
+        server_client=None,
+        admit_input=admit_input,
+    )
+    monkeypatch.setattr(controls, "_live_bridge_dir", live_bridge)
+    monkeypatch.setattr(controls_module, "run_mcp_command", reject_command)
+    runner_app = FastAPI()
+    register_live_mcp_routes(runner_app, process_manager=None, claude_native=controls)
+    session_id, headers = await _create_session(client, db_uri, _bundle(), LEVEL_OWNER)
+    assert SqlAlchemyConversationStore(db_uri).set_runner_id(session_id, "runner-test")
+    router = app.state.runner_router
+    router._registry.register(
+        "runner-test",
+        object(),
+        HelloFrame(
+            runner_version="0.1.0-test",
+            frame_protocol_version=1,
+            harnesses=["claude-native"],
+            envs=["os_sandbox"],
+            capabilities=[],
+        ),
+    )
+    async with httpx.AsyncClient(
+        base_url="http://runner.example.invalid", transport=httpx.ASGITransport(app=runner_app)
+    ) as runner_client:
+        monkeypatch.setattr(router, "_client_for_runner", lambda _runner_id: runner_client)
+        url = f"/v1/sessions/{session_id}/live-mcp-servers"
+        status = await client.get(url, headers=headers)
+        toggle = await client.post(
+            f"{url}/enabled", headers=headers, json={"name": "docs", "enabled": True}
+        )
+    assert status.status_code == 200, status.text
+    assert status.json()["reason"] == "unavailable"
+    assert "limit" in status.json()["detail"].lower()
+    assert toggle.status_code == 503, toggle.text
+    assert "limit" in toggle.text.lower()

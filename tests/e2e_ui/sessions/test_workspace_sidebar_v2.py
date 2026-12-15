@@ -21,6 +21,7 @@ A tab's Switch app, from its menu or ⌘K, closes it and shows a New tab in its 
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import re
 import shutil
@@ -67,6 +68,7 @@ _TABS_CODE_MARKERS = (
     "Open an app in this tab",
 )
 _PINNED_PAGES_KEY = "omnigent:pinned-workspace-tabs"
+_ALL_PAGES = ["files", "changes", "github", "subagents", "tasks"]
 _FILE = "tabs_sidebar_notes.py"
 _EDIT = "# saved from the tabs sidebar"
 _PR_TITLE = "Add the GitHub tab"
@@ -83,9 +85,16 @@ def workspace_session(seeded_session: tuple[str, str]) -> Iterator[tuple[str, st
         _cleanup_session_workdir(session_id)
 
 
+def _start_with_pinned_pages(page: Page, pages: list[str]) -> None:
+    """Start the session's strips with ``pages`` pinned in Settings."""
+    page.add_init_script(
+        f"window.localStorage.setItem({_PINNED_PAGES_KEY!r}, {json.dumps(json.dumps(pages))})"
+    )
+
+
 def _start_with_no_pinned_pages(page: Page) -> None:
     """Start the session's strips with nothing pinned, for a journey that opens its own tabs."""
-    page.add_init_script(f"window.localStorage.setItem({_PINNED_PAGES_KEY!r}, JSON.stringify([]))")
+    _start_with_pinned_pages(page, [])
 
 
 def _set_flag(page: Page, enabled: bool, *, settings_pins: bool = False) -> None:
@@ -319,6 +328,68 @@ def test_switch_app_puts_a_new_tab_in_the_tabs_place(
     expect(selected).to_have_attribute("data-workspace-tab-id", new_tab)
 
 
+# Counts what the tab just left still draws, or takes a click at, over the 300ms after `tab` is
+# selected: its buttons and badges ease their inherited `visibility` over 150ms, over the new tab.
+_COUNT_GHOSTS = """
+(tab) => {
+  window.__ghosts = null;
+  (async () => {
+    const waitUntil = performance.now() + 5000;
+    while (tab.getAttribute("aria-selected") !== "true" && performance.now() < waitUntil) {
+      await new Promise((frame) => requestAnimationFrame(frame));
+    }
+    if (tab.getAttribute("aria-selected") !== "true") {
+      window.__ghosts = "the tab was never selected";
+      return;
+    }
+    const start = performance.now();
+    let worst = 0;
+    while (performance.now() - start < 300) {
+      await new Promise((frame) => requestAnimationFrame(frame));
+      for (const panel of document.querySelectorAll("[data-workspace-tab-panel]")) {
+        const style = getComputedStyle(panel);
+        if (style.visibility !== "hidden") continue;
+        const left = [...panel.querySelectorAll("*")].filter((el) => {
+          const box = el.getBoundingClientRect();
+          if (box.width === 0) return false;
+          const at = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
+          const drawn = style.opacity !== "0" && getComputedStyle(el).visibility === "visible";
+          return drawn || (at !== null && panel.contains(at));
+        });
+        worst = Math.max(worst, left.length);
+      }
+    }
+    window.__ghosts = worst;
+  })();
+}
+"""
+
+
+def test_switching_tabs_leaves_nothing_of_the_old_tab_showing_or_taking_clicks(
+    page: Page, workspace_session: tuple[str, str]
+) -> None:
+    """Right after a switch, nothing of the tab just left is still drawn or takes a click."""
+    base_url, session_id = workspace_session
+    _set_flag(page, True)
+    _open_session(page, base_url, session_id, "desktop")
+    open_right_rail(page)
+    sidebar = page.get_by_role("complementary", name="Workspace")
+    expect(sidebar.get_by_role("group", name="Workspace history")).to_be_visible(timeout=60_000)
+    _open_app(page, sidebar, "Files")
+    expect(sidebar.get_by_role("treeitem").first).to_be_visible(timeout=30_000)
+    _open_app(page, sidebar, "Diffs")
+    page.wait_for_timeout(1_000)
+
+    for name in ("Files", "Diffs"):
+        tab = sidebar.get_by_role("tab", name=re.compile(rf"^{name}")).first
+        expect(tab).to_have_attribute("aria-selected", "false")
+        tab.evaluate(_COUNT_GHOSTS)
+        tab.click()
+        page.wait_for_function("window.__ghosts !== null")
+        left = page.evaluate("window.__ghosts")
+        assert left == 0, f"switching to {name} left {left} of its old tab drawn or clickable"
+
+
 def test_all_tabs_groups_the_tabs_and_closes_them_by_row_and_by_group(
     page: Page, workspace_session: tuple[str, str]
 ) -> None:
@@ -370,11 +441,28 @@ def test_all_tabs_groups_the_tabs_and_closes_them_by_row_and_by_group(
     expect(other.get_by_role("option", name=re.compile("Current"))).to_have_count(1)
 
 
+def test_a_new_strip_starts_on_the_new_tab_with_nothing_pinned(
+    page: Page, workspace_session: tuple[str, str]
+) -> None:
+    """With Settings as shipped, a session's first strip pins no pages and shows its New tab."""
+    base_url, session_id = workspace_session
+    _set_flag(page, True, settings_pins=True)
+    _open_session(page, base_url, session_id, "desktop")
+    open_right_rail(page)
+    sidebar = page.get_by_role("complementary", name="Workspace")
+    expect(sidebar.get_by_role("group", name="Workspace history")).to_be_visible(timeout=60_000)
+    new_tab = sidebar.get_by_role("tab", name="New tab", exact=True)
+    expect(new_tab).to_have_attribute("aria-selected", "true", timeout=30_000)
+    for page_name in ("Files", "Diffs", "Agents"):
+        expect(sidebar.get_by_role("tab", name=re.compile(rf"^{page_name}"))).to_have_count(0)
+
+
 def test_a_new_strip_starts_on_the_settings_pinned_pages(
     page: Page, workspace_session: tuple[str, str]
 ) -> None:
-    """With Settings as shipped, a session's first strip shows its pinned pages, on Files."""
+    """With every page pinned in Settings, a session's first strip shows them, on Files."""
     base_url, session_id = workspace_session
+    _start_with_pinned_pages(page, _ALL_PAGES)
     _set_flag(page, True, settings_pins=True)
     _open_session(page, base_url, session_id, "desktop")
     open_right_rail(page)
@@ -396,7 +484,9 @@ def test_full_screen_chord_opens_the_sidebar_full_screen_and_leaves_it(
     _set_flag(page, True)
     _open_session(page, base_url, session_id, "desktop")
     sidebar = page.get_by_role("complementary", name="Workspace")
-    collapse = sidebar.get_by_role("button", name="Collapse right panel")
+    collapse = page.locator("header.chat-header").get_by_role(
+        "button", name="Collapse right panel", exact=True
+    )
     expect(collapse).to_be_visible(timeout=60_000)
     collapse.click()
     expect(sidebar).to_have_count(0)
@@ -456,8 +546,8 @@ def test_file_link_opens_its_comment_in_a_full_screen_sidebar(
     """A ``?file=`` link with ``comment`` and ``fullscreen=1`` shows that thread, full screen,
     in a file tab that starts without the Files tree.
 
-    Settings stay as shipped, so the strip takes its pinned pages as the link opens; the
-    linked file keeps the selection.
+    Every page is pinned, so the strip takes its pinned pages as the link opens; the linked
+    file keeps the selection.
     """
     base_url, session_id = workspace_session
     anchor = "hello"
@@ -474,6 +564,7 @@ def test_file_link_opens_its_comment_in_a_full_screen_sidebar(
     )
     response.raise_for_status()
     comment_id = response.json()["id"]
+    _start_with_pinned_pages(page, _ALL_PAGES)
     _set_flag(page, True, settings_pins=True)
     page.set_viewport_size(_VIEWPORTS["desktop"])
     page.goto(f"{base_url}/c/{session_id}?file={_FILE}&comment={comment_id}&fullscreen=1")

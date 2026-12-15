@@ -14,6 +14,7 @@ import shutil
 import threading
 from collections.abc import Iterator
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -31,6 +32,8 @@ from omnigent.stores.space_store import (
     SpaceStore,
     is_space_id,
 )
+from omnigent.stores.space_store import deadline as deadline_module
+from omnigent.stores.space_store.deadline import write_fence
 from omnigent.stores.space_store.local import LocalSpaceStore
 from tests.stores.fake_databricks_files import SpaceStoreCase, make_volume_space_store
 
@@ -91,8 +94,17 @@ def store(case: SpaceStoreCase) -> SpaceStore:
 LOCAL_ONLY = pytest.mark.parametrize("case", ["local"], indirect=True)
 
 
+def _written(case: SpaceStoreCase) -> object:
+    """What shows a write: the volume's uploads, or each local file's inode, which an atomic
+    replace changes (a timestamp may not, within one clock tick)."""
+    if case.fake is not None:
+        return [call for call in case.fake.calls if call.startswith("upload:")]
+    assert case.root is not None
+    return {str(path): path.stat().st_ino for path in case.root.rglob("*") if path.is_file()}
+
+
 def test_spaces_are_created_listed_renamed_and_deleted_per_owner(
-    store: SpaceStore,
+    case: SpaceStoreCase, store: SpaceStore
 ) -> None:
     first = store.create(ALICE, "Board")
     second = store.create(ALICE, "Report")
@@ -107,6 +119,9 @@ def test_spaces_are_created_listed_renamed_and_deleted_per_owner(
     renamed = store.rename(first.id, "Launch board")
     assert renamed is not None and renamed.name == "Launch board"
     assert store.get(first.id) == renamed
+    before = _written(case)
+    assert store.rename(first.id, "Launch board") == renamed  # the stored name: nothing written
+    assert _written(case) == before
     assert store.rename("f" * 32, "Nothing") is None
 
     store.space_files(first.id).mkdirs("data/cards")
@@ -210,12 +225,40 @@ def test_concurrent_creates_of_one_file_have_exactly_one_winner(store: SpaceStor
 @pytest.mark.parametrize(
     "path", ["/etc/passwd", "../escape.json", "data/../x.json", "data//x.json", "a\\b", "./x", ""]
 )
-def test_unsafe_paths_are_refused(store: SpaceStore, path: str) -> None:
-    files = store.space_files(store.create(ALICE, "Board").id)
+def test_unsafe_paths_are_refused(case: SpaceStoreCase, store: SpaceStore, path: str) -> None:
+    space = store.create(ALICE, "Board")
+    files = store.space_files(space.id)
+    files.create_json("x.json", {"warm": True})
+    files.mkdirs("data")
+    assert case.root is not None
+    before = sorted(str(entry.relative_to(case.root)) for entry in case.root.rglob("*"))
+
+    for operation in (
+        files.read_json,
+        files.list_paths,
+        files.mkdirs,
+        lambda refused: files.create_json(refused, {"x": 1}),
+        files.delete_tree,
+    ):
+        with pytest.raises(InvalidInput):
+            operation(path)
+
+    assert sorted(str(entry.relative_to(case.root)) for entry in case.root.rglob("*")) == before
+
+
+def test_cached_root_file_still_requires_a_relative_path(local_store: LocalSpaceStore) -> None:
+    from omnigent.stores.space_store.cache import SpaceCache
+
+    space = local_store.create(ALICE, "Board")
+    files = local_store.space_files(space.id)
+    files.create_json("x.json", {"warm": True})
+    cached = SpaceCache().files(files, space.id, "shared")
+    assert cached.read_json("x.json") == {"warm": True}
+    # Both names split into the same directory and filename. The cache must validate
+    # before looking up that key, even though a hit would never reach the store.
     with pytest.raises(InvalidInput):
-        files.read_json(path)
-    with pytest.raises(InvalidInput):
-        files.mkdirs(path)
+        cached.read_json("/x.json")
+    assert files.read_json("x.json") == {"warm": True}
 
 
 def test_a_symlink_cannot_lead_a_scope_outside_itself(
@@ -485,6 +528,41 @@ def test_a_delete_succeeds_when_retiring_its_emptied_segment_finds_a_busy_index(
 
     assert case.store.get(first.id) is None
     assert [space.id for space in case.store.iter_owned(ALICE)] == [second.id]
+
+
+def test_a_delete_succeeds_when_its_deadline_passes_after_it_commits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The delete commits when its directory moves to the trash; a fence that has since
+    # expired, met while retiring the emptied first segment, must not fail the done delete or
+    # skip its cleanup.
+    from omnigent.stores.space_store import local
+
+    location = tmp_path / "spaces"
+    store = LocalSpaceStore(str(location))
+    first = store.create(ALICE, "First")
+    fillers = [store.create(ALICE, "Filler") for _ in range(local._OWNER_SEGMENT_SIZE - 1)]
+    second = store.create(ALICE, "Second")
+    for filler in fillers:
+        assert store.delete(filler.id)
+    clock = [1000.0]
+    monkeypatch.setattr(deadline_module, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    real_replace = os.replace
+
+    def replace_then_fence_fails(source, target, *args, **keywords):  # type: ignore[no-untyped-def]
+        real_replace(source, target, *args, **keywords)
+        if ".trash" in Path(target).parts:
+            clock[0] += 60
+
+    monkeypatch.setattr(os, "replace", replace_then_fence_fails)
+
+    with write_fence(20.0, lambda: True):
+        assert store.delete(first.id) is True
+    assert clock[0] >= 1060.0  # the deadline passed once the directory reached the trash
+
+    assert store.get(first.id) is None
+    assert [space.id for space in store.iter_owned(ALICE)] == [second.id]
+    assert not list((location / ".trash").iterdir())
 
 
 def test_a_start_cleans_up_a_bounded_amount_and_never_lists_every_space(
@@ -1093,3 +1171,36 @@ def test_batch_reads_forward_through_a_prefix(store: SpaceStore) -> None:
     results = scoped.read_json_batch(["../escape.json", "data/cards/one.json"])
     assert isinstance(results[0].error, InvalidInput)
     assert results[1].value == {"n": 1}
+
+
+class _CountingCapability(_Noting):
+    """The local files, counting each time their batching capability is read."""
+
+    def __init__(self, inner: SpaceFiles) -> None:
+        self.capability_reads = 0
+        super().__init__(inner)
+
+    @property
+    def batches_reads(self) -> bool:  # type: ignore[override]
+        self.capability_reads += 1
+        return self._batches_reads
+
+    @batches_reads.setter
+    def batches_reads(self, value: bool) -> None:
+        self._batches_reads = value
+
+
+@LOCAL_ONLY
+def test_a_prefix_asks_its_inner_store_for_batching_only_when_read(store: SpaceStore) -> None:
+    """PrefixedFiles asks its inner store for batches_reads only when read, not when built."""
+    inner = _CountingCapability(store.space_files(store.create(ALICE, "Board").id))
+    scoped = PrefixedFiles(inner, "code")
+    assert inner.capability_reads == 0
+
+    inner.batches_reads = True
+    assert scoped.batches_reads is True
+    assert inner.capability_reads == 1
+    # Each read asks again, so a change in the inner store shows through.
+    inner.batches_reads = False
+    assert scoped.batches_reads is False
+    assert inner.capability_reads == 2

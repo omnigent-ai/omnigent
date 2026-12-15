@@ -16,11 +16,14 @@ import asyncio
 import base64
 import binascii
 import contextlib
+import errno
+import ipaddress
 import json
 import logging
 import math
 import os
 import random
+import socket
 import sys
 import time
 import uuid
@@ -50,6 +53,7 @@ from omnigent.runner.identity import (
 from omnigent.runner.transports.ws_tunnel.diagnostics import TunnelDiagnostics
 from omnigent.runner.transports.ws_tunnel.event_delivery import RunnerEventDispatcher
 from omnigent.runner.transports.ws_tunnel.frames import (
+    CAP_NATIVE_STREAM_RECOVERY,
     CAP_REQUEST_BODY_CHUNKS,
     CHUNKED_BODY_ENCODING,
     EVENT_INGEST_CAPABILITY,
@@ -90,6 +94,11 @@ from omnigent.util.tunnel_limits import (
     TUNNEL_KEEPALIVE_PING_INTERVAL_S,
     TUNNEL_KEEPALIVE_PING_TIMEOUT_S,
     tunnel_auth_retry_delay_s,
+)
+from omnigent.util.ws_proxy import (
+    open_proxy_connect_socket,
+    redact_proxy_url,
+    ws_env_proxy_url,
 )
 
 _logger = logging.getLogger(__name__)
@@ -170,6 +179,9 @@ _RUNNER_TUNNEL_REQUEST_SILENCE_TIMEOUT_S = (
 # loopback. Only paid on graceful shutdown; server-initiated recycles close
 # via the exception path where our close() is already a no-op.
 _GRACEFUL_SHUTDOWN_CLOSE_TIMEOUT_S = 5.0
+
+# Dial + CONNECT-handshake budget for a mandatory egress proxy.
+_PROXY_CONNECT_TIMEOUT_S = _RUNNER_TUNNEL_OPEN_TIMEOUT_S
 # Bound on how long the graceful drain waits for in-flight dispatch tasks
 # (the ``GET /stream`` relays, plus any live request) to finish after the
 # end-of-stream sentinel is enqueued. A task still running past this is
@@ -265,6 +277,58 @@ def _tunnel_renewal_delay_s(interval_s: float) -> float:
     """
     jitter_s = min(300.0, interval_s * 0.01)
     return random.uniform(interval_s - jitter_s, interval_s)
+
+
+def _targets_recorded_local_server(server_url: str) -> bool:
+    """Whether the runner's tunnel goes to this user's pidfile-recorded local server.
+
+    The upgrade carries the runner's bearer and binding token. If that server exited and another
+    user took its port, connecting would hand both to them, so connects to it check the listener's
+    owner. Other loopback servers (a Docker-published port, a shared server under a service
+    account) and remote servers connect as before, as do Windows runners, which have no listener
+    owner to read.
+
+    :param server_url: The runner's server URL, e.g. ``"http://127.0.0.1:6767"``.
+    :returns: ``True`` when connects must check the listener's owner.
+    """
+    if sys.platform == "win32" or not _is_loopback_url(server_url):
+        return False
+    from omnigent.host.local_server import local_url_is_recorded_server
+
+    return local_url_is_recorded_server(server_url)
+
+
+def _is_loopback_url(server_url: str) -> bool:
+    """Whether *server_url* names a loopback host, so a remote runner skips importing the check.
+
+    :param server_url: The runner's server URL, e.g. ``"http://127.0.0.1:6767"``.
+    :returns: ``True`` for ``localhost``, ``*.localhost`` and loopback IP literals.
+    """
+    try:
+        host = urlsplit(server_url).hostname
+    except ValueError:
+        return False
+    if host is None:
+        return False
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _local_listener_is_foreign(server_url: str) -> bool:
+    """Whether *server_url*'s loopback listener is another uid's or unidentified.
+
+    ``OMNIGENT_LOCAL_SERVER_REUSE_OWNER_CHECK=0`` turns the check off.
+
+    :param server_url: The runner's server URL, e.g. ``"http://127.0.0.1:6767"``.
+    :returns: ``True`` when connecting could hand the tokens to another user.
+    """
+    from omnigent.host.local_server import local_url_has_foreign_listener
+
+    return local_url_has_foreign_listener(server_url)
 
 
 async def dispatch_via_asgi(
@@ -505,6 +569,11 @@ async def serve_tunnel(
     renewal_interval_s = _tunnel_renewal_interval_s()
     auth_prepared = False
     tunnel_url = _tunnel_url(server_url, runner_id)
+    # Decided once, at start, when the host that spawned this runner has just reached the
+    # recorded server. A stopped server's pidfile is removed or rewritten for a new port, which
+    # is exactly when another user can take this one.
+    check_listener_owner = _targets_recorded_local_server(server_url)
+    foreign_listener_logged = False
     # Set on the first accepted WS upgrade. Distinguishes a runner that
     # never authenticated (login redirects turn fatal after a short
     # streak; no catch-up scan) from a live runner whose bearer expired
@@ -682,6 +751,26 @@ async def serve_tunnel(
 
         diagnostics = TunnelDiagnostics()
         try:
+            # Linux reads /proc; macOS runs netstat and lsof, so it checks off the event loop.
+            foreign = check_listener_owner and (
+                _local_listener_is_foreign(server_url)
+                if sys.platform.startswith("linux")
+                else await asyncio.to_thread(_local_listener_is_foreign, server_url)
+            )
+            if foreign:
+                if not foreign_listener_logged:
+                    foreign_listener_logged = True
+                    _logger.warning(
+                        "Not connecting the runner tunnel: the listener at %s is not verifiably "
+                        "this user's local Omnigent server; retrying. If that server was stopped "
+                        "and its pidfile is stale, run `omnigent server stop`, or set "
+                        "OMNIGENT_LOCAL_SERVER_REUSE_OWNER_CHECK=0.",
+                        server_url,
+                    )
+                raise ConnectionRefusedError(
+                    errno.ECONNREFUSED,
+                    f"the listener at {server_url} is not verifiably this user's local server",
+                )
             activity_kwargs: _TunnelActivityKwargs = {}
             if on_activity is not None:
                 activity_kwargs["on_activity"] = on_activity
@@ -1374,23 +1463,58 @@ async def _serve_tunnel_once(
             ),
         )
 
-    async with (
-        websockets.connect(
-            tunnel_url,
-            additional_headers=headers,
-            user_agent_header=user_agent,
-            open_timeout=_RUNNER_TUNNEL_OPEN_TIMEOUT_S,
-            close_timeout=close_timeout,
-            max_size=RUNNER_TUNNEL_MAX_MESSAGE_BYTES,
-            ssl=ssl_ctx,
-            # Protocol keepalive aligned to the server's 90 s app-level budget (not the
-            # 20 s library default that drops a busy-but-healthy tunnel — issue #1116).
-            # Application silence below also detects proxies answering PINGs.
-            ping_interval=TUNNEL_KEEPALIVE_PING_INTERVAL_S,
-            ping_timeout=TUNNEL_KEEPALIVE_PING_TIMEOUT_S,
-        ) as ws,
-        diagnostics.monitoring(_report_diagnostics, connection_id=connection_id),
-    ):
+    # Open the CONNECT tunnel (see omnigent.util.ws_proxy) immediately before
+    # handing its socket to websockets, symmetric with the host tunnel.
+    proxy_url = ws_env_proxy_url(tunnel_url)
+    proxy_sock: socket.socket | None = None
+    if proxy_url is not None:
+        _logger.info(
+            "Connecting runner tunnel via CONNECT proxy %s",
+            redact_proxy_url(proxy_url),
+            extra={"session_id": runner_primary_session_id()},
+        )
+        try:
+            proxy_sock = await open_proxy_connect_socket(
+                proxy_url, tunnel_url, timeout=_PROXY_CONNECT_TIMEOUT_S
+            )
+        except OSError as exc:
+            # Fall back to a direct dial when the proxy cannot reach the server.
+            _logger.warning(
+                "CONNECT proxy failed (%s); connecting runner tunnel directly",
+                exc,
+                extra={"session_id": runner_primary_session_id()},
+            )
+    async with contextlib.AsyncExitStack() as stack:
+        try:
+            ws = await stack.enter_async_context(
+                websockets.connect(
+                    tunnel_url,
+                    additional_headers=headers,
+                    user_agent_header=user_agent,
+                    open_timeout=_RUNNER_TUNNEL_OPEN_TIMEOUT_S,
+                    close_timeout=close_timeout,
+                    max_size=RUNNER_TUNNEL_MAX_MESSAGE_BYTES,
+                    ssl=ssl_ctx,
+                    # Pre-connected through the mandatory egress proxy (None dials
+                    # direct); TLS for wss:// is layered on top by connect().
+                    sock=proxy_sock,
+                    # Keepalive aligned to the server's 90 s app-level budget (the 20 s
+                    # library default drops a busy-but-healthy tunnel). Application
+                    # silence below also detects proxies answering PINGs.
+                    ping_interval=TUNNEL_KEEPALIVE_PING_INTERVAL_S,
+                    ping_timeout=TUNNEL_KEEPALIVE_PING_TIMEOUT_S,
+                )
+            )
+        except BaseException:
+            # Close the proxied socket on any connect failure; closing it again
+            # after the event loop has adopted it is harmless.
+            if proxy_sock is not None:
+                with contextlib.suppress(OSError):
+                    proxy_sock.close()
+            raise
+        await stack.enter_async_context(
+            diagnostics.monitoring(_report_diagnostics, connection_id=connection_id)
+        )
         diagnostics.settings.update(
             app_silence_timeout_s=RUNNER_TUNNEL_SILENCE_TIMEOUT_S,
             protocol_ping_interval_s=getattr(ws, "ping_interval", None),
@@ -1665,6 +1789,10 @@ async def _serve_tunnel_once(
                         await shutdown_wait
         finally:
             diagnostics.freeze()
+            if isinstance(sys.exception(), asyncio.CancelledError):
+                # A stop cancels the attempt. Still send the close frame, but don't
+                # wait out a proxy that holds the TCP connection open afterwards.
+                ws.close_timeout = _RUNNER_TUNNEL_CLOSE_TIMEOUT_S
             if renewal_task is not None:
                 renewal_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
@@ -1794,6 +1922,7 @@ async def _send_hello(
                 runner_version=runner_version,
                 frame_protocol_version=1,
                 capabilities=[
+                    CAP_NATIVE_STREAM_RECOVERY,
                     CAP_REQUEST_BODY_CHUNKS,
                     CAP_FILESYSTEM_ATTACHMENTS,
                     CAP_FILESYSTEM_ATTACHMENT_DELIVERY,
