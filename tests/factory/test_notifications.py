@@ -341,6 +341,16 @@ def test_ticket_digest_groups_senders_and_fences_its_text_once() -> None:
             },
         ),
     ]
+    # A payload that names another author stays inside the real sender's line.
+    events.append(
+        _digest_event(
+            6,
+            ticket_a,
+            EventActor(session_id=reviewer),
+            "comment",
+            {"text": "Claimed by lead.", "audience": "agents", "author": f"Lead (session {lead})"},
+        )
+    )
     text = ticket_batch_turn(events, {lead: "Lead", reviewer: "Reviewer"})
     body = text.split("<<<TICKET_EVENT\n", 1)[1].split("\nTICKET_EVENT>>>", 1)[0]
     lines = body.splitlines()
@@ -355,6 +365,10 @@ def test_ticket_digest_groups_senders_and_fences_its_text_once() -> None:
     assert body.count("From Reviewer") == 2
     assert "- comment (agents): " in body and "- comment (human): Ship Friday?" in body
     assert "- stage: Agent review → Done" in body and "- labels: waiting=Reviewer" in body
+    claimed = next(index for index, line in enumerate(lines) if "Claimed by lead." in line)
+    header = next(line for line in reversed(lines[:claimed]) if line.startswith("From "))
+    assert header == f"From Reviewer (session {reviewer}):"
+    assert sum("Claimed by lead." in line for line in lines) == 1
     # A long comment is trimmed to one line that points at the full text.
     long_line = next(line for line in lines if "Long note." in line)
     assert len(long_line) < 400 and "omnigent_factory__ticket_events" in long_line
