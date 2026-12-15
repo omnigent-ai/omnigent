@@ -74,7 +74,7 @@ export function useOnboardingRunnerHost(hosts: Host[] | undefined): {
   useEffect(() => {
     if (asked.current || runner !== undefined) return;
     asked.current = true;
-    void takeOnboardingRunner("hostPicker").then(setRunner, () => setRunner(null));
+    void takeOnboardingRunner().then(setRunner, () => setRunner(null));
   }, [runner]);
 
   // Nothing resolves before the shell names this machine, or "remote" could

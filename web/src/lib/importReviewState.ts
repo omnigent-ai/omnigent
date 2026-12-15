@@ -35,7 +35,8 @@ export type ImportReviewTarget =
       /** Where the host runs; words the loading copy until the host is listed. */
       runner?: OnboardingRunner;
     }
-  | { hostId?: undefined; runner: OnboardingRunner };
+  | { hostId?: undefined; runner: OnboardingRunner }
+  | { hostId?: undefined; runner?: undefined; onboarding: true };
 
 // While set, the gate shows only this host, waiting for it to connect.
 let requestedTarget: ImportReviewTarget | null = null;
