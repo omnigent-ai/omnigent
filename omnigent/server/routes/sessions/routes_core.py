@@ -315,7 +315,7 @@ from omnigent.server.schemas import (
     SupersessionReason,
     UpdateSessionRequest,
 )
-from omnigent.server.session_instructions import with_session_instructions
+from omnigent.server.session_instructions import session_init_payload_with_window
 from omnigent.server.session_journal import titled_for_workflow_run
 from omnigent.server.session_level_cap import continuation_level_cap, has_level_cap
 from omnigent.server.session_orchestration import (
@@ -2451,7 +2451,7 @@ def register_core_routes(
                             # now, so suppress the runner's recovery turn or they run
                             # twice.
                             init_body = await with_execution_source(
-                                await with_session_instructions(
+                                await session_init_payload_with_window(
                                     build_runner_session_init_payload(
                                         conv,
                                         server_version=VERSION,
@@ -2798,6 +2798,11 @@ def register_core_routes(
         )
         _reject_reserved_cost_control_label_seed(parsed_metadata.labels)
         _reject_server_reserved_label_seed(parsed_metadata.labels, at_creation=True)
+        if project_resolution.launch_labels:
+            parsed_metadata.labels = {
+                **(parsed_metadata.labels or {}),
+                **project_resolution.launch_labels,
+            }
         _scope_muted_label_seed(parsed_metadata.labels, user_id)
         from omnigent.tools.browser_agent_tools import apply_browser_agent_tools_creation_labels
 
@@ -5374,7 +5379,7 @@ def register_core_routes(
                         runner_init_resp = await _runner_client.post(
                             "/v1/sessions",
                             json=await with_execution_source(
-                                await with_session_instructions(
+                                await session_init_payload_with_window(
                                     build_runner_session_init_payload(
                                         conv,
                                         server_version=VERSION,

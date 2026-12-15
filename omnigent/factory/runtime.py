@@ -59,7 +59,11 @@ from omnigent.factory.project_settings import (
 from omnigent.factory.role_launch import role_requires_approval
 from omnigent.factory.seen import SqlAlchemyFactorySeenStore
 from omnigent.factory.session_ids import UUID_SESSION_IDS, SessionIdCodec
-from omnigent.factory.session_overlay import identity_create_fields, with_project_defaults
+from omnigent.factory.session_overlay import (
+    identity_create_fields,
+    identity_launch_labels,
+    with_project_defaults,
+)
 from omnigent.factory.slack_trigger import ManagerPlacement, PreparedManagerSession
 from omnigent.factory.ticket_store import SqlAlchemyProjectTicketStore, Ticket, TicketEvent
 from omnigent.planes.api import CostEvent, SessionEvents, TurnEndedEvent
@@ -1430,10 +1434,11 @@ class FactoryRuntime:
             raise OmnigentError(
                 "This server can't check the agents identities run", code=ErrorCode.INVALID_INPUT
             )
-        fields = identity_create_fields(
-            with_project_defaults(identity.session_overrides, project.config, managed=managed),
-            explicit=explicit,
+        launch_settings = with_project_defaults(
+            identity.session_overrides, project.config, managed=managed
         )
+        fields = identity_create_fields(launch_settings, explicit=explicit)
+        fields["labels"] = identity_launch_labels(launch_settings)
         agent_id = None
         if "agent_id" not in explicit:
             agent_id = resolved_agent_id(self, project, identity.agent_id)

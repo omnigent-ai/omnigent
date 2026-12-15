@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -41,6 +42,7 @@ from omnigent.factory.role_guidance import (
 from omnigent.runner import session_instructions as runner_instructions
 from omnigent.runner.session_init_protocol import (
     SESSION_INIT_PAYLOAD_KEY,
+    build_runner_session_init_payload,
     parse_runner_session_init_envelope,
 )
 from omnigent.runtime.agent_cache import AgentCache
@@ -48,10 +50,16 @@ from omnigent.server import session_instructions
 from omnigent.server.app import create_app
 from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.fork_environment_instructions import ForkEnvironmentInstructionsProvider
+from omnigent.server.routes._sessions.orchestration import _ensure_runner_session_initialized
+from omnigent.server.runner_session_init import RunnerSessionInitializer
+from omnigent.server.session_instructions import session_init_payload_with_window
 from omnigent.spec.types import AgentSpec, ExecutorSpec
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
-from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+from omnigent.stores.conversation_store import (
+    AUTO_COMPACT_WINDOW_LABEL_KEY,
+    PROJECT_IDENTITY_LABEL_KEY,
+)
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.project_store.factory_seal import clear_opened_settings_cache
@@ -60,6 +68,7 @@ from tests._helpers.statements import recorded_statements
 from tests.db.test_envelope import _XorCipher
 from tests.server.test_factory_feature_gate import _AllowlistFlags
 from tests.server.test_factory_lifecycle import FACTORY_TABLES, _app
+from tests.server.test_runner_session_init import _Agents, _Client, _Registry
 from tests.server.test_session_instructions import _initializer, _recording_runner
 
 # The helper section that role and Lead guidance ends with at the default limit.
@@ -170,12 +179,14 @@ async def test_session_init_reads_sealed_settings_only_under_the_workspace_princ
                 if isinstance(p, FactoryInstructionsProvider)
             ]
             # Session init reads providers in a worker thread, never on the event loop.
-            text = await asyncio.to_thread(provider.current_instructions, conversation)
+            text, window = await asyncio.to_thread(provider.current_launch, conversation)
     finally:
         set_background_scope(None)
         set_envelope_cipher(None, domain=FACTORY_ENVELOPE_DOMAIN)
         clear_opened_settings_cache()
     assert text is not None and mandate_block("Ship weekly.") in text
+    # The role's window is the default, read in the same principal-scoped read.
+    assert window == 250_000
     assert cipher.decrypt_principals
     assert set(cipher.decrypt_principals) == {DEFAULT_WORKSPACE_ID}
 
@@ -256,7 +267,15 @@ async def test_the_server_registers_the_provider_for_its_lifetime(
     text = envelope.pop("session_instructions", None)
     # Only the Lead's session of an active project is offered its setup skill.
     assert envelope.pop("session_skills", None) == (["setup-project"] if empty_lead else [])
-    assert envelope == json.loads(unregistered)[SESSION_INIT_PAYLOAD_KEY]
+    unregistered_envelope = json.loads(unregistered)[SESSION_INIT_PAYLOAD_KEY]
+    # The window comes from the same Factory read; only a Factory identity session gets it.
+    window = envelope["snapshot"]["labels"].pop(AUTO_COMPACT_WINDOW_LABEL_KEY, None)
+    unregistered_labels = unregistered_envelope["snapshot"]["labels"]
+    assert unregistered_labels.pop(AUTO_COMPACT_WINDOW_LABEL_KEY, None) is None
+    assert window == (
+        "250000" if server in {"factory", "allowlisted-owner", "factory-empty-lead"} else None
+    )
+    assert envelope == unregistered_envelope
     expected = "\n\n".join(
         (
             UNTRUSTED_INPUT_NOTICE,
@@ -304,3 +323,172 @@ async def test_the_factory_provider_reads_the_spaces_gate_at_each_use(
         assert provider._spaces_on() is True
         app.state.spaces_available = lambda: False
         assert provider._spaces_on() is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["initializer", "fallback", "create"])
+@pytest.mark.parametrize("stored_window", [None, "250000"])
+async def test_every_role_launch_posts_the_window_it_resolves_now(
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    path: str,
+    stored_window: str | None,
+) -> None:
+    """A role whose override changed after its session started launches with the current window."""
+    conversation = _reviewer_session(db_uri)
+    identity_id = conversation.labels[PROJECT_IDENTITY_LABEL_KEY]
+    SqlAlchemyProjectIdentityStore(db_uri).update_identity(
+        conversation.project_id,
+        identity_id,
+        actor_user_id=None,
+        session_overrides={"auto_compact_window": 120_000},
+    )
+    labels = dict(conversation.labels)
+    if stored_window is not None:
+        labels[AUTO_COMPACT_WINDOW_LABEL_KEY] = stored_window
+    conversation = replace(conversation, labels=labels)
+    app = _app(db_uri, tmp_path, "factory")
+    client = _Client()
+    client.release.set()
+    initializer = RunnerSessionInitializer(  # type: ignore[arg-type]
+        _Registry(), server_version="test", agent_store=_Agents(conversation.agent_id)
+    )
+    async with app.router.lifespan_context(app):
+        if path == "initializer":
+            await initializer.initialize(conversation, client, timeout=1)  # type: ignore[arg-type]
+        elif path == "fallback":
+            await _ensure_runner_session_initialized(
+                conversation.id,
+                conversation,
+                client,
+                None,
+                initializer=None,  # type: ignore[arg-type]
+            )
+        else:
+            # The create route sends its own body, which is recorded before a later init.
+            body = await session_init_payload_with_window(
+                build_runner_session_init_payload(
+                    conversation, server_version="test", suppress_recovery_turn=True
+                ),
+                conversation,
+            )
+            send = asyncio.create_task(
+                initializer.record(
+                    conversation,  # type: ignore[arg-type]
+                    client,  # type: ignore[arg-type]
+                    client.post("/v1/sessions", json=body, timeout=10.0),
+                )
+            )
+            await asyncio.sleep(0)
+            await initializer.initialize(conversation, client, timeout=1)  # type: ignore[arg-type]
+            await send
+    [posted] = client.calls
+    assert posted["session_init"]["snapshot"]["labels"][AUTO_COMPACT_WINDOW_LABEL_KEY] == "120000"
+
+
+@pytest.mark.asyncio
+async def test_a_terminal_ensure_resolves_the_window_after_an_override_change(
+    runtime_init: None, db_uri: str, tmp_path: Path
+) -> None:
+    """A recreated terminal's window is the role's current override, read by the same provider."""
+    conversation = _reviewer_session(db_uri)
+    SqlAlchemyProjectIdentityStore(db_uri).update_identity(
+        conversation.project_id,
+        conversation.labels[PROJECT_IDENTITY_LABEL_KEY],
+        actor_user_id=None,
+        session_overrides={"auto_compact_window": 120_000},
+    )
+    app = _app(db_uri, tmp_path, "factory")
+    async with app.router.lifespan_context(app):
+        launch = await session_instructions.session_init_launch_window(conversation)
+        assert launch.auto_compact_window == 120_000
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failing_read", ["project", "router"])
+async def test_a_failed_late_read_keeps_the_stored_window(
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    failing_read: str,
+) -> None:
+    """A database error in the provider's read leaves the stored window in place.
+
+    The project read runs first, before the window resolves, and the router lookup runs
+    after it, so both must keep the launch unread rather than disabled.
+    """
+    from sqlalchemy.exc import OperationalError
+
+    from omnigent.server.session_instructions import session_init_payload_with_window
+
+    conversation = _reviewer_session(db_uri)
+    identity_id = conversation.labels[PROJECT_IDENTITY_LABEL_KEY]
+    SqlAlchemyProjectIdentityStore(db_uri).update_identity(
+        conversation.project_id,
+        identity_id,
+        actor_user_id=None,
+        session_overrides={"auto_compact_window": 120_000},
+    )
+    conversation = replace(
+        conversation, labels={**conversation.labels, AUTO_COMPACT_WINDOW_LABEL_KEY: "90000"}
+    )
+    app = _app(db_uri, tmp_path, "factory")
+
+    def database_gone(*_args: object) -> None:
+        raise OperationalError("SELECT 1", {}, Exception("database is gone"))
+
+    async with app.router.lifespan_context(app):
+        if failing_read == "project":
+            monkeypatch.setattr("omnigent.factory.runtime._ProjectReader.get", database_gone)
+        else:
+            # The read after the window resolves: a non-Lead role's router lookup.
+            monkeypatch.setattr("omnigent.factory.identities.router_identity", database_gone)
+        caplog.set_level(logging.WARNING)
+        payload = build_runner_session_init_payload(conversation, server_version="test")
+        body = await session_init_payload_with_window(payload, conversation)
+    labels = body[SESSION_INIT_PAYLOAD_KEY]["snapshot"]["labels"]
+    assert labels[AUTO_COMPACT_WINDOW_LABEL_KEY] == "90000"
+    assert any("failed" in record.getMessage() for record in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_switching_factory_off_clears_the_persisted_window_on_restart(
+    runtime_init: None, db_uri: str, tmp_path: Path
+) -> None:
+    """A role with a window persisted while Factory was on launches with none once it is off."""
+    conversation = _reviewer_session(db_uri)
+    conversation = replace(
+        conversation, labels={**conversation.labels, AUTO_COMPACT_WINDOW_LABEL_KEY: "120000"}
+    )
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        conversation.project_id, actor_user_id=None, changes={"enabled": False}
+    )
+    app = _app(db_uri, tmp_path, "factory")
+    async with app.router.lifespan_context(app):
+        payload = build_runner_session_init_payload(conversation, server_version="test")
+        body = await session_init_payload_with_window(payload, conversation)
+    assert (
+        AUTO_COMPACT_WINDOW_LABEL_KEY not in body[SESSION_INIT_PAYLOAD_KEY]["snapshot"]["labels"]
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_deployment_with_factory_off_strips_the_persisted_window(
+    runtime_init: None, db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With the deployment's Factory off, no provider reads it, and the window is stripped."""
+    conversation = replace(
+        _reviewer_session(db_uri),
+        labels={**_reviewer_session(db_uri).labels, AUTO_COMPACT_WINDOW_LABEL_KEY: "120000"},
+    )
+    app = _app(db_uri, tmp_path, "factory")
+    async with app.router.lifespan_context(app):
+        monkeypatch.setattr(app.state.factory, "_may_be_enabled", lambda: False)
+        payload = build_runner_session_init_payload(conversation, server_version="test")
+        body = await session_init_payload_with_window(payload, conversation)
+    assert (
+        AUTO_COMPACT_WINDOW_LABEL_KEY not in body[SESSION_INIT_PAYLOAD_KEY]["snapshot"]["labels"]
+    )

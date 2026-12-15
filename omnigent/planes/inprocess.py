@@ -20,6 +20,7 @@ from omnigent.db.db_models import current_workspace_id, workspace_scope
 from omnigent.entities import Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.project_settings import factory_enabled
+from omnigent.factory.session_overlay import identity_launch_label_updates
 from omnigent.planes.api import (
     RoleSessionReply,
     RoleSessionRequest,
@@ -524,6 +525,10 @@ class InProcessRoleSessions:
             )
         context = Request({"type": "http", "app": self._app, "headers": headers})
         context.state.role_project = project
+        # Set after the create's reserved-label check, as the identity's own labels are.
+        context.state.role_launch_labels = identity_launch_label_updates(
+            request.fields.get("labels")
+        )
         session = await self._app.state.session_create(
             context,
             request.user_id,
