@@ -3342,6 +3342,7 @@ function AppShellImpl() {
       conversationId,
       workspaceRoot,
       workspaceHome,
+      sandboxResumable: activeSession?.hostResumable ?? false,
       sessionHostId: activeSession?.hostId ?? null,
     }),
     [
@@ -3357,6 +3358,7 @@ function AppShellImpl() {
       conversationId,
       workspaceRoot,
       workspaceHome,
+      activeSession?.hostResumable,
       activeSession?.hostId,
     ],
   );

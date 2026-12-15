@@ -67,6 +67,7 @@ const SHOWN: SettingsAvailability = {
   floatingPanes: true,
   proactiveAgent: true,
   pullRequestsV2: true,
+  githubReadBudget: true,
 };
 const HIDDEN: SettingsAvailability = {
   notificationSettings: false,
@@ -86,6 +87,7 @@ const HIDDEN: SettingsAvailability = {
   floatingPanes: false,
   proactiveAgent: false,
   pullRequestsV2: false,
+  githubReadBudget: false,
 };
 
 const targets = settingsSearchTargets(
@@ -291,6 +293,7 @@ describe("availability", () => {
     ["widen-window-for-right-sidebar", "widenWindowForRightSidebar"],
     ["pane-corners", "floatingPanes"],
     ["pull-request-open-destination", "pullRequestsV2"],
+    ["pull-request-refresh", "githubReadBudget"],
     ["default-browser", "chromeBrowser"],
   ] as const)("offers the catalog's %s only where %s is on", (id, gate) => {
     const offered = (availability: SettingsAvailability) =>
@@ -300,6 +303,17 @@ describe("availability", () => {
     expect(offered({ ...HIDDEN, [gate]: true })).toContain(id);
   });
 });
+
+it.each(["pull request refresh", "faster", "api budget"])(
+  "finds the open pull request's refresh by %s",
+  (query) => {
+    const found = searchSettings(
+      query,
+      settingsSearchTargets(SETTINGS_ENTRIES, SECTIONS, SHOWN),
+    ).map((result) => result.target.key);
+    expect(found).toContain("pull-request-refresh");
+  },
+);
 
 // With the Chrome browser, Default browser replaces the in-app switch, which otherwise stays as is.
 it("offers the in-app links switch only where the Chrome browser isn't offered", () => {

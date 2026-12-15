@@ -77,6 +77,7 @@ const mocks = vi.hoisted(() => ({
   floatingComposer: false,
   workspaceSidebarV2: false,
   chromeBrowser: false,
+  githubReadBudget: false,
   nestedAgents: false,
   advisorAvailable: false,
   authenticatedFetch: vi.fn(),
@@ -132,6 +133,7 @@ vi.mock("@/lib/CapabilitiesContext", () => ({
             floating_composer: mocks.floatingComposer,
             workspace_sidebar_v2: mocks.workspaceSidebarV2,
             chrome_browser: mocks.chromeBrowser,
+            github_read_budget: mocks.githubReadBudget,
           },
         },
 }));
@@ -389,6 +391,7 @@ beforeEach(() => {
   mocks.sessionTitleInstructions = false;
   mocks.projectKanban = false;
   mocks.chromeBrowser = false;
+  mocks.githubReadBudget = false;
   mocks.floatingComposer = false;
   mocks.workspaceSidebarV2 = false;
   mocks.nestedAgents = false;
@@ -893,6 +896,27 @@ describe("SettingsPage", () => {
           .map((option) => option.textContent),
       ).toEqual(["System browser", "Chrome browser"]);
     });
+  });
+
+  it("offers the open pull request's refresh only with the read budget on, Standard by default", () => {
+    renderPage("/settings/general");
+    expect(screen.queryByTestId("settings-group-pull-requests")).toBeNull();
+    cleanup();
+
+    mocks.githubReadBudget = true;
+    renderPage("/settings/general");
+    const select = screen.getByTestId("pull-request-refresh-select");
+    expect(select).toHaveValue("standard");
+    expect(
+      within(select)
+        .getAllByRole("option")
+        .map((option) => option.textContent),
+    ).toEqual(["Standard", "Faster"]);
+    expect(screen.getByText(/uses more of the host's GitHub API budget/)).toBeInTheDocument();
+    fireEvent.change(select, { target: { value: "faster" } });
+    expect(localStorage.getItem("omnigent:pull-request-refresh")).toBe("faster");
+    fireEvent.change(select, { target: { value: "standard" } });
+    expect(localStorage.getItem("omnigent:pull-request-refresh")).toBeNull();
   });
 
   it("asks before terminal copying by default and explains the scope", () => {
