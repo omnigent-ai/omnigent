@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import time
 from contextvars import ContextVar
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
@@ -2578,11 +2579,12 @@ async def test_same_host_creation_uses_current_source_and_stays_private(
     )
 
 
-@pytest.mark.parametrize("scenario", ["connects_late", "starting", "dead"])
+@pytest.mark.parametrize("scenario", ["connects_late", "starting", "exits_while_starting", "dead"])
 async def test_same_host_first_task_waits_for_its_starting_runner(
     auth_client, auth_app, db_uri, monkeypatch, scenario
 ):
-    # A starting runner keeps its process past the UI's wait; a dead one is relaunched once.
+    # A starting runner keeps its process past the UI's wait; a dead one is relaunched once,
+    # and a runner that exits while starting is replaced within the sender's wait.
     import httpx
 
     from omnigent.host.frames import (
@@ -2644,8 +2646,28 @@ async def test_same_host_first_task_waits_for_its_starting_runner(
 
             monkeypatch.setattr(sessions_module, "_wait_for_runner_client", connect_late)
             monkeypatch.setattr(sessions_module, "_ensure_runner_relay_ready", AsyncMock())
+        if scenario == "exits_while_starting":
+            monkeypatch.setattr(routes_events, "_relaunch_connect_timeout_s", lambda **_: 30.0)
+            wait_for_runner = sessions_module._wait_for_runner_client
+
+            async def exit_while_starting(*args, runner_id, timeout_s, runner_exit_reports, **kw):
+                first_runner = token_bound_runner_id(launches[0].binding_token)
+                if runner_id == first_runner and timeout_s > 0.5:
+                    await asyncio.sleep(0.3)
+                    runner_exit_reports.record(runner_id, "exited with code 1", owner=None)
+                    return None
+                return await wait_for_runner(
+                    *args,
+                    runner_id=runner_id,
+                    timeout_s=timeout_s,
+                    runner_exit_reports=runner_exit_reports,
+                    **kw,
+                )
+
+            monkeypatch.setattr(sessions_module, "_wait_for_runner_client", exit_while_starting)
         monkeypatch.setattr(auth_app.state.host_registry, "send_text", answer_host)
         task = "Review the deferred batch and report each finding with its file."
+        started = time.monotonic()
         result = json.loads(
             await execute_tool(
                 tool_name="sys_session_create",
@@ -2656,6 +2678,7 @@ async def test_same_host_first_task_waits_for_its_starting_runner(
                 conversation_id=source["id"],
             )
         )
+    elapsed = time.monotonic() - started
     worker_id = result["conversation_id"]
     runner_id = store.get_conversation(worker_id).runner_id
     assert runner_id == token_bound_runner_id(launches[-1].binding_token)
@@ -2677,6 +2700,8 @@ async def test_same_host_first_task_waits_for_its_starting_runner(
     else:
         assert "never connected" in result["initial_message"]["detail"]
         assert len(launches) == 2
+    # A replacement's wait ends with the 1 s peer wait, not its own 30 s budget.
+    assert elapsed < 10, elapsed
 
 
 async def _upload_native_worker(

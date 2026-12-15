@@ -4222,6 +4222,7 @@ def register_events_routes(
         relaunched_runner_id: str | None = None
         relaunched_launch_acknowledged = False
         relaunched_launch_refused = False
+        relaunch_connect_timeout_s = _relaunch_connect_timeout_s(acknowledged=True)
         # The host's launch-refusal reason and whether THIS requester may
         # see it verbatim. Kept out of runner_exit_reports on purpose: that
         # store also feeds the unscoped session-snapshot path
@@ -4453,6 +4454,15 @@ def register_events_routes(
                 relaunch_connect_timeout_s = _relaunch_connect_timeout_s(
                     acknowledged=relaunched_launch_acknowledged
                 )
+                if peer_message:
+                    # A replacement for a runner that exited during the alive wait gets
+                    # only what is left of that wait, so the sender still hears the refusal.
+                    relaunch_connect_timeout_s = min(
+                        relaunch_connect_timeout_s,
+                        max(
+                            host_wait_started + PEER_MESSAGE_RUNNER_WAIT_S - time.monotonic(), 0.0
+                        ),
+                    )
                 _logger.info(
                     "Waiting up to %.0fs for host %s to spawn a runner for session %s",
                     relaunch_connect_timeout_s,
@@ -4664,7 +4674,7 @@ def register_events_routes(
                     event_name = "runner_never_connected"
                     launch_detail = (
                         "it never connected to the server within "
-                        f"{_relaunch_connect_timeout_s(acknowledged=True):.0f}s — the "
+                        f"{relaunch_connect_timeout_s:.0f}s — the "
                         "runner process may be hung or unable to reach the "
                         "server. Check the runner log on the host."
                     )
