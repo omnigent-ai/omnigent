@@ -20,6 +20,7 @@ from omnigent.db.db_models import current_workspace_id, workspace_scope
 from omnigent.entities import Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.project_settings import factory_enabled
+from omnigent.factory.session_overlay import identity_launch_label_updates
 from omnigent.planes.api import (
     RoleSessionReply,
     RoleSessionRequest,
@@ -54,7 +55,6 @@ _ROLE_CREATE_FIELDS = frozenset(
         "host_type",
         "sandbox_provider",
         "workspaces",
-        "labels",
     }
 )
 
@@ -507,6 +507,8 @@ class InProcessRoleSessions:
                         for key, value in request.fields.items()
                         if key in _ROLE_CREATE_FIELDS
                     },
+                    # Only the launch window label may come from a role's fields.
+                    "labels": identity_launch_label_updates(request.fields.get("labels")),
                     "project_id": request.project_id,
                     "title": request.title,
                 }

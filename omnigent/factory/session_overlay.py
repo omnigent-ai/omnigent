@@ -15,7 +15,11 @@ from typing import Any
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
-from omnigent.stores.conversation_store import AUTO_COMPACT_WINDOW_LABEL_KEY
+from omnigent.stores.conversation_store import (
+    AUTO_COMPACT_WINDOW_LABEL_KEY,
+    PROJECT_IDENTITY_LABEL_KEY,
+    auto_compact_window_from_labels,
+)
 
 # Token count a role session auto-compacts at unless its identity or project sets one.
 AUTO_COMPACT_WINDOW_DEFAULT = 250_000
@@ -136,6 +140,27 @@ def identity_launch_labels(launch_settings: Mapping[str, Any]) -> dict[str, str]
         launch_settings.get("auto_compact_window", AUTO_COMPACT_WINDOW_DEFAULT)
     )
     return {AUTO_COMPACT_WINDOW_LABEL_KEY: str(window)}
+
+
+def identity_session_launch_window(
+    labels: Mapping[str, Any], project_config: Mapping[str, Any], overrides: Mapping[str, Any]
+) -> int | None:
+    """The auto-compaction window an identity session launches with, from the current settings.
+
+    Resolved at each runner init rather than read from the stored label, so sessions
+    created before the label existed get the default, and override edits apply at the
+    next restart. ``None`` for a session that isn't an identity's.
+    """
+    if PROJECT_IDENTITY_LABEL_KEY not in labels:
+        return None
+    merged = with_project_defaults(overrides, project_config)
+    return auto_compact_window_from_labels(identity_launch_labels(merged))
+
+
+def identity_launch_label_updates(labels: Mapping[str, Any] | None) -> dict[str, str]:
+    """Only the auto-compaction label from a role launch's labels; every other label is dropped."""
+    window = auto_compact_window_from_labels(labels)
+    return {} if window is None else {AUTO_COMPACT_WINDOW_LABEL_KEY: str(window)}
 
 
 def identity_start_key(

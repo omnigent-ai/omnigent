@@ -62,6 +62,7 @@ from omnigent.factory.session_ids import UUID_SESSION_IDS, SessionIdCodec
 from omnigent.factory.session_overlay import (
     identity_create_fields,
     identity_launch_labels,
+    identity_session_launch_window,
     with_project_defaults,
 )
 from omnigent.factory.slack_trigger import ManagerPlacement, PreparedManagerSession
@@ -1448,6 +1449,31 @@ class FactoryRuntime:
             agent_id = project.config.get("agent_id")
         agent = find_agent(self, agent_id) if isinstance(agent_id, str) else None
         return IdentityStart(identity.id, fields, identity.active_session_id), agent
+
+    def identity_launch_window(self, conversation: Conversation) -> int | None:
+        """The auto-compaction window a runner launch of an identity session uses.
+
+        ``None`` when the session isn't an identity's or its project isn't Factory-active,
+        so Factory-off projects are unchanged. A saved value the rules refuse falls back
+        to the default rather than failing the launch.
+        """
+        if self._project_store is None or not conversation.project_id:
+            return None
+        project = self._project_store.get_for_access([conversation.project_id]).get(
+            conversation.project_id
+        )
+        if project is None or not self.project_active(project):
+            return None
+        identity_id = conversation.labels.get(PROJECT_IDENTITY_LABEL_KEY)
+        identity = self.identities.get_identity(project.id, identity_id) if identity_id else None
+        try:
+            return identity_session_launch_window(
+                conversation.labels,
+                project.config,
+                identity.session_overrides if identity is not None else {},
+            )
+        except OmnigentError:
+            return identity_session_launch_window(conversation.labels, {}, {})
 
     def _sharing_on_for(self, user_id: str | None) -> TypeGuard[str]:
         """Whether *user_id* may get access through others' projects. Runs no query."""

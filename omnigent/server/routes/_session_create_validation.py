@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any
 from pydantic import ValidationError
 
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
-from omnigent.factory.session_overlay import SANDBOX_HOST_CHOICE
+from omnigent.factory.session_overlay import SANDBOX_HOST_CHOICE, identity_launch_label_updates
 from omnigent.models.model_override import validate_model_override
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.auth import LEVEL_EDIT, RESERVED_USER_LOCAL, local_single_user_enabled
@@ -179,8 +179,11 @@ async def resolve_project_session_create(
     ):
         updates["sandbox_provider"] = saved_provider
     if "labels" in updates:
-        # Launch labels are added to the request's own labels, which they never replace.
-        updates["labels"] = {**(getattr(body, "labels", None) or {}), **updates["labels"]}
+        # Only the launch window label is added to the request's own labels, never replacing them.
+        updates["labels"] = {
+            **(getattr(body, "labels", None) or {}),
+            **identity_launch_label_updates(updates["labels"]),
+        }
     resolved_data = body.model_dump()
     resolved_data.update(updates)
     # Re-validate project hints because config is intentionally stored as

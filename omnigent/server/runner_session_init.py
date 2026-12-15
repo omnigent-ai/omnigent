@@ -6,7 +6,7 @@ import asyncio
 import functools
 import logging
 import time
-from collections.abc import Coroutine
+from collections.abc import Callable, Coroutine
 from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
@@ -127,8 +127,10 @@ class RunnerSessionInitializer:
         file_store: FileStore | None = None,
         agent_store: AgentStore | None = None,
         agent_cache: AgentCache | None = None,
+        launch_window: Callable[[Conversation], int | None] | None = None,
     ) -> None:
         self._registry = registry
+        self._launch_window = launch_window
         self._server_version = server_version
         build_info = _read_build_info()
         self._diagnostic_context = {
@@ -366,9 +368,15 @@ class RunnerSessionInitializer:
                 if resume_interrupted_turn
                 else None
             )
+            launch_window = (
+                await asyncio.to_thread(self._launch_window, conversation)
+                if self._launch_window is not None
+                else None
+            )
             payload = build_runner_session_init_payload(
                 conversation,
                 server_version=self._server_version,
+                auto_compact_window=launch_window,
                 suppress_recovery_turn=suppress_recovery_turn,
                 resume_interrupted_turn=resume_interrupted_turn,
                 recovery_id=recovery_id,

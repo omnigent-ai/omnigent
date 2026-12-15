@@ -26,8 +26,8 @@ from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.session_overlay import (
     identity_create_fields,
-    identity_launch_labels,
-    with_project_defaults,
+    identity_launch_label_updates,
+    identity_session_launch_window,
 )
 from omnigent.native.native_coding_agents import (
     CLAUDE_NATIVE_AGENT_NAME,
@@ -583,18 +583,35 @@ async def test_overrides_map_onto_create_fields_the_request_left_open(
 
 
 @pytest.mark.parametrize(
-    ("project_config", "role_overrides", "expected"),
+    ("stored_window", "project_config", "role_overrides", "expected"),
     [
-        ({}, {}, "250000"),
-        ({"auto_compact_window": 180_000}, {}, "180000"),
-        ({"auto_compact_window": 180_000}, {"auto_compact_window": 120_000}, "120000"),
+        # A session created before the label existed, restarted, gets the default.
+        (None, {}, {}, 250_000),
+        (None, {"auto_compact_window": 180_000}, {}, 180_000),
+        (None, {"auto_compact_window": 180_000}, {"auto_compact_window": 120_000}, 120_000),
+        # An override edited after the session was created applies on its next restart.
+        ("90000", {}, {"auto_compact_window": 120_000}, 120_000),
     ],
 )
-async def test_role_sessions_auto_compact_at_role_over_project_over_default(
-    project_config: dict[str, Any], role_overrides: dict[str, Any], expected: str
+async def test_identity_sessions_launch_at_role_over_project_over_default(
+    stored_window: str | None,
+    project_config: dict[str, Any],
+    role_overrides: dict[str, Any],
+    expected: int,
 ) -> None:
-    launch_settings = with_project_defaults(role_overrides, project_config)
-    assert identity_launch_labels(launch_settings) == {AUTO_COMPACT_WINDOW_LABEL_KEY: expected}
+    labels = {PROJECT_IDENTITY_LABEL_KEY: "role-id"}
+    if stored_window is not None:
+        labels[AUTO_COMPACT_WINDOW_LABEL_KEY] = stored_window
+    assert identity_session_launch_window(labels, project_config, role_overrides) == expected
+
+
+async def test_a_role_launch_label_update_keeps_only_the_window_label() -> None:
+    labels = {
+        AUTO_COMPACT_WINDOW_LABEL_KEY: "120000",
+        PROJECT_IDENTITY_LABEL_KEY: "role-id",
+        ROLE_APPROVAL_REQUIRED_LABEL_KEY: "1",
+    }
+    assert identity_launch_label_updates(labels) == {AUTO_COMPACT_WINDOW_LABEL_KEY: "120000"}
 
 
 @pytest.mark.parametrize(

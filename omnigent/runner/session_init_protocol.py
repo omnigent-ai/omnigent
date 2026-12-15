@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 
 from omnigent.entities import Conversation
 from omnigent.runner.identity import EXECUTION_SOURCES
+from omnigent.stores.conversation_store import AUTO_COMPACT_WINDOW_LABEL_KEY
 
 SessionInitProtocolVersion: TypeAlias = Literal[2]
 SESSION_INIT_PROTOCOL_VERSION: SessionInitProtocolVersion = 2
@@ -127,9 +128,12 @@ def build_runner_session_init_payload(
     smart_routing_available: bool | None = None,
     agent_revision: str | None = None,
     chrome_browser_agent_tools: bool | None = None,
+    auto_compact_window: int | None = None,
 ) -> dict[str, object]:
     """Build the versioned initialization fields appended to the legacy body.
 
+    :param auto_compact_window: The current launch window for an identity session, e.g.
+        ``250000``; it replaces the stored label in the snapshot. ``None`` keeps the stored labels.
     :param agent_revision: The revision the session's turns carry, e.g. the
         value of ``mcp_selection_revision``. ``None`` leaves the field out.
 
@@ -171,7 +175,14 @@ def build_runner_session_init_payload(
             created_at=conversation.created_at,
             updated_at=conversation.updated_at,
             workspace=conversation.workspace,
-            labels=conversation.labels,
+            labels=(
+                conversation.labels
+                if auto_compact_window is None
+                else {
+                    **conversation.labels,
+                    AUTO_COMPACT_WINDOW_LABEL_KEY: str(auto_compact_window),
+                }
+            ),
             reasoning_effort=conversation.reasoning_effort,
             model_override=conversation.model_override,
             harness_override=conversation.harness_override,
