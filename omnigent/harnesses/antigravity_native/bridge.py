@@ -1770,37 +1770,58 @@ _AGY_APPROVAL_CHOICE_RE = re.compile(r"^>?\s*\d+\.\s+(?:Yes|No)\b")
 # agy's "send immediately" key: Alt+M delivers a draft into the running turn, while
 # Enter only queues it until agy finishes its current step. Idle, it submits like Enter.
 _AGY_STEER_KEY = "M-m"
-# agy's own commands that open a panel or picker, or switch the conversation, without
-# running the agent (from agy 1.5). Skills also resolve as ``/name`` but run a turn.
+# agy's own commands that open a panel or picker, change a setting, or switch the
+# conversation, without running the agent (from agy 1.5.31). Skills also resolve as
+# ``/name`` but run a turn.
 _AGY_NO_TURN_COMMANDS = frozenset(
     {
+        "add-dir",
+        "agent",
         "agents",
+        "artifact",
         "changelog",
         "clear",
+        "codesearch",
         "config",
         "context",
         "copy",
+        "credentials",
+        "credits",
+        "cs",
         "diff",
+        "effort",
+        "feedback",
         "fork",
         "help",
         "hooks",
         "keybindings",
+        "logout",
         "memory",
         "model",
         "open",
         "permissions",
-        "plugin",
         "plugins",
+        "projects",
+        "remote-control",
         "resume",
         "rewind",
+        "search",
         "settings",
         "skills",
+        "statusline",
         "tasks",
-        "theme",
+        "thinking",
+        "threads",
         "title",
+        "upgrade",
         "usage",
+        "voice",
     }
 )
+# agy's own commands only when bare; with arguments, agy's skill of the same name runs.
+_AGY_BARE_NO_TURN_COMMANDS = frozenset({"plugin", "theme"})
+# ``/btw <question>`` answers a side question outside the conversation, so runs no turn.
+_AGY_SIDE_QUESTION_COMMAND = "btw"
 # agy collapses a paste carrying many line breaks into a single placeholder row
 # (``[Pasted text #1 +17 lines]``) instead of echoing the text into the composer.
 # The threshold is line-count based — ~13+ line breaks; total length does not
@@ -2174,12 +2195,18 @@ def agy_no_turn_command(text: str) -> bool:
     """
     Return whether *text* is one of agy's own commands, which run no agent turn.
 
-    :param text: The message typed into agy, e.g. ``"/clear"`` or ``"/model"``.
+    :param text: The message typed into agy, e.g. ``"/clear"`` or ``"/btw why?"``.
     :returns: ``False`` for anything else, including a skill or a path such as
-        ``"/path/to/file is broken"``.
+        ``"/path/to/file is broken"``, or ``"/theme make it blue"``, which runs agy's
+        theme skill.
     """
     words = text.split(maxsplit=1)
-    return bool(words) and words[0].startswith("/") and words[0][1:] in _AGY_NO_TURN_COMMANDS
+    if not words or not words[0].startswith("/"):
+        return False
+    name = words[0][1:]
+    if name in _AGY_BARE_NO_TURN_COMMANDS:
+        return len(words) == 1
+    return name in _AGY_NO_TURN_COMMANDS or name == _AGY_SIDE_QUESTION_COMMAND
 
 
 def agy_turn_on_screen(bridge_dir: Path) -> bool | None:
