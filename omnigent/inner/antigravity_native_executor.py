@@ -72,6 +72,7 @@ from omnigent.harnesses.antigravity_native.bridge import (
     ANTIGRAVITY_NATIVE_BRIDGE_DIR_ENV_VAR,
     ANTIGRAVITY_NATIVE_REQUEST_SESSION_ID_ENV_VAR,
     AgyMessageNotSentError,
+    agy_composer_idle,
     agy_terminal_alive,
     inject_user_message_via_tui,
     is_placeholder_conversation_id,
@@ -112,6 +113,8 @@ _USER_INPUT_STEP_TYPE = "CORTEX_STEP_TYPE_USER_INPUT"
 _TURN_POLL_INTERVAL_S = 1.0
 # How long agy may take to show it started the delivered turn.
 _TURN_START_TIMEOUT_S = 60.0
+# Quiet reads after which a message agy handled itself, such as ``/clear``, is done.
+_NO_TURN_QUIET_READS = 3
 # How long agy's run status may stay unreadable before the turn fails.
 _TURN_UNREADABLE_TIMEOUT_S = 60.0
 # Ceiling on one turn's wait, also kept under the harness idle watchdog (see below).
@@ -289,6 +292,8 @@ class AntigravityNativeExecutor(Executor):
         :returns: Async iterator yielding one terminal event.
         """
         del tools, system_prompt
+        # The harness idle watchdog runs from here, so a slow delivery spends the wait budget.
+        turn_began = time.monotonic()
         if config is not None:
             effort = (config.extra or {}).get("reasoning_effort")
             try:
@@ -305,7 +310,9 @@ class AntigravityNativeExecutor(Executor):
         if outcome is not None:
             yield outcome
             return
-        failure = await self._await_turn_end(typed_at)
+        failure = await self._await_turn_end(
+            typed_at, turn_began=turn_began, slash_command=text.startswith("/")
+        )
         if failure is not None:
             # agy may still be working, so keep the executor and its session.
             yield ExecutorError(
@@ -315,7 +322,9 @@ class AntigravityNativeExecutor(Executor):
         else:
             yield TurnComplete(response=None)
 
-    async def _await_turn_end(self, typed_at: datetime) -> str | None:
+    async def _await_turn_end(
+        self, typed_at: datetime, *, turn_began: float, slash_command: bool
+    ) -> str | None:
         """
         Wait until agy's own run status shows the delivered turn has finished.
 
@@ -325,7 +334,14 @@ class AntigravityNativeExecutor(Executor):
         idle backstop. A permission prompt keeps the cascade running, and a steer
         being typed holds the turn open.
 
+        A message agy handles itself, such as ``/clear``, never starts a turn. It is
+        done after :data:`_NO_TURN_QUIET_READS` reads with no turn while agy shows
+        its idle input box. A slash command may leave a picker open instead, such
+        as ``/model``, so it needs only the quiet reads.
+
         :param typed_at: When delivery began typing the turn into agy's TUI.
+        :param turn_began: When ``run_turn`` began, on :func:`time.monotonic`.
+        :param slash_command: Whether the message is one of agy's slash commands.
         :returns: ``None`` once agy finished the turn, or why the wait gave up.
         """
         began = time.monotonic()
@@ -333,6 +349,7 @@ class AntigravityNativeExecutor(Executor):
         last_read = began
         started = False
         idle_reads = 0
+        quiet_reads = 0
         while True:
             status = await asyncio.to_thread(self._read_agy_run_status)
             now = time.monotonic()
@@ -355,9 +372,17 @@ class AntigravityNativeExecutor(Executor):
                     idle_reads = idle_reads + 1 if started else 0
                     if idle_reads >= _QUIESCENT_TICKS_TO_CLOSE:
                         return None
+            if started or self._send_lock.locked():
+                quiet_reads = 0
+            elif slash_command or await asyncio.to_thread(agy_composer_idle, self._bridge_dir):
+                quiet_reads += 1
+                if quiet_reads >= _NO_TURN_QUIET_READS:
+                    return None
+            else:
+                quiet_reads = 0
             if not started and now - began >= _TURN_START_TIMEOUT_S:
                 return f"agy did not start a turn within {_TURN_START_TIMEOUT_S:.0f}s"
-            if now - began >= budget_s:
+            if now - turn_began >= budget_s:
                 return f"agy was still working after {budget_s:.0f}s; its reply will still appear"
             await asyncio.sleep(_TURN_POLL_INTERVAL_S)
 

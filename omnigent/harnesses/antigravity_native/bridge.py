@@ -2139,6 +2139,21 @@ def agy_terminal_alive(bridge_dir: Path) -> bool:
     return info is not None and _session_alive(info["socket_path"], info["tmux_target"])
 
 
+def agy_composer_idle(bridge_dir: Path) -> bool:
+    """
+    Return whether agy's pane shows its input box with no turn running.
+
+    :param bridge_dir: Native Antigravity bridge directory holding ``tmux.json``.
+    :returns: ``False`` when the pane cannot be read, shows a running turn, or
+        shows a menu such as agy's trust prompt instead of the input box.
+    """
+    info = read_tmux_info(bridge_dir)
+    if info is None:
+        return False
+    pane = _capture_pane(info["socket_path"], info["tmux_target"])
+    return pane is not None and _agy_composer_ready(pane) and not _agy_turn_running(pane)
+
+
 def _paste_payload_bytes(text: str) -> bytes:
     r"""
     Encode text for ``tmux load-buffer``.

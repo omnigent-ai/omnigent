@@ -15,9 +15,12 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -98,10 +101,18 @@ def _steps_with_model(model: str) -> list[dict[str, object]]:
     ]
 
 
-# ``lastUserInputTime`` values: a previous turn's input, and input agy recorded
-# after delivery began typing this turn.
-_STALE_INPUT_AT = "2000-01-01T00:00:00Z"
-_FRESH_INPUT_AT = "2999-01-01T00:00:00Z"
+# When delivery begins typing each turn; agy's input times sit 1 ms either side of it.
+_TYPED_AT = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+_STALE_INPUT_AT = (_TYPED_AT - timedelta(milliseconds=1)).isoformat().replace("+00:00", "Z")
+_FRESH_INPUT_AT = (_TYPED_AT + timedelta(milliseconds=1)).isoformat().replace("+00:00", "Z")
+
+
+class _FrozenDatetime(datetime):
+    """``datetime`` whose ``now`` is :data:`_TYPED_AT`."""
+
+    @classmethod
+    def now(cls, tz: object = None) -> datetime:  # type: ignore[override]
+        return _TYPED_AT
 
 
 def _summary(status: str, user_input_at: str = _STALE_INPUT_AT) -> dict[str, object]:
@@ -124,6 +135,7 @@ class _AgyStatusScript:
         exception the RPC raises. The last entry repeats.
     :param reads: How many status reads the executor made.
     :param alive: What the agy terminal liveness check reports.
+    :param composer_idle: Whether agy's pane shows its idle input box.
     :param before_read: Called with each read's index before it is answered.
     """
 
@@ -132,6 +144,7 @@ class _AgyStatusScript:
     )
     reads: int = 0
     alive: bool = True
+    composer_idle: bool = False
     before_read: Callable[[int], None] | None = None
 
 
@@ -162,6 +175,10 @@ def agy_status(monkeypatch: pytest.MonkeyPatch) -> _AgyStatusScript:
     )
     monkeypatch.setattr(executor_mod, "get_all_cascade_trajectories", _summaries)
     monkeypatch.setattr(executor_mod, "agy_terminal_alive", lambda _bridge_dir: script.alive)
+    monkeypatch.setattr(
+        executor_mod, "agy_composer_idle", lambda _bridge_dir: script.composer_idle
+    )
+    monkeypatch.setattr(executor_mod, "datetime", _FrozenDatetime)
     monkeypatch.setattr(executor_mod, "_TURN_POLL_INTERVAL_S", 0.0)
     return script
 
@@ -572,14 +589,109 @@ def test_run_turn_fails_when_agy_never_starts_the_turn(
     agy_status: _AgyStatusScript,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A delivered message agy never turns into a run fails instead of completing empty."""
+    """
+    A message agy neither runs nor settles at its input box fails instead of completing.
+
+    The pane shows something other than agy's idle input box, such as a menu.
+    """
     _seed_state(tmp_path)
     agy_status.entries = [_summary("IDLE")]
     monkeypatch.setattr(executor_mod, "_TURN_START_TIMEOUT_S", 0.0)
-    events = asyncio.run(_run(_executor(tmp_path), "/help"))
+    events = asyncio.run(_run(_executor(tmp_path), "summarize the repo"))
     assert len(events) == 1
     assert isinstance(events[0], ExecutorError)
     assert "did not start a turn" in events[0].message
+
+
+@pytest.mark.parametrize(
+    ("text", "conversation_id", "composer_idle", "entries", "reads"),
+    [
+        # agy clears the screen; the reader has not moved to the new conversation yet.
+        ("/clear", _CONVERSATION_ID, True, [_summary("IDLE")], 3),
+        # A picker replaces agy's input box until the user closes it.
+        ("/model", _CONVERSATION_ID, False, [_summary("IDLE")], 3),
+        # A first message that mints no conversation leaves the placeholder.
+        ("/help", _PLACEHOLDER_ID, True, [_summary("IDLE")], 0),
+        # A command that runs a prompt is a turn, waited on until agy finishes it.
+        (
+            "/review",
+            _CONVERSATION_ID,
+            True,
+            [_summary("IDLE"), _summary("IDLE"), _summary("RUNNING"), _summary("IDLE")],
+            5,
+        ),
+    ],
+    ids=["clear", "model-picker", "help-first-turn", "command-runs-a-turn"],
+)
+def test_run_turn_completes_a_command_agy_handles_without_a_turn(
+    tmp_path: Path,
+    injected: dict[str, object],
+    agy_status: _AgyStatusScript,
+    monkeypatch: pytest.MonkeyPatch,
+    text: str,
+    conversation_id: str,
+    composer_idle: bool,
+    entries: list[dict[str, object] | Exception],
+    reads: int,
+) -> None:
+    """
+    A message agy handles itself completes once agy shows no turn for a few reads.
+    """
+    _seed_state(tmp_path, conversation_id=conversation_id)
+    agy_status.entries = entries
+    agy_status.composer_idle = composer_idle
+    monkeypatch.setattr(executor_mod, "_TURN_START_TIMEOUT_S", 5.0)
+    events = asyncio.run(_run(_executor(tmp_path), text))
+    assert agy_status.reads == reads
+    assert len(events) == 1
+    assert isinstance(events[0], TurnComplete)
+
+
+def test_run_turn_budget_counts_the_time_spent_delivering(
+    tmp_path: Path,
+    agy_status: _AgyStatusScript,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A slow delivery spends the wait budget, so the turn still ends before the idle watchdog.
+    """
+    _seed_state(tmp_path)
+    agy_status.entries = [_summary("RUNNING")]
+    clock = [0.0]
+
+    def _slow_inject(_bridge_dir: Path, *, content: str, **_kw: object) -> None:
+        clock[0] += 100.0  # delivery took the whole budget
+
+    def _poll_elapses(_index: int) -> None:
+        clock[0] += 1.0
+
+    agy_status.before_read = _poll_elapses
+    monkeypatch.setattr(executor_mod, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(executor_mod, "_turn_wait_budget_s", lambda: 100.0)
+    monkeypatch.setattr(executor_mod, "inject_user_message_via_tui", _slow_inject)
+    events = asyncio.run(_run(_executor(tmp_path), "long task"))
+    assert agy_status.reads == 1
+    assert len(events) == 1
+    assert isinstance(events[0], ExecutorError)
+    assert "still working" in events[0].message
+
+
+def test_run_turn_reads_agy_idle_twice_a_poll_apart(
+    tmp_path: Path,
+    injected: dict[str, object],
+    agy_status: _AgyStatusScript,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The turn ends on the second idle read, a full poll interval after the first."""
+    _seed_state(tmp_path)
+    agy_status.entries = [_summary("RUNNING"), _summary("IDLE")]
+    read_at: list[float] = []
+    agy_status.before_read = lambda _index: read_at.append(time.monotonic())
+    monkeypatch.setattr(executor_mod, "_TURN_POLL_INTERVAL_S", 0.05)
+    events = asyncio.run(_run(_executor(tmp_path), "edit the file"))
+    assert len(read_at) == 3
+    assert read_at[2] - read_at[1] >= 0.045  # one poll, within the loop's clock slack
+    assert isinstance(events[0], TurnComplete)
 
 
 def test_run_turn_waits_for_the_first_turn_to_mint_its_cascade(
