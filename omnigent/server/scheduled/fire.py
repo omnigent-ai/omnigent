@@ -189,7 +189,7 @@ from omnigent.server.scheduled.task_policies import (
     AutomationPoliciesDisabled,
     TaskPoliciesNotSet,
     TaskPolicyConflict,
-    release_policies_label,
+    keep_task_policies_on_session,
     sync_task_policies,
 )
 from omnigent.server.scheduled.telemetry import (
@@ -1782,17 +1782,14 @@ async def _sync_continued_session_policies(
         return
     start_fire_stage("session_policies", session_id=conv.id)
     try:
-        if task.policies and not marked:
-            await asyncio.to_thread(
-                deps.conversation_store.set_labels,
-                conv.id,
-                {SCHEDULED_TASK_POLICIES_LABEL_KEY: task.id},
-            )
-        await sync_task_policies(deps.policy_store, task.id, task.policies, conv.id)
-        if not task.policies:
-            await asyncio.to_thread(
-                release_policies_label, deps.conversation_store, conv.id, task.id
-            )
+        await keep_task_policies_on_session(
+            deps.conversation_store,
+            deps.policy_store,
+            task.id,
+            task.policies,
+            conv.id,
+            held_by=conv.labels.get(SCHEDULED_TASK_POLICIES_LABEL_KEY),
+        )
     except TaskPolicyConflict:
         raise
     except Exception as exc:

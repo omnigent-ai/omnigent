@@ -122,6 +122,55 @@ def release_policies_label(conversation_store: Any, session_id: str, task_id: st
     )
 
 
+async def keep_task_policies_on_session(
+    conversation_store: Any,
+    policy_store: Any | None,
+    task_id: str,
+    policies: Sequence[ScheduledTaskPolicy],
+    session_id: str,
+    *,
+    held_by: str | None,
+) -> None:
+    """Make *policies* what *task_id* keeps on a session, and its label say so.
+
+    The label is taken before the policies are written, so a session launched in
+    between is given them, and it comes off last when there are none. Taking it
+    is one conditional write from *held_by*. When the policies then cannot be
+    written, the label goes back to *held_by*, so the session's launches keep
+    following the policies it still enforces, not the ones that were refused.
+
+    :param held_by: The label's value the caller read for the session: the
+        automation that keeps policies on it, the cleared marker, or ``None``.
+    :raises TaskPolicyConflict: See :func:`sync_task_policies`.
+    :raises TaskPoliciesNotSet: The policies could not be set, or the label
+        changed since the caller read it.
+    """
+    key = SCHEDULED_TASK_POLICIES_LABEL_KEY
+    taken = False
+    if policies and held_by != task_id:
+        taken = await to_thread_joined(
+            conversation_store.replace_label_if, session_id, key, expected=held_by, value=task_id
+        )
+        if not taken:
+            raise TaskPoliciesNotSet
+    try:
+        await sync_task_policies(policy_store, task_id, policies, session_id)
+    except Exception:
+        if taken:
+            # Joined and conditional: a cancelled caller still hands the label back,
+            # and only while it is still this task's.
+            await to_thread_joined(
+                conversation_store.replace_label_if,
+                session_id,
+                key,
+                expected=task_id,
+                value=held_by,
+            )
+        raise
+    if not policies:
+        await asyncio.to_thread(release_policies_label, conversation_store, session_id, task_id)
+
+
 class AutomationPoliciesDisabled(Exception):
     """The automation policies feature is off, so guarded work must not start."""
 
