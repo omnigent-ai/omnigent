@@ -37,6 +37,8 @@ from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, CLOSED_LABEL_VALUE
 
+OTHER_WORKSPACE = 7
+
 
 @pytest.fixture
 def recovery(db_uri: str, monkeypatch: pytest.MonkeyPatch) -> Any:
@@ -1260,30 +1262,35 @@ async def test_queued_sessions_resume_in_parallel_and_are_each_sent_once(recover
         await restarted.inputs.shutdown()
 
 
-@pytest.mark.asyncio
-async def test_opting_out_of_one_workspace_leaves_another_workspaces_delivery(
-    recovery: Any,
-) -> None:
-    # Two workspaces share a host id. Opting out of the first cancels only its own delivery.
-    gate = asyncio.Event()
-    other_workspace = 7
+def restart_with_second_workspace(recovery: Any, gate: asyncio.Event) -> tuple[Restart, Any, str]:
+    """Restart with a second workspace sharing the host id, each holding one queued input."""
     other = SimpleNamespace(
-        workspace_id=other_workspace,
+        workspace_id=OTHER_WORKSPACE,
         host_id=recovery.connection.host_id,
         owner="owner",
         hello=SimpleNamespace(recover_interrupted_sessions=True),
         registered_with_managed_token=False,
         pending_launches={},
     )
-    by_workspace = {recovery.connection.workspace_id: recovery.connection, other_workspace: other}
+    by_workspace = {recovery.connection.workspace_id: recovery.connection, OTHER_WORKSPACE: other}
     queue_input(recovery.store, recovery.conv.id)
-    with workspace_scope(other_workspace):
+    with workspace_scope(OTHER_WORKSPACE):
         other_session_id = add_session_with_queued_input(recovery)
     restarted = restart_after_outage(recovery, launch_gate=gate)
     restarted.service.hosts.get = lambda _host_id: by_workspace.get(current_workspace_id())
+    return restarted, other, other_session_id
+
+
+@pytest.mark.asyncio
+async def test_opting_out_of_one_workspace_leaves_another_workspaces_delivery(
+    recovery: Any,
+) -> None:
+    # Two workspaces share a host id. Opting out of the first cancels only its own delivery.
+    gate = asyncio.Event()
+    restarted, other, other_session_id = restart_with_second_workspace(recovery, gate)
     try:
         await asyncio.wait_for(restarted.service.recover(recovery.connection, []), timeout=5)
-        with workspace_scope(other_workspace):
+        with workspace_scope(OTHER_WORKSPACE):
             await asyncio.wait_for(restarted.service.recover(other, []), timeout=5)
         await wait_until(lambda: len(restarted.launches) == 2)
         recovery.connection.hello.recover_interrupted_sessions = False
@@ -1292,8 +1299,31 @@ async def test_opting_out_of_one_workspace_leaves_another_workspaces_delivery(
         await restarted.service.wait_for_deliveries()
         assert restarted.submitted == [QUEUED_TEXT]
         assert len(recovery.store.list_pending_inputs(recovery.conv.id)) == 1
-        with workspace_scope(other_workspace):
+        with workspace_scope(OTHER_WORKSPACE):
             assert recovery.store.list_pending_inputs(other_session_id) == []
+    finally:
+        gate.set()
+        await restarted.service.shutdown()
+        await restarted.inputs.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_gate_flipping_off_stops_every_workspaces_deliveries(recovery: Any) -> None:
+    # The gate is read live: a pass that finds it off stops deliveries in every workspace.
+    gate = asyncio.Event()
+    gate_on = [True]
+    restarted, other, _ = restart_with_second_workspace(recovery, gate)
+    restarted.service.deployment_gate = lambda: gate_on[0]
+    try:
+        await asyncio.wait_for(restarted.service.recover(recovery.connection, []), timeout=5)
+        with workspace_scope(OTHER_WORKSPACE):
+            await asyncio.wait_for(restarted.service.recover(other, []), timeout=5)
+        await wait_until(lambda: len(restarted.launches) == 2)
+        gate_on[0] = False
+        await asyncio.wait_for(restarted.service.recover(recovery.connection, []), timeout=5)
+        gate.set()
+        await restarted.service.wait_for_deliveries()
+        assert restarted.submitted == []
     finally:
         gate.set()
         await restarted.service.shutdown()
