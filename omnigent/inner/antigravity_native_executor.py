@@ -72,8 +72,9 @@ from omnigent.harnesses.antigravity_native.bridge import (
     ANTIGRAVITY_NATIVE_BRIDGE_DIR_ENV_VAR,
     ANTIGRAVITY_NATIVE_REQUEST_SESSION_ID_ENV_VAR,
     AgyMessageNotSentError,
-    agy_composer_idle,
+    agy_no_turn_command,
     agy_terminal_alive,
+    agy_turn_on_screen,
     inject_user_message_via_tui,
     is_placeholder_conversation_id,
     read_bridge_state,
@@ -113,7 +114,7 @@ _USER_INPUT_STEP_TYPE = "CORTEX_STEP_TYPE_USER_INPUT"
 _TURN_POLL_INTERVAL_S = 1.0
 # How long agy may take to show it started the delivered turn.
 _TURN_START_TIMEOUT_S = 60.0
-# Quiet reads after which a message agy handled itself, such as ``/clear``, is done.
+# Quiet reads after which one of agy's own commands, such as ``/clear``, is done.
 _NO_TURN_QUIET_READS = 3
 # How long agy's run status may stay unreadable before the turn fails.
 _TURN_UNREADABLE_TIMEOUT_S = 60.0
@@ -311,7 +312,7 @@ class AntigravityNativeExecutor(Executor):
             yield outcome
             return
         failure = await self._await_turn_end(
-            typed_at, turn_began=turn_began, slash_command=text.startswith("/")
+            typed_at, turn_began=turn_began, agy_command=agy_no_turn_command(text)
         )
         if failure is not None:
             # agy may still be working, so keep the executor and its session.
@@ -323,7 +324,7 @@ class AntigravityNativeExecutor(Executor):
             yield TurnComplete(response=None)
 
     async def _await_turn_end(
-        self, typed_at: datetime, *, turn_began: float, slash_command: bool
+        self, typed_at: datetime, *, turn_began: float, agy_command: bool
     ) -> str | None:
         """
         Wait until agy's own run status shows the delivered turn has finished.
@@ -334,14 +335,14 @@ class AntigravityNativeExecutor(Executor):
         idle backstop. A permission prompt keeps the cascade running, and a steer
         being typed holds the turn open.
 
-        A message agy handles itself, such as ``/clear``, never starts a turn. It is
-        done after :data:`_NO_TURN_QUIET_READS` reads with no turn while agy shows
-        its idle input box. A slash command may leave a picker open instead, such
-        as ``/model``, so it needs only the quiet reads.
+        One of agy's own commands, such as ``/clear``, never starts a turn. It is done
+        after :data:`_NO_TURN_QUIET_READS` reads that show no turn, both in agy's
+        status and on its screen, where a panel or picker such as ``/model``'s may
+        replace the input box. Any other message keeps the start timeout.
 
         :param typed_at: When delivery began typing the turn into agy's TUI.
         :param turn_began: When ``run_turn`` began, on :func:`time.monotonic`.
-        :param slash_command: Whether the message is one of agy's slash commands.
+        :param agy_command: Whether the message is one of agy's own commands.
         :returns: ``None`` once agy finished the turn, or why the wait gave up.
         """
         began = time.monotonic()
@@ -372,9 +373,9 @@ class AntigravityNativeExecutor(Executor):
                     idle_reads = idle_reads + 1 if started else 0
                     if idle_reads >= _QUIESCENT_TICKS_TO_CLOSE:
                         return None
-            if started or self._send_lock.locked():
+            if started or not agy_command or self._send_lock.locked():
                 quiet_reads = 0
-            elif slash_command or await asyncio.to_thread(agy_composer_idle, self._bridge_dir):
+            elif await asyncio.to_thread(agy_turn_on_screen, self._bridge_dir) is False:
                 quiet_reads += 1
                 if quiet_reads >= _NO_TURN_QUIET_READS:
                     return None
