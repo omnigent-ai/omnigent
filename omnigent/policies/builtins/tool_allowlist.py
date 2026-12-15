@@ -8,8 +8,10 @@ unusable until someone lists it. Tools are listed two ways:
   harness names its own shell, file and planning tools differently:
 
   - ``agent``: the agent's own planning, task-list, subagent, skill and
-    tool-lookup tools. They reach nothing outside the session.
-  - ``files_and_shell``: file, shell and terminal tools.
+    tool-lookup tools. A harness's tools for messaging other agents on the
+    machine are not in it: list them by name to allow them.
+  - ``files_and_shell``: file, shell and terminal tools. A harness's tools for
+    reading MCP resources are not in it: they reach any configured MCP server.
   - ``web``: web search and fetch.
   - ``slack``: the Slack MCP tools (see :mod:`omnigent.policies.builtins.slack`
     for which channels they may read).
@@ -66,8 +68,6 @@ _AGENT_TOOLS = frozenset(
         "EnterWorktree",
         "ExitPlanMode",
         "ExitWorktree",
-        "ListAgents",
-        "SendMessage",
         "Skill",
         "Task",
         "TaskCreate",
@@ -90,6 +90,10 @@ _AGENT_TOOLS = frozenset(
 _MORE_FILE_AND_SHELL_TOOLS = frozenset(
     {"BashOutput", "KillShell", "LS", "NotebookRead", "apply_patch", "view_image"}
 )
+# Tools ``OS_TOOLS`` asks about that read any configured MCP server's resources,
+# under no server's tool name. They are not file or shell tools.
+_MCP_RESOURCE_TOOLS = frozenset({"opencode_list_mcp_resources", "opencode_read_mcp_resource"})
+_FILE_AND_SHELL_TOOLS = (OS_TOOLS | _MORE_FILE_AND_SHELL_TOOLS) - _MCP_RESOURCE_TOOLS
 _WEB_TOOLS = frozenset({"WebFetch", "WebSearch", "web_fetch", "web_search"})
 _SESSION_TOOLS = frozenset(
     {
@@ -105,7 +109,7 @@ _SESSION_TOOLS = frozenset(
 # given as the harness reports it and without Omnigent's own server prefix.
 TOOL_GROUPS: dict[str, Callable[[tuple[str, ...]], bool]] = {
     "agent": lambda names: not _AGENT_TOOLS.isdisjoint(names),
-    "files_and_shell": lambda names: not (OS_TOOLS | _MORE_FILE_AND_SHELL_TOOLS).isdisjoint(names),
+    "files_and_shell": lambda names: not _FILE_AND_SHELL_TOOLS.isdisjoint(names),
     "web": lambda names: not _WEB_TOOLS.isdisjoint(names),
     "slack": lambda names: is_slack_tool(names[0]),
     "sessions": lambda names: not _SESSION_TOOLS.isdisjoint(names),

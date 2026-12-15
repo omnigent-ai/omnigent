@@ -44,6 +44,8 @@ def _decision(tool: str, **policy_arguments: Any) -> str:
         ("web", "web_search"),
         ("slack", "mcp__slack__slack_read_api_call"),
         ("slack", "slack__slack_write_api_call"),
+        ("slack", "slack_batch_read_api_call"),
+        ("slack", "mcp__slack__slack_get_api_info"),
         ("sessions", "sys_session_create"),
         ("sessions", "mcp__omnigent__sys_session_message"),
     ],
@@ -67,6 +69,15 @@ def test_a_group_allows_its_tools_and_no_other_group_does(group: str, tool: str)
         # A server that names a tool like an allowed one is still another tool.
         "mcp__other__Bash",
         "mcp__other__slack_read_api_call",
+        # So is another server whose own name starts like a Slack tool's.
+        "slack_export__arbitrary",
+        "mcp__slack__slack_export",
+        # Native tools that message other agents on the machine, which containment
+        # does not see, and readers of any configured MCP server's resources.
+        "SendMessage",
+        "ListAgents",
+        "opencode_read_mcp_resource",
+        "opencode_list_mcp_resources",
         "a_tool_added_next_year",
     ],
 )
@@ -92,6 +103,9 @@ def test_listed_names_are_matched_whole_with_wildcards() -> None:
         "MCP__GITHUB__create_pull_request",
     ):
         assert _decision(denied, tools=listed) == "DENY"
+    # A tool no group holds is allowed by naming it.
+    assert _decision("SendMessage", tools=["SendMessage"]) == "abstain"
+    assert _decision("opencode_read_mcp_resource", tools=["opencode_*"]) == "abstain"
     # Groups and names add up; a policy that lists nothing allows nothing.
     assert _decision("Bash", groups=["files_and_shell"], tools=listed) == "abstain"
     assert _decision("Bash") == "DENY"

@@ -452,12 +452,18 @@ def slack_policy(
 
 def is_slack_tool(tool_name: str) -> bool:
     """
-    Whether a tool is one of the Slack MCP tools, under a default server prefix.
+    Whether a tool is one of the Slack MCP tools this module knows, bare or under
+    a default server prefix.
+
+    Narrower than what :func:`slack_policy` denies: the policy refuses every
+    ``slack_*`` name it does not know, while this names only the known tools, so
+    another server's ``slack_export__tool`` is not taken for a Slack tool.
 
     :param tool_name: Raw tool name, e.g. ``"mcp__slack__slack_read_api_call"``.
-    :returns: ``True`` for the tools :func:`slack_policy` gates by default.
+    :returns: ``True`` for the API-call tools, their batch forms and the reference tools.
     """
-    return canonical_tool_name(tool_name, _DEFAULT_TOOL_PREFIXES).startswith(_OWNED_PREFIX)
+    canonical = canonical_tool_name(tool_name, _DEFAULT_TOOL_PREFIXES)
+    return canonical in _SINGLE_CALL_TOOLS | _BATCH_CALL_TOOLS | _DOCUMENTATION_TOOLS
 
 
 # The policy an automation gets by default: no channel is readable until its
