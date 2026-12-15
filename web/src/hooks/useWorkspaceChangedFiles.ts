@@ -489,7 +489,7 @@ export const LISTING_ENTRY_LIMIT = 50_000;
 export const FILES_TREE_POLL_MS = 5_000;
 /** The slower pace after a failed read, so an unreachable runner isn't asked every few seconds. */
 export const FILES_TREE_FAILING_POLL_MS = 30_000;
-/** How often a refreshing tree asks for server info older than its five-minute lifetime. */
+/** How often a refreshing tree re-reads server info older than `SERVER_INFO_LIFETIME_MS` (capabilities.ts). */
 export const FILES_TREE_FLAG_CHECK_MS = 60_000;
 
 /**

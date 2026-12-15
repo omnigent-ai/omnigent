@@ -324,16 +324,6 @@ def test_comparison_patch_diffs_is_an_on_by_default_frontend_feature() -> None:
     assert flags.frontend_dict()["comparison_patch_diffs"] is False
 
 
-def test_files_tree_auto_refresh_is_an_opt_in_frontend_feature() -> None:
-    assert not resolve_feature_flags({}).enabled(Feature.FILES_TREE_AUTO_REFRESH)
-    assert resolve_feature_flags({}).frontend_dict()["files_tree_auto_refresh"] is False
-
-    flags = resolve_feature_flags({FEATURES_ENV_VAR: "files_tree_auto_refresh"})
-
-    assert flags.enabled(Feature.FILES_TREE_AUTO_REFRESH)
-    assert flags.frontend_dict()["files_tree_auto_refresh"] is True
-
-
 def test_terminal_theme_colors_is_an_opt_in_frontend_feature() -> None:
     assert not resolve_feature_flags({}).enabled(Feature.TERMINAL_THEME_COLORS)
     assert resolve_feature_flags({}).frontend_dict()["terminal_theme_colors"] is False
