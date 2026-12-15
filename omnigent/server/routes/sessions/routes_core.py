@@ -80,7 +80,10 @@ from omnigent.inner._subprocess_lifecycle import (
 from omnigent.models.model_override import validate_model_override
 from omnigent.native._native_supersession import supersession_notice_text
 from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper_label
-from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
+from omnigent.native.permission_modes import (
+    APPROVAL_SKIPPING_PERMISSION_MODES,
+    PERMISSION_LAUNCH_ARGS,
+)
 from omnigent.onboarding.sandboxes.registry import SandboxRegistryError
 from omnigent.planes.api import RoleSessionRequest
 from omnigent.runner.identity import (
@@ -213,6 +216,7 @@ from omnigent.server.routes._sessions.helpers import (
     _is_codex_native_subagent,
     _live_settings_change,
     _LiveSettingsChange,
+    _merge_codex_permission_launch_args,
     _multipart_missing_detail,
     _native_coding_agent_for_agent,
     _native_coding_agent_for_session,
@@ -5915,16 +5919,25 @@ def register_core_routes(
                 # outlasts the default forward budget.
                 timeout_s=_TUI_INJECT_FORWARD_TIMEOUT_S,
             )
-            # Raises unless the runner drove the /permissions popup, so the label
-            # can never claim a preset the Codex TUI wasn't switched to. Codex owns
-            # the durable approval state (its own session config); the label is the
-            # web read-back only, so there is no terminal_launch_args coupling here.
+            # Persist only after the runner confirms the live switch.
             _require_codex_approval_mode_forward(
                 session_id,
                 requested_codex_approval_mode,
                 _approval_result,
             )
             labels_to_set[_CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY] = requested_codex_approval_mode
+            # A cold resume reapplies launch args, so replace stale permission
+            # selectors while retaining any other settings in this PATCH.
+            merged_approval_args = _merge_codex_permission_launch_args(
+                updated.terminal_launch_args,
+                PERMISSION_LAUNCH_ARGS["codex-native"][requested_codex_approval_mode],
+            )
+            if updated.terminal_launch_args != merged_approval_args:
+                await asyncio.to_thread(
+                    conversation_store.update_conversation,
+                    session_id,
+                    terminal_launch_args=merged_approval_args,
+                )
         if family_pin_value is not None:
             await asyncio.to_thread(
                 conversation_store.set_family_pin, session_id, family_pin_value, user_id=user_id

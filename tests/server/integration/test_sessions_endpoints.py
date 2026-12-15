@@ -12906,19 +12906,15 @@ async def test_patch_collaboration_mode_rejects_non_codex_session(
     assert "collaboration_mode is only supported" in resp.text
 
 
-async def test_patch_approval_mode_forwards_and_persists_label(
+@pytest.mark.parametrize(
+    "mode", ["ask-for-approval", "approve-for-me", "full-access", "read-only"]
+)
+async def test_patch_approval_mode_persists_launch_args(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
+    mode: str,
 ) -> None:
-    """
-    PATCH ``approval_mode`` drives the Codex ``/permissions`` popup and records it.
-
-    The web picker writes through the sessions PATCH route. The server forwards a
-    harness-agnostic ``codex_approval_mode_change`` event so the runner keys the
-    preset into the Codex TUI, then persists the read-back label and publishes a
-    live ``session.codex_approval_mode``. Codex owns the durable state (its own
-    session config), so the route writes no ``terminal_launch_args``.
-    """
+    """A confirmed picker change replaces stale permission args for cold resume."""
 
     captured: list[_ForwardedEffort] = []
     published: list[tuple[str, dict[str, Any]]] = []
@@ -12932,7 +12928,7 @@ async def test_patch_approval_mode_forwards_and_persists_label(
         if request.content:
             body = json.loads(request.content)
         captured.append(_ForwardedEffort(url=str(request.url), body=body))
-        return httpx.Response(200, json={"approval_mode": "full-access"})
+        return httpx.Response(200, json={"approval_mode": mode})
 
     async with _runtime_runner(_handler):
         agent = await create_test_agent(client)
@@ -12943,31 +12939,53 @@ async def test_patch_approval_mode_forwards_and_persists_label(
                 "omnigent.ui": "terminal",
                 "omnigent.wrapper": "codex-native-ui",
             },
-            terminal_launch_args=["--model", "gpt-5-codex"],
+            terminal_launch_args=[
+                "--model",
+                "gpt-5-codex",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "--sandbox=read-only",
+                "-c",
+                'approvals_reviewer="auto_review"',
+                '--config=default_permissions=":read-only"',
+            ],
         )
         captured.clear()
 
         resp = await client.patch(
             f"/v1/sessions/{session['id']}",
-            json={"approval_mode": "full-access"},
+            json={
+                "approval_mode": mode,
+                "terminal_launch_args": [
+                    *session["terminal_launch_args"],
+                    "--add-dir",
+                    "/tmp/shared",
+                ],
+            },
         )
+        snapshot = (await client.get(f"/v1/sessions/{session['id']}")).json()
 
     assert resp.status_code == 200, resp.text
-    assert resp.json()["labels"]["omnigent.codex_native.approval_mode"] == "full-access"
-    # Runtime approval rides the /permissions popup, not launch args: the caller's
-    # existing args are left untouched.
-    assert resp.json()["terminal_launch_args"] == ["--model", "gpt-5-codex"]
+    assert resp.json()["labels"]["omnigent.codex_native.approval_mode"] == mode
+    expected_args = [
+        "--model",
+        "gpt-5-codex",
+        "--add-dir",
+        "/tmp/shared",
+        *PERMISSION_LAUNCH_ARGS["codex-native"][mode],
+    ]
+    assert resp.json()["terminal_launch_args"] == expected_args
+    assert snapshot["terminal_launch_args"] == expected_args
     forwards = [f for f in captured if f.url.endswith(f"/v1/sessions/{session['id']}/events")]
     assert len(forwards) == 1, f"Expected one runner forward, got {captured!r}"
     assert forwards[0].body == {
         "type": "codex_approval_mode_change",
-        "approval_mode": "full-access",
+        "approval_mode": mode,
     }
     mode_events = [
         event for _, event in published if event["type"] == "session.codex_approval_mode"
     ]
     assert len(mode_events) == 1
-    assert mode_events[0]["approval_mode"] == "full-access"
+    assert mode_events[0]["approval_mode"] == mode
 
 
 _APPROVE_FOR_ME = PERMISSION_LAUNCH_ARGS["codex-native"]["approve-for-me"]
@@ -13173,6 +13191,7 @@ async def test_patch_approval_mode_requires_live_runner_before_persisting(
                 "omnigent.ui": "terminal",
                 "omnigent.wrapper": "codex-native-ui",
             },
+            terminal_launch_args=["--sandbox", "read-only"],
         )
 
         from omnigent.stores.conversation_store import FAMILY_PIN_LABEL_PREFIX
@@ -13203,6 +13222,7 @@ async def test_patch_approval_mode_requires_live_runner_before_persisting(
     assert resp.status_code == 503, resp.text
     assert "Could not switch to full-access approval mode" in resp.text
     assert "omnigent.codex_native.approval_mode" not in snapshot["labels"]
+    assert snapshot["terminal_launch_args"] == ["--sandbox", "read-only"]
     mode_events = [
         event for _, event in published if event["type"] == "session.codex_approval_mode"
     ]
