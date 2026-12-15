@@ -1647,7 +1647,7 @@ async def _codex_native_launch_config(
         codex_auto_compact_launch_args,
     )
     from omnigent.harnesses.codex_native.bridge import CODEX_NATIVE_BRIDGE_ID_LABEL_KEY
-    from omnigent.stores.conversation_store import auto_compact_window_from_labels
+    from omnigent.stores.conversation_store import auto_compact_window_for_launch
     from omnigent.util.reasoning_effort import CODEX_NATIVE_EFFORTS, validate_effort
 
     reasoning_effort = snapshot.get("reasoning_effort")
@@ -1718,14 +1718,10 @@ async def _codex_native_launch_config(
         harness_override=_harness_override if isinstance(_harness_override, str) else None,
         labels=labels if isinstance(labels, dict) else None,
     )
-    window = (
-        None
-        if auto_compact_disabled
-        else (
-            auto_compact_window
-            if auto_compact_window is not None
-            else auto_compact_window_from_labels(labels)
-        )
+    window = auto_compact_window_for_launch(
+        labels if isinstance(labels, dict) else None,
+        requested_window=auto_compact_window,
+        requested_off=auto_compact_disabled,
     )
     # The configured wrapper's args precede the generated overrides, so an explicit limit
     # there wins.
@@ -10116,7 +10112,7 @@ async def _auto_create_claude_terminal(
         resolve_claude_native_model_selection,
         resolve_native_claude_config,
     )
-    from omnigent.stores.conversation_store import auto_compact_window_from_labels
+    from omnigent.stores.conversation_store import auto_compact_window_for_launch
 
     launch_metadata = await _load_claude_launch_metadata(
         server_client=server_client,
@@ -10780,6 +10776,19 @@ async def _auto_create_claude_terminal(
         if offer_claim is not None:
             release_claude_memory_import_offer(*offer_claim)
 
+    claude_labels = session_init.snapshot.labels if session_init is not None else None
+    if claude_labels is None and (auto_compact_window is not None or auto_compact_disabled):
+        fetched = await _fetch_native_launch_snapshot(
+            server_client=server_client,
+            session_id=session_id,
+            runtime_label="Claude",
+        )
+        claude_labels = fetched.get("labels")
+    claude_window = auto_compact_window_for_launch(
+        claude_labels,
+        requested_window=auto_compact_window,
+        requested_off=auto_compact_disabled,
+    )
     claude_args = augment_claude_args(
         base_claude_args,
         active_harnesses=runner_mcp_disabled_servers_active_harnesses(),
@@ -10834,17 +10843,7 @@ async def _auto_create_claude_terminal(
             **build_native_claude_terminal_env(
                 claude_config,
                 client_surface=resource_registry.client_surface(session_id),
-                auto_compact_window=(
-                    None
-                    if auto_compact_disabled
-                    else (
-                        auto_compact_window
-                        if auto_compact_window is not None
-                        else auto_compact_window_from_labels(
-                            session_init.snapshot.labels if session_init is not None else None
-                        )
-                    )
-                ),
+                auto_compact_window=claude_window,
             ),
             **claude_terminal_relay_env(bridge_dir),
             **claude_auto_memory_env,

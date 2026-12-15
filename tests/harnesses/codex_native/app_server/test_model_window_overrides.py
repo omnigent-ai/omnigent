@@ -159,3 +159,44 @@ async def test_a_legacy_window_label_without_the_identity_binding_sets_no_codex_
         session_id="conv_legacy", server_client=None, session_init=None
     )
     assert config.terminal_launch_args == args
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("identity", [True, False])
+async def test_a_request_window_reaches_codex_only_for_an_identity_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, identity: bool
+) -> None:
+    """An older server forwards a window unchecked; only a trusted identity session takes it."""
+    import httpx
+
+    from omnigent.runner.native import orchestration
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+
+    labels = {PROJECT_IDENTITY_LABEL_KEY: "role-id"} if identity else {}
+    snapshot = {
+        "workspace": str(tmp_path),
+        "external_session_id": "ext-request",
+        "labels": labels,
+        "terminal_launch_args": [],
+        "model_override": None,
+        "reasoning_effort": None,
+        "harness_override": None,
+        "cost_control_mode_override": None,
+    }
+    client = httpx.AsyncClient(
+        base_url="http://server.example",
+        transport=httpx.MockTransport(lambda _request: httpx.Response(200, json=snapshot)),
+    )
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://server.example")
+    try:
+        config = await orchestration._codex_native_launch_config(
+            session_id="conv_request",
+            server_client=client,
+            session_init=None,
+            auto_compact_window=120_000,
+        )
+    finally:
+        await client.aclose()
+    assert (
+        "model_auto_compact_token_limit=120000" in (config.terminal_launch_args or [])
+    ) is identity

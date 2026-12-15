@@ -406,14 +406,20 @@ async def test_a_terminal_ensure_resolves_the_window_after_an_override_change(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failing_read", ["project", "router"])
 async def test_a_failed_late_read_keeps_the_stored_window(
     runtime_init: None,
     db_uri: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
+    failing_read: str,
 ) -> None:
-    """A database error after the window resolves leaves the stored window in place."""
+    """A database error in the provider's read leaves the stored window in place.
+
+    The project read runs first, before the window resolves, and the router lookup runs
+    after it, so both must keep the launch unread rather than disabled.
+    """
     from sqlalchemy.exc import OperationalError
 
     from omnigent.server.session_instructions import session_init_payload_with_window
@@ -435,8 +441,11 @@ async def test_a_failed_late_read_keeps_the_stored_window(
         raise OperationalError("SELECT 1", {}, Exception("database is gone"))
 
     async with app.router.lifespan_context(app):
-        # The read after the window resolves: a non-Lead role's router lookup.
-        monkeypatch.setattr("omnigent.factory.identities.router_identity", database_gone)
+        if failing_read == "project":
+            monkeypatch.setattr("omnigent.factory.runtime._ProjectReader.get", database_gone)
+        else:
+            # The read after the window resolves: a non-Lead role's router lookup.
+            monkeypatch.setattr("omnigent.factory.identities.router_identity", database_gone)
         caplog.set_level(logging.WARNING)
         payload = build_runner_session_init_payload(conversation, server_version="test")
         body = await session_init_payload_with_window(payload, conversation)
@@ -459,6 +468,25 @@ async def test_switching_factory_off_clears_the_persisted_window_on_restart(
     )
     app = _app(db_uri, tmp_path, "factory")
     async with app.router.lifespan_context(app):
+        payload = build_runner_session_init_payload(conversation, server_version="test")
+        body = await session_init_payload_with_window(payload, conversation)
+    assert (
+        AUTO_COMPACT_WINDOW_LABEL_KEY not in body[SESSION_INIT_PAYLOAD_KEY]["snapshot"]["labels"]
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_deployment_with_factory_off_strips_the_persisted_window(
+    runtime_init: None, db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With the deployment's Factory off, no provider reads it, and the window is stripped."""
+    conversation = replace(
+        _reviewer_session(db_uri),
+        labels={**_reviewer_session(db_uri).labels, AUTO_COMPACT_WINDOW_LABEL_KEY: "120000"},
+    )
+    app = _app(db_uri, tmp_path, "factory")
+    async with app.router.lifespan_context(app):
+        monkeypatch.setattr(app.state.factory, "_may_be_enabled", lambda: False)
         payload = build_runner_session_init_payload(conversation, server_version="test")
         body = await session_init_payload_with_window(payload, conversation)
     assert (

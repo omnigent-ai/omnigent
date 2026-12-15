@@ -338,6 +338,27 @@ def auto_compact_window_label_value(raw: object) -> int | None:
     return value if AUTO_COMPACT_WINDOW_MIN <= value <= AUTO_COMPACT_WINDOW_MAX else None
 
 
+def auto_compact_window_for_launch(
+    labels: Mapping[str, Any] | None,
+    *,
+    requested_window: int | None,
+    requested_off: bool,
+) -> int | None:
+    """The window a launch uses, from the session's trusted labels and the server's request.
+
+    Only a session whose labels carry the identity binding can take the request's window
+    or be switched off by it, and then the stored label applies otherwise. Any other session
+    launches with no window.
+    """
+    if labels is None or PROJECT_IDENTITY_LABEL_KEY not in labels:
+        return None
+    if requested_off:
+        return None
+    if requested_window is not None:
+        return requested_window
+    return auto_compact_window_label_value(labels.get(AUTO_COMPACT_WINDOW_LABEL_KEY))
+
+
 def auto_compact_window_from_labels(labels: Mapping[str, Any] | None) -> int | None:
     """A role session's auto-compaction token count, or ``None``.
 
