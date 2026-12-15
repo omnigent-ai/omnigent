@@ -395,7 +395,7 @@ describe("Factory watcher restrictions", () => {
     (
       [
         ["active", "task-edit", 2, ["hover", "focus", "click"]],
-        ["active", "task-delete", 4, ["focus"]],
+        ["active", "task-delete", 4, ["focus", "click"]],
         ["active", "task-pause-toggle", 3, ["focus"]],
         ["paused", "task-pause-toggle", 3, ["hover", "focus", "click"]],
       ] as const
