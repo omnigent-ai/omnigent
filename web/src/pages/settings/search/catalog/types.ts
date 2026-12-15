@@ -202,6 +202,8 @@ export interface SettingsAvailability {
   proactiveAgent: boolean;
   /** Pull Requests v2 shows here: the tabs sidebar with `pull_requests_v2` on. */
   pullRequestsV2: boolean;
+  /** The server's `github_read_budget` is on, so the open PR's refresh choice applies. */
+  githubReadBudget: boolean;
 }
 
 export interface SettingsEntry {
