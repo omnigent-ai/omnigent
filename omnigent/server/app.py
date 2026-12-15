@@ -4284,6 +4284,30 @@ def create_app(
         ERROR/WARN line; the response is delegated to FastAPI's default handler
         so the 422 shape is unchanged.
         """
+        from omnigent.server.schemas import BULK_UPDATE_SESSIONS_TOO_MANY_ITEMS
+
+        # bulk-update documents an oversized item list as a whole-request 400. The schema
+        # bounds the list so validation stops early; only that one error is remapped.
+        if request.url.path.endswith("/sessions/bulk-update") and any(
+            error.get("type") == "too_long" and tuple(error.get("loc", ())) == ("body", "items")
+            for error in exc.errors()
+        ):
+            add_audit_attrs(
+                code=str(ErrorCode.INVALID_INPUT),
+                http_status="400",
+                error_category=ErrorCategory.USER.value,
+                error_impact=ErrorImpact.BENIGN.value,
+                error_phase=ErrorPhase.REQUEST.value,
+            )
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "error": {
+                        "code": ErrorCode.INVALID_INPUT,
+                        "message": BULK_UPDATE_SESSIONS_TOO_MANY_ITEMS,
+                    }
+                },
+            )
         # Attribute on the per-request audit row, not the ERROR stream: a schema
         # rejection is expected, low-signal caller input, so it should be
         # queryable without adding noise where the 500s must stand out.

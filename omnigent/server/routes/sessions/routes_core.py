@@ -4755,14 +4755,10 @@ def register_core_routes(
             row's ``updated_at``, ``archived`` and ``project_id``. A failure carries the
             status and ``error`` object the single PATCH would have returned, including a
             ``wrong_replica`` error's slice key.
-        :raises OmnigentError: 400 for the whole request if it has more than
-            :data:`BULK_UPDATE_SESSIONS_MAX_ITEMS` items or repeats a session id.
+        :raises OmnigentError: 400 for the whole request if it repeats a session id. More
+            than :data:`BULK_UPDATE_SESSIONS_MAX_ITEMS` items is also a whole-request 400,
+            raised during validation before any item is built.
         """
-        if len(body.items) > BULK_UPDATE_SESSIONS_MAX_ITEMS:
-            raise OmnigentError(
-                f"bulk-update accepts at most {BULK_UPDATE_SESSIONS_MAX_ITEMS} items",
-                code=ErrorCode.INVALID_INPUT,
-            )
         keys = [normalize_uuid(item.session_id) or item.session_id for item in body.items]
         if len(set(keys)) != len(keys):
             raise OmnigentError(

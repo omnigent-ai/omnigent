@@ -2883,6 +2883,10 @@ class UpdateSessionRequest(BaseModel):
 BULK_UPDATE_SESSIONS_MAX_ITEMS = 100
 """Most items one ``POST /v1/sessions/bulk-update`` request may carry."""
 
+BULK_UPDATE_SESSIONS_TOO_MANY_ITEMS = (
+    f"bulk-update accepts at most {BULK_UPDATE_SESSIONS_MAX_ITEMS} items"
+)
+
 
 class BulkUpdateSessionItem(BaseModel):
     """
@@ -2915,7 +2919,8 @@ class BulkUpdateSessionsRequest(BaseModel):
         session id may appear once.
     """
 
-    items: list[BulkUpdateSessionItem]
+    # Bounded at validation, so an oversized list stops before its items are built.
+    items: list[BulkUpdateSessionItem] = Field(max_length=BULK_UPDATE_SESSIONS_MAX_ITEMS)
     model_config = ConfigDict(extra="forbid")
 
 

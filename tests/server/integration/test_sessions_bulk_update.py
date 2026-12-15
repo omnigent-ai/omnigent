@@ -346,6 +346,20 @@ async def test_more_than_100_items_is_a_whole_request_400(
     assert arrivals == []
 
 
+async def test_an_oversized_item_list_stops_validating_at_the_bound() -> None:
+    """The length bound is checked before the items are built: a bad item far past it is
+    never reached, so only the length error is reported."""
+    from pydantic import ValidationError
+
+    from omnigent.server.schemas import BulkUpdateSessionsRequest
+
+    items: list[dict[str, Any]] = [{"session_id": f"s{i}"} for i in range(10_001)]
+    items[5_000] = {"session_id": "s5000", "unknown": True}
+    with pytest.raises(ValidationError) as caught:
+        BulkUpdateSessionsRequest.model_validate({"items": items})
+    assert [error["type"] for error in caught.value.errors()] == ["too_long"]
+
+
 async def test_duplicate_session_is_a_whole_request_400(
     auth_client: httpx.AsyncClient,
 ) -> None:
