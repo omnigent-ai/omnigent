@@ -5,6 +5,7 @@ import { FileTree, useFileTree } from "@/components/file-tree/vendored";
 import { FILE_TREE_THEME, WORKSPACE_FILE_TREE_CLASS } from "@/components/file-tree/fileTreeStyle";
 import { Button } from "@/components/ui/button";
 import { factoryKeys, getFactoryMemoryEntry, listFactoryMemoryEntries } from "@/lib/factoryApi";
+import { retryTransient } from "@/lib/queryRetry";
 
 export function FactoryProjectMemory({
   projectId,
@@ -43,7 +44,7 @@ export function FactoryProjectMemory({
     queryFn: ({ pageParam, signal }) => listFactoryMemoryEntries(projectId, pageParam, signal),
     initialPageParam: null as string | null,
     getNextPageParam: (page) => page.next_page_token ?? undefined,
-    retry: false,
+    retry: retryTransient(2),
   });
   const entry = useQuery({
     queryKey: factoryKeys.memoryEntry(projectId, selectedPath),
@@ -51,7 +52,7 @@ export function FactoryProjectMemory({
       selectedPath === null
         ? skipToken
         : ({ signal }) => getFactoryMemoryEntry(projectId, selectedPath, signal),
-    retry: false,
+    retry: retryTransient(2),
   });
   const treeEntries = useMemo(() => {
     const entryPaths =

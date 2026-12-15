@@ -114,7 +114,6 @@
   "web/src/shell/AppShell.tsx": 1,
   "web/src/shell/ContentSearchPanel.tsx": 1,
   "web/src/shell/CreatedBySession.tsx": 1,
-  "web/src/shell/Sidebar.tsx": 1,
   "web/src/shell/WorkspaceFolderTree.tsx": 2,
   "web/src/shell/githubSignInCommand.ts": 1,
   "web/src/shell/goToFile/useGoToFileTextSearch.ts": 1,

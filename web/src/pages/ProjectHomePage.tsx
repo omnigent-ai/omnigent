@@ -1,5 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import { getProject, projectByIdKey } from "@/lib/projectsApi";
+import { retryTransient } from "@/lib/queryRetry";
 import { ProjectFileViewerHost } from "@/projectHome/ProjectFileViewer";
 import { useCallback, useEffect, type KeyboardEvent, type ReactNode } from "react";
 import { PageScroll } from "@/components/PageScroll";
@@ -49,7 +50,7 @@ export function ProjectHomePage() {
     queryFn: () => getProject(projectId!),
     enabled: projectId !== null && !owner,
     staleTime: 30_000,
-    retry: false,
+    retry: retryTransient(2),
   });
   const location = useLocation();
   const navigate = useNavigate();

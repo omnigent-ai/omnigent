@@ -34,6 +34,12 @@ export function isRetryableRequestError(error: unknown): boolean {
   return true;
 }
 
+/** Retry transient request failures up to the caller's limit. */
+export function retryTransient(maxRetries: number) {
+  return (failureCount: number, error: unknown): boolean =>
+    failureCount < maxRetries && isRetryableRequestError(error);
+}
+
 /**
  * Delay before retry number `failureCount + 1`; the default `retryDelay` for
  * every query.

@@ -1,7 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { ApiError } from "./sessionsApi";
-import { APP_QUERY_DEFAULTS, isRetryableRequestError, queryRetryDelay } from "./queryRetry";
+import {
+  APP_QUERY_DEFAULTS,
+  isRetryableRequestError,
+  queryRetryDelay,
+  retryTransient,
+} from "./queryRetry";
 import { noteRateLimited, resetRateLimitWindowForTests } from "./throttleWindow";
 
 afterEach(() => {
@@ -26,6 +31,25 @@ describe("isRetryableRequestError", () => {
   it("keeps retrying network failures and errors without a status", () => {
     expect(isRetryableRequestError(new TypeError("Failed to fetch"))).toBe(true);
     expect(isRetryableRequestError(new Error("500 Internal Server Error"))).toBe(true);
+  });
+});
+
+describe("retryTransient", () => {
+  it.each([0, 1, 2])("caps transient retries at %i", (maxRetries) => {
+    const retry = retryTransient(maxRetries);
+    for (const error of [
+      new ApiError("Unavailable", 503, null),
+      new ApiError("Throttled", 429, null),
+      new TypeError("Failed to fetch"),
+    ]) {
+      for (let failureCount = 0; failureCount <= maxRetries + 1; failureCount++) {
+        expect(retry(failureCount, error)).toBe(failureCount < maxRetries);
+      }
+    }
+  });
+
+  it.each([403, 404])("does not retry HTTP %i even below the cap", (status) => {
+    expect(retryTransient(2)(0, new ApiError("Refused", status, null))).toBe(false);
   });
 });
 

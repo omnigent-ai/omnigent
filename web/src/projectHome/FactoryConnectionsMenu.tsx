@@ -1,5 +1,6 @@
 import { lazy, Suspense, useId, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
+import { retryTransient } from "@/lib/queryRetry";
 import { PlugIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
@@ -72,7 +73,7 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
     queryKey: factoryKeys.connections(props.projectId),
     queryFn: () => getProjectConnections(props.projectId),
     enabled: factoryOn && open && !props.owner,
-    retry: false,
+    retry: retryTransient(2),
     staleTime: 30_000,
   });
   if (slackOpen && (!factoryOn || !props.slackAvailable)) setSlackOpen(false);

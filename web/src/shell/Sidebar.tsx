@@ -27,6 +27,7 @@ import { GridSidebar } from "@/grid/GridWorkspace";
 import { GridDropTargets, SPLIT_EDGES, type GridDropTarget } from "@/grid/GridDropTargets";
 import { gridSessionIds, splitGrid } from "@/grid/gridLayout";
 import { getCurrentUserId } from "@/lib/identity";
+import { retryTransient } from "@/lib/queryRetry";
 import { withBasePath } from "@/lib/basePath";
 import { attachBrowserView, detachBrowserViews } from "@/lib/browserViewAttachment";
 import { sessionIdAtPath } from "@/lib/sessionRoutes";
@@ -2963,7 +2964,7 @@ function ConversationList({
       queryKey: ["conversation-backfill", id],
       queryFn: () => fetchConversationById(id, draftQueryClient),
       staleTime: 30_000,
-      retry: 2,
+      retry: retryTransient(2),
     })),
     combine: (queries) =>
       queries.flatMap((query, index) =>
@@ -3569,7 +3570,7 @@ function ConversationList({
     queryFn: () => getProject(openProjectId!),
     enabled: false,
     staleTime: 30_000,
-    retry: false,
+    retry: retryTransient(2),
   });
   const temporarySharedProject =
     multiUser &&

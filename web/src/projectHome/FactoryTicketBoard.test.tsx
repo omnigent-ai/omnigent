@@ -3277,7 +3277,7 @@ describe("Factory Summary navigation", () => {
         if (path !== `${memoryBase}/entries`) return undefined;
         if (url.searchParams.has("page_token") && failNextPage) {
           failNextPage = false;
-          return [503, { detail: "Memory page temporarily unavailable" }];
+          return [403, { detail: "Memory page access denied" }];
         }
         return [
           200,
@@ -3316,7 +3316,7 @@ describe("Factory Summary navigation", () => {
     expect.soft(screen.getByRole("heading", { name: "/project/notes" })).toHaveFocus();
     await screen.findByText("Loading memory…");
     await waitFor(() => expect(finishEntry).toBeTypeOf("function"));
-    await act(async () => finishEntry!([503, { detail: "Memory temporarily unavailable" }]));
+    await act(async () => finishEntry!([403, { detail: "Memory access denied" }]));
     fireEvent.click(await screen.findByRole("button", { name: "Retry memory" }));
     const text = await screen.findByText(literalText);
     expect(text.tagName).toBe("PRE");
