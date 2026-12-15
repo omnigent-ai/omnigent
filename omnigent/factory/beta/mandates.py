@@ -191,12 +191,13 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             runtime.beta.delete_doc(caller.project.id, "mandate_proposal", proposal_id)
             outcome: Outcome = "accepted" if mandate == text else "edited"
             _record_outcome(runtime, caller.project.id, proposal_id, outcome)
-            return project
+            return project, outcome == "edited"
 
-        project = await asyncio.to_thread(save)
+        project, saved_edit = await asyncio.to_thread(save)
         # Running sessions get the accepted mandate, as with a settings edit.
         refresh_after_project_text_edit(request.app, project)
-        return {"accepted": True}
+        # Says whether the edit was saved: a server without edited accepts drops the text.
+        return {"accepted": True, "edited": saved_edit}
 
     @router.post(path + "/{proposal_id}/dismiss")
     async def dismiss(

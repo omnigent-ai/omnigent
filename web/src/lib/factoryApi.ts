@@ -1546,7 +1546,7 @@ export function acceptMandateProposal(
   projectId: string,
   proposalId: string,
   edited?: string,
-): Promise<{ accepted: boolean }> {
+): Promise<{ accepted: boolean; edited?: boolean }> {
   const path = mandateProposalPath(projectId, proposalId, "accept");
   return edited === undefined
     ? request(path, { method: "POST" })

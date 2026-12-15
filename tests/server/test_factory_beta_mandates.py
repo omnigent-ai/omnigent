@@ -33,7 +33,10 @@ async def test_propose_list_accept_and_dismiss(make: Any, db_uri: str) -> None:
     assert proposal.status_code == 200, proposal.text
     key = proposal.json()["id"]
     assert (await client.get(path)).json()["items"][0]["text"] == "Keep changes small."
-    assert (await client.post(f"{path}/{key}/accept")).json() == {"accepted": True}
+    assert (await client.post(f"{path}/{key}/accept")).json() == {
+        "accepted": True,
+        "edited": False,
+    }
     stored = SqlAlchemyProjectStore(db_uri).get(project, user_id=None)
     assert stored is not None and stored.config["factory"]["mandate"] == "Keep changes small."
     assert (await client.get(path)).json()["items"] == []
@@ -148,12 +151,15 @@ async def test_a_proposal_reports_how_it_was_resolved(make: Any, db_uri: str) ->
 
     accepted = (await client.post(path, json={"text": "Ship weekly."})).json()["id"]
     assert await state(accepted) == "pending"
-    assert (await client.post(f"{path}/{accepted}/accept")).json() == {"accepted": True}
+    assert (await client.post(f"{path}/{accepted}/accept")).json() == {
+        "accepted": True,
+        "edited": False,
+    }
     assert await state(accepted) == "accepted"
 
     edited = (await client.post(path, json={"text": "Ship daily."})).json()["id"]
     response = await client.post(f"{path}/{edited}/accept", json={"text": "Ship every day."})
-    assert response.status_code == 200, response.text
+    assert response.json() == {"accepted": True, "edited": True}, response.text
     assert await state(edited) == "edited"
     stored = SqlAlchemyProjectStore(db_uri).get(project, user_id=None)
     assert stored is not None and stored.config["factory"]["mandate"] == "Ship every day."
@@ -202,7 +208,10 @@ async def test_a_refused_outcome_write_still_accepts(
         return real_put(project_id, kind, *args, **kwargs)
 
     monkeypatch.setattr(beta, "put_doc", refuse_outcomes)
-    assert (await client.post(f"{path}/{key}/accept")).json() == {"accepted": True}
+    assert (await client.post(f"{path}/{key}/accept")).json() == {
+        "accepted": True,
+        "edited": False,
+    }
     assert (await client.get(f"{path}/{key}")).json()["state"] == "unknown"
     stored = SqlAlchemyProjectStore(db_uri).get(project, user_id=None)
     assert stored is not None and stored.config["factory"]["mandate"] == "Ship weekly."

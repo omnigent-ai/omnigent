@@ -149,20 +149,23 @@ export function MandateProposalCard({
     if (next !== "dismissed")
       void client.invalidateQueries({ queryKey: factoryKeys.settings(tracked) });
   };
+  const [editDropped, setEditDropped] = useState(false);
   const resolve = useMutation({
     mutationFn: async (action: { accept: boolean; edited?: string }) => {
-      if (action.accept) await acceptMandateProposal(tracked!, proposalId!, action.edited);
-      else await dismissMandateProposal(tracked!, proposalId!);
+      if (!action.accept) {
+        await dismissMandateProposal(tracked!, proposalId!);
+        return "dismissed" as const;
+      }
+      const result = await acceptMandateProposal(tracked!, proposalId!, action.edited);
+      // Only the server's word counts: one without edited accepts saves the proposal as is.
+      return result.edited === true ? ("edited" as const) : ("accepted" as const);
     },
-    onSuccess: (_result, action) => {
+    onSuccess: (outcome, action) => {
       setEditing(false);
-      settle(
-        !action.accept
-          ? "dismissed"
-          : action.edited === undefined || action.edited === text
-            ? "accepted"
-            : "edited",
+      setEditDropped(
+        outcome === "accepted" && action.edited !== undefined && action.edited !== text,
       );
+      settle(outcome);
     },
     // Someone may have resolved it elsewhere meanwhile; the list and its state say how.
     onError: () => {
@@ -260,6 +263,11 @@ export function MandateProposalCard({
       )}
       {editing && tooLarge && (
         <p className="text-sm text-destructive">Too long for a mandate. Shorten it to save.</p>
+      )}
+      {editDropped && (
+        <p role="alert" className="text-sm text-destructive">
+          The server saved the proposal without your edits. Open Edit mandate to apply them.
+        </p>
       )}
       {resolve.isError && (
         <p role="alert" className="text-sm text-destructive">

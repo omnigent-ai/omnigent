@@ -56,7 +56,11 @@ interface Proposal {
 }
 
 /** Serves the project's settings, its pending proposals and resolved states. */
-function serve({ level = LEVEL_MANAGE, pending = [PROPOSAL] as string[] } = {}) {
+function serve({
+  level = LEVEL_MANAGE,
+  pending = [PROPOSAL] as string[],
+  editedAccepts = true,
+} = {}) {
   const state = {
     mandate: "## Goals\nShip weekly.",
     proposals: pending.map((id, index): Proposal => ({
@@ -96,17 +100,13 @@ function serve({ level = LEVEL_MANAGE, pending = [PROPOSAL] as string[] } = {}) 
           return json({ id, state: listed ? "pending" : (state.outcomes.get(id!) ?? "unknown") });
         if (!listed) return json({ error: { code: "not_found", message: "Not found" } }, 404);
         state.proposals = state.proposals.filter((item) => item !== listed);
-        const edited = (body as { text?: string } | undefined)?.text;
+        // A server from before edited accepts ignores the text and says nothing of it.
+        const edited = editedAccepts ? (body as { text?: string } | undefined)?.text : undefined;
+        const saved = edited !== undefined && edited !== listed.text;
         if (verb === "accept") state.mandate = edited ?? listed.text;
-        state.outcomes.set(
-          id!,
-          verb === "dismiss"
-            ? "dismissed"
-            : edited && edited !== listed.text
-              ? "edited"
-              : "accepted",
-        );
-        return json(verb === "accept" ? { accepted: true } : { dismissed: true });
+        state.outcomes.set(id!, verb === "dismiss" ? "dismissed" : saved ? "edited" : "accepted");
+        if (verb === "dismiss") return json({ dismissed: true });
+        return json(editedAccepts ? { accepted: true, edited: saved } : { accepted: true });
       }
       throw new Error(`Unexpected request: ${method} ${url.pathname}`);
     }),
@@ -214,6 +214,22 @@ describe("the mandate proposal card", () => {
       },
     ]);
     expect(server.mandate).toBe("## Goals\nShip every day.");
+  });
+
+  it("says so when a server from before edited accepts saves the proposal as is", async () => {
+    const server = serve({ editedAccepts: false });
+    renderTranscript([proposeCall()]);
+    await statusOf("Waiting for review");
+    fireEvent.click(within(card()).getByRole("button", { name: "Edit" }));
+    fireEvent.change(within(card()).getByRole("textbox", { name: "Edited mandate" }), {
+      target: { value: "## Goals\nShip every day." },
+    });
+    fireEvent.click(within(card()).getByRole("button", { name: "Save as mandate" }));
+    await statusOf("Accepted");
+    expect(within(card()).getByRole("alert")).toHaveTextContent(
+      "The server saved the proposal without your edits.",
+    );
+    expect(server.mandate).toBe("## Goals\nShip daily.");
   });
 
   it("dismisses the proposal and leaves the mandate", async () => {
