@@ -32,23 +32,25 @@ export interface HostReviewerSearch {
   searching: boolean;
 }
 
-/** The host's answer as what the picker keeps; null for one it can't read. */
+/**
+ * The host's answer, `{ data: [{ login, kind, name }], has_more }`, as what the picker keeps;
+ * null for one it can't read. Teams come by slug, as `login`.
+ */
 export function parseReviewerSearch(answer: unknown): ReviewerSearchFound | null {
   if (typeof answer !== "object" || answer === null) return null;
-  const { users, teams } = answer as { users?: unknown; teams?: unknown };
-  if (!Array.isArray(users)) return null;
-  const entries = (value: unknown, key: "login" | "slug") =>
-    (Array.isArray(value) ? value : []).flatMap((item: unknown) => {
-      const record =
-        typeof item === "object" && item !== null ? (item as Record<string, unknown>) : {};
-      const id = record[key];
-      const name = typeof record.name === "string" ? record.name : null;
-      return typeof id === "string" && id ? [{ id, name }] : [];
-    });
-  return {
-    people: entries(users, "login").map(({ id, name }) => ({ login: id, name })),
-    teams: entries(teams, "slug").map(({ id, name }) => ({ slug: id, name })),
-  };
+  const { data } = answer as { data?: unknown };
+  if (!Array.isArray(data)) return null;
+  const people: { login: string; name: string | null }[] = [];
+  const teams: { slug: string; name: string | null }[] = [];
+  for (const item of data as unknown[]) {
+    if (typeof item !== "object" || item === null) continue;
+    const { login, kind, name } = item as Record<string, unknown>;
+    if (typeof login !== "string" || !login) continue;
+    const display = typeof name === "string" && name ? name : null;
+    if (kind === "user") people.push({ login, name: display });
+    else if (kind === "team") teams.push({ slug: login, name: display });
+  }
+  return { people, teams };
 }
 
 function candidatesOf(found: ReviewerSearchFound): PullRequestReviewCandidate[] {
@@ -83,13 +85,19 @@ export function useHostReviewerSearch(
   const active = enabled && offered && repository !== "";
   const search = useQuery({
     queryKey: ["github-reviewer-search", "host", conversationId, prUrl, typed.toLowerCase()],
-    queryFn: async () =>
+    // A newer query cancels this one's call.
+    queryFn: async ({ signal }) =>
       parseReviewerSearch(
-        await readPullRequestRpc<unknown>(conversationId, "searchReviewers", (client) =>
-          client.searchReviewers({ prUrl, text: typed, pageSize: REVIEWER_SEARCH_PAGE_SIZE }),
+        await readPullRequestRpc<unknown>(
+          conversationId,
+          "searchReviewers",
+          (client) =>
+            client.searchReviewers({ prUrl, text: typed, pageSize: REVIEWER_SEARCH_PAGE_SIZE }),
+          signal,
         ),
       ),
-    enabled: active && typed.length <= 256,
+    // Nothing typed lists the repository's candidates with no search.
+    enabled: active && typed !== "" && typed.length <= 256,
     retry: false,
     staleTime: 60_000,
   });
@@ -112,6 +120,6 @@ export function useHostReviewerSearch(
   }, [active, host, repository, found]);
   return {
     candidates,
-    searching: active && (search.isFetching || typed !== query.trim()),
+    searching: active && query.trim() !== "" && (search.isFetching || typed !== query.trim()),
   };
 }

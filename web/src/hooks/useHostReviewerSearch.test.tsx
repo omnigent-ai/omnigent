@@ -67,10 +67,14 @@ describe("useHostReviewerSearch", () => {
       ],
       teams: [],
     });
+    // The host's SearchReviewers answer, as omnigent/runner/github_search.py shapes it.
     host.read.mockResolvedValue({
       object: "list",
-      users: [{ login: "octo", name: "Octo Cat" }],
-      teams: [{ slug: "core", name: "Core" }],
+      data: [
+        { login: "octo", kind: "user", name: "Octo Cat" },
+        { login: "core", kind: "team", name: "Core" },
+      ],
+      has_more: false,
     });
     const { result } = renderHook(() => useHostReviewerSearch("s1", PR, "oc", true), {
       wrapper,
@@ -90,6 +94,38 @@ describe("useHostReviewerSearch", () => {
     expect(searchReviewers).toHaveBeenCalledWith({ prUrl: PR, text: "oc", pageSize: 20 });
   });
 
+  it("searches nothing until something is typed", async () => {
+    const { result } = renderHook(() => useHostReviewerSearch("s1", PR, "  ", true), {
+      wrapper,
+    });
+    await new Promise((resolve) => {
+      setTimeout(resolve, 300);
+    });
+    expect(host.read).not.toHaveBeenCalled();
+    expect(result.current.searching).toBe(false);
+  });
+
+  it("cancels a search once newer typing settles, and searches that once", async () => {
+    const signals: AbortSignal[] = [];
+    host.read.mockImplementation(
+      (_session: string, _method: string, _call: unknown, signal: AbortSignal) => {
+        signals.push(signal);
+        return new Promise(() => {});
+      },
+    );
+    const { rerender } = renderHook(({ query }) => useHostReviewerSearch("s1", PR, query, true), {
+      wrapper,
+      initialProps: { query: "oc" },
+    });
+    await waitFor(() => expect(host.read).toHaveBeenCalledTimes(1), { timeout: 2000 });
+    rerender({ query: "oct" });
+    rerender({ query: "octo" });
+    await waitFor(() => expect(host.read).toHaveBeenCalledTimes(2), { timeout: 2000 });
+    expect(host.read.mock.calls.map(([, , call]) => typeof call)).toEqual(["function", "function"]);
+    expect(signals[0].aborted).toBe(true);
+    expect(signals[1].aborted).toBe(false);
+  });
+
   it("reads nothing while closed or where the host doesn't search", async () => {
     renderHook(() => useHostReviewerSearch("s1", PR, "oc", false), { wrapper });
     host.serves = false;
@@ -105,13 +141,23 @@ describe("useHostReviewerSearch", () => {
 });
 
 describe("parseReviewerSearch", () => {
-  it("keeps well-formed people and teams and refuses an answer without users", () => {
-    expect(parseReviewerSearch({ teams: [] })).toBeNull();
+  it("reads the host's people and teams and refuses an answer without a list", () => {
+    expect(parseReviewerSearch({ object: "list", has_more: false })).toBeNull();
     expect(
       parseReviewerSearch({
-        users: [{ login: "octo" }, { login: 3 }, null],
-        teams: [{ slug: "core", name: 1 }],
+        object: "list",
+        data: [
+          { login: "octo", kind: "user", name: "Octo Cat" },
+          { login: "core", kind: "team", name: 1 },
+          { login: 3, kind: "user" },
+          { login: "ghost", kind: "bot" },
+          null,
+        ],
+        has_more: true,
       }),
-    ).toEqual({ people: [{ login: "octo", name: null }], teams: [{ slug: "core", name: null }] });
+    ).toEqual({
+      people: [{ login: "octo", name: "Octo Cat" }],
+      teams: [{ slug: "core", name: null }],
+    });
   });
 });
