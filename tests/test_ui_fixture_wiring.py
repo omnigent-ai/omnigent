@@ -160,3 +160,27 @@ def test_codex(native_codex_mock_session):
     result.stdout.fnmatch_lines(["*managed ANTHROPIC_BASE_URL overrides the mock provider*"])
     assert "private.example" not in result.stdout.str()
     assert "secret" not in result.stdout.str()
+
+
+def test_failed_artifact_capture_notes_the_error_without_raising(tmp_path: Path) -> None:
+    """A failed evidence write is recorded on the test report, and the hook still returns."""
+    from types import SimpleNamespace
+
+    from tests.e2e_ui import conftest as fixtures
+
+    blocker = tmp_path / "blocker"
+    blocker.write_text("a file, not a directory", encoding="utf-8")
+    item = SimpleNamespace(
+        stash=pytest.Stash(),
+        fixturenames=["live_server"],
+        funcargs={"output_path": str(blocker / "case")},
+    )
+    item.stash[fixtures._TEST_LOG_START_KEY] = fixtures._TestLogStart(
+        offsets={}, respawns_before=0
+    )
+    report = SimpleNamespace(sections=[])
+
+    fixtures._capture_shared_server_failure_artifacts(item, report)
+
+    assert report.sections
+    assert "mkdir" in report.sections[0][1]

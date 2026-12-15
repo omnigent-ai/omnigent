@@ -45,6 +45,7 @@ import socket
 import subprocess
 import sys
 import time
+import traceback
 import warnings
 from collections.abc import Callable, Generator, Iterator
 from dataclasses import dataclass
@@ -65,7 +66,7 @@ from playwright.sync_api import (
     expect,
 )
 
-from omnigent.process_logging import PROCESS_LOG_FILE_ENV_VAR
+from omnigent.process_logging import PROCESS_LOG_FILE_ENV_VAR, process_log_dir
 from tests._helpers.compat import (
     COMPAT_SERVER_VERSION_ENV,
     apply_runner_env,
@@ -1152,6 +1153,8 @@ def live_server(
     # OMNIGENT_RUNNER_TUNNEL_TOKEN lets the server accept
     # exactly the sibling runner's WebSocket tunnel.
     mock_url = mock_llm_server_url
+    # Under the session data dir's logs, where existing log readers already look.
+    server_process_log = process_log_dir("server") / f"server-{server_tmp.name}.log"
     env: dict[str, str] = {
         **os.environ,
         "OMNIGENT_RUNNER_TUNNEL_TOKEN": binding_token,
@@ -1172,7 +1175,7 @@ def live_server(
         # stale (or absent) bundle ships in its own site-packages.
         "OMNIGENT_WEB_UI_DIST": str(_BUILD_OUTPUT),
         # Product logs go to this file, not stdio, unless stderr is a terminal.
-        PROCESS_LOG_FILE_ENV_VAR: str(server_tmp / "server-process.log"),
+        PROCESS_LOG_FILE_ENV_VAR: str(server_process_log),
     }
     # In normal runs, prepend the worktree so the server imports from the
     # checked-out source. In compat mode (OMNIGENT_COMPAT_SERVER_PYTHON set),
@@ -1246,6 +1249,7 @@ def live_server(
     # the server is ready, so launching them concurrently is safe.
     runner_log_path = server_tmp / "runner.log"
     runner_log_handle = open(runner_log_path, "w")  # noqa: SIM115
+    runner_process_log = process_log_dir("runner") / f"runner-{server_tmp.name}.log"
     runner_env = {
         **os.environ,
         "PYTHONPATH": f"{_REPO_ROOT}{os.pathsep}{os.environ.get('PYTHONPATH', '')}",
@@ -1258,7 +1262,7 @@ def live_server(
         # these the openai SDK falls back to real OpenAI, which fails.
         "OPENAI_BASE_URL": f"{mock_url}/v1",
         "OPENAI_API_KEY": "mock-key",
-        PROCESS_LOG_FILE_ENV_VAR: str(server_tmp / "runner-process.log"),
+        PROCESS_LOG_FILE_ENV_VAR: str(runner_process_log),
     }
     runner_proc = subprocess.Popen(
         [runner_executable(), "-m", "omnigent.runner._entry"],
@@ -1338,9 +1342,10 @@ def live_server(
     # Exposed so a test can seed a committed transcript straight into the
     # store (see :func:`seed_committed_turn`) instead of driving the LLM.
     _server_state["database_uri"] = f"sqlite:///{db_path}"
-    # Failure artifacts read this generation's logs and any respawned runner's.
-    _server_state["log_dir"] = server_tmp
-    _server_state["respawn_log_dirs"] = []
+    # Failure artifacts read these log files; respawned runners append theirs.
+    _server_state["server_process_log"] = server_process_log
+    _server_state["shared_runner_logs"] = _RunnerLogFiles(server_tmp, runner_process_log)
+    _server_state["respawn_runner_logs"] = []
 
     def _restart_server() -> None:
         """Replace only the server process, preserving its runner and database."""
@@ -1542,7 +1547,10 @@ def _ensure_runner_online(
     binding_token = str(_server_state["binding_token"])
     mock_url = str(_server_state.get("mock_llm_url", ""))
     runner_tmp = tmp_path_factory.mktemp("e2e_ui_respawn_runner")
-    cast(list[Path], _server_state.setdefault("respawn_log_dirs", [])).append(runner_tmp)
+    runner_process_log = process_log_dir("runner") / f"runner-{runner_tmp.name}.log"
+    cast(list[_RunnerLogFiles], _server_state.setdefault("respawn_runner_logs", [])).append(
+        _RunnerLogFiles(runner_tmp, runner_process_log)
+    )
     log_path = runner_tmp / "runner.log"
     log_handle = open(log_path, "w")  # noqa: SIM115 — fd dup'd into child; closed below
     env = {
@@ -1552,7 +1560,7 @@ def _ensure_runner_online(
         "OMNIGENT_RUNNER_TUNNEL_BINDING_TOKEN": binding_token,
         "OMNIGENT_RUNNER_PARENT_PID": str(os.getpid()),
         "RUNNER_SERVER_URL": base_url,
-        PROCESS_LOG_FILE_ENV_VAR: str(runner_tmp / "runner-process.log"),
+        PROCESS_LOG_FILE_ENV_VAR: str(runner_process_log),
         # Mirror the live_server runner's mock-LLM routing so the
         # respawned runner's harness also hits the mock.
         **(
@@ -2482,39 +2490,74 @@ def _stop_recorded_context(item: pytest.Item) -> None:
 
 
 _FAILURE_LOG_TAIL_BYTES = 2 * 1024 * 1024
+_FAILURE_ERROR_FILE = "failure-artifacts-error.txt"
 
 
 @dataclass(frozen=True)
-class _SharedServerFailureContext:
-    """Where a test's failure evidence goes, and which respawned runners are its own."""
+class _RunnerLogFiles:
+    """A runner's stdio capture directory and the structured log file it writes."""
 
-    output_dir: Path
-    respawn_dirs_before: int
+    stdio_dir: Path
+    process_log: Path
 
 
-_FAILURE_CONTEXT_KEY = pytest.StashKey[_SharedServerFailureContext]()
+@dataclass(frozen=True)
+class _TestLogStart:
+    """Shared-server log sizes when a test began, so a failure copies only its own lines."""
+
+    offsets: dict[Path, int]
+    respawns_before: int
+
+
+_TEST_LOG_START_KEY = pytest.StashKey[_TestLogStart]()
+
+
+def _file_size(path: Path) -> int:
+    try:
+        return path.stat().st_size
+    except OSError:
+        return 0
+
+
+def _respawn_runner_logs() -> list[_RunnerLogFiles]:
+    return cast(list[_RunnerLogFiles], _server_state.get("respawn_runner_logs", []))
+
+
+def _shared_log_sources() -> list[tuple[str, Path]]:
+    """Name and path of each log the shared server and its runner write."""
+    shared = _server_state.get("shared_runner_logs")
+    if shared is None:
+        return []
+    runner_logs = cast(_RunnerLogFiles, shared)
+    sources = [
+        (f"shared-{path.name}", path) for path in sorted(runner_logs.stdio_dir.glob("*.log"))
+    ]
+    sources.append(("shared-server-process.log", cast(Path, _server_state["server_process_log"])))
+    sources.append(("shared-runner-process.log", runner_logs.process_log))
+    return sources
 
 
 @pytest.fixture(autouse=True)
-def _shared_server_failure_context(request: pytest.FixtureRequest, output_path: str) -> None:
-    """Record the test's Playwright output dir and how many runners respawned before it."""
-    request.node.stash[_FAILURE_CONTEXT_KEY] = _SharedServerFailureContext(
-        output_dir=Path(output_path),
-        respawn_dirs_before=len(_respawn_log_dirs()),
+def _shared_server_log_start(request: pytest.FixtureRequest) -> None:
+    """Record shared-server log sizes and respawn count, so a failure copies this test's lines."""
+    request.node.stash[_TEST_LOG_START_KEY] = _TestLogStart(
+        offsets={path: _file_size(path) for _, path in _shared_log_sources()},
+        respawns_before=len(_respawn_runner_logs()),
     )
 
 
-def _respawn_log_dirs() -> list[Path]:
-    return cast(list[Path], _server_state.get("respawn_log_dirs", []))
+def _write_log_tail(target: Path, source: Path, start_offset: int = 0) -> None:
+    """Copy up to ``_FAILURE_LOG_TAIL_BYTES`` of ``source`` written after ``start_offset``.
 
-
-def _write_log_tail(target: Path, source: Path) -> None:
-    """Copy the last ``_FAILURE_LOG_TAIL_BYTES`` of ``source``, starting at a whole line."""
+    A file shorter than ``start_offset`` was truncated, so its tail is copied instead.
+    A cut at the cap starts at a whole line."""
     try:
         with source.open("rb") as handle:
-            offset = max(0, handle.seek(0, os.SEEK_END) - _FAILURE_LOG_TAIL_BYTES)
+            size = handle.seek(0, os.SEEK_END)
+            begin = start_offset if start_offset <= size else 0
+            offset = max(begin, size - _FAILURE_LOG_TAIL_BYTES)
             handle.seek(offset)
-            if offset:
+            if offset > begin:
                 handle.readline()
             target.write_bytes(handle.read())
     except OSError as exc:
@@ -2542,7 +2585,7 @@ def _write_session_status(target: Path, base_url: str, session_id: str) -> None:
     for name, (url, params) in endpoints.items():
         try:
             response = httpx.get(url, params=params, timeout=5)
-        except httpx.HTTPError as exc:
+        except Exception as exc:  # one failed probe must not hide the others
             snapshot[name] = {"error": f"{type(exc).__name__}: {exc}"}
             continue
         snapshot[name] = {
@@ -2554,23 +2597,46 @@ def _write_session_status(target: Path, base_url: str, session_id: str) -> None:
 
 def _write_shared_server_failure_artifacts(item: pytest.Item) -> None:
     """Copy this test's shared-server logs and session status into its Playwright output dir."""
-    context = item.stash.get(_FAILURE_CONTEXT_KEY, None)
-    shared_log_dir = _server_state.get("log_dir")
-    if context is None or shared_log_dir is None or "live_server" not in item.fixturenames:
+    start = item.stash.get(_TEST_LOG_START_KEY, None)
+    output_path = item.funcargs.get("output_path")
+    if start is None or output_path is None or "live_server" not in item.fixturenames:
         return
-    context.output_dir.mkdir(parents=True, exist_ok=True)
-    log_dirs = [("shared", cast(Path, shared_log_dir))]
-    log_dirs += [
-        (f"respawn-{index}", log_dir)
-        for index, log_dir in enumerate(_respawn_log_dirs()[context.respawn_dirs_before :], 1)
-    ]
-    for prefix, log_dir in log_dirs:
-        for source in sorted(log_dir.glob("*.log")):
-            _write_log_tail(context.output_dir / f"{prefix}-{source.name}", source)
+    output_dir = Path(output_path)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    sources = _shared_log_sources()
+    for number, respawn in enumerate(_respawn_runner_logs()[start.respawns_before :], 1):
+        sources += [
+            (f"respawn-{number}-{path.name}", path)
+            for path in sorted(respawn.stdio_dir.glob("*.log"))
+        ]
+        sources.append((f"respawn-{number}-runner-process.log", respawn.process_log))
+    for name, source in sources:
+        _write_log_tail(output_dir / name, source, start.offsets.get(source, 0))
     native_session = item.funcargs.get("native_claude_mock_session")
     if native_session is not None:
         base_url, session_id = native_session
-        _write_session_status(context.output_dir / "session-status.json", base_url, session_id)
+        _write_session_status(output_dir / "session-status.json", base_url, session_id)
+
+
+def _capture_shared_server_failure_artifacts(item: pytest.Item, report: pytest.TestReport) -> None:
+    """Best-effort: a failed evidence write is noted on the report, never raised from the hook."""
+    try:
+        _write_shared_server_failure_artifacts(item)
+    except Exception:
+        message = traceback.format_exc()
+        report.sections.append(("Shared-server failure artifacts", message))
+        output_path = item.funcargs.get("output_path")
+        if output_path is None:
+            return
+        try:
+            (Path(output_path) / _FAILURE_ERROR_FILE).write_text(message, encoding="utf-8")
+        except Exception as write_exc:
+            report.sections.append(
+                (
+                    "Shared-server failure artifacts",
+                    f"could not write {_FAILURE_ERROR_FILE}: {write_exc}",
+                )
+            )
 
 
 @pytest.hookimpl(hookwrapper=True)
@@ -2594,7 +2660,7 @@ def pytest_runtest_makereport(
         report.outcome = "failed"
         report.longrepr = f"Selected sidecar test skipped: {report.longrepr}"
     if call.when == "call" and report.failed:
-        _write_shared_server_failure_artifacts(item)
+        _capture_shared_server_failure_artifacts(item, report)
     if call.when == "call" and _recording_requested(item):
         _stop_recorded_context(item)
 
