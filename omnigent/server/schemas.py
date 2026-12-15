@@ -5446,10 +5446,14 @@ class InjectionConsumedEvent(_SSEEventBase):
     :param injection_id: Correlation id the runner stamped on the
         forwarded injection, e.g. ``"inj_ab12cd34ef56"``. Matches the
         ``injection_id`` on the buffered message the runner drops.
+    :param delivery_unconfirmed: ``True`` when the harness may hold the
+        message but could not confirm it, so the runner tells the person to
+        check the native terminal instead of resending it.
     """
 
     type: Literal["injection.consumed"]
     injection_id: str
+    delivery_unconfirmed: bool = False
 
 
 class OutputFileDoneEvent(_SSEEventBase):

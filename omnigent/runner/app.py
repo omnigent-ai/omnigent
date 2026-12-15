@@ -963,6 +963,17 @@ class InstructionComposition:
 # Automatic notification retries can last 24 hours (notifications.PENDING_MAX_AGE_SECONDS).
 _TAKEN_STORED_TTL_S = 24 * 60 * 60
 _TAKEN_STORED_MAX = 256
+# A steer the harness may hold but could not confirm is not resent, so the person checks.
+_UNCONFIRMED_STEER_NOTICE = {
+    "source": "harness",
+    "code": "native_steer_delivery_unconfirmed",
+    "title": "Message delivery is unconfirmed",
+    "message": (
+        "A message sent while the agent was working may not have reached it, "
+        "and it was not sent again."
+    ),
+    "remediation": "Check the native terminal for the message before sending it again.",
+}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -4635,6 +4646,34 @@ def create_runner_app(
             },
         )
 
+    async def _post_unconfirmed_steer_notice(conv_id: str) -> None:
+        """Append the notice for a steer the harness may not have taken to the transcript."""
+        try:
+            resp = await server_client.post(
+                f"/v1/sessions/{conv_id}/events",
+                json={
+                    "type": "external_conversation_item",
+                    "data": {"item_type": "error", "item_data": dict(_UNCONFIRMED_STEER_NOTICE)},
+                },
+                timeout=10.0,
+            )
+            resp.raise_for_status()
+        except (httpx.HTTPError, RuntimeError):
+            _logger.warning(
+                "Failed to post the unconfirmed-steer notice for %s",
+                conv_id,
+                exc_info=True,
+                extra={"session_id": conv_id},
+            )
+
+    def _start_unconfirmed_steer_notice(conv_id: str) -> None:
+        """Post the unconfirmed-steer notice without holding up the turn's stream."""
+        notice = asyncio.get_running_loop().create_task(
+            _post_unconfirmed_steer_notice(conv_id), name=f"unconfirmed-steer-notice-{conv_id}"
+        )
+        _background_tasks.add(notice)
+        notice.add_done_callback(_background_tasks.discard)
+
     async def _persist_cancellation_items(
         conv_id: str,
         items: list[_JsonObject],
@@ -7968,6 +8007,8 @@ def create_runner_app(
                                                     "content": _m.get("content", []),
                                                 }
                                             )
+                                    if event.get("delivery_unconfirmed") is True:
+                                        _start_unconfirmed_steer_notice(conv_id)
                                     continue
                                 if _evt_type == "response.output_text.delta":
                                     delta = event.get("delta")
