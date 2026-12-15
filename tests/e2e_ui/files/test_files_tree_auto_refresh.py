@@ -91,6 +91,9 @@ def test_a_browser_turns_on_files_tree_auto_refresh_from_the_command_palette(
     root = _workspace_root(base_url, session_id)
     demo = _scratch_folder(request, root, ".auto-refresh-override")
     (demo / "before.md").write_text("listed when the tree opened\n")
+    info = httpx.get(f"{base_url}/v1/info", timeout=30.0)
+    info.raise_for_status()
+    assert info.json()["features"]["files_tree_auto_refresh"] is False
 
     page: Page = request.getfixturevalue("page")
     enable_quick_pick_palette(page)

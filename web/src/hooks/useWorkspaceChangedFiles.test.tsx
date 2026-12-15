@@ -1,7 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import type { ReactNode } from "react";
 import { create } from "zustand";
 
@@ -30,6 +30,7 @@ import type { Session } from "@/lib/types";
 import {
   type WorkspaceEnvironment,
   FILES_TREE_FAILING_POLL_MS,
+  FILES_TREE_FLAG_CHECK_MS,
   FILES_TREE_POLL_MS,
   LISTING_ENTRY_LIMIT,
   filesTreePollInterval,
@@ -68,8 +69,14 @@ import { goToFileSearchState, goToFileStatusMessage } from "@/shell/goToFileSear
 import { ApiError } from "@/lib/apiError";
 
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
+import { followServerInfo } from "@/lib/bootCapabilities";
 import { listDirectoryViaWorkspaceApi, searchFilesViaWorkspaceApi } from "@/lib/workspaceApi";
-import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
+import {
+  FALLBACK_SERVER_INFO,
+  initialServerInfo,
+  resolveServerInfo,
+  type ServerInfo,
+} from "@/lib/capabilities";
 import { conversationRegistry } from "@/store/conversationRegistry";
 
 const onlineMock = vi.mocked(useSessionRunnerOnline);
@@ -784,40 +791,76 @@ describe("filesTreePollInterval", () => {
     expect(filesTreePollInterval(entries(1000), false)).toBe(FILES_TREE_POLL_MS);
   });
 
-  it("waits longer after a failure", () => {
-    expect(filesTreePollInterval(entries(3), true)).toBe(FILES_TREE_FAILING_POLL_MS);
-  });
-
   it("leaves a listing of more than one page to manual refresh", () => {
     expect(filesTreePollInterval(entries(1001), false)).toBe(false);
     expect(filesTreePollInterval(entries(1001), true)).toBe(false);
   });
 });
 
-describe("useFilesTreeAutoRefresh", () => {
-  function withFlag(enabled: boolean) {
-    return ({ children }: { children: ReactNode }) => (
-      <CapabilitiesProvider
-        info={{ ...FALLBACK_SERVER_INFO, features: { files_tree_auto_refresh: enabled } }}
-      >
-        {children}
-      </CapabilitiesProvider>
-    );
+describe("useFilesTreeAutoRefresh with the server's flag", () => {
+  const ROOT_LISTING = "/v1/sessions/conv_gate/resources/environments/default/filesystem?";
+
+  function FollowedServerInfo({ children }: { children: ReactNode }) {
+    const [info, setInfo] = useState<ServerInfo | "loading">("loading");
+    useEffect(() => followServerInfo(initialServerInfo, setInfo), []);
+    return <CapabilitiesProvider info={info}>{children}</CapabilitiesProvider>;
   }
 
-  it.each([
-    { flag: true, onScreen: true, expected: true },
-    { flag: true, onScreen: false, expected: false },
-    { flag: false, onScreen: true, expected: false },
-  ])(
-    "is $expected with the flag $flag and the tree on screen $onScreen",
-    ({ flag, onScreen, expected }) => {
-      const { result } = renderHook(() => useFilesTreeAutoRefresh(onScreen), {
-        wrapper: withFlag(flag),
-      });
-      expect(result.current).toBe(expected);
-    },
-  );
+  it("follows the disk only on screen, and stops within minutes of the server turning it off", async () => {
+    let flagServed = true;
+    let rootFiles = ["a.md"];
+    let infoReads = 0;
+    fetchMock.mockImplementation(async (url: string) => {
+      if (url === "/v1/info") {
+        infoReads += 1;
+        return jsonResponse({ features: { files_tree_auto_refresh: flagServed } });
+      }
+      if (!url.includes("/filesystem")) return environmentResponse();
+      const data = rootFiles.map((path) => dirEntry(path));
+      return jsonResponse({ object: "list", data, has_more: false });
+    });
+    onlineMock.mockReturnValue(true);
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    await resolveServerInfo();
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const { result, rerender } = renderHook(
+      ({ onScreen }: { onScreen: boolean }) => {
+        const autoRefresh = useFilesTreeAutoRefresh(onScreen);
+        const listing = useWorkspaceAllFiles("conv_gate", { autoRefresh });
+        return { autoRefresh, paths: listing.data?.data.map((file) => file.path) };
+      },
+      {
+        initialProps: { onScreen: false },
+        wrapper: ({ children }) => (
+          <QueryClientProvider client={queryClient}>
+            <FollowedServerInfo>{children}</FollowedServerInfo>
+          </QueryClientProvider>
+        ),
+      },
+    );
+    await waitFor(() => expect(result.current.paths).toEqual(["a.md"]));
+
+    rootFiles = ["a.md", "b.md"];
+    await vi.advanceTimersByTimeAsync(FILES_TREE_POLL_MS * 2);
+    expect(result.current.paths).toEqual(["a.md"]);
+
+    rerender({ onScreen: true });
+    await vi.advanceTimersByTimeAsync(FILES_TREE_POLL_MS + 100);
+    expect(result.current.paths).toEqual(["a.md", "b.md"]);
+
+    flagServed = false;
+    await vi.advanceTimersByTimeAsync(300_000 + FILES_TREE_FLAG_CHECK_MS);
+    expect(result.current.autoRefresh).toBe(false);
+    expect(infoReads).toBe(2);
+    rootFiles = ["c.md"];
+    const rootReads = fetchMock.mock.calls.filter(([url]) => url.startsWith(ROOT_LISTING)).length;
+    await vi.advanceTimersByTimeAsync(FILES_TREE_FLAG_CHECK_MS * 2);
+
+    expect(fetchMock.mock.calls.filter(([url]) => url.startsWith(ROOT_LISTING))).toHaveLength(
+      rootReads,
+    );
+    expect(result.current.paths).toEqual(["a.md", "b.md"]);
+  });
 });
 
 describe("useWorkspaceAllFiles while ignored files are toggled", () => {

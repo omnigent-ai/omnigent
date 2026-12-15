@@ -25,7 +25,7 @@ import {
 } from "@tanstack/react-query";
 import { useSessionHostOnline, useSessionRunnerOnline } from "@/hooks/RunnerHealthProvider";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
-import { isFeatureEnabled } from "@/lib/capabilities";
+import { isFeatureEnabled, refreshServerInfoIfStale } from "@/lib/capabilities";
 import { useConversationEntryValue } from "@/hooks/useConversationEntryState";
 import { useSession } from "@/hooks/useSession";
 import { livenessRowFromSession, useSessionLiveness } from "@/hooks/useSessionLiveness";
@@ -488,6 +488,8 @@ export const LISTING_ENTRY_LIMIT = 50_000;
 export const FILES_TREE_POLL_MS = 5_000;
 /** The slower pace after a failed read, so an unreachable runner isn't asked every few seconds. */
 export const FILES_TREE_FAILING_POLL_MS = 30_000;
+/** How often a refreshing tree asks for server info older than its five-minute lifetime. */
+export const FILES_TREE_FLAG_CHECK_MS = 60_000;
 
 /**
  * When to re-read a Files tree listing next, or `false` to stop: a folder of more than one
@@ -503,11 +505,18 @@ export function filesTreePollInterval(
 
 /**
  * Whether the Files tree should re-read its listings on a timer: only while it is
- * `onScreen` and the `files_tree_auto_refresh` flag is on.
+ * `onScreen` and the `files_tree_auto_refresh` flag is on. While it is, stale server
+ * info is re-read, so turning the flag off on the server stops it within minutes.
  */
 export function useFilesTreeAutoRefresh(onScreen: boolean): boolean {
   const enabled = isFeatureEnabled(useServerInfo(), "files_tree_auto_refresh");
-  return onScreen && enabled;
+  const active = onScreen && enabled;
+  useEffect(() => {
+    if (!active) return;
+    const timer = setInterval(refreshServerInfoIfStale, FILES_TREE_FLAG_CHECK_MS);
+    return () => clearInterval(timer);
+  }, [active]);
+  return active;
 }
 
 /** A folder's entries; `cutOff` marks a listing that stopped with more entries past it. */
