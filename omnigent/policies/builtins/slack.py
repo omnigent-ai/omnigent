@@ -21,7 +21,8 @@ Without ``allow_private``, a channel listed by ID also waits for a lookup result
 which must show it is public: private channels and direct messages stay unread.
 The session's ``session_state`` keeps each looked-up channel's name and ID with
 what the lookup said about it, public or not, and an ID is readable only while the
-channel is still listed. Every Slack policy on a session shares those entries, so a
+channel is still listed: a result that shows the ID under a name the policy does
+not list drops its entry. Every Slack policy on a session shares those entries, so a
 policy that reads only public channels trusts an entry only when it says public,
 whichever policy recorded it.
 
@@ -366,10 +367,12 @@ def _record_looked_up_channels(
     if method not in CHANNEL_LOOKUP_METHODS:
         return None
     found: dict[str, str] = {}
+    observed: set[str] = set()
     for channel in _channels_in(parse_result_payload(event.get("data"))):
         channel_id = channel.get("id")
         if not isinstance(channel_id, str) or not _CHANNEL_ID.match(channel_id):
             continue
+        observed.add(channel_id)
         name = channel.get("name")
         visibility = _PUBLIC if _is_public(channel) else _NOT_PUBLIC
         entry = f"{name.lower() if isinstance(name, str) else ''}={channel_id}={visibility}"
@@ -380,10 +383,17 @@ def _record_looked_up_channels(
         [entry for entry in learned if isinstance(entry, str)] if isinstance(learned, list) else []
     )
     # Entries for channels no longer listed are dropped here, so the state stays
-    # bounded. A channel the result shows again keeps its place with what it says now.
-    listed = [
-        found.pop(_entry_fields(entry)[1], entry) for entry in known if _is_listed(entry, config)
-    ]
+    # bounded. A channel the result shows again keeps its place with what it says
+    # now, and is dropped when its name there is one the policy does not list.
+    listed = []
+    for entry in known:
+        channel_id = _entry_fields(entry)[1]
+        if not _is_listed(entry, config):
+            continue
+        if channel_id in found:
+            listed.append(found.pop(channel_id))
+        elif channel_id not in observed:
+            listed.append(entry)
     kept = (listed + sorted(found.values()))[-MAX_CHANNEL_NAME_IDS:]
     if kept == known:
         return None

@@ -246,6 +246,26 @@ async def test_a_channel_listed_by_name_is_readable_once_a_lookup_shows_its_id(
             PolicyAction.DENY
         )
 
+    # The channel is renamed, so the listed name no longer means that ID: a lookup
+    # showing the ID under its new name ends the read, public or private.
+    for renamed_private in (False, True):
+        store.set_session_state(conversation.id, state)
+        renamed = {"id": _WATCHED, "name": "restricted", "is_private": renamed_private}
+        again = await _engine(store, conversation.id, state, ["eng-support"]).evaluate(
+            EvaluationContext(
+                phase=Phase.TOOL_RESULT,
+                tool_name=_READ,
+                content={"result": json.dumps({"ok": True, "channel": renamed})},
+                request_data={"name": _READ, "arguments": {"endpoint": "conversations.info"}},
+            )
+        )
+        assert again.action == PolicyAction.ALLOW
+        after = store.get_conversation(conversation.id)
+        assert after is not None
+        assert dict(after.session_state).get(CHANNEL_NAME_IDS_STATE_KEY) == []
+        rebuilt = _engine(store, conversation.id, dict(after.session_state), ["eng-support"])
+        assert await _history(rebuilt, _WATCHED) == PolicyAction.DENY
+
 
 def test_only_a_lookup_result_teaches_a_channel_id() -> None:
     policy = slack_policy(read_channels=["eng-support"])
