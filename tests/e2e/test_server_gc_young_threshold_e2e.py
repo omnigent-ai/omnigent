@@ -31,12 +31,10 @@ on both servers, and each seeded session must read back exactly what was appende
 from __future__ import annotations
 
 import asyncio
-import io
 import json
 import os
 import subprocess
 import sys
-import tarfile
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -48,6 +46,7 @@ import pytest
 import yaml
 
 from tests._helpers.live_server import isolated_local_server
+from tests._helpers.session import bundle_files, post_session_bundle
 
 pytestmark = pytest.mark.skipif(
     sys.platform == "win32", reason="the probe answers through files in a POSIX temp dir"
@@ -171,13 +170,7 @@ def _agent_bundle(name: str) -> bytes:
         "prompt": "You are a terse test assistant.",
         "executor": {"harness": "openai-agents", "model": "mock-model", "profile": ""},
     }
-    buffer = io.BytesIO()
-    with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
-        data = yaml.safe_dump(config).encode()
-        info = tarfile.TarInfo(f"{name}.yaml")
-        info.size = len(data)
-        tar.addfile(info, io.BytesIO(data))
-    return buffer.getvalue()
+    return bundle_files({f"{name}.yaml": yaml.safe_dump(config).encode()})
 
 
 def _external_item(session_index: int, index: int) -> dict[str, Any]:
@@ -231,11 +224,7 @@ class ServerRun:
 async def _seed(client: httpx.AsyncClient, bundle: bytes) -> list[str]:
     session_ids = []
     for _ in range(SESSIONS):
-        created = await client.post(
-            "/v1/sessions",
-            data={"metadata": json.dumps({})},
-            files={"bundle": ("agent.tar.gz", bundle, "application/gzip")},
-        )
+        created = await post_session_bundle(client.post, "/v1/sessions", bundle)
         assert created.status_code in (200, 201), created.text
         session_ids.append(created.json()["session_id"])
     for session_index, session_id in enumerate(session_ids):
