@@ -4762,6 +4762,30 @@ async def test_database_scheduler_run_now_returns_recorded_run_id(
     assert response.json() == {"triggered": True, "id": task_id, "run_id": runs[0]["id"]}
 
 
+@pytest.mark.parametrize("auth_app", [True], indirect=True)
+async def test_database_scheduler_run_now_resend_with_its_key_records_one_run(
+    auth_client: httpx.AsyncClient,
+) -> None:
+    """A resent Run now request (same key) gets the first run; a new key gets its own."""
+    created = await auth_client.post(
+        "/v1/scheduled-tasks", json=_create_body(), headers=_headers()
+    )
+    task_id = created.json()["id"]
+    url = f"/v1/scheduled-tasks/{task_id}/run"
+    first = await auth_client.post(url, json={"idempotency_key": "click-1"}, headers=_headers())
+    resent = await auth_client.post(url, json={"idempotency_key": "click-1"}, headers=_headers())
+    other = await auth_client.post(url, json={"idempotency_key": "click-2"}, headers=_headers())
+    assert [first.status_code, resent.status_code, other.status_code] == [202, 202, 202]
+    assert resent.json() == first.json()
+    assert other.json()["run_id"] != first.json()["run_id"]
+    runs = (await auth_client.get(f"{url}s", headers=_headers())).json()["runs"]
+    assert sorted(run["id"] for run in runs) == sorted(
+        [first.json()["run_id"], other.json()["run_id"]]
+    )
+    refused = await auth_client.post(url, json={"idempotency_key": "a:b"}, headers=_headers())
+    assert refused.status_code == 422, refused.text
+
+
 async def test_run_now_allows_paused_task(
     auth_client: httpx.AsyncClient, auth_app: FastAPI, db_uri: str
 ) -> None:

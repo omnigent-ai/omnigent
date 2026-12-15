@@ -34,6 +34,7 @@ from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import CursorResult, Row
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from sqlalchemy.sql.elements import ColumnElement
 
@@ -3138,7 +3139,27 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             session.add(run)
             return _run_to_entity(run)
 
-        return run_write_transaction(self._session_immediate, "request_manual_run", write)
+        try:
+            return run_write_transaction(self._session_immediate, "request_manual_run", write)
+        except IntegrityError:
+            # A resent request whose key a client chose already has its run; the
+            # occurrence's unique key refused the copy.
+            existing = self._manual_run(task, trigger_key)
+            if existing is None:
+                raise
+            return existing
+
+    def _manual_run(self, task: ScheduledTask, trigger_key: str) -> ScheduledTaskRun | None:
+        """The run of *task* recorded for the Run now request keyed *trigger_key*."""
+        with self._session("get_manual_run") as session:
+            row = session.scalar(
+                select(SqlScheduledTaskRun).where(
+                    SqlScheduledTaskRun.workspace_id == task.workspace_id,
+                    SqlScheduledTaskRun.scheduled_task_id == task.id,
+                    SqlScheduledTaskRun.trigger_key == trigger_key,
+                )
+            )
+            return None if row is None else _run_to_entity(row)
 
     def list_event_triggered_tasks(
         self, *, provider: str, after: str | None = None, limit: int = 500

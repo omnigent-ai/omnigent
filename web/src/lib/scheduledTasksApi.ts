@@ -11,6 +11,7 @@
 
 import type { GitProviderDisplay } from "./gitProviders";
 import { authenticatedFetch } from "./identity";
+import { randomUUID } from "./randomUUID";
 import { resolvedLocalTimezone } from "./timezones";
 import type { JournalEntry, JournalPlanStep } from "./sessionJournal";
 import { startTimedInteraction } from "./analyticsEmit";
@@ -907,11 +908,17 @@ export async function deleteScheduledTask(id: string): Promise<void> {
  * responds `202 Accepted` with the queued run ID, or no run ID on older servers.
  * Callers refresh the list and runs queries for its status. A `409` (already
  * in flight) surfaces as a {@link ScheduledTaskApiError}.
+ *
+ * The request carries a key of its own, so a resend records no second run: the
+ * app's own rate-limit retries, or the browser re-sending the POST when the
+ * connection drops before the reply arrives.
  */
 export async function runScheduledTaskNow(id: string): Promise<string | null> {
   const res = await authenticatedFetch(`/v1/scheduled-tasks/${encodeURIComponent(id)}/run`, {
     method: "POST",
     retryRateLimited: true,
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ idempotency_key: randomUUID() }),
   });
   if (!res.ok) throw await errorFromResponse(res);
   const body = (await res.json()) as { run_id?: string };
