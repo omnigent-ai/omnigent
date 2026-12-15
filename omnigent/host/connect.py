@@ -280,6 +280,7 @@ from omnigent.scheduled_context import current_scheduled_run, scheduled_run_scop
 from omnigent.util.env_credentials import env_names_with_omnigent_prefix
 from omnigent.util.suspend_watch import watch_for_resume
 from omnigent.util.tls import client_ssl_context
+from omnigent.util.tunnel_deflate import tunnel_client_extensions
 from omnigent.util.tunnel_limits import (
     TUNNEL_AUTH_RETRY_BASE_ENV_VAR,
     TUNNEL_KEEPALIVE_PING_INTERVAL_S,
@@ -6409,6 +6410,9 @@ class HostProcess:
                 user_agent_header=user_agent,
                 max_size=100 * 1024 * 1024,
                 ssl=ssl_ctx,
+                # Deflate as websockets does by default, but send large messages
+                # raw instead of compressing them on the host's loop.
+                extensions=tunnel_client_extensions(),
                 open_timeout=open_timeout,
                 # Align the host->server tunnel's protocol keepalive to the same
                 # 90 s app-level budget as the runner tunnel (not the 20 s library

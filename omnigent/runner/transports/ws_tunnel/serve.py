@@ -84,6 +84,7 @@ from omnigent.runtime.websocket_metrics import (
 )
 from omnigent.util.suspend_watch import watch_for_resume
 from omnigent.util.tls import client_ssl_context
+from omnigent.util.tunnel_deflate import tunnel_client_extensions
 from omnigent.util.tunnel_limits import (
     RUNNER_TUNNEL_MAX_MESSAGE_BYTES,
     RUNNER_TUNNEL_SILENCE_TIMEOUT_S,
@@ -1383,6 +1384,9 @@ async def _serve_tunnel_once(
             close_timeout=close_timeout,
             max_size=RUNNER_TUNNEL_MAX_MESSAGE_BYTES,
             ssl=ssl_ctx,
+            # Deflate as websockets does by default, but send large messages (file
+            # reads and downloads as base64) raw instead of compressing them here.
+            extensions=tunnel_client_extensions(),
             # Protocol keepalive aligned to the server's 90 s app-level budget (not the
             # 20 s library default that drops a busy-but-healthy tunnel — issue #1116).
             # Application silence below also detects proxies answering PINGs.
