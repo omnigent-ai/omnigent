@@ -20,7 +20,7 @@ from fastapi import (
 from fastapi.responses import Response
 
 from omnigent.debug_logging import add_audit_attrs
-from omnigent.entities import Conversation
+from omnigent.entities import Agent, Conversation, LoadedAgent
 from omnigent.errors import ElicitationDeclinedError, ErrorCode, OmnigentError
 from omnigent.harnesses.codex_native.elicitation import codex_elicitation_id
 from omnigent.native.native_coding_agents import (
@@ -196,6 +196,27 @@ async def _write_policy_state_serialized(
     :param args: Positional arguments for ``write``.
     """
     await _build_policy_engine_serialized(session_id, write, *args)
+
+
+class _PolicyInputs(NamedTuple):
+    """
+    What ``POST /policies/evaluate`` builds its engine from, read in one worker-thread hop.
+
+    :param conversation: The evaluated session's row; ``None`` when it doesn't exist.
+    :param agent: The session's agent row; ``None`` when it has none, or when the
+        request ended before reading it.
+    :param loaded: The agent's loaded bundle, read along with ``agent``.
+    :param applies: Whether any policy applies to the evaluated event.
+    :param host_connection: The deployment's policy-LLM connection, e.g.
+        ``{"base_url": ..., "api_key": ...}``; ``None`` when no policy applies or the
+        deployment has no connection factory.
+    """
+
+    conversation: Conversation | None
+    agent: Agent | None = None
+    loaded: LoadedAgent | None = None
+    applies: bool = False
+    host_connection: dict[str, str] | None = None
 
 
 def _no_policy_allow_body(
@@ -1069,19 +1090,6 @@ def register_hooks_routes(
                 code=ErrorCode.INVALID_INPUT,
             )
 
-        # Reuse the row the ACL check already fetched — same point in the
-        # request, so no less fresh than reading it again here, one query
-        # fewer on the blocking PreToolUse path. Absent for admin callers
-        # (who bypass the conversation lookup) and when permissions are
-        # disabled, which fall back to their own read.
-        conv = access.conversation
-        if conv is None:
-            conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
-        if conv is None:
-            raise OmnigentError(
-                f"Session {session_id!r} not found.",
-                code=ErrorCode.NOT_FOUND,
-            )
         # Dedup the native request-phase gate. A native session's
         # ``UserPromptSubmit`` hook posts ``PHASE_REQUEST`` here for *every*
         # prompt, but a web-UI prompt was already gated server-side by
@@ -1093,54 +1101,93 @@ def register_hooks_routes(
         # is gated here — the hook is its only request-phase gate. The signal
         # is "is a web prompt in flight", not text correlation (the native
         # transcript gives no reliable id channel — see ``pending_inputs``).
-        if phase == Phase.REQUEST and pending_inputs.snapshot_for(session_id):
+        # Checked (in memory) before the reads below, so they can stop early;
+        # a missing session still answers 404 first.
+        web_prompt_in_flight = phase == Phase.REQUEST and bool(
+            pending_inputs.snapshot_for(session_id)
+        )
+        _caps = _sf.get_caps()
+        policy_store = get_policy_store()
+
+        def _read_policy_inputs(preloaded: Conversation | None) -> _PolicyInputs:
+            """
+            Run the engine's synchronous input reads in one worker hop, stopping early.
+
+            Most of them are cached, so one hop each would cost more than the reads.
+
+            :param preloaded: The row the access check already read, if any.
+            :returns: The inputs read before the request could end.
+            """
+            # Reuse the ACL check's row (one query fewer); admin callers and
+            # servers without permissions have none, so read it here.
+            conv = (
+                preloaded
+                if preloaded is not None
+                else conversation_store.get_conversation(session_id)
+            )
+            if conv is None or web_prompt_in_flight or not conv.agent_id:
+                return _PolicyInputs(conv)
+            agent = agent_store.get(conv.agent_id)
+            if agent is None:
+                return _PolicyInputs(conv)
+            # Warm-cache loads are in-memory; a miss extracts the bundle from disk.
+            loaded = _sf.get_agent_cache().load(
+                agent.id,
+                agent.bundle_location,
+                expand_env=agent.operator_authored,
+            )
+            # Fast path: skip the engine build when no policy applies. Mutations
+            # invalidate the 30 s policy caches (see _no_policy_allow_body).
+            applies = any_policies_apply(
+                spec=loaded.spec,
+                conversation_id=session_id,
+                default_policies=_caps.default_policies,
+                policy_store=policy_store,
+                phase=phase,
+                tool_name=data.get("name") if isinstance(data, dict) else None,
+                # A sub-agent conversation's own guardrails live on the CHILD
+                # spec inside this bundle; without the row the check would
+                # fast-path skip a bundle whose only policies are child-declared.
+                conversation=conv,
+            )
+            if not applies:
+                return _PolicyInputs(conv, agent, loaded)
+            # A deployment's connection factory may fetch credentials over the network.
+            host_connection = (
+                _caps.policy_llm_connection_factory()
+                if _caps.policy_llm_connection_factory
+                else None
+            )
+            return _PolicyInputs(
+                conv, agent, loaded, applies=True, host_connection=host_connection
+            )
+
+        preloaded = access.conversation
+        if preloaded is not None and (web_prompt_in_flight or not preloaded.agent_id):
+            # The request ends before any read: no hop.
+            inputs = _PolicyInputs(preloaded)
+        else:
+            inputs = await asyncio.to_thread(_read_policy_inputs, preloaded)
+        conv = inputs.conversation
+        if conv is None:
+            raise OmnigentError(
+                f"Session {session_id!r} not found.",
+                code=ErrorCode.NOT_FOUND,
+            )
+        if web_prompt_in_flight:
             return Response(
                 content=json.dumps({"result": "POLICY_ACTION_ALLOW"}),
                 media_type="application/json",
             )
-        # A native harness calls this hook once per tool call. Keep the
-        # synchronous store reads below off the event loop shared by all sessions.
-        agent = await asyncio.to_thread(agent_store.get, conv.agent_id) if conv.agent_id else None
-        if agent is None:
+        agent = inputs.agent
+        loaded = inputs.loaded
+        if agent is None or loaded is None:
             # No agent — no policies. Return unspecified (pass-through).
             return Response(
                 content=json.dumps({"result": "POLICY_ACTION_UNSPECIFIED"}),
                 media_type="application/json",
             )
-
-        # Warm-cache loads are in-memory; the thread hop covers the cold path
-        # that extracts the bundle from disk.
-        loaded = await asyncio.to_thread(
-            _sf.get_agent_cache().load,
-            agent.id,
-            agent.bundle_location,
-            expand_env=agent.operator_authored,
-        )
-
-        _caps = _sf.get_caps()
-
-        # Fast path: if no policies would fire (no agent guardrails, no
-        # session policies, no server-wide defaults), skip the engine build
-        # entirely. This avoids conversation-store reads for labels/state/usage
-        # on every tool call for the common no-policy case. Mutations invalidate
-        # the policy caches, so a newly added policy applies on the next call,
-        # or once a native hook's allow window (see _no_policy_allow_body)
-        # expires. The caches expire every 30 s and start empty after a restart,
-        # and a miss reads the policy store, so run the check off the event loop.
-        policy_store = get_policy_store()
-        if not await asyncio.to_thread(
-            any_policies_apply,
-            spec=loaded.spec,
-            conversation_id=session_id,
-            default_policies=_caps.default_policies,
-            policy_store=policy_store,
-            phase=phase,
-            tool_name=data.get("name") if isinstance(data, dict) else None,
-            # A sub-agent conversation's own guardrails live on the CHILD
-            # spec inside this bundle; without the row the check would
-            # fast-path skip a bundle whose only policies are child-declared.
-            conversation=conv,
-        ):
+        if not inputs.applies:
             return Response(
                 content=json.dumps(
                     _no_policy_allow_body(
@@ -1149,13 +1196,7 @@ def register_hooks_routes(
                 ),
                 media_type="application/json",
             )
-
-        # A deployment's connection factory may fetch credentials over the network.
-        _host_conn = (
-            await asyncio.to_thread(_caps.policy_llm_connection_factory)
-            if _caps.policy_llm_connection_factory
-            else None
-        )
+        _host_conn = inputs.host_connection
 
         def _build_engine(preloaded_conv: Conversation | None = None) -> PolicyEngine:
             """
