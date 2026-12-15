@@ -85,14 +85,17 @@ export function useHostReviewerSearch(
   const active = enabled && offered && repository !== "";
   const search = useQuery({
     queryKey: ["github-reviewer-search", "host", conversationId, prUrl, typed.toLowerCase()],
-    // A newer query cancels this one's call.
+    // A newer query cancels this one: its route setup and the search call itself.
     queryFn: async ({ signal }) =>
       parseReviewerSearch(
         await readPullRequestRpc<unknown>(
           conversationId,
           "searchReviewers",
           (client) =>
-            client.searchReviewers({ prUrl, text: typed, pageSize: REVIEWER_SEARCH_PAGE_SIZE }),
+            client.searchReviewers(
+              { prUrl, text: typed, pageSize: REVIEWER_SEARCH_PAGE_SIZE },
+              { signal },
+            ),
           signal,
         ),
       ),
