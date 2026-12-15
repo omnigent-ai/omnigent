@@ -862,6 +862,8 @@ function walkBubbles(
   liveTurnId: string | null = null,
 ): { bubbles: Bubble[]; lastBubbleStart: number; lastBubbleCount: number } {
   const bubbles: Bubble[] = [...seedBubbles];
+  // Re-announcements refresh one spinner, which may already be in the reused prefix.
+  let compactionLoadingIndex = seedBubbles.findIndex((b) => b.kind === "compaction_loading");
   // Streamed bubbles already in the reused prefix keep their numbers per opener.
   const liveIndexByOpener = new Map<string, number>();
   for (const b of seedBubbles) {
@@ -983,16 +985,12 @@ function walkBubbles(
       // may already be on screen; refresh it in place — preferring the
       // server-reported start as the elapsed anchor — instead of stacking
       // another spinner that completion would then orphan.
-      let existing = -1;
-      for (let j = bubbles.length - 1; j >= 0; j--) {
-        if (bubbles[j]?.kind === "compaction_loading") {
-          existing = j;
-          break;
-        }
-      }
-      if (existing !== -1) {
-        const prev = bubbles[existing] as Extract<Bubble, { kind: "compaction_loading" }>;
-        bubbles[existing] = { ...prev, createdAtS: b.startedAtS ?? prev.createdAtS };
+      if (compactionLoadingIndex !== -1) {
+        const prev = bubbles[compactionLoadingIndex] as Extract<
+          Bubble,
+          { kind: "compaction_loading" }
+        >;
+        bubbles[compactionLoadingIndex] = { ...prev, createdAtS: b.startedAtS ?? prev.createdAtS };
         lastBubbleStart = i;
         lastBubbleCount = 0;
         i += 1;
@@ -1000,6 +998,7 @@ function walkBubbles(
       }
       lastBubbleStart = i;
       lastBubbleCount = 1;
+      compactionLoadingIndex = bubbles.length;
       bubbles.push({
         kind: "compaction_loading",
         itemId: b.ctx.itemId ?? `compaction_loading_${i}`,
@@ -1010,16 +1009,10 @@ function walkBubbles(
     }
 
     if (b.type === "compaction") {
-      // Remove EVERY loading spinner for this compaction so the user sees
-      // a single transition from spinner → checkmark. The spinner may not
-      // be the immediately preceding bubble when assistant blocks (text,
-      // tool calls) were streamed during compaction, and a long compaction
-      // that re-announced progress may have left more than one — an
-      // unremoved spinner would keep counting beside the marker forever.
-      for (let j = bubbles.length - 1; j >= 0; j--) {
-        if (bubbles[j]?.kind === "compaction_loading") {
-          bubbles.splice(j, 1);
-        }
+      // Work can land after the spinner; remove it without rescanning settled history.
+      if (compactionLoadingIndex !== -1) {
+        bubbles.splice(compactionLoadingIndex, 1);
+        compactionLoadingIndex = -1;
       }
       lastBubbleStart = i;
       lastBubbleCount = 1;
