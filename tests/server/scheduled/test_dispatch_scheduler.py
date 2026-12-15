@@ -3887,7 +3887,9 @@ async def test_a_wake_claims_pending_runs_without_a_full_poll(
     assert run.status == "starting"
 
 
-async def test_a_wake_queued_before_triggers_were_turned_off_reads_nothing(store) -> None:
+async def test_a_wake_queued_before_triggers_were_turned_off_reads_nothing(
+    store, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from omnigent.server.scheduled import session_triggers
 
     clock = FakeClock(1_800_000_000)
@@ -3905,20 +3907,36 @@ async def test_a_wake_queued_before_triggers_were_turned_off_reads_nothing(store
     scheduler = PersistentTaskScheduler(
         store, fire, AsyncMock(), now=clock.now, poll_seconds=3_600
     )
+    poll_finished = asyncio.Event()
+    wake_started = asyncio.Event()
+    wake_finished = asyncio.Event()
+    poll_once = scheduler.poll_once
+    claim_pending_once = scheduler._claim_pending_once
+
+    async def observed_poll() -> None:
+        await poll_once()
+        poll_finished.set()
+
+    async def observed_wake() -> None:
+        wake_started.set()
+        await claim_pending_once()
+        wake_finished.set()
+
+    monkeypatch.setattr(scheduler, "poll_once", observed_poll)
+    monkeypatch.setattr(scheduler, "_claim_pending_once", observed_wake)
     try:
         await scheduler.start()
         # The first poll runs at start; the next is an hour away.
-        await poll_until_async(lambda: scheduler._wake_loop is not None)
-        await asyncio.sleep(0.2)
+        await asyncio.wait_for(poll_finished.wait(), 10)
         _record_events(store, task, ["s1"], int(clock.now()))
         store.list_pending_runs = counting_list_pending
         # A poll holds the lock while an event wakes the scheduler, and triggers are
         # turned off before the wake's pass gets it.
         async with scheduler._poll_lock:
             await asyncio.to_thread(scheduler.wake)
-            await asyncio.sleep(0.2)
+            await asyncio.wait_for(wake_started.wait(), 10)
             enabled = False
-        await asyncio.sleep(0.5)
+        await asyncio.wait_for(wake_finished.wait(), 10)
         assert pending_reads == []
         fire.assert_not_awaited()
     finally:
