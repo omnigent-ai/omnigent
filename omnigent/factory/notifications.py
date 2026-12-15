@@ -302,6 +302,10 @@ class _HopRoles:
         self._load = load
         self._loaded: dict[str, ProjectIdentity] | None = None
 
+    def read_so_far(self) -> dict[str, ProjectIdentity] | None:
+        """The roles if this pass already read them; never reads them itself."""
+        return self._loaded
+
     def __call__(self) -> dict[str, ProjectIdentity]:
         if self._loaded is None:
             self._loaded = self._load()
@@ -872,9 +876,10 @@ class FactoryNotifications:
                 return False
             self._defer_batch(input_id)
             return True
-        names = _sender_names(await asyncio.to_thread(load_roles))
+        # Names come only from roles this pass already read; a cold pass names senders by session.
+        roles = load_roles.read_so_far()
         try:
-            text = ticket_batch_turn([event], names)
+            text = ticket_batch_turn([event], _sender_names(roles) if roles is not None else None)
         except TicketValueTooLargeError:
             # No digest can hold this event, so retrying would fail on every pass.
             _logger.warning("Skipped digest activity %s: too large for a digest", event.id)

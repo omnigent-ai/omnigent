@@ -694,6 +694,35 @@ async def test_oversize_singleton_settles_as_skipped(
 
 
 @pytest.mark.asyncio
+async def test_singleton_delivery_reads_no_roles_on_a_cold_pass(
+    board: _Board, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A singleton delivered on a pass that hasn't read the roles reads no identity list."""
+    project = board.project()
+    lead = board.lead(project)
+    worker = board.session(project)
+    ticket = board.ticket(project)
+    event = board.factory.tickets.append_event(
+        project.id,
+        ticket,
+        kind="comment",
+        actor=EventActor(user_id=OWNER, session_id=worker),
+        payload={
+            "text": "Ready for review.",
+            ticket_store.BATCH_PAYLOAD_KEY: {"version": 1, "singleton": lead},
+        },
+        notification_state=ticket_store.NOTIFICATION_SINGLETON_PENDING,
+    )
+    assert event is not None
+    monkeypatch.setattr(board.worker, "_clock", lambda: event.created_at + 1)
+    with recorded_statements(engines=[sa.Engine]) as statements:
+        await board.worker.run_pass()
+    assert [sql for sql in statements if "ORDER BY project_identities.created_at" in sql] == []
+    # With no roles read, the sender is named by its session id, as before names were added.
+    assert f"From session {worker}:" in "\n".join(turn.text for turn in board.sent.turns)
+
+
+@pytest.mark.asyncio
 async def test_large_snapshots_split_into_frozen_parts_without_losing_members(
     board: _Board, monkeypatch: pytest.MonkeyPatch
 ) -> None:

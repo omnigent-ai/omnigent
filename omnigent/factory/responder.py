@@ -144,6 +144,9 @@ def _event_line(event: TicketEvent, limit: int) -> str:
     if event.kind in ("comment", "ask", "execution") and isinstance(text, str):
         kind = "ask" if asking else event.kind
         return f"- {kind} ({audience}): {_quoted(text, limit)}"
+    # A sign-off has a null question; its reason is what identifies it to the cards.
+    if event.kind == "ask" and "question" in payload and payload["question"] is None:
+        return f"- ask ({audience}), sign-off: {_flat(str(payload.get('reason') or ''))}"
     parts: list[str] = ["created"] if event.kind == "created" else []
     changes = payload.get("changes") if isinstance(payload.get("changes"), dict) else {}
     labels = changes.get("labels")

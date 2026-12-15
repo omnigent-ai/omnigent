@@ -10,6 +10,8 @@ export interface TicketUpdateEvent {
   cut?: true;
   /** Recovered string fields that keep only the start of their value. */
   cutFields?: string[];
+  /** Read from a digest line, whose text the server flattened to one line. */
+  flat?: true;
 }
 
 /** A ticket comment handed to this session to answer, as `omnigent/factory/responder.py` words it. */
@@ -174,15 +176,33 @@ const DIGEST_FENCE = new RegExp(
 );
 const DIGEST_TICKET_LINE = /^Ticket `([0-9a-f]{32})`$/;
 const DIGEST_TEXT_LINE = /^- (?<kind>comment|ask|execution) \((?<audience>[^)\n]*)\): (?<text>.*)$/;
+// A sign-off asks no question, so its line names the reason it waits on.
+const DIGEST_SIGN_OFF_LINE = /^- ask \((?<audience>[^)\n]*)\), sign-off: (?<reason>.*)$/;
+// The mark `responder.py` puts after a quoted text it cut at the digest limit.
+const DIGEST_CUT = " … (full text: omnigent_factory__ticket_events)";
 
-// One event line: a quoted comment, or a list of what changed, or a bare kind such as `created`.
-function digestEvent(line: string): Pick<TicketUpdateEvent, "kind" | "payload"> | null {
+// One event line: a quoted comment, a sign-off, a list of what changed, or a bare kind like `created`.
+function digestEvent(line: string): Omit<TicketUpdateEvent, "ticketId"> | null {
+  const signOff = DIGEST_SIGN_OFF_LINE.exec(line)?.groups;
+  if (signOff) {
+    const { audience, reason } = signOff;
+    return { kind: "ask", payload: { audience, question: null, reason } };
+  }
   const quoted = DIGEST_TEXT_LINE.exec(line)?.groups;
   if (quoted) {
-    const { kind, audience, text } = quoted;
+    const { kind, audience } = quoted;
+    const full = quoted.text!;
+    const cut = full.endsWith(DIGEST_CUT);
+    const kept = cut ? full.slice(0, -DIGEST_CUT.length) : full;
+    // A cut keeps the start of its text and marks it, as a cut snapshot does; one that kept
+    // nothing leaves no text.
+    const payload: Record<string, unknown> = { audience };
+    if (!cut) payload.text = kept;
+    else if (kept) payload.text = `${kept}…`;
+    const cutFields = cut ? { cut: true as const, cutFields: ["text"] } : {};
     return kind === "ask"
-      ? { kind: "comment", payload: { ask: true, audience, text } }
-      : { kind: kind!, payload: { audience, text } };
+      ? { kind: "comment", payload: { ask: true, ...payload }, flat: true, ...cutFields }
+      : { kind: kind!, payload, flat: true, ...cutFields };
   }
   if (!line.startsWith("- ")) return null;
   const parts = line.slice(2).split("; ");
@@ -274,7 +294,18 @@ export function ticketQuestionKey(text: string): string {
     .replace(/‹(?: *‹){2,}|>(?: *>){2,}/g, (run) => run.replaceAll(" ", ""));
 }
 
-export function ticketQuestionMatches(snapshot: string, question: string, cut = false): boolean {
+// The server's `_flat` in responder.py: each run of whitespace becomes one space. JS `\s` plus
+// the next-line character Python also splits on.
+const FLAT_RUN = /[\s\x85]+/g;
+const flatText = (text: string) => text.replace(FLAT_RUN, " ").replace(/^ | $/g, "");
+
+// `flat` compares a digest line's text, so the live question is flattened the same way.
+export function ticketQuestionMatches(
+  snapshot: string,
+  question: string,
+  cut = false,
+  flat = false,
+): boolean {
   // A cut can split an entity ("&l") or a delimiter the server spaced out ("> > >"), so drop
   // a trailing partial one.
   const snapshotKey = cut
@@ -282,13 +313,15 @@ export function ticketQuestionMatches(snapshot: string, question: string, cut = 
         snapshot.replace(/…$/, "").replace(/&(?:#x?[0-9a-f]*|[a-z]*)$/i, ""),
       ).replace(/[‹>](?: *[‹>])*$/, "")
     : ticketQuestionKey(snapshot);
-  const questionKey = ticketQuestionKey(question);
+  // The cap is read from the stored question, before flattening can shorten it.
   const capped = Array.from(question).length === 500;
+  const text = flat ? flatText(question) : question;
+  const questionKey = ticketQuestionKey(text);
   // A capped question can end inside an entity that the snapshot spelled out as "‹".
-  const completedOpening = question.replace(/&(?:l|#(?:0*6?|x0*3?))?$/i, "‹");
+  const completedOpening = text.replace(/&(?:l|#(?:0*6?|x0*3?))?$/i, "‹");
   const startsWithQuestion = (key: string) =>
     key.startsWith(questionKey) ||
-    (completedOpening !== question && key.startsWith(ticketQuestionKey(completedOpening)));
+    (completedOpening !== text && key.startsWith(ticketQuestionKey(completedOpening)));
   // A cut keeps the snapshot's start. It can run past the question only when the server
   // capped the question at 500 characters; an uncapped question is the whole text.
   if (cut)
@@ -313,7 +346,12 @@ export function ticketEventRaisedAsk(event: TicketUpdateEvent, ask: TicketAsk): 
   if (typeof asked === "string")
     return (
       ask.question !== null &&
-      ticketQuestionMatches(asked, ask.question, event.cutFields?.includes(field) ?? false)
+      ticketQuestionMatches(
+        asked,
+        ask.question,
+        event.cutFields?.includes(field) ?? false,
+        event.flat === true,
+      )
     );
   if (event.cut && payload.question === undefined) return true;
   if (kind !== "ask" || payload.question !== null) return false;
