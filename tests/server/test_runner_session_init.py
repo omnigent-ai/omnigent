@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
@@ -753,6 +754,36 @@ async def test_callers_arriving_during_the_agent_check_share_one_init() -> None:
     responses = await asyncio.gather(
         *(initializer.initialize(conversation, client, timeout=1) for _ in range(2))  # type: ignore[arg-type]
     )
+    assert [response.status_code for response in responses] == [201, 201]
+    assert len(client.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_callers_arriving_during_the_window_lookup_share_one_init() -> None:
+    """A suspended launch-window lookup must not let a second caller send its own init."""
+    client = _Client()
+    client.release.set()
+    conversation = _conversation()
+    entered = threading.Event()
+    release = threading.Event()
+
+    def suspended_window(_: Conversation) -> int:
+        entered.set()
+        release.wait(5)
+        return 250_000
+
+    initializer = RunnerSessionInitializer(  # type: ignore[arg-type]
+        _Registry(),
+        server_version="test",
+        agent_store=_Agents(conversation.agent_id),
+        launch_window=suspended_window,
+    )
+    first = asyncio.create_task(initializer.initialize(conversation, client, timeout=1))  # type: ignore[arg-type]
+    await asyncio.to_thread(entered.wait, 5)
+    second = asyncio.create_task(initializer.initialize(conversation, client, timeout=1))  # type: ignore[arg-type]
+    await asyncio.sleep(0)
+    release.set()
+    responses = await asyncio.gather(first, second)
     assert [response.status_code for response in responses] == [201, 201]
     assert len(client.calls) == 1
 

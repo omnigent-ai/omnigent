@@ -329,16 +329,22 @@ async def test_role_creation_off_path_matches_mains_statement_count(
     assert len(statements) == {"flag-off": 0, "project-off": 3}[state], statements
 
 
+LAUNCH_WINDOW_ROLE_BUDGET = 9
+LAUNCH_WINDOW_LEAD_BUDGET = 6
+
+
 @pytest.mark.parametrize(
-    ("client_flag", "factory_on", "identity_label", "expected"),
+    ("client_flag", "factory_on", "label_source", "expected"),
     [
         # Factory off on the deployment reads nothing; the identity read is the last row.
-        ("", True, True, 0),
-        ("factory", True, False, 0),  # a session that isn't an identity's
+        ("", True, "role", 0),
+        ("factory", True, "none", 0),  # a session that isn't an identity's
         # Three reads (project, Lead witness, identity), each with its connection PRAGMAs.
-        ("factory", True, True, 9),
+        ("factory", True, "role", LAUNCH_WINDOW_ROLE_BUDGET),
+        # The Lead's own row is its witness, so one read fewer.
+        ("factory", True, "lead", LAUNCH_WINDOW_LEAD_BUDGET),
         # Deployment on, project off: one project read, with its connection PRAGMAs.
-        ("factory", False, True, 3),
+        ("factory", False, "role", 3),
     ],
 )
 async def test_launch_window_statement_budget(
@@ -346,12 +352,17 @@ async def test_launch_window_statement_budget(
     db_uri: str,
     client_flag: str,
     factory_on: bool,
-    identity_label: bool,
+    label_source: str,
     expected: int,
 ) -> None:
     client = client_for(client_flag)
     project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=factory_on)
-    labels = {PROJECT_IDENTITY_LABEL_KEY: identity_id} if identity_label else {}
+    identity_by_source = {"none": None, "role": identity_id, "lead": LEAD_IDENTITY_UUID}
+    labels = (
+        {PROJECT_IDENTITY_LABEL_KEY: identity_by_source[label_source]}
+        if identity_by_source[label_source]
+        else {}
+    )
     session = SimpleNamespace(id="launch-window-probe", project_id=project_id, labels=labels)
     factory = client._transport.app.state.factory
     with recorded_statements(db_uri) as statements:

@@ -395,24 +395,27 @@ class RunnerSessionInitializer:
                 if resume_interrupted_turn
                 else None
             )
-            launch_window = await self._launch_window_for(conversation, store_slots)
-            payload = build_runner_session_init_payload(
-                conversation,
-                server_version=self._server_version,
-                auto_compact_window=launch_window,
-                suppress_recovery_turn=suppress_recovery_turn,
-                resume_interrupted_turn=resume_interrupted_turn,
-                recovery_id=recovery_id,
-                recovery_prompt=recovery_prompt,
-                require_recovery_admission=trigger == "host_recovery",
-                # The same value the turn routes stamp, so the runner's first turn
-                # keeps the spec this init loads.
-                agent_revision=mcp_selection_revision(agent.bundle_location, conversation.labels)
-                if agent is not None
-                else None,
-            )
 
             async def post_session_init() -> httpx.Response:
+                # Inside the shared task: concurrent callers join one lookup and one POST.
+                launch_window = await self._launch_window_for(conversation, store_slots)
+                payload = build_runner_session_init_payload(
+                    conversation,
+                    server_version=self._server_version,
+                    auto_compact_window=launch_window,
+                    suppress_recovery_turn=suppress_recovery_turn,
+                    resume_interrupted_turn=resume_interrupted_turn,
+                    recovery_id=recovery_id,
+                    recovery_prompt=recovery_prompt,
+                    require_recovery_admission=trigger == "host_recovery",
+                    # The same value the turn routes stamp, so the runner's first turn
+                    # keeps the spec this init loads.
+                    agent_revision=mcp_selection_revision(
+                        agent.bundle_location, conversation.labels
+                    )
+                    if agent is not None
+                    else None,
+                )
                 if self._conversation_store is not None and self._file_store is not None:
                     from omnigent.server.routes._sessions.helpers import (
                         _filesystem_attachment_in_history,

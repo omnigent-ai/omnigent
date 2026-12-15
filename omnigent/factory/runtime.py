@@ -1465,9 +1465,19 @@ class FactoryRuntime:
         project = self._project_store.get_for_access([conversation.project_id]).get(
             conversation.project_id
         )
-        if project is None or not self.project_active(project):
+        if (
+            project is None
+            or not self._enabled_for(project.user_id)
+            or not factory_enabled(project.config)
+        ):
             return None
         identity = self.identities.get_identity(project.id, identity_id)
+        # The Lead's own row, when it is the session's identity, is the Lead witness.
+        lead_present = (identity is not None and identity.is_lead) or self.settings.lead_exists(
+            project.id
+        )
+        if not lead_present:
+            return None
         try:
             return identity_session_launch_window(
                 conversation.labels,
