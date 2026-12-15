@@ -65,6 +65,7 @@ from omnigent.errors import (
 )
 from omnigent.harness_aliases import (
     canonicalize_harness,
+    hosts_repl_terminal,
     is_native_harness,
 )
 from omnigent.harness_availability import CODEX_CANONICAL_HARNESSES
@@ -326,7 +327,7 @@ def _spec_resolve_error_detail(exc: BaseException) -> str:
 
     Only the exception type, its direct cause's type, the server's HTTP status
     and a credential failure's user-facing remedy appear; other free-form text
-    stays in the runner log.
+    stays in the runner log. A rate limit gets a plain message of its own.
 
     :param exc: The spec resolver failure, e.g. ``httpx.ConnectError(...)`` or
         ``RuntimeError("spec_resolver: GET /v1/... failed with HTTP 503")``.
@@ -338,6 +339,9 @@ def _spec_resolve_error_detail(exc: BaseException) -> str:
     if status is not None:
         cause = f"{cause} HTTP {status.group(1)}"
     detail = _client_safe_error_detail(exc, context="spec resolve")
+    if status is not None and status.group(1) == "429":
+        # The fetch already waited the limit out as long as it could.
+        return "Could not load the agent spec: rate limited by the server. Try again in a minute."
     auth_error = next(
         (error for error in (exc, exc.__cause__) if isinstance(error, DatabricksAuthError)), None
     )
@@ -1610,6 +1614,8 @@ def create_runner_app(
     _turn_occurrences: dict[str, ScheduledRunLogContext | None] = {}
     app.state.live_response_id = _live_response_id
     _session_start_cache: dict[str, float] = {}  # session_id → registered start time
+    # Sessions this process has initialized, so a re-init can tell it already had the runtime.
+    _initialized_runtimes: set[str] = set()
     _session_spec_cache: dict[str, _SpecEntry | None] = {}  # session_id → session AgentSpec
     # session_id → the harness the session actually runs, when it differs from
     # the spec's. Smart Routing pins a routed child's harness on the
@@ -2197,6 +2203,11 @@ def create_runner_app(
         return is_native_harness(_session_harness_name(session_id))
 
     app.state.has_active_work = _has_active_work
+    # A turn the server would fail if the runner stayed away past its grace.
+    app.state.turn_in_flight = lambda: (
+        bool(_active_turns)
+        or any(_native_turn_in_flight(session_id) for session_id in list(_native_pane_status))
+    )
     # Agent work only, for keeping a managed sandbox awake: a native pane's recent
     # input or output also comes from someone just viewing it. A prompt typed into
     # the pane still counts once the harness reports its turn in flight.
@@ -2375,6 +2386,11 @@ def create_runner_app(
             per_session_workspace=per_session_workspace,
         )
     app.state.session_resource_registry = resource_registry
+
+    def _session_turn_running(session_id: str) -> bool:
+        """Whether this runner is running the session's turn, including a terminal-typed one."""
+        assert resource_registry is not None
+        return session_id in _active_turns or resource_registry.session_turn_is_active(session_id)
 
     def _publish_terminal_activity(session_id: str, terminal_id: str) -> None:
         if process_manager is not None:
@@ -3381,9 +3397,8 @@ def create_runner_app(
         agent_id = cast(str, agent_id)
         initial_turn_epoch = _turn_bind_epoch.get(session_id)
         initial_native_activity = resource_registry.session_activity_epoch(session_id)
-        initially_active = session_id in _active_turns or resource_registry.session_turn_is_active(
-            session_id
-        )
+        initially_active = _session_turn_running(session_id)
+        runtime_restarted = session_id not in _initialized_runtimes
 
         # Captured before init's first await: the legacy (no-envelope) context
         # load below probes the server's version over the network, so a reset
@@ -3973,7 +3988,7 @@ def create_runner_app(
 
         if (
             spec is not None
-            and not is_native_harness(harness_name)
+            and hosts_repl_terminal(harness_name)
             and not _sa_name
             and resource_registry.terminal_registry is not None
         ):
@@ -4204,12 +4219,18 @@ def create_runner_app(
                 last_item_type=history[-1].get("type") if history else None,
             ),
         )
+        _initialized_runtimes.add(session_id)
         return JSONResponse(
             status_code=201,
             content={
                 "id": session_id,
                 "agent_id": agent_id,
                 "status": status,
+                # Explicit, so a server can tell a runner without the turn from an older one.
+                "turn_running": _session_turn_running(session_id),
+                # Whether this init created the session's runtime in this process; a runner
+                # that already had it reports its turn's outcome itself.
+                "runtime_restarted": runtime_restarted,
                 "recovery_turn": recovery_turn,
                 "created_at": int(_session_start_cache[session_id]),
                 "title": None,
@@ -4388,7 +4409,7 @@ def create_runner_app(
                     "detail": (f"No session '{session_id}' on this runner."),
                 },
             )
-        has_turn = session_id in _active_turns or process_manager.has_active_turn(session_id)
+        has_turn = _session_turn_running(session_id) or process_manager.has_active_turn(session_id)
         status = "running" if has_turn else "idle"
         # A failed setup has no active turn; retain its failure in server status probes.
         if not has_turn and _native_pane_status.get(session_id) == "failed":
@@ -4572,6 +4593,7 @@ def create_runner_app(
         _session_skills_cache.pop(session_id, None)
         _session_cursor_model_names.pop(session_id, None)
         _drop_session_claude_launch_config(session_id)
+        _initialized_runtimes.discard(session_id)
         _session_start_cache.pop(session_id, None)
         _session_workspace_cache.pop(session_id, None)
         _session_snapshot_cache.pop(session_id, None)
@@ -10979,6 +11001,7 @@ def _build_spawn_env_from_spec(
             _build_codex_spawn_env,
             _build_copilot_spawn_env,
             _build_cursor_spawn_env,
+            _build_genie_spawn_env,
             _build_goose_spawn_env,
             _build_hermes_spawn_env,
             _build_kimi_spawn_env,
@@ -10992,6 +11015,13 @@ def _build_spawn_env_from_spec(
         elif harness == "codex":
             env = _build_codex_spawn_env(effective_spec, cwd=cwd, workdir=workdir)
             env["HARNESS_CODEX_SKILLS_DIR"] = (
+                str(resource_registry.codex_skills_dir(session_id))
+                if resource_registry is not None and session_id is not None
+                else ""
+            )
+        elif harness == "genie":
+            env = _build_genie_spawn_env(effective_spec, cwd=cwd, workdir=workdir)
+            env["HARNESS_GENIE_SKILLS_DIR"] = (
                 str(resource_registry.codex_skills_dir(session_id))
                 if resource_registry is not None and session_id is not None
                 else ""
