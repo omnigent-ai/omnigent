@@ -1023,6 +1023,7 @@ def test_latest_message_ranking_reads_only_the_covering_index(
     if engine.dialect.name != "sqlite":
         pytest.skip("asserts the SQLite query plan")
     conversation = conversation_store.create_conversation(title="chatty")
+    other_conversation = conversation_store.create_conversation(title="other")
     conversation_store.append(conversation.id, [_message(f"m {index}") for index in range(3)])
     executed: list[tuple[str, Any]] = []
 
@@ -1032,7 +1033,9 @@ def test_latest_message_ranking_reads_only_the_covering_index(
 
     event.listen(engine, "before_cursor_execute", _record)
     try:
-        conversation_store.list_latest_message_items_for_conversations([conversation.id], 2)
+        conversation_store.list_latest_message_items_for_conversations(
+            [conversation.id, other_conversation.id], 2
+        )
     finally:
         event.remove(engine, "before_cursor_execute", _record)
     [(statement, parameters)] = executed
@@ -1045,6 +1048,47 @@ def test_latest_message_ranking_reads_only_the_covering_index(
     assert any(
         "COVERING INDEX ix_conversation_items_conv_type_position" in step for step in plan
     ), plan
+
+
+def test_latest_message_single_conversation_uses_bounded_index_seek(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    engine = conversation_store._conv_engine
+    if engine.dialect.name != "sqlite":
+        pytest.skip("asserts the SQLite query plan")
+    conversation = conversation_store.create_conversation(title="chatty")
+    messages = conversation_store.append(
+        conversation.id, [_message(f"m {index}") for index in range(256)]
+    )
+    conversation_store.append(conversation.id, [_reasoning() for _ in range(128)])
+    executed: list[tuple[str, Any]] = []
+
+    def _record(_conn: Any, _cursor: Any, statement: str, parameters: Any, *_: Any) -> None:
+        if statement.lstrip().upper().startswith("SELECT"):
+            executed.append((statement, parameters))
+
+    event.listen(engine, "before_cursor_execute", _record)
+    try:
+        result = conversation_store.list_latest_message_items_for_conversations(
+            [conversation.id], 10
+        )
+    finally:
+        event.remove(engine, "before_cursor_execute", _record)
+
+    assert result == {conversation.id: list(reversed(messages[-10:]))}
+    [(statement, parameters)] = executed
+    assert "row_number()" not in statement.lower()
+    assert "limit" in statement.lower()
+    with engine.connect() as connection:
+        plan = [
+            row[-1]
+            for row in connection.exec_driver_sql(f"EXPLAIN QUERY PLAN {statement}", parameters)
+        ]
+
+    assert any(
+        "USING INDEX ix_conversation_items_conv_type_position" in step for step in plan
+    ), plan
+    assert not any("USE TEMP B-TREE" in step for step in plan), plan
 
 
 def test_update_title(conversation_store: SqlAlchemyConversationStore) -> None:

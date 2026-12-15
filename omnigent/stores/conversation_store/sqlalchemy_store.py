@@ -1367,7 +1367,8 @@ def _latest_message_items_query(
     """
     Build the newest-``per_conversation_limit`` message query for several conversations.
 
-    Ranks only ``(conversation_id, position)``, which
+    Uses a bounded index seek for one conversation. For a batch, ranks only
+    ``(conversation_id, position)``, which
     ``ix_conversation_items_conv_type_position`` covers, so the window scan never
     touches item payloads. It then joins the top-N keys back on
     ``(workspace_id, conversation_id, position)`` to load the projected columns
@@ -1382,6 +1383,33 @@ def _latest_message_items_query(
     """
     workspace_id = current_workspace_id()
     message_type = encode_item_type("message")
+    projected_query = select(
+        SqlConversationItem.conversation_id,
+        SqlConversationItem.id,
+        SqlConversationItem.response_id,
+        SqlConversationItem.created_at,
+        SqlConversationItem.status,
+        SqlConversationItem.position,
+        SqlConversationItem.type,
+        SqlConversationItem.data,
+        SqlConversationItem.created_by,
+    )
+    if len(conversation_ids) == 1:
+        return (
+            projected_query.with_hint(
+                SqlConversationItem,
+                "FORCE INDEX (ix_conversation_items_conv_type_position)",
+                dialect_name="mysql",
+            )
+            .prefix_with("/*+ MAX_EXECUTION_TIME(5000) */", dialect="mysql")
+            .where(
+                SqlConversationItem.workspace_id == workspace_id,
+                SqlConversationItem.conversation_id == conversation_ids[0],
+                SqlConversationItem.type == message_type,
+            )
+            .order_by(SqlConversationItem.position.desc())
+            .limit(per_conversation_limit)
+        )
     ranked_positions = (
         select(
             SqlConversationItem.conversation_id,
@@ -1401,18 +1429,7 @@ def _latest_message_items_query(
         .subquery("ranked_positions")
     )
     return (
-        select(
-            SqlConversationItem.conversation_id,
-            SqlConversationItem.id,
-            SqlConversationItem.response_id,
-            SqlConversationItem.created_at,
-            SqlConversationItem.status,
-            SqlConversationItem.position,
-            SqlConversationItem.type,
-            SqlConversationItem.data,
-            SqlConversationItem.created_by,
-        )
-        .join(
+        projected_query.join(
             ranked_positions,
             and_(
                 SqlConversationItem.conversation_id == ranked_positions.c.conversation_id,
@@ -4582,8 +4599,9 @@ class SqlAlchemyConversationStore(ConversationStore):
         """
         Return newest message items for multiple conversations.
 
-        Ranks message positions per conversation on the covering index and
-        loads item payloads only for the newest ``per_conversation_limit``
+        Uses a bounded index seek for one conversation, or ranks message
+        positions per conversation on the covering index for a batch. Loads
+        item payloads only for the newest ``per_conversation_limit``
         rows of each conversation. This keeps
         child-session summary rendering to one query instead of an N+1
         ``list_items`` fan-out.
