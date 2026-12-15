@@ -22,9 +22,12 @@ import { renderHook } from "@testing-library/react";
 
 import {
   MAX_REQUESTED_REVIEWERS,
+  MAX_REMOVED_RECENT_REVIEWERS,
   recordRequestedReviewers,
+  removeRecentReviewer,
   requestedReviewersOwner,
   resetRequestedReviewersForTests,
+  useRemovedRecentReviewers,
   useRequestedReviewers,
 } from "./requestedReviewers";
 
@@ -32,6 +35,11 @@ const APP = "https://github.com/acme/app/pull/1";
 const WEB = "https://github.com/acme/web/pull/9";
 const OTHER_ORG = "https://github.com/other/app/pull/1";
 const user = (login: string) => ({ login, kind: "user" as const });
+
+const removedFrom = (prUrl: string) =>
+  renderHook(() => useRemovedRecentReviewers(prUrl)).result.current.map(
+    ({ login, kind }) => `${kind}:${login}`,
+  );
 
 const listed = (prUrl: string) =>
   renderHook(() => useRequestedReviewers(prUrl)).result.current.map(
@@ -89,5 +97,53 @@ describe("requested reviewers", () => {
     recordRequestedReviewers(APP, [user("ada")], requestedReviewersOwner());
     state.user = "user-1";
     expect(listed(APP)).toEqual([]);
+  });
+});
+
+describe("removing a reviewer from Recent", () => {
+  it("forgets the request and keeps them out across the organization, without case", () => {
+    const owner = requestedReviewersOwner();
+    recordRequestedReviewers(
+      APP,
+      [user("ada"), user("bob"), { login: "bob", kind: "team" }],
+      owner,
+    );
+    removeRecentReviewer(WEB, user("BOB"));
+    // The team of the same name is someone else.
+    expect(listed(APP)).toEqual(["team:bob", "user:ada"]);
+    expect(removedFrom(APP)).toEqual(["user:BOB"]);
+    expect(removedFrom(OTHER_ORG)).toEqual([]);
+  });
+
+  it("keeps someone removed who was never requested here, such as one seen on other PRs", () => {
+    removeRecentReviewer(APP, user("review-bot"));
+    expect(removedFrom(APP)).toEqual(["user:review-bot"]);
+    expect(listed(APP)).toEqual([]);
+  });
+
+  it("brings them back once the user requests a review from them again", () => {
+    removeRecentReviewer(APP, user("ada"));
+    removeRecentReviewer(APP, user("bob"));
+    recordRequestedReviewers(WEB, [user("Ada")], requestedReviewersOwner());
+    expect(listed(APP)).toEqual(["user:Ada"]);
+    expect(removedFrom(APP)).toEqual(["user:bob"]);
+  });
+
+  it("keeps each workspace user's own, and nothing without a user", () => {
+    removeRecentReviewer(APP, user("ada"));
+    state.user = "user-2";
+    expect(removedFrom(APP)).toEqual([]);
+    state.user = null;
+    removeRecentReviewer(APP, user("bob"));
+    state.user = "user-1";
+    expect(removedFrom(APP)).toEqual(["user:ada"]);
+  });
+
+  it(`keeps at most ${MAX_REMOVED_RECENT_REVIEWERS}`, () => {
+    for (let index = 0; index < MAX_REMOVED_RECENT_REVIEWERS + 3; index++) {
+      removeRecentReviewer(APP, user(`person-${index}`));
+    }
+    expect(removedFrom(APP)).toHaveLength(MAX_REMOVED_RECENT_REVIEWERS);
+    expect(removedFrom(APP)[0]).toBe(`user:person-${MAX_REMOVED_RECENT_REVIEWERS + 2}`);
   });
 });

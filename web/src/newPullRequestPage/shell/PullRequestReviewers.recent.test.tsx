@@ -287,3 +287,49 @@ it.each([
   expect(await screen.findByRole("option", { name: /^alice/ })).toBeVisible();
   expect(reads).toHaveBeenCalledTimes(2);
 });
+
+it("removes someone from Recent with its X, for good, without requesting or withdrawing", async () => {
+  recordRequestedReviewers(PR_URL, [{ login: "kim", kind: "user" }], requestedReviewersOwner());
+  stubFetch(never);
+  const client = newClient();
+  // Asked on the author's other PR, as a bot or an agent might.
+  client.setQueryData(
+    ["pr-page-github-info", "conv_2", OTHER_PR],
+    overview(OTHER_PR, "dev", [{ login: "review-bot", kind: "user", state: "PENDING" }]),
+  );
+  const first = renderReviewers(client);
+  openPicker();
+  const recent = await screen.findByRole("group", { name: "Recent" });
+  expect(
+    within(recent)
+      .getAllByRole("option")
+      .map((option) => option.textContent),
+  ).toEqual(["kim", "review-bot"]);
+
+  fireEvent.click(within(recent).getByRole("button", { name: "Remove review-bot from recent" }));
+  expect(
+    within(recent)
+      .getAllByRole("option")
+      .map((option) => option.textContent),
+  ).toEqual(["kim"]);
+  // From the keyboard: the X is reachable by Tab, and Enter presses it, not the row.
+  const removeKim = within(recent).getByRole("button", { name: "Remove kim from recent" });
+  removeKim.focus();
+  fireEvent.keyDown(removeKim, { key: "Enter" });
+  expect(screen.queryByRole("group", { name: "Recent" })).toBeNull();
+  expect(screen.getByRole("combobox", { name: "Filter reviewers" })).toHaveFocus();
+  // Nothing was checked, so closing sends nothing.
+  expect(screen.queryByText(/to request/)).toBeNull();
+  closePicker();
+  await act(async () => {});
+  expect(
+    vi.mocked(fetch).mock.calls.filter(([, init]) => (init as RequestInit)?.method === "POST"),
+  ).toEqual([]);
+  first.unmount();
+
+  // Still gone on the organization's next PR.
+  renderReviewers(client, "https://github.com/acme/web/pull/3", "conv_4");
+  openPicker();
+  await screen.findByRole("combobox", { name: "Filter reviewers" });
+  expect(screen.queryByRole("group", { name: "Recent" })).toBeNull();
+});
