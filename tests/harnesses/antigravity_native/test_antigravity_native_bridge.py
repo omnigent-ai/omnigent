@@ -2158,6 +2158,27 @@ def test_inject_user_message_via_tui_stops_before_submitting_a_stopped_turn(
         assert typed == []
 
 
+def test_inject_user_message_via_tui_stops_waiting_for_a_terminal_agy_has_not_advertised(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A stopped first turn gives up at once while agy's terminal is still starting.
+
+    Its delivery holds the lock that types into agy, so waiting out the readiness
+    budget would hold up the next message.
+    """
+    monkeypatch.setattr(_mod, "_TMUX_POLL_INTERVAL_S", 0.01)
+    stop = threading.Event()
+    stop.set()
+    began = time.monotonic()
+    with pytest.raises(_mod.AgyDeliveryStoppedError):
+        inject_user_message_via_tui(
+            tmp_path / "bridge", content="do the thing", timeout_s=3.0, stop=stop
+        )
+    assert time.monotonic() - began < 1.0
+
+
 def test_inject_user_message_via_tui_raises_when_account_verification_never_clears(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
