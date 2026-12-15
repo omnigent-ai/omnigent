@@ -2083,3 +2083,19 @@ export async function approve(
     await readJsonOrThrow<{ queued: boolean; item_id?: string }>(res),
   );
 }
+
+/**
+ * Whether the server no longer waits on an elicitation's answer:
+ * `GET /v1/sessions/{id}/elicitations/{eid}` reads `"resolved"`.
+ * Rejects when the read itself fails.
+ */
+export async function isElicitationResolved(
+  sessionId: string,
+  elicitationId: string,
+): Promise<boolean> {
+  const res = await authenticatedFetch(
+    `/v1/sessions/${encodeURIComponent(sessionId)}/elicitations/` +
+      `${encodeURIComponent(elicitationId)}`,
+  );
+  return (await readJsonOrThrow<{ status?: string }>(res)).status === "resolved";
+}

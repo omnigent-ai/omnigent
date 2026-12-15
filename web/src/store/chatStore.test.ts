@@ -5000,6 +5000,56 @@ describe("chatStore — submitApproval", () => {
     });
   });
 
+  it("keeps a verdict answered when its reply was lost but the server resolved it", async () => {
+    useChatStore.setState({ conversationId: "conv_abc", blocks: [elicitationBlock("elic_lost")] });
+    fetchMock
+      .mockImplementationOnce(() => Promise.reject(new TypeError("Failed to fetch")))
+      .mockImplementationOnce(() => mockResponse({ status: "resolved" }));
+
+    await useChatStore.getState().submitApproval("elic_lost", "accept");
+
+    expect(String(fetchMock.mock.calls[1][0])).toMatch(
+      /\/v1\/sessions\/conv_abc\/elicitations\/elic_lost$/,
+    );
+    expect(useChatStore.getState().blocks[0]).toMatchObject({
+      status: "responded",
+      response: { action: "accept" },
+      sendFailure: null,
+    });
+  });
+
+  it("offers Retry when a lost reply's prompt is still pending or can't be read", async () => {
+    useChatStore.setState({ conversationId: "conv_abc", blocks: [elicitationBlock("elic_lost")] });
+    fetchMock
+      .mockImplementationOnce(() => Promise.reject(new TypeError("Failed to fetch")))
+      .mockImplementationOnce(() => mockResponse({ status: "pending" }));
+    await useChatStore.getState().submitApproval("elic_lost", "accept");
+    expect(useChatStore.getState().blocks[0]).toMatchObject({
+      status: "pending",
+      sendFailure: { reason: "offline", action: "accept" },
+    });
+
+    fetchMock
+      .mockImplementationOnce(() => Promise.reject(new TypeError("Failed to fetch")))
+      .mockImplementationOnce(() => Promise.reject(new TypeError("Failed to fetch")));
+    await useChatStore.getState().submitApproval("elic_lost", "decline");
+    expect(useChatStore.getState().blocks[0]).toMatchObject({
+      status: "pending",
+      sendFailure: { reason: "offline", action: "decline" },
+    });
+  });
+
+  it("reads nothing back after a refused verdict", async () => {
+    useChatStore.setState({ conversationId: "conv_abc", blocks: [elicitationBlock("elic_500")] });
+    fetchMock.mockImplementationOnce(() => mockResponse({}, { ok: false, status: 500 }));
+    await useChatStore.getState().submitApproval("elic_500", "accept");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(useChatStore.getState().blocks[0]).toMatchObject({
+      status: "pending",
+      sendFailure: { reason: "failed" },
+    });
+  });
+
   it("keeps an AskUserQuestion draft until the server accepts the verdict", async () => {
     useChatStore.setState({ conversationId: "conv_abc", blocks: [elicitationBlock("elic_ask")] });
     saveRegionDraft("elic_ask");

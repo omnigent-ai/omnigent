@@ -90,6 +90,7 @@ import {
   bindOnlyOnlineRunner,
   createSession,
   getSessionSlim,
+  isElicitationResolved,
   getSessionUsage,
   fetchSessionItemsPage,
   HOST_OFFLINE_CODE,
@@ -4689,11 +4690,23 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     elicitationVerdictsInFlight.add(elicitationId);
     bumpElicitationVerdictRevision(sessionId, elicitationId);
     try {
-      await approveElicitation(targetSessionId, elicitationId, {
-        action,
-        ...(content === undefined ? {} : { content }),
-        ...(meta === undefined ? {} : { _meta: meta }),
-      });
+      try {
+        await approveElicitation(targetSessionId, elicitationId, {
+          action,
+          ...(content === undefined ? {} : { content }),
+          ...(meta === undefined ? {} : { _meta: meta }),
+        });
+      } catch (error) {
+        // A network error can mean the server applied the verdict and only its
+        // reply was lost. One read of the prompt tells: a resolved one stays answered.
+        if (
+          originalBlock?.nativeDelivery ||
+          approvalSendFailureReason(error) !== "offline" ||
+          !(await isElicitationResolved(targetSessionId, elicitationId).catch(() => false))
+        ) {
+          throw error;
+        }
+      }
       acknowledgeLocalElicitationResolution(elicitationId, holdToken);
       clearAskUserQuestionDraft(elicitationId);
       if (elicitationRechecksAfterVerdict.delete(elicitationId)) {
