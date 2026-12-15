@@ -101,7 +101,7 @@ describe("requested reviewers", () => {
 });
 
 describe("removing a reviewer from Recent", () => {
-  it("forgets the request and keeps them out across the organization, without case", () => {
+  it("forgets the request, or none, and keeps them out across the organization, without case", () => {
     const owner = requestedReviewersOwner();
     recordRequestedReviewers(
       APP,
@@ -109,16 +109,12 @@ describe("removing a reviewer from Recent", () => {
       owner,
     );
     removeRecentReviewer(WEB, user("BOB"));
+    // One never requested here, such as someone seen on other PRs, is kept out too.
+    removeRecentReviewer(APP, user("review-bot"));
     // The team of the same name is someone else.
     expect(listed(APP)).toEqual(["team:bob", "user:ada"]);
-    expect(removedFrom(APP)).toEqual(["user:BOB"]);
+    expect(removedFrom(APP)).toEqual(["user:review-bot", "user:BOB"]);
     expect(removedFrom(OTHER_ORG)).toEqual([]);
-  });
-
-  it("keeps someone removed who was never requested here, such as one seen on other PRs", () => {
-    removeRecentReviewer(APP, user("review-bot"));
-    expect(removedFrom(APP)).toEqual(["user:review-bot"]);
-    expect(listed(APP)).toEqual([]);
   });
 
   it("brings them back once the user requests a review from them again", () => {

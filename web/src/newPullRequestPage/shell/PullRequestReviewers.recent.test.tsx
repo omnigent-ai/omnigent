@@ -346,3 +346,29 @@ it("removes someone from Recent with its X, for good, without requesting or with
   expect(await screen.findByRole("option", { name: /^alice/ })).toBeVisible();
   expect(screen.queryByRole("group", { name: "Recent" })).toBeNull();
 });
+
+it("removes the highlighted Recent row with Delete, and only a Recent row", async () => {
+  recordRequestedReviewers(PR_URL, [{ login: "kim", kind: "user" }], requestedReviewersOwner());
+  stubFetch(() => json({ object: "list", data: [alice], has_more: false }));
+  renderReviewers(newClient());
+  openPicker();
+  const recent = await screen.findByRole("group", { name: "Recent" });
+  const kim = within(recent).getByRole("option", { name: /^kim/ });
+  expect(kim).toHaveAttribute("aria-keyshortcuts", "Delete");
+  const people = await screen.findByRole("group", { name: "People" });
+  const aliceRow = within(people).getByRole("option", { name: /^alice/ });
+  expect(aliceRow).not.toHaveAttribute("aria-keyshortcuts");
+  const filter = screen.getByRole("combobox", { name: "Filter reviewers" });
+
+  // The list opens with its first row, kim, highlighted.
+  await waitFor(() => expect(kim).toHaveAttribute("data-selected", "true"));
+  fireEvent.keyDown(filter, { key: "ArrowDown" });
+  expect(aliceRow).toHaveAttribute("data-selected", "true");
+  fireEvent.keyDown(filter, { key: "Delete" });
+  expect(within(recent).getByRole("option", { name: /^kim/ })).toBeVisible();
+  fireEvent.keyDown(filter, { key: "ArrowUp" });
+  fireEvent.keyDown(filter, { key: "Delete" });
+  expect(screen.queryByRole("group", { name: "Recent" })).toBeNull();
+  // Nothing was checked, so nothing will be sent.
+  expect(screen.queryByText(/to request/)).toBeNull();
+});

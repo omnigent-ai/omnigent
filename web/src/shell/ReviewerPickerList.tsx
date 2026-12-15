@@ -234,6 +234,9 @@ function CandidateItem({
       checked={checked.has(pullRequestReviewerKey(candidate))}
       value={candidate.kind === "team" ? `team ${candidate.login}` : candidate.login}
       keywords={candidate.name ? [candidate.name] : undefined}
+      // Delete on the highlighted row removes it too, for anyone who can't reach the X.
+      data-recent-key={onRemove ? pullRequestReviewerKey(candidate) : undefined}
+      aria-keyshortcuts={onRemove ? "Delete" : undefined}
       onSelect={() => onToggle(candidate)}
     >
       <span className="min-w-0 flex-1">
@@ -252,7 +255,7 @@ function CandidateItem({
         />
       )}
       {onRemove && !edit && (
-        // Revealed on hover, on the highlighted row and on focus, and always on touch.
+        // Out of the way until a row is pointed at, highlighted or focused; touch has no hover.
         <button
           type="button"
           aria-label={`Remove ${reviewerSubject(candidate)} from recent`}
@@ -460,7 +463,20 @@ export function ReviewerPickerList({
     />
   );
   return (
-    <Command label="Filter reviewers" shouldFilter={false}>
+    <Command
+      label="Filter reviewers"
+      shouldFilter={false}
+      onKeyDown={(event) => {
+        if (event.key !== "Delete" || !onRemoveRecent) return;
+        const key = event.currentTarget
+          .querySelector<HTMLElement>('[cmdk-item][data-selected="true"]')
+          ?.getAttribute("data-recent-key");
+        const person = key ? recentRows.find((row) => pullRequestReviewerKey(row) === key) : null;
+        if (!person) return;
+        event.preventDefault();
+        onRemoveRecent({ login: person.login, kind: person.kind });
+      }}
+    >
       <CommandInput
         placeholder="Filter or type a login…"
         value={query}
