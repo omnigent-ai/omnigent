@@ -128,6 +128,13 @@ def qualified_claude_namesake(model: str, rows: Iterable[Mapping[str, Any]]) -> 
     segment, so they never match a different variant. ``None`` when the pick
     is not three-part, is itself listed, or matches zero or several rows.
 
+    Only ``system.ai`` maps to another namespace, and only in one direction at
+    a time: a ``system.ai.<model>`` pick may map to a listed ``<cat>.<sch>.<model>``,
+    and a ``<cat>.<sch>.<model>`` pick may map only to a listed
+    ``system.ai.<model>``. Two non-``system.ai`` namespaces never map, because a
+    workspace can register its own service under a reused name. Only candidates
+    in that direction count toward the uniqueness check.
+
     :param model: A saved pick, e.g. ``"system.ai.claude-haiku-5-5"``.
     :param rows: Catalog rows, e.g. ``[{"id": "haiku", "model": "cat.sch.claude-haiku-5-5"}]``.
     :returns: The namesake's launch spelling, or ``None``.
@@ -146,7 +153,7 @@ def qualified_claude_namesake(model: str, rows: Iterable[Mapping[str, Any]]) -> 
         matched = [
             value
             for value in (row.get("model"), row.get("id"))
-            if _is_qualified_namesake(value, pick_parts[2])
+            if _is_eligible_namesake(value, model)
         ]
         if not matched:
             continue
@@ -156,12 +163,24 @@ def qualified_claude_namesake(model: str, rows: Iterable[Mapping[str, Any]]) -> 
     return match
 
 
-def _is_qualified_namesake(value: object, last_segment: str) -> bool:
-    """Whether *value* is a three-part name whose last segment is *last_segment*."""
+def _is_eligible_namesake(value: object, model: str) -> bool:
+    """Whether *value* is a namesake of the three-part *model* in the allowed direction.
+
+    The same last segment is required, and exactly one of the two names must sit
+    in the ``system.ai`` namespace (see :func:`qualified_claude_namesake`).
+    """
     if not isinstance(value, str):
         return False
     parts = value.split(".")
-    return len(parts) == 3 and all(part.strip() for part in parts) and parts[2] == last_segment
+    model_parts = model.split(".")
+    if len(parts) != 3 or not all(part.strip() for part in parts) or parts[2] != model_parts[2]:
+        return False
+    value_is_system = parts[:2] == _SYSTEM_AI_NAMESPACE
+    pick_is_system = model_parts[:2] == _SYSTEM_AI_NAMESPACE
+    return value_is_system != pick_is_system
+
+
+_SYSTEM_AI_NAMESPACE = ["system", "ai"]
 
 
 def normalized_model_id(model: str) -> str:

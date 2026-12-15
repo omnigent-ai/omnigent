@@ -461,15 +461,43 @@ def test_command_arg_keeps_failing_loud_when_the_picker_is_unknown() -> None:
     assert claude_model_command_arg("system.ai.glm-5-3", _PINNED_ENV, picker_values=()) is None
 
 
-def test_qualified_claude_namesake_maps_between_namespaces_in_both_directions() -> None:
+def test_qualified_claude_namesake_maps_only_across_system_ai() -> None:
     pick = "my_catalog.my_schema.claude-haiku-5-5"
     system_rows = [{"id": "haiku", "model": "system.ai.claude-haiku-5-5"}]
     other_rows = [{"id": "haiku", "model": "other_catalog.other_schema.claude-haiku-5-5"}]
     assert qualified_claude_namesake(pick, system_rows) == "system.ai.claude-haiku-5-5"
-    assert qualified_claude_namesake(pick, other_rows) == (
-        "other_catalog.other_schema.claude-haiku-5-5"
+    # Two non-system.ai namespaces never map, so a reused service name stays unmatched.
+    assert qualified_claude_namesake(pick, other_rows) is None
+    # The non-system row is not a candidate, so the system.ai row is the unique match.
+    assert qualified_claude_namesake(pick, [*system_rows, *other_rows]) == (
+        "system.ai.claude-haiku-5-5"
     )
-    assert qualified_claude_namesake(pick, [*system_rows, *other_rows]) is None
+
+
+def test_qualified_claude_namesake_non_system_pick_takes_system_ai_over_another_namespace() -> (
+    None
+):
+    pick = "my_catalog.my_schema.claude-haiku-5-5"
+    system_row = {"id": "haiku", "model": "system.ai.claude-haiku-5-5"}
+    other_row = {"id": "other", "model": "other_catalog.other_schema.claude-haiku-5-5"}
+    assert qualified_claude_namesake(pick, [system_row, other_row]) == (
+        "system.ai.claude-haiku-5-5"
+    )
+    assert qualified_claude_namesake(pick, [other_row, system_row]) == (
+        "system.ai.claude-haiku-5-5"
+    )
+
+
+def test_qualified_claude_namesake_system_pick_with_two_non_system_namesakes_is_ambiguous() -> (
+    None
+):
+    pick = "system.ai.claude-haiku-5-5"
+    rows = [
+        {"id": "a", "model": "my_catalog.my_schema.claude-haiku-5-5"},
+        {"id": "b", "model": "other_catalog.other_schema.claude-haiku-5-5"},
+    ]
+    assert qualified_claude_namesake(pick, rows) is None
+    assert qualified_claude_namesake(pick, rows[:1]) == "my_catalog.my_schema.claude-haiku-5-5"
 
 
 def test_qualified_claude_namesake_launches_on_the_wire_model_not_the_picker_id() -> None:

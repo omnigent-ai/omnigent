@@ -8374,6 +8374,13 @@ _DEFAULT_OPUS_ROW = {"id": "opus", "model": "system.ai.claude-opus-5-5[1m]", "is
             "system.ai.claude-opus-5-5[1m]",
             True,
         ),
+        # Two non-system.ai namespaces never map: the other service stays unmatched.
+        (
+            "my_catalog.my_schema.claude-haiku-5-5",
+            [{"id": "haiku", "model": "other_catalog.other_schema.claude-haiku-5-5"}],
+            "system.ai.claude-opus-5-5[1m]",
+            True,
+        ),
         # A different model that shares a prefix is not the namesake.
         (
             "system.ai.claude-haiku-5-5",
