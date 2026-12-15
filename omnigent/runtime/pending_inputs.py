@@ -751,7 +751,9 @@ def resolve(
         return _drained_input(entry) if entry is not None else None
 
 
-def resolve_oldest(conversation_id: str, *, hold: bool = False) -> DrainedInput | None:
+def resolve_oldest(
+    conversation_id: str, *, hold: bool = False, only_if_alone: bool = False
+) -> DrainedInput | None:
     """
     Drain the oldest pending entry (FIFO) and return it.
 
@@ -779,6 +781,9 @@ def resolve_oldest(conversation_id: str, *, hold: bool = False) -> DrainedInput 
     :param hold: Keep the entry in place, marked held, instead of removing it;
         the caller settles it with :func:`release` once the persist landed or
         :func:`restore` if it did not. Entries already held are skipped.
+    :param only_if_alone: Guess only when exactly one live entry is queued. With
+        several saved inputs awaiting their echoes, an echo matching none of them
+        can't be placed by position, since echoes may come late, early or never.
     :returns: The drained :class:`DrainedInput`, or ``None`` when no
         entry was pending, or only held or interrupted ones remain.
     """
@@ -789,16 +794,14 @@ def resolve_oldest(conversation_id: str, *, hold: bool = False) -> DrainedInput 
         if entries is None:
             return None
         # Insertion order = FIFO; the first live, unheld key is the oldest entry.
-        oldest_id = next(
-            (
-                pid
-                for pid, entry in _active_entries(entries, now)
-                if not entry.held and not entry.interrupted
-            ),
-            None,
-        )
-        if oldest_id is None:
+        live = [
+            pid
+            for pid, entry in _active_entries(entries, now)
+            if not entry.held and not entry.interrupted
+        ]
+        if not live or (only_if_alone and len(live) > 1):
             return None
+        oldest_id = live[0]
         entry = entries[oldest_id]
         if hold:
             entry.held = True

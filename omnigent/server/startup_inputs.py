@@ -1093,6 +1093,7 @@ class ManagedStartupInputs:
             after = None
             idle_delay = 0.25
             scan_busy = False
+            scan_hold_ends: list[float] = []
             while self.hosts.get(host_id) is connection:
                 if not _feature_enabled(app, Feature.HOST_SAVED_INPUT_SCAN):
                     return
@@ -1107,21 +1108,29 @@ class ManagedStartupInputs:
                         if self.hosts.get(host_id) is not connection:
                             return
                         scan_busy |= await self._recover_session(
-                            app, session_id, connection, housekeeping_enabled=housekeeping_enabled
+                            app,
+                            session_id,
+                            connection,
+                            housekeeping_enabled=housekeeping_enabled,
+                            hold_ends=scan_hold_ends,
                         )
                     after = next_after
                 except Exception:
                     _logger.exception("Unable to recover startup messages on host %s", host_id)
                     after = None
+                wait = 0.25
                 if after is None:
                     # Full pages alone must not reset the backoff for an idle host.
                     idle_delay = 0.25 if scan_busy else min(idle_delay * 2, 30.0)
                     scan_busy = False
+                    wait = idle_delay
+                    # Wake when the earliest withheld echo's hold ends, if that is sooner.
+                    if scan_hold_ends:
+                        wait = max(0.0, min(wait, min(scan_hold_ends) - time.time()))
+                    scan_hold_ends = []
                 woken = False
                 with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for(
-                        wake.wait(), timeout=0.25 if after is not None else idle_delay
-                    )
+                    await asyncio.wait_for(wake.wait(), timeout=wait)
                     woken = True
                 wake.clear()
                 if woken and after is not None:
@@ -1438,8 +1447,12 @@ class ManagedStartupInputs:
         connection: HostConnection,
         *,
         housekeeping_enabled: bool | None = None,
+        hold_ends: list[float] | None = None,
     ) -> bool:
-        """Advance one session's startup here; return whether work is in flight."""
+        """Advance one session's startup here; return whether work is in flight.
+
+        A withheld echo's hold end is appended to ``hold_ends`` when one holds back the next input.
+        """
         conv = await asyncio.to_thread(self.conversations.get_conversation, session_id)
         if conv is None or conv.host_id != connection.host_id:
             return False
@@ -1463,25 +1476,26 @@ class ManagedStartupInputs:
                     self._watch_receipt(session_id, item.id)
                 return False
             await self._finish(session_id)
-        # A refused input waits for an explicit retry without holding back the
-        # ones behind it. One submitted to a native harness and awaiting its
-        # transcript receipt still does: it may already have run.
-        head = next((item for item in items if item.status != "failed"), None)
-        if head is not None:
+        # Same order as the drain: a refused input is skipped, and a submitted one
+        # holds back the inputs behind it for its hold. Its end goes to hold_ends.
+        if any(item.status != "failed" for item in items):
+            deliver, hold_end = self._next_input(app, session_id, conv, items)
+            if hold_end is not None and hold_ends is not None:
+                hold_ends.append(hold_end)
+            if deliver is None:
+                return False
             # Delivered even without the label: a message saved while the label
             # was being cleared still belongs to this session's startup.
             key = (current_workspace_id(), session_id)
-            if head.status == "in_progress" and self._closed_retry_wait(key):
+            if deliver.status == "in_progress" and self._closed_retry_wait(key):
                 # A continuation closed the queue; its back-off decides the next try.
                 return False
-            if head.status == "in_progress" and key not in self._deliveries:
+            if deliver.status == "in_progress" and key not in self._deliveries:
                 task = asyncio.create_task(
-                    self._deliver(app, session_id, head), name=f"startup-input-{session_id}"
+                    self._deliver(app, session_id, deliver), name=f"startup-input-{session_id}"
                 )
                 self._deliveries[key] = task
-            elif head.status == "incomplete":
-                self._watch_receipt(session_id, head.id)
-            return head.status == "in_progress"
+            return deliver.status == "in_progress"
         if state == "pending" and conv.runner_id is None:
             # The launch bound this host on a replica without its tunnel, so it
             # could not start the runner; start it here.

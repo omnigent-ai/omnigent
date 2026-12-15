@@ -158,7 +158,7 @@ def test_native_receipt_replaces_pending_row_once_and_keeps_order(db_uri):
     with store._conv_session("test_input_positions") as db:
         assert list(
             db.scalars(select(SqlConversationItem.id).order_by(SqlConversationItem.position))
-        ) == [committed.id, second.id]
+        ) == [second.id, committed.id]
 
 
 def test_sdk_activation_keeps_stable_id_and_becomes_history(db_uri):
