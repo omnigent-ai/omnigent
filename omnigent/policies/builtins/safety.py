@@ -117,6 +117,20 @@ _OPENCODE_NATIVE_OS_TOOLS = frozenset(
 # ``command`` argument, so the shell-preview branch below is not reached.
 _CODEX_IN_PROCESS_OS_TOOLS = frozenset({"shell"})
 
+# Every harness's file, shell and terminal tool names: what ``ask_on_os_tools``
+# asks about, and the "files_and_shell" group of the tool allowlist policy.
+OS_TOOLS: frozenset[str] = (
+    _SYS_OS_TOOLS
+    | _SYS_TERMINAL_TOOLS
+    | _NATIVE_OS_TOOLS
+    | _CURSOR_NATIVE_OS_TOOLS
+    | _PI_NATIVE_OS_TOOLS
+    | _HERMES_OS_TOOLS
+    | _GOOSE_NATIVE_OS_TOOLS
+    | _OPENCODE_NATIVE_OS_TOOLS
+    | _CODEX_IN_PROCESS_OS_TOOLS
+)
+
 
 # ── Rate limiting ────────────────────────────────────────────────────────────
 
@@ -304,18 +318,7 @@ def ask_on_os_tools(event: PolicyEvent) -> PolicyResponse:
     if not isinstance(data, dict):
         return _ALLOW
     tool = data.get("name", "")
-    _all_os_tools = (
-        _SYS_OS_TOOLS
-        | _SYS_TERMINAL_TOOLS
-        | _NATIVE_OS_TOOLS
-        | _CURSOR_NATIVE_OS_TOOLS
-        | _PI_NATIVE_OS_TOOLS
-        | _HERMES_OS_TOOLS
-        | _GOOSE_NATIVE_OS_TOOLS
-        | _OPENCODE_NATIVE_OS_TOOLS
-        | _CODEX_IN_PROCESS_OS_TOOLS
-    )
-    if tool in _all_os_tools:
+    if tool in OS_TOOLS:
         args = data.get("arguments", {})
         # Build a short preview of what the tool is doing.
         if tool in (

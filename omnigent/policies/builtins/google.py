@@ -1021,7 +1021,6 @@ POLICY_REGISTRY: list[dict[str, Any]] = [  # type: ignore[explicit-any]
                 },
             },
         },
-        "automation_default": {"name": "no_gdrive", "factory_params": {"read_all": False}},
     },
     {
         "handler": "omnigent.policies.builtins.google.gmail_policy",
@@ -1063,10 +1062,6 @@ POLICY_REGISTRY: list[dict[str, Any]] = [  # type: ignore[explicit-any]
                 },
             },
         },
-        "automation_default": {
-            "name": "no_gmail",
-            "factory_params": {"allow_read": False, "allow_drafts": False},
-        },
     },
     {
         "handler": "omnigent.policies.builtins.google.gcalendar_policy",
@@ -1103,6 +1098,5 @@ POLICY_REGISTRY: list[dict[str, Any]] = [  # type: ignore[explicit-any]
                 },
             },
         },
-        "automation_default": {"name": "no_gcalendar", "factory_params": {"allow_read": False}},
     },
 ]

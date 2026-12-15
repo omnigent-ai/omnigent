@@ -7,7 +7,7 @@ sent through the write tool is treated as a read:
 
 - Reading messages (``conversations.history``, ``conversations.replies`` and the
   other methods in :data:`CHANNEL_READ_METHODS`) is allowed only in the channels
-  the policy lists.
+  the policy lists, and only in public ones unless ``allow_private`` is true.
 - Looking up channels and people (:data:`LOOKUP_METHODS`) is allowed: it returns
   names and IDs, not messages.
 - Posting (:data:`POST_METHODS`) is allowed unless ``allow_post`` is false.
@@ -17,8 +17,10 @@ sent through the write tool is treated as a read:
 A channel may be listed by ID (``C0123ABCD``) or by name (``eng-support``). The
 history methods take an ID, so a channel listed by name is readable once a lookup
 result (one of :data:`CHANNEL_LOOKUP_METHODS`) has shown which ID has that name.
-The session's ``session_state`` keeps each name with its ID, and an ID is readable
-only while its name is still listed.
+Without ``allow_private``, a channel listed by ID also waits for a lookup result,
+which must show it is public: private channels and direct messages stay unread.
+The session's ``session_state`` keeps each looked-up channel's name with its ID,
+and an ID is readable only while the channel is still listed.
 
 Like the Google policies, this enforces only at the Slack MCP tool-call boundary.
 It does not cover a shell calling the Slack API with a token, or another tool
@@ -49,11 +51,11 @@ from omnigent.policies.builtins._tool_calls import (
 )
 from omnigent.policies.schema import PolicyEvent, PolicyResponse
 
-# Session-state key for ``"<name>=<ID>"`` entries: the ID a lookup showed for a
-# channel listed by name. The name stays with the ID so unlisting it revokes the ID.
+# Session-state key for ``"<name>=<ID>"`` entries: a listed channel a lookup showed.
+# The name stays with the ID so unlisting the channel revokes the ID.
 CHANNEL_NAME_IDS_STATE_KEY = "slack_channel_name_ids"
-# Entries kept per session, newest last. Only currently listed names are kept, so
-# the limit is reached only by a policy that lists more names than this.
+# Entries kept per session, newest last. Only currently listed channels are kept, so
+# the limit is reached only by a policy that lists more channels than this.
 MAX_CHANNEL_NAME_IDS = 200
 
 # Server prefixes stripped to obtain the canonical tool name, longest first.
@@ -120,12 +122,14 @@ class _SlackConfig:
     :param channel_ids: IDs of the channels listed by ID.
     :param channel_names: Lowercase names of the channels listed by name.
     :param allow_post: Whether posting is allowed.
+    :param allow_private: Whether listed private channels and direct messages are readable.
     :param deny_reason: Reason prefix for DENY decisions.
     """
 
     channel_ids: frozenset[str]
     channel_names: frozenset[str]
     allow_post: bool
+    allow_private: bool
     deny_reason: str
 
 
@@ -169,19 +173,48 @@ def _method_calls(canonical: str, args: dict[str, Any]) -> list[tuple[object, ob
 
 def _readable_channel_ids(event: PolicyEvent, config: _SlackConfig) -> set[str]:
     """
-    Every channel ID the session may read: listed IDs plus looked-up names.
+    Every channel ID the session may read: looked-up listed channels, plus the
+    channels listed by ID when private ones are allowed.
 
     :param event: The policy event, for its ``session_state``.
     :param config: Resolved configuration.
     :returns: The readable channel IDs.
     """
-    readable = set(config.channel_ids)
+    readable = set(config.channel_ids) if config.allow_private else set()
     learned = (event.get("session_state") or {}).get(CHANNEL_NAME_IDS_STATE_KEY)
     for entry in learned if isinstance(learned, list) else []:
-        name, _, channel_id = entry.partition("=") if isinstance(entry, str) else ("", "", "")
-        if name in config.channel_names and _CHANNEL_ID.match(channel_id):
-            readable.add(channel_id)
+        if isinstance(entry, str) and _is_listed(entry, config):
+            readable.add(entry.partition("=")[2])
     return readable
+
+
+def _is_listed(entry: str, config: _SlackConfig) -> bool:
+    """
+    Whether a ``"<name>=<ID>"`` state entry names a channel the policy still lists.
+
+    :param entry: A state entry, e.g. ``"eng-support=C0123ABCD"``.
+    :param config: Resolved configuration.
+    :returns: ``True`` when its name or its ID is listed and the ID is well formed.
+    """
+    name, _, channel_id = entry.partition("=")
+    listed = name in config.channel_names or channel_id in config.channel_ids
+    return listed and bool(_CHANNEL_ID.match(channel_id))
+
+
+def _is_public(channel: dict[str, Any]) -> bool:  # type: ignore[explicit-any]
+    """
+    Whether a looked-up channel object says it is a public channel.
+
+    :param channel: A Slack conversation object, e.g.
+        ``{"id": "C0123ABCD", "name": "eng-support", "is_private": false}``.
+    :returns: ``True`` only when it says so; an object without ``is_private`` is not.
+    """
+    if channel.get("is_private") is not False:
+        return False
+    if channel.get("is_im") or channel.get("is_mpim") or channel.get("is_group"):
+        return False
+    channel_id = channel.get("id")
+    return isinstance(channel_id, str) and channel_id.startswith("C")
 
 
 def _method_denial(
@@ -207,6 +240,12 @@ def _method_denial(
     channel = params.get("channel") if isinstance(params, dict) else None
     if isinstance(channel, str) and channel in readable:
         return None
+    if not config.allow_private:
+        return (
+            "Reading is limited to this policy's public channels. A listed channel "
+            "becomes readable after a channel lookup, such as conversations.info with "
+            "its ID, shows it is public."
+        )
     if config.channel_names:
         return (
             "Reading is limited to this policy's channels. A channel listed by name "
@@ -280,15 +319,17 @@ def _record_looked_up_channels(
     event: PolicyEvent, prefixes: tuple[str, ...], config: _SlackConfig
 ) -> PolicyResponse | None:
     """
-    Record the IDs of listed channel names that a lookup result shows.
+    Record the listed channels a lookup result shows, and forget the ones it shows
+    are private when private channels are not readable.
 
     :param event: A ``tool_result`` event.
     :param prefixes: Server prefixes for canonicalization.
     :param config: Resolved configuration.
-    :returns: ALLOW with a SET ``state_updates`` entry when the kept names change,
+    :returns: ALLOW with a SET ``state_updates`` entry when the kept channels change,
         or ``None``.
     """
-    if not config.channel_names:
+    # Channels listed by ID need no lookup when private ones are readable.
+    if not config.channel_names and (config.allow_private or not config.channel_ids):
         return None
     raw_tool = event.get("target")
     request = event.get("request_data")
@@ -301,20 +342,28 @@ def _record_looked_up_channels(
     method = arguments.get("endpoint") if isinstance(arguments, dict) else None
     if method not in CHANNEL_LOOKUP_METHODS:
         return None
-    found = {
-        f"{name.lower()}={channel_id}"
-        for channel in _channels_in(parse_result_payload(event.get("data")))
-        if isinstance(channel_id := channel.get("id"), str)
-        and _CHANNEL_ID.match(channel_id)
-        and isinstance(name := channel.get("name"), str)
-        and name.lower() in config.channel_names
-    }
+    found: set[str] = set()
+    not_readable: set[str] = set()
+    for channel in _channels_in(parse_result_payload(event.get("data"))):
+        channel_id = channel.get("id")
+        if not isinstance(channel_id, str) or not _CHANNEL_ID.match(channel_id):
+            continue
+        name = channel.get("name")
+        entry = f"{name.lower() if isinstance(name, str) else ''}={channel_id}"
+        if not config.allow_private and not _is_public(channel):
+            not_readable.add(channel_id)
+        elif _is_listed(entry, config):
+            found.add(entry)
     learned = (event.get("session_state") or {}).get(CHANNEL_NAME_IDS_STATE_KEY)
     known = (
         [entry for entry in learned if isinstance(entry, str)] if isinstance(learned, list) else []
     )
-    # Entries for names no longer listed are dropped here, so the state stays bounded.
-    listed = [entry for entry in known if entry.partition("=")[0] in config.channel_names]
+    # Entries for channels no longer listed are dropped here, so the state stays bounded.
+    listed = [
+        entry
+        for entry in known
+        if _is_listed(entry, config) and entry.partition("=")[2] not in not_readable
+    ]
     kept = (listed + sorted(found.difference(listed)))[-MAX_CHANNEL_NAME_IDS:]
     if kept == known:
         return None
@@ -328,6 +377,7 @@ def slack_policy(
     *,
     read_channels: list[str] | None = None,
     allow_post: bool = True,
+    allow_private: bool = False,
     tool_prefixes: list[str] | None = None,
     deny_reason: str = "Slack operation blocked by policy.",
 ) -> Callable[[PolicyEvent], PolicyResponse | None]:
@@ -337,6 +387,8 @@ def slack_policy(
     :param read_channels: Channels whose messages may be read, by ID or name,
         e.g. ``["C0123ABCD", "eng-support"]``. ``None`` or empty allows none.
     :param allow_post: Whether the agent may post, edit and react. Default ``True``.
+    :param allow_private: Whether listed private channels and direct messages may
+        be read. Default ``False``: only channels a lookup shows are public.
     :param tool_prefixes: Server prefixes to strip. ``None`` uses the defaults.
     :param deny_reason: Reason text attached to DENY decisions.
     :returns: A one-argument policy callable.
@@ -346,6 +398,7 @@ def slack_policy(
         channel_ids=channel_ids,
         channel_names=channel_names,
         allow_post=allow_post,
+        allow_private=allow_private,
         deny_reason=deny_reason,
     )
     prefixes = tuple(tool_prefixes) if tool_prefixes is not None else _DEFAULT_TOOL_PREFIXES
@@ -367,6 +420,16 @@ def slack_policy(
     return _evaluate
 
 
+def is_slack_tool(tool_name: str) -> bool:
+    """
+    Whether a tool is one of the Slack MCP tools, under a default server prefix.
+
+    :param tool_name: Raw tool name, e.g. ``"mcp__slack__slack_read_api_call"``.
+    :returns: ``True`` for the tools :func:`slack_policy` gates by default.
+    """
+    return canonical_tool_name(tool_name, _DEFAULT_TOOL_PREFIXES).startswith(_OWNED_PREFIX)
+
+
 # The policy an automation gets by default: no channel is readable until its
 # owner lists the ones the automation watches.
 AUTOMATION_DEFAULT_NAME = "slack_watched_channels"
@@ -377,10 +440,11 @@ POLICY_REGISTRY: list[dict[str, Any]] = [  # type: ignore[explicit-any]
         "kind": "factory",
         "name": "Slack Channel Access",
         "description": (
-            "Limits reading Slack messages to listed channels, through a Slack MCP "
-            "server whose tools take a Web API method. Channel and people lookups stay "
-            "allowed; search and every method not limited to one channel are denied. "
-            "Posting is allowed unless turned off."
+            "Limits reading Slack messages to listed public channels, through a Slack "
+            "MCP server whose tools take a Web API method. Channel and people lookups "
+            "stay allowed; search and every method not limited to one channel are "
+            "denied. Posting is allowed unless turned off, and listed private channels "
+            "and direct messages can be made readable."
         ),
         "params_schema": {
             "type": "object",
@@ -396,6 +460,14 @@ POLICY_REGISTRY: list[dict[str, Any]] = [  # type: ignore[explicit-any]
                     "type": "boolean",
                     "description": "Allow posting, editing and reacting.",
                     "default": True,
+                },
+                "allow_private": {
+                    "type": "boolean",
+                    "description": (
+                        "Allow reading listed private channels and direct messages. "
+                        "When off, only public channels are readable."
+                    ),
+                    "default": False,
                 },
                 "tool_prefixes": {
                     "type": "array",

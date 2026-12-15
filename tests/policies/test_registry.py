@@ -469,9 +469,7 @@ def test_automation_defaults_are_buildable_policies_under_distinct_names() -> No
     }
 
     assert sorted(str(default["name"]) for default in defaults.values()) == [
-        "no_gcalendar",
-        "no_gdrive",
-        "no_gmail",
+        "allowed_tools",
         "session_containment",
         "slack_watched_channels",
     ]

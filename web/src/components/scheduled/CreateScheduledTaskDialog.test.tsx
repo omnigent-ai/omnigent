@@ -5300,14 +5300,17 @@ describe("CreateScheduledTaskDialog trigger template", () => {
     type("task-trigger-instructions", "Reproduce it.");
 
     await submittedPrompt();
-    expect(mutateAsync.mock.calls[0][0].policies).toEqual([NO_GMAIL, slackPolicy(["eng-support"])]);
+    expect(mutateAsync.mock.calls[0][0].policies).toEqual([
+      ALLOWED_TOOLS,
+      slackPolicy(["eng-support"]),
+    ]);
   });
 
   it("leaves the Slack channel policy off a trigger that watches direct messages", async () => {
     policyRegistry.current = DEFAULT_POLICY_REGISTRY;
     renderTrigger("slack", { scheduled_task_policies: true });
     // Removing another default first doesn't keep the channel policy on.
-    fireEvent.click(screen.getByRole("button", { name: "Remove policy no_gmail" }));
+    fireEvent.click(screen.getByRole("button", { name: "Remove policy allowed_tools" }));
     pick("task-trigger-event", "task-trigger-event-dm");
     expect(screen.queryByTestId("task-policies-list")).toBeNull();
     // Back on channels it applies again, and the removed default stays removed.
@@ -8829,11 +8832,11 @@ describe("CreateScheduledTaskDialog MCP services", () => {
 const DEFAULT_POLICY_REGISTRY = [
   ASK_GUARD,
   {
-    handler: "omnigent.policies.builtins.google.gmail_policy",
+    handler: "omnigent.policies.builtins.tool_allowlist.allow_only_tools",
     kind: "factory",
-    name: "Gmail Access",
-    description: "mail",
-    automation_default: { name: "no_gmail", factory_params: { allow_read: false } },
+    name: "Allowed Tools",
+    description: "tools",
+    automation_default: { name: "allowed_tools", factory_params: { groups: ["agent", "slack"] } },
   },
   {
     handler: "omnigent.policies.builtins.slack.slack_policy",
@@ -8843,10 +8846,10 @@ const DEFAULT_POLICY_REGISTRY = [
     automation_default: { name: "slack_watched_channels", factory_params: { read_channels: [] } },
   },
 ];
-const NO_GMAIL = {
-  name: "no_gmail",
-  handler: "omnigent.policies.builtins.google.gmail_policy",
-  factoryParams: { allow_read: false },
+const ALLOWED_TOOLS = {
+  name: "allowed_tools",
+  handler: "omnigent.policies.builtins.tool_allowlist.allow_only_tools",
+  factoryParams: { groups: ["agent", "slack"] },
 };
 const slackPolicy = (channels: string[]) => ({
   name: "slack_watched_channels",
@@ -9024,7 +9027,7 @@ describe("CreateScheduledTaskDialog policies", () => {
     render(<CreateScheduledTaskDialog open onOpenChange={vi.fn()} />, {
       info: { scheduled_task_policies: true },
     });
-    expect(screen.getByTestId("task-policies-list").textContent).toContain("no_gmail");
+    expect(screen.getByTestId("task-policies-list").textContent).toContain("allowed_tools");
     expect(screen.getByTestId("task-policies-hint").textContent).toContain("starts with these");
 
     fireEvent.click(screen.getByRole("button", { name: "Remove policy slack_watched_channels" }));
@@ -9035,7 +9038,7 @@ describe("CreateScheduledTaskDialog policies", () => {
     fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
 
     await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(1));
-    expect(mutateAsync.mock.calls[0][0].policies).toEqual([NO_GMAIL]);
+    expect(mutateAsync.mock.calls[0][0].policies).toEqual([ALLOWED_TOOLS]);
   });
 
   it.each([false, true])(
@@ -9064,7 +9067,7 @@ describe("CreateScheduledTaskDialog policies", () => {
       view.rerender(<CreateScheduledTaskDialog open onOpenChange={vi.fn()} />);
       fireEvent.click(submit);
       await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(1));
-      expect(mutateAsync.mock.calls[0][0].policies).toEqual([NO_GMAIL, slackPolicy([])]);
+      expect(mutateAsync.mock.calls[0][0].policies).toEqual([ALLOWED_TOOLS, slackPolicy([])]);
     },
   );
 
@@ -9121,7 +9124,7 @@ describe("CreateScheduledTaskDialog policies", () => {
         sessionId: "poller",
         rrule: "FREQ=MINUTELY;INTERVAL=30",
         // Saved with a channel the owner added beside the watched one.
-        policies: [NO_GMAIL, slackPolicy(["support", "C0EXTRA0001"])],
+        policies: [ALLOWED_TOOLS, slackPolicy(["support", "C0EXTRA0001"])],
       });
     const info = {
       scheduled_task_policies: true,
@@ -9153,7 +9156,7 @@ describe("CreateScheduledTaskDialog policies", () => {
     fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
     await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(2));
     expect(updateMutateAsync.mock.calls[1][0].input.policies).toEqual([
-      NO_GMAIL,
+      ALLOWED_TOOLS,
       slackPolicy(["eng-help"]),
     ]);
 

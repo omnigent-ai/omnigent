@@ -2,7 +2,8 @@
 Tests for the built-in Slack policy (:mod:`omnigent.policies.builtins.slack`).
 
 - The decision table runs the callable directly: which API methods a session may
-  call, through which tools, for which channels.
+  call, through which tools, for which channels. It allows private channels, so a
+  channel listed by ID is readable at once; the public-only default has its own case.
 - The name-lookup journey runs a real :class:`PolicyEngine` over a SQLite store,
   because the looked-up channel ID has to survive an engine rebuild.
 - The registry case covers discovery, schema validation and the automation default.
@@ -36,6 +37,7 @@ _BATCH_READ = "mcp__slack__slack_batch_read_api_call"
 _WATCHED = "C0WATCHED01"
 _OTHER = "C0OTHER0001"
 _DIRECT_MESSAGE = "D0DIRECT001"
+_PRIVATE = "C0PRIVATE01"
 
 
 def _decision(
@@ -46,7 +48,9 @@ def _decision(
     **policy_arguments: Any,
 ) -> str:
     """The policy's verdict on one tool call: ``"DENY"``, or ``"abstain"`` when it allows."""
-    policy = slack_policy(**({"read_channels": [_WATCHED]} | policy_arguments))
+    policy = slack_policy(
+        **({"read_channels": [_WATCHED], "allow_private": True} | policy_arguments)
+    )
     response = policy(tool_call_event(tool, arguments, session_state))
     return "abstain" if response is None else response["result"]
 
@@ -198,8 +202,8 @@ async def test_a_channel_listed_by_name_is_readable_once_a_lookup_shows_its_id(
     listing = {
         "ok": True,
         "channels": [
-            {"id": _WATCHED, "name": "eng-support"},
-            {"id": _OTHER, "name": "finance-private"},
+            {"id": _WATCHED, "name": "eng-support", "is_private": False},
+            {"id": _OTHER, "name": "finance-private", "is_private": True},
         ],
     }
     # The lookup a Slack channel trigger's prompt asks for.
@@ -231,7 +235,9 @@ async def test_a_channel_listed_by_name_is_readable_once_a_lookup_shows_its_id(
 
 def test_only_a_lookup_result_teaches_a_channel_id() -> None:
     policy = slack_policy(read_channels=["eng-support"])
-    channel = json.dumps({"ok": True, "channel": {"id": _WATCHED, "name": "eng-support"}})
+    channel = json.dumps(
+        {"ok": True, "channel": {"id": _WATCHED, "name": "eng-support", "is_private": False}}
+    )
 
     def learned(
         tool: str, method: str, result: str = channel, state: dict[str, Any] | None = None
@@ -248,7 +254,7 @@ def test_only_a_lookup_result_teaches_a_channel_id() -> None:
     assert learned("mcp__other__search", "conversations.info") is None
     assert learned(_READ, "conversations.info", "not json") is None
     # A channel whose name is not listed stays unreadable.
-    other = json.dumps({"channel": {"id": _OTHER, "name": "finance-private"}})
+    other = json.dumps({"channel": {"id": _OTHER, "name": "finance-private", "is_private": False}})
     assert learned(_READ, "conversations.info", other) is None
     # Entries for names the policy no longer lists are dropped when it next learns one.
     stale = {
@@ -270,6 +276,50 @@ def test_only_a_lookup_result_teaches_a_channel_id() -> None:
     assert learned(_READ, "conversations.info", state=known) is None
 
 
+def test_only_channels_a_lookup_shows_are_public_are_readable_by_default() -> None:
+    listed = [_WATCHED, _PRIVATE, _DIRECT_MESSAGE, "secret-plans"]
+    policy = slack_policy(read_channels=listed)
+
+    def verdict(channel: str, state: dict[str, Any], **arguments: Any) -> str:
+        """The verdict on reading one channel's history with the given session state."""
+        call = {"endpoint": "conversations.history", "params": {"channel": channel}}
+        return _decision(_READ, call, session_state=state, read_channels=listed, **arguments)
+
+    def after_lookup(channels: list[dict[str, Any]], state: dict[str, Any]) -> dict[str, Any]:
+        """The session state once a channel listing returned ``channels``."""
+        result = json.dumps({"ok": True, "channels": channels})
+        event = tool_result_event(_READ, result, state, {"endpoint": "users.conversations"})
+        updates = (policy(event) or {}).get("state_updates", [])
+        return {**state, **{update["key"]: update["value"] for update in updates}}
+
+    # A channel listed by ID is not readable before a lookup shows what it is.
+    assert verdict(_WATCHED, {}, allow_private=False) == "DENY"
+    state = after_lookup(
+        [
+            {"id": _WATCHED, "name": "eng-support", "is_private": False},
+            {"id": _PRIVATE, "name": "secret-plans", "is_private": True},
+            {"id": _DIRECT_MESSAGE, "is_im": True, "is_private": True},
+            # Slack marks a group direct message as a channel, so the ID alone can't tell.
+            {"id": "C0GROUPDM01", "name": "mpdm-a--b-1", "is_private": True, "is_mpim": True},
+            # A result that does not say whether a channel is private teaches nothing.
+            {"id": _OTHER, "name": "secret-plans"},
+        ],
+        {},
+    )
+    assert state == {CHANNEL_NAME_IDS_STATE_KEY: [f"eng-support={_WATCHED}"]}
+    assert verdict(_WATCHED, state, allow_private=False) == "abstain"
+    for unread in (_PRIVATE, _DIRECT_MESSAGE, _OTHER):
+        assert verdict(unread, state, allow_private=False) == "DENY"
+    # The owner can make the listed private channel and direct message readable.
+    assert verdict(_PRIVATE, {}) == "abstain"
+    assert verdict(_DIRECT_MESSAGE, {}) == "abstain"
+
+    # A channel that turned private since it was looked up stops being readable.
+    converted = after_lookup([{"id": _WATCHED, "name": "eng-support", "is_private": True}], state)
+    assert converted == {CHANNEL_NAME_IDS_STATE_KEY: []}
+    assert verdict(_WATCHED, converted, allow_private=False) == "DENY"
+
+
 def test_the_registry_offers_the_policy_and_its_automation_default() -> None:
     load_registry()
     entry = get_entry(_HANDLER)
@@ -280,6 +330,9 @@ def test_the_registry_offers_the_policy_and_its_automation_default() -> None:
         "factory_params": {"read_channels": []},
     }
     assert (
-        validate_factory_params(_HANDLER, {"read_channels": ["eng"], "allow_post": False}) is None
+        validate_factory_params(
+            _HANDLER, {"read_channels": ["eng"], "allow_post": False, "allow_private": True}
+        )
+        is None
     )
     assert validate_factory_params(_HANDLER, {"read_channels": "eng"}) is not None

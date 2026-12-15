@@ -78,15 +78,9 @@ async def test_policy_registry_marks_automation_defaults(client: httpx.AsyncClie
         if entry["automation_default"] is not None
     }
 
-    assert defaults["gmail_policy"] == {
-        "name": "no_gmail",
-        "factory_params": {"allow_read": False, "allow_drafts": False},
+    assert defaults["allow_only_tools"] == {
+        "name": "allowed_tools",
+        "factory_params": {"groups": ["agent", "files_and_shell", "web", "slack", "sessions"]},
     }
     assert defaults["contain_session"] == {"name": "session_containment"}
-    assert set(defaults) == {
-        "gdrive_policy",
-        "gmail_policy",
-        "gcalendar_policy",
-        "slack_policy",
-        "contain_session",
-    }
+    assert set(defaults) == {"allow_only_tools", "slack_policy", "contain_session"}

@@ -2882,7 +2882,7 @@ function ScheduledTaskDialogContent({
                               }}
                               hint={
                                 !editingTask && defaultPolicies.length > 0
-                                  ? "A new automation starts with these. Remove one to let its sessions do what it blocks."
+                                  ? "A new automation starts with these. Remove one to lift its limits, or replace it to change them."
                                   : undefined
                               }
                             />

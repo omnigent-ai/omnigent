@@ -51,6 +51,11 @@ _OTHER_SESSION = "9a8b7c6d5e4f40302010a0b0c0d0e0f0"
         ("memory_write", {"path": "/user/x"}, "allow_memory_writes"),
         ("mcp__omnigent__memory_delete", {"path": "/user/x"}, "allow_memory_writes"),
         ("sys_session_message", {"session_id": _OTHER_SESSION}, "allow_other_sessions"),
+        (
+            "sys_session_get_history",
+            {"conversation_id": _OTHER_SESSION},
+            "allow_other_sessions",
+        ),
         ("sys_session_create", {"placement": "host", "host_id": "h1"}, "allow_host_placement"),
     ],
 )
@@ -100,23 +105,32 @@ def _engine(
     )
 
 
-async def _message(engine: PolicyEngine, session_id: str) -> PolicyAction:
-    arguments = {"session_id": session_id, "message": "next item"}
+async def _call(engine: PolicyEngine, tool: str, arguments: dict[str, Any]) -> PolicyAction:
     result = await engine.evaluate(
         EvaluationContext(
-            phase=Phase.TOOL_CALL,
-            tool_name="sys_session_message",
-            content={"name": "sys_session_message", "arguments": arguments},
+            phase=Phase.TOOL_CALL, tool_name=tool, content={"name": tool, "arguments": arguments}
         )
     )
     return result.action
 
 
-async def test_a_session_keeps_messaging_the_workers_it_created(db_uri: str) -> None:
+async def _message(engine: PolicyEngine, session_id: str) -> PolicyAction:
+    arguments = {"session_id": session_id, "message": "next item"}
+    return await _call(engine, "sys_session_message", arguments)
+
+
+async def _history(engine: PolicyEngine, conversation_id: str) -> PolicyAction:
+    return await _call(engine, "sys_session_get_history", {"conversation_id": conversation_id})
+
+
+async def test_a_session_keeps_reaching_the_workers_it_created(db_uri: str) -> None:
     store = SqlAlchemyConversationStore(db_uri)
     conversation = store.create_conversation()
     engine = _engine(store, conversation.id, {})
     assert await _message(engine, _WORKER) == PolicyAction.DENY
+    assert await _history(engine, _WORKER) == PolicyAction.DENY
+    # Its own history is always readable.
+    assert await _history(engine, conversation.id) == PolicyAction.ALLOW
 
     created = await engine.evaluate(
         EvaluationContext(
@@ -133,6 +147,8 @@ async def test_a_session_keeps_messaging_the_workers_it_created(db_uri: str) -> 
     rebuilt = _engine(store, conversation.id, dict(reloaded.session_state))
     assert await _message(rebuilt, _WORKER) == PolicyAction.ALLOW
     assert await _message(rebuilt, _OTHER_SESSION) == PolicyAction.DENY
+    assert await _history(rebuilt, _WORKER) == PolicyAction.ALLOW
+    assert await _history(rebuilt, _OTHER_SESSION) == PolicyAction.DENY
 
 
 def test_only_a_successful_create_is_remembered() -> None:
