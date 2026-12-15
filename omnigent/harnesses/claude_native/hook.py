@@ -76,6 +76,9 @@ _PERMISSION_DEADLINE_MARGIN_S = 60.0
 # A question stops retrying a lost poll this long before the server drops an
 # answer submitted meanwhile, leaving time for the last re-POST to claim it.
 _QUESTION_ANSWER_WINDOW_MARGIN_S = 30.0
+_TRAILING_RELAY_DETAIL = (
+    "The policy relay serves a previous session and no direct policy route is configured."
+)
 
 
 def _env_float(name: str, default: float) -> float:
@@ -1341,6 +1344,14 @@ def _main_evaluate_policy(argv: list[str]) -> int:
 
     # Prefer the relay; fall back to direct server call when relay not yet up.
     relay = read_relay_policy_config(bridge_dir)
+    relay_trails = relay is not None and relay[2] != session_id
+    if relay is not None and relay_trails:
+        print(
+            "omnigent evaluate-policy hook: skipping a relay that serves a previous "
+            f"session (relay session {relay[2]}, current session {session_id})",
+            file=sys.stderr,
+        )
+        relay = None
     if relay:
         relay_url, relay_token, _sid = relay
         url = relay_policy_evaluate_url(relay_url)
@@ -1353,7 +1364,7 @@ def _main_evaluate_policy(argv: list[str]) -> int:
         config = read_permission_hook_config(bridge_dir)
         ap_server_url = config.get("ap_server_url")
         if not isinstance(ap_server_url, str) or not ap_server_url:
-            return 0
+            return _fail_closed(_TRAILING_RELAY_DETAIL) if relay_trails else 0
         headers = {}
         raw_headers = config.get("ap_auth_headers")
         if isinstance(raw_headers, dict):
@@ -1390,10 +1401,7 @@ def _main_evaluate_policy(argv: list[str]) -> int:
         print("omnigent evaluate-policy hook: malformed Omnigent response", file=sys.stderr)
         return _fail_closed()
 
-    # Through the relay the server evaluated the relay's session, which can
-    # trail a session switch.
-    if relay is None or relay[2] == session_id:
-        policy_allow_cache.record(bridge_dir, cache_generation, eval_response, requested_at)
+    policy_allow_cache.record(bridge_dir, cache_generation, eval_response, requested_at)
     hook_output = evaluation_response_to_hook_output(hook_event, eval_response)
     if hook_output is not None:
         sys.stdout.write(json.dumps(hook_output))

@@ -17126,10 +17126,12 @@ async def test_policy_hook_command_answers_inside_no_policy_allow_window(
 
 
 @pytest.mark.asyncio
-async def test_relay_answer_for_a_switched_bridge_opens_no_window(
+async def test_relay_refuses_a_switched_bridge_and_opens_no_window(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The relay evaluates its own session, so a bridge that moved on gets no window."""
+    """A relay refuses a bridge that has switched sessions."""
+    from urllib.error import HTTPError
+
     client = _ScriptedPolicyClient(_NO_POLICY_ALLOW)
     relay, bridge_dir = _hook_relay(tmp_path, monkeypatch, client)
     try:
@@ -17137,12 +17139,16 @@ async def test_relay_answer_for_a_switched_bridge_opens_no_window(
         config = json.loads(config_path.read_text()) if config_path.exists() else {}
         config_path.write_text(json.dumps({**config, "active_session_id": "conv_switched"}))
 
-        body = await asyncio.to_thread(
-            _relay_request_raw, bridge_dir, "/hook/claude/evaluate-policy", _PRE_TOOL_USE_PAYLOAD
-        )
+        with pytest.raises(HTTPError) as error:
+            await asyncio.to_thread(
+                _relay_request_raw,
+                bridge_dir,
+                "/hook/claude/evaluate-policy",
+                _PRE_TOOL_USE_PAYLOAD,
+            )
 
-        assert body == ""
-        assert client.calls == 1
+        assert error.value.code == 409
+        assert client.calls == 0
         assert policy_allow_cache._read_state(bridge_dir)[0] == 0
     finally:
         relay.close()

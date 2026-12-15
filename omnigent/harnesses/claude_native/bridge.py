@@ -9567,9 +9567,8 @@ def _tool_relay_handler_factory(
             The hook subprocess is a bare curl: this endpoint does the
             payload→EvaluationRequest transform, the upstream evaluate
             call, and the EvaluationResponse→hook-output transform, so the
-            blocking hook path pays no interpreter spawn. Responses are
-            always 200; enforcement failures are expressed as fail-closed
-            hook output.
+            blocking hook path pays no interpreter spawn. Enforcement failures
+            are expressed as fail-closed hook output.
             """
             # Heavy policy imports stay off this module's import path (hook
             # subprocesses import it); the relay runs inside the runner
@@ -9588,6 +9587,19 @@ def _tool_relay_handler_factory(
                 policy_hook_deadline,
             )
 
+            active_session_id = (
+                read_active_session_id(bridge_dir) if bridge_dir is not None else None
+            )
+            if active_session_id not in (None, session_id):
+                _logger.info(
+                    "Claude relay refused evaluate-policy for a previous session: "
+                    "relay_session=%s active_session=%s",
+                    session_id,
+                    active_session_id,
+                    extra={"session_id": session_id},
+                )
+                self.send_error(HTTPStatus.CONFLICT)
+                return
             raw_event = payload.get("hook_event_name")
             hook_event = raw_event if isinstance(raw_event, str) else ""
             if policy_client is None or session_id is None:
