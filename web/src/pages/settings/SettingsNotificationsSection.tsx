@@ -17,6 +17,7 @@ import {
   openNativeNotificationSettings,
   nativeNotify,
   type NativeNotificationSettings,
+  type NativeNotificationSettingsPatch,
 } from "@/lib/nativeBridge";
 import {
   NOTIFICATION_MODE_ENTRY,
@@ -72,7 +73,7 @@ export function SettingsNotificationsSection() {
     }
   }
 
-  async function save(patch: Partial<NativeNotificationSettings>) {
+  async function save(patch: NativeNotificationSettingsPatch) {
     await run(async () => {
       const value = await setNativeNotificationSettings(patch);
       ++revision.current;

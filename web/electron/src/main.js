@@ -4202,15 +4202,11 @@ function currentNotificationMode() {
   return loadSettings().notification_mode === "always" ? "always" : "when-away";
 }
 
-function setNotificationMode(mode) {
-  const normalized = mode === "always" ? "always" : "when-away";
-  const settings = loadSettings();
-  settings.notification_mode = normalized;
-  saveSettings(settings);
+function broadcastNotificationMode(mode) {
   for (const [win, state] of windows) {
     if (state.origin && !win.isDestroyed()) {
       try {
-        win.webContents.send("omnigent:notification-mode-changed", normalized);
+        win.webContents.send("omnigent:notification-mode-changed", mode);
       } catch {
         // Window torn down between the check and the send.
       }
@@ -5157,9 +5153,12 @@ function registerIpc() {
   });
   ipcMain.handle("omnigent:set-notification-settings", (event, patch) => {
     requireNotificationSettingsSender(event);
+    const allowedKeys = new Set(["mode", "soundEnabled", "soundName"]);
     if (
       !patch ||
       typeof patch !== "object" ||
+      Array.isArray(patch) ||
+      Object.keys(patch).some((key) => !allowedKeys.has(key)) ||
       (patch.mode !== undefined && !["always", "when-away"].includes(patch.mode)) ||
       (patch.soundEnabled !== undefined && typeof patch.soundEnabled !== "boolean") ||
       (patch.soundName !== undefined && !systemSoundNames().includes(patch.soundName))
@@ -5167,11 +5166,12 @@ function registerIpc() {
       throw new Error("Invalid notification settings");
     }
     const settings = loadSettings();
+    if (patch.mode !== undefined) settings.notification_mode = patch.mode;
     if (patch.soundEnabled !== undefined) settings.notification_sound_enabled = patch.soundEnabled;
     if (patch.soundName !== undefined) settings.notification_sound_name = patch.soundName;
     saveSettings(settings);
-    // Broadcast after all fields are saved so other windows can refresh together.
-    setNotificationMode(patch.mode ?? currentNotificationMode());
+    // Broadcast only after the complete patch is durably saved.
+    broadcastNotificationMode(settings.notification_mode === "always" ? "always" : "when-away");
     return notificationSettings();
   });
   ipcMain.handle("omnigent:preview-notification-sound", (event, name) => {

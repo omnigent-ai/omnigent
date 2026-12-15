@@ -19,8 +19,10 @@ adds native niceties:
   (see below). It's **off by default (opt-in)**: a fresh install stays silent
   until you turn it on, so the sound never surprises you.
   **Compatibility:** These controls require an updated macOS desktop app and
-  connected server web bundle. Older server bundles retain their existing
-  focused-conversation suppression. Existing notification preferences are preserved.
+  web bundle. In developer mode the desktop app may connect to a server that
+  serves an older web bundle; that bundle does not show these controls and keeps
+  its existing focused-conversation suppression. Existing notification
+  preferences are preserved.
 - **Native attention cues.** Electron requests foreground presentation on
   macOS; whether a banner appears depends on macOS notification settings.
   The macOS dock icon only bounces while the app is unfocused; the taskbar frame

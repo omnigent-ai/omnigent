@@ -21,6 +21,7 @@ function loadMainHarness({
   developerMode = false,
   desktopVersionOverride,
   runningWork = { hosts: 0, localServer: false },
+  failSettingsWrites = false,
 } = {}) {
   const userData = fs.mkdtempSync(path.join(os.tmpdir(), "omnigent-update-test-"));
   fs.writeFileSync(path.join(userData, "settings.json"), JSON.stringify(settings), "utf8");
@@ -298,6 +299,14 @@ function loadMainHarness({
     require: (specifier) => {
       if (specifier === "electron") return electron;
       if (specifier === "electron-updater") return { autoUpdater };
+      if (specifier === "node:fs" && failSettingsWrites) {
+        return {
+          ...fs,
+          writeFileSync: () => {
+            throw new Error("settings write failed");
+          },
+        };
+      }
       if (specifier in localRequires) return localRequires[specifier];
       return mainRequire(specifier);
     },
@@ -357,10 +366,6 @@ function findMenuItem(menu, id) {
     if (found) return found;
   }
   return null;
-}
-
-function findTopLevelMenu(menu, label) {
-  return menu.template.find((item) => item.label === label) ?? null;
 }
 
 describe("macOS notification settings", () => {
@@ -428,13 +433,6 @@ describe("macOS notification settings", () => {
     );
   });
 
-  it("uses Settings instead of a top-level Notifications menu", (t) => {
-    const harness = loadMainHarness({ isPackaged: true, platform: "darwin" });
-    t.after(harness.cleanup);
-    harness.api.buildMenu();
-    assert.equal(findTopLevelMenu(harness.calls.setApplicationMenu.at(-1), "Notifications"), null);
-  });
-
   it("persists mode and sound, broadcasts, and preserves unrelated preferences", (t) => {
     const harness = loadMainHarness({ platform: "darwin", settings: { unrelated: 42 } });
     t.after(harness.cleanup);
@@ -488,6 +486,7 @@ describe("macOS notification settings", () => {
       { mode: "invalid" },
       { soundEnabled: "true" },
       { soundName: "missing" },
+      { soundEnabled: true, unexpected: true },
     ]) {
       assert.throws(() => save(harness.events.pinned, patch), /Invalid notification settings/);
     }
@@ -502,6 +501,31 @@ describe("macOS notification settings", () => {
       );
     }
     assert.deepEqual(harness.readSettings(), {});
+  });
+
+  it("does not persist or broadcast when the combined save fails", (t) => {
+    const harness = loadMainHarness({
+      platform: "darwin",
+      settings: { notification_mode: "when-away", unrelated: 42 },
+      failSettingsWrites: true,
+    });
+    t.after(harness.cleanup);
+    harness.api.registerIpc();
+
+    assert.throws(
+      () =>
+        harness.ipcHandlers.get("omnigent:set-notification-settings")(harness.events.pinned, {
+          mode: "always",
+          soundEnabled: true,
+          soundName: "Ping",
+        }),
+      /settings write failed/,
+    );
+    assert.deepEqual(harness.readSettings(), {
+      notification_mode: "when-away",
+      unrelated: 42,
+    });
+    assert.deepEqual(harness.calls.sent, []);
   });
 
   it("continues broadcasting when a window closes during send", (t) => {

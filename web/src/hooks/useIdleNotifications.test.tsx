@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type * as NativeBridge from "@/lib/nativeBridge";
 import {
   useConversations as useTestConversations,
   useConversations,
@@ -30,12 +31,10 @@ vi.mock("@/lib/browserNotifications", () => ({
   showNotification: vi.fn(),
 }));
 
-// The native bridge is mocked so we can assert badge calls and toggle the
-// "running inside the desktop shell" discriminator without a real Electron env.
-vi.mock("@/lib/nativeBridge", () => ({
-  isNativeShell: vi.fn(),
-  getNativeNotificationMode: vi.fn().mockResolvedValue("when-away"),
-  onNativeNotificationModeChanged: vi.fn().mockReturnValue(() => {}),
+// Keep notification-mode calls on the real nativeBridge wrappers. Only the
+// unrelated bridge outputs are spies; tests install a fake Electron preload below.
+vi.mock("@/lib/nativeBridge", async (importOriginal) => ({
+  ...(await importOriginal<typeof NativeBridge>()),
   setBadgeCount: vi.fn().mockResolvedValue(undefined),
   // Returns an unsubscribe fn; tests that exercise native click routing
   // capture the registered callback via this mock's calls.
@@ -59,13 +58,7 @@ import {
   requestNotificationPermission,
   showNotification,
 } from "@/lib/browserNotifications";
-import {
-  getNativeNotificationMode,
-  isNativeShell,
-  onNativeNotificationActivated,
-  onNativeNotificationModeChanged,
-  setBadgeCount,
-} from "@/lib/nativeBridge";
+import { onNativeNotificationActivated, setBadgeCount } from "@/lib/nativeBridge";
 import { fetchLastAssistantText } from "@/lib/lastAssistantText";
 import { clearSessionMuteState, setMutedProjects } from "@/lib/sessionMute";
 import {
@@ -83,12 +76,28 @@ const useConvMock = vi.mocked(useConversations);
 const getPermMock = vi.mocked(getNotificationPermission);
 const requestPermMock = vi.mocked(requestNotificationPermission);
 const showMock = vi.mocked(showNotification);
-const isNativeMock = vi.mocked(isNativeShell);
-const getNativeNotificationModeMock = vi.mocked(getNativeNotificationMode);
-const onNativeNotificationModeChangedMock = vi.mocked(onNativeNotificationModeChanged);
 const onNativeActivatedMock = vi.mocked(onNativeNotificationActivated);
 const setBadgeMock = vi.mocked(setBadgeCount);
 const fetchPreviewMock = vi.mocked(fetchLastAssistantText);
+
+type NotificationMode = "when-away" | "always";
+let getNotificationMode = vi.fn<() => Promise<NotificationMode>>();
+let notificationModeChanged: ((mode: NotificationMode) => void) | undefined;
+
+function installNotificationPreload(): void {
+  Object.assign(window, {
+    omnigentDesktop: {
+      kind: "electron",
+      getNotificationMode: () => getNotificationMode(),
+      onNotificationModeChanged: (callback: (mode: NotificationMode) => void) => {
+        notificationModeChanged = callback;
+        return () => {
+          if (notificationModeChanged === callback) notificationModeChanged = undefined;
+        };
+      },
+    },
+  });
+}
 
 /**
  * Flush pending microtasks so the async turn-end notification path (preview
@@ -158,9 +167,9 @@ beforeEach(() => {
   fetchPreviewMock.mockReset();
   fetchPreviewMock.mockResolvedValue(undefined);
   getPermMock.mockReturnValue("granted");
-  isNativeMock.mockReturnValue(false);
-  getNativeNotificationModeMock.mockResolvedValue("when-away");
-  onNativeNotificationModeChangedMock.mockReturnValue(() => {});
+  Reflect.deleteProperty(window, "omnigentDesktop");
+  getNotificationMode = vi.fn().mockResolvedValue("when-away");
+  notificationModeChanged = undefined;
   // Default: window NOT focused, so attention events surface (the common
   // "user looked away" case). Focus-specific tests override this.
   setWindowFocused(false);
@@ -283,7 +292,7 @@ describe("useIdleNotifications turn-end transitions", () => {
   });
 
   it("routes to the conversation when the desktop shell reports a notification click", async () => {
-    isNativeMock.mockReturnValue(true);
+    installNotificationPreload();
     setConversations([conv("a", "running")]);
     renderHook(() => useIdleNotifications());
 
@@ -495,8 +504,8 @@ describe("useIdleNotifications turn-end transitions", () => {
 describe("useIdleNotifications elicitation transitions", () => {
   it("notifies a focused active conversation in native always mode", async () => {
     setWindowFocused(true);
-    isNativeMock.mockReturnValue(true);
-    getNativeNotificationModeMock.mockResolvedValue("always");
+    installNotificationPreload();
+    getNotificationMode.mockResolvedValue("always");
     setConversations([conv("a", "running", 0)]);
     const { rerender } = renderHook(() => useIdleNotifications("a"));
     await flushPreview();
@@ -599,8 +608,8 @@ describe("useIdleNotifications background-work hold", () => {
   it("holds an always-mode alert for the focused session until background work ends", async () => {
     writeHoldNotificationsForBackgroundWork(true);
     setWindowFocused(true);
-    isNativeMock.mockReturnValue(true);
-    getNativeNotificationModeMock.mockResolvedValue("always");
+    installNotificationPreload();
+    getNotificationMode.mockResolvedValue("always");
     setConversations([withBackground({ ...conv("a", "running"), updated_at: 60 })]);
     const { rerender } = renderHook(() => useIdleNotifications("a"));
     await flushPreview();
@@ -922,8 +931,8 @@ describe("useIdleNotifications re-notification dedup (one beep until viewed)", (
 describe("useIdleNotifications active-view suppression", () => {
   it("still suppresses the focused active conversation when native mode loads as when-away", async () => {
     setWindowFocused(true);
-    isNativeMock.mockReturnValue(true);
-    getNativeNotificationModeMock.mockResolvedValue("when-away");
+    installNotificationPreload();
+    getNotificationMode.mockResolvedValue("when-away");
     setConversations([conv("a", "running"), conv("b", "running")]);
     const { rerender } = renderHook(() => useIdleNotifications("a"));
     await flushPreview();
@@ -938,23 +947,13 @@ describe("useIdleNotifications active-view suppression", () => {
 
   it("applies a preference change made after the startup read", async () => {
     setWindowFocused(true);
-    isNativeMock.mockReturnValue(true);
-    getNativeNotificationModeMock.mockResolvedValue("always");
-    let modeChanged!: (mode: "when-away" | "always") => void;
-    onNativeNotificationModeChangedMock.mockImplementation((callback) => {
-      let subscribed = true;
-      modeChanged = (mode) => {
-        if (subscribed) callback(mode);
-      };
-      return () => {
-        subscribed = false;
-      };
-    });
+    installNotificationPreload();
+    getNotificationMode.mockResolvedValue("always");
     setConversations([conv("a", "running"), conv("b", "running")]);
     const { rerender } = renderHook(() => useIdleNotifications("a"));
     await flushPreview();
 
-    act(() => modeChanged("when-away"));
+    act(() => notificationModeChanged?.("when-away"));
     setConversations([conv("a", "idle"), conv("b", "idle")]);
     rerender();
     await settle();
@@ -965,9 +964,9 @@ describe("useIdleNotifications active-view suppression", () => {
 
   it("keeps an elicitation raised while the native mode is loading", async () => {
     setWindowFocused(true);
-    isNativeMock.mockReturnValue(true);
+    installNotificationPreload();
     let resolveMode!: (mode: "when-away" | "always") => void;
-    getNativeNotificationModeMock.mockReturnValue(
+    getNotificationMode.mockReturnValue(
       new Promise((resolve) => {
         resolveMode = resolve;
       }),
@@ -987,9 +986,9 @@ describe("useIdleNotifications active-view suppression", () => {
 
   it("preserves a focused completion until the native notification mode loads", async () => {
     setWindowFocused(true);
-    isNativeMock.mockReturnValue(true);
+    installNotificationPreload();
     let resolveMode!: (mode: "when-away" | "always") => void;
-    getNativeNotificationModeMock.mockReturnValue(
+    getNotificationMode.mockReturnValue(
       new Promise((resolve) => {
         resolveMode = resolve;
       }),
@@ -1010,22 +1009,17 @@ describe("useIdleNotifications active-view suppression", () => {
 
   it("keeps a newer native mode event when the initial getter resolves later", async () => {
     setWindowFocused(true);
-    isNativeMock.mockReturnValue(true);
+    installNotificationPreload();
     let resolveMode!: (mode: "when-away" | "always") => void;
-    let modeChanged!: (mode: "when-away" | "always") => void;
-    getNativeNotificationModeMock.mockReturnValue(
+    getNotificationMode.mockReturnValue(
       new Promise((resolve) => {
         resolveMode = resolve;
       }),
     );
-    onNativeNotificationModeChangedMock.mockImplementation((callback) => {
-      modeChanged = callback;
-      return () => {};
-    });
     setConversations([conv("a", "running")]);
     const { rerender } = renderHook(() => useIdleNotifications("a"));
 
-    act(() => modeChanged("always"));
+    act(() => notificationModeChanged?.("always"));
     await act(async () => {
       resolveMode("when-away");
       await Promise.resolve();
@@ -1039,8 +1033,8 @@ describe("useIdleNotifications active-view suppression", () => {
 
   it("notifies a focused active conversation when native mode is always", async () => {
     setWindowFocused(true);
-    isNativeMock.mockReturnValue(true);
-    getNativeNotificationModeMock.mockResolvedValue("always");
+    installNotificationPreload();
+    getNotificationMode.mockResolvedValue("always");
     setConversations([conv("a", "running")]);
     const { rerender } = renderHook(() => useIdleNotifications("a"));
     await flushPreview();
@@ -1127,7 +1121,7 @@ describe("useIdleNotifications active-view suppression", () => {
 
 describe("useIdleNotifications badge (native shell)", () => {
   beforeEach(() => {
-    isNativeMock.mockReturnValue(true);
+    installNotificationPreload();
   });
 
   /**
@@ -1379,7 +1373,7 @@ describe("useIdleNotifications badge (native shell)", () => {
 
 describe("useIdleNotifications gating", () => {
   it("does not notify when web permission is not granted (browser)", () => {
-    isNativeMock.mockReturnValue(false);
+    Reflect.deleteProperty(window, "omnigentDesktop");
     getPermMock.mockReturnValue("default");
     setConversations([conv("a", "running")]);
     const { rerender } = renderHook(() => useIdleNotifications());
@@ -1390,7 +1384,7 @@ describe("useIdleNotifications gating", () => {
   });
 
   it("notifies under the desktop shell even when web permission is not granted", async () => {
-    isNativeMock.mockReturnValue(true);
+    installNotificationPreload();
     getPermMock.mockReturnValue("default");
     setConversations([conv("a", "running")]);
     const { rerender } = renderHook(() => useIdleNotifications());

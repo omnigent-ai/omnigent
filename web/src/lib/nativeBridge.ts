@@ -241,7 +241,7 @@ interface ElectronDesktopApi extends NativeShellApi, CodeHostDesktopApi {
   getNotificationMode?: () => Promise<NativeNotificationMode>;
   getNotificationSettings?: () => Promise<NativeNotificationSettings | null>;
   setNotificationSettings?: (
-    settings: Partial<NativeNotificationSettings>,
+    settings: NativeNotificationSettingsPatch,
   ) => Promise<NativeNotificationSettings>;
   previewNotificationSound?: (name: string) => Promise<void>;
   openNotificationSettings?: () => Promise<void>;
@@ -1385,12 +1385,16 @@ export interface NativeNotificationSettings {
   sounds: string[];
 }
 
+export type NativeNotificationSettingsPatch = Partial<
+  Pick<NativeNotificationSettings, "mode" | "soundEnabled" | "soundName">
+>;
+
 export async function getNativeNotificationSettings(): Promise<NativeNotificationSettings | null> {
   return electronApi()?.getNotificationSettings?.() ?? null;
 }
 
 export async function setNativeNotificationSettings(
-  settings: Partial<NativeNotificationSettings>,
+  settings: NativeNotificationSettingsPatch,
 ): Promise<NativeNotificationSettings> {
   const save = electronApi()?.setNotificationSettings;
   if (!save) throw new Error("Update the desktop app to change notification settings.");
