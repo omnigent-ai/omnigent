@@ -1,7 +1,6 @@
 """Guard runner dispatch, project messaging and private orchestration through real stores."""
 
 import json
-import sys
 from contextvars import ContextVar
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
@@ -2120,26 +2119,9 @@ async def test_a_launch_from_a_deleted_automations_run_still_gets_its_policies(
         auth_client.headers.update(_bind_runner(db_uri, launcher))
 
 
-def _unreachable_for_the_launch_lookup(monkeypatch, owner, method):
-    """Fail *owner*.*method* for the launch's own lookup only; its other callers read on."""
-    real = getattr(owner, method)
-
-    def read(*args, **kwargs):
-        if "resolve_launch_tree" in sys._getframe(1).f_code.co_qualname:
-            raise RuntimeError("store unreachable")
-        return real(*args, **kwargs)
-
-    monkeypatch.setattr(owner, method, read)
-
-
 @pytest.mark.parametrize(
     "failure",
-    [
-        "policies_cannot_be_set",
-        "automation_lookup_fails",
-        "feature_off",
-        "feature_off_and_root_lookup_fails",
-    ],
+    ["policies_cannot_be_set", "feature_off", "feature_off_from_a_sub_agent"],
 )
 async def test_a_launch_that_cannot_get_the_automations_policies_starts_no_session(
     auth_client, auth_app, peers, db_uri, monkeypatch, failure
@@ -2156,20 +2138,16 @@ async def test_a_launch_that_cannot_get_the_automations_policies_starts_no_sessi
         monkeypatch.setattr(auth_app.state, "policy_store", None)
     else:
         monkeypatch.setattr(auth_app.state, "policy_store", SqlAlchemyPolicyStore(db_uri))
-    if failure == "automation_lookup_fails":
-        _unreachable_for_the_launch_lookup(monkeypatch, auth_app.state.scheduled_task_store, "get")
     launcher = source["id"]
-    if failure == "feature_off_and_root_lookup_fails":
-        # A sub-agent carries no label of its own: only its root says it is guarded.
+    if failure == "feature_off_from_a_sub_agent":
+        # A sub-agent carries no label of its own: only its root, which the ownership
+        # check read for the launch, says it is guarded.
         response = await auth_client.post(
             "/v1/sessions",
             json={"agent_id": source["agent_id"], "parent_session_id": source["id"]},
         )
         assert response.status_code == 201, response.text
         launcher = response.json()["id"]
-        _unreachable_for_the_launch_lookup(
-            monkeypatch, SqlAlchemyConversationStore, "get_conversation"
-        )
     conversations = SqlAlchemyConversationStore(db_uri)
     before = {session.id for session in conversations.list_conversations().data}
 
@@ -2177,7 +2155,7 @@ async def test_a_launch_that_cannot_get_the_automations_policies_starts_no_sessi
 
     # Refused, not taken for a launch whose automation has no policies.
     assert not result.get("conversation_id"), result
-    refusal = "until they are back on" if failure == "feature_off" else "was not started"
+    refusal = "until they are back on" if failure.startswith("feature_off") else "was not started"
     assert refusal in json.dumps(result), result
     assert {session.id for session in conversations.list_conversations().data} == before
 

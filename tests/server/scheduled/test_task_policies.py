@@ -335,6 +335,33 @@ def test_a_failed_automation_lookup_is_not_taken_for_one_without_policies(
     assert tree is not None and tree.policy_task_id == _TASK_ID
 
 
+def test_a_launch_from_a_sub_agent_uses_the_root_its_caller_already_read(
+    conversations: SqlAlchemyConversationStore,
+) -> None:
+    root = _labelled(conversations, {SCHEDULED_TASK_POLICIES_LABEL_KEY: _TASK_ID})
+    sub_agent = conversations.create_conversation(parent_conversation_id=root.id)
+    other = _labelled(conversations, {})
+
+    class _NoRootRead:
+        def get_conversation(self, session_id: str) -> None:
+            raise AssertionError("the root the caller passed must not be read again")
+
+    def policy_task_id(conversation_store: Any, passed: Conversation | None) -> str | None:
+        tree = resolve_launch_tree(
+            sub_agent,
+            conversation_store=conversation_store,
+            scheduled_task_store=None,
+            read_policy_task=False,
+            root=passed,
+        )
+        return tree.policy_task_id if tree is not None else None
+
+    assert policy_task_id(_NoRootRead(), root) == _TASK_ID
+    # Anything but the sub-agent's own root is ignored, and the root is read.
+    assert policy_task_id(conversations, other) == _TASK_ID
+    assert policy_task_id(conversations, None) == _TASK_ID
+
+
 async def test_while_the_feature_is_off_a_guarded_session_launches_nothing_and_reads_nothing(
     conversations: SqlAlchemyConversationStore, store: _CountingStore
 ) -> None:

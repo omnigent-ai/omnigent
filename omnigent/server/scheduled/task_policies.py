@@ -159,12 +159,13 @@ def resolve_launch_tree(
     conversation_store: Any,
     scheduled_task_store: Any | None,
     read_policy_task: bool = True,
+    root: Conversation | None = None,
 ) -> LaunchTree | None:
     """Find the automations a launch from *source* depends on.
 
-    Reads the root, unless *source* is one, and then each automation its labels
-    name: at most three primary-key reads, and none for a root that names no
-    automation. Blocking.
+    Reads the root, unless *source* is one or the caller passes the one it already
+    read, and then each automation its labels name: at most three primary-key
+    reads, and none for a root that names no automation. Blocking.
 
     Raises when the root, or the automation that keeps policies on it, cannot
     be read, so a caller that must not take a failed lookup for "no policies"
@@ -173,14 +174,15 @@ def resolve_launch_tree(
 
     :param read_policy_task: ``False`` skips reading the automation that keeps
         policies on the root, for a caller that will refuse the launch anyway.
+    :param root: *source*'s root with all its labels, when the request already read
+        it. Another session, or ``None``, is ignored and the root is read.
     :returns: ``None`` when the root names no automation. A fork names none: it
         drops the run's labels and the policies label.
     """
-    root = (
-        source
-        if source.root_conversation_id == source.id
-        else conversation_store.get_conversation(source.root_conversation_id)
-    )
+    if source.root_conversation_id == source.id:
+        root = source
+    elif root is None or root.id != source.root_conversation_id:
+        root = conversation_store.get_conversation(source.root_conversation_id)
     if root is None:
         raise LookupError(f"session {source.id} has no root session")
 
