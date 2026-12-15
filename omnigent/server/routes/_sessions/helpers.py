@@ -7475,6 +7475,44 @@ async def _note_workspace_recreated_on_host(
         _publish_external_conversation_item(conv.id, persisted[0])
 
 
+async def _host_launch_harness_refusal(conv: Conversation, app_state: Any) -> str | None:
+    """Why the allowlist refuses launching *conv*'s harness, or ``None`` if it may launch.
+
+    For runner launches no request admitted, such as a relaunch after a host
+    returns without its runner. The policy comes from *app_state*, resolved in
+    the caller's workspace scope, so a deployment that pins per workspace sees
+    the session's own pin. Checks the wrapper label, then the harness the launch
+    starts (the declared one for an ``auto`` session).
+    """
+    from dataclasses import replace
+
+    from omnigent.server.server_config import (
+        _normalize_harness_id,
+        require_harness_in_allowlist,
+        require_wrapper_label_allowed,
+        resolve_allowed_harnesses_from_state,
+    )
+    from omnigent.server.smart_routing import _AUTO_ROUTING_HARNESSES
+
+    allowed = resolve_allowed_harnesses_from_state(app_state)
+    if allowed is None:
+        return None
+    routes_auto = conv.harness_override == "auto"
+    try:
+        require_wrapper_label_allowed(allowed, conv.labels)
+        if routes_auto and not any(
+            _normalize_harness_id(h) in allowed for h in _AUTO_ROUTING_HARNESSES
+        ):
+            return "No harness allowed on this server is available for auto harness selection"
+        harness = await asyncio.to_thread(
+            _resolve_harness, replace(conv, harness_override=None) if routes_auto else conv
+        )
+        require_harness_in_allowlist(allowed, harness)
+    except OmnigentError as exc:
+        return exc.message
+    return None
+
+
 async def _launch_runner_on_host_impl(
     conv: Conversation,
     conversation_store: ConversationStore,

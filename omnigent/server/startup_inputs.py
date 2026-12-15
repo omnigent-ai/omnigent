@@ -1497,8 +1497,18 @@ class ManagedStartupInputs:
         if state == "pending" and conv.runner_id is None:
             # The launch bound this host on a replica without its tunnel, so it
             # could not start the runner; start it here.
+            from omnigent.server.routes._sessions.helpers import _host_launch_harness_refusal
             from omnigent.server.routes.sessions import _launch_runner_on_host
 
+            # Starting the runner starts the session's harness: the allowlist admits it first.
+            refusal = await _host_launch_harness_refusal(conv, getattr(app, "state", None))
+            if refusal is not None:
+                await self._report_failure(
+                    session_id,
+                    "launch_harness_not_allowed",
+                    f"The agent could not start on the sandbox: {refusal[:1000]}",
+                )
+                return True
             attempt = await _launch_runner_on_host(
                 conv, self.conversations, self.hosts, connection
             )

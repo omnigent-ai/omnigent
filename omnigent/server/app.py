@@ -6035,6 +6035,7 @@ def create_app(
         The interrupted input may already have executed, so only the user's next
         message starts new work. Stop and newer bindings retain ownership.
         """
+        from omnigent.server.routes._sessions.helpers import _host_launch_harness_refusal
         from omnigent.server.routes.sessions import (
             _intentional_stop_sessions,
             _last_task_error_from_labels,
@@ -6067,6 +6068,16 @@ def create_app(
                     or last_error["code"] != "runner_interrupted"
                     or tunnel_registry.get(fresh.runner_id) is not None
                 ):
+                    continue
+                # A relaunch starts the session's harness, so the allowlist admits it first.
+                refusal = await _host_launch_harness_refusal(fresh, app.state)
+                if refusal is not None:
+                    _logger.warning(
+                        "Not relaunching session=%s after its host returned: %s",
+                        conv.id,
+                        refusal,
+                        extra={"session_id": conv.id},
+                    )
                     continue
                 await _launch_runner_on_host(conv, conversation_store, host_registry, host_conn)
             except Exception:  # a failed relaunch keeps the interruption visible
