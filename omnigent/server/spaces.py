@@ -2497,8 +2497,6 @@ def create_spaces_router(
                 raise _Close(CLOSE_TOO_MANY) from None
 
         async def load() -> tuple[Cursor, str]:
-            # Each subscriber establishes its own permission, and its service, before it
-            # joins a shared read.
             authorized = await asyncio.to_thread(authorized_service)
             if authorized is None:
                 # Missing and unreadable answer a new subscriber alike, so a subscribe cannot
@@ -2804,9 +2802,7 @@ def create_spaces_router(
 
                         return run()
 
-                    # Each socket establishes its own access before it joins the shared re-read and
-                    # again before delivery; its wait races its close notice, while the shared
-                    # re-read itself is shielded for the sockets still waiting on it.
+                    # Shielded: other sockets may still wait on the shared re-read.
                     await reauthorize()
                     try:
                         answer, reload_frontier = await raced(
@@ -2859,8 +2855,6 @@ def create_spaces_router(
                 )
 
         async def keepalive() -> None:
-            # The socket's one recurring timer. The flag has no change notification, so each
-            # heartbeat re-reads it, and wakes a readiness wait to re-check what no event reports.
             while True:
                 await asyncio.sleep(SPACE_UPDATES_HEARTBEAT_SECONDS)
                 if not feature_on():

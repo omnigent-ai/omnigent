@@ -470,6 +470,17 @@ describe("SpacePushHub", () => {
     expect(opened).toHaveLength(3);
     lastSocket().open();
     expect(lastSocket().subscribes().at(-1)).toMatchObject({ revision_id: "r3" });
+
+    // r3's snapshot retires the refusal of r2. The frames still subscribed keep the channel, so a
+    // rollback to r2 moves it there, and a later drop reconnects with r2.
+    lastSocket().receive({ type: "snapshot", collections: {} });
+    hub.subscribe("app-1", { revisionId: "r2", hidden: false }, listenerLog().listener);
+    expect(lastSocket().subscribes().at(-1)).toMatchObject({ revision_id: "r2" });
+    lastSocket().drop(1006);
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(opened).toHaveLength(4);
+    lastSocket().open();
+    expect(lastSocket().subscribes().at(-1)).toMatchObject({ revision_id: "r2" });
   });
 
   it("ends push on a revoked frame, passing a resync to the frames and reconnecting nothing", async () => {

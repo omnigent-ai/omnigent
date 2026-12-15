@@ -369,6 +369,9 @@ export class SpacePushHub {
     if (frame.kind === "heartbeat") return;
     if (frame.kind === "snapshot") {
       channel.movedRetry = false;
+      // The server took the channel's revision, so an earlier refusal no longer applies: a
+      // rollback to the refused revision may reconnect.
+      channel.replacedRevision = null;
       this.setLive(channel, true);
       this.deliver(channel, frame);
       return;

@@ -985,10 +985,13 @@ describe("omnigent SDK runtime", () => {
         seen.at(-1)?.items.map((item) => item.version);
       const notesReads = () => listsOf("notes").length;
       const notesBefore = notesReads();
+      const cardsReads = () => listsOf("cards").length;
+      const cardsBefore = cardsReads();
 
       // A full snapshot: cards differs and is read again, keeping its records meanwhile; notes
       // matches and is left alone.
       await snapshotOf({ cards: [{ id: "a", version: "2" }], notes: [{ id: "a", version: "1" }] });
+      expect(cardsReads()).toBe(cardsBefore + 1); // exactly one new read
       expect(versions(cardsSeen)).toEqual(["1"]);
       answerLatestList([{ id: "a", value: {}, version: "2" }]);
       await vi.advanceTimersByTimeAsync(0);
@@ -1001,6 +1004,7 @@ describe("omnigent SDK runtime", () => {
         collections: { cards: [{ id: "a", version: "3" }] },
         partial: true,
       });
+      expect(cardsReads()).toBe(cardsBefore + 2);
       answerLatestList([{ id: "a", value: {}, version: "3" }]);
       await vi.advanceTimersByTimeAsync(0);
       expect(versions(cardsSeen)).toEqual(["3"]);
@@ -1010,6 +1014,7 @@ describe("omnigent SDK runtime", () => {
       // A full snapshot that leaves notes out still marks its watch out of date.
       await snapshotOf({ cards: [{ id: "a", version: "3" }] });
       expect(notesReads()).toBe(notesBefore + 1);
+      expect(cardsReads()).toBe(cardsBefore + 2); // cards matches: no read
       answerLatestList([{ id: "a", value: {}, version: "2" }], "notes");
       await vi.advanceTimersByTimeAsync(0);
       expect(versions(notesSeen)).toEqual(["2"]);
