@@ -719,8 +719,8 @@ class _CodexForwarderState:
         absorbed instead of replacing it with idle.
     :param turn_failure_surfaced: Whether a failed status already went out for
         the current turn. A later thread-level failure for that turn is skipped.
-    :param connection_retry_stall: How long the forwarder's thread has only been
-        retrying connection failures.
+    :param connection_retry_stall: How long the forwarder thread's current turn
+        has only been retrying connection failures.
     :param goal_stop_surfaced: Whether the goal's current limit stop has been
         reported, by its own failure or the turn's. A goal read on subscription
         records the status without it, so the stop's live notification still
@@ -4257,12 +4257,8 @@ async def _handle_event(
     )
     if route_session_id is None:
         return
-    if (
-        forwarder_state is not None
-        and not is_child
-        and not (method == "error" and is_connection_retry(params))
-    ):
-        forwarder_state.connection_retry_stall.reset()
+    if forwarder_state is not None:
+        forwarder_state.connection_retry_stall.note_event(method, params)
     event_state = forwarder_state
     event_bridge_dir = bridge_dir if not is_child else None
     child_usage_baseline: _UsageTotals | None = None

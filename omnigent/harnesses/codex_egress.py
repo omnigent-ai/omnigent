@@ -197,11 +197,20 @@ def connection_stall_message(params: Mapping[str, object], *, model: str | None 
     )
 
 
+def _event_turn_id(params: object) -> str | None:
+    """:returns: The turn a notification belongs to, e.g. ``"turn_123"``, or ``None``."""
+    if not isinstance(params, Mapping):
+        return None
+    turn = params.get("turn")
+    turn_id = params.get("turnId") or (turn.get("id") if isinstance(turn, Mapping) else None)
+    return turn_id if isinstance(turn_id, str) and turn_id else None
+
+
 class ConnectionRetryStall:
     """How long one Codex turn has done nothing but retry connection failures.
 
-    Callers :meth:`reset` it on any other turn event, since that shows the
-    endpoint answered.
+    Only another event of that turn shows its endpoint answered; thread- or
+    account-scoped notifications and other turns' events leave the run going.
     """
 
     def __init__(self) -> None:
@@ -209,6 +218,18 @@ class ConnectionRetryStall:
 
     def reset(self) -> None:
         """Forget the current run of connection retries."""
+        self._since = None
+
+    def note_event(self, method: str | None, params: object) -> None:
+        """Forget the run when the retrying turn sends anything but another connection retry.
+
+        :param method: The notification method, e.g. ``"item/agentMessage/delta"``.
+        :param params: Its params, e.g. ``{"turnId": "turn_123", "delta": "Hel"}``.
+        """
+        if self._since is None or _event_turn_id(params) != self._since[0]:
+            return
+        if method == "error" and isinstance(params, Mapping) and is_connection_retry(params):
+            return
         self._since = None
 
     def outlasted(self, turn_id: str | None) -> bool:

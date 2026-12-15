@@ -1661,16 +1661,31 @@ _CHILD_THREAD_DELTA = {
         "delta": "Hel",
     },
 }
+_PREVIOUS_TURN_DELTA = {
+    "method": "item/agentMessage/delta",
+    "params": {
+        "threadId": "thread_123",
+        "turnId": "turn_previous",
+        "itemId": "msg_0",
+        "delta": "late",
+    },
+}
+_THREAD_STATUS = {
+    "method": "thread/status/changed",
+    "params": {"threadId": "thread_123", "status": {"type": "active", "activeFlags": []}},
+}
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "between_retries", [[], [_CHILD_THREAD_DELTA]], ids=["only-retries", "child-output"]
+    "between_retries",
+    [[], [_CHILD_THREAD_DELTA], [_PREVIOUS_TURN_DELTA], [_THREAD_STATUS]],
+    ids=["only-retries", "child-output", "stale-previous-turn", "thread-status"],
 )
 async def test_handle_event_fails_turn_that_only_reconnects_past_stall_timeout(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, between_retries: list[dict]
 ) -> None:
-    """A parent turn that only reconnects fails after the stall timeout, whatever children do."""
+    """A turn that only reconnects fails after the stall timeout, whatever other events arrive."""
     monkeypatch.setattr(codex_egress, "CONNECTION_STALL_TIMEOUT_S", 0.0)
     retry = {"method": "error", "params": _connection_retry_params()}
 

@@ -7432,10 +7432,16 @@ _STALE_FINAL_ANSWER_EVENT = {
 }
 
 
+_THREAD_STATUS_EVENT = {
+    "method": "thread/status/changed",
+    "params": {"threadId": "thread-1", "status": {"type": "active", "activeFlags": []}},
+}
+
+
 @pytest.mark.parametrize(
     "between_retries",
-    [[], [_STALE_FINAL_ANSWER_EVENT]],
-    ids=["only-retries", "stale-previous-turn"],
+    [[], [_STALE_FINAL_ANSWER_EVENT], [_THREAD_STATUS_EVENT]],
+    ids=["only-retries", "stale-previous-turn", "thread-status"],
 )
 def test_connection_retries_past_stall_timeout_fail_turn(
     monkeypatch: pytest.MonkeyPatch, between_retries: list[dict]

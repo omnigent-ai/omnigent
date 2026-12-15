@@ -178,11 +178,18 @@ def test_connection_retry_stall_times_unbroken_retries_of_one_turn(
         assert stall.outlasted("turn_1") is outlasted, elapsed
     assert stall.outlasted("turn_2") is False
 
+    stall.note_event("thread/status/changed", {"threadId": "thread_1", "status": {}})
+    stall.note_event("item/agentMessage/delta", {"turnId": "turn_1", "delta": "late"})
+    stall.note_event("error", {**_retry(_CONNECTION_FAILED), "turnId": "turn_2"})
+    clock[0] += 120.0
+    assert stall.outlasted("turn_2") is True
+
+    stall.note_event("turn/completed", {"turn": {"id": "turn_2"}})
+    clock[0] += 120.0
+    assert stall.outlasted("turn_2") is False
     stall.reset()
     clock[0] += 120.0
     assert stall.outlasted("turn_2") is False
-    clock[0] += 120.0
-    assert stall.outlasted("turn_2") is True
 
 
 def test_certificate_failure_message_names_model_cause_and_evidence() -> None:
