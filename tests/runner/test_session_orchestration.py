@@ -1742,8 +1742,8 @@ async def test_peer_send_outage_grid(failure, persistent, hint, outcome, monkeyp
         assert state.delivered == (["Work"] if outcome in ("queued", "unconfirmed") else [])
         retried = outcome == "queued" or persistent
         assert bool(state.pauses) == retried
-        assert budgets[0] > PEER_MESSAGE_RUNNER_WAIT_S
-        assert state.now < budgets[0]
+        assert min(budgets) > PEER_MESSAGE_RUNNER_WAIT_S
+        assert state.now < 60
         if hint == "2" and state.pauses:
             assert 2 <= state.pauses[0] <= 2.5
         if outcome == "unconfirmed" or failure == "403" or hint == "600":

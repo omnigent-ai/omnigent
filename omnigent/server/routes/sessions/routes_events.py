@@ -4300,29 +4300,20 @@ def register_events_routes(
                             if peer_message
                             else _relaunch_connect_timeout_s(acknowledged=True)
                         ),
-                    )
-                    if (
-                        runner_client is None
-                        and peer_message
-                        and _grace_host_reg.get(conv.host_id) is _grace_host_conn
-                        and (
-                            runner_exit_reports is None
-                            or runner_exit_reports.get(conv.runner_id) is None
-                        )
-                        and await _query_host_runner_status(
-                            _grace_host_conn, _grace_host_reg, conv.runner_id
-                        )
-                        == "alive"
-                    ):
                         # A relaunch would stop a runner that is still starting, and its
                         # replacement could take as long; the sender can retry instead.
-                        raise OmnigentError(
-                            "The runner for this session is still starting on its host, so "
-                            "the message was not saved. Send it again once the session is "
-                            "online.",
-                            code=ErrorCode.RUNNER_UNAVAILABLE,
-                            details={"saved": False},
-                        )
+                        alive_expired_error=(
+                            OmnigentError(
+                                "The runner for this session is still starting on its host, "
+                                "so the message was not saved. Send it again once the session "
+                                "is online.",
+                                code=ErrorCode.RUNNER_UNAVAILABLE,
+                                details={"saved": False},
+                            )
+                            if peer_message
+                            else None
+                        ),
+                    )
                 else:
                     # Host tunnel absent: no one to query, so this is the
                     # plain connect grace (unchanged pre-existing behavior).

@@ -28,7 +28,7 @@ _UNACCEPTED_RESPONSES = frozenset(
     {(503, ErrorCode.HOST_OFFLINE), (503, ErrorCode.RUNNER_CAPABILITY_MISMATCH)}
 )
 _PERSISTED_MESSAGE = "Runner is unreachable; message was persisted but could not be delivered."
-_SEND_BUDGET_S = PEER_MESSAGE_RUNNER_WAIT_S + 30.0
+_SEND_ATTEMPT_TIMEOUT_S = PEER_MESSAGE_RUNNER_WAIT_S + 30.0
 
 
 def _server_error(response: httpx.Response) -> dict[str, Any]:
@@ -127,7 +127,10 @@ async def execute_message_tool(
 
     try:
         response = await retry_unaccepted(
-            send, budget=_SEND_BUDGET_S, retryable=_retryable_send_failure
+            send,
+            budget=60,
+            retryable=_retryable_send_failure,
+            min_attempt_timeout=_SEND_ATTEMPT_TIMEOUT_S,
         )
         if response.status_code >= 500 or response.status_code in (408, 429):
             raise httpx.HTTPError("Delivery acknowledgement unavailable")

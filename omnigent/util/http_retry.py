@@ -104,20 +104,23 @@ async def retry_unaccepted[T](
     *,
     budget: float,
     retryable: Callable[[httpx.HTTPError], bool] = clearly_unaccepted,
+    min_attempt_timeout: float = 0.0,
 ) -> T:
     """Retry clearly unaccepted requests within one deadline, including request time.
 
-    The operation receives the remaining timeout. A caller may recognize explicit
-    server refusals, but an HTTP status alone cannot prove a write was not accepted.
-    Ambiguous failures propagate immediately so a write without a key is never replayed.
+    The operation receives its timeout: the remaining budget, or *min_attempt_timeout*
+    when that is longer, so a server that answers slowly can still be heard. Retries
+    start only within *budget*. A caller may recognize explicit server refusals, but
+    an HTTP status alone cannot prove a write was not accepted. Ambiguous failures
+    propagate immediately so a write without a key is never replayed.
     """
     deadline = _clock() + budget
     backoff = 0.5
     while True:
-        remaining = deadline - _clock()
+        timeout = max(deadline - _clock(), min_attempt_timeout)
         try:
-            async with asyncio.timeout(remaining):
-                return await operation(remaining)
+            async with asyncio.timeout(timeout):
+                return await operation(timeout)
         except httpx.HTTPError as error:
             if not retryable(error):
                 raise
