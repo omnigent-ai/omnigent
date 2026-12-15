@@ -1690,21 +1690,32 @@ def test_message_agy_queues_as_a_chip_above_the_prompt_was_taken(
     assert [typed[-1] for typed in agy_pane.typed if "send-keys" in typed] == ["Enter"]
 
 
+_DATABRICKS_TOKEN = "dapi" + "0123456789abcdef" * 2
+
+
 @pytest.mark.parametrize(
-    ("draft", "secrets"),
+    ("draft", "opening", "secrets"),
     [
-        (f"> deploy with ghp_{'a' * 24}\n  then tell me", ["ghp_", "aaaa"]),
+        (f"> deploy with ghp_{'a' * 24}\n  then tell me", "deploy", ["ghp_", "aaaa"]),
         # agy wraps a long draft onto more rows, splitting a secret from its label or itself.
-        ("> deploy it, the db password:\n  hunter2-prod-xyz then restart", ["hunter2"]),
-        (f"> deploy with ghp_{'a' * 12}\n  {'b' * 12} then go", ["ghp_", "aaaa", "bbbb"]),
+        ("> deploy it, the db password:\n  hunter2-prod-xyz then restart", "deploy", ["hunter2"]),
+        (
+            f"> deploy with ghp_{'a' * 12}\n  {'b' * 12} then go",
+            "deploy",
+            ["ghp_", "aaaa", "bbbb"],
+        ),
+        (f"> {_DATABRICKS_TOKEN} is the token", "[REDACTED]", ["dapi", "0123456789"]),
+        # A token of a shape the patterns do not know, long enough to be one.
+        ("> use Zq8Rk2vLx9TmW4pNs7Yb3Hc6 for now", "use", ["Zq8Rk2vL"]),
     ],
-    ids=["one-row", "label-and-value-wrapped", "token-wrapped"],
+    ids=["one-row", "label-and-value-wrapped", "token-wrapped", "databricks-token", "long-run"],
 )
 def test_refused_draft_is_quoted_in_the_error_with_secrets_redacted(
     tmp_path: Path,
     agy_pane: _FakeAgyPane,
     _fast_tmux_timeouts: None,
     draft: str,
+    opening: str,
     secrets: list[str],
 ) -> None:
     """The person needs to see which draft to clear, but never a secret it holds."""
@@ -1716,7 +1727,7 @@ def test_refused_draft_is_quoted_in_the_error_with_secrets_redacted(
     with pytest.raises(AgyMessageNotSentError, match="still holds an earlier draft") as raised:
         inject_user_message_via_tui(bridge_dir, content="hi", timeout_s=0.5)
 
-    assert "It shows: deploy" in str(raised.value)
+    assert f"It shows: {opening}" in str(raised.value)
     assert [secret for secret in secrets if secret in str(raised.value)] == []
     assert agy_pane.typed == []
 
@@ -2607,9 +2618,11 @@ def test_format_pane_debug_tail_redacts_email_and_secrets() -> None:
         "key sk-ABCDEF0123456789ABCDEF\n"
         "export GH=ghp_ABCDEFGHIJ0123456789ABCDEFGHIJ\n"
         "Authorization: Bearer abcdef123456\n"
+        f"DATABRICKS_HOST_TOKEN {_DATABRICKS_TOKEN}\n"
         "> draft text"
     )
     out = _mod._format_pane_debug_tail(pane)
+    assert _DATABRICKS_TOKEN[:12] not in out
     assert "alice@example.com" not in out
     assert "sk-ABCDEF0123456789ABCDEF" not in out
     assert "ghp_ABCDEFGHIJ0123456789ABCDEFGHIJ" not in out

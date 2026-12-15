@@ -1734,6 +1734,8 @@ _STEER_VERIFY_TIMEOUT_S = 2.0
 _DRAFT_RECHECK_TIMEOUT_S = 1.0
 # How much of a refused draft's first row its error quotes, cut at a word.
 _DRAFT_QUOTE_CHARS = 40
+# A run this long in a quoted draft may be a token of a shape the secret patterns lack.
+_DRAFT_QUOTE_LONG_RUN_RE = re.compile(r"\S{20,}")
 # Named tmux buffer used to stream the paste (avoids the ~16KB send-keys argv cap).
 _PASTE_BUFFER = "omnigent-agy-paste"
 # agy TUI footer when idle (input box mounted, ready for a turn).
@@ -1816,6 +1818,7 @@ _SECRET_RES = (
     re.compile(r"\bya29\.[A-Za-z0-9._-]{10,}"),  # Google OAuth access tokens
     re.compile(r"\bAIza[A-Za-z0-9_-]{30,}"),  # Google API keys
     re.compile(r"\bAKIA[0-9A-Z]{16}\b"),  # AWS access key ids
+    re.compile(r"\bdapi[0-9a-f]{32}(?:-\d+)?"),  # Databricks personal access tokens
     re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}"),  # JWTs
     re.compile(r"(?i)\b(?:bearer|token|api[_-]?key|secret|password)\b\s*[:=]?\s*\S{6,}"),
 )
@@ -2975,7 +2978,8 @@ def _redact_wrapped_rows(rows: list[str]) -> list[str]:
 
     A wrap can split a secret from its label or cut a token in two, so each pattern runs
     over the rows joined with spaces and joined without, and the matched characters are
-    redacted in the rows they came from.
+    redacted in the rows they came from. Any run of 20 or more non-space characters
+    counts as a secret too, since it may be a token of a shape the patterns lack.
 
     :param rows: Draft rows without agy's prompt glyph or indent.
     :returns: The rows, each run of secret characters replaced by ``[REDACTED]``.
@@ -2990,7 +2994,7 @@ def _redact_wrapped_rows(rows: list[str]) -> list[str]:
                 origin.extend([None] * len(separator))
             joined += row
             origin.extend((row_index, column) for column in range(len(row)))
-        for pattern in (_EMAIL_RE, *_SECRET_RES):
+        for pattern in (_EMAIL_RE, *_SECRET_RES, _DRAFT_QUOTE_LONG_RUN_RE):
             for match in pattern.finditer(joined):
                 for position in range(match.start(), match.end()):
                     if (row_column := origin[position]) is not None:
