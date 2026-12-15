@@ -342,6 +342,11 @@ the header menu), and each place is a separate entry point.
   in-page chat panel and shows its pressed state, reusing the panel's URL state.
   It's hidden without an active Lead session.
   `web/src/projectHome/FactoryProjectToolsRail.test.tsx` covers it.
+  A board link with `lead=open`, which a new Factory project's page gets, opens the
+  same chat once a fresh roster read names the Lead's session. It waits while the
+  Lead's session starts, and a panel the viewer opens meanwhile cancels it. A Lead
+  with no session opens Team instead, with a toast giving the start's reason
+  (`web/src/projectHome/FactoryTicketBoard.test.tsx`, "Factory team session panel").
   **Files**, on the same rail (`?tool=files`), opens a closable panel beside the
   board, with a loaded-file count, Upload, a New menu (Folder… and Link…) and
   folder navigation. Old `?view=files` links open it in place, keeping their
@@ -485,7 +490,9 @@ the header menu), and each place is a separate entry point.
   creating the project. If setup cannot be confirmed, it keeps the created project
   for retry, including when the open dialog is reopened from ⌘K. Turning the switch
   off creates the project without a Factory request
-  (`web/src/shell/NewProjectButton.test.tsx`).
+  (`web/src/shell/NewProjectButton.test.tsx`). With project pages on, the sidebar
+  then opens a new Factory project's page with its Lead's chat beside the board;
+  other projects only expand (`web/src/shell/Sidebar.newProject.test.tsx`).
 - `project-rename`: the project menu opens a dialog with the name selected;
   typing replaces it without losing characters as the menu closes.
   Double-clicking the folder's name renames it inline instead, like a session
@@ -855,8 +862,15 @@ the header menu), and each place is a separate entry point.
   page at every screen size through **Open chat** or **Respond**; browser Back
   returns to the selected ticket. A `?ticket=<ticket-id>&chat=<session-id>` URL opens
   the project side pane; Escape or **Close** returns to the ticket. The link button
-  copies the ticket's URL. Editors use **Edit labels** to add, replace or remove labels and
-  pick the role from **Assignee**. The person an open question waits on answers it
+  copies the ticket's URL. Long labels stay on one line, with the full text on hover or
+  focus. Editors use **+** after the labels to open a checklist with separate key
+  and value columns; long values show their full text on hover. Checking or
+  unchecking adds or removes a label. Arrow keys move between rows; Enter or Space
+  toggles them. **+ New label** opens a required **Key** and optional **Value**,
+  with **Add** and **Cancel**. Enter in either field adds the label; an existing
+  key shows a replacement note. Escape cancels the form first, then closes the
+  picker. The 20-label limit and server permissions for protected labels still
+  apply. They pick the role from **Assignee**. The person an open question waits on answers it
   with one of its choice buttons. Related tickets open in the panel, and file paths
   in the description open in the Lead's session when the viewer can read it.
   Under **Pull requests**, each linked PR opens on its code host and shows its
@@ -1266,7 +1280,7 @@ Projects header holds Grouping, Owner, Ordering, Property visibility and a separ
 Status, Harness, Created or Updated grouping, Projects is hidden and the funnel sits in the same spot on the
 first group's header. The Select sessions button sits beside it and selects
 project, Shared and Sessions rows together; the Sessions header keeps only New
-session. Owner defaults to Me; Others shows shared projects and sessions, and selecting both lists all accessible work. Owned folders keep their own management actions; shared projects are read-only links. Hovering a row opens
+session. Owner defaults to Me, which lists only owned projects; a picked Owner is remembered. While someone else's shared Factory project is open, the Projects list shows it temporarily with its owner's name and a trailing people icon button. Its tooltip and accessible name are Show projects shared with you; clicking it selects and remembers both Me and Others without opening the project. Others shows shared projects and sessions, and selecting both lists all accessible work. Owned folders keep their own management actions; shared projects are read-only links. Hovering a row opens
 its tooltip; the repo and PR rows load from the session's GitHub info only once
 the tooltip opens, and fall back to the PR the server stored for the session
 when the live lookup has none, with its age once that state is over five

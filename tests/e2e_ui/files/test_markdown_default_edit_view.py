@@ -14,8 +14,8 @@ from tests.e2e_ui.conftest import switch_markdown_view_mode
 _FIRST = "first_note.md"
 _SECOND = "second_note.md"
 _LARGE = "large_note.md"
-# Just past the rich editor's 256 KiB limit, so the file opens in Preview.
-_LARGE_CONTENT = "# Large note\n\n" + "A paragraph of synthetic prose.\n\n" * 9_000
+# Past the rich editor's 1 MiB limit, so the file opens in source.
+_LARGE_CONTENT = "# Large note\n\n" + "A paragraph of synthetic prose.\n\n" * 40_000
 
 
 @pytest.fixture
@@ -72,6 +72,6 @@ def test_markdown_opens_in_editor_after_choosing_source_elsewhere(
     expect(source_mode).to_be_visible(timeout=30_000)
 
     open_file(_LARGE)
-    expect(viewer.get_by_role("heading", name="Large note")).to_be_visible(timeout=30_000)
+    expect(viewer.locator(".monaco-editor")).to_be_visible(timeout=30_000)
     expect(source_mode).to_have_count(0)
     expect(viewer.locator(".ProseMirror")).to_have_count(0)

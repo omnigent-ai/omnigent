@@ -224,6 +224,7 @@ def test_import_local_frames_round_trip() -> None:
             agent_id="agent",
             agent_version="2",
             sub_agent_name="child",
+            session_skills=["setup-project"],
         ),
         HostSkillsResultFrame(request_id="session", status="ok", session_id="conv"),
         HostSkillsResultFrame(request_id="filtered", status="ok", agent_id="agent"),
