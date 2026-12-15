@@ -1029,7 +1029,6 @@ def create_spaces_router(
         hub.close_space(space_id, 4404)
 
     ownership.on_lost(lambda space_id: hub.close_space(space_id, CLOSE_MOVED))
-    # Spaces acquired recently, with when; and those whose grace ended and are catching up.
     # When this process first saw the feature on (None while it is off).
     flag_on_since: list[float | None] = [None]
     # When the drain that follows turning the cache off ends (None when not draining).
