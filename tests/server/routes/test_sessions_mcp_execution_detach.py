@@ -6,6 +6,7 @@ import asyncio
 import json
 from contextlib import suppress
 from typing import Any
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -22,7 +23,7 @@ from omnigent.runner.mcp_execution_registry import (
 from omnigent.runner.proxy_mcp_manager import ProxyMcpManager
 from omnigent.server.routes import sessions as sessions_mod
 from omnigent.server.routes._sessions import orchestration
-from omnigent.server.routes.sessions import _handle_mcp_tools_call
+from omnigent.server.routes.sessions import _handle_mcp_tools_call, routes_agent
 from omnigent.server.routes.sessions.routes_agent import register_agent_routes
 from omnigent.spec.types import AgentSpec, PolicyAction
 from tests.runner.test_mcp_routes import Harness, _FakeMcpManager
@@ -239,24 +240,43 @@ async def test_proxy_reattach_is_claimed_and_never_dispatches_again(reattach_sta
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("method", ["tools/call", "tools/list"])
-async def test_reattach_route_refuses_an_unstarted_operation(reattach_stack, method):
-    runner, manager, server, _, _, _ = reattach_stack
-    runner.registry.retain_operation(_SESSION_ID, "mcpop_reserved")
+@pytest.mark.parametrize(
+    ("method", "operation_id"),
+    [
+        ("tools/call", "mcpop_reserved"),
+        ("tools/list", "mcpop_reserved"),
+        pytest.param("tools/call", None, id="missing-operation-id"),
+    ],
+)
+async def test_reattach_route_refuses_an_unstarted_operation(
+    reattach_stack,
+    monkeypatch: pytest.MonkeyPatch,
+    method,
+    operation_id,
+):
+    runner, manager, server, runner_client, _, _ = reattach_stack
+    if operation_id is not None:
+        runner.registry.retain_operation(_SESSION_ID, operation_id)
+    params = {"name": "github__deploy", "arguments": {}}
+    if operation_id is not None:
+        params[MCP_OPERATION_ID_PARAM] = operation_id
+    handle_call = AsyncMock(wraps=routes_agent._handle_mcp_tools_call)
+    runner_post = AsyncMock(wraps=runner_client.post)
+    monkeypatch.setattr(routes_agent, "_handle_mcp_tools_call", handle_call)
+    monkeypatch.setattr(runner_client, "post", runner_post)
     response = await server.post(
         f"/v1/sessions/{_SESSION_ID}/mcp/reattach",
         json={
             "jsonrpc": "2.0",
             "id": 1,
             "method": method,
-            "params": {
-                "name": "github__deploy",
-                "arguments": {},
-                MCP_OPERATION_ID_PARAM: "mcpop_reserved",
-            },
+            "params": params,
         },
     )
     assert response.status_code == 200
     assert response.json()["error"]["code"] == -32097
     assert "not attached" in response.json()["error"]["message"].lower()
     assert manager.calls == []
+    if operation_id is None:
+        handle_call.assert_not_awaited()
+        runner_post.assert_not_awaited()
