@@ -24,6 +24,7 @@ from omnigent._wrapper_labels import CODEX_NATIVE_WRAPPER_VALUE, WRAPPER_LABEL_K
 from omnigent.entities import Conversation
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server import schemas
+from omnigent.server.auth import LEVEL_READ
 from omnigent.server.host_registry import RunnerExitReports
 from omnigent.server.routes import sessions as session_routes
 from omnigent.server.routes._sessions.helpers import _HostLaunchAttempt
@@ -31,6 +32,7 @@ from omnigent.server.routes.codex import sessions as codex
 from omnigent.server.routes.sessions import _RunnerForwardResult
 from omnigent.stores import ConversationStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from tests.server.helpers import create_session_for_agent, create_test_agent
 
 SESSION = "conv_goal"
@@ -559,6 +561,28 @@ async def codex_session(client: httpx.AsyncClient, db_uri: str) -> str:
         session_id, {WRAPPER_LABEL_KEY: CODEX_NATIVE_WRAPPER_VALUE}
     )
     return session_id
+
+
+def test_goal_session_read_refuses_a_grant_revoked_on_another_replica(
+    codex_session: str, db_uri: str
+) -> None:
+    """The access check reads grants live: no replica serves a goal on a stale grant."""
+    reader = "reader@example.test"
+    conversations = SqlAlchemyConversationStore(db_uri)
+    this_replica = SqlAlchemyPermissionStore(db_uri)
+    other_replica = SqlAlchemyPermissionStore(db_uri)
+    this_replica.grant(reader, codex_session, LEVEL_READ)
+
+    def read() -> Conversation:
+        return codex._read_codex_native_goal_session(
+            reader, codex_session, LEVEL_READ, this_replica, conversations
+        )
+
+    assert read().id == codex_session
+    assert other_replica.revoke(reader, codex_session)
+    with pytest.raises(OmnigentError) as revoked:
+        read()
+    assert revoked.value.code == ErrorCode.NOT_FOUND
 
 
 @pytest.mark.parametrize("strict", [False, True])

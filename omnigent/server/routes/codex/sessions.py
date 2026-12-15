@@ -23,9 +23,9 @@ from omnigent.runner.routing import RunnerRouter
 from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ, AuthProvider
 from omnigent.server.host_registry import RunnerExitReports
+from omnigent.server.routes._auth_helpers import _require_access_sync
 from omnigent.server.routes._auth_helpers import get_user_id as _get_user_id
 from omnigent.server.routes._auth_helpers import require_access as _require_access
-from omnigent.server.routes._auth_helpers import require_access_and_level_sync
 from omnigent.server.routes.sessions import (
     _CLAUDE_NATIVE_WRAPPER_LABEL_KEY,
     _HOST_BOUND_RUNNER_CONNECT_GRACE_S,
@@ -464,7 +464,6 @@ async def _forward_codex_goal_event(
 async def _require_codex_native_goal_session(
     session_id: str,
     conversation_store: ConversationStore,
-    conversation: Conversation | None = None,
 ) -> Conversation:
     """
     Resolve and validate the Codex-native session targeted by a goal route.
@@ -472,12 +471,63 @@ async def _require_codex_native_goal_session(
     :param session_id: Session/conversation identifier, e.g.
         ``"conv_abc123"``.
     :param conversation_store: Store used to load the session row.
-    :param conversation: The session row, when the caller already read it.
     :returns: The validated conversation.
     :raises OmnigentError: 404 when the session is missing, or 400 when it is
         not a codex-native UI wrapper session.
     """
-    conv = conversation or await asyncio.to_thread(conversation_store.get_conversation, session_id)
+    return _checked_codex_native_goal_session(
+        await asyncio.to_thread(conversation_store.get_conversation, session_id)
+    )
+
+
+def _read_codex_native_goal_session(
+    user_id: str | None,
+    session_id: str,
+    required_level: int,
+    permission_store: PermissionStore | None,
+    conversation_store: ConversationStore,
+) -> Conversation:
+    """
+    Authorize a goal route's caller and load its session over one checkout.
+
+    Synchronous, for :func:`asyncio.to_thread`. The access check reads the
+    caller's grants live, so a grant revoked on another replica is refused
+    at once.
+
+    :param user_id: The authenticated user, or ``None`` to skip.
+    :param session_id: Session/conversation identifier, e.g.
+        ``"conv_abc123"``.
+    :param required_level: Minimum numeric level needed.
+    :param permission_store: Permission store, or ``None`` to skip auth.
+    :param conversation_store: Store used to load the session row.
+    :returns: The validated conversation.
+    :raises OmnigentError: 401 / 403 / 404 from the access check, 404 when
+        the session is missing, or 400 when it is not a codex-native UI
+        wrapper session.
+    """
+    with shared_read_scope():
+        conv = _require_access_sync(
+            user_id,
+            session_id,
+            required_level,
+            permission_store,
+            conversation_store,
+            read_conversation=True,
+        )
+        if conv is None:  # Without permissions the check reads nothing.
+            conv = conversation_store.get_conversation(session_id)
+    return _checked_codex_native_goal_session(conv)
+
+
+def _checked_codex_native_goal_session(conv: Conversation | None) -> Conversation:
+    """
+    Validate the session row a goal route targets.
+
+    :param conv: The session row, or ``None`` when no session exists.
+    :returns: The validated conversation.
+    :raises OmnigentError: 404 when the session is missing, or 400 when it is
+        not a codex-native UI wrapper session.
+    """
     if conv is None:
         raise OmnigentError(
             "Session not found",
@@ -529,17 +579,13 @@ def register_codex_session_routes(
         :raises OmnigentError: 400 for non-Codex sessions or 404 for missing sessions.
         """
         user_id = _get_user_id(request, auth_provider)
-
-        def _read_session() -> Conversation | None:
-            # One worker hop and one pool checkout: the access check and the session row.
-            with shared_read_scope():
-                access = require_access_and_level_sync(
-                    user_id, session_id, LEVEL_READ, permission_store, conversation_store
-                )
-                return access.conversation or conversation_store.get_conversation(session_id)
-
-        conv = await _require_codex_native_goal_session(
-            session_id, conversation_store, await asyncio.to_thread(_read_session)
+        conv = await asyncio.to_thread(
+            _read_codex_native_goal_session,
+            user_id,
+            session_id,
+            LEVEL_READ,
+            permission_store,
+            conversation_store,
         )
         require_live = request.headers.get(_CODEX_GOAL_READ_HEADER) == "strict"
         runner_result = await _forward_codex_goal_event(
