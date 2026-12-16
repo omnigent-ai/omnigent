@@ -12798,3 +12798,93 @@ describe("Composer reply quotes in the CodeMirror editor", () => {
     expect(editor().selectionStart).toBe(2);
   });
 });
+describe("Inline next prompt", () => {
+  const info = { ...FALLBACK_SERVER_INFO, features: { prompt_suggestions: true } };
+  beforeEach(() => {
+    clearSessionDrafts();
+    setComposerState({
+      conversationId: "conv_suggest",
+      sessionHarness: "claude-native",
+      sessionStatus: "idle",
+      pendingUserMessages: [],
+      queuedMessages: [],
+      blocks: [
+        {
+          type: "text_done",
+          ctx: {
+            itemId: "msg_" + expect.getState().currentTestName,
+            depth: 0,
+            agent: null,
+            turn: 1,
+            timestamp: 1,
+            responseId: "resp",
+          },
+          fullText: "Shall I run the tests?",
+          hasCodeBlocks: false,
+        },
+      ],
+    });
+  });
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+    clearSessionDrafts();
+    useChatStore.setState({ blocks: [] });
+  });
+  it.each(["claude-native", "codex-native"] as const)(
+    "inserts a draft on Tab without sending for %s",
+    async (sessionHarness) => {
+      useChatStore.setState({ sessionHarness });
+      const request = vi
+        .spyOn(identity, "authenticatedFetch")
+        .mockResolvedValue(Response.json({ text: "Run the tests" }));
+      const props = composerProps();
+      renderComposerWith(props, info);
+      await screen.findByRole(
+        "button",
+        { name: "Insert suggestion: Run the tests" },
+        { timeout: 4000 },
+      );
+      expect(request).toHaveBeenCalledWith(
+        "/v1/sessions/conv_suggest/ui/prompt-suggestion",
+        expect.objectContaining({ method: "POST" }),
+      );
+      fireEvent.keyDown(textarea(), { key: "Tab" });
+      expect(textarea().value).toBe("Run the tests");
+      expect(props.onSend).not.toHaveBeenCalled();
+      expect(screen.queryByLabelText("Dismiss suggestion")).toBeNull();
+    },
+  );
+  it("dismisses on Escape without stopping or sending", async () => {
+    vi.spyOn(identity, "authenticatedFetch").mockResolvedValue(
+      Response.json({ text: "Run the tests" }),
+    );
+    const props = composerProps();
+    renderComposerWith(props, info);
+    await screen.findByLabelText("Dismiss suggestion", {}, { timeout: 4000 });
+    fireEvent.keyDown(textarea(), { key: "Escape" });
+    expect(textarea().value).toBe("");
+    expect(screen.queryByLabelText("Dismiss suggestion")).toBeNull();
+    expect(props.onStop).not.toHaveBeenCalled();
+  });
+  it("discards late replies when typing", async () => {
+    let resolve!: (v: Response) => void;
+    const pending = new Promise<Response>((res) => {
+      resolve = res;
+    });
+    const request = vi.spyOn(identity, "authenticatedFetch").mockReturnValue(pending);
+    renderComposerWith(composerProps(), info);
+    await waitFor(
+      () =>
+        expect(request).toHaveBeenCalledWith(
+          "/v1/sessions/conv_suggest/ui/prompt-suggestion",
+          expect.anything(),
+        ),
+      { timeout: 4000 },
+    );
+    fireEvent.change(textarea(), { target: { value: "my own draft" } });
+    await act(async () => resolve(Response.json({ text: "Run the tests" })));
+    expect(textarea().value).toBe("my own draft");
+    expect(screen.queryByLabelText("Dismiss suggestion")).toBeNull();
+  });
+});

@@ -20,6 +20,16 @@ export const ALWAYS_STEER_ENTRY = settingsEntry({
   keywords: ["composer", "queue", "follow-up", "send", "interrupt", "running turn"],
 });
 
+export const PROMPT_SUGGESTIONS_ENTRY = settingsEntry({
+  id: "prompt-suggestions",
+  available: (availability) => availability.promptSuggestions === true,
+  section: "general",
+  label: "Suggest the next prompt",
+  description:
+    "Use a short extra Claude or Codex request after a reply. Tab inserts the suggestion for editing. Escape dismisses it.",
+  keywords: ["autocomplete", "follow-up", "inline", "composer"],
+});
+
 export const BACKGROUND_SESSION_TITLES_ENTRY = settingsEntry({
   id: "background-session-titles",
   section: "general",
@@ -336,6 +346,7 @@ export const GENERAL_SETTINGS = [
   SUBMIT_WITH_MOD_ENTER_ENTRY,
   ALWAYS_STEER_ENTRY,
   BACKGROUND_SESSION_TITLES_ENTRY,
+  PROMPT_SUGGESTIONS_ENTRY,
   SESSION_TITLE_INSTRUCTIONS_ENTRY,
   OPEN_SUBAGENTS_IN_PANEL_ENTRY,
   HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_ENTRY,

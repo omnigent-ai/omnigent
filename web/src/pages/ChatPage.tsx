@@ -132,6 +132,7 @@ import {
   shownLaunchNote,
   useLaunchNoteFor,
 } from "@/store/launchNotes";
+import { latestReply, usePromptSuggestion } from "@/hooks/usePromptSuggestion";
 import { trackPlanStop } from "@/store/planStops";
 import {
   registerContinuePlan,
@@ -4919,6 +4920,48 @@ function ComposerImpl(
       ? stripQueuedMessages.at(-1)?.queueId
       : undefined;
 
+  const suggestionEligible =
+    isFeatureEnabled(composerServerInfo, "prompt_suggestions") &&
+    !dictating &&
+    composerEmptyForRecall &&
+    !draft.quotes.length &&
+    !composerLocked &&
+    !isWorking &&
+    !isStreaming &&
+    !hasPendingElicitation &&
+    !hasPendingInitialMessage &&
+    !queuedMessages.length &&
+    !subAgentLabel &&
+    !unreachable &&
+    !permissionPending &&
+    !sendBlockedReason &&
+    !commandError &&
+    !composerContextTrayOpen &&
+    !rewindPickerOpen &&
+    isOwnerLevel(permissionLevel) &&
+    settledConversationId === composerSessionId &&
+    (sessionHarness === "claude-native" ||
+      sessionHarness === "claude-sdk" ||
+      sessionHarness === "codex-native");
+  const replyId = useChatStore((s) =>
+    suggestionEligible &&
+    !s.pendingUserMessages.length &&
+    s.conversationId === composerSessionId &&
+    s.sessionStatus === "idle"
+      ? latestReply(s.blocks)
+      : null,
+  );
+  const suggestion = usePromptSuggestion(composerSessionId, replyId);
+  const acceptSuggestion = () => {
+    const target = tailTextareaRef.current;
+    if (!target || !suggestion.text || target.value || valueRef.current) return;
+    dirtyRef.current = true;
+    replaceText(suggestion.text);
+    suggestion.dismiss();
+    target.focus({ preventScroll: true });
+    queueMicrotask(() => target.setSelectionRange(target.value.length, target.value.length));
+  };
+
   const handleKeyDown = (
     e: ComposerKeyboardEvent,
     {
@@ -4961,6 +5004,24 @@ function ComposerImpl(
     // navigate, or complete; takes priority over history recall and
     // submission.
     if (slashCompletion.handleKey(e, { shouldPreferSendOverCompletion })) return;
+
+    if (
+      suggestion.text &&
+      !e.defaultPrevented &&
+      !e.nativeEvent.isComposing &&
+      !e.altKey &&
+      !e.metaKey &&
+      !e.ctrlKey &&
+      !e.shiftKey &&
+      !e.currentTarget.value &&
+      (e.key === "Tab" || e.key === "Escape")
+    ) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.key === "Tab") acceptSuggestion();
+      else suggestion.dismiss();
+      return;
+    }
 
     if (isPermissionModeCycleKey(e) && cyclePermissionMode()) {
       e.preventDefault();
@@ -5420,7 +5481,9 @@ function ComposerImpl(
                       ? "Waiting for agents…"
                       : isStreaming
                         ? "Send a follow-up (queued) — Esc to stop"
-                        : readyPlaceholder,
+                        : suggestion.text && !isMobile
+                          ? suggestion.text
+                          : readyPlaceholder,
           rows: 1,
           heightMode: draft.quotes.length > 0 && replyDocument === null ? "unbounded" : "compact",
           disabled: inputDisabled,
@@ -5461,6 +5524,34 @@ function ComposerImpl(
             ) : undefined,
           beforeInput: (
             <>
+              {suggestion.text && (
+                <div className="flex items-center gap-2 px-3 pt-1 text-xs text-muted-foreground">
+                  <button
+                    type="button"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={acceptSuggestion}
+                    className="min-w-0 text-left hover:text-foreground"
+                    aria-label={`Insert suggestion: ${suggestion.text}`}
+                  >
+                    {isMobile ? (
+                      suggestion.text
+                    ) : (
+                      <>
+                        <kbd>Tab</kbd> to insert
+                      </>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    className="ml-auto shrink-0 p-1 hover:text-foreground"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={suggestion.dismiss}
+                    aria-label="Dismiss suggestion"
+                  >
+                    {isMobile ? "Dismiss" : "Esc"}
+                  </button>
+                </div>
+              )}
               {showRewind && composerSessionId && (
                 <RewindPicker
                   sessionId={composerSessionId}

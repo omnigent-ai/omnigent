@@ -2972,7 +2972,9 @@ class ResetSessionModelOverrideResponse(BaseModel):
 
 
 class BackgroundSessionTitleRequest(BaseModel):
-    """Private runner request for isolated background title inference."""
+    """Private runner request for isolated inference. Legacy runners reject unknown fields."""
+
+    purpose: Literal["title", "prompt_suggestion"] = "title"
 
     prompt: str = Field(min_length=1, max_length=20_000)
     # Fits the server's and the session owner's 4,000-character guidance plus framing.

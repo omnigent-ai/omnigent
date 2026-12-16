@@ -3356,7 +3356,10 @@ def create_runner_app(
             )
 
         context = BackgroundTitleContext(
-            prompt=body.prompt[:BACKGROUND_TITLE_MAX_PROMPT_CHARS],
+            prompt=body.prompt
+            if body.purpose == "prompt_suggestion"
+            else body.prompt[:BACKGROUND_TITLE_MAX_PROMPT_CHARS],
+            predict_prompt=body.purpose == "prompt_suggestion",
             harness=effective_harness,
             spawn_env={
                 **(spawn_env or {}),
@@ -3369,7 +3372,11 @@ def create_runner_app(
             additional_instructions=body.additional_instructions,
         )
         try:
-            title = await run_background_title(context)
+            if context.predict_prompt:
+                async with asyncio.timeout(12):
+                    title = await run_background_title(context)
+            else:
+                title = await run_background_title(context)
         except TimeoutError:
             return JSONResponse(
                 status_code=504,
@@ -3402,7 +3409,7 @@ def create_runner_app(
             )
         return BackgroundSessionTitleResponse(
             status="generated",
-            title=" ".join(title.split()),
+            title=title if context.predict_prompt else " ".join(title.split()),
         )
 
     async def _initialize_session(body: _JsonObject) -> JSONResponse:

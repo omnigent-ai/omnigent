@@ -31,6 +31,7 @@ class Feature(StrEnum):
     SANDBOX_PROFILES = "sandbox_profiles"
     DAYTONA_SNAPSHOT_REACTIVATION = "daytona_snapshot_reactivation"
     SESSION_ORCHESTRATION = "session_orchestration"
+    PROMPT_SUGGESTIONS = "prompt_suggestions"
     SCRIPTED_SESSIONS = "scripted_sessions"
     SIBLING_SESSIONS = "sibling_sessions"
     SIBLING_ROOM_PRECHECK = "sibling_room_precheck"
@@ -187,6 +188,13 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         # The Automations page offers trigger templates only when managers can
         # start workers.
         default_enabled=True,
+    ),
+    FeatureDefinition(
+        feature=Feature.PROMPT_SUGGESTIONS,
+        description="Offer editable follow-up drafts after Claude or Codex replies",
+        owner="server",
+        review_by_release="0.32.0",
+        default_enabled=False,
     ),
     FeatureDefinition(
         feature=Feature.SCRIPTED_SESSIONS,

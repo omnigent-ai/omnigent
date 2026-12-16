@@ -109,10 +109,12 @@ import {
   settingsRowOverlayProps,
   settingsRuntimeChoiceProps,
 } from "@/pages/settings/search/settingsOwnership";
+import { useSuggestionsEnabled, setSuggestionsEnabled } from "@/hooks/usePromptSuggestion";
 import {
   ADMIN_VIEW_ENTRY,
   ALWAYS_STEER_ENTRY,
   BACKGROUND_SESSION_TITLES_ENTRY,
+  PROMPT_SUGGESTIONS_ENTRY,
   HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_ENTRY,
   OPEN_IN_DESKTOP_APP_ENTRY,
   OPEN_LINKS_IN_APP_ENTRY,
@@ -2296,6 +2298,26 @@ function OpenInDesktopAppControl() {
   );
 }
 
+function PromptSuggestionsControl() {
+  const enabled = useSuggestionsEnabled();
+  return (
+    <SettingsItem
+      entry={PROMPT_SUGGESTIONS_ENTRY}
+      className="flex items-start justify-between gap-6"
+    >
+      <SettingsEntryLabel entry={PROMPT_SUGGESTIONS_ENTRY} className="flex-1" />
+      <Switch
+        {...settingsControlProps(PROMPT_SUGGESTIONS_ENTRY)}
+        checked={enabled}
+        onCheckedChange={setSuggestionsEnabled}
+        data-testid="prompt-suggestions-toggle"
+        className="mt-0.5 shrink-0"
+        componentId="settings.general.prompt_suggestions"
+      />
+    </SettingsItem>
+  );
+}
+
 function BackgroundSessionTitlesControl() {
   const [enabled, setEnabled] = useState(readBackgroundSessionTitlesEnabled);
 
@@ -2507,6 +2529,7 @@ function GeneralSection() {
         )}
         <SettingsGroup title="Sessions" testId="settings-group-sessions">
           <BackgroundSessionTitlesControl />
+          {isFeatureEnabled(info, "prompt_suggestions") && <PromptSuggestionsControl />}
           {titleInstructions && (
             <div className="mt-4 border-t border-border pt-4">
               <SessionTitleInstructionsControl />

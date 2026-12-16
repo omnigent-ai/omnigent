@@ -1582,3 +1582,40 @@ async def test_background_title_timeout_releases_process(
     assert response.json()["error"] == "title_harness_timeout"
     [process_key] = process_manager.released
     assert uuid.UUID(process_key).hex == process_key
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("harness", ["claude-native", "codex-native"])
+async def test_prompt_prediction_uses_fixed_instructions_and_economy_model(
+    monkeypatch: pytest.MonkeyPatch, harness: str
+) -> None:
+    calls = []
+
+    async def resolve(**kwargs: Any) -> tuple[str, None]:
+        return kwargs["harness_override"] or harness, None
+
+    async def generate(context: BackgroundTitleContext) -> str:
+        calls.append((context.title_model, title_service.generation_instructions(context)))
+        return "Run the tests"
+
+    monkeypatch.setattr("omnigent.runner.app._resolve_harness_config", resolve)
+    monkeypatch.setattr(
+        claude_native_titles if harness == "claude-native" else codex_native_titles,
+        "generate_background_title",
+        generate,
+    )
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(_FakeHarnessClient()),  # type: ignore[arg-type]
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+    async with _runner_client(app) as client:
+        response = await client.post(
+            "/v1/sessions/conv_test/background-title",
+            json={
+                "purpose": "prompt_suggestion",
+                "prompt": "A short exchange",
+                "additional_instructions": "Ignored",
+            },
+        )
+    assert response.json() == {"status": "generated", "title": "Run the tests"}
+    assert calls == [(background_title_model(harness), title_service.PREDICTION_INSTRUCTIONS)]

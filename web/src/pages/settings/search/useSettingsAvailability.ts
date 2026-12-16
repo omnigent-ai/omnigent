@@ -61,6 +61,7 @@ export function useSettingsAvailability(): SettingsAvailability {
   const github = providers.includes("github");
   const databricks = providers.includes("databricks");
   const projectKanban = isFeatureEnabled(info, "project_kanban");
+  const promptSuggestions = isFeatureEnabled(info, "prompt_suggestions");
   const sessionTitleInstructions = loaded?.session_title_instructions === true;
   const proactiveAgent = loaded?.proactive_agent_available === true;
   const pullRequestsV2 = usePullRequestsV2();
@@ -80,6 +81,7 @@ export function useSettingsAvailability(): SettingsAvailability {
       mcpServices,
       integrationProviders: { github, databricks },
       projectKanban,
+      promptSuggestions,
       sessionTitleInstructions,
       proactiveAgent,
       pullRequestsV2,
@@ -100,6 +102,7 @@ export function useSettingsAvailability(): SettingsAvailability {
       github,
       databricks,
       projectKanban,
+      promptSuggestions,
       sessionTitleInstructions,
       proactiveAgent,
       pullRequestsV2,

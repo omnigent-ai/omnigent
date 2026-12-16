@@ -990,6 +990,7 @@ def create_sessions_router(
 
     register_ui_routes(
         router,
+        runner_router=runner_router,
         conversation_store=conversation_store,
         auth_provider=auth_provider,
         permission_store=permission_store,
