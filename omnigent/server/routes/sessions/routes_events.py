@@ -385,6 +385,7 @@ from omnigent.telemetry.request_headers import (
 from omnigent.telemetry.request_headers import (
     parse_installation_id_header as _tel_parse_installation_id,
 )
+from omnigent.tools.builtins.session_message import PEER_MESSAGE_RUNNER_WAIT_S
 from omnigent.tools.client_specified import parse_client_side_tool_specs
 from omnigent.util.session_lifecycle import (
     CLOSED_LABEL_KEY,
@@ -4221,6 +4222,7 @@ def register_events_routes(
         relaunched_runner_id: str | None = None
         relaunched_launch_acknowledged = False
         relaunched_launch_refused = False
+        relaunch_connect_timeout_s = _relaunch_connect_timeout_s(acknowledged=True)
         # The host's launch-refusal reason and whether THIS requester may
         # see it verbatim. Kept out of runner_exit_reports on purpose: that
         # store also feeds the unscoped session-snapshot path
@@ -4294,7 +4296,24 @@ def register_events_routes(
                         conversation_store=conversation_store,
                         # A live runner gets a replacement's budget: relaunching one
                         # whose tunnel is throttled stops it and fails waiting messages.
-                        alive_timeout_s=_relaunch_connect_timeout_s(acknowledged=True),
+                        alive_timeout_s=(
+                            PEER_MESSAGE_RUNNER_WAIT_S
+                            if peer_message
+                            else _relaunch_connect_timeout_s(acknowledged=True)
+                        ),
+                        # A relaunch would stop a runner that is still starting, and its
+                        # replacement could take as long; the sender can retry instead.
+                        alive_expired_error=(
+                            OmnigentError(
+                                "The runner for this session is still starting on its host, "
+                                "so the message was not saved. Send it again once the session "
+                                "is online.",
+                                code=ErrorCode.RUNNER_UNAVAILABLE,
+                                details={"saved": False},
+                            )
+                            if peer_message
+                            else None
+                        ),
                     )
                 else:
                     # Host tunnel absent: no one to query, so this is the
@@ -4435,6 +4454,15 @@ def register_events_routes(
                 relaunch_connect_timeout_s = _relaunch_connect_timeout_s(
                     acknowledged=relaunched_launch_acknowledged
                 )
+                if peer_message:
+                    # A replacement for a runner that exited during the alive wait gets
+                    # only what is left of that wait, so the sender still hears the refusal.
+                    relaunch_connect_timeout_s = min(
+                        relaunch_connect_timeout_s,
+                        max(
+                            host_wait_started + PEER_MESSAGE_RUNNER_WAIT_S - time.monotonic(), 0.0
+                        ),
+                    )
                 _logger.info(
                     "Waiting up to %.0fs for host %s to spawn a runner for session %s",
                     relaunch_connect_timeout_s,
@@ -4646,7 +4674,7 @@ def register_events_routes(
                     event_name = "runner_never_connected"
                     launch_detail = (
                         "it never connected to the server within "
-                        f"{_relaunch_connect_timeout_s(acknowledged=True):.0f}s — the "
+                        f"{relaunch_connect_timeout_s:.0f}s — the "
                         "runner process may be hung or unable to reach the "
                         "server. Check the runner log on the host."
                     )
@@ -4687,6 +4715,7 @@ def register_events_routes(
                 raise OmnigentError(
                     launch_message,
                     code=ErrorCode.RUNNER_UNAVAILABLE,
+                    details={"saved": False} if peer_message else None,
                 )
             raise OmnigentError(
                 "No runner bound for session",

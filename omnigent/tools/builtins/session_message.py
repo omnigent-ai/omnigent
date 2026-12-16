@@ -11,6 +11,9 @@ SESSION_MESSAGE_MAX_CHARS = 32_000
 LEGACY_SESSION_MESSAGE_MAX_CHARS = 8_000
 SESSION_MESSAGE_ROUTER_ALIASES = frozenset({"lead", "orchestrator"})
 INVALID_SESSION_MESSAGE_TARGET = "Provide a valid session_id (UUID or numeric managed ID)"
+# The server holds a session message this long for a runner its host reports starting,
+# then refuses it unsaved; a sender waits longer so it receives that verdict.
+PEER_MESSAGE_RUNNER_WAIT_S = 120.0
 
 
 def peer_session_messaging_enabled() -> bool:

@@ -22,6 +22,7 @@ from omnigent.session_host import SessionRoutingTransport
 from omnigent.spec.types import AgentSpec
 from omnigent.tools.builtins.session_message import (
     LEGACY_SESSION_MESSAGE_MAX_CHARS,
+    PEER_MESSAGE_RUNNER_WAIT_S,
     SESSION_MESSAGE_MAX_CHARS,
 )
 from omnigent.util import http_retry
@@ -1703,6 +1704,8 @@ async def test_pr_link_uncertain_delivery_is_not_retried(failure):
         ("refused", True, None, "refused"),
         ("host_offline", True, None, "refused"),
         ("runner_capability_mismatch", False, None, "refused"),
+        # The server's wait for a starting runner ended without saving the message.
+        ("runner_starting", False, None, "refused"),
         # A rate limiter refuses before the server takes the message.
         ("429", False, "2", "queued"),
         ("429", True, "2", "refused"),
@@ -1717,9 +1720,11 @@ async def test_pr_link_uncertain_delivery_is_not_retried(failure):
 )
 async def test_peer_send_outage_grid(failure, persistent, hint, outcome, monkeypatch):
     # Real HTTP failures distinguish safe retries from duplicate deliveries after lost replies.
+    budgets = []
     async with _outage_server(monkeypatch, failure, persistent, hint) as state:
 
         async def short_read(request):
+            budgets.append(request.extensions["timeout"]["read"])
             request.extensions["timeout"]["read"] = 0.05
 
         async with httpx.AsyncClient(
@@ -1737,12 +1742,13 @@ async def test_peer_send_outage_grid(failure, persistent, hint, outcome, monkeyp
         assert state.delivered == (["Work"] if outcome in ("queued", "unconfirmed") else [])
         retried = outcome == "queued" or persistent
         assert bool(state.pauses) == retried
+        assert min(budgets) > PEER_MESSAGE_RUNNER_WAIT_S
         assert state.now < 60
         if hint == "2" and state.pauses:
             assert 2 <= state.pauses[0] <= 2.5
         if outcome == "unconfirmed" or failure == "403" or hint == "600":
             assert state.requests == 1
-        elif failure in ("host_offline", "runner_capability_mismatch", "429"):
+        elif failure in ("host_offline", "runner_capability_mismatch", "runner_starting", "429"):
             assert state.requests == len(state.pauses) + 1
         elif failure == "unreachable":
             assert state.connect_failures == (len(state.pauses) + 1 if persistent else 1)
@@ -1776,7 +1782,13 @@ async def _outage_server(monkeypatch, failure, persistent, hint):
             state.requests += 1
             fails = persistent or state.requests == 1
             fault = failure if fails else "ok"
-            if body and fault not in ("host_offline", "runner_capability_mismatch", "403", "429"):
+            if body and fault not in (
+                "host_offline",
+                "runner_capability_mismatch",
+                "runner_starting",
+                "403",
+                "429",
+            ):
                 state.delivered.append(json.loads(body)["data"]["message"])
             if fault == "timeout":
                 await release.wait()
@@ -1798,6 +1810,17 @@ async def _outage_server(monkeypatch, failure, persistent, hint):
                 status = 503
                 response_body = json.dumps(
                     {"error": {"code": fault, "message": "Unavailable"}}
+                ).encode()
+            if fault == "runner_starting":
+                status = 503
+                response_body = json.dumps(
+                    {
+                        "error": {
+                            "code": "runner_unavailable",
+                            "message": "Still starting",
+                            "details": {"saved": False},
+                        }
+                    }
                 ).encode()
             if fault == "malformed_503":
                 status, response_body = 503, b'{"error": ["runner_unavailable"]}'

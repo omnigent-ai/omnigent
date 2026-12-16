@@ -1,6 +1,8 @@
 """Guard runner dispatch, project messaging and private orchestration through real stores."""
 
+import asyncio
 import json
+import time
 from contextvars import ContextVar
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
@@ -2575,6 +2577,145 @@ async def test_same_host_creation_uses_current_source_and_stays_private(
         .labels[CREATED_BY_SESSION_LABEL_KEY]
         == manager["id"]
     )
+
+
+@pytest.mark.parametrize("scenario", ["connects_late", "starting", "exits_while_starting", "dead"])
+async def test_same_host_first_task_waits_for_its_starting_runner(
+    auth_client, auth_app, db_uri, monkeypatch, scenario
+):
+    # A starting runner keeps its process past the UI's wait; a dead one is relaunched once,
+    # and a runner that exits while starting is replaced within the sender's wait.
+    import httpx
+
+    from omnigent.host.frames import (
+        HostLaunchRunnerFrame,
+        HostRunnerStatusFrame,
+        HostStatFrame,
+        decode_host_frame,
+    )
+    from omnigent.runner.identity import token_bound_runner_id
+    from omnigent.server.routes import sessions as sessions_module
+    from omnigent.server.routes._sessions import orchestration
+    from omnigent.server.routes._sessions.helpers import _get_runner_client_impl
+    from omnigent.server.routes.sessions import routes_events
+    from tests.server.integration.test_session_host_launch import (
+        _NoopRunnerWS,
+        _runner_hello,
+        _wait_for_runner_connect_waiter,
+    )
+    from tests.server.integration.test_sessions_permissions import _register_online_host
+
+    monkeypatch.setattr(sessions_module, "_HOST_BOUND_RUNNER_CONNECT_GRACE_S", 0.05)
+    monkeypatch.setattr(routes_events, "PEER_MESSAGE_RUNNER_WAIT_S", 1.0)
+    monkeypatch.setattr(routes_events, "_HOST_RELAUNCH_RUNNER_CONNECT_TIMEOUT_S", 0.2)
+    monkeypatch.setattr(orchestration, "_EXIT_REPORT_GRACE_S", 0.05)
+    source = await _create_session_as(auth_client, "", "alice")
+    auth_client.headers.update(
+        {"X-Forwarded-Email": "alice", **_bind_runner(db_uri, source["id"])}
+    )
+    host_id = uuid4().hex
+    _register_online_host(auth_app, host_id, "alice")
+    store = SqlAlchemyConversationStore(db_uri)
+    store.set_host_id(source["id"], host_id, workspace="/work")
+    launches = []
+    forwarded = []
+
+    def answer_host(connection, payload):
+        frame = decode_host_frame(payload)
+        if isinstance(frame, HostStatFrame):
+            connection.pending_stats[frame.request_id].set_result(
+                {"status": "ok", "exists": True, "type": "directory", "canonical_path": frame.path}
+            )
+        elif isinstance(frame, HostLaunchRunnerFrame):
+            launches.append(frame)
+            connection.pending_launches[frame.request_id].set_result({"status": "launched"})
+        elif isinstance(frame, HostRunnerStatusFrame):
+            status = "dead" if scenario == "dead" else "alive"
+            connection.pending_runner_status[frame.request_id].set_result({"status": status})
+        else:
+            pytest.fail(f"Unexpected host frame: {frame}")
+
+    def accept(request):
+        if request.method == "POST" and request.url.path.endswith("/events"):
+            forwarded.append(request)
+        return httpx.Response(202 if request.url.path.endswith("/events") else 200, json={})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(accept), base_url="http://runner"
+    ) as runner:
+        exit_reports = []
+        wait_for_runner = sessions_module._wait_for_runner_client
+
+        async def observe_exit_reports(*args, **kwargs):
+            exit_reports.append(kwargs.get("runner_exit_reports"))
+            return await wait_for_runner(*args, **kwargs)
+
+        async def resolve(session_id, runner_router, **kwargs):
+            routed = await _get_runner_client_impl(session_id, runner_router, **kwargs)
+            return runner if routed is not None else None
+
+        async def first_runner_starts():
+            while not launches:
+                await asyncio.sleep(0.01)
+            first_runner = token_bound_runner_id(launches[0].binding_token)
+            await _wait_for_runner_connect_waiter(auth_app, first_runner)
+            if scenario == "connects_late":
+                # Past the UI's 0.4 s relaunch wait, within the 1 s peer wait.
+                await asyncio.sleep(0.5)
+                auth_app.state.tunnel_registry.register(
+                    first_runner, _NoopRunnerWS(), _runner_hello()
+                )
+            elif scenario == "exits_while_starting":
+                await asyncio.sleep(0.3)
+                exit_reports[-1].record(first_runner, "exited with code 1", owner=None)
+
+        if scenario == "exits_while_starting":
+            monkeypatch.setattr(routes_events, "_HOST_RELAUNCH_RUNNER_CONNECT_TIMEOUT_S", 15.0)
+        monkeypatch.setattr(sessions_module, "_wait_for_runner_client", observe_exit_reports)
+        monkeypatch.setattr(sessions_module, "_get_runner_client", resolve)
+        monkeypatch.setattr(sessions_module, "_ensure_runner_relay_ready", AsyncMock())
+        monkeypatch.setattr(auth_app.state.host_registry, "send_text", answer_host)
+        task = "Review the deferred batch and report each finding with its file."
+        runner_start = asyncio.create_task(first_runner_starts())
+        started = time.monotonic()
+        try:
+            result = json.loads(
+                await execute_tool(
+                    tool_name="sys_session_create",
+                    arguments=json.dumps(
+                        {"agent_id": source["agent_id"], "placement": "same_host", "message": task}
+                    ),
+                    server_client=auth_client,
+                    conversation_id=source["id"],
+                )
+            )
+        finally:
+            elapsed = time.monotonic() - started
+            runner_start.cancel()
+            await asyncio.gather(runner_start, return_exceptions=True)
+    worker_id = result["conversation_id"]
+    runner_id = store.get_conversation(worker_id).runner_id
+    assert runner_id == token_bound_runner_id(launches[-1].binding_token)
+    if scenario == "connects_late":
+        assert result["initial_message"].get("queued") is True, result
+        assert len(forwarded) == 1
+        assert len(launches) == 1
+        return
+    assert result["status"] == "created_initial_message_failed", result
+    assert result["initial_message"]["delivery"] == "refused", result
+    items = await auth_client.get(f"/v1/sessions/{worker_id}/items")
+    assert items.status_code == 200, items.text
+    assert task not in items.text
+    assert store.list_pending_inputs(worker_id) == []
+    assert not forwarded
+    if scenario == "starting":
+        assert "still starting" in result["initial_message"]["detail"]
+        assert len(launches) == 1
+    else:
+        assert "never connected" in result["initial_message"]["detail"]
+        assert len(launches) == 2
+    # A replacement's wait ends with the 1 s peer wait, not its own 30 s budget.
+    assert elapsed < 10, elapsed
 
 
 async def _upload_native_worker(

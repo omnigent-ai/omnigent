@@ -10,6 +10,7 @@ from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.session_host import normalize_session_id
 from omnigent.tools.builtins.session_message import (
     INVALID_SESSION_MESSAGE_TARGET,
+    PEER_MESSAGE_RUNNER_WAIT_S,
     SESSION_MESSAGE_MAX_CHARS,
     SESSION_MESSAGE_ROUTER_ALIASES,
     peer_session_messaging_enabled,
@@ -27,6 +28,7 @@ _UNACCEPTED_RESPONSES = frozenset(
     {(503, ErrorCode.HOST_OFFLINE), (503, ErrorCode.RUNNER_CAPABILITY_MISMATCH)}
 )
 _PERSISTED_MESSAGE = "Runner is unreachable; message was persisted but could not be delivered."
+_SEND_ATTEMPT_TIMEOUT_S = PEER_MESSAGE_RUNNER_WAIT_S + 30.0
 
 
 def _server_error(response: httpx.Response) -> dict[str, Any]:
@@ -39,11 +41,17 @@ def _server_error(response: httpx.Response) -> dict[str, Any]:
     return error if isinstance(error, dict) else {}
 
 
+def _refused_unsaved(response: httpx.Response) -> bool:
+    """Whether the server said it refused the message without saving it."""
+    details = _server_error(response).get("details")
+    return isinstance(details, dict) and details.get("saved") is False
+
+
 def _send_was_not_accepted(error: httpx.HTTPError) -> bool:
     if clearly_unaccepted(error):
         return True
     if isinstance(error, httpx.HTTPStatusError):
-        if error.response.status_code == 429:
+        if error.response.status_code == 429 or _refused_unsaved(error.response):
             return True
         code = _server_error(error.response).get("code")
         return (
@@ -53,10 +61,13 @@ def _send_was_not_accepted(error: httpx.HTTPError) -> bool:
 
 
 def _retryable_send_failure(error: httpx.HTTPError) -> bool:
-    """A capability mismatch is a proven refusal that requires a runner upgrade."""
+    """A capability mismatch needs a runner upgrade; an unsaved refusal ended the server's wait."""
     return _send_was_not_accepted(error) and not (
         isinstance(error, httpx.HTTPStatusError)
-        and _server_error(error.response).get("code") == ErrorCode.RUNNER_CAPABILITY_MISMATCH
+        and (
+            _server_error(error.response).get("code") == ErrorCode.RUNNER_CAPABILITY_MISMATCH
+            or _refused_unsaved(error.response)
+        )
     )
 
 
@@ -115,7 +126,12 @@ async def execute_message_tool(
         return response
 
     try:
-        response = await retry_unaccepted(send, budget=60, retryable=_retryable_send_failure)
+        response = await retry_unaccepted(
+            send,
+            budget=60,
+            retryable=_retryable_send_failure,
+            min_attempt_timeout=_SEND_ATTEMPT_TIMEOUT_S,
+        )
         if response.status_code >= 500 or response.status_code in (408, 429):
             raise httpx.HTTPError("Delivery acknowledgement unavailable")
     except httpx.HTTPError as error:

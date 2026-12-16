@@ -5670,6 +5670,7 @@ async def _wait_for_host_bound_runner_client(
     host_registry: HostRegistry,
     conversation_store: ConversationStore | None = None,
     alive_timeout_s: float | None = None,
+    alive_expired_error: OmnigentError | None = None,
 ) -> httpx.AsyncClient | None:
     """Wait for this runner, extending startup for a pending sign-in or a live process.
 
@@ -5686,6 +5687,8 @@ async def _wait_for_host_bound_runner_client(
     :param conversation_store: Optional binding check while sign-in is pending.
     :param alive_timeout_s: Total wait for a runner reported alive, e.g. ``60.0``;
         ``None`` keeps *timeout_s*.
+    :param alive_expired_error: Raised instead of returning ``None`` when that
+        extra wait ends without a connection or an exit report.
     """
     from omnigent.runner.identity import RUNNER_SIGN_IN_PENDING_WAIT_S
 
@@ -5771,7 +5774,17 @@ async def _wait_for_host_bound_runner_client(
                             {connect_task}, timeout=_HOST_RUNNER_STARTUP_POLL_S
                         )
                         if done:
-                            return connect_task.result()
+                            client = connect_task.result()
+                            if (
+                                client is None
+                                and alive_expired_error is not None
+                                and (
+                                    runner_exit_reports is None
+                                    or runner_exit_reports.get(runner_id) is None
+                                )
+                            ):
+                                raise alive_expired_error
+                            return client
                         # In memory only: a host that reconnected or left ends the wait.
                         if host_registry.get(host_conn.host_id) is not host_conn:
                             return None

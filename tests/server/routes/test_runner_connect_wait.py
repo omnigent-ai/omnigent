@@ -633,14 +633,19 @@ async def test_explicit_sign_in_wait_is_bounded_and_owned(monkeypatch, outcome) 
         await asyncio.gather(task, return_exceptions=True)
 
 
-@pytest.mark.parametrize("outcome", ["connects", "expires", "host_replaced", "no_alive_budget"])
+@pytest.mark.parametrize(
+    "outcome",
+    ["connects", "expires", "refused", "exit_reported", "host_replaced", "no_alive_budget"],
+)
 async def test_alive_runner_keeps_its_wait_past_the_grace(monkeypatch, outcome) -> None:
     """A runner the host still reports alive when the grace ends is waited for, bounded.
 
     Its tunnel may be throttled; a relaunch would stop it and fail the other
     messages waiting for it. The extra wait sends the host no further status
     queries; it runs to the alive budget unless the host connection is replaced.
+    A caller's expiry error replaces ``None`` only on the same host without an exit report.
     """
+    from omnigent.errors import ErrorCode, OmnigentError
     from omnigent.server.routes._sessions import orchestration
 
     clock = _VirtualTime()
@@ -656,6 +661,8 @@ async def test_alive_runner_keeps_its_wait_past_the_grace(monkeypatch, outcome) 
     extended = asyncio.Event()
     connections: asyncio.Queue[object] = asyncio.Queue()
     statuses: asyncio.Queue[str] = asyncio.Queue()
+    exit_reports = RunnerExitReports()
+    expired = OmnigentError("still starting", code=ErrorCode.RUNNER_UNAVAILABLE)
 
     async def wait(*_args: Any, timeout_s: float, **_kwargs: Any) -> object:
         waits.append(timeout_s)
@@ -679,10 +686,13 @@ async def test_alive_runner_keeps_its_wait_past_the_grace(monkeypatch, outcome) 
             None,
             runner_id="runner-alive",
             timeout_s=10.0,
-            runner_exit_reports=None,
+            runner_exit_reports=exit_reports,
             host_conn=connection,
             host_registry=registry,
             alive_timeout_s=None if outcome == "no_alive_budget" else 60.0,
+            alive_expired_error=(
+                expired if outcome in ("refused", "exit_reported", "host_replaced") else None
+            ),
         )
     )
     try:
@@ -699,6 +709,15 @@ async def test_alive_runner_keeps_its_wait_past_the_grace(monkeypatch, outcome) 
             polled = len(queries)
             if outcome == "host_replaced":
                 registered["host-alive"] = SimpleNamespace(host_id="host-alive")
+                assert await task is None
+            elif outcome == "refused":
+                connections.put_nowait(None)
+                with pytest.raises(OmnigentError) as raised:
+                    await task
+                assert raised.value is expired
+            elif outcome == "exit_reported":
+                exit_reports.record("runner-alive", "exited with code 1", owner=None)
+                connections.put_nowait(None)
                 assert await task is None
             else:
                 connections.put_nowait(client if outcome == "connects" else None)
