@@ -4192,7 +4192,7 @@ def test_pi_own_login_model_arg_refuses_slash_bearing_managed_model() -> None:
 
 
 def test_connect_broker_managed_host_resolves_without_configured_provider(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """A managed connect host with no configured provider still resolves a Pi
     Databricks provider via the broker (the connect-broker fallback).
@@ -4201,7 +4201,8 @@ def test_connect_broker_managed_host_resolves_without_configured_provider(
     returns None; the host-only ``[omnigent]`` profile + broker sidecar then route
     Pi through the gateway with a broker ``!command`` apiKey and the ucode-served
     model. The live-credential probe fails on the token-less profile, but that
-    warning is suppressed (the broker mints per request).
+    warning is suppressed. Every rendered surface caches the mint so Pi requests
+    do not wait on the broker.
     """
     from types import SimpleNamespace
 
@@ -4227,8 +4228,14 @@ def test_connect_broker_managed_host_resolves_without_configured_provider(
     assert provider is not None
     assert provider.base_url == "https://ws.example/ai-gateway/anthropic"
     assert provider.model == "system.ai.claude-sonnet-4-6"  # ucode-served, not legacy catalog
-    assert provider.api_key.startswith("!")  # broker command, minted per request
+    assert provider.api_key.startswith("!")
     assert provider.credential_warning is None  # false "expired" warning suppressed
+    agent_dir = tmp_path / "managed-pi"
+    creds.write_pi_models_config(agent_dir, provider)
+    configs = list((agent_dir / auth_command.AUTH_DIR_NAME).glob("auth-*.json"))
+    assert len(configs) == len(provider.to_models_config()["providers"])
+    for path in configs:
+        assert json.loads(path.read_text())["refreshIntervalMs"] == 900_000
 
 
 def test_connect_broker_skipped_without_sidecar(monkeypatch: pytest.MonkeyPatch) -> None:
