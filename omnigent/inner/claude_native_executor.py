@@ -449,11 +449,12 @@ class ClaudeNativeExecutor(Executor):
             )
             yield TextChunk(text=_HOST_DISK_WAIT_MESSAGE)
             disk_loop = asyncio.get_running_loop()
-            bounded = resolve_feature_flags().enabled(
-                Feature.CLAUDE_NATIVE_HOST_DISK_HOLD_DEADLINE
-            )
             disk_deadline = disk_loop.time() + _HOST_DISK_HOLD_S
             while await asyncio.to_thread(_delivery_disk_full, self._bridge_dir):
+                # Read at each poll so the flag can apply to a hold already in progress.
+                bounded = resolve_feature_flags().enabled(
+                    Feature.CLAUDE_NATIVE_HOST_DISK_HOLD_DEADLINE
+                )
                 if bounded and disk_loop.time() >= disk_deadline:
                     # Nothing was typed, so the person's queued copy is the only record.
                     yield ExecutorError(
