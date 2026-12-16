@@ -111,7 +111,7 @@ def _open(page: Page, base_url: str, gateway: _Gateway) -> None:
 
 
 # The first release whose server has transient_read_retries; an older one leaves it off.
-@pytest.mark.min_server_version("0.26.0")
+@pytest.mark.min_server_version("0.27.0")
 @pytest.mark.parametrize(
     ("content_type", "body"),
     [
