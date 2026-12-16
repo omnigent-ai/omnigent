@@ -262,7 +262,8 @@ def keep(
             return
         previous = _kept.get(read.key)
         if not read.probed and previous is not None and previous.head_sha == sha:
-            # Still the head with too many check runs: it stays unprobed.
+            # Still the head with too many check runs: it stays unprobed, and recently used.
+            _kept.move_to_end(read.key)
             return
         etags = dict(read.etags)
         pages = read.check_run_pages
