@@ -1840,7 +1840,7 @@ def test_interpreter_exit_does_not_wait_on_a_stalled_log_disk(tmp_path: Path) ->
 
 
 _LOG_FROM_EXIT_CALLBACKS = """
-import atexit
+import atexit, gc
 
 # Registered before logging's own exit hook, so it runs after logging.shutdown.
 atexit.register(lambda: logging.getLogger("exit").info("after logging.shutdown"))
@@ -1855,11 +1855,24 @@ atexit.register(logger.info, "from an earlier exit callback")
 logger.addHandler(process_logging.background_file_handler(sys.argv[1], encoding="utf-8"))
 logger.info("before exit")
 atexit.register(logger.info, "from a later exit callback")
+
+
+class Cycle:
+    def __init__(self):
+        self.me = self
+
+    def __del__(self):
+        logger.info("from a finalizer")
+
+
+gc.disable()  # collected only during interpreter finalization, after every exit callback
+Cycle()
 """
 
 
 def test_records_logged_by_exit_callbacks_are_written(tmp_path: Path) -> None:
     path = tmp_path / "exit.log"
+    started = time.monotonic()
     completed = subprocess.run(
         [sys.executable, "-c", _LOG_FROM_EXIT_CALLBACKS, str(path)],
         capture_output=True,
@@ -1872,7 +1885,10 @@ def test_records_logged_by_exit_callbacks_are_written(tmp_path: Path) -> None:
         "from a later exit callback",
         "from an earlier exit callback",
         "after logging.shutdown",
+        "from a finalizer",
     ]
+    # Nothing waits on a writer that finalization stopped.
+    assert time.monotonic() - started < process_logging._BACKGROUND_LOG_EXIT_DRAIN_S
 
 
 def test_records_logged_during_a_flush_are_all_written_in_order(

@@ -1265,6 +1265,32 @@ class BackgroundFileHandler(logging.handlers.QueueHandler):
         _skip_at_logging_shutdown(target)
         _live_background_handlers.add(self)
 
+    def emit(self, record: logging.LogRecord) -> None:
+        if sys.is_finalizing():
+            self._emit_while_finalizing(record)
+        else:
+            super().emit(record)
+
+    def _emit_while_finalizing(self, record: logging.LogRecord) -> None:
+        """Write a record logged after exit, e.g. from a ``__del__``, without the writer.
+
+        The writer thread can no longer run, and ``prepare()`` needs
+        ``copy``, which finalization dismantles. When the writer stopped
+        mid-work it may hold *target*'s locks, so the record is dropped.
+        """
+        writer = _background_writer
+        if writer is not None and (writer._writing or writer._items):
+            return
+        try:
+            text = self.format(record)
+            prepared = logging.LogRecord.__new__(logging.LogRecord)
+            prepared.__dict__.update(record.__dict__)
+            prepared.msg = prepared.message = text
+            prepared.args = prepared.exc_info = prepared.exc_text = prepared.stack_info = None
+            self.target.handle(prepared)
+        except Exception:  # noqa: BLE001 - as logging does for a failed emit
+            self.handleError(record)
+
     def enqueue(self, record: logging.LogRecord) -> None:
         if _write_inline:
             self.target.handle(record)
