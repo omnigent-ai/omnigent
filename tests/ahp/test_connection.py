@@ -248,7 +248,13 @@ async def test_create_session_keeps_the_client_uri(
     assert created["result"] is None
     assert backend.created == [("ag_coder", {"ahp_session_uri": uri}, "/Users/dev/My Project")]
     assert added["params"]["summary"]["resource"] == uri
-    assert uri in [item["resource"] for item in listed["result"]["items"]]
+    # VS Code groups sessions by this folder; without it they show under "Unknown".
+    folder = ["file:///Users/dev/My%20Project"]
+    assert added["params"]["summary"]["workingDirectories"] == folder
+    listed_item = next(item for item in listed["result"]["items"] if item["resource"] == uri)
+    assert listed_item["workingDirectories"] == folder
+    session = await client.request(connection, "subscribe", {"channel": uri})
+    assert session["result"]["snapshot"]["state"]["workingDirectories"] == folder
     assert unknown["error"]["code"] == AhpErrorCode.PROVIDER_NOT_FOUND
 
 

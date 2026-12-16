@@ -16,6 +16,7 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from pathlib import PurePosixPath, PureWindowsPath
 from typing import Any, Final
 
 from omnigent.ahp.protocol import SessionStatus
@@ -68,6 +69,28 @@ def status_flags(
     return int(flags)
 
 
+def working_directories(workspace: object) -> list[str] | None:
+    """Return the AHP ``workingDirectories`` for a session's workspace.
+
+    VS Code groups and labels sessions by the first entry, e.g. under
+    ``project [Omnigent]``; a session without one lands under "Unknown".
+    Only absolute folder paths name a folder on the host. A repository URL
+    (a managed host's workspace) is not a working directory.
+
+    :param workspace: The session's ``workspace``, e.g.
+        ``"/Users/dev/project"``, a repository URL, or ``None``.
+    :returns: e.g. ``["file:///Users/dev/project"]``, or ``None``.
+    """
+    if not isinstance(workspace, str) or not workspace:
+        return None
+    if workspace.startswith("/"):
+        return [PurePosixPath(workspace).as_uri()]
+    windows = PureWindowsPath(workspace)
+    if windows.is_absolute():
+        return [windows.as_uri()]
+    return None
+
+
 def session_summary(row: dict[str, Any], *, uri: str, chat: str, provider: str) -> dict[str, Any]:
     """Build an AHP ``SessionSummary`` from a session list row.
 
@@ -86,7 +109,7 @@ def session_summary(row: dict[str, Any], *, uri: str, chat: str, provider: str) 
         archived=bool(row.get("archived")),
     )
     title = row.get("title") or "Untitled session"
-    return {
+    summary: dict[str, Any] = {
         "resource": uri,
         "provider": provider,
         "title": title,
@@ -96,6 +119,10 @@ def session_summary(row: dict[str, Any], *, uri: str, chat: str, provider: str) 
         "chats": [{"resource": chat, "title": title, "status": flags}],
         "defaultChat": chat,
     }
+    folders = working_directories(row.get("workspace"))
+    if folders is not None:
+        summary["workingDirectories"] = folders
+    return summary
 
 
 def _content_text(item: dict[str, Any], part_types: tuple[str, ...]) -> str:

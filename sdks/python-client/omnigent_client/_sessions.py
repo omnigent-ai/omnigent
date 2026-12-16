@@ -230,6 +230,9 @@ class Session:
         as the original ``response.elicitation_request`` event dicts, e.g.
         ``[{"elicitation_id": "elicit_1", "params": {...}}]``. Empty when
         none are outstanding or the server predates the field.
+    :param workspace: Absolute folder on the session's host the agent works
+        in, e.g. ``"/Users/dev/project"``, or a repository URL for a managed
+        host. ``None`` when the session has no workspace.
     """
 
     id: str
@@ -261,6 +264,7 @@ class Session:
     usage_by_model: dict[str, dict[str, Any]] | None = None
     usage_included: bool = True
     pending_elicitations: list[dict[str, Any]] = field(default_factory=list)
+    workspace: str | None = None
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> Session:
@@ -313,6 +317,7 @@ class Session:
                 for prompt in raw.get("pending_elicitations") or []
                 if isinstance(prompt, dict)
             ],
+            workspace=raw.get("workspace"),
         )
 
 
@@ -355,6 +360,9 @@ class SessionListItem:
         sessions.
     :param parent_session_id: Parent session for a sub-agent child; ``None``
         for top-level sessions or when omitted by an older server.
+    :param workspace: Absolute folder on the session's host the agent works
+        in, e.g. ``"/Users/dev/project"``, or a repository URL for a managed
+        host. ``None`` when the session has no workspace.
     """
 
     id: str
@@ -372,6 +380,7 @@ class SessionListItem:
     pending_elicitations_count: int = 0
     archived: bool = False
     parent_session_id: str | None = None
+    workspace: str | None = None
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> SessionListItem:
@@ -399,6 +408,7 @@ class SessionListItem:
             pending_elicitations_count=raw.get("pending_elicitations_count", 0),
             archived=bool(raw.get("archived", False)),
             parent_session_id=raw.get("parent_session_id"),
+            workspace=raw.get("workspace"),
         )
 
 

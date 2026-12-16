@@ -5,7 +5,13 @@ from __future__ import annotations
 from typing import Any
 
 from omnigent.ahp.protocol import SessionStatus
-from omnigent.ahp.translate import ChatTranslator, build_turns, status_flags
+from omnigent.ahp.translate import (
+    ChatTranslator,
+    build_turns,
+    session_summary,
+    status_flags,
+    working_directories,
+)
 
 SESSION = "ahp-session:/conv_1"
 CHAT = "ahp-chat:/conv_1"
@@ -284,3 +290,18 @@ def test_items_before_the_first_message_that_show_nothing_make_no_turn() -> None
     turns, _, _ = build_turns([system, _user("msg_u1", "hello")], active=False)
 
     assert [turn["id"] for turn in turns] == ["msg_u1"]
+
+
+def test_session_folder_becomes_its_working_directory() -> None:
+    row = {"id": "conv_1", "status": "idle", "created_at": 1767225600}
+
+    with_folder = session_summary(
+        {**row, "workspace": "/Users/dev/My Project"}, uri=SESSION, chat=CHAT, provider="ag_1"
+    )
+    without = session_summary(row, uri=SESSION, chat=CHAT, provider="ag_1")
+
+    assert with_folder["workingDirectories"] == ["file:///Users/dev/My%20Project"]
+    assert "workingDirectories" not in without
+    assert working_directories("C:\\work\\repo") == ["file:///C:/work/repo"]
+    assert working_directories("https://github.com/example/repo") is None
+    assert working_directories("relative/path") is None

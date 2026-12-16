@@ -42,6 +42,7 @@ from omnigent_client import OmnigentClient
 from omnigent_client._errors import OmnigentError
 from omnigent_client._sessions import (
     Session,
+    SessionListItem,
     SessionsNamespace,
 )
 from omnigent_client._timeouts import _HELD_INPUT_READ_TIMEOUT_S
@@ -367,6 +368,15 @@ async def test_get_parses_pending_elicitations() -> None:
     # The AHP host shows these as tool calls awaiting confirmation when a
     # client opens a session that is waiting on an approval.
     assert session.pending_elicitations == [prompt]
+
+
+def test_session_and_list_item_parse_workspace() -> None:
+    body = _session_response_body() | {"workspace": "/Users/dev/project"}
+
+    # The AHP host sends this folder to VS Code, which groups sessions by it.
+    assert Session.from_dict(body).workspace == "/Users/dev/project"
+    assert SessionListItem.from_dict(body).workspace == "/Users/dev/project"
+    assert Session.from_dict(_session_response_body()).workspace is None
 
 
 # ── bind_runner() ────────────────────────────────────────────────────

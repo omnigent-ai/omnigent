@@ -35,6 +35,7 @@ class FakeBackend:
         items: list[dict[str, Any]] | None = None,
         pending_elicitations: list[dict[str, Any]] | None = None,
         labels: dict[str, str] | None = None,
+        workspace: str | None = None,
     ) -> None:
         self.sessions[session_id] = {
             "id": session_id,
@@ -45,6 +46,7 @@ class FakeBackend:
             "updated_at": 1767225600,
             "labels": labels or {},
             "pending_elicitations": pending_elicitations or [],
+            "workspace": workspace,
         }
         self.items[session_id] = items or []
 
@@ -74,7 +76,7 @@ class FakeBackend:
     ) -> dict[str, Any]:
         session_id = f"conv_new{len(self.created)}"
         self.created.append((agent_id, labels, workspace))
-        self.add_session(session_id, title="New session", labels=labels)
+        self.add_session(session_id, title="New session", labels=labels, workspace=workspace)
         return dict(self.sessions[session_id])
 
     async def send_message(self, session_id: str, text: str) -> None:

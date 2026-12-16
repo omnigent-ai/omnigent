@@ -44,6 +44,7 @@ from omnigent.ahp.translate import (
     iso_timestamp,
     session_summary,
     status_flags,
+    working_directories,
 )
 
 _logger = logging.getLogger(__name__)
@@ -513,6 +514,9 @@ class AhpConnection:
             ],
             "defaultChat": view.chat,
         }
+        folders = working_directories(view.row.get("workspace") or view.workspace)
+        if folders is not None:
+            state["workingDirectories"] = folders
         if view.creation_error is not None:
             state["lifecycle"] = "failed"
             state["creationError"] = {
