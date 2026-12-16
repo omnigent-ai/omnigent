@@ -173,6 +173,9 @@ _REPLAYED_HISTORY_WINDOW_SHARE = 0.5
 _REPLAYED_HISTORY_BYTES_PER_TOKEN = 3
 # An image's token cost does not follow its encoded size; this also floors a PDF's estimate.
 _REPLAYED_ATTACHMENT_TOKEN_ESTIMATE = 2_000
+# The CLI echoes each user message as one stdout line, so a replayed history with many
+# images can exceed 10 MiB; this leaves headroom over the API's 32 MB request limit.
+_CLI_STDOUT_LINE_LIMIT_BYTES = 64 * 1024 * 1024
 # One text upload may fill at most this share of the context window before it
 # is delivered to the workspace instead of the prompt.
 _TEXT_UPLOAD_WINDOW_SHARE = 0.25
@@ -4913,7 +4916,7 @@ class ClaudeSDKExecutor(Executor):
             "skills": resolved.skills,
             "plugins": bundle_plugins,
             "extra_args": {"no-session-persistence": None, "replay-user-messages": None},
-            "max_buffer_size": 10 * 1024 * 1024,
+            "max_buffer_size": _CLI_STDOUT_LINE_LIMIT_BYTES,
         }
         if self._system_prompt_preset == "claude_code":
             options_kwargs["system_prompt"] = {
