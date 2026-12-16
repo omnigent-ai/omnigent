@@ -22,6 +22,7 @@ from omnigent.harnesses.codex_native.bridge import (
     clear_active_turn_id_if_matches,
     clear_bridge_state,
     codex_home_for_bridge_dir,
+    codex_hooks_review_visible,
     codex_mcp_config_overrides,
     codex_terminal_interactive,
     fail_pending_mcp_startup,
@@ -57,6 +58,32 @@ from omnigent.harnesses.codex_native.bridge import (
 from omnigent.process_logging import data_dir
 from tests._helpers.native_bridge import write_dead_owner_marker
 
+# Codex 0.158.0's startup screen for a new project hook, as tmux captured it.
+_HOOKS_REVIEW_PANE = """
+  Hooks need review
+
+  1 hook is new or changed.
+  Hooks can run outside the sandbox after you trust them.
+
+› 1. Review hooks
+  2. Trust all and continue
+  3. Continue without trusting (hooks won't run)
+
+  enter confirm · esc skip
+"""
+
+
+def test_codex_hooks_review_visible_matches_only_the_waiting_review_screen() -> None:
+    """The selected review option, not quoted review text, marks the waiting screen."""
+    assert codex_hooks_review_visible(_HOOKS_REVIEW_PANE) is True
+    trust_selected = _HOOKS_REVIEW_PANE.replace("› 1. Review", "  1. Review").replace(
+        "  2. Trust", "› 2. Trust"
+    )
+    assert codex_hooks_review_visible(trust_selected) is True
+    quoted = f"{_HOOKS_REVIEW_PANE}\n› Ask Codex to do anything\n  ? for shortcuts"
+    assert codex_hooks_review_visible(quoted) is False
+    assert codex_hooks_review_visible("Codex\n\n› 1. Review hooks") is False
+
 
 def test_codex_terminal_interactive_requires_thread_and_enabled_composer(
     bridge_dir: Path, tmp_path: Path
@@ -80,6 +107,7 @@ def test_codex_terminal_interactive_requires_thread_and_enabled_composer(
     assert codex_terminal_interactive(bridge_dir, "› Input disabled.") is False
     assert codex_terminal_interactive(bridge_dir, "› Shutting down...") is False
     assert codex_terminal_interactive(bridge_dir, "Codex is starting") is False
+    assert codex_terminal_interactive(bridge_dir, _HOOKS_REVIEW_PANE) is False
 
 
 def test_codex_mcp_config_overrides_isolate_the_bridge_relay(tmp_path: Path) -> None:

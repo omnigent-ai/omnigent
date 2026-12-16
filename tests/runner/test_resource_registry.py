@@ -18,6 +18,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, call
 
+import httpx
 import pytest
 
 from omnigent.debug_logging import record_to_row
@@ -26,6 +27,7 @@ from omnigent.entities.session_resources import terminal_resource_id
 from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec, TerminalEnvSpec
 from omnigent.inner.os_env import EditEntry, OpResult, OSEnvironment
 from omnigent.inner.terminal import TerminalInstance
+from omnigent.runner.native import orchestration as native_orchestration
 from omnigent.runner.resource_registry import (
     _TERMINAL_EXIT_OUTPUT_MAX_CHARS,
     _TERMINAL_EXIT_OUTPUT_MAX_LINES,
@@ -953,6 +955,97 @@ async def test_auxiliary_codex_exit_persists_redacted_final_screen(
     assert "Ask Codex to do anything" in excerpt
     assert "sk-supersecretvalue1234" not in excerpt
     assert "[REDACTED]" in excerpt
+
+
+@pytest.mark.asyncio
+async def test_codex_hooks_review_screen_delivers_one_chat_notice_per_appearance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Codex's pane watcher retries each hooks-review notice for as long as it is shown."""
+    terminal_registry = TerminalRegistry()
+    registry = SessionResourceRegistry(terminal_registry=terminal_registry)
+    instance = make_test_terminal_instance("codex", "main", tmp_path)
+    terminal_registry._by_conversation.setdefault("conv_codex", {})[("codex", "main")] = instance
+    callbacks: dict[str, object] = {}
+
+    def _capture_watcher(on_idle: object | None = None, **kwargs: object) -> None:
+        del on_idle
+        callbacks.update(kwargs)
+
+    def _show(pane: str) -> None:
+        instance._remember_pane_snapshot(pane)
+        on_tick = callbacks["on_tick"]
+        assert callable(on_tick)
+        on_tick()
+
+    composer = "› Ask Codex to do anything"
+    review = "  Hooks need review\n\n› 1. Review hooks\n  2. Trust all and continue\n"
+    # The first appearance outlasts the backoff schedule before the server accepts it.
+    statuses = iter([503, 503, 503, 503, 503, 503, 200, 200, 503])
+    posted: list[tuple[str, dict[str, object]]] = []
+    source_ids: list[str] = []
+
+    def _record_post(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        source_ids.append(body["data"].pop("source_id"))
+        posted.append((request.url.path, body))
+        return httpx.Response(next(statuses), json={})
+
+    retry_delays: list[float] = []
+
+    async def _record_retry_sleep(delay: float) -> None:
+        retry_delays.append(delay)
+        if len(retry_delays) == 7:
+            _show(composer)
+
+    monkeypatch.setattr(
+        native_orchestration, "_codex_hooks_review_retry_sleep", _record_retry_sleep
+    )
+    notices: list[asyncio.Task[None]] = []
+    instance.start_idle_watcher_thread = _capture_watcher  # type: ignore[method-assign]
+    async with httpx.AsyncClient(
+        base_url="http://server.invalid", transport=httpx.MockTransport(_record_post)
+    ) as server_client:
+        registry.set_codex_hooks_review_publisher(
+            lambda session_id, still_showing: notices.append(
+                asyncio.create_task(
+                    native_orchestration._post_codex_hooks_review_notice(
+                        session_id, server_client, still_showing
+                    )
+                )
+            )
+        )
+        await registry.observe_auxiliary_terminal(
+            "conv_codex", "codex", "main", instance, resource_role=CODEX_NATIVE_TERMINAL_ROLE
+        )
+        for panes in ((composer, review, review), (composer, review), (composer, review)):
+            for pane in panes:
+                _show(pane)
+                await asyncio.sleep(0)
+            await asyncio.gather(*notices)
+
+    notice = {
+        "type": "external_conversation_item",
+        "data": {
+            "item_type": "error",
+            "item_data": {
+                "source": "execution",
+                "code": "codex_hooks_review_pending",
+                "message": (
+                    "Codex found new or changed hooks and won't run them until you trust "
+                    "them. Open the Terminal view to review them, trust them, or continue "
+                    "without them."
+                ),
+                "level": "info",
+                "title": "Codex's terminal is waiting for you to review hooks",
+            },
+        },
+    }
+    assert posted == [("/v1/sessions/conv_codex/events", notice)] * 9
+    assert len(set(source_ids[:7])) == 1
+    assert len(set(source_ids)) == 3
+    assert all(source_id.startswith("codex-hooks-review:") for source_id in source_ids)
+    assert retry_delays == [2.0, 5.0, 10.0, 30.0, 30.0, 30.0, 2.0]
 
 
 async def _observe_native_agent_terminal_and_capture(

@@ -48,7 +48,9 @@ def test_mock_session_uses_owned_config(monkeypatch, tmp_path, harness, owned):
     try:
         assert next(journey) == ("http://server", "session")
         create.assert_called_once_with(
-            "http://server", "runner", **({} if harness == "claude" else {"labels": labels})
+            "http://server",
+            "runner",
+            **({} if harness == "claude" else {"labels": labels, "workspace": None}),
         )
         if owned:
             assert config.read_text() == "original"
