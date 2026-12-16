@@ -12808,6 +12808,14 @@ async def _evaluate_policy_with_fresh_engine(
         conversation=conv,
     ):
         # With no policies the engine allows and writes nothing, so its state is unused.
+        # The full build refuses a session deleted after the caller loaded it
+        # (builder's "disappeared" check); keep that one bounded existence read.
+        if await asyncio.to_thread(conversation_store.get_conversation, session_id) is None:
+            raise OmnigentError(
+                f"Conversation {session_id!r} disappeared while evaluating policy; "
+                "refusing to authorize from a stale snapshot.",
+                code=ErrorCode.CONFLICT,
+            )
         engine = PolicyEngine(
             policies=[],
             label_defs={},

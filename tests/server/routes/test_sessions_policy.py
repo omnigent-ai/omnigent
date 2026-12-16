@@ -18,6 +18,7 @@ import pytest
 from omnigent.entities import Conversation, ConversationItem
 from omnigent.entities.agent import Agent, LoadedAgent
 from omnigent.entities.conversation import FunctionCallData
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.policies.types import EvaluationContext, PolicyAction, PolicyResult
 from omnigent.server.routes._sessions import orchestration
 from omnigent.server.routes._sessions.orchestration import (
@@ -223,6 +224,32 @@ def _make_spec_no_guardrails() -> AgentSpec:
 
 
 # ── Tests ────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_no_policy_fast_path_refuses_a_session_deleted_after_it_was_loaded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A session removed after it was loaded is refused on the no-policy fast path."""
+    monkeypatch.setattr(orchestration, "any_policies_apply", lambda **_kwargs: False)
+
+    @dataclass
+    class _DeletedConversationStore(_FakeConversationStore):
+        def get_conversation(self, conversation_id: str) -> None:
+            return None
+
+    loaded = _FakeConversationStore().get_conversation("sess_deleted")
+    ctx = EvaluationContext(phase=Phase.TOOL_CALL, content={}, tool_name="tool")
+
+    with pytest.raises(OmnigentError) as raised:
+        await _evaluate_policy_with_fresh_engine(
+            "sess_deleted",
+            _make_spec_no_guardrails(),
+            _DeletedConversationStore(),
+            loaded,
+            ctx,
+        )
+    assert raised.value.code == ErrorCode.CONFLICT
 
 
 _CACHE_PATCH = "omnigent.server.routes.sessions.get_agent_cache"
