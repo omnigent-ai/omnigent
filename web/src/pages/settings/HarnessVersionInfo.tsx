@@ -1,5 +1,5 @@
 import type { MouseEvent } from "react";
-import { ArrowUpCircleIcon, RefreshCwIcon } from "lucide-react";
+import { ArrowUpCircleIcon, CheckIcon, RefreshCwIcon, TriangleAlertIcon } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
@@ -7,21 +7,35 @@ import type { HarnessVersions } from "@/hooks/useHarnessReport";
 import { cn } from "@/lib/utils";
 import {
   formatCheckedTime,
-  harnessVersionBadge,
+  harnessVersionStatus,
+  type HarnessVersionRight,
   type HarnessVersionView,
 } from "@/lib/harnessReport";
 
+/** Colour per tone, from the theme's existing success, info, warning and muted tokens. */
+const TONE_CLASS: Record<HarnessVersionRight["tone"], string> = {
+  "muted-success": "text-success/80",
+  success: "text-success",
+  warning: "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300",
+  info: "border-info/30 bg-info/10 text-info",
+  muted: "text-muted-foreground",
+};
+
 /**
  * Header control after the Machine selector: runs the latest-version check for the
- * selected host. The check time goes in the tooltip and the accessible description.
+ * selected host and states what is known. The text and the control keep their size
+ * in every state, so the header does not reflow.
  */
 export function HarnessVersionCheck({ versions }: { versions: HarnessVersions }) {
   if (!versions.enabled || versions.hidden) return null;
   const label = versions.checking ? "Checking for updates" : "Check for updates";
-  const checkedNote =
-    versions.checkedAt !== null ? `Checked ${formatCheckedTime(versions.checkedAt)}` : undefined;
+  const stateText = versions.checking
+    ? "Checking…"
+    : versions.checkedAt !== null
+      ? `Checked ${formatCheckedTime(versions.checkedAt)}`
+      : "Not checked for updates";
   return (
-    <div className="flex flex-wrap items-center gap-2">
+    <>
       <Tooltip>
         <TooltipTrigger asChild>
           <Button
@@ -29,7 +43,6 @@ export function HarnessVersionCheck({ versions }: { versions: HarnessVersions })
             size="sm"
             className="h-8 px-2"
             aria-label={label}
-            aria-description={checkedNote}
             disabled={versions.checking}
             onClick={versions.checkForUpdates}
           >
@@ -40,55 +53,47 @@ export function HarnessVersionCheck({ versions }: { versions: HarnessVersions })
             <span className="hidden @[520px]:inline">{label}</span>
           </Button>
         </TooltipTrigger>
-        <TooltipContent>
-          <span className="block">{label}</span>
-          {checkedNote !== undefined ? (
-            <span className="block text-muted-foreground">{checkedNote}</span>
-          ) : null}
-        </TooltipContent>
+        <TooltipContent>{label}</TooltipContent>
       </Tooltip>
-      {versions.checkFailure !== null ? (
-        <span role="alert" className="text-xs text-destructive">
-          {versions.checkFailure}
-        </span>
-      ) : null}
-    </div>
+      <span className="whitespace-nowrap text-xs text-muted-foreground">{stateText}</span>
+    </>
+  );
+}
+
+/** Muted line below the search row, shown when a load or check could not finish. */
+export function HarnessVersionWarning({ versions }: { versions: HarnessVersions }) {
+  if (!versions.enabled || versions.hidden || versions.checkWarning === null) return null;
+  return (
+    <p role="status" className="-mt-4 mb-6 flex items-center gap-1.5 text-xs text-muted-foreground">
+      <TriangleAlertIcon className="size-3.5 shrink-0" aria-hidden />
+      {versions.checkWarning}
+    </p>
   );
 }
 
 /**
- * Footer row at the bottom of an installed harness's card: the installed version on
- * the left; on the right, at most one attention badge and the Update action. The row
- * wraps rather than overflowing. Renders nothing for an uninstalled harness.
+ * Footer row at the bottom of an installed harness's card. It always shows exactly
+ * one status on the right, and the installed version on the left with a tooltip.
+ * The row wraps rather than overflowing. Renders nothing for an uninstalled harness.
  */
 export function HarnessVersionFooter({ version }: { version: HarnessVersionView }) {
   const { row } = version;
-  if (row.status === "missing") return null;
-  const badge = harnessVersionBadge(row);
-  const installed = row.installed_version;
+  const status = harnessVersionStatus(row);
+  if (status === null) return null;
   const hasNotice = version.busy !== null || version.failure !== null;
-  if (installed === null && badge === null && !row.can_update && !hasNotice) return null;
   return (
     <div className="mt-auto flex min-w-0 flex-col gap-2 text-xs">
       <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-        {installed !== null ? (
-          <span className="tabular-nums text-muted-foreground">{`v${installed}`}</span>
-        ) : null}
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <span tabIndex={0} className="min-w-0 truncate tabular-nums text-muted-foreground">
+              {status.installed}
+            </span>
+          </TooltipTrigger>
+          <TooltipContent>{status.tooltip}</TooltipContent>
+        </Tooltip>
         <div className="ml-auto flex min-w-0 max-w-full flex-wrap items-center justify-end gap-1.5">
-          {badge !== null ? (
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <Badge
-                  variant={row.status === "too-old" ? "destructive" : "secondary"}
-                  tabIndex={0}
-                  className="min-w-0 max-w-full shrink text-xs"
-                >
-                  <span className="truncate">{badge}</span>
-                </Badge>
-              </TooltipTrigger>
-              <TooltipContent>{badge}</TooltipContent>
-            </Tooltip>
-          ) : null}
+          <RightStatus right={status.right} />
           {row.can_update ? (
             <Tooltip>
               <TooltipTrigger asChild>
@@ -113,6 +118,34 @@ export function HarnessVersionFooter({ version }: { version: HarnessVersionView 
       </div>
       {hasNotice ? <HarnessVersionNotice version={version} /> : null}
     </div>
+  );
+}
+
+/** The right-hand status: a pill for attention states, plain text with an icon otherwise. */
+function RightStatus({ right }: { right: HarnessVersionRight }) {
+  const icon =
+    right.icon === "check" ? (
+      <CheckIcon className="size-3 shrink-0" aria-hidden />
+    ) : right.icon === "warning" ? (
+      <TriangleAlertIcon className="size-3 shrink-0" aria-hidden />
+    ) : null;
+  if (right.pill) {
+    return (
+      <Badge
+        variant="outline"
+        tabIndex={0}
+        className={cn("min-w-0 max-w-full shrink gap-1 text-xs", TONE_CLASS[right.tone])}
+      >
+        {icon}
+        <span className="truncate">{right.text}</span>
+      </Badge>
+    );
+  }
+  return (
+    <span className={cn("inline-flex min-w-0 items-center gap-1", TONE_CLASS[right.tone])}>
+      {icon}
+      <span className="truncate">{right.text}</span>
+    </span>
   );
 }
 

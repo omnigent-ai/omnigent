@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
 import pytest
@@ -21,6 +22,7 @@ from omnigent.harness_versions import (
     STATUS_UNKNOWN,
     STATUS_UPDATE_AVAILABLE,
     LatestVersionClient,
+    cached_latest_versions_by_source,
     classify_harness_version,
     fetch_latest_version_for_source,
     latest_version_from_payload,
@@ -282,4 +284,66 @@ def test_latest_versions_by_source_skips_none_and_runs_each_once() -> None:
     results = latest_versions_by_source({"a": NPM_CODEX, "b": None}, client)
     assert results["a"] is not None and results["a"].version == "2.0.0"
     assert results["b"] is None
+    assert len(fetch.calls) == 1
+
+
+def test_lookup_records_the_wall_clock_time_of_the_registry_attempt() -> None:
+    client = LatestVersionClient(fetch_version=_FakeLatestFetch(["1.0.0"]), clock=_Clock())
+    before = time.time()
+    lookup = client.lookup(NPM_CODEX)
+    assert lookup.checked_at is not None
+    assert before <= lookup.checked_at <= time.time()
+
+
+def test_cached_returns_a_fresh_successful_lookup_without_fetching() -> None:
+    fetch = _FakeLatestFetch(["1.0.0"])
+    clock = _Clock()
+    client = LatestVersionClient(fetch_version=fetch, ttl_s=3600.0, clock=clock)
+    assert client.cached(NPM_CODEX) is None
+    checked = client.lookup(NPM_CODEX)
+    clock.now += 60.0
+    cached = client.cached(NPM_CODEX)
+    assert cached is not None
+    assert cached.version == "1.0.0"
+    assert cached.error is None
+    assert cached.checked_at == checked.checked_at
+    assert len(fetch.calls) == 1
+
+
+def test_cached_ignores_an_expired_entry() -> None:
+    clock = _Clock()
+    client = LatestVersionClient(
+        fetch_version=_FakeLatestFetch(["1.0.0"]), ttl_s=60.0, clock=clock
+    )
+    client.lookup(NPM_CODEX)
+    clock.now += 61.0
+    assert client.cached(NPM_CODEX) is None
+
+
+def test_cached_ignores_a_failed_lookup() -> None:
+    client = LatestVersionClient(
+        fetch_version=_FakeLatestFetch([OSError("offline")]), clock=_Clock()
+    )
+    assert client.lookup(NPM_CODEX).error == "OSError"
+    assert client.cached(NPM_CODEX) is None
+
+
+def test_cached_is_empty_when_update_checks_are_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = LatestVersionClient(fetch_version=_FakeLatestFetch(["1.0.0"]), clock=_Clock())
+    client.lookup(NPM_CODEX)
+    monkeypatch.setenv("OMNIGENT_NO_UPDATE_CHECK", "1")
+    assert client.cached(NPM_CODEX) is None
+
+
+def test_cached_latest_versions_by_source_reads_the_cache_and_skips_none() -> None:
+    fetch = _FakeLatestFetch(["2.0.0"])
+    client = LatestVersionClient(fetch_version=fetch, clock=_Clock())
+    client.lookup(NPM_CODEX)
+    results = cached_latest_versions_by_source(
+        {"a": NPM_CODEX, "b": None, "c": LatestVersionSource(NPM_REGISTRY, "uncached")},
+        client,
+    )
+    assert results["a"] is not None and results["a"].version == "2.0.0"
+    assert results["b"] is None
+    assert results["c"] is None
     assert len(fetch.calls) == 1

@@ -58,7 +58,7 @@ describe("useHarnessVersions", () => {
     await waitFor(() => expect(result.current.forHarness("claude-native")).not.toBeNull());
     expect(requestedUrls()).toEqual(["/v1/hosts/host-1/harnesses/report"]);
     expect(result.current.checkedAt).toBeNull();
-    expect(result.current.checkFailure).toBeNull();
+    expect(result.current.checkWarning).toBeNull();
   });
 
   it("runs the latest-version check on request and records when it ran", async () => {
@@ -66,6 +66,13 @@ describe("useHarnessVersions", () => {
       wrapper: wrapper(),
     });
     await waitFor(() => expect(result.current.forHarness("claude-native")).not.toBeNull());
+    vi.mocked(authenticatedFetch).mockImplementation(async () =>
+      json({
+        object: "harness_report",
+        host_id: "host-1",
+        harnesses: [{ ...REPORT_ROW, latest_checked_at: "2026-12-16T22:47:03+00:00" }],
+      }),
+    );
     act(() => result.current.checkForUpdates());
     await waitFor(() => expect(result.current.checkedAt).not.toBeNull());
     expect(requestedUrls()).toContain("/v1/hosts/host-1/harnesses/report?check_latest=true");
@@ -80,7 +87,24 @@ describe("useHarnessVersions", () => {
     });
     await waitFor(() => expect(result.current.hidden).toBe(true));
     expect(result.current.forHarness("claude-native")).toBeNull();
-    expect(result.current.checkFailure).toBeNull();
+    expect(result.current.checkWarning).toBeNull();
+  });
+
+  it("takes the header check time from a cached report, without a check", async () => {
+    const checkedAt = "2026-12-16T22:47:03+00:00";
+    vi.mocked(authenticatedFetch).mockImplementation(async () =>
+      json({
+        object: "harness_report",
+        host_id: "host-1",
+        harnesses: [{ ...REPORT_ROW, latest_checked_at: checkedAt }],
+      }),
+    );
+    const { result } = renderHook(() => useHarnessVersions("host-1", true), {
+      wrapper: wrapper(),
+    });
+    await waitFor(() => expect(result.current.checkedAt).not.toBeNull());
+    expect(result.current.checkedAt).toBe(Date.parse(checkedAt));
+    expect(requestedUrls()).toEqual(["/v1/hosts/host-1/harnesses/report"]);
   });
 
   it("keeps a refused update on its own row until the user forces it", async () => {

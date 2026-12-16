@@ -239,6 +239,8 @@ class LatestVersionLookup:
 
     version: str | None
     error: str | None = None
+    checked_at: float | None = None
+    """Wall-clock epoch seconds of the registry attempt, e.g. ``1767600000.0``."""
 
 
 @dataclass
@@ -246,6 +248,7 @@ class _CachedLatestVersion:
     version: str | None
     error: str | None
     expires_at: float
+    checked_at: float | None = None
 
 
 class LatestVersionClient:
@@ -294,22 +297,42 @@ class LatestVersionClient:
         with self._lock:
             cached = self._entries.get(source)
         if cached is not None and now < cached.expires_at:
-            return LatestVersionLookup(cached.version, cached.error)
+            return LatestVersionLookup(cached.version, cached.error, cached.checked_at)
         try:
             version = self._fetch_version(source, self._timeout_s)
             if version is None:
                 raise ValueError("registry response has no usable version")
-            fresh = _CachedLatestVersion(version, None, now + self._ttl_s)
+            fresh = _CachedLatestVersion(version, None, now + self._ttl_s, time.time())
         except (OSError, ValueError, TypeError, httpx.HTTPError) as exc:
             # Offline-tolerant: keep the last good version and back off before retrying.
             previous = cached.version if cached is not None else None
-            fresh = _CachedLatestVersion(previous, type(exc).__name__, now + self._retry_backoff_s)
+            fresh = _CachedLatestVersion(
+                previous, type(exc).__name__, now + self._retry_backoff_s, time.time()
+            )
         with self._lock:
             self._entries.pop(source, None)
             while len(self._entries) >= self._max_entries:
                 self._entries.pop(next(iter(self._entries)))
             self._entries[source] = fresh
-        return LatestVersionLookup(fresh.version, fresh.error)
+        return LatestVersionLookup(fresh.version, fresh.error, fresh.checked_at)
+
+    def cached(self, source: LatestVersionSource) -> LatestVersionLookup | None:
+        """Return a still-fresh successful lookup for *source*, without fetching.
+
+        :param source: The registry whose cached newest version is wanted.
+        :returns: The cached :class:`LatestVersionLookup` with its check time, or
+            ``None`` when nothing fresh and successful is cached or update checks are off.
+        """
+        if update_checks_disabled():
+            return None
+        now = self._clock()
+        with self._lock:
+            entry = self._entries.get(source)
+        if entry is None or now >= entry.expires_at or entry.error is not None:
+            return None
+        if entry.version is None:
+            return None
+        return LatestVersionLookup(entry.version, None, entry.checked_at)
 
 
 _default_client: LatestVersionClient | None = None
@@ -353,3 +376,20 @@ def latest_versions_by_source(
         for key, future in futures.items():
             results[key] = future.result()
     return results
+
+
+def cached_latest_versions_by_source(
+    sources: Mapping[str, LatestVersionSource | None],
+    client: LatestVersionClient,
+) -> dict[str, LatestVersionLookup | None]:
+    """Return fresh cached lookups for several sources, without any network request.
+
+    :param sources: Map of report key to its source; ``None`` or an uncached source
+        maps to ``None``.
+    :param client: The client whose cache is read.
+    :returns: Map of report key to its cached lookup, or ``None``.
+    """
+    return {
+        key: client.cached(source) if source is not None else None
+        for key, source in sources.items()
+    }

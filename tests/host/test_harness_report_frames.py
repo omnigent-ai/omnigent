@@ -43,6 +43,7 @@ def test_harness_report_result_round_trips_rows() -> None:
         "latest_version": None,
         "latest_source": None,
         "latest_error": None,
+        "latest_checked_at": "2026-12-16T22:47:03+00:00",
         "status": "too-old",
         "can_update": True,
     }

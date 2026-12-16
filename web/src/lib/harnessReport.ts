@@ -14,6 +14,8 @@ export interface HarnessReportRow {
   latest_version: string | null;
   latest_source: string | null;
   latest_error: string | null;
+  /** ISO time of the registry check behind `latest_version`; missing on older hosts. */
+  latest_checked_at?: string | null;
   status: HarnessReportStatus;
   can_update: boolean;
 }
@@ -55,18 +57,95 @@ export function reportIdForHarness(harness: string): string {
   return harness.replace(/-native$/, "");
 }
 
+/** The footer state of one installed harness; `missing` harnesses have no footer. */
+export type HarnessVersionState =
+  "not-checked" | "below-minimum" | "current" | "newer" | "check-failed";
+
+/** The right-hand status of a footer. `pill` gives the attention treatment. */
+export interface HarnessVersionRight {
+  text: string;
+  tone: "muted-success" | "success" | "warning" | "info" | "muted";
+  icon: "check" | "warning" | null;
+  pill: boolean;
+}
+
+/** The footer of an installed harness: the left text and its tooltip, and the right status. */
+export interface HarnessVersionStatus {
+  state: HarnessVersionState;
+  installed: string;
+  tooltip: string;
+  right: HarnessVersionRight;
+}
+
 /**
- * The badge a row shows when it needs attention: below its minimum, or an update
- * a check found. Returns null otherwise, so "up to date" is never claimed.
+ * The footer status for one installed harness. A check time is what marks a row
+ * as checked; a row without one (including rows from hosts that predate the field)
+ * reads as not checked. Returns null for a harness that is not installed.
  */
-export function harnessVersionBadge(row: HarnessReportRow): string | null {
+export function harnessVersionStatus(row: HarnessReportRow): HarnessVersionStatus | null {
+  if (row.status === "missing") return null;
+  const installed =
+    row.installed_version !== null
+      ? `Installed ${row.installed_version}`
+      : "Installed version unknown";
+  const minimumPart = row.minimum_version !== null ? ` · minimum ${row.minimum_version}` : "";
   if (row.status === "too-old") {
-    return `Below minimum (needs ${row.minimum_version ?? "a newer version"})`;
+    const latestPart = row.latest_version !== null ? ` · latest ${row.latest_version}` : "";
+    return {
+      state: "below-minimum",
+      installed,
+      tooltip: `${installed}${minimumPart}${latestPart}`,
+      right: {
+        text: row.minimum_version !== null ? `Needs ${row.minimum_version}+` : "Needs update",
+        tone: "warning",
+        icon: "warning",
+        pill: true,
+      },
+    };
   }
+  const checkedAt = row.latest_checked_at ?? null;
+  if (row.latest_error !== null && checkedAt !== null) {
+    return {
+      state: "check-failed",
+      installed,
+      tooltip: `${installed}${minimumPart} · registry unreachable`,
+      right: { text: "Couldn't check", tone: "muted", icon: null, pill: false },
+    };
+  }
+  if (checkedAt === null || row.latest_version === null) {
+    return {
+      state: "not-checked",
+      installed,
+      tooltip: `${installed}${minimumPart} · not checked for newer versions`,
+      right: { text: "Supported", tone: "muted-success", icon: "check", pill: false },
+    };
+  }
+  const checked = `latest ${row.latest_version} · checked ${formatCheckedTime(Date.parse(checkedAt))}`;
   if (row.status === "update-available") {
-    return `Update available ${row.latest_version ?? ""}`.trim();
+    return {
+      state: "newer",
+      installed,
+      tooltip: `${installed} · ${checked}`,
+      right: { text: `${row.latest_version} available`, tone: "info", icon: null, pill: true },
+    };
   }
-  return null;
+  return {
+    state: "current",
+    installed,
+    tooltip: `${installed} · ${checked}`,
+    right: { text: "Latest", tone: "success", icon: "check", pill: false },
+  };
+}
+
+/** The newest check time across rows, in epoch milliseconds, or null when none ran. */
+export function latestCheckTime(rows: HarnessReportRow[]): number | null {
+  let newest: number | null = null;
+  for (const row of rows) {
+    const time = Date.parse(row.latest_checked_at ?? "");
+    if (Number.isNaN(time)) continue;
+    newest = newest === null ? time : Math.max(newest, time);
+  }
+  return newest;
 }
 
 /** Clock time of a check in 24-hour HH:MM, e.g. `"14:05"`. */

@@ -181,6 +181,26 @@ def test_report_keeps_installed_version_when_the_registry_is_unreachable(
     assert codex.latest_error == "OSError"
 
 
+def test_default_report_returns_cached_latest_versions_without_any_lookup(
+    two_harness_host: _Host,
+) -> None:
+    fake = _LatestFake({"@openai/codex": "0.170.0"})
+    client = LatestVersionClient(fetch_version=fake)
+    harness_report.build_harness_report(client, check_latest=True)
+    lookups_after_check = len(fake.sources)
+
+    rows = _rows_by_harness(client, check_latest=False)
+
+    assert len(fake.sources) == lookups_after_check
+    codex = rows["codex"]
+    assert codex.latest_version == "0.170.0"
+    assert codex.status == "update-available"
+    assert codex.latest_checked_at is not None
+    assert codex.latest_checked_at.endswith("+00:00")
+    # A harness with no latest source has no check time to show.
+    assert rows["claude"].latest_checked_at is None
+
+
 class _InstallerFake:
     """Stands in for try_install_harness_cli; moves the host's version on success."""
 

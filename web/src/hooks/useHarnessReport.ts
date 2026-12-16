@@ -2,6 +2,7 @@ import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   fetchHarnessReport,
+  latestCheckTime,
   reportIdForHarness,
   updateHarnessOnHost,
   type HarnessReportRow,
@@ -50,10 +51,10 @@ export interface HarnessVersions {
   hidden: boolean;
   /** True while a latest-version check is in flight. */
   checking: boolean;
-  /** Epoch milliseconds of the last completed check, or null before one ran. */
+  /** Epoch milliseconds of the newest registry check in the report (cached or fresh), or null. */
   checkedAt: number | null;
-  /** Plain-words error from the last load or check, or null. */
-  checkFailure: string | null;
+  /** Plain-words warning about the last load or check, or null. */
+  checkWarning: string | null;
   /** Runs the latest-version check, or re-runs it when one already ran. */
   checkForUpdates: () => void;
   /** The version line for a settings harness slug; null when the host does not report it. */
@@ -106,13 +107,13 @@ export function useHarnessVersions(hostId: string | null, enabled: boolean): Har
     };
   };
 
-  let checkFailure: string | null = null;
+  let checkWarning: string | null = null;
   if (report.isError) {
-    checkFailure = checkLatest
+    checkWarning = checkLatest
       ? "Couldn't check for updates. Try again."
       : "Couldn't load harness versions. Try again.";
   } else if (checkLatest && failedLookups > 0) {
-    checkFailure = `Couldn't reach the package registry for ${failedLookups} ${
+    checkWarning = `Couldn't check ${failedLookups} ${
       failedLookups === 1 ? "harness" : "harnesses"
     }. Try again later.`;
   }
@@ -121,8 +122,8 @@ export function useHarnessVersions(hostId: string | null, enabled: boolean): Har
     enabled: enabled && hostId !== null,
     hidden,
     checking: checkLatest && report.isFetching,
-    checkedAt: checkLatest && report.isSuccess && !hidden ? report.dataUpdatedAt : null,
-    checkFailure,
+    checkedAt: latestCheckTime(rows),
+    checkWarning,
     checkForUpdates: () => {
       if (checkLatest) void report.refetch();
       else setCheckLatest(true);

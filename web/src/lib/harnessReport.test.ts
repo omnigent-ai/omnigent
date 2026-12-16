@@ -7,43 +7,151 @@ import { authenticatedFetch } from "@/lib/identity";
 import {
   fetchHarnessReport,
   formatCheckedTime,
-  harnessVersionBadge,
+  harnessVersionStatus,
+  latestCheckTime,
   reportIdForHarness,
   updateHarnessOnHost,
 } from "@/lib/harnessReport";
 
+const CHECKED_AT = "2026-12-16T22:47:03+00:00";
+
 function row(overrides: Partial<HarnessReportRow> = {}): HarnessReportRow {
   return {
-    harness: "claude",
-    display: "Claude",
-    installed_version: "2.1.160",
+    harness: "codex",
+    display: "Codex",
+    installed_version: "2.1.349",
     minimum_version: "2.1.161",
     latest_version: null,
-    latest_source: null,
+    latest_source: "npm",
     latest_error: null,
-    status: "too-old",
-    can_update: true,
+    latest_checked_at: null,
+    status: "ok",
+    can_update: false,
     ...overrides,
   };
 }
 
-describe("harnessVersionBadge", () => {
-  it("names the minimum a too-old harness needs", () => {
-    expect(harnessVersionBadge(row())).toBe("Below minimum (needs 2.1.161)");
+describe("harnessVersionStatus, one case per footer state", () => {
+  it("not checked, meets minimum: Supported, with the minimum and the unchecked state in the tooltip", () => {
+    expect(harnessVersionStatus(row())).toEqual({
+      state: "not-checked",
+      installed: "Installed 2.1.349",
+      tooltip: "Installed 2.1.349 · minimum 2.1.161 · not checked for newer versions",
+      right: { text: "Supported", tone: "muted-success", icon: "check", pill: false },
+    });
   });
 
-  it("names the version an update-available harness can move to", () => {
+  it("below minimum at any time: a warning pill with the minimum, and the latest in the tooltip when known", () => {
     expect(
-      harnessVersionBadge(
-        row({ status: "update-available", minimum_version: null, latest_version: "0.170.0" }),
+      harnessVersionStatus(
+        row({ installed_version: "0.120.0", minimum_version: "0.137.0", status: "too-old" }),
       ),
-    ).toBe("Update available 0.170.0");
+    ).toEqual({
+      state: "below-minimum",
+      installed: "Installed 0.120.0",
+      tooltip: "Installed 0.120.0 · minimum 0.137.0",
+      right: { text: "Needs 0.137.0+", tone: "warning", icon: "warning", pill: true },
+    });
+    const withLatest = harnessVersionStatus(
+      row({
+        installed_version: "0.120.0",
+        minimum_version: "0.137.0",
+        status: "too-old",
+        latest_version: "0.140.0",
+        latest_checked_at: CHECKED_AT,
+      }),
+    );
+    expect(withLatest?.tooltip).toBe("Installed 0.120.0 · minimum 0.137.0 · latest 0.140.0");
   });
 
-  it("never claims up to date, and shows nothing for an unchecked or missing harness", () => {
-    expect(harnessVersionBadge(row({ status: "ok", minimum_version: null }))).toBeNull();
-    expect(harnessVersionBadge(row({ status: "missing", installed_version: null }))).toBeNull();
-    expect(harnessVersionBadge(row({ status: "unknown", minimum_version: null }))).toBeNull();
+  it("checked and current: Latest in success tone, with the latest version and the check time", () => {
+    const status = harnessVersionStatus(
+      row({ latest_version: "2.1.349", latest_checked_at: CHECKED_AT }),
+    );
+    expect(status?.state).toBe("current");
+    expect(status?.right).toEqual({ text: "Latest", tone: "success", icon: "check", pill: false });
+    expect(status?.tooltip).toMatch(
+      /^Installed 2\.1\.349 · latest 2\.1\.349 · checked \d{2}:\d{2}$/,
+    );
+  });
+
+  it("checked and a newer version exists: an info pill naming it, in the tooltip too", () => {
+    const status = harnessVersionStatus(
+      row({
+        status: "update-available",
+        latest_version: "2.1.400",
+        latest_checked_at: CHECKED_AT,
+      }),
+    );
+    expect(status?.state).toBe("newer");
+    expect(status?.right).toEqual({
+      text: "2.1.400 available",
+      tone: "info",
+      icon: null,
+      pill: true,
+    });
+    expect(status?.tooltip).toMatch(
+      /^Installed 2\.1\.349 · latest 2\.1\.400 · checked \d{2}:\d{2}$/,
+    );
+  });
+
+  it("check failed for this harness: a muted Couldn't check, and registry unreachable in the tooltip", () => {
+    expect(
+      harnessVersionStatus(row({ latest_error: "URLError", latest_checked_at: CHECKED_AT })),
+    ).toEqual({
+      state: "check-failed",
+      installed: "Installed 2.1.349",
+      tooltip: "Installed 2.1.349 · minimum 2.1.161 · registry unreachable",
+      right: { text: "Couldn't check", tone: "muted", icon: null, pill: false },
+    });
+  });
+
+  it("keeps the below-minimum state even when the check for this harness failed", () => {
+    expect(
+      harnessVersionStatus(
+        row({
+          status: "too-old",
+          installed_version: "0.120.0",
+          minimum_version: "0.137.0",
+          latest_error: "URLError",
+          latest_checked_at: CHECKED_AT,
+        }),
+      )?.state,
+    ).toBe("below-minimum");
+  });
+
+  it("has no footer for a harness that is not installed", () => {
+    expect(harnessVersionStatus(row({ status: "missing", installed_version: null }))).toBeNull();
+  });
+
+  it("reads a row from an older host, which omits the check time, as not checked", () => {
+    const { latest_checked_at: _omitted, ...olderHostRow } = row({
+      status: "update-available",
+      latest_version: "2.1.400",
+    });
+    expect(harnessVersionStatus(olderHostRow as HarnessReportRow)?.state).toBe("not-checked");
+  });
+
+  it("names a too-old harness that has no minimum without inventing one", () => {
+    const status = harnessVersionStatus(row({ status: "too-old", minimum_version: null }));
+    expect(status?.right.text).toBe("Needs update");
+    expect(status?.tooltip).toBe("Installed 2.1.349");
+  });
+});
+
+describe("latestCheckTime", () => {
+  it("is null when no row has a check time", () => {
+    expect(latestCheckTime([row(), row({ harness: "claude" })])).toBeNull();
+  });
+
+  it("returns the newest check time across rows, cached or fresh", () => {
+    expect(
+      latestCheckTime([
+        row({ latest_checked_at: "2026-12-16T20:00:00+00:00" }),
+        row({ latest_checked_at: "2026-12-16T22:47:03+00:00" }),
+        row({ latest_checked_at: "not a time" }),
+      ]),
+    ).toBe(Date.parse("2026-12-16T22:47:03+00:00"));
   });
 });
 

@@ -13,6 +13,7 @@ import importlib.metadata
 import logging
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
 from typing import Any
 
 from omnigent.harness_install_spec import HarnessVersionSource, LatestVersionSource
@@ -23,6 +24,7 @@ from omnigent.harness_versions import (
     STATUS_UPDATE_AVAILABLE,
     LatestVersionClient,
     LatestVersionLookup,
+    cached_latest_versions_by_source,
     classify_harness_version,
     default_latest_version_client,
     latest_versions_by_source,
@@ -52,6 +54,9 @@ class HarnessReportRow:
         ``None`` when no source is declared.
     :param latest_error: The failure class from the latest-version lookup, e.g.
         ``"URLError"``; ``None`` when the lookup succeeded or was not attempted.
+    :param latest_checked_at: UTC time of the registry attempt behind
+        ``latest_version``, e.g. ``"2026-12-16T22:47:03+00:00"``; ``None`` when no
+        lookup ran or is cached.
     :param status: One of the statuses in :mod:`omnigent.harness_versions`.
     :param can_update: Whether the update action is offered for this row.
     """
@@ -63,6 +68,7 @@ class HarnessReportRow:
     latest_version: str | None
     latest_source: str | None
     latest_error: str | None
+    latest_checked_at: str | None
     status: str
     can_update: bool
 
@@ -166,6 +172,11 @@ def _probe_all(
         return [future.result() for future in cli_futures + distribution_futures]
 
 
+def _utc_iso(epoch_seconds: float) -> str:
+    """Render a wall-clock epoch as an ISO 8601 UTC timestamp."""
+    return datetime.fromtimestamp(epoch_seconds, tz=UTC).isoformat()
+
+
 def build_harness_report(
     client: LatestVersionClient | None = None,
     *,
@@ -173,24 +184,25 @@ def build_harness_report(
 ) -> list[HarnessReportRow]:
     """Build the report for this host's harnesses.
 
-    Installed versions are always read locally. Latest versions are looked up
-    only when *check_latest* is set, through the cache-backed client, so a
-    default call sends no network traffic. Rows are ordered by display name.
+    Installed versions are always read locally. With *check_latest*, latest versions
+    are looked up through the client. Otherwise only still-fresh cached lookups are
+    used, so a default call sends no network traffic yet shows an earlier check.
+    Rows are ordered by display name.
 
     :param client: The latest-version client; defaults to the process-wide one.
-    :param check_latest: Look up each harness's newest published version.
+    :param check_latest: Look up each harness's newest published version now.
     :returns: One :class:`HarnessReportRow` per harness, e.g.
         ``HarnessReportRow(harness="claude", display="Claude", ...)``.
     """
     resolved_client = client or default_latest_version_client()
     probed = _probe_all(sorted(_all_harness_install()), _unambiguous_version_sources())
-    lookups: dict[str, LatestVersionLookup | None] = {}
-    if check_latest:
-        # Index-keyed so a plugin key can never collide with a CLI row's id.
-        lookups = latest_versions_by_source(
-            {str(index): harness.latest_source for index, harness in enumerate(probed)},
-            resolved_client,
-        )
+    # Index-keyed so a plugin key can never collide with a CLI row's id.
+    sources = {str(index): harness.latest_source for index, harness in enumerate(probed)}
+    lookups: dict[str, LatestVersionLookup | None] = (
+        latest_versions_by_source(sources, resolved_client)
+        if check_latest
+        else cached_latest_versions_by_source(sources, resolved_client)
+    )
     report: list[HarnessReportRow] = []
     for index, harness in enumerate(probed):
         lookup: LatestVersionLookup | None = lookups.get(str(index))
@@ -212,6 +224,11 @@ def build_harness_report(
                     harness.latest_source.kind if harness.latest_source is not None else None
                 ),
                 latest_error=lookup.error if lookup is not None else None,
+                latest_checked_at=(
+                    _utc_iso(lookup.checked_at)
+                    if lookup is not None and lookup.checked_at is not None
+                    else None
+                ),
                 status=status,
                 can_update=harness.updatable
                 and status in (STATUS_TOO_OLD, STATUS_UPDATE_AVAILABLE),
