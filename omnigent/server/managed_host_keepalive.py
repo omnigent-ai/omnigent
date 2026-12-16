@@ -337,13 +337,15 @@ def _keep_alive_for_runner(runner_id: str) -> None:
 
                 launcher = build_owner_launcher(config, deployment, host.user_id)
                 extended = launcher.keep_alive(host.sandbox_id)
-                # INFO from the server layer so the keepalive is visible in the
-                # server log (onboarding-layer loggers do not surface there); the
-                # provider logs the new deadline at debug. A provider returns
-                # False when it attempted but could not confirm the extension (and
-                # logged its own warning); skip the success line so the log is not
-                # self-contradictory.
-                if extended is not False:
+                # Provider logs do not surface in the server log. Only an explicit
+                # False means the provider could not confirm the extension.
+                if extended is False:
+                    _logger.warning(
+                        "could not confirm keepalive for managed sandbox %s (provider %s)",
+                        host.sandbox_id,
+                        host.sandbox_provider,
+                    )
+                else:
                     _logger.info(
                         "kept managed sandbox %s alive (provider %s)",
                         host.sandbox_id,

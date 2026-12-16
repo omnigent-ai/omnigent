@@ -298,7 +298,7 @@ def test_successful_keepalive_logs_at_info_on_the_server_logger(
     assert any("kept managed sandbox sbx1 alive" in r.getMessage() for r in caplog.records)
 
 
-def test_soft_failed_keepalive_suppresses_the_success_info(
+def test_soft_failed_keepalive_warns_instead_of_logging_success(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """
@@ -316,6 +316,11 @@ def test_soft_failed_keepalive_suppresses_the_success_info(
         managed_host_keepalive._keep_alive_for_runner("r1")
     assert launcher.calls == ["sbx1"]  # attempted
     assert not any("kept managed sandbox" in r.getMessage() for r in caplog.records)
+    assert (
+        managed_host_keepalive.__name__,
+        logging.WARNING,
+        "could not confirm keepalive for managed sandbox sbx1 (provider agent_sandbox)",
+    ) in caplog.record_tuples
 
 
 def test_keepalive_interval_caches_the_runners_provider(monkeypatch: pytest.MonkeyPatch) -> None:
