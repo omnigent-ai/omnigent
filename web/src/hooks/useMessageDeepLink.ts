@@ -19,7 +19,10 @@ export function useMessageDeepLinkChatView(conversationId: string | null): void 
   const messageId = searchParams.get(MESSAGE_QUERY_PARAM);
   const request = searchParams.get(MESSAGE_REQUEST_PARAM) ?? "";
   const terminalFirst = useTerminalFirst();
-  const showTerminal = terminalFirst?.isTerminalFirst && terminalFirst.view === "terminal";
+  // The terminal or the desktop hides the transcript the message lives in.
+  const showTerminal =
+    terminalFirst?.view === "desktop" ||
+    (terminalFirst?.isTerminalFirst && terminalFirst.view === "terminal");
   const setView = terminalFirst?.setView;
   const loadingConversation = useChatStore((s) => s.loadingConversation);
   const appliedKeyRef = useRef<string | null>(null);
@@ -58,7 +61,10 @@ export function useMessageDeepLink(
   const messageId = searchParams.get(MESSAGE_QUERY_PARAM);
   const request = searchParams.get(MESSAGE_REQUEST_PARAM) ?? "";
   const terminalFirst = useTerminalFirst();
-  const showTerminal = terminalFirst?.isTerminalFirst && terminalFirst.view === "terminal";
+  // The terminal or the desktop hides the transcript the message lives in.
+  const showTerminal =
+    terminalFirst?.view === "desktop" ||
+    (terminalFirst?.isTerminalFirst && terminalFirst.view === "terminal");
   const loadingConversation = useChatStore((s) => s.loadingConversation);
   const hasMoreHistory = useChatStore((s) => s.hasMoreHistory);
   const loadingMoreHistory = useChatStore((s) => s.loadingMoreHistory);
