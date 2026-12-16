@@ -276,6 +276,9 @@ if TYPE_CHECKING:
 
 _logger = logging.getLogger(__name__)
 
+# The message of every unexpected-error 500 this app returns.
+INTERNAL_ERROR_MESSAGE = "An internal error occurred."
+
 _RECONNECT_BINDING_BATCH_SIZE = 128
 _HOST_HOLD_SNAPSHOT_BATCH_SIZE = 128
 # The ``Retry-After`` a ``RATE_LIMITED`` error sends when the limit gave no hint, and
@@ -1024,6 +1027,35 @@ def _wrong_replica_error_body(request: Request, exc: WrongReplicaError) -> dict[
         "slice_key": resend_slice_key,
         **({"replay_safe": True} if exc.replay_safe else {}),
     }
+
+
+def _bulk_update_size_error(error: Any) -> bool:
+    """Whether a validation error is bulk-update's item-count or session-id length bound."""
+    loc = tuple(error.get("loc", ()))
+    return (error.get("type") == "too_long" and loc == ("body", "items")) or (
+        error.get("type") == "string_too_long"
+        and len(loc) == 4
+        and loc[:2] == ("body", "items")
+        and loc[3] == "session_id"
+    )
+
+
+def omnigent_error_body(request: Request, exc: OmnigentError) -> dict[str, Any]:
+    """The ``error`` object a response carries for *exc*, as the app's handler renders it.
+
+    :param request: The request that failed; a wrong-replica error compares its slice key.
+    :param exc: The application error.
+    :returns: ``code`` and ``message``, the wrong-replica routing fields when they apply,
+        and ``details`` when the error has any.
+    """
+    error: dict[str, Any] = (
+        _wrong_replica_error_body(request, exc)
+        if isinstance(exc, WrongReplicaError)
+        else {"code": exc.code, "message": exc.message}
+    )
+    if getattr(exc, "details", None):
+        error["details"] = exc.details
+    return error
 
 
 # polly's and debby's multi-file bundles are packaged under
@@ -4325,13 +4357,7 @@ def create_app(
                     error_phase=exc.phase.value,
                 ),
             )
-        error: dict[str, Any] = (
-            _wrong_replica_error_body(request, exc)
-            if isinstance(exc, WrongReplicaError)
-            else {"code": exc.code, "message": exc.message}
-        )
-        if getattr(exc, "details", None):
-            error["details"] = exc.details
+        error = omnigent_error_body(request, exc)
         # A rate limit says when to retry, as the server's own 429s do. It relays a
         # limit that work for this request hit, not a server budget, so it names no
         # ``error.limit``.
@@ -4355,6 +4381,29 @@ def create_app(
         ERROR/WARN line; the response is delegated to FastAPI's default handler
         so the 422 shape is unchanged.
         """
+        from omnigent.server.schemas import BULK_UPDATE_SESSIONS_TOO_MANY_ITEMS
+
+        # bulk-update documents an oversized item list or session id as a whole-request
+        # 400. The schema bounds both so validation stops early, and the 400 echoes neither.
+        if request.url.path.endswith("/sessions/bulk-update") and any(
+            _bulk_update_size_error(error) for error in exc.errors()
+        ):
+            add_audit_attrs(
+                code=str(ErrorCode.INVALID_INPUT),
+                http_status="400",
+                error_category=ErrorCategory.USER.value,
+                error_impact=ErrorImpact.BENIGN.value,
+                error_phase=ErrorPhase.REQUEST.value,
+            )
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "error": {
+                        "code": ErrorCode.INVALID_INPUT,
+                        "message": BULK_UPDATE_SESSIONS_TOO_MANY_ITEMS,
+                    }
+                },
+            )
         # Attribute on the per-request audit row, not the ERROR stream: a schema
         # rejection is expected, low-signal caller input, so it should be
         # queryable without adding noise where the 500s must stand out.
@@ -4489,7 +4538,7 @@ def create_app(
             content={
                 "error": {
                     "code": ErrorCode.INTERNAL_ERROR,
-                    "message": "An internal error occurred.",
+                    "message": INTERNAL_ERROR_MESSAGE,
                 },
             },
         )
@@ -4584,7 +4633,7 @@ def create_app(
             content={
                 "error": {
                     "code": ErrorCode.INTERNAL_ERROR,
-                    "message": "An internal error occurred.",
+                    "message": INTERNAL_ERROR_MESSAGE,
                 },
             },
         )

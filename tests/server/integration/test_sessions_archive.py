@@ -396,6 +396,7 @@ _SHARDED_HOST_ID = "c1b2c3d4e5f61234567890abcdef0123"
         ("rebound_child", "on_other_replica", 200),
     ],
 )
+@pytest.mark.parametrize("via", ["patch", "bulk"])
 async def test_sharded_archive_requires_the_host_replica(
     client: httpx.AsyncClient,
     app: FastAPI,
@@ -404,6 +405,7 @@ async def test_sharded_archive_requires_the_host_replica(
     target: str,
     host_state: str,
     status: int,
+    via: str,
 ) -> None:
     """
     A sharded archive commits only on the replica that can stop the runner.
@@ -415,6 +417,9 @@ async def test_sharded_archive_requires_the_host_replica(
     with no host of its own runs on its parent's, so it is routed the same way,
     unless it was rebound to another runner. An offline host has no runner to
     stop, so its archive still succeeds.
+
+    A bulk-update item gets the same outcome, and on the wrong replica the same ``error``
+    object as the PATCH, slice key included.
     """
     session = await create_test_session(client, name=f"archive-sharded-{host_state}-{target}")
     parent_id = session["id"]
@@ -460,12 +465,30 @@ async def test_sharded_archive_requires_the_host_replica(
             patch.object(_sessions_orchestration, "_stop_session_via_runner", mock_stop),
             patch.object(_sessions_facade, "_stop_session_host_runner", mock_teardown),
         ):
-            resp = await client.patch(f"/v1/sessions/{session_id}", json={"archived": True})
+            if via == "patch":
+                resp = await client.patch(f"/v1/sessions/{session_id}", json={"archived": True})
+                resp_status, error = resp.status_code, resp.json().get("error")
+            else:
+                # Only a refused PATCH leaves the session as it was, so compare against one.
+                single = (
+                    await client.patch(f"/v1/sessions/{session_id}", json={"archived": True})
+                    if status == 400
+                    else None
+                )
+                resp = await client.post(
+                    "/v1/sessions/bulk-update",
+                    json={"items": [{"session_id": session_id, "archived": True}]},
+                )
+                assert resp.status_code == 200, resp.text
+                item = resp.json()["results"][0]
+                resp_status, error = item["status"], item.get("error")
+                if single is not None:
+                    assert (resp_status, error) == (single.status_code, single.json()["error"])
             await _drain_detached_stops()
-        assert resp.status_code == status, resp.text
+        assert resp_status == status, resp.text
         archived = (await client.get(f"/v1/sessions/{session_id}")).json()["archived"]
         if status == 400:
-            error = resp.json()["error"]
+            assert error is not None
             assert error["code"] == "wrong_replica"
             assert error["slice_key"] == _SHARDED_HOST_ID
             assert archived is False

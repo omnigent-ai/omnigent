@@ -2942,6 +2942,88 @@ class UpdateSessionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+BULK_UPDATE_SESSIONS_MAX_ITEMS = 100
+"""Most items one ``POST /v1/sessions/bulk-update`` request may carry."""
+
+BULK_UPDATE_SESSION_ID_MAX_LENGTH = 64
+"""Longest ``session_id`` a bulk item may carry; every supported spelling fits."""
+
+BULK_UPDATE_SESSIONS_TOO_MANY_ITEMS = (
+    f"bulk-update accepts at most {BULK_UPDATE_SESSIONS_MAX_ITEMS} items, each session_id "
+    f"at most {BULK_UPDATE_SESSION_ID_MAX_LENGTH} characters"
+)
+
+
+class BulkUpdateSessionItem(BaseModel):
+    """
+    One session's update inside ``POST /v1/sessions/bulk-update``.
+
+    A strict subset of :class:`UpdateSessionRequest`, validated by the same rules. A field
+    that is present in the item is present in the update it becomes, so ``project_id``
+    omitted leaves membership unchanged, as on the single PATCH.
+
+    :param session_id: Session to update, e.g. ``"conv_abc123"``.
+    :param archived: ``True`` archives, ``False`` unarchives, ``None`` leaves unchanged.
+    :param delete_worktree: With ``archived=True``, also remove the session's worktree.
+        Without it the item is a 400.
+    :param project_id: File into a project (``""`` unfiles). Omitting it leaves membership
+        unchanged.
+    """
+
+    # Bounded at validation, so an oversized id never reaches normalization or a result.
+    session_id: str = Field(max_length=BULK_UPDATE_SESSION_ID_MAX_LENGTH)
+    archived: bool | None = None
+    delete_worktree: bool = False
+    project_id: str | None = None
+    model_config = ConfigDict(extra="forbid")
+
+
+class BulkUpdateSessionsRequest(BaseModel):
+    """
+    Request body for ``POST /v1/sessions/bulk-update``.
+
+    :param items: One item per session, at most ``BULK_UPDATE_SESSIONS_MAX_ITEMS``. A
+        session id may appear once.
+    """
+
+    # Bounded at validation, so an oversized list stops before its items are built.
+    items: list[BulkUpdateSessionItem] = Field(max_length=BULK_UPDATE_SESSIONS_MAX_ITEMS)
+    model_config = ConfigDict(extra="forbid")
+
+
+class BulkUpdateSessionResult(BaseModel):
+    """
+    One item's outcome in a bulk update, in request order.
+
+    :param session_id: The item's session id, as sent.
+    :param status: 200 on success. On failure, the status the single PATCH would return
+        for this session: 400, 403, 404 or 409, or another status for another error.
+    :param error: On failure, the ``error`` object the single PATCH would return: ``code``
+        and ``message``, plus ``slice_key_header`` and ``slice_key`` for ``wrong_replica``
+        and ``details`` when present. Absent on success.
+    :param updated_at: Committed ``updated_at`` on success.
+    :param archived: Committed archived state on success.
+    :param project_id: Committed project id on success.
+    """
+
+    session_id: str
+    status: int
+    error: dict[str, Any] | None = None
+    updated_at: int | None = None
+    archived: bool | None = None
+    project_id: str | None = None
+
+
+class BulkUpdateSessionsResponse(BaseModel):
+    """
+    Response body for ``POST /v1/sessions/bulk-update``: one result per item, in request order.
+
+    :param results: The per-item outcomes.
+    """
+
+    results: list[BulkUpdateSessionResult]
+
+
 class AutomaticSessionRenameRequest(BaseModel):
     """Proposed title for a framework or agent-initiated rename."""
 
