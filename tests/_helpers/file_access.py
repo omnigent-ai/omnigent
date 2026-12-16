@@ -28,11 +28,11 @@ def record_file_access(
     relative: bool = False,
 ) -> tuple[list[str], list[str]]:
     """From here on, the files opened and the directories scanned under *root*: what reached
-    the filesystem there, through ``open``, ``io.open`` (which ``Path.open`` calls),
-    ``os.scandir`` or ``os.listdir``. *binary_reads_only* counts only binary reads, as a store reads its files;
-    *relative* reports each path relative to *root*, with ``/`` separators. Containment is
-    decided by path components, without touching the filesystem. The caller keeps its own faults
-    and assertions; *monkeypatch* undoes the recording."""
+    the filesystem there, through ``open``, ``io.open`` (which ``Path.open`` calls), or
+    ``os.scandir`` and ``os.listdir``. *binary_reads_only* counts only binary reads, as a store
+    reads its files; *relative* reports each path relative to *root*, with ``/`` separators.
+    Containment is decided by path components, without touching the filesystem. The caller
+    keeps its own faults and assertions; *monkeypatch* undoes the recording."""
     opened: list[str] = []
     scanned: list[str] = []
     real_open, real_scandir, real_listdir = io.open, os.scandir, os.listdir
