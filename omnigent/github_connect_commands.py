@@ -1,10 +1,10 @@
 """``omnigent github``: connect the signed-in user's GitHub account with their own token.
 
 For servers where no GitHub App can be installed and the operator has set
-``OMNIGENT_GITHUB_TOKEN_IMPORT``. ``connect`` sends the user's ``gh`` CLI login,
+``OMNIGENT_GITHUB_USER_TOKENS``. ``connect`` sends the user's ``gh`` CLI login,
 or a personal access token read from stdin, to the server under their Omnigent
 login; the server then hands it to that user's managed sandboxes. See
-``docs/GITHUB_TOKEN_IMPORT.md``.
+``docs/GITHUB_USER_TOKENS.md``.
 """
 
 from __future__ import annotations
@@ -40,7 +40,7 @@ async def _call(server: str, method: str, path: str, **kwargs: Any) -> dict[str,
     if response.status_code == 404:
         raise ValueError(
             "This server doesn't accept GitHub tokens. Its operator can turn this on "
-            "with OMNIGENT_GITHUB_TOKEN_IMPORT=1."
+            "with OMNIGENT_GITHUB_USER_TOKENS=1."
         )
     if response.status_code == 400:
         raise ValueError(str(response.json().get("detail") or "GitHub refused the token"))
@@ -54,11 +54,16 @@ def _describe(body: dict[str, Any]) -> str:
     return f"Connected as {body.get('login')} ({source})."
 
 
-def _token_from_gh() -> str:
-    """The ``gh`` CLI's token for github.com, or a usage error naming the fix."""
+def _read_gh_login(host: str) -> str | None:
+    """The ``gh`` CLI's stored token for ``host``, or None when not logged in."""
     from omnigent.onboarding.copilot_auth import gh_cli_github_token
 
-    token = gh_cli_github_token(_GITHUB_HOST)
+    return gh_cli_github_token(host)
+
+
+def _token_from_gh() -> str:
+    """The ``gh`` CLI's token for github.com, or a usage error naming the fix."""
+    token = _read_gh_login(_GITHUB_HOST)
     if token is None:
         raise ValueError(
             "No GitHub CLI login found. Run `gh auth login`, or pass a personal "

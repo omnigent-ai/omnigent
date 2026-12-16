@@ -141,11 +141,11 @@ def test_imported_gh_login_reaches_managed_host_without_github_app(
     managed host's credential request receives it."""
     import httpx
 
-    from omnigent.server.github_app import GITHUB_TOKEN_IMPORT_ENV
+    from omnigent.server.github_app import GITHUB_USER_TOKENS_ENV
     from omnigent.server.github_app_client import GitHubAppClient
     from omnigent.server.routes.connections_github import create_connections_github_router
 
-    monkeypatch.setenv(GITHUB_TOKEN_IMPORT_ENV, "1")
+    monkeypatch.setenv(GITHUB_USER_TOKENS_ENV, "1")
     github_calls: list[str] = []
 
     def github_api(request: httpx.Request) -> httpx.Response:

@@ -10,7 +10,6 @@ import pytest
 from click.testing import CliRunner
 
 import omnigent.github_connect_commands as commands
-import omnigent.onboarding.copilot_auth as copilot_auth
 
 _SERVER = "https://omnigent.example.com"
 
@@ -69,11 +68,11 @@ def _run(*args: str, stdin: str | None = None) -> object:
 def test_connect_sends_gh_login(server: FakeServer, monkeypatch) -> None:
     hosts: list[str | None] = []
 
-    def gh_token(host: str | None = None) -> str:
+    def fake_gh_login(host: str) -> str:
         hosts.append(host)
         return "gho_fromgh"
 
-    monkeypatch.setattr(copilot_auth, "gh_cli_github_token", gh_token)
+    monkeypatch.setattr(commands, "_read_gh_login", fake_gh_login)
     result = _run("connect")
     assert result.exit_code == 0, result.output
     assert "Connected as octocat (GitHub CLI login)." in result.output
@@ -83,7 +82,7 @@ def test_connect_sends_gh_login(server: FakeServer, monkeypatch) -> None:
 
 
 def test_connect_with_token_reads_stdin(server: FakeServer, monkeypatch) -> None:
-    monkeypatch.setattr(copilot_auth, "gh_cli_github_token", lambda host=None: pytest.fail())
+    monkeypatch.setattr(commands, "_read_gh_login", lambda host: pytest.fail())
     result = _run("connect", "--with-token", stdin="github_pat_abc\n")
     assert result.exit_code == 0, result.output
     assert "(personal access token)" in result.output
@@ -91,7 +90,7 @@ def test_connect_with_token_reads_stdin(server: FakeServer, monkeypatch) -> None
 
 
 def test_connect_without_gh_login_explains(server: FakeServer, monkeypatch) -> None:
-    monkeypatch.setattr(copilot_auth, "gh_cli_github_token", lambda host=None: None)
+    monkeypatch.setattr(commands, "_read_gh_login", lambda host: None)
     result = _run("connect")
     assert result.exit_code != 0
     assert "gh auth login" in result.output
@@ -101,7 +100,7 @@ def test_connect_without_gh_login_explains(server: FakeServer, monkeypatch) -> N
 @pytest.mark.parametrize(
     ("import_enabled", "token", "message"),
     [
-        (False, "gho_ok", "OMNIGENT_GITHUB_TOKEN_IMPORT=1"),
+        (False, "gho_ok", "OMNIGENT_GITHUB_USER_TOKENS=1"),
         (True, "gho_noscope", "'repo' scope"),
     ],
 )

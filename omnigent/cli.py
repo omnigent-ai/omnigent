@@ -5343,9 +5343,9 @@ def server(
         raise click.ClickException(str(exc)) from exc
 
     # Per-user GitHub connections: a GitHub App ("Connect GitHub") and/or
-    # user-supplied tokens (OMNIGENT_GITHUB_TOKEN_IMPORT). Both stay None and
+    # user-supplied tokens (OMNIGENT_GITHUB_USER_TOKENS). Both stay None and
     # the feature is inert when neither is configured (see
-    # docs/GITHUB_APP_SETUP.md and docs/GITHUB_TOKEN_IMPORT.md).
+    # docs/GITHUB_APP_SETUP.md and docs/GITHUB_USER_TOKENS.md).
     from omnigent.connections.github import build_github_connection
 
     github_config, github_store = build_github_connection(db_uri)

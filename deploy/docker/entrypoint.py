@@ -427,7 +427,7 @@ def build_app(resolved_config: _ResolvedConfig | None = None) -> _BuiltApp:
     # GitHub connections: same env-driven wiring as `omnigent server`
     # (omnigent/cli.py). Without these kwargs the Docker image silently
     # leaves Connect GitHub disabled even when the OMNIGENT_GITHUB_APP_*
-    # or OMNIGENT_GITHUB_TOKEN_IMPORT env vars are set.
+    # or OMNIGENT_GITHUB_USER_TOKENS env vars are set.
     from omnigent.connections.github import build_github_connection
 
     github_config, github_store = build_github_connection(database_url)

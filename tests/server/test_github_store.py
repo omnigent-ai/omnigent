@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 
 from omnigent.connections.github import GithubConnectionStore, build_github_connection
-from omnigent.server.github_app import GITHUB_TOKEN_IMPORT_ENV, GitHubTokenSet
+from omnigent.server.github_app import GITHUB_USER_TOKENS_ENV, GitHubTokenSet
 
 
 class SecretBox:  # test double for the KMS SecretCipher: key- and context-bound
@@ -142,13 +142,13 @@ def test_build_github_connection_wiring(
     for name in (
         "OMNIGENT_GITHUB_APP_CLIENT_ID",
         "OMNIGENT_GITHUB_APP_CLIENT_SECRET",
-        GITHUB_TOKEN_IMPORT_ENV,
+        GITHUB_USER_TOKENS_ENV,
     ):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(credential_store, "build_secret_cipher", lambda: SecretBox("enc-key"))
     assert build_github_connection(db_uri) == (None, None)
 
-    monkeypatch.setenv(GITHUB_TOKEN_IMPORT_ENV, "1")
+    monkeypatch.setenv(GITHUB_USER_TOKENS_ENV, "1")
     config, store = build_github_connection(db_uri)
     assert config is None
     assert isinstance(store, GithubConnectionStore)

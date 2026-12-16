@@ -40,7 +40,7 @@ _AUTHORIZE_ENDPOINT = "https://github.com/login/oauth/authorize"
 
 #: Opt-in server setting that lets a signed-in user store their own GitHub
 #: token (a ``gh`` CLI login or a PAT) when no GitHub App can be installed.
-GITHUB_TOKEN_IMPORT_ENV = "OMNIGENT_GITHUB_TOKEN_IMPORT"
+GITHUB_USER_TOKENS_ENV = "OMNIGENT_GITHUB_USER_TOKENS"
 
 # App JWTs are accepted for up to 10 minutes by GitHub; use a small skew
 # on the issued-at to tolerate minor clock drift between us and GitHub.
@@ -270,8 +270,8 @@ class GitHubAppError(Exception):
     """Raised when a GitHub App API interaction fails."""
 
 
-def github_token_import_enabled() -> bool:
-    """Whether :data:`GITHUB_TOKEN_IMPORT_ENV` lets users store their own token.
+def github_user_tokens_enabled() -> bool:
+    """Whether :data:`GITHUB_USER_TOKENS_ENV` lets users store their own token.
 
     Read on every call, so the import route follows the environment live.
 
@@ -279,4 +279,4 @@ def github_token_import_enabled() -> bool:
     """
     from omnigent.server.auth import env_var_is_truthy
 
-    return env_var_is_truthy(GITHUB_TOKEN_IMPORT_ENV)
+    return env_var_is_truthy(GITHUB_USER_TOKENS_ENV)

@@ -25,7 +25,7 @@ they do after the GitHub App connect.
    uses: `OMNIGENT_CREDENTIAL_KMS_KEY_ID` or `OMNIGENT_CREDENTIAL_VAULT_KEY`.
    Without a cipher the server refuses to store GitHub tokens and logs an error
    at startup.
-2. Set `OMNIGENT_GITHUB_TOKEN_IMPORT=1`.
+2. Set `OMNIGENT_GITHUB_USER_TOKENS=1`.
 3. Restart the server.
 
 A GitHub App is not required. If one is also configured, both ways to connect

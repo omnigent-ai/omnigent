@@ -4,7 +4,7 @@ users store their own GitHub token through.
 
 Mounted under ``/v1`` so paths are ``/v1/connections/github/...``. Mounted when
 the GitHub connection store is wired: with a :class:`GitHubAppConfig`, or with
-``OMNIGENT_GITHUB_TOKEN_IMPORT`` alone. Lets a signed-in user connect
+``OMNIGENT_GITHUB_USER_TOKENS`` alone. Lets a signed-in user connect
 their GitHub account so their managed sandboxes authenticate ``gh`` / git as
 them. The shared OAuth flow (signed state, CSRF/replay binding, redirect
 sanitising, the four endpoints) lives in
@@ -34,7 +34,7 @@ from omnigent.server.github_app import (
     GitHubAppError,
     GitHubTokenSet,
     build_authorize_url,
-    github_token_import_enabled,
+    github_user_tokens_enabled,
 )
 from omnigent.server.github_app_client import GitHubAppClient, GitHubTokenRejectedError
 from omnigent.server.github_identity import resolve_access_token
@@ -128,7 +128,7 @@ class GithubConnectionHooks:
             "source": connection.source if connection is not None else None,
             "install_url": self.config.install_url if self.config is not None else None,
             "app_connect": self.config is not None,
-            "token_import": github_token_import_enabled(),
+            "token_import": github_user_tokens_enabled(),
         }
 
     def begin(self, request: Request, build_state: Any) -> ConnectStart | None:
@@ -180,10 +180,10 @@ def create_connections_github_router(
             """Store the caller's own GitHub token as their connection.
 
             For servers where no GitHub App can be installed. Off unless
-            ``OMNIGENT_GITHUB_TOKEN_IMPORT`` is set. Accepts a ``gh`` CLI login
+            ``OMNIGENT_GITHUB_USER_TOKENS`` is set. Accepts a ``gh`` CLI login
             or a PAT, checks it against GitHub, and never returns or logs it.
             """
-            if not github_token_import_enabled():
+            if not github_user_tokens_enabled():
                 raise HTTPException(
                     status_code=404, detail="GitHub token import is not enabled on this server"
                 )

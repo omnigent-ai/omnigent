@@ -8,7 +8,7 @@ short-lived token minted from that user's authorization — never a shared PAT.
 
 > **Can't register or install a GitHub App?** A server operator can instead
 > let users connect with their own GitHub CLI login or a personal access token.
-> See [GITHUB_TOKEN_IMPORT.md](GITHUB_TOKEN_IMPORT.md).
+> See [GITHUB_USER_TOKENS.md](GITHUB_USER_TOKENS.md).
 
 > **Screenshots** are from GitHub's **Settings → Developer settings → GitHub
 > Apps** flow, walked with the example values below. The App ID / Client ID

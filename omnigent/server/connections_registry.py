@@ -36,7 +36,7 @@ class ConnectionProvider:
         ``None`` when the provider cannot back an owner identity.
     :param store_only: Whether the provider is wired with a connection store
         and no OAuth config, for connections users add with their own token
-        (GitHub with ``OMNIGENT_GITHUB_TOKEN_IMPORT``). Its router factory and
+        (GitHub with ``OMNIGENT_GITHUB_USER_TOKENS``). Its router factory and
         client factory then receive ``config=None``.
     """
 

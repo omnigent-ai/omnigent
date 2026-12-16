@@ -16,7 +16,7 @@ from starlette.responses import JSONResponse
 
 from omnigent.connections.github import GithubConnectionStore
 from omnigent.errors import OmnigentError
-from omnigent.server.github_app import GITHUB_TOKEN_IMPORT_ENV, GitHubAppConfig, GitHubTokenSet
+from omnigent.server.github_app import GITHUB_USER_TOKENS_ENV, GitHubAppConfig, GitHubTokenSet
 from omnigent.server.github_app_client import GitHubTokenInfo, GitHubTokenRejectedError
 from omnigent.server.routes.connections_base import sanitize_return_to
 from omnigent.server.routes.connections_github import (
@@ -361,12 +361,12 @@ def test_repo_branches_rejects_bad_name(db_uri: str) -> None:
     assert resp.status_code == 400
 
 
-# --- Token import (OMNIGENT_GITHUB_TOKEN_IMPORT) -----------------------------
+# --- Token import (OMNIGENT_GITHUB_USER_TOKENS) -----------------------------
 
 
 @pytest.fixture
 def token_import_on(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv(GITHUB_TOKEN_IMPORT_ENV, "1")
+    monkeypatch.setenv(GITHUB_USER_TOKENS_ENV, "1")
 
 
 def test_token_import_is_404_when_setting_off(db_uri: str) -> None:

@@ -18,7 +18,7 @@ from omnigent.entities import GithubConnection, ProviderConnection
 from omnigent.server.github_app import (
     GitHubAppConfig,
     GitHubTokenSet,
-    github_token_import_enabled,
+    github_user_tokens_enabled,
 )
 
 _logger = logging.getLogger(__name__)
@@ -117,14 +117,14 @@ def build_github_connection(
     """Build the server's GitHub App config and connection store from the environment.
 
     The store is wired when a GitHub App is configured (``OMNIGENT_GITHUB_APP_*``)
-    or users may store their own token (``OMNIGENT_GITHUB_TOKEN_IMPORT``), and
+    or users may store their own token (``OMNIGENT_GITHUB_USER_TOKENS``), and
     the credential store's cipher is available to encrypt tokens at rest.
 
     :param database_uri: The server database, e.g. ``"sqlite:///chat.db"``.
     :returns: ``(config, store)``; either may be ``None``.
     """
     config = GitHubAppConfig.from_env()
-    if config is None and not github_token_import_enabled():
+    if config is None and not github_user_tokens_enabled():
         return None, None
     from omnigent.stores.credential_store import build_secret_cipher
 
