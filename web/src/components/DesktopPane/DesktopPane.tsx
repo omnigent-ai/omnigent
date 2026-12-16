@@ -14,6 +14,25 @@ type PaneState =
   | { kind: "connected" }
   | { kind: Exclude<DesktopCloseKind, "retry" | "wrong-replica">; message: string };
 
+// Consecutive setups that end without a desktop before the pane stops redialing.
+const MAX_SETUP_RETRIES = 3;
+const XK_CONTROL_L = 0xffe3;
+const XK_V = 0x76;
+
+/** Put the local clipboard on the desktop's, then press Ctrl+V there. */
+async function pasteIntoDesktop(session: RFB, current: () => RFB | null): Promise<void> {
+  try {
+    const text = await navigator.clipboard?.readText();
+    if (text && current() === session) session.clipboardPasteFrom(text);
+  } catch {
+    // Clipboard read refused: the desktop pastes its own clipboard.
+  }
+  if (current() !== session) return;
+  session.sendKey(XK_CONTROL_L, "ControlLeft", true);
+  session.sendKey(XK_V, "KeyV");
+  session.sendKey(XK_CONTROL_L, "ControlLeft", false);
+}
+
 function attachUrl(hostId: string, keyless: boolean): string {
   // Keyed to the replica holding the host's tunnel, like the Chrome browser pane.
   const unkeyed = isDatabricksWorkspace() && (keyless || isHostKeyless(hostId));
@@ -39,6 +58,16 @@ export function DesktopPane({ hostId }: { hostId: string }) {
     let keyless = false;
     let failures = 0;
     let retryTimer: ReturnType<typeof setTimeout> | undefined;
+    // noVNC cancels the paste shortcut's keydown, so the browser never fires paste.
+    const onKeyDown = (event: KeyboardEvent) => {
+      const session = rfbRef.current;
+      const shortcut = (event.ctrlKey || event.metaKey) && !event.altKey;
+      if (!session || !shortcut || event.key.toLowerCase() !== "v") return;
+      event.preventDefault();
+      event.stopPropagation();
+      void pasteIntoDesktop(session, () => rfbRef.current);
+    };
+    target.addEventListener("keydown", onKeyDown, true);
 
     const connect = () => {
       setState({ kind: "connecting" });
@@ -69,6 +98,10 @@ export function DesktopPane({ hostId }: { hostId: string }) {
         }
         if (closed.kind === "retry" || closed.kind === "wrong-replica") {
           failures += 1;
+          if (failures >= MAX_SETUP_RETRIES) {
+            setState({ kind: "disconnected", message: "Couldn't open the desktop." });
+            return;
+          }
           setState({ kind: "connecting" });
           retryTimer = setTimeout(connect, nextReconnectDelay(failures));
           return;
@@ -81,15 +114,11 @@ export function DesktopPane({ hostId }: { hostId: string }) {
     return () => {
       disposed = true;
       clearTimeout(retryTimer);
+      target.removeEventListener("keydown", onKeyDown, true);
       rfbRef.current?.disconnect();
       rfbRef.current = null;
     };
   }, [hostId, attempt]);
-
-  const onPaste = (event: React.ClipboardEvent<HTMLDivElement>) => {
-    const text = event.clipboardData?.getData("text/plain");
-    if (text && rfbRef.current) rfbRef.current.clipboardPasteFrom(text);
-  };
 
   return (
     <div className="relative flex min-h-0 flex-1 flex-col bg-black" data-testid="desktop-pane">
@@ -97,7 +126,6 @@ export function DesktopPane({ hostId }: { hostId: string }) {
         ref={screenRef}
         className="min-h-0 flex-1 overflow-hidden"
         data-testid="desktop-pane-screen"
-        onPaste={onPaste}
       />
       {state.kind !== "connected" && (
         <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-background/90 text-sm text-muted-foreground">

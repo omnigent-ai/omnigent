@@ -9,6 +9,7 @@ const rfb = vi.hoisted(() => {
     viewOnly = true;
     disconnect = vi.fn();
     clipboardPasteFrom = vi.fn();
+    sendKey = vi.fn();
     readonly target: HTMLElement;
     readonly channel: unknown;
     readonly options: Record<string, unknown>;
@@ -123,14 +124,45 @@ describe("DesktopPane", () => {
     expect(FakeWebSocket.instances).toHaveLength(1);
   });
 
-  it("sends text pasted into the pane to the desktop's clipboard", () => {
+  it.each([
+    ["Ctrl+V", { ctrlKey: true }],
+    ["Cmd+V", { metaKey: true }],
+  ])("pastes the local clipboard into the desktop on %s", async (_chord, modifiers) => {
+    const readText = vi.fn(async () => "copied text");
+    vi.stubGlobal("navigator", { ...navigator, clipboard: { readText, writeText: vi.fn() } });
     render(<DesktopPane hostId={HOST} />);
     act(() => void session().dispatchEvent(new CustomEvent("connect")));
+    const canvas = document.createElement("canvas");
+    screen.getByTestId("desktop-pane-screen").append(canvas);
 
-    const paste = new Event("paste", { bubbles: true }) as Event & { clipboardData: unknown };
-    paste.clipboardData = { getData: () => "copied text" };
-    act(() => void screen.getByTestId("desktop-pane-screen").dispatchEvent(paste));
+    const key = new KeyboardEvent("keydown", {
+      key: "v",
+      bubbles: true,
+      cancelable: true,
+      ...modifiers,
+    });
+    await act(async () => void canvas.dispatchEvent(key));
 
+    expect(key.defaultPrevented).toBe(true);
     expect(session().clipboardPasteFrom).toHaveBeenCalledWith("copied text");
+    // The remote gets Ctrl+V after its clipboard holds the text, whichever modifier was used.
+    expect(session().sendKey.mock.calls).toEqual([
+      [0xffe3, "ControlLeft", true],
+      [0x76, "KeyV"],
+      [0xffe3, "ControlLeft", false],
+    ]);
+  });
+
+  it("gives up after repeated setups the host never completes", () => {
+    render(<DesktopPane hostId={HOST} />);
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      act(() => socket().drop(4408));
+      act(() => void vi.advanceTimersByTime(60_000));
+    }
+
+    expect(screen.getByText(/couldn't open the desktop/i)).toBeTruthy();
+    expect(FakeWebSocket.instances).toHaveLength(3);
+    fireEvent.click(screen.getByRole("button", { name: /reconnect/i }));
+    expect(FakeWebSocket.instances).toHaveLength(4);
   });
 });
