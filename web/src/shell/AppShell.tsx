@@ -3555,7 +3555,7 @@ function AppShellImpl() {
       isNativeWrapper,
       isTerminalFirst: terminalFirst,
       isShellView,
-      view: resolveMainView({ desktopChosen, desktopAvailable, panelOpen }),
+      view: resolveMainView({ desktopChosen, desktopAvailable, panelOpen, isShellView }),
       availableViews: availableViewModes({ isTerminalFirst: terminalFirst, desktopAvailable }),
       desktopHostId: desktopAvailable ? desktopHostId : null,
       terminalViewKey: panelInitialKey,

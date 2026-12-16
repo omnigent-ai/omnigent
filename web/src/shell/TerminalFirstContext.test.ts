@@ -20,6 +20,17 @@ describe("resolveMainView", () => {
       resolveMainView({ desktopChosen: false, desktopAvailable: true, panelOpen: false }),
     ).toBe("chat");
   });
+
+  it("shows a user shell opened over a chosen Desktop", () => {
+    expect(
+      resolveMainView({
+        desktopChosen: true,
+        desktopAvailable: true,
+        panelOpen: true,
+        isShellView: true,
+      }),
+    ).toBe("terminal");
+  });
 });
 
 describe("availableViewModes", () => {
