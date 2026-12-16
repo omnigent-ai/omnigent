@@ -1347,7 +1347,13 @@ describe("matchSkillInvocation", () => {
 });
 
 function host(status: "online" | "offline", i = 1): Host {
-  return { host_id: `host_${i}`, name: `machine-${i}`, owner: "me", status };
+  return {
+    host_id: `host_${i}`,
+    name: `machine-${i}`,
+    owner: "me",
+    status,
+    genie_permission_modes_supported: true,
+  };
 }
 
 function mockHosts(
@@ -6705,6 +6711,25 @@ describe("NewChatLandingScreen", () => {
 
     await submitAndReadBody();
     expect(readHarnessOptions("genie").mode).toBe("ask-for-approval");
+  });
+
+  it("offers no Genie mode on a host whose runners would ignore it", async () => {
+    authenticatedFetchMock.mockResolvedValue({
+      ok: true,
+      json: async () => ({ id: "conv_new" }),
+    } as unknown as Response);
+    // An older host runs every Genie session with full access, whatever the flag says.
+    mockHosts([{ ...host("online"), genie_permission_modes_supported: false }]);
+    mockAgents([
+      ...DEFAULT_LANDING_AGENTS,
+      testAgent("g1", "genie", { display_name: "Genie", harness: "genie" }),
+    ]);
+    localStorage.setItem(LAST_AGENT_KEY, "g1");
+    renderLanding();
+    expect(screen.queryByTestId("new-chat-landing-permission-chip")).toBeNull();
+
+    const { body } = await submitAndReadBody();
+    expect(body.terminal_launch_args).toBeUndefined();
   });
 
   it("keeps the SDK row for a Default agent that runs Genie", () => {
