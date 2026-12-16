@@ -333,7 +333,7 @@ export const APPROVAL_SKIPPING_PERMISSION_MODES: ReadonlySet<string> = new Set([
 export const NEW_AUTOMATION_PERMISSION_MODES: Readonly<Record<string, string>> = {
   "claude-native": "auto",
   "codex-native": "approve-for-me",
-  // Genie's reviewer needs a newer Genie (0.5.2); on 0.5.1 this asks until it ships.
+  // Genie's reviewer needs Genie 0.6.0 or later; an older Genie asks instead.
   genie: "approve-for-me",
 };
 
