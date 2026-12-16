@@ -158,6 +158,7 @@ import {
   MONACO_SPLIT_BREAKPOINT,
   type SaveStatus,
   detectLang,
+  hasNoTextDiff,
   isBinaryPath,
   isImageFile,
   isMarkdownTooLargeForPreview,
@@ -1893,7 +1894,13 @@ function FileViewerBody({
     onMenuOpen?: () => void;
   }
   const toolbarActions: ToolbarAction[] = [];
-  const canEditUpload = canEdit && project?.file.kind === "upload" && project.file.type !== "link";
+  // The project preview path can end in .txt even when the upload has a binary extension.
+  const canEditUpload =
+    canEdit &&
+    project?.file.kind === "upload" &&
+    project.file.type !== "link" &&
+    !hasNoTextDiff(project.file.filename) &&
+    !isSpreadsheetPath(project.file.filename);
   const projectEditSource = fileQuery.data?.projectEditSource;
   if (canEditUpload && !projectFallback && fileQuery.isSuccess && projectEditSource) {
     toolbarActions.push({

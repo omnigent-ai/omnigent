@@ -14,9 +14,11 @@ import { factoryKeys, readProjectFileContent, type ProjectFile } from "@/lib/fac
 
 import { useEffect, useRef } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { isProjectTextFile } from "@/lib/attachments";
 import { withBasePath } from "@/lib/basePath";
 import { isDatabricksWorkspace, isHostRoutingEnabled, resolveMediaUrl } from "@/lib/host";
 import { authenticatedFetch } from "@/lib/identity";
+import { mimeEssence } from "@/lib/imageSource";
 import { getSessionHost, isHostKeyless } from "@/lib/sessionHost";
 import { readVideoResponse } from "@/lib/videoFetch";
 import { readFileViaWorkspaceApi } from "@/lib/workspaceApi";
@@ -396,9 +398,10 @@ export async function projectFilePreview(
   path: string,
   { signal, savedText }: { signal?: AbortSignal; savedText?: string } = {},
 ): Promise<FileContentResponse> {
-  const limit = file.content_type.startsWith("video/")
+  const mime = mimeEssence(file.content_type);
+  const limit = mime.startsWith("video/")
     ? 50 * 1024 * 1024
-    : file.content_type.split(";", 1)[0] === "application/pdf"
+    : mime === "application/pdf"
       ? 8 * 1024 * 1024
       : 10 * 1024 * 1024;
   if (file.bytes > limit) throw new Error("File is too large to preview. Download to open it.");
@@ -407,8 +410,7 @@ export async function projectFilePreview(
       ? await readProjectFileContent(file.url, signal)
       : new Blob([savedText]);
   if (blob.size > limit) throw new Error("File is too large to preview. Download to open it.");
-  const mime = file.content_type.split(";", 1)[0];
-  const text = mime.startsWith("text/") || ["application/json", "application/xml"].includes(mime);
+  const text = isProjectTextFile(mime, file.filename);
   if (savedText === undefined && text && blob.size > 2 * 1024 * 1024)
     throw new Error("File is too large to preview. Download to open it.");
   const decoded = text ? await decodeProjectText(blob, file.revision) : null;

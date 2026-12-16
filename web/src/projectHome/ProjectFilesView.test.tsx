@@ -323,6 +323,7 @@ describe("Factory files", () => {
     ["notes.md", "text/markdown", false, 2, "artifact"],
     ["notes.md", "text/markdown", false, 2, "upload"],
     ["notes.txt", "text/plain", false, 2, "upload"],
+    ["example.ts", "application/octet-stream", false, 2, "upload"],
     ["notes.md", "text/markdown", true, 2, "upload"],
   ] as const)(
     "opens project content read-only until an explicit Edit: %s (%s), large=%s, level=%s, kind=%s",
@@ -619,6 +620,7 @@ describe("Factory files", () => {
     async (mime) => {
       const state = await serve();
       state.file.content_type = mime;
+      if (mime === "application/octet-stream") state.file.filename = "data.bin";
       state.content = "<script>unsafe()</script>";
       mount();
       expect(
