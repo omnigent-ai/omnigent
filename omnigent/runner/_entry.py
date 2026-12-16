@@ -1833,6 +1833,9 @@ def _load_agent_spec_bundle(
     return ResolvedSpec(spec=spec, workdir=dest)
 
 
+_SPEC_FETCH_RETRY_DELAYS_S = (0.5, 1.5)
+
+
 async def _resolve_agent_spec_from_server(
     server_client: httpx.AsyncClient,
     spec_cache: _AgentSpecCache,
@@ -1877,21 +1880,49 @@ async def _resolve_agent_spec_from_server(
     # Every runner re-initializes its sessions when the server restarts, and the
     # resulting burst gets throttled. A 429 is waited out for up to a minute: longer
     # than the server waits for session init, but a turn's own fetch rides it out.
-    try:
-        resp = await wait_out_rate_limits(
-            lambda: server_client.get(
-                path,
-                headers={
-                    MCP_SELECTION_HEADER: "1",
-                    # This runner parses every group, so the bundle comes as written.
-                    ACCEPTED_TOOL_GROUPS_HEADER: ",".join(sorted(NEGOTIATED_TOOL_GROUPS)),
-                },
+    resp: httpx.Response | None = None
+    for retry_delay_s in (*_SPEC_FETCH_RETRY_DELAYS_S, None):
+        try:
+            resp = await wait_out_rate_limits(
+                lambda: server_client.get(
+                    path,
+                    headers={
+                        MCP_SELECTION_HEADER: "1",
+                        # This runner parses every group, so the bundle comes as written.
+                        ACCEPTED_TOOL_GROUPS_HEADER: ",".join(sorted(NEGOTIATED_TOOL_GROUPS)),
+                    },
+                )
             )
-        )
-    except (httpx.TransportError, DatabricksAuthError) as error:
-        raise AgentSpecFetchError(
-            f"spec_resolver: GET {path} failed ({type(error).__name__})"
-        ) from error
+        except httpx.TransportError as error:
+            if retry_delay_s is not None:
+                _logger.warning(
+                    "spec_resolver: transient %s fetching %s; retrying in %.1fs",
+                    type(error).__name__,
+                    path,
+                    retry_delay_s,
+                    extra={"session_id": session_id},
+                )
+                await asyncio.sleep(retry_delay_s)
+                continue
+            raise AgentSpecFetchError(
+                f"spec_resolver: GET {path} failed ({type(error).__name__})"
+            ) from error
+        except DatabricksAuthError as error:
+            raise AgentSpecFetchError(
+                f"spec_resolver: GET {path} failed ({type(error).__name__})"
+            ) from error
+        if resp.status_code in {502, 503, 504} and retry_delay_s is not None:
+            _logger.warning(
+                "spec_resolver: GET %s returned HTTP %s; retrying in %.1fs",
+                path,
+                resp.status_code,
+                retry_delay_s,
+                extra={"session_id": session_id},
+            )
+            await asyncio.sleep(retry_delay_s)
+            continue
+        break
+    assert resp is not None
     if resp.status_code == 404:
         _logger.info(
             "spec_resolver: GET %s returned 404 for missing agent",
