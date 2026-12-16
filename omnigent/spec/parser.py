@@ -2658,20 +2658,36 @@ def discover_host_skills(
             _scan_dir(home_skills)
 
     if skipped:
-        dest = getattr(sys.stderr, "_original_stderr", sys.stderr)
-        n = len(skipped)
-        print(
-            f"Warning: skipped {n} skill(s) with frontmatter errors:",
-            file=dest,
-        )
-        for detail in skipped:
-            print(f"  - {detail}", file=dest)
-        print(
-            "Fix the YAML frontmatter in the above SKILL.md file(s) to load them.",
-            file=dest,
-        )
+        _warn_skipped_host_skills(skipped)
 
     return skills
+
+
+def _warn_skipped_host_skills(skipped: list[str]) -> None:
+    """
+    Tell the user which host skills were skipped, without failing discovery.
+
+    The warning is advisory: when stderr cannot be written (for example a log
+    file on a full disk), the valid skills must still load instead of the
+    write error aborting the caller's turn.
+
+    :param skipped: One description per skipped skill, e.g.
+        ``"/home/u/.claude/skills/x/SKILL.md: missing frontmatter"``.
+    :returns: None.
+    """
+    dest = getattr(sys.stderr, "_original_stderr", sys.stderr)
+    lines = [
+        f"Warning: skipped {len(skipped)} skill(s) with frontmatter errors:",
+        *(f"  - {detail}" for detail in skipped),
+        "Fix the YAML frontmatter in the above SKILL.md file(s) to load them.",
+    ]
+    try:
+        print("\n".join(lines), file=dest)
+    except (OSError, ValueError):
+        # ValueError covers a closed stream.
+        _log.warning(
+            "Could not report %d skipped host skill(s) on stderr", len(skipped), exc_info=True
+        )
 
 
 # How many grouping levels ``_discover_skills`` descends below ``skills/``:

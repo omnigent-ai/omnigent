@@ -1425,6 +1425,55 @@ def test_discover_host_skills_skips_missing_frontmatter(
     assert "bad-skill" in captured.err
 
 
+def test_discover_host_skills_survives_unwritable_stderr(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A skipped-skill warning that cannot be written does not fail discovery.
+
+    Reproduces a full disk under a stderr redirected to a log file: writing the
+    advisory warning raised ``OSError`` (ENOSPC) out of discovery, which failed
+    the whole turn setup even though the valid skills had loaded.
+
+    :param tmp_path: Temporary directory for test fixtures.
+    :param monkeypatch: Pytest monkeypatch for isolating ``Path.home()`` and stderr.
+    """
+    import errno
+    import sys
+
+    from omnigent.spec.parser import discover_host_skills
+
+    class _FullDiskStream:
+        def write(self, _text: str) -> int:
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        def flush(self) -> None:
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setattr(Path, "home", staticmethod(lambda: fake_home))
+    monkeypatch.setattr(sys, "stderr", _FullDiskStream())
+
+    skills_dir = fake_home / ".claude" / "skills"
+    good = skills_dir / "good-skill"
+    good.mkdir(parents=True)
+    (good / "SKILL.md").write_text(
+        "---\nname: good-skill\ndescription: Works fine.\n---\nContent."
+    )
+    bad = skills_dir / "bad-skill"
+    bad.mkdir(parents=True)
+    (bad / "SKILL.md").write_text("# No frontmatter here")
+
+    agent_root = tmp_path / "project"
+    agent_root.mkdir()
+
+    result = discover_host_skills(agent_root, skills_filter="all")
+
+    assert [skill.name for skill in result] == ["good-skill"]
+
+
 def test_discover_host_skills_skips_yaml_syntax_error(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
