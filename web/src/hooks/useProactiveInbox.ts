@@ -183,7 +183,8 @@ export function useProactiveInbox(
   const enabled = identityReady && info !== "loading" && info.inbox_items_available === true;
   const query = useInfiniteQuery({
     queryKey: [...scopeKey, [...statuses]],
-    queryFn: ({ pageParam }) => listSuggestions(pageParam, statuses),
+    // Consuming the signal also stops the remaining page walk when an update cancels a poll.
+    queryFn: ({ pageParam, signal }) => listSuggestions(pageParam, statuses, signal),
     initialPageParam: null as string | null,
     getNextPageParam: (page) => page.nextCursor ?? undefined,
     enabled,

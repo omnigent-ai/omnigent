@@ -117,11 +117,13 @@ describe("API calls", () => {
   it("asks for the next page of one status", async () => {
     mockFetch.mockResolvedValue(response({ data: [], next_cursor: null, unread_count: 0 }));
 
-    const result = await listSuggestions("10:abc", ["unread"]);
+    const { signal } = new AbortController();
+    const result = await listSuggestions("10:abc", ["unread"], signal);
 
     expect(mockFetch.mock.calls[0][0]).toBe(
       "/v1/inbox/items?limit=50&status=unread&after=10%3Aabc",
     );
+    expect(mockFetch.mock.calls[0][1]?.signal).toBe(signal);
     expect(result.unreadCountCapped).toBe(false);
   });
 

@@ -126,11 +126,12 @@ export function suggestionFromWire(wire: SuggestionWire): Suggestion {
 export async function listSuggestions(
   after: string | null,
   statuses: readonly SuggestionStatus[] = OPEN_SUGGESTION_STATUSES,
+  signal?: AbortSignal,
 ): Promise<SuggestionPage> {
   const params = new URLSearchParams({ limit: String(SUGGESTION_PAGE_SIZE) });
   for (const status of statuses) params.append("status", status);
   if (after !== null) params.set("after", after);
-  const res = await authenticatedFetch(`/v1/inbox/items?${params}`);
+  const res = await authenticatedFetch(`/v1/inbox/items?${params}`, { signal });
   if (!res.ok) throw await apiErrorFromResponse(res);
   const page = (await res.json()) as {
     data: SuggestionWire[];
