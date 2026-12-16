@@ -94,7 +94,7 @@ import {
 } from "@/lib/chromeBrowserLinks";
 import { browserViewId, useBrowserTabs } from "@/hooks/useBrowserTabs";
 import { useInertRef } from "@/hooks/useInertRef";
-import { useMenuCloseHandOff } from "@/hooks/useMenuCloseHandOff";
+import { type MenuCloseHandOff, useMenuCloseHandOff } from "@/hooks/useMenuCloseHandOff";
 import { WorkspaceMaskPlaceholder, useMaskFocusPark } from "./WorkspaceMaskPlaceholder";
 import { requestSandboxWake } from "@/hooks/useSandboxAutoWake";
 import { useWorkspaceTabHotkeys } from "@/hooks/useWorkspaceTabHotkeys";
@@ -665,7 +665,7 @@ function NewTabMenu({
   onOpen?: () => void;
   /** Open a new side chat (a fork of this conversation) as a rail tab. Absent
    *  when the session can't host one (e.g. Codex uses its typed `/side`). */
-  onOpenSideChat?: () => void;
+  onOpenSideChat?: (menu: MenuCloseHandOff) => void;
   /** More tabs to open, after Side chat, such as a new space. */
   extraItems?: readonly SpaceRailNewItem[];
   /** Called when a shell create is initiated (before the POST resolves), so
@@ -846,10 +846,7 @@ function NewTabMenu({
           </DropdownMenuItem>
         )}
         {onOpenSideChat && (
-          <DropdownMenuItem
-            onSelect={() => menu.runAfterClose(onOpenSideChat)}
-            className="cursor-pointer"
-          >
+          <DropdownMenuItem onSelect={() => onOpenSideChat(menu)} className="cursor-pointer">
             <MessagesSquareIcon className="size-4" />
             Side chat
           </DropdownMenuItem>
@@ -1976,9 +1973,21 @@ function WorkspacePanelImpl({
   }, [savedSideChats, discoverSideChats, restoreSideChats]);
   const onNewSideChat =
     canMutateWorkspace && supportsSideChat(sideChatHarness, canStartSideChat)
-      ? () => {
-          useChatStore.getState().requestSideChatFocus(sideChats.openPending());
+      ? (menu?: MenuCloseHandOff) => {
+          // Replace the old composer on selection. Only focus waits for the menu to close.
+          const pendingId = sideChats.openPending();
           onRightRailTabChange("sidechat");
+          const focus = () => useChatStore.getState().requestSideChatFocus(pendingId);
+          if (!menu) return focus();
+          menu.runAfterClose(() => {
+            const key = `sidechat:${pendingId}`;
+            if (
+              mountedRef.current &&
+              panelOptionsRef.current.some((tab) => tab.key === key && tab.active)
+            ) {
+              focus();
+            }
+          });
         }
       : undefined;
   // First message sent in a pending side-chat tab: create the fork now. The
@@ -3515,7 +3524,7 @@ function WorkspacePanelImpl({
                 variant="ghost"
                 size="icon-sm"
                 aria-label="New side chat"
-                onClick={onNewSideChat}
+                onClick={() => onNewSideChat()}
               >
                 <PlusIcon className="size-4" />
               </Button>
