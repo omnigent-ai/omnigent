@@ -549,10 +549,13 @@ class OmnigentError(Exception):
             ``code`` (see :func:`phase_for_code`); pass it where the raise site
             knows the stage better than the code does.
         :param details: Optional structured data a client can act on, sent as
-            ``error.details``; omitted from the response when unset.
+            ``error.details``; omitted from the response when unset. For one
+            feature's payload, such as whom to ask about a linked channel.
         :param fields: Extra machine-readable fields added to the response's
             ``error`` object next to ``code``/``message``, e.g.
-            ``{"retryable": True}``. They never override ``code`` or ``message``.
+            ``{"retryable": True}``. For what any client decides on, as it does
+            on ``code``, such as ``retryable`` or ``import_code``. They never
+            override ``code`` or ``message``.
         """
         super().__init__(message)
         self.code = code
