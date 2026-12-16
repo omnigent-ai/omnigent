@@ -1497,7 +1497,7 @@ async def test_a_clear_reads_the_asker_and_its_ticket_events_once(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("hold", ["reviewer_pending", "responders_refused"])
+@pytest.mark.parametrize("hold", ["reviewer_pending", "responders_refused", "workers_deferred"])
 async def test_a_clear_into_review_settles_only_once_a_responder_accepts(
     board: _Board, monkeypatch: pytest.MonkeyPatch, hold: str
 ) -> None:
@@ -1513,7 +1513,9 @@ async def test_a_clear_into_review_settles_only_once_a_responder_accepts(
     project = board.factory.project(project.id)
     assert project is not None
     asker = board.session(project)
-    ticket = board.ticket(project)
+    # Linked workers beyond the pass budget make the traversal defer rather than finish.
+    workers = [board.session(project) for _ in range(3)] if hold == "workers_deferred" else []
+    ticket = board.ticket(project, *workers)
     tickets.update_ticket(
         board.factory,
         board.agent(project, asker),
@@ -1530,6 +1532,9 @@ async def test_a_clear_into_review_settles_only_once_a_responder_accepts(
     monkeypatch.setattr(notifications, "DELIVERY_TIMEOUT_SECONDS", 0.01)
     if hold == "reviewer_pending":
         board.sent.stalled.add(reviewer.active_session_id)
+    elif hold == "workers_deferred":
+        monkeypatch.setattr(notifications, "CANDIDATES_PER_PASS", 2)
+        board.sent.refused.update({asker, *workers})
     else:
         board.sent.refused.update({asker, router})
 
@@ -1545,6 +1550,10 @@ async def test_a_clear_into_review_settles_only_once_a_responder_accepts(
     if hold == "reviewer_pending":
         assert cleared() == [asker]
         board.sent.stalled.clear()
+    elif hold == "workers_deferred":
+        assert cleared() == []
+        assert len(handoff_ids()) == 1
+        board.sent.refused.clear()
     else:
         assert cleared() == []
         assert len(handoff_ids()) == 1
