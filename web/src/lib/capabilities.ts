@@ -88,7 +88,6 @@ export type FeatureKey =
   | "quick_pick_palette"
   | "floating_composer"
   | "workspace_sidebar_v2"
-  | "sidebar_saved_views"
   | "chrome_browser"
   | "spaces"
   | "pull_requests_v2"

@@ -76,7 +76,6 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
         "workspace_direct_access": False,
         "workspace_api_server_access": False,
         "floating_composer": False,
-        "sidebar_saved_views": False,
         "chrome_browser": False,
         "chrome_browser_agent_tools": False,
         "shared_session_updates_socket": False,
@@ -218,6 +217,8 @@ def test_default_off_features_can_also_be_explicitly_disabled(feature: str) -> N
         "-floating_panes",
         "gadgets",
         "-gadgets",
+        "sidebar_saved_views",
+        "-sidebar_saved_views",
     ],
 )
 def test_retired_feature_is_ignored_with_warning(
@@ -353,15 +354,6 @@ def test_shared_session_updates_socket_is_an_opt_in_frontend_feature() -> None:
     assert flags.frontend_dict()["shared_session_updates_socket"] is True
 
 
-def test_sidebar_saved_views_is_an_opt_in_frontend_feature() -> None:
-    assert not resolve_feature_flags({}).enabled(Feature.SIDEBAR_SAVED_VIEWS)
-
-    flags = resolve_feature_flags({FEATURES_ENV_VAR: "sidebar_saved_views"})
-
-    assert flags.enabled(Feature.SIDEBAR_SAVED_VIEWS)
-    assert flags.frontend_dict()["sidebar_saved_views"] is True
-
-
 @pytest.mark.parametrize(
     ("override", "enabled"),
     [
@@ -445,17 +437,17 @@ def test_a_followed_feature_needs_a_definition_and_no_cycle() -> None:
         )
 
     with pytest.raises(ValueError, match="has no definition"):
-        resolve_effective_features((definition(Feature.SIDEBAR_SAVED_VIEWS, Feature.CANVAS),), {})
+        resolve_effective_features((definition(Feature.CHROME_BROWSER, Feature.CANVAS),), {})
     cycle = (
-        definition(Feature.SIDEBAR_SAVED_VIEWS, Feature.WORKSPACE_SIDEBAR_V2),
-        definition(Feature.WORKSPACE_SIDEBAR_V2, Feature.SIDEBAR_SAVED_VIEWS),
+        definition(Feature.CHROME_BROWSER, Feature.WORKSPACE_SIDEBAR_V2),
+        definition(Feature.WORKSPACE_SIDEBAR_V2, Feature.CHROME_BROWSER),
     )
     with pytest.raises(ValueError, match="follows itself"):
         resolve_effective_features(cycle, {})
     # An explicit intent doesn't read what the feature follows, so it settles either case.
-    on = {Feature.SIDEBAR_SAVED_VIEWS: FeatureIntent.ON}
-    missing = (definition(Feature.SIDEBAR_SAVED_VIEWS, Feature.CANVAS),)
-    assert resolve_effective_features(missing, on) == {Feature.SIDEBAR_SAVED_VIEWS}
+    on = {Feature.CHROME_BROWSER: FeatureIntent.ON}
+    missing = (definition(Feature.CHROME_BROWSER, Feature.CANVAS),)
+    assert resolve_effective_features(missing, on) == {Feature.CHROME_BROWSER}
     off = {Feature.WORKSPACE_SIDEBAR_V2: FeatureIntent.OFF}
     assert resolve_effective_features(cycle, off) == frozenset()
 

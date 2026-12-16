@@ -19,10 +19,13 @@ _logger = logging.getLogger(__name__)
 
 FEATURES_ENV_VAR = "OMNIGENT_FEATURES"
 _REMOVED_HARNESS_INSTALL_ENV_VAR = "OMNIGENT_HARNESS_INSTALL_ENABLED"
-# Features made unconditional; leftover names or ``-name`` kill switches are ignored.
+# Retired features; leftover names or ``-name`` kill switches are ignored with a warning.
 # ``gadgets`` was renamed to ``spaces``; the old name never enables anything. Panes always have
-# sharp corners, so ``floating_panes`` no longer does anything.
-_RETIRED_FEATURES = frozenset({"custom_agents_settings_ui", "floating_panes", "gadgets"})
+# sharp corners, so ``floating_panes`` no longer does anything. ``sidebar_saved_views`` was
+# removed with its never-wired sidebar code.
+_RETIRED_FEATURES = frozenset(
+    {"custom_agents_settings_ui", "floating_panes", "gadgets", "sidebar_saved_views"}
+)
 
 
 class Feature(StrEnum):
@@ -76,7 +79,6 @@ class Feature(StrEnum):
     QUICK_PICK_PALETTE = "quick_pick_palette"
     FLOATING_COMPOSER = "floating_composer"
     WORKSPACE_SIDEBAR_V2 = "workspace_sidebar_v2"
-    SIDEBAR_SAVED_VIEWS = "sidebar_saved_views"
     CHROME_BROWSER = "chrome_browser"
     CHROME_BROWSER_AGENT_TOOLS = "chrome_browser_agent_tools"
     SPACES = "spaces"
@@ -569,12 +571,6 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         description="Show the workspace sidebar as tabs: Files, Changes and pull request pages",
         owner="web",
         review_by_release="0.26.0",
-    ),
-    FeatureDefinition(
-        feature=Feature.SIDEBAR_SAVED_VIEWS,
-        description="Filter the sidebar's sessions by their pull request, and save views",
-        owner="web",
-        review_by_release="0.28.0",
     ),
     FeatureDefinition(
         feature=Feature.CHROME_BROWSER,
