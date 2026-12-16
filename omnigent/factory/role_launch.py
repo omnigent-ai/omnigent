@@ -51,6 +51,15 @@ def require_role_launch_flags(args: object) -> None:
         )
 
 
+def role_create_permission_args(harness: str | None, mode: str) -> list[str] | None:
+    """A role override must be a valid session-create choice and preserve approval."""
+    try:
+        created_session_launch_args(harness, mode)
+    except ValueError as exc:
+        raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
+    return role_permission_args(harness, mode)
+
+
 def role_permission_args(harness: str | None, mode: str | None) -> list[str] | None:
     """Generate explicit safe permission flags, refusing unsupported native modes."""
     if mode in APPROVAL_SKIPPING_PERMISSION_MODES:

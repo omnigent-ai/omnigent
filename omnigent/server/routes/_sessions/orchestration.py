@@ -14879,17 +14879,19 @@ async def _create_session_from_existing_agent(
                 "permission_mode can't be combined with terminal_launch_args or sub_agent_name",
                 code=ErrorCode.INVALID_INPUT,
             )
-        try:
-            permission_launch_args = created_session_launch_args(
+        if approval_required:
+            from omnigent.factory.role_launch import role_create_permission_args
+
+            permission_launch_args = role_create_permission_args(
                 selected_harness, body.permission_mode
             )
-        except ValueError as exc:
-            raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
-
-    if approval_required and body.permission_mode is not None:
-        from omnigent.factory.role_launch import role_permission_args
-
-        permission_launch_args = role_permission_args(selected_harness, body.permission_mode)
+        else:
+            try:
+                permission_launch_args = created_session_launch_args(
+                    selected_harness, body.permission_mode
+                )
+            except ValueError as exc:
+                raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
 
     # Native-terminal pass-through args.
     #

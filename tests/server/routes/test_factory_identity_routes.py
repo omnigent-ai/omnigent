@@ -187,7 +187,7 @@ def _server_agent(db_uri: str, tmp_path: Path) -> str:
     agent_id = uuid.uuid4().hex
     spec = (
         b"spec_version: 1\nname: role-agent\nexecutor:\n"
-        b"  config:\n    harness: claude-sdk\n    permission_mode: default\n"
+        b"  config:\n    harness: claude-native\n    permission_mode: default\n"
     )
     LocalArtifactStore(str(tmp_path / "artifacts")).put(
         f"{agent_id}/bundle", bundle_files({"config.yaml": spec})
@@ -226,7 +226,7 @@ async def test_a_rename_keeps_the_id_and_names_stay_unique(
     assert charter.status_code == 200 and charter.json()["instructions"] == "Run the board."
     chosen_agent = _server_agent(db_uri, tmp_path)
     picked = {
-        "harness": "codex",
+        "harness": "claude-native",
         "permission_mode": "plan",
     }
     owned = await client.patch(
@@ -1094,6 +1094,7 @@ async def test_only_the_owner_and_the_owners_agents_see_owner_only_settings(
         _share(db_uri, project_id, level)
         for shown in await views(AS_BOB, BOB) + await views(_from_agent(db_uri, BOB), BOB):
             assert shown == hidden, LEVEL_NAMES[level]
+            assert shown["saved_permission_mode"] == "plan"
         asked = await client.get(url, params={"redact_owner_settings": False}, headers=AS_BOB)
         assert asked.status_code == 200 and asked.json() == hidden
         failed, output = await _call(client, session, "identity_list", redact_owner_settings=False)

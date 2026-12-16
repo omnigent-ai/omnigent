@@ -41,7 +41,7 @@ from omnigent.factory.agent_rules import (
     agent_owner,
     find_agent,
     require_agent_keeps_approval,
-    resolved_agent_id,
+    resolved_agent,
 )
 from omnigent.factory.identity_store import (
     LEAD_IDENTITY_UUID,
@@ -1506,14 +1506,13 @@ class FactoryRuntime:
         )
         fields = identity_create_fields(launch_settings, explicit=explicit)
         fields["labels"] = identity_launch_labels(launch_settings)
-        agent_id = None
+        agent = None
         if "agent_id" not in explicit:
-            agent_id = resolved_agent_id(self, project, identity.agent_id)
-            if agent_id is not None:
-                fields["agent_id"] = agent_id
-        if agent_id is None and "agent_id" not in explicit:
-            agent_id = project.config.get("agent_id")
-        agent = find_agent(self, agent_id) if isinstance(agent_id, str) else None
+            agent = resolved_agent(self, project, identity.agent_id)
+            if agent is not None:
+                fields["agent_id"] = agent.id
+            elif isinstance(project_agent := project.config.get("agent_id"), str):
+                agent = find_agent(self, project_agent)
         return IdentityStart(identity.id, fields, identity.active_session_id), agent
 
     def _sharing_on_for(self, user_id: str | None) -> TypeGuard[str]:

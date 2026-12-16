@@ -215,7 +215,11 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
     ) -> dict[str, Any]:
         """Add an identity with its project-specific instructions (Manager or more)."""
         created = await run(
-            request, caller, identities.create_identity, **body.model_dump(exclude_unset=True)
+            request,
+            caller,
+            identities.create_identity,
+            launch_request=request,
+            **body.model_dump(exclude_unset=True),
         )
         if caller.source_session_id is None and caller.level_cap is None:
             try:
@@ -257,7 +261,14 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
             for key, value in body.model_dump(exclude_unset=True).items()
             if value is not None or key == "agent_id"
         }
-        updated = await run(request, caller, identities.update_identity, identity_id, **changes)
+        updated = await run(
+            request,
+            caller,
+            identities.update_identity,
+            identity_id,
+            launch_request=request,
+            **changes,
+        )
         if "name" in changes or "instructions" in changes:
             # The store accepts other spellings of an id; sessions carry its stored form.
             stored_id = identity_key(identity_id) or identity_id
