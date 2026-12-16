@@ -1279,6 +1279,32 @@ class ConversationStore(ABC):
         raise NotImplementedError
 
     @abstractmethod
+    def retire_idle_run_sandbox(
+        self,
+        host_id: str,
+        *,
+        expected_host: Any,
+        conversation_id: str | None,
+        observed_updated_at: int | None,
+        idle_before: int,
+    ) -> Any | None:
+        """
+        Tombstone an idle managed sandbox host and unbind its run's session atomically.
+
+        Checks the session's activity, live status, pending input, side chats, children,
+        and other host bindings under the same locks that admission takes. Returns the
+        tombstone for the caller to terminate, or ``None`` when any check refuses.
+        Honors each database's lock order when the conversation database is separate.
+
+        :param host_id: The run's sandbox host.
+        :param expected_host: The host snapshot the caller read.
+        :param conversation_id: The run's session, or ``None``.
+        :param observed_updated_at: The session's ``updated_at`` when the caller read it.
+        :param idle_before: Epoch seconds; a session updated after this is kept.
+        :returns: The tombstone, or ``None``.
+        """
+
+    @abstractmethod
     def list_side_chat_ids(
         self,
         parent_id: str,

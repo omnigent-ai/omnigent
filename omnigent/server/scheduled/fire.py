@@ -4699,7 +4699,7 @@ async def _free_earlier_run_sandboxes_now(
             # Users' own hosts have no sandbox provider and are never torn down here.
             if host is None or host.sandbox_provider is None or not _task_owns_host(task, host):
                 continue
-            if await _retire_idle_run_sandbox(deps, host_store, host, conv, idle_before):
+            if await _retire_idle_run_sandbox(deps, host, conv, idle_before):
                 torn_down += 1
         except Exception:
             _logger.exception(
@@ -4710,7 +4710,7 @@ async def _free_earlier_run_sandboxes_now(
 
 
 async def _retire_idle_run_sandbox(
-    deps: FireDeps, host_store: Any, host: Any, conv: Conversation | None, idle_before: int
+    deps: FireDeps, host: Any, conv: Conversation | None, idle_before: int
 ) -> bool:
     """Tombstone and terminate one run's sandbox if its session is still idle.
 
@@ -4721,14 +4721,16 @@ async def _retire_idle_run_sandbox(
     from omnigent.server.managed_hosts import terminate_managed_host
 
     tombstone = await asyncio.to_thread(
-        host_store.retire_idle_sandbox,
+        deps.conversation_store.retire_idle_run_sandbox,
         host.host_id,
         expected_host=host,
         conversation_id=conv.id if conv is not None else None,
         observed_updated_at=conv.updated_at if conv is not None else None,
         idle_before=idle_before,
     )
-    if tombstone is None:
+    if tombstone is None or deps.host_store is None:
         return False
-    await terminate_managed_host(tombstone, host_store, deps.sandbox_config, keep_if_bound=True)
+    await terminate_managed_host(
+        tombstone, deps.host_store, deps.sandbox_config, keep_if_bound=True
+    )
     return True

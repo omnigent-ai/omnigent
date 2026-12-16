@@ -1,9 +1,4 @@
-"""Freeing earlier idle sandboxes before a new-session managed fire provisions its own.
-
-Hosts, sessions, runs, the scheduled-task store, and the conversation store are real.
-The only fake is the sandbox provider (``FakeSandboxLauncher``), which records provider
-calls and can hold or fail a teardown.
-"""
+"""Scheduled sandbox cleanup through real stores and a controlled provider."""
 
 from __future__ import annotations
 
@@ -74,7 +69,13 @@ def store(db_uri: str) -> SqlAlchemyScheduledTaskStore:
     return scheduled
 
 
-def _make_env(db_uri: str, store: SqlAlchemyScheduledTaskStore, launcher: _ControlledLauncher):
+def _make_env(
+    db_uri: str,
+    store: SqlAlchemyScheduledTaskStore,
+    launcher: _ControlledLauncher,
+    *,
+    conversation_db_uri: str | None = None,
+):
     config = ManagedSandboxDeployment.single(
         ManagedSandboxConfig(
             server_url="https://test.example.com",
@@ -85,9 +86,12 @@ def _make_env(db_uri: str, store: SqlAlchemyScheduledTaskStore, launcher: _Contr
     )
     return SimpleNamespace(
         db_uri=db_uri,
+        conversation_db_uri=conversation_db_uri or db_uri,
         store=store,
         hosts=HostStore(db_uri),
-        conversations=SqlAlchemyConversationStore(db_uri),
+        conversations=SqlAlchemyConversationStore(
+            db_uri, conversation_storage_location=conversation_db_uri
+        ),
         launcher=launcher,
         config=config,
     )
@@ -145,7 +149,7 @@ def _managed_host(env: Any, host_id: str | None = None):
 
 def _age(env: Any, conversation_id: str, seconds: int) -> None:
     """Set a session's ``updated_at`` *seconds* in the past, as an idle session has it."""
-    with get_or_create_engine(env.db_uri).begin() as connection:
+    with get_or_create_engine(env.conversation_db_uri).begin() as connection:
         connection.execute(
             update(SqlConversation)
             .where(SqlConversation.id == conversation_id)
@@ -279,6 +283,7 @@ async def test_eligibility_grid(env, store, monkeypatch, case: str, torn: bool) 
         monkeypatch.setitem(session_common._session_status_cache, conversation, "idle")
     elif case == "pending_input":
         _queue_pending_input(env, conversation)
+        _age(env, conversation, 3600)  # queuing advances updated_at; age it after
     elif case == "bound_to_another_session":
         _session(env, host.host_id)  # a peer session still uses the sandbox
 
@@ -372,8 +377,8 @@ async def test_a_failed_teardown_does_not_stop_the_rest_or_fail_the_fire(db_uri,
     task = _task(store)
     failing = _managed_host(env)
     healthy = _managed_host(env)
-    _run(store, task, _session(env, failing.host_id), scheduled_at=1000)
-    _run(store, task, _session(env, healthy.host_id), scheduled_at=1001)
+    _run(store, task, _session(env, healthy.host_id), scheduled_at=1000)
+    _run(store, task, _session(env, failing.host_id), scheduled_at=1001)
     launcher.fail_ids.add(failing.sandbox_id)
 
     await fire_mod._free_earlier_run_sandboxes(_deps(env), task, _current_run(env, task).id)
@@ -411,7 +416,7 @@ async def test_a_resume_admitted_before_retirement_keeps_the_sandbox(env, store)
     observed = env.conversations.get_conversation(conversation, label_keys=()).updated_at
 
     _admit_user_turn(env, conversation)  # the user resumes after the candidate was read
-    tombstone = env.hosts.retire_idle_sandbox(
+    tombstone = env.conversations.retire_idle_run_sandbox(
         host.host_id,
         expected_host=host,
         conversation_id=conversation,
@@ -432,7 +437,7 @@ async def test_a_retirement_committed_before_a_resume_leaves_the_resume_unbound(
     conversation = _session(env, host.host_id)
     observed = env.conversations.get_conversation(conversation, label_keys=()).updated_at
 
-    tombstone = env.hosts.retire_idle_sandbox(
+    tombstone = env.conversations.retire_idle_run_sandbox(
         host.host_id,
         expected_host=host,
         conversation_id=conversation,
@@ -454,7 +459,7 @@ async def test_a_session_with_a_live_status_written_after_the_read_is_kept(env, 
     observed = env.conversations.get_conversation(conversation, label_keys=()).updated_at
     env.conversations.set_session_live_status(conversation, "running")
 
-    tombstone = env.hosts.retire_idle_sandbox(
+    tombstone = env.conversations.retire_idle_run_sandbox(
         host.host_id,
         expected_host=host,
         conversation_id=conversation,
@@ -522,3 +527,52 @@ async def test_enabled_flag_reads_and_tears_down_the_same_fixture(env, store) ->
     # Contrast for the disabled-flag test: the same fixture does read and tear down.
     assert statements
     assert env.launcher.terminated == [host.sandbox_id]
+
+
+# ── Indirect sandbox users and split databases ───────────────────────────────
+
+
+async def test_a_host_less_side_chat_keeps_the_sandbox(env, store) -> None:
+    task = _task(store)
+    host = _managed_host(env)
+    conversation = _session(env, host.host_id)
+    _run(store, task, conversation, scheduled_at=1000)
+    # A side chat runs on the parent's runner and has no host binding of its own.
+    env.conversations.create_conversation(side_chat_parent_id=conversation)
+
+    await fire_mod._free_earlier_run_sandboxes(_deps(env), task, _current_run(env, task).id)
+
+    assert _kept(env, host)
+    assert env.launcher.terminated == []
+
+
+async def test_an_active_child_keeps_the_sandbox(env, store) -> None:
+    task = _task(store)
+    host = _managed_host(env)
+    conversation = _session(env, host.host_id)
+    _run(store, task, conversation, scheduled_at=1000)
+    # A sub-agent child shares the parent's runner and has no host binding of its own.
+    env.conversations.create_conversation(parent_conversation_id=conversation, title="child")
+
+    await fire_mod._free_earlier_run_sandboxes(_deps(env), task, _current_run(env, task).id)
+
+    assert _kept(env, host)
+    assert env.launcher.terminated == []
+
+
+async def test_split_databases_retire_an_idle_run_and_keep_a_recent_one(
+    db_uri, store, tmp_path
+) -> None:
+    """Conversation rows live in a separate database; retirement must read them there."""
+    conversation_db_uri = f"sqlite:///{tmp_path / 'conversations.db'}"
+    env = _make_env(db_uri, store, _ControlledLauncher(), conversation_db_uri=conversation_db_uri)
+    task = _task(store)
+    idle_host = _managed_host(env)
+    _run(store, task, _session(env, idle_host.host_id), scheduled_at=1000)
+    recent_host = _managed_host(env)
+    _run(store, task, _session(env, recent_host.host_id, idle=False), scheduled_at=1001)
+
+    await fire_mod._free_earlier_run_sandboxes(_deps(env), task, _current_run(env, task).id)
+
+    assert env.launcher.terminated == [idle_host.sandbox_id]
+    assert _kept(env, recent_host)

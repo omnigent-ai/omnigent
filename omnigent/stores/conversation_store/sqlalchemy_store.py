@@ -184,7 +184,12 @@ from omnigent.stores.conversation_store.overrides import (
 from omnigent.stores.conversation_store.overrides import (
     encode_session_overrides as _encode_session_overrides,
 )
-from omnigent.stores.host_store import delete_unused_host_in_session, lock_host_for_binding
+from omnigent.stores.host_store import (
+    delete_host_in_session,
+    delete_unused_host_in_session,
+    host_has_bindings_in_session,
+    lock_host_for_binding,
+)
 from omnigent.stores.sandbox_profile_store import (
     PROFILE_LABEL_KEYS,
     PROFILE_LABEL_PREFIX,
@@ -1782,6 +1787,9 @@ class SqlAlchemyConversationStore(ConversationStore):
                 title = f"untitled:{new_id}"
 
             def insert_conversation(ap_sess: Session) -> tuple[SqlConversation, dict[str, str]]:
+                if parent_conversation_id is not None:
+                    # Serializes a child's admission with a retirement that checks for children.
+                    self._lock_conversation(ap_sess, parent_conversation_id)
                 # Application-level (parent, title) uniqueness — there is no DB
                 # unique constraint. Only children are scoped; top-level sessions
                 # (NULL parent) may reuse titles freely. The SELECT seeks this
@@ -1855,6 +1863,13 @@ class SqlAlchemyConversationStore(ConversationStore):
 
             def insert_metadata(meta_sess: Session) -> SqlConversationMetadata:
                 lock_host_for_binding(meta_sess, host_id)
+                if side_chat_parent_id is not None:
+                    # Serializes a side chat's admission with a sandbox retirement check.
+                    meta_sess.get(
+                        SqlConversationMetadata,
+                        (current_workspace_id(), side_chat_parent_id),
+                        with_for_update=True,
+                    )
                 previous = (
                     meta_sess.get(SqlConversationMetadata, (current_workspace_id(), new_id))
                     if conversation_id is not None
@@ -2559,6 +2574,142 @@ class SqlAlchemyConversationStore(ConversationStore):
             examined=len(rows),
             next_after=ids[-1] if full_page else None,
         )
+
+    def retire_idle_run_sandbox(
+        self,
+        host_id: str,
+        *,
+        expected_host: Any,
+        conversation_id: str | None,
+        observed_updated_at: int | None,
+        idle_before: int,
+    ) -> Any | None:
+        """
+        Tombstone a managed sandbox host and unbind its run's session, if the sandbox is idle.
+
+        Lock order matches :meth:`archive_if_runner`: the main database first (the host row,
+        then the session's metadata row), then the conversation database, which may be separate.
+        The conversation lock is held until the main transaction commits, so an admission
+        that appends to the session waits for the unbind. Either it committed before this
+        check and the check fails, or it waits and then finds the session unbound.
+
+        Returns ``None`` (nothing changed) unless the host still has the same sandbox
+        generation and is not already a tombstone, and, when the session is still bound to
+        it: its ``updated_at`` equals *observed_updated_at* and is at most *idle_before*; its
+        stored live status is neither running nor waiting; and it has no pending input. In
+        either case it also refuses when a side chat, a sub-agent child, another session, or
+        a retained task still uses the host. Children and side chats run on the parent's
+        runner without a host binding, so only these checks see them.
+
+        The tombstone keeps the sandbox ids and clears every host binding in the same
+        commit, so teardown responsibility is recorded before any provider call.
+
+        :param host_id: The run's sandbox host.
+        :param expected_host: The host snapshot the caller read; a replaced generation is refused.
+        :param conversation_id: The run's session, or ``None``.
+        :param observed_updated_at: The session's ``updated_at`` when the caller read it.
+        :param idle_before: Epoch seconds; a session updated after this is kept.
+        :returns: The tombstone to terminate, or ``None``.
+        """
+        same_engine = self._conv_engine is self._engine
+        live_codes = {
+            encode_session_live_status("running"),
+            encode_session_live_status("waiting"),
+        }
+        with self._session_immediate("retire_idle_run_sandbox") as main:
+            host = main.execute(
+                select(SqlHost)
+                .where(
+                    SqlHost.workspace_id == current_workspace_id(),
+                    SqlHost.host_id == host_id,
+                )
+                .with_for_update()
+            ).scalar_one_or_none()
+            if (
+                host is None
+                or host.deleted_at is not None
+                or host.sandbox_provider is None
+                or host.sandbox_provider != expected_host.sandbox_provider
+                or host.sandbox_id != expected_host.sandbox_id
+            ):
+                return None
+            meta = None
+            if conversation_id is not None:
+                meta = main.execute(
+                    select(SqlConversationMetadata.host_id, SqlConversationMetadata.live_status)
+                    .where(
+                        SqlConversationMetadata.workspace_id == current_workspace_id(),
+                        SqlConversationMetadata.id == conversation_id,
+                    )
+                    .with_for_update()
+                ).one_or_none()
+            bound_here = meta is not None and meta.host_id == host_id
+            if bound_here and (
+                observed_updated_at is None or meta is None or meta.live_status in live_codes
+            ):
+                return None
+            if conversation_id is not None:
+                side_chat = main.scalar(
+                    select(SqlConversationMetadata.id)
+                    .where(
+                        SqlConversationMetadata.workspace_id == current_workspace_id(),
+                        SqlConversationMetadata.side_chat_parent_id == conversation_id,
+                    )
+                    .limit(1)
+                )
+                if side_chat is not None:
+                    return None
+            conversation_context = (
+                nullcontext(main)
+                if same_engine
+                else self._conv_session_immediate("retire_idle_run_sandbox")
+            )
+            with conversation_context as conv_session:
+                if conversation_id is not None:
+                    if bound_here:
+                        row = conv_session.execute(
+                            select(SqlConversation.updated_at)
+                            .where(
+                                SqlConversation.workspace_id == current_workspace_id(),
+                                SqlConversation.id == conversation_id,
+                            )
+                            .with_for_update()
+                        ).one_or_none()
+                        if (
+                            row is None
+                            or row.updated_at != observed_updated_at
+                            or row.updated_at > idle_before
+                        ):
+                            return None
+                        pending = conv_session.scalar(
+                            select(SqlConversationItem.id)
+                            .where(
+                                SqlConversationItem.workspace_id == current_workspace_id(),
+                                SqlConversationItem.conversation_id == conversation_id,
+                                SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
+                            )
+                            .limit(1)
+                        )
+                        if pending is not None:
+                            return None
+                    child = conv_session.scalar(
+                        select(SqlConversation.id)
+                        .where(
+                            SqlConversation.workspace_id == current_workspace_id(),
+                            SqlConversation.parent_conversation_id == conversation_id,
+                        )
+                        .limit(1)
+                    )
+                    if child is not None:
+                        return None
+                if host_has_bindings_in_session(
+                    main, host, except_conversation_id=conversation_id
+                ):
+                    return None
+                tombstone = delete_host_in_session(main, host)
+                # Commit the host and binding writes while the conversation lock is still held.
+                main.commit()
+                return tombstone
 
     def list_side_chat_ids(
         self,
