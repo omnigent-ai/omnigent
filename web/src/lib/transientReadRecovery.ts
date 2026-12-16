@@ -40,11 +40,17 @@ export function startTransientReadRecovery(queryClient: QueryClient): () => void
 
   // Only reads on the shared retry rule: a panel that sets its own `retry` (e.g. a
   // polled read with retries off) keeps its own schedule. Read from the panels'
-  // observers, since a pass's own fetch replaces the query's options.
+  // observers, since a pass's own fetch replaces the query's options; the same
+  // observer must be enabled and on the shared rule, so a disabled one can't
+  // re-read a query whose only enabled panel opted out.
+  const onSharedRule = (query: Query): boolean =>
+    query.observers.some(({ options: { enabled, retry } }) => {
+      const on = typeof enabled === "function" ? enabled(query) : enabled;
+      return on !== false && retry === shouldRetryQuery;
+    });
   const gaveUp = (query: Query): boolean =>
     cache.get(query.queryHash) === query &&
-    query.isActive() &&
-    query.observers.some((observer) => observer.options.retry === shouldRetryQuery) &&
+    onSharedRule(query) &&
     query.state.status === "error" &&
     query.state.fetchStatus !== "fetching" &&
     isTransientRequestError(query.state.error);

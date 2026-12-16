@@ -156,6 +156,18 @@ describe("startTransientReadRecovery", () => {
     expect(polled).toHaveBeenCalledTimes(1);
   });
 
+  it("leaves it to its own schedule when only a disabled panel is on the shared rule", async () => {
+    const idle = new QueryObserver(client, {
+      queryKey: ["polled"],
+      queryFn: badGateway,
+      enabled: () => false,
+    });
+    unobserve.push(idle.subscribe(() => {}));
+    const polled = onScreen("polled", badGateway, false);
+    await settle(3 * PASS_MS);
+    expect(polled).toHaveBeenCalledTimes(1);
+  });
+
   it("ends the pass at a read that now fails for good", async () => {
     let gone = false;
     const a = onScreen("a", async () => {
