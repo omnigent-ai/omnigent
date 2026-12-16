@@ -10,17 +10,19 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Collection, Iterator, Sequence
-from functools import partial
+from functools import lru_cache, partial
 from typing import Any, TypeVar, cast
 from zoneinfo import ZoneInfo
 
 import zstandard
 from cachetools import LRUCache
 from sqlalchemy import (
+    CompoundSelect,
     LargeBinary,
     Select,
     and_,
     asc,
+    bindparam,
     delete,
     desc,
     or_,
@@ -1045,7 +1047,11 @@ _LATEST_RUN_CLASSES = tuple(
 )
 
 
-def _newest_run(workspace_id: int, task_id: str, *where: ColumnElement[bool]) -> Select[Any]:
+def _newest_run(
+    workspace_id: int | ColumnElement[int],
+    task_id: str | ColumnElement[str],
+    *where: ColumnElement[bool],
+) -> Select[Any]:
     """A one-row read of the newest of the task's runs that match *where*."""
     return (
         select(
@@ -1065,6 +1071,18 @@ def _newest_run(workspace_id: int, task_id: str, *where: ColumnElement[bool]) ->
         )
         .order_by(SqlScheduledTaskRun.scheduled_at.desc(), SqlScheduledTaskRun.id.desc())
         .limit(1)
+    )
+
+
+@lru_cache(maxsize=8)
+def _inbox_newest_runs(task_count: int) -> CompoundSelect[Any]:
+    """Reuse the common page shapes without retaining workspace or task IDs."""
+    workspace_id = bindparam("workspace_id")
+    return union_all(
+        *(
+            select(_newest_run(workspace_id, bindparam(f"task_id_{index}")).subquery())
+            for index in range(task_count)
+        )
     )
 
 
@@ -2248,15 +2266,12 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             if not page:
                 return [], cursor
             # The task-page cap bounds the UNION to 100 indexed one-row reads.
+            task_ids = {f"task_id_{index}": task.id for index, task in enumerate(page)}
             newest_runs = {
                 run.scheduled_task_id: run
                 for run in session.execute(
-                    union_all(
-                        *(
-                            select(_newest_run(current_workspace_id(), task.id).subquery())
-                            for task in page
-                        )
-                    )
+                    _inbox_newest_runs(len(page)),
+                    {"workspace_id": current_workspace_id(), **task_ids},
                 )
             }
             failures = []

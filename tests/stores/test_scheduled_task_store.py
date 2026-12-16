@@ -4475,6 +4475,35 @@ def test_inbox_failures_pages_examined_tasks_and_scopes_owner_workspace_generati
         assert store.list_inbox_failures(owner_user_id=tasks[0].user_id) == ([], None)
 
 
+def test_inbox_reuses_the_run_query_but_rebinds_workspace_and_tasks(store):
+    from sqlalchemy import CompoundSelect, event
+
+    statements = []
+
+    def capture(conn, clauseelement, multiparams, params, execution_options):
+        if isinstance(clauseelement, CompoundSelect):
+            statements.append(clauseelement)
+
+    event.listen(store._engine, "before_execute", capture)
+    try:
+        for workspace, seed in [(11, "first"), (12, "first"), (13, "second")]:
+            with workspace_scope(workspace):
+                task = _session_task(store, seed)
+                run = store.create_run(
+                    run_id=_uid(f"failure-{workspace}"),
+                    scheduled_task_id=task.id,
+                    scheduled_at=100,
+                    status="failed",
+                )
+                failures, cursor = store.list_inbox_failures(owner_user_id=task.user_id)
+                assert [item.run_id for item in failures] == [run.id]
+                assert cursor is None
+    finally:
+        event.remove(store._engine, "before_execute", capture)
+    assert len(statements) == 3
+    assert statements[0] is statements[1] is statements[2]
+
+
 @pytest.mark.parametrize("task_count", [1, 10, 100])
 def test_inbox_query_plans_use_bounded_task_and_run_indexes(store, task_count):
     from sqlalchemy import event
