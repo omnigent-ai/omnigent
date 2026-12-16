@@ -256,7 +256,7 @@ def submit(
     def _run() -> Any:
         try:
             return fn(*args)
-        except Exception:  # noqa: BLE001 - best-effort display state
+        except Exception:  # best-effort display state
             with contextlib.suppress(Exception):
                 _logger.warning(
                     "session live-state write failed (%s): session=%s status=%s",
@@ -594,7 +594,7 @@ class _PendingCountRepair:
         # count before its mirror into this row, so a second look finds it.
         try:
             restore = self._children_may_count_prompts(conversation_id, owned, correct=False)
-        except Exception:  # noqa: BLE001 - restore the conservative count on read failure
+        except Exception:
             _logger.warning(
                 "pending-count repair could not confirm children; restoring the count",
                 exc_info=True,
@@ -823,7 +823,7 @@ async def stamp_runner_liveness(runner_id: str) -> None:
     _last_liveness_stamp[runner_id] = now
     try:
         await asyncio.to_thread(_store.touch_runner_liveness, [runner_id], now)
-    except Exception:  # noqa: BLE001 - best-effort, like the background stamp
+    except Exception:  # best-effort, like the background stamp
         _logger.warning("liveness stamp failed for %s", runner_id, exc_info=True)
 
 
