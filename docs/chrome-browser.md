@@ -56,6 +56,11 @@ default. The host then:
 - starts headless Chrome on `about:blank` with its own profile in
   `<data dir>/chrome-browser/profile` (`~/.omnigent/chrome-browser/profile` by
   default), readable only by you, and never your everyday Chrome profile;
+- keeps the key that encrypts that profile's cookies and sign-ins in the profile
+  (`--use-mock-keychain`, `--password-store=basic`), not in the macOS Keychain
+  or a Linux keyring, so its Chrome doesn't ask for your login password. A
+  profile an older host kept in the Keychain or a keyring loses its saved
+  sign-ins once after the update: sign in again, or reset the browser;
 - picks a free loopback port once, saves it in
   `<data dir>/chrome-browser/state.json` and reuses it on every launch, so
   sessions keep the same address when Chrome restarts;
