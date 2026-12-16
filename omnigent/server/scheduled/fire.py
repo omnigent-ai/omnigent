@@ -83,7 +83,7 @@ from starlette.datastructures import Headers
 from omnigent.db.account_authority import account_authority_scope, account_checks_enabled
 from omnigent.db.db_models import workspace_scope
 from omnigent.debug_logging import set_current_session_id
-from omnigent.entities import Agent, Conversation, ScheduledTask, ScheduledTaskRun
+from omnigent.entities import Agent, Conversation, Project, ScheduledTask, ScheduledTaskRun
 from omnigent.entities.workflow import Workflow
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.slack_manager_fire import (
@@ -115,6 +115,7 @@ from omnigent.server.auth import (
 from omnigent.server.bundles import agent_for_user
 from omnigent.server.feature_flags import Feature, deployment_gate_enabled
 from omnigent.server.host_registry import host_owner_scope
+from omnigent.server.launch_resolver import resolve_launch_harness
 from omnigent.server.managed_hosts import (
     is_repo_workspace,
     managed_repo_labels,
@@ -149,7 +150,6 @@ from omnigent.server.scheduled.harness_settings import (
     note_unrecorded_legacy_run_session,
     permission_mode_launch_options,
     role_source_launch_options,
-    scheduled_agent_harness,
     validate_scheduled_permission_mode,
 )
 from omnigent.server.scheduled.rrule import is_one_time_rule
@@ -2406,30 +2406,81 @@ async def _resolve_default_workspace(deps: FireDeps, host_id: str) -> str:
     return canonical
 
 
+async def _scheduled_launch_harness(
+    deps: FireDeps,
+    task: ScheduledTask,
+    agent: Agent | None,
+    *,
+    project_harness: str | None = None,
+    source: Conversation | None = None,
+) -> tuple[str | None, str | None]:
+    """Return the selected harness and validated override for the fire's own agent."""
+    if agent is None:
+        return None, None
+    override = project_harness
+    if source is not None and source.harness_override is not None:
+        override = source.harness_override
+    from omnigent.server.routes._sessions.helpers import _validated_harness_override
+
+    try:
+        override = await asyncio.to_thread(
+            _validated_harness_override, override, agent, agent_cache=deps.agent_cache
+        )
+    except OmnigentError:
+        _logger.warning(
+            "scheduled fire: task %s override is invalid for agent %s; using agent default",
+            task.id,
+            agent.id,
+            exc_info=True,
+        )
+        override = None
+    spec = None
+    if deps.agent_cache is not None and agent.bundle_location is not None:
+        try:
+            spec = (
+                await asyncio.to_thread(
+                    deps.agent_cache.load,
+                    agent.id,
+                    agent.bundle_location,
+                    expand_env=agent.operator_authored,
+                )
+            ).spec
+        except Exception:
+            _logger.exception("scheduled fire: agent %s failed to load", agent.id)
+    return resolve_launch_harness(agent, override, spec), override
+
+
 async def _permission_mode_launch_options(
-    deps: FireDeps, task: ScheduledTask
+    deps: FireDeps,
+    task: ScheduledTask,
+    *,
+    harness: str | None = None,
+    source: Conversation | None = None,
 ) -> tuple[list[str] | None, dict[str, str]]:
     """Translate a saved mode, failing if its harness or launch options cannot be resolved."""
-    if task.source_session_id is not None:
-        source = await asyncio.to_thread(
-            deps.conversation_store.get_conversation, task.source_session_id
-        )
-        if source is not None:
-            agent = await asyncio.to_thread(deps.agent_store.get, task.agent_id)
-            try:
-                role_options = await role_source_launch_options(
-                    source, agent, task.permission_mode, deps.agent_cache
-                )
-            except OmnigentError as exc:
-                raise _CannotLaunchScheduledFire(
-                    exc.message, error_code="permission_mode_not_allowed"
-                ) from exc
-            if role_options is not None:
-                return role_options
+    if source is not None:
+        agent = await asyncio.to_thread(deps.agent_store.get, task.agent_id)
+        if harness is None:
+            harness, _ = await _scheduled_launch_harness(deps, task, agent, source=source)
+        try:
+            role_options = await role_source_launch_options(
+                source,
+                agent,
+                task.permission_mode,
+                deps.agent_cache,
+                harness_override=harness,
+            )
+        except OmnigentError as exc:
+            raise _CannotLaunchScheduledFire(
+                exc.message, error_code="permission_mode_not_allowed"
+            ) from exc
+        if role_options is not None:
+            return role_options
     if task.permission_mode is None:
         return None, {}
     agent = await asyncio.to_thread(deps.agent_store.get, task.agent_id)
-    harness = await scheduled_agent_harness(agent, deps.agent_cache)
+    if harness is None:
+        harness, _ = await _scheduled_launch_harness(deps, task, agent, source=source)
     if harness is None:
         raise _CannotLaunchScheduledFire(
             "Cannot resolve the agent's harness to apply the saved permission setting. "
@@ -2475,7 +2526,9 @@ async def _spec_reasoning_effort(deps: FireDeps, task: ScheduledTask) -> str | N
         return None
 
 
-async def _presentation_labels(deps: FireDeps, task: ScheduledTask) -> dict[str, str]:
+async def _presentation_labels(
+    deps: FireDeps, task: ScheduledTask, *, harness: str | None = None
+) -> dict[str, str]:
     """Resolve the terminal-first presentation labels for a fired session.
 
     The interactive New Chat path stamps ``omnigent.ui = "terminal"`` (plus the
@@ -2486,9 +2539,8 @@ async def _presentation_labels(deps: FireDeps, task: ScheduledTask) -> dict[str,
 
     Two harness shapes get a terminal:
 
-    * A native-CLI wrapper agent (``pi-native-ui`` etc.) — the terminal IS the
-      main view. Resolved from the bound agent's name, mirroring
-      ``native_coding_agent_for_agent_name`` in the interactive create path.
+    * A native CLI harness — the terminal is the main view, resolved with the
+      same override and spec precedence as interactive create.
     * A non-native SDK agent whose runner auto-creates the ``omnigent`` REPL
       terminal — host-bound only (an in-process session has no runner to host
       a terminal), mirroring ``_repl_terminal_ui_labels``.
@@ -2496,17 +2548,16 @@ async def _presentation_labels(deps: FireDeps, task: ScheduledTask) -> dict[str,
     Fail-safe: any resolution error omits the labels rather than guessing, so
     the session falls back to Chat-only rather than breaking the fire.
     """
-    from omnigent.native.native_coding_agents import native_coding_agent_for_agent_name
+    from omnigent.native.native_coding_agents import native_coding_agent_for_harness
     from omnigent.server.routes.sessions import _repl_terminal_ui_labels
 
     try:
         agent = await asyncio.to_thread(deps.agent_store.get, task.agent_id)
         if agent is None:
             return {}
-        # Native-wrapper labels come solely from the agent name, so they resolve
-        # without the cache — matching the interactive path, which has no cache
-        # dependency for this branch.
-        native_agent = native_coding_agent_for_agent_name(agent.name)
+        if harness is None:
+            harness, _ = await _scheduled_launch_harness(deps, task, agent)
+        native_agent = native_coding_agent_for_harness(harness)
         if native_agent is not None:
             return dict(native_agent.presentation_labels)
         # Non-native SDK session: it only gets a REPL terminal when a runner
@@ -2518,7 +2569,7 @@ async def _presentation_labels(deps: FireDeps, task: ScheduledTask) -> dict[str,
             _repl_terminal_ui_labels,
             agent=agent,
             agent_cache=deps.agent_cache,
-            harness_override=None,
+            harness_override=harness,
         )
     except Exception:
         _logger.exception(
@@ -2559,7 +2610,7 @@ async def _agent_revision(deps: FireDeps, conv: Conversation) -> str | None:
     )
 
 
-async def _fire_project_id(deps: FireDeps, task: ScheduledTask) -> str | None:
+async def _fire_project(deps: FireDeps, task: ScheduledTask) -> Project | None:
     """Return the project to file a fired session into, or ``None``.
 
     A deleted project leaves the session unfiled and is cleared from the task.
@@ -2583,7 +2634,7 @@ async def _fire_project_id(deps: FireDeps, task: ScheduledTask) -> str | None:
         except Exception:
             _logger.exception("scheduled fire: task %s could not clear its project", task.id)
         return None
-    return project.id
+    return project
 
 
 def _sandbox_workspaces(task: ScheduledTask) -> list[str]:
@@ -2700,7 +2751,23 @@ async def _create_session_resources(
         worktree_root_fingerprint,
     )
 
-    launch_args, permission_labels = await _permission_mode_launch_options(deps, task)
+    agent = await asyncio.to_thread(deps.agent_store.get, task.agent_id)
+    project = await _fire_project(deps, task)
+    source = (
+        await asyncio.to_thread(deps.conversation_store.get_conversation, task.source_session_id)
+        if task.source_session_id is not None
+        else None
+    )
+    harness, harness_override = await _scheduled_launch_harness(
+        deps,
+        task,
+        agent,
+        project_harness=project.config.get("harness") if project else None,
+        source=source,
+    )
+    launch_args, permission_labels = await _permission_mode_launch_options(
+        deps, task, harness=harness, source=source
+    )
     workspace = task.workspace
     labels = {**labels, **permission_labels}
     worktree = None
@@ -2740,6 +2807,7 @@ async def _create_session_resources(
                 launch_args=launch_args,
                 workspace=workspace,
                 git_branch=worktree.branch if worktree else None,
+                project_id=project.id if project else None,
             )
         else:
             conv = await asyncio.to_thread(
@@ -2750,24 +2818,36 @@ async def _create_session_resources(
                 workspace=workspace,
                 git_branch=worktree.branch if worktree else None,
                 terminal_launch_args=launch_args,
+                harness_override=harness_override,
                 labels=labels,
-                project_id=await _fire_project_id(deps, task),
+                project_id=project.id if project else None,
             )
         reasoning_effort = task.reasoning_effort
         if reasoning_effort is None:
             reasoning_effort = await _spec_reasoning_effort(deps, task)
-        if task.model_override is not None or reasoning_effort is not None:
+        if (
+            task.model_override is not None
+            or reasoning_effort is not None
+            or conv.harness_override != harness_override
+        ):
             updated: Conversation | None = await asyncio.to_thread(
                 deps.conversation_store.update_conversation,
                 conv.id,
                 model_override=task.model_override,
                 reasoning_effort=reasoning_effort,
+                harness_override=harness_override,
             )
             if updated is not None:
                 conv = updated
+            else:
+                _logger.warning(
+                    "scheduled fire: task %s session %s launch settings were not saved",
+                    task.id,
+                    conv.id,
+                )
         # Mirror the interactive path's terminal labels after reloading overrides
         # so the returned conversation carries the Chat/Terminal presentation.
-        labels = await _presentation_labels(deps, task)
+        labels = await _presentation_labels(deps, task, harness=harness)
         if labels:
             await asyncio.to_thread(deps.conversation_store.set_labels, conv.id, labels)
             conv.labels.update(labels)
@@ -2802,6 +2882,7 @@ async def _copy_source_session_for_run(
     launch_args: list[str] | None,
     workspace: str | None,
     git_branch: str | None,
+    project_id: str | None,
 ) -> Conversation:
     """Start a run's session as a copy of the task's source session.
 
@@ -2866,7 +2947,6 @@ async def _copy_source_session_for_run(
         # The task's own MCP services replace the copy's rather than adding to
         # them, whichever selection wrote the copy's.
         dropped = dropped | session_mcp_label_keys(deps.sandbox_config, source.labels)
-    project_id = await _fire_project_id(deps, task)
     try:
         conv = await asyncio.to_thread(
             copy_session,

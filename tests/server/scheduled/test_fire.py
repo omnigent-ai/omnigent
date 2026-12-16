@@ -188,13 +188,19 @@ class FakeAgentCache:
         harness: str = "claude-native",
         reasoning_effort: str | None = None,
         permission_mode: str | None = None,
+        *,
+        executor_type: str | None = None,
     ) -> None:
         self._harness = harness
         self._reasoning_effort = reasoning_effort
         self._permission_mode = permission_mode
+        self._executor_type = executor_type
 
     def load(self, agent_id: str, bundle_location: str, **_: Any) -> _FakeLoadedAgent:
-        return _FakeLoadedAgent(self._harness, self._reasoning_effort, self._permission_mode)
+        loaded = _FakeLoadedAgent(self._harness, self._reasoning_effort, self._permission_mode)
+        if self._executor_type is not None:
+            loaded.spec.executor.type = self._executor_type
+        return loaded
 
     def load_spec(self, agent_id: str, bundle_location: str, **_: Any) -> Any:
         from omnigent.spec import AgentSpec, ExecutorSpec
@@ -391,6 +397,7 @@ class FakeConversationStore:
             host_id=kwargs.get("host_id"),
             git_branch=kwargs.get("git_branch"),
             labels=dict(kwargs.get("labels", {})),
+            harness_override=kwargs.get("harness_override"),
         )
         self.created.append(kwargs)
         return conv
@@ -970,14 +977,17 @@ async def test_every_fired_session_starts_with_the_task_mcp_services(
 
 
 class FakeProjectStore:
-    def __init__(self, existing: set[tuple[str, str | None]]) -> None:
+    def __init__(
+        self, existing: set[tuple[str, str | None]], *, config: dict[str, Any] | None = None
+    ) -> None:
         self.existing = existing
         self.lookups: list[tuple[str, str | None]] = []
+        self.config = config or {}
 
     def get(self, project_id: str, *, user_id: str | None) -> SimpleNamespace | None:
         self.lookups.append((project_id, user_id))
         found = (project_id, user_id) in self.existing
-        return SimpleNamespace(id=project_id) if found else None
+        return SimpleNamespace(id=project_id, config=self.config) if found else None
 
 
 @pytest.mark.asyncio
@@ -1478,9 +1488,20 @@ async def test_spec_reasoning_effort_seeded_at_fire() -> None:
 
 
 @pytest.mark.asyncio
-async def test_task_reasoning_effort_overrides_spec_at_fire() -> None:
+@pytest.mark.parametrize("missing_update", [False, True])
+async def test_task_reasoning_effort_overrides_spec_at_fire(
+    missing_update: bool, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
     """An explicit task effort wins over the spec default."""
     conv_store = FakeConversationStore()
+    if missing_update:
+        update = conv_store.update_conversation
+
+        def vanished(*args: Any, **kwargs: Any):
+            update(*args, **kwargs)
+            return
+
+        monkeypatch.setattr(conv_store, "update_conversation", vanished)
     store = FakeScheduledTaskStore(rows={"task_1": _task(reasoning_effort="low")})
 
     async def _launch(conv: Any, task: Any) -> None:
@@ -1495,6 +1516,12 @@ async def test_task_reasoning_effort_overrides_spec_at_fire() -> None:
 
     assert any(u.get("reasoning_effort") == "low" for u in conv_store.updated)
     assert not any(u.get("reasoning_effort") == "high" for u in conv_store.updated)
+    if missing_update:
+        assert any(
+            record.levelno == logging.WARNING
+            and "launch settings were not saved" in record.message
+            for record in caplog.records
+        )
 
 
 @pytest.mark.asyncio
@@ -1517,24 +1544,64 @@ async def test_no_reasoning_effort_when_spec_has_none() -> None:
 
 
 @pytest.mark.asyncio
-async def test_native_wrapper_task_stamps_terminal_first_labels() -> None:
+@pytest.mark.parametrize(
+    ("name", "harness", "mode", "wrapper", "project_harness", "executor_type"),
+    [
+        ("pi-native-ui", "pi-native", None, "pi-native-ui", None, None),
+        ("claude-native-ui", "codex-native", "read-only", "codex-native-ui", None, None),
+        pytest.param(
+            "assistant",
+            "claude-native",
+            "read-only",
+            "codex-native-ui",
+            "codex-native",
+            "omnigent",
+            id="project-override",
+        ),
+        pytest.param(
+            "assistant",
+            "claude-native",
+            None,
+            "claude-code-native-ui",
+            "codex-native",
+            "agents_sdk",
+            id="invalid-project-override",
+        ),
+    ],
+)
+async def test_native_wrapper_task_stamps_terminal_first_labels(
+    name: str,
+    harness: str,
+    mode: str | None,
+    wrapper: str,
+    project_harness: str | None,
+    executor_type: str | None,
+) -> None:
     """A native-CLI (Pi) automation session gets the terminal-first labels.
 
     Interactive New Chat stamps ``omnigent.ui = terminal`` + the wrapper label
     so the web UI shows the Chat/Terminal switcher; the fire path must stamp the
     same labels or the session renders Chat-only with no way to its terminal.
     """
-    from omnigent.native.native_coding_agents import PI_NATIVE_AGENT_NAME
-
     conv_store = FakeConversationStore()
-    store = FakeScheduledTaskStore(rows={"task_1": _task()})
+    store = FakeScheduledTaskStore(
+        rows={
+            "task_1": _task(
+                permission_mode=mode,
+                project_id="proj_1" if project_harness else None,
+            )
+        }
+    )
     deps = _deps(
         store,
         conversation_store=conv_store,
         agent_store=FakeAgentStore(
-            {"ag_1": _FakeAgent("ag_1", bundle_location="ag_1/hash", name=PI_NATIVE_AGENT_NAME)}
+            {"ag_1": _FakeAgent("ag_1", bundle_location="ag_1/hash", name=name)}
         ),
-        agent_cache=FakeAgentCache(harness="pi-native"),
+        agent_cache=FakeAgentCache(harness=harness, executor_type=executor_type),
+        project_store=FakeProjectStore(
+            {("proj_1", RESERVED_USER_LOCAL)}, config={"harness": project_harness}
+        ),
     )
 
     async def _launch(conv: Any, task: Any) -> None:
@@ -1546,8 +1613,18 @@ async def test_native_wrapper_task_stamps_terminal_first_labels() -> None:
 
     assert conv_store.label_writes["conv_1"] == {
         "omnigent.ui": "terminal",
-        "omnigent.wrapper": PI_NATIVE_AGENT_NAME,
+        "omnigent.wrapper": wrapper,
     }
+    assert conv_store.created[0]["harness_override"] == (
+        project_harness if executor_type == "omnigent" else None
+    )
+    if mode is not None:
+        assert conv_store.created[0]["terminal_launch_args"] == [
+            "--sandbox",
+            "read-only",
+            "--ask-for-approval",
+            "on-request",
+        ]
 
 
 @pytest.mark.asyncio
@@ -4871,7 +4948,7 @@ async def test_cancelled_session_creation_waits_for_writes_before_cleanup(
             entered.set()
             await release.wait()
 
-    async def presentation(*args: Any) -> dict[str, str]:
+    async def presentation(*args: Any, **kwargs: Any) -> dict[str, str]:
         if stage == "presentation":
             entered.set()
             await release.wait()
@@ -4886,7 +4963,7 @@ async def test_cancelled_session_creation_waits_for_writes_before_cleanup(
 
     monkeypatch.setattr(_host_worktree, "create_worktree_on_host", create_worktree)
     monkeypatch.setattr(conversations, "create_conversation", create_conversation)
-    monkeypatch.setattr(fire_mod, "_fire_project_id", project)
+    monkeypatch.setattr(fire_mod, "_fire_project", project)
     monkeypatch.setattr(fire_mod, "_presentation_labels", presentation)
     monkeypatch.setattr(helpers, "_remove_session_worktree_best_effort", remove)
     deps = _deps(

@@ -2613,7 +2613,9 @@ def _resolve_harness_impl(
         return None
 
 
-def _validated_harness_override(value: str | None, agent: Agent) -> str | None:
+def _validated_harness_override(
+    value: str | None, agent: Agent, *, agent_cache: AgentCache | None = None
+) -> str | None:
     """
     Validate + canonicalize a session-create ``harness_override``.
 
@@ -2626,6 +2628,7 @@ def _validated_harness_override(value: str | None, agent: Agent) -> str | None:
     :param value: The raw override from the request body, e.g. ``"pi"``
         or the ``"openai-agents-sdk"`` alias. ``None`` means no override.
     :param agent: The bound agent row (already fetched by the caller).
+    :param agent_cache: The caller's cache, or the runtime cache when omitted.
     :returns: The canonical id, preserving a namespaced ACP selection.
     :raises OmnigentError: ``invalid_input`` for an unknown harness, a
         non-omnigent executor type, or an unloadable agent bundle.
@@ -2654,7 +2657,7 @@ def _validated_harness_override(value: str | None, agent: Agent) -> str | None:
             code=ErrorCode.INVALID_INPUT,
         )
     try:
-        loaded = get_agent_cache().load(
+        loaded = (agent_cache if agent_cache is not None else get_agent_cache()).load(
             agent.id, agent.bundle_location, expand_env=agent.operator_authored
         )
     except (KeyError, AttributeError, ValueError, ImportError, OSError) as exc:
