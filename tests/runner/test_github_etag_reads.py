@@ -516,7 +516,8 @@ def test_an_unchanged_first_page_of_review_threads_is_reused_for_60_s(github: Fa
     github.calls.clear()
     assert _thread_read(_threads()) == "PRRT_1"
     assert github.thread_reads == 1
-    assert github.probes() == [_ISSUE, _COMMENTS]
+    # The probes run concurrently, so they're recorded in either order.
+    assert Counter(github.probes()) == Counter([_ISSUE, _COMMENTS])
     # Each asked with the ETag GitHub gave that URL, as the read's account.
     for argv, env in github.calls:
         if "--include" not in argv:
@@ -576,20 +577,10 @@ def test_a_partly_answered_first_page_isnt_kept(github: FakeGitHub) -> None:
     assert [_thread_read(_threads()) for _ in range(3)] == ["PRRT_4", "PRRT_4", "PRRT_4"]
 
 
-@pytest.mark.parametrize(
-    "failure",
-    [
-        (1, "", "gh: API rate limit exceeded for user ID 1. (HTTP 403)"),
-        (1, "HTTP/2.0 502 Bad Gateway\r\n\r\n", "gh: HTTP 502"),
-        (None, "", "timed out"),
-    ],
-    ids=["rate-limited", "server-error", "timeout"],
-)
-def test_a_failed_review_comments_probe_reads_the_threads(
-    github: FakeGitHub, failure: tuple[int | None, str, str]
-) -> None:
+def test_a_rate_limited_review_comments_probe_reads_the_threads(github: FakeGitHub) -> None:
+    # Other probe failures fall back the same way; see test_a_failed_probe_reads_as_before.
     _threads()
-    github.failures[_COMMENTS] = failure
+    github.failures[_COMMENTS] = (1, "", "gh: API rate limit exceeded for user ID 1. (HTTP 403)")
     # The read answers, though the probe didn't: the read's own rate-limit watch covers only it.
     assert _thread_read(_threads()) == "PRRT_2"
     del github.failures[_COMMENTS]
@@ -598,10 +589,11 @@ def test_a_failed_review_comments_probe_reads_the_threads(
 
 
 def test_review_threads_send_no_probe_with_the_flag_off(github: FakeGitHub) -> None:
-    _threads()
-    for stamp in (False, None):
+    assert _thread_read(_threads()) == "PRRT_1"
+    for stamp, fresh in ((False, "PRRT_2"), (None, "PRRT_3")):
         with github_resource._gh_call_count_scope() as count:
-            _threads(stamp)
+            # Off, or unstamped by an older server: each page is GitHub's answer now.
+            assert _thread_read(_threads(stamp)) == fresh
         assert Counter(command for command, _ in count.by_command.elements()) == {"api graphql": 1}
 
 
