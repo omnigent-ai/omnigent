@@ -1,11 +1,39 @@
+import { createRequire } from "node:module";
 import "@testing-library/jest-dom/vitest";
-import { cleanup, configure } from "@testing-library/react";
 import type * as ReactVirtualModule from "@tanstack/react-virtual";
+import React from "react";
+import { version as reactDomVersion } from "react-dom";
 import { afterEach, vi } from "vitest";
 
 import type * as GitHubPollFocusModule from "@/lib/githubPollFocus";
 import type * as GitHubPollIdleModule from "@/lib/githubPollIdle";
 import { abortInFlightXhrs, FetchBackedXhr, sentXhrs } from "@/test/fetchBackedXhr";
+
+const require = createRequire(import.meta.url);
+const testingLibraryRequire = createRequire(require.resolve("@testing-library/react"));
+if (!React.version.startsWith("19.") || !reactDomVersion.startsWith("19.")) {
+  throw new Error(`Vitest requires React 19: react=${React.version}, react-dom=${reactDomVersion}`);
+}
+if (
+  require(require.resolve("react")) !== React ||
+  require(require.resolve("react-dom/client")) !== require("react-dom/client")
+) {
+  throw new Error("Vitest React redirect failed: resolved React paths loaded different instances");
+}
+if (testingLibraryRequire("react") !== React) {
+  throw new Error(
+    "Vitest React redirect failed: Testing Library resolved a different React instance",
+  );
+}
+const { cleanup, configure, render } = await import("@testing-library/react");
+if (typeof document !== "undefined") {
+  function CheckReactDispatcher() {
+    React.useState(null);
+    return null;
+  }
+  render(React.createElement(CheckReactDispatcher)).unmount();
+  cleanup();
+}
 
 // The actual modules, so a file that mocks one keeps its mock and the real one still resets.
 // Loaded once here, so the reset below never waits between tests.

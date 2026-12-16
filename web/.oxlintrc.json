@@ -46,6 +46,26 @@
       {
         "paths": [
           {
+            "name": "react",
+            "importNames": ["use", "useActionState", "useOptimistic"],
+            "allowTypeImports": true,
+            "message": "The runtime still defaults to React 18; don't use React 19-only APIs."
+          },
+          {
+            "name": "react-dom",
+            "importNames": [
+              "useFormStatus",
+              "requestFormReset",
+              "preconnect",
+              "prefetchDNS",
+              "preinit",
+              "preinitModule",
+              "preload",
+              "preloadModule"
+            ],
+            "message": "The runtime still defaults to React 18; don't use React 19-only APIs."
+          },
+          {
             "name": "@/lib/host",
             "importNames": ["hostFetch"],
             "message": "Don't call hostFetch directly — use authenticatedFetch (@/lib/identity), which stamps the auth + Dicer slice-key headers so host-scoped requests reach the replica holding the session's runner tunnel. hostFetch is the low-level transport; the only allowed direct users are the authenticatedFetch choke point and the /v1/info bootstrap in capabilities.ts."
