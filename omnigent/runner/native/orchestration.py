@@ -9407,6 +9407,13 @@ def _native_terminal_start_error_payload(
             f"Native {runtime_name} terminal failed to start ({cause}); "
             f"see the runner log for details: {log_reference}"
         )
+        if os_error is not None and os_error.errno in (
+            errno.ENOSPC,
+            getattr(errno, "EDQUOT", errno.ENOSPC),
+        ):
+            message = (
+                f"{message} The host's disk is full; free disk space on the host and try again."
+            )
     return {
         "code": _NATIVE_TERMINAL_START_FAILED_CODE,
         "error_id": error_id,
