@@ -168,10 +168,9 @@
  * bypasses the runtime typography mapping. Unitless line heights scale with
  * font size: 1.6 for interface and message text, and 1.3 for captions. */
 @theme {
-  /* The mobile layout runs up to an iPad Air in landscape (1180px). The layout
-   * variants above and MOBILE_BREAKPOINT_PX in useIsMobileViewport repeat it.
-   * px, not rem: a media query's rem follows the browser's default font size,
-   * which would split these rules from the JS layout checks. */
+  /* Mobile layout up to an iPad Air in landscape (1180px); the variants above and
+   * MOBILE_BREAKPOINT_PX repeat it. px, not rem: a media query's rem follows the
+   * browser's default font size and would drift from the JS layout checks. */
   --breakpoint-md: 1181px;
   /* App-default interface/body text — every control, label, and menu item. */
   --font-weight-normal: 450;
