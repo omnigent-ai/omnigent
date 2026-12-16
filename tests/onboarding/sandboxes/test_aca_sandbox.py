@@ -175,6 +175,9 @@ def test_prepare_imports_the_host_image_once_then_reuses_it() -> None:
     imported = plane.disk_images["img-1"]
     assert imported["source"] == {"kind": "registry", "imageUrl": DEFAULT_HOST_IMAGE}
     assert imported["status"]["state"] == "Ready"
+    # ACA answers the import POST only after pulling the image, well past a normal read.
+    (import_request,) = [r for r in plane.requests if r.method == "POST"]
+    assert import_request.extensions["timeout"]["read"] >= 10 * 60
 
     second = _launcher(plane)
     second.prepare()

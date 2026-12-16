@@ -102,6 +102,8 @@ _EXEC_TIMEOUT_S = 15 * 60.0
 _CREATE_TIMEOUT_S = 5 * 60.0
 _RESUME_TIMEOUT_S = 5 * 60.0
 _DISK_IMAGE_TIMEOUT_S = 30 * 60.0
+# The import POST answers only once the image is pulled (over a minute for the host image).
+_DISK_IMAGE_IMPORT_REQUEST_TIMEOUT_S = 15 * 60.0
 _POLL_INITIAL_S = 1.0
 _POLL_MAX_S = 10.0
 _RETRY_STATUSES = frozenset({429, 502, 503, 504})
@@ -533,6 +535,7 @@ class AcaSandboxLauncher(ExecModelHostLauncher):
                 "POST",
                 "/diskimages",
                 json={"source": source, "labels": {_IMAGE_LABEL: label}},
+                timeout=_DISK_IMAGE_IMPORT_REQUEST_TIMEOUT_S,
                 retry=False,
             )
         except _AcaAPIError as exc:

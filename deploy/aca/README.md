@@ -35,51 +35,36 @@ The server needs network access to
 
 ## Create the sandbox group
 
-This Bicep file creates a sandbox group, a user-assigned identity for the
-Omnigent server, and the role assignment. Look up the role's id first, because
-it differs from the role's display name:
+Create the group, a user-assigned identity for the Omnigent server, and the role
+assignment with the Azure CLI. ARM template deployments of
+`Microsoft.App/sandboxGroups` currently fail preflight validation, so the group
+is created with a direct request:
 
 ```bash
-ROLE_ID=$(az role definition list \
-  --name "Container Apps SandboxGroup Data Owner" --query '[0].name' -o tsv)
-az deployment group create -g omnigent-sandboxes \
-  --template-file sandbox-group.bicep --parameters dataOwnerRoleId=$ROLE_ID
-```
-
-```bicep
-// sandbox-group.bicep
-param location string = resourceGroup().location
-param groupName string = 'omnigent'
-param dataOwnerRoleId string
-
-resource sandboxGroup 'Microsoft.App/sandboxGroups@2026-07-01' = {
-  name: groupName
-  location: location
-}
-
-resource serverIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = {
-  name: 'omnigent-server'
-  location: location
-}
-
-resource dataOwner 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
-  name: guid(sandboxGroup.id, serverIdentity.id, dataOwnerRoleId)
-  scope: sandboxGroup
-  properties: {
-    principalId: serverIdentity.properties.principalId
-    principalType: 'ServicePrincipal'
-    roleDefinitionId: subscriptionResourceId(
-      'Microsoft.Authorization/roleDefinitions', dataOwnerRoleId)
-  }
-}
-
-output identityClientId string = serverIdentity.properties.clientId
+SUB=$(az account show --query id -o tsv)
+az group create -n omnigent-sandboxes -l westus3
+GROUP_ID=/subscriptions/$SUB/resourceGroups/omnigent-sandboxes/providers/Microsoft.App/sandboxGroups/omnigent
+az rest --method put --url "https://management.azure.com$GROUP_ID?api-version=2026-07-01" \
+  --body '{"location": "westus3"}'
+az identity create -g omnigent-sandboxes -n omnigent-server
+az role assignment create --scope "$GROUP_ID" \
+  --role "Container Apps SandboxGroup Data Owner" \
+  --assignee-object-id "$(az identity show -g omnigent-sandboxes -n omnigent-server --query principalId -o tsv)" \
+  --assignee-principal-type ServicePrincipal
+az identity show -g omnigent-sandboxes -n omnigent-server --query clientId -o tsv
 ```
 
 Attach `omnigent-server` to the Omnigent server (for example, the Container App
 that runs it) and set its client id as `sandbox.aca.identity_client_id`. A new
 role assignment can take a few minutes to apply; until then, calls fail with
 HTTP 403.
+
+For a server on your own machine, Microsoft's
+[`aca` CLI](https://sandboxes.azure.com/docs/sandboxes/quickstart/setup-cli)
+is shorter: `aca sandboxgroup create --name omnigent --location westus3 -g
+omnigent-sandboxes` creates the group and grants your signed-in user the Data
+Owner role, and `DefaultAzureCredential` then uses your `az login`. Leave
+`identity_client_id` unset in that case.
 
 ## Server config
 
@@ -172,11 +157,13 @@ Pointing a harness at that endpoint is separate harness configuration
 
 ## Verify
 
-With the server running, run the end-to-end driver from a checkout. It reads the
-sandbox group with the `OMNIGENT_ACA_*` settings and your Azure login:
+With the server running, run the end-to-end driver from the root of a checkout.
+It reads the sandbox group with the `OMNIGENT_ACA_*` settings and your Azure
+login. Set `OMNIGENT_E2E_TOKEN` to a login token when the server requires
+sign-in:
 
 ```bash
-python tests/e2e/integrations/deploy/aca/e2e_managed.py --server https://omnigent.example.com
+python -m tests.e2e.integrations.deploy.aca.e2e_managed --server https://omnigent.example.com
 ```
 
 It checks that a launched sandbox registers, answers a turn, survives a suspend

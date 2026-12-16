@@ -9,7 +9,7 @@ identity holding the Data Owner role, to prove what the server's API cannot:
 
     OMNIGENT_ACA_SUBSCRIPTION_ID=... OMNIGENT_ACA_RESOURCE_GROUP=... \\
     OMNIGENT_ACA_SANDBOX_GROUP=... OMNIGENT_ACA_REGION=westus3 \\
-      python tests/e2e/integrations/deploy/aca/e2e_managed.py --server $SRV
+      python -m tests.e2e.integrations.deploy.aca.e2e_managed --server $SRV
 
 Each step asserts and exits non-zero on failure:
 
