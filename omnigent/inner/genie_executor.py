@@ -413,9 +413,11 @@ class GenieExecutor(CodexExecutor):
     ``~/.genie``, and never sets a model, provider, or credential.
     """
 
-    def __init__(self, *, permission_mode: str, **kwargs: Any) -> None:
+    def __init__(self, *, permission_mode: str, unattended: bool = False, **kwargs: Any) -> None:
         """
         :param permission_mode: The session's mode, e.g. ``"ask-for-approval"``.
+        :param unattended: Whether the session is an automation's, which nobody watches,
+            so an approval it can't have reviewed is refused rather than asked.
         """
         # Forced, not defaulted: a caller cannot pick genie's model or provider,
         # or hand the private home to it under codex's env var.
@@ -435,6 +437,7 @@ class GenieExecutor(CodexExecutor):
                 f"use one of {', '.join(map(repr, _GENIE_THREAD_START_SETTINGS))}"
             )
         self._permission_settings = dict(_GENIE_THREAD_START_SETTINGS[permission_mode])
+        self._unattended = unattended
 
     async def _ensure_app_session(self, *args: Any, **kwargs: Any) -> Any:
         app_session = await super()._ensure_app_session(*args, **kwargs)
@@ -454,7 +457,9 @@ class GenieExecutor(CodexExecutor):
         would leave the sandbox, so the mode asks nothing. Under Omnigent's outer sandbox
         the inner sandbox can't run, so the sandbox is ``danger-full-access`` and "on
         request" becomes ``untrusted``, which still asks for every command. "Approve for
-        me" falls back to the user when Genie's reviewer model isn't served. What Genie's
+        me" falls back to the user when Genie's reviewer model isn't served or the admin
+        policy disallows the reviewer; in an unattended (automation) session nobody would
+        answer, so it refuses instead (``never``), as ``genie exec`` does. What Genie's
         admin policy disallows is narrowed or left to Genie (:func:`_within_admin_policy`).
         """
         settings = dict(self._permission_settings)
@@ -466,14 +471,32 @@ class GenieExecutor(CodexExecutor):
         if settings.get("approvalsReviewer") == "auto_review" and not await _auto_review_available(
             session
         ):
-            logger.warning("genie: auto-review unavailable; approvals go to the user")
-            settings["approvalsReviewer"] = "user"
-        permitted = _within_admin_policy(settings, await _admin_policy(session))
+            self._no_reviewer(settings, "auto-review is unavailable")
+        allowed = await _admin_policy(session)
+        reviewers = allowed.get("approvalsReviewer")
+        if (
+            self._unattended
+            and settings.get("approvalsReviewer") == "auto_review"
+            and reviewers is not None
+            and "auto_review" not in reviewers
+        ):
+            self._no_reviewer(settings, "the admin policy disallows the reviewer")
+        permitted = _within_admin_policy(settings, allowed)
         if session._containment_confirmed:
             permitted["sandbox"] = "danger-full-access"
             if permitted.get("approvalPolicy") == "on-request":
                 permitted["approvalPolicy"] = "untrusted"
         return permitted
+
+    def _no_reviewer(self, settings: dict[str, str], why: str) -> None:
+        """Send "Approve for me" approvals to the user, or refuse them when nobody watches."""
+        if self._unattended:
+            logger.warning("genie: %s in an unattended session; approvals are refused", why)
+            settings["approvalPolicy"] = "never"
+            settings.pop("approvalsReviewer", None)
+        else:
+            logger.warning("genie: %s; approvals go to the user", why)
+            settings["approvalsReviewer"] = "user"
 
     def _app_server_elicitation_handler(self) -> CodexElicitationHandler | None:
         return self._relay_approval

@@ -45,6 +45,7 @@ from omnigent.native.permission_modes import (
     GENIE_PERMISSION_MODE_ENV,
     GENIE_UNFLAGGED_PERMISSION_MODE,
 )
+from omnigent.runner.identity import EXECUTION_SOURCE_ENV_VAR
 from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
 from omnigent.spec.types import RetryPolicy
 
@@ -127,6 +128,8 @@ def _build_genie_executor() -> Executor:
             os.environ.get(GENIE_PERMISSION_MODE_ENV, "").strip()
             or GENIE_UNFLAGGED_PERMISSION_MODE
         ),
+        # The runner exports the server's provenance; only a known automation is unattended.
+        unattended=os.environ.get(EXECUTION_SOURCE_ENV_VAR) == "automation",
         codex_path=resolve_harness_path("genie"),
         enable_web_search=_parse_truthy(_ENV_ENABLE_WEB_SEARCH, default=True),
         disable_native_tools=_parse_truthy(_ENV_DISABLE_NATIVE_TOOLS, default=False),
