@@ -7,6 +7,7 @@ import io
 import logging
 import os
 import re
+import signal
 import subprocess
 import sys
 import textwrap
@@ -1699,7 +1700,10 @@ def test_background_file_handler_writes_in_a_child_forked_mid_write(
         reader = _read_until_eof(read_fd, data)
         deadline = time.monotonic() + 30
         while os.waitpid(pid, os.WNOHANG) == (0, 0):
-            assert time.monotonic() < deadline, "forked child hung writing its record"
+            if time.monotonic() > deadline:
+                os.kill(pid, signal.SIGKILL)
+                os.waitpid(pid, 0)
+                pytest.fail("forked child hung writing its record")
             time.sleep(0.05)
         assert flush_background_log_writes(timeout_s=30)
     finally:
@@ -1723,6 +1727,38 @@ logger.addHandler(process_logging.background_file_handler(sys.argv[1], encoding=
 for _ in range(500):
     logger.info("s" * 1000)
 """
+
+
+_EXIT_WITH_SLOW_LOG_FLUSHES = """
+import io, logging, time
+from omnigent import process_logging
+
+
+class SlowFlush(io.StringIO):
+    def flush(self):
+        time.sleep(6)
+
+
+for n in range(4):
+    logging.getLogger("slow").addHandler(
+        process_logging.BackgroundFileHandler(logging.StreamHandler(SlowFlush()))
+    )
+"""
+
+
+def test_interpreter_exit_shares_one_drain_budget_across_slow_handlers() -> None:
+    """Each handler's close progresses, but together they get one exit budget."""
+    started = time.monotonic()
+    completed = subprocess.run(
+        [sys.executable, "-c", _EXIT_WITH_SLOW_LOG_FLUSHES],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    elapsed = time.monotonic() - started
+    assert completed.returncode == 0, completed.stderr
+    # Four 6 s closes take 24 s without a shared budget.
+    assert elapsed < process_logging._BACKGROUND_LOG_EXIT_DRAIN_S + 8
 
 
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs os.mkfifo")
@@ -1838,3 +1874,38 @@ def test_dict_config_closing_background_handlers_does_not_wait_on_the_writer(
     finally:
         logger.removeHandler(handler)
         handler.close()
+
+
+class _FailingOnce(io.StringIO):
+    def __init__(self) -> None:
+        super().__init__()
+        self.failures = 1
+
+    def write(self, text: str) -> int:
+        if self.failures:
+            self.failures -= 1
+            raise OSError("disk full")
+        return super().write(text)
+
+
+def test_background_writer_survives_a_failure_to_report_a_failed_write(
+    monkeypatch: pytest.MonkeyPatch, background_writer: None
+) -> None:
+    stream = _FailingOnce()
+    handler = BackgroundFileHandler(logging.StreamHandler(stream))
+    logger = logging.getLogger("tests.background_report_failure")
+    logger.propagate = False
+    logger.setLevel(logging.INFO)
+    logger.addHandler(handler)
+    try:
+        closed_stderr = io.StringIO()
+        closed_stderr.close()
+        with monkeypatch.context() as patch:
+            patch.setattr(sys, "stderr", closed_stderr)  # handleError raises ValueError
+            logger.info("lost")
+            assert flush_background_log_writes(timeout_s=5)
+        logger.info("written")
+        assert flush_background_log_writes(timeout_s=5)
+        assert stream.getvalue().splitlines() == ["written"]
+    finally:
+        logger.removeHandler(handler)

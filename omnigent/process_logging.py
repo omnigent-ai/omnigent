@@ -999,7 +999,7 @@ def _unlink_if_empty(path: Path) -> None:
     :param path: Log file to sweep, e.g. a self-allocated host log.
     """
     # Records queued for a background writer may not have reached the file yet.
-    flush_background_log_writes()
+    _drain_for_exit()
     with contextlib.suppress(OSError):
         if path.stat().st_size == 0:
             path.unlink()
@@ -1079,7 +1079,9 @@ class _BackgroundLogWriter:
                     target.handle(record)
             except Exception:  # noqa: BLE001 - an escape would end the writer thread
                 if record is not None:
-                    target.handleError(record)
+                    # Reporting can fail too, e.g. on a closed stderr.
+                    with contextlib.suppress(Exception):
+                        target.handleError(record)
 
     def drain(self, timeout_s: float) -> bool:
         """Wait up to *timeout_s* for every queued record to be written.
@@ -1173,6 +1175,27 @@ def flush_background_log_writes(timeout_s: float = _BACKGROUND_LOG_EXIT_DRAIN_S)
     return writer is None or writer.drain(timeout_s)
 
 
+_exiting = False
+_exit_drain_deadline: float | None = None
+
+
+def _note_exit_started() -> None:
+    global _exiting
+    _exiting = True
+
+
+# Runs before logging.shutdown, which logging registered earlier.
+atexit.register(_note_exit_started)
+
+
+def _drain_for_exit() -> bool:
+    """Drain within :data:`_BACKGROUND_LOG_EXIT_DRAIN_S` shared by every exit-time drain."""
+    global _exit_drain_deadline
+    if _exit_drain_deadline is None:
+        _exit_drain_deadline = time.monotonic() + _BACKGROUND_LOG_EXIT_DRAIN_S
+    return flush_background_log_writes(max(0.0, _exit_drain_deadline - time.monotonic()))
+
+
 def _skip_at_logging_shutdown(target: logging.Handler) -> None:
     """Leave closing *target* to its :class:`BackgroundFileHandler`.
 
@@ -1192,11 +1215,13 @@ class BackgroundFileHandler(logging.handlers.QueueHandler):
     write blocks the loop for the device's latency. This handler formats the
     record with the target's formatter (and applies its filters) where it was
     logged, so the bytes are the same as before, and queues the text for the
-    process's one :class:`_BackgroundLogWriter`. Nothing is dropped.
+    process's one :class:`_BackgroundLogWriter`. Records wait in memory while
+    the disk is stalled; none is dropped while the process runs.
 
     Closing this handler closes *target* once its queued records are written,
-    waiting at most :data:`_BACKGROUND_LOG_EXIT_DRAIN_S`, so interpreter exit
-    does not hang on a stalled disk.
+    waiting at most :data:`_BACKGROUND_LOG_EXIT_DRAIN_S`. At interpreter exit
+    that budget is shared by every handler, and records the disk has not taken
+    by then are abandoned, so exit does not hang on a stalled disk.
     """
 
     def __init__(self, target: logging.Handler) -> None:
@@ -1225,7 +1250,8 @@ class BackgroundFileHandler(logging.handlers.QueueHandler):
         else:
             writer = _running_background_writer()
             writer.put(self.target, None)
-            if writer.drain(_BACKGROUND_LOG_EXIT_DRAIN_S):
+            drained = _drain_for_exit() if _exiting else writer.drain(_BACKGROUND_LOG_EXIT_DRAIN_S)
+            if drained:
                 # The writer is idle, so this does not wait on it.
                 self.target.close()
         super().close()
