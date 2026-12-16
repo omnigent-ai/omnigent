@@ -906,6 +906,8 @@ the header menu), and each place is a separate entry point.
   them. If the proposals fail to load, the alert's **Try again** reads them again
   and lists them. Proposals still listed after an Accept are marked as predating
   it and can't be accepted (`web/src/projectHome/FactoryMandateDialog.test.tsx`).
+  One a newer proposal from the same session replaced offers only **Dismiss**, as
+  in the chat card, and the server refuses to accept it.
   While proposals wait, the owner and Managers see their count on the menu's
   **Edit mandate** and on Rules → Mandate's **Edit mandate**, and a dot on ⋯; the
   count re-reads every minute and clears as each one is accepted or dismissed.
@@ -922,7 +924,17 @@ the header menu), and each place is a separate entry point.
   id unknown to the project, stays a code block, and the `mandate_propose` call
   stays a tool row
   (`web/src/components/blocks/MandateProposalCard.test.tsx`). Resolving it in either
-  place updates both.
+  place updates both, and coming back to the chat re-reads it, at most every 30
+  seconds, so another viewer's outcome or a newer proposal shows.
+  When the Lead finishes setting up the project, its reply can carry a `factory-team`
+  block (`{"title"?, "roles": [{"id", "summary"}]}`, same module) that its chat draws as
+  a team card: a row per role with its current name, avatar, harness badge and the
+  block's one-line summary, which wraps in full. A row opens the role's chat in the
+  project's side panel, and the owner and Managers also get **Edit**, which opens the
+  role in Rules → Agent teams. A retired role or one without a session says so on its
+  name's line. An invalid block, a role not on the session's project's team, an
+  unreadable team or a project without beta stays a code block
+  (`web/src/components/blocks/FactoryTeamCard.test.tsx`).
   Lane headers show each stage's color, icon and, on hover, its instructions. Editors
   drag a card to another lane to move it (the ticket's Stage picker stays the
   keyboard way). **Collapse** shrinks a lane to a strip, remembered per project;
@@ -952,6 +964,12 @@ the header menu), and each place is a separate entry point.
   floating new-session composer with its toolbar **Close** control or Escape;
   dismissal returns to the board without starting a session. Phones use the
   existing full-screen composer.
+  Personal project boards show one card per session family by default, in its
+  most urgent member's lane with an "N nested" note. Turn on **Cards for nested
+  sessions** in Settings → General → Projects (per device, off by default) to
+  give each nested session its own card in its own lane, naming its family head;
+  open boards regroup at once (`web/src/projectHome/projectKanban.test.ts`,
+  `tests/e2e_ui/sessions/test_project_kanban_nested_cards.py`).
 
 - For an opted-in Factory project with automations on, choose **Automations** in the
   board's tool rail (`?tool=automations`), or on a phone open the project's ⋯ menu and

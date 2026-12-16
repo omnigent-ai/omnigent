@@ -6877,6 +6877,8 @@ def test_build_runner_env_allowlists_host_env_and_strips_secrets(tmp_path: Path)
         "AWS_SECRET_ACCESS_KEY": "aws-secret",
         "SOME_RANDOM_VAR": "x",
         "OMNIGENT_CLAUDE_SDK_NO_SANDBOX": "1",
+        "OMNIGENT_CLAUDE_CONFIG_EDIT_GUARD_ENABLED": "0",
+        "OMNIGENT_GOOSE_APPROVAL_GUARD": "0",
         "OMNIGENT_CLAUDE_CODE_ENTRYPOINT": "gateway-client",
         "KUBECONFIG": "/home/alice/.kube/config",
         "SSH_AUTH_SOCK": "/private/tmp/com.apple.launchd.7Qk/Listeners",
@@ -6940,6 +6942,8 @@ def test_build_runner_env_allowlists_host_env_and_strips_secrets(tmp_path: Path)
     # must reach the runner without also forcing
     # ``OMNIGENT_RUNNER_ENV_PASSTHROUGH=OMNIGENT_CLAUDE_SDK_NO_SANDBOX``.
     assert env["OMNIGENT_CLAUDE_SDK_NO_SANDBOX"] == "1"
+    assert env["OMNIGENT_CLAUDE_CONFIG_EDIT_GUARD_ENABLED"] == "0"
+    assert env["OMNIGENT_GOOSE_APPROVAL_GUARD"] == "0"
     # The claude-sdk harness sends this as the Claude CLI entrypoint.
     assert env["OMNIGENT_CLAUDE_CODE_ENTRYPOINT"] == "gateway-client"
     # The executor must read the same MCP sign-in status file the host lists.
@@ -13606,11 +13610,12 @@ def test_host_reads_github_under_the_servers_read_budget_stamp(
     monkeypatch.setattr(github_resource, "_pr_token", lambda *_a: None)
     seen: list[tuple[bool, bool]] = []
 
-    def gh(*_args: object, **_kwargs: object) -> tuple[int, str, str]:
+    # Only the gh process is faked, so the real ``_gh`` and everything above it run.
+    def gh_process(_argv: list[str], **_kwargs: object) -> tuple[int, str, str]:
         seen.append((pr_resource.github_read_budget_on(), github_etag_reads.enabled()))
         return 0, "{}", ""
 
-    monkeypatch.setattr(github_resource, "_gh", gh)
+    monkeypatch.setattr(github_resource, "_run", gh_process)
     host = _make_host_process()
     stamped = {
         "pr_url": "https://github.com/example/one/pull/42",

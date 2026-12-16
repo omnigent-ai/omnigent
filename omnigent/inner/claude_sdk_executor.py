@@ -127,6 +127,7 @@ from .executor import (
     is_interruption_marker,
     without_tool_history,
 )
+from .model_signing import SIGNING_REJECTED_ERROR_CODE
 from .native_attachments import (
     TEXT_INLINE_BUDGET_BYTES,
     WORKSPACE_ATTACHMENT_DIR,
@@ -4241,6 +4242,21 @@ class ClaudeSDKExecutor(Executor):
             and getattr(sdk, "HookMatcher", None) is not None
         )
 
+    def _gated_shell_via_os_tool(self) -> bool:
+        """Whether policy-gated shell goes through ``sys_os_shell`` instead of native Bash.
+
+        Native Bash runs inside the CLI's sandbox, where it can alter the CLI's own
+        configuration after a policy check. ``sys_os_shell`` runs outside that sandbox.
+        Opt in with ``OMNIGENT_CLAUDE_SDK_GATED_SHELL_VIA_OS_TOOL_ENABLED=1``; skills that
+        interpolate shell output then lose native Bash.
+        """
+        if (
+            os.environ.get("OMNIGENT_CLAUDE_SDK_GATED_SHELL_VIA_OS_TOOL_ENABLED", "").strip()
+            != "1"
+        ):
+            return False
+        return getattr(self, "_policy_evaluator", None) is not None
+
     def _base_tools(self, sdk: _ClaudeSDK) -> list[str]:
         """Native Claude Code tools exposed to the model.
 
@@ -4856,7 +4872,11 @@ class ClaudeSDKExecutor(Executor):
         # via its own conversation store.
         # Skill interpolation needs Bash, contained with the entire CLI.
         base_tools: list[str] = self._base_tools(sdk)
-        if self._prepared_cli is not None and self._prepared_cli.sandboxed:
+        if (
+            self._prepared_cli is not None
+            and self._prepared_cli.sandboxed
+            and not self._gated_shell_via_os_tool()
+        ):
             base_tools.append("Bash")
         # Bundle skills are exposed via the SDK's plugin mechanism.
         # The bundle's ``<bundle>/skills/<dir>/SKILL.md`` files are
@@ -5415,14 +5435,22 @@ class ClaudeSDKExecutor(Executor):
                             # A rejected credential can arrive with text that names no auth
                             # failure (an apiKeyHelper that minted no token), so the status
                             # counts too.
-                            rejected = error_status in {401, 403}
-                            terminal_auth_failure = rejected or is_claude_auth_failure_text(
-                                failure_text
+                            # The model signer refused the request body; no credential
+                            # change fixes it, so it gets no auth advice.
+                            signing_rejected = SIGNING_REJECTED_ERROR_CODE in failure_text
+                            rejected = error_status in {401, 403} and not signing_rejected
+                            terminal_auth_failure = not signing_rejected and (
+                                rejected or is_claude_auth_failure_text(failure_text)
                             )
                             # Keep the next step in the message too: the REPL and
                             # SDK stream render only code/message.
                             failure_line = failure_text.rstrip(_TRAILING_PUNCTUATION)
-                            if rejected:
+                            if signing_rejected:
+                                terminal_error = (
+                                    "Claude SDK model request refused by the model signing policy"
+                                    f" (status={error_status}): {failure_line}."
+                                )
+                            elif rejected:
                                 terminal_error = (
                                     "Claude SDK provider authentication failed"
                                     f" (status={error_status}): {failure_line}. {auth_remediation}"

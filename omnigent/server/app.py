@@ -1446,8 +1446,14 @@ def _resolve_audit_route(request: Request) -> tuple[str, str, str | None]:
     route (or ``/v1/sessions`` list) resolves to a null session id. Returns
     ``("unmatched", "<unmatched>", None)`` when nothing matches.
     """
+    route_path = get_route_path(request.scope)
+    standard_route_types = (Route, APIRoute)
     for route in request.app.router.routes:
         try:
+            # Standard misses need neither a child scope nor another routed-path read.
+            # Custom route types retain their own matching behavior.
+            if type(route) in standard_route_types and route.path_regex.match(route_path) is None:
+                continue
             match, child_scope = route.matches(request.scope)
         except Exception:  # noqa: BLE001 — route matching must never fail a request
             continue
@@ -2993,10 +2999,33 @@ def create_app(
                     server_metrics, otel_publisher=server_metrics_otel
                 )
             )
+            # Ticket writes here record automation occurrences from their own request tasks, so
+            # the project plane configures triggers without a ticket listener or worker thread.
+            # A project plane without Factory has nothing to record.
+            factory = app_inst.state.factory
+            if factory is not None:
+                session_triggers.configure(
+                    scheduled_task_store
+                    if automations_enabled and automations_v2_enabled
+                    else None,
+                    # The factory holds the plane-guarded conversation store.
+                    factory.conversation_store,
+                    permission_store,
+                    factory_runtime=factory,
+                    is_enabled=lambda: app_inst.state.feature_flags.enabled(
+                        Feature.SESSION_TRIGGERS
+                    ),
+                    listen_for_tickets=False,
+                    # The session scheduler's own derivation, so both planes size the cap alike.
+                    groups_events=(
+                        scheduled_task_dispatch or ScheduledTaskDispatchHooks()
+                    ).groups_events,
+                )
             try:
                 with monitor_event_loop():
                     yield
             finally:
+                session_triggers.configure(None)
                 metrics_publish_task.cancel()
                 with suppress(asyncio.CancelledError):
                     await metrics_publish_task
@@ -3772,6 +3801,27 @@ def create_app(
         if plane == "project"
         else app.state.role_session_create
     )
+    # Wherever ticket writes are served: plans a write's events right after commit, with the
+    # outbox's settings, so a turn goes through turn_delivery without waiting for the outbox.
+    # Deployments whose outbox can't read a project's events outside a request rely on this,
+    # and in `all` the outbox settles anything the push leaves.
+    app.state.factory_push = (
+        FactoryNotifications(
+            app.state.factory,
+            deliver_factory_turn,
+            owner_scope=factory_owner_scope,
+            batch_writes_enabled=lambda: deployment_gate_enabled(
+                lambda: app.state.feature_flags.enabled(Feature.FACTORY_DIGEST_WRITES),
+                "factory_digest_writes",
+            ),
+            background_enabled=lambda: deployment_gate_enabled(
+                app.state.factory_background_gate, "factory_background_gate"
+            ),
+        )
+        if plane != "session" and app.state.factory is not None
+        else None
+    )
+
     queues = (startup_inputs, factory_inputs)
     for inputs in {id(queue): queue for queue in queues if queue is not None}.values():
         inputs.session_access = app.state.factory

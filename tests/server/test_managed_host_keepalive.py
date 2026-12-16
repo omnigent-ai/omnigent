@@ -2,8 +2,8 @@
 
 Covers the resolution chain (runner -> session -> host -> provider), the
 per-runner rate limit, and the two skip paths (provider can't extend, host has
-no sandbox). Stubs stand in for the stores/deployment: the module only reads a
-few attributes off each, so a real store would add setup without adding cover.
+no sandbox). Database-backed coverage checks the keepalive's read budget;
+provider and failure scenarios use stub stores and launchers.
 """
 
 from __future__ import annotations
@@ -18,6 +18,9 @@ import pytest
 
 from omnigent.onboarding.sandboxes.base import SandboxCapabilityError
 from omnigent.server import managed_host_keepalive
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.host_store import HostStore
+from tests._helpers.statements import recorded_statements
 from tests.budgets import budget
 
 
@@ -43,7 +46,7 @@ def _wire(
 ) -> None:
     """Point the module at stub stores returning one session on *host_id*."""
     conversations = SimpleNamespace(
-        list_conversations_by_runner_id=lambda _rid: [SimpleNamespace(host_id=host_id)]
+        list_conversations_by_runner_id=lambda _rid, **_kwargs: [SimpleNamespace(host_id=host_id)]
     )
     hosts = SimpleNamespace(get_host=lambda _hid: host)
     deployment = SimpleNamespace(
@@ -54,15 +57,30 @@ def _wire(
     monkeypatch.setattr(managed_host_keepalive, "_sandbox_config", deployment)
 
 
-def test_extends_the_hosts_sandbox(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_extends_the_hosts_sandbox(monkeypatch: pytest.MonkeyPatch, db_uri: str) -> None:
     launcher = _Launcher()
+    host_id = "a" * 32
+    HostStore(db_uri).upsert_on_connect(host_id, "sandbox-host", "alice")
+    conversations = SqlAlchemyConversationStore(db_uri)
+    conversation = conversations.create_conversation(
+        runner_id="r1",
+        host_id=host_id,
+        workspace="/workspace",
+        labels={"note": "not needed for keepalive"},
+    )
     _wire(
         monkeypatch,
         launcher=launcher,
         host=SimpleNamespace(user_id="alice", sandbox_id="sbx1", sandbox_provider="modal"),
     )
-    managed_host_keepalive._keep_alive_for_runner("r1")
+    monkeypatch.setattr(managed_host_keepalive, "_conversation_store", conversations)
+    with recorded_statements(engines=[conversations._engine]) as statements:
+        managed_host_keepalive._keep_alive_for_runner("r1")
     assert launcher.calls == ["sbx1"]
+    reads = [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]
+    assert len(reads) == 2, reads
+    assert not any("conversation_labels" in sql for sql in reads), reads
+    assert conversations.list_conversations_by_runner_id("r1")[0] == conversation
 
 
 def test_provider_without_keep_alive_is_skipped(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -78,7 +96,7 @@ def test_provider_without_keep_alive_is_skipped(monkeypatch: pytest.MonkeyPatch)
 
 
 def test_store_failure_never_propagates(monkeypatch: pytest.MonkeyPatch) -> None:
-    def _boom(_rid: str) -> list[object]:
+    def _boom(_rid: str, **_kwargs: object) -> list[object]:
         raise RuntimeError("db down")
 
     monkeypatch.setattr(
@@ -181,7 +199,7 @@ def test_a_host_on_an_unoffered_provider_is_skipped(
     """
     launcher = _Launcher()
     conversations = SimpleNamespace(
-        list_conversations_by_runner_id=lambda _rid: [SimpleNamespace(host_id="host1")]
+        list_conversations_by_runner_id=lambda _rid, **_kwargs: [SimpleNamespace(host_id="host1")]
     )
     hosts = SimpleNamespace(
         get_host=lambda _hid: SimpleNamespace(

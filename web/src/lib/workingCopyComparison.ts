@@ -94,7 +94,7 @@ export interface ComparisonProblem {
   shallow?: boolean;
   /** For a typed comparison, the field whose revision is the problem. */
   field?: RevisionField;
-  /** The host's own words, such as Git's last error line. */
+  /** The host's own words, such as the command and exit code or the problem Git reported. */
   detail?: string;
 }
 

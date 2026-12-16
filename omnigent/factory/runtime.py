@@ -21,7 +21,8 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Collection, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from itertools import batched
@@ -169,14 +170,39 @@ class IdentitySessionLive(OmnigentError):
         self.session_id = session_id
 
 
+_TICKET_WRITE_CHANGES: contextvars.ContextVar[list[TicketActivityChange] | None] = (
+    contextvars.ContextVar("factory_ticket_write_changes", default=None)
+)
+
+
+@contextmanager
+def collect_ticket_writes() -> Iterator[list[TicketActivityChange]]:
+    """Collect the ticket writes this context records, for work to run after its response.
+
+    Worker threads started from this context share the list, so writes made in
+    ``asyncio.to_thread`` are collected too.
+    """
+    changes: list[TicketActivityChange] = []
+    token = _TICKET_WRITE_CHANGES.set(changes)
+    try:
+        yield changes
+    finally:
+        _TICKET_WRITE_CHANGES.reset(token)
+
+
 @dataclass(frozen=True)
 class TicketActivityChange:
-    """A committed ticket write; only a hint to recheck authorized state."""
+    """A committed ticket write; a hint to recheck authorized state.
+
+    :param events: The events the write recorded, when its writer has them. The
+        project plane plans these right after commit; other listeners ignore them.
+    """
 
     workspace_id: int
     project_id: str
     ticket_id: str
     position: int
+    events: tuple[TicketEvent, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1022,14 +1048,20 @@ class FactoryRuntime:
 
         return remove
 
-    def ticket_events_written(self, ticket: Ticket | TicketEvent) -> None:
-        """Tell the listeners a ticket write recorded activity. Runs no query."""
+    def ticket_events_written(
+        self, ticket: Ticket | TicketEvent, events: Sequence[TicketEvent] = ()
+    ) -> None:
+        """Tell the listeners a ticket write recorded activity, and its *events*. Runs no query."""
         change = TicketActivityChange(
             current_workspace_id(),
             ticket.project_id,
             ticket.ticket_id if isinstance(ticket, TicketEvent) else ticket.id,
             ticket.position if isinstance(ticket, TicketEvent) else ticket.next_event_position - 1,
+            tuple(events),
         )
+        collected = _TICKET_WRITE_CHANGES.get()
+        if collected is not None and change.events:
+            collected.append(change)
         with self._lock:
             listeners = tuple(self._ticket_listeners)
         for listener in listeners:

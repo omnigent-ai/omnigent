@@ -311,6 +311,71 @@ async def test_list_sessions_pagination(
     assert len(body["data"]) == 1
 
 
+@pytest.mark.parametrize("count", [0, 30])
+@pytest.mark.usefixtures("distinct_store_clock")
+async def test_list_sessions_renders_json_ready_rows_without_reencoding(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    count: int,
+) -> None:
+    from fastapi import routing
+    from fastapi.responses import JSONResponse
+
+    agent_id = generate_agent_id()
+    SqlAlchemyAgentStore(db_uri).create(
+        agent_id, name="encoding-agent", bundle_location="test:///bundle"
+    )
+    store = SqlAlchemyConversationStore(db_uri)
+    labels = {
+        "note": 'caf\u00e9 \u2603 "quoted" \\ slash\nnew line',
+        "_sa_hidden": "omitted",
+        "_sample": "also omitted",
+        "_SA_visible": "kept",
+    }
+    created = [
+        store.create_conversation(
+            agent_id=agent_id, title=f"Review \u00e9quipe {index}", labels=labels
+        )
+        for index in range(count)
+    ]
+    encoded: list[object] = []
+    encode = routing.jsonable_encoder
+
+    def record_encoding(value: object, **kwargs: Any) -> Any:
+        encoded.append(value)
+        return encode(value, **kwargs)
+
+    # Spy on the real encoder: every extra traversal multiplies with page size.
+    monkeypatch.setattr(routing, "jsonable_encoder", record_encoding)
+    response = await client.get("/v1/sessions", params={"limit": 20})
+    assert response.status_code == 200, response.text
+    assert response.headers["content-type"] == "application/json"
+    page = response.json()
+    expected = list(reversed(created))[:20]
+    assert [row["id"] for row in page["data"]] == [conv.id for conv in expected]
+    assert page["object"] == "list"
+    assert page["first_id"] == (expected[0].id if expected else None)
+    assert page["last_id"] == (expected[-1].id if expected else None)
+    assert page["has_more"] is (count > 20)
+    assert page["page_boundary"] == (
+        {
+            "id": expected[-1].id,
+            "created_at": expected[-1].created_at,
+            "updated_at": expected[-1].updated_at,
+        }
+        if expected
+        else None
+    )
+    for row, conv in zip(page["data"], expected, strict=True):
+        assert row["title"] == conv.title
+        assert row["labels"] == {"note": labels["note"], "_SA_visible": "kept"}
+        assert "runner_id" not in row
+        assert "family" not in row
+    assert response.content == JSONResponse(page).body
+    assert encoded == []
+
+
 _SIDEBAR_LIST_PARAMS = {"order": "desc", "sort_by": "updated_at", "visibility": "mine"}
 
 
