@@ -112,6 +112,64 @@ def prefix_folded_model_id(model: str) -> str:
     return bare
 
 
+def qualified_claude_namesake(model: str, rows: Iterable[Mapping[str, Any]]) -> str | None:
+    """Return the unique cross-``system.ai`` namesake of *model* in *rows*.
+
+    A ``system.ai.<model>`` pick matches a listed ``<cat>.<sch>.<model>`` with the
+    same last segment, and the reverse; two other namespaces never match, since a
+    workspace can register its own service under a reused name. The result is the
+    matching wire ``model``, otherwise the matching picker ``id``. Suffixes such
+    as ``[1m]`` and ``-with-guardrails`` must match exactly. ``None`` when the pick
+    is not three-part, is itself listed, or has zero or several namesakes.
+
+    :param model: A saved pick, e.g. ``"system.ai.claude-haiku-5-5"``.
+    :param rows: Catalog rows, e.g. ``[{"id": "haiku", "model": "cat.sch.claude-haiku-5-5"}]``.
+    :returns: The namesake's launch spelling, or ``None``.
+    """
+    pick_parts = model.split(".")
+    if len(pick_parts) != 3 or not all(part.strip() for part in pick_parts):
+        return None
+    match: str | None = None
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        values = (row.get("id"), row.get("model"))
+        if model in values:
+            return None
+        # Wire model first: when both spellings match, ``--model`` takes the wire id.
+        matched = [
+            value
+            for value in (row.get("model"), row.get("id"))
+            if _is_eligible_namesake(value, model)
+        ]
+        if not matched:
+            continue
+        if match is not None:
+            return None
+        match = str(matched[0]).strip()
+    return match
+
+
+def _is_eligible_namesake(value: object, model: str) -> bool:
+    """Whether *value* is a namesake of the three-part *model* in the allowed direction.
+
+    The same last segment is required, and exactly one of the two names must sit
+    in the ``system.ai`` namespace (see :func:`qualified_claude_namesake`).
+    """
+    if not isinstance(value, str):
+        return False
+    parts = value.split(".")
+    model_parts = model.split(".")
+    if len(parts) != 3 or not all(part.strip() for part in parts) or parts[2] != model_parts[2]:
+        return False
+    value_is_system = parts[:2] == _SYSTEM_AI_NAMESPACE
+    pick_is_system = model_parts[:2] == _SYSTEM_AI_NAMESPACE
+    return value_is_system != pick_is_system
+
+
+_SYSTEM_AI_NAMESPACE = ["system", "ai"]
+
+
 def normalized_model_id(model: str) -> str:
     """Lower-case a model id, dropping catalog prefix and ``[1m]`` suffix.
 

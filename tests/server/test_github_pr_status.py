@@ -492,6 +492,152 @@ async def test_a_secondary_rate_limit_pauses_public_reads_for_its_retry_after() 
     assert seen == [f"/{PR_PATH}"]
 
 
+@pytest.mark.parametrize(
+    ("status_code", "headers", "pause_s"),
+    [
+        (403, {"x-ratelimit-remaining": "0", "x-ratelimit-reset": "1120"}, 120.0),
+        (403, {"retry-after": "120"}, 120.0),
+        (429, {"retry-after": "120"}, 120.0),
+        (429, {}, 60.0),
+        (429, {"retry-after": "invalid"}, 60.0),
+        (429, {"retry-after": "nan"}, 60.0),
+        (429, {"retry-after": "inf"}, 60.0),
+        (429, {"retry-after": "-1"}, 60.0),
+        (429, {"retry-after": "99999"}, 3600.0),
+        (403, {"x-ratelimit-remaining": "0", "x-ratelimit-reset": "999"}, 60.0),
+    ],
+    ids=[
+        "primary",
+        "secondary",
+        "too-many-requests",
+        "missing",
+        "invalid",
+        "nan",
+        "infinite",
+        "negative",
+        "bounded",
+        "expired",
+    ],
+)
+async def test_authenticated_polls_wait_for_the_accounts_rate_limit_then_resume(
+    monkeypatch: pytest.MonkeyPatch,
+    status_code: int,
+    headers: dict[str, str],
+    pause_s: float,
+) -> None:
+    monkeypatch.setattr(github_pr_status.time, "time", lambda: 1000.0)
+    clock = [50.0]
+    limited = True
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.path)
+        assert request.headers["Authorization"] == "Bearer example-token"
+        return (
+            httpx.Response(status_code, headers=headers)
+            if limited
+            else httpx.Response(200, json=_pr(state="closed"))
+        )
+
+    kwargs = {
+        "scope": "user:alice",
+        "token": "example-token",
+        "transport": _github(handler),
+        "now": lambda: clock[0],
+    }
+    assert (await _one(**kwargs) or {})["reason"] == "rate_limited"
+    limited = False
+    clock[0] = 50.0 + pause_s - 0.001
+    other = "https://github.com/example/other/pull/8"
+    assert (await _one(other, **kwargs) or {})["reason"] == "rate_limited"
+    assert seen == [f"/{PR_PATH}"]
+    clock[0] = 50.0 + pause_s
+    assert (await _one(**kwargs) or {})["state"] == "CLOSED"
+    assert seen == [f"/{PR_PATH}"] * 2
+
+
+async def test_authenticated_rate_limits_stop_queued_and_later_dependency_reads() -> None:
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.path)
+        return httpx.Response(429, headers={"retry-after": "120"})
+
+    urls = [f"https://github.com/example/repo/pull/{number}" for number in range(1, 11)]
+    kwargs = {"scope": "user:alice", "token": "example-token", "transport": _github(handler)}
+    statuses = await github_pr_status.pull_request_statuses(urls, **kwargs)
+    assert [status["url"] for status in statuses] == urls
+    assert all(status["reason"] == "rate_limited" for status in statuses)
+    assert len(seen) <= github_pr_status._CONCURRENT_READS
+    sent = len(seen)
+    assert (await _one(**kwargs) or {})["reason"] == "rate_limited"
+    assert len(seen) == sent
+
+
+@pytest.mark.parametrize(
+    ("other_workspace", "other_scope", "other_token"),
+    [(2, "user:alice", "reader"), (1, "user:bob", "reader"), (1, PUBLIC, None)],
+    ids=["workspace", "account", "public"],
+)
+async def test_an_accounts_rate_limit_does_not_pause_other_readers(
+    other_workspace: int, other_scope: str, other_token: str | None
+) -> None:
+    seen: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        auth = request.headers.get("Authorization")
+        seen.append(auth)
+        return (
+            httpx.Response(429, headers={"retry-after": "120"})
+            if auth == "Bearer limited"
+            else httpx.Response(200, json=_pr(state="closed"))
+        )
+
+    transport = _github(handler)
+    try:
+        with workspace_scope(1):
+            assert (await _one(scope="user:alice", token="limited", transport=transport) or {})[
+                "reason"
+            ] == "rate_limited"
+        with workspace_scope(other_workspace):
+            result = await _one(scope=other_scope, token=other_token, transport=transport)
+            assert result is not None and result["state"] == "CLOSED"
+        with workspace_scope(1):
+            assert (await _one(scope="user:alice", token="limited", transport=transport) or {})[
+                "reason"
+            ] == "rate_limited"
+        assert seen == ["Bearer limited", f"Bearer {other_token}" if other_token else None]
+    finally:
+        for workspace_id in (1, 2):
+            with workspace_scope(workspace_id):
+                github_pr_status.clear_cache()
+
+
+@pytest.mark.parametrize("status_code", [401, 403, 404, 502])
+async def test_non_rate_limit_failures_do_not_pause_the_accounts_other_reads(
+    status_code: int,
+) -> None:
+    seen: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        auth = request.headers.get("Authorization")
+        seen.append(auth)
+        return (
+            httpx.Response(status_code) if auth else httpx.Response(200, json=_pr(state="closed"))
+        )
+
+    transport = _github(handler)
+    for url in (URL, "https://github.com/example/other/pull/8"):
+        status = await _one(url, scope="user:alice", token="example-token", transport=transport)
+        assert status is not None
+        if status_code == 502:
+            assert status["reason"] == "provider_error"
+        else:
+            assert status["state"] == "CLOSED"
+    expected = ["Bearer example-token"] if status_code == 502 else ["Bearer example-token", None]
+    assert seen == expected * 2
+
+
 class _Connections:
     """Stored GitHub connections; a refresh would need a client, which none of these get."""
 

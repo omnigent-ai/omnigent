@@ -13,6 +13,7 @@ The grant-specific behaviour lives in ``test_device_auth.py`` and
 
 from __future__ import annotations
 
+import random
 from collections.abc import ItemsView
 from pathlib import Path
 
@@ -70,6 +71,49 @@ def test_sliding_window_allows_up_to_the_ceiling_then_refuses() -> None:
     assert [limiter.allow("ip", 1000.0) for _ in range(4)] == [True, True, True, False]
     # A key whose hits have aged out is admitted again.
     assert limiter.allow("ip", 1061.0) is True
+
+
+def test_saturated_limiter_reuses_unexpired_timestamps() -> None:
+    """Rejected requests need not copy the full accepted-event window."""
+    limiter = SlidingWindowRateLimiter(2048, 60, 10)
+    for _ in range(2048):
+        assert limiter.allow("ip", 1000.0)
+    retained = limiter._hits["ip"]
+    for _ in range(128):
+        assert limiter.allow("ip", 1001.0) is False
+        assert limiter._hits["ip"] is retained
+    assert len(retained) == 2048
+
+
+@pytest.mark.parametrize("maximum", [0, 1, 3, 64])
+def test_sliding_window_matches_accepted_events_after_clock_changes(maximum: int) -> None:
+    """Expiry follows timestamps even when a live key's clock moves backwards."""
+    limiter = SlidingWindowRateLimiter(maximum, 60, 10)
+    accepted: dict[str, list[float]] = {}
+    generator = random.Random(429)
+    now = 1000.0
+    for _ in range(1000):
+        now += generator.choice((-120.0, -1.0, 0.0, 0.001, 1.0, 60.0, 120.0))
+        key = f"ip-{generator.randrange(3)}"
+        retained = [stamp for stamp in accepted.get(key, ()) if stamp > now - 60]
+        expected = len(retained) < maximum
+        assert limiter.allow(key, now) is expected
+        if expected:
+            retained.append(now)
+        accepted[key] = retained
+        assert sorted(limiter._hits[key]) == sorted(retained)
+
+
+def test_existing_key_expires_older_hits_after_clock_rollback() -> None:
+    limiter = SlidingWindowRateLimiter(3, 60, 10)
+    assert limiter.allow("ip", 1000.0)
+    assert limiter.allow("ip", 1030.0)
+    assert limiter.allow("ip", 1010.0)
+    assert limiter.allow("ip", 1060.0)
+    assert limiter.allow("ip", 1069.999) is False
+    assert limiter.allow("ip", 1070.0)
+    assert limiter.allow("ip", 1089.999) is False
+    assert limiter.allow("ip", 1090.0)
 
 
 def test_full_limiter_does_not_rescan_live_keys_on_every_unknown_key() -> None:
