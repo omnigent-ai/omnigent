@@ -2412,6 +2412,47 @@ describe("SettingsPage", () => {
     expect(screen.getByRole("textbox", { name: "Databricks workspace host" })).toBeInTheDocument();
   });
 
+  it("shows the CLI command instead of Connect GitHub when only token import is on", async () => {
+    mocks.enabledConnections = ["github"];
+    vi.mocked(fetchGithubStatus).mockResolvedValueOnce({
+      enabled: true,
+      connected: false,
+      login: null,
+      scopes: null,
+      connected_at: null,
+      install_url: null,
+      source: null,
+      app_connect: false,
+      token_import: true,
+    });
+    renderPage("/settings/integrations");
+    expect(await screen.findByTestId("github-token-connect")).toHaveTextContent(
+      "To connect, run omnigent github connect on your computer.",
+    );
+    expect(screen.queryByTestId("github-connect")).toBeNull();
+  });
+
+  it("says how a token-connected GitHub account was connected", async () => {
+    mocks.enabledConnections = ["github"];
+    vi.mocked(fetchGithubStatus).mockResolvedValueOnce({
+      enabled: true,
+      connected: true,
+      login: "octocat",
+      scopes: "repo",
+      connected_at: 1,
+      install_url: null,
+      source: "gh_cli",
+      app_connect: false,
+      token_import: true,
+    });
+    renderPage("/settings/integrations");
+    expect(
+      await screen.findByText(/Connected as octocat with your GitHub CLI login\./),
+    ).toBeInTheDocument();
+    expect(screen.getByTestId("github-disconnect")).toBeInTheDocument();
+    expect(screen.queryByTestId("github-token-connect")).toBeNull();
+  });
+
   it("keeps the GitHub and Databricks rows on the page while their status is checking", () => {
     mocks.enabledConnections = ["github", "databricks"];
     renderPage("/settings/integrations");

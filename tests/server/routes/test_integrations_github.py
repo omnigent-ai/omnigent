@@ -16,7 +16,8 @@ from starlette.responses import JSONResponse
 
 from omnigent.connections.github import GithubConnectionStore
 from omnigent.errors import OmnigentError
-from omnigent.server.github_app import GitHubAppConfig, GitHubTokenSet
+from omnigent.server.github_app import GITHUB_TOKEN_IMPORT_ENV, GitHubAppConfig, GitHubTokenSet
+from omnigent.server.github_app_client import GitHubTokenInfo, GitHubTokenRejectedError
 from omnigent.server.routes.connections_base import sanitize_return_to
 from omnigent.server.routes.connections_github import (
     _derive_state_signing_key,
@@ -59,6 +60,16 @@ class _FakeClient:
 
     def __init__(self) -> None:
         self.exchanged: list[str] = []
+        self.token_info = GitHubTokenInfo(
+            login="octocat", user_id=42, scopes="gist, read:org, repo", expires_at=None
+        )
+        self.inspected: list[str] = []
+
+    async def inspect_token(self, access_token: str) -> GitHubTokenInfo:
+        self.inspected.append(access_token)
+        if access_token.endswith("revoked"):
+            raise GitHubTokenRejectedError("GitHub rejected the token")
+        return self.token_info
 
     async def exchange_code(self, code: str) -> GitHubTokenSet:
         self.exchanged.append(code)
@@ -104,8 +115,10 @@ def _config() -> GitHubAppConfig:
     )
 
 
-def _app(db_uri: str) -> tuple[TestClient, GithubConnectionStore, GitHubAppConfig, _FakeClient]:
-    config = _config()
+def _app(
+    db_uri: str, *, with_app: bool = True
+) -> tuple[TestClient, GithubConnectionStore, GitHubAppConfig | None, _FakeClient]:
+    config = _config() if with_app else None
     # The store's cipher key is the credential store's own (OMNIGENT_CREDENTIAL_ENC_KEY),
     # independent of the GitHub App config.
     store = GithubConnectionStore(db_uri, SecretBox("store-enc-key"))
@@ -346,3 +359,97 @@ def test_repo_branches_rejects_bad_name(db_uri: str) -> None:
     # A dot-run in a charset-valid segment is also rejected (no traversal).
     resp = tc.get("/v1/connections/github/repos/o..o/app/branches", headers=_USER)
     assert resp.status_code == 400
+
+
+# --- Token import (OMNIGENT_GITHUB_TOKEN_IMPORT) -----------------------------
+
+
+@pytest.fixture
+def token_import_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(GITHUB_TOKEN_IMPORT_ENV, "1")
+
+
+def test_token_import_is_404_when_setting_off(db_uri: str) -> None:
+    tc, store, _config, client = _app(db_uri)
+    resp = tc.post("/v1/connections/github/token", json={"token": "gho_abc"}, headers=_USER)
+    assert resp.status_code == 404
+    assert client.inspected == []
+    assert store.get("alice@example.com") is None
+
+
+@pytest.mark.usefixtures("token_import_on")
+def test_token_import_requires_auth(db_uri: str) -> None:
+    tc, _store, _config, _client = _app(db_uri)
+    resp = tc.post("/v1/connections/github/token", json={"token": "gho_abc"})
+    assert resp.status_code == 401
+
+
+@pytest.mark.usefixtures("token_import_on")
+def test_token_import_stores_gh_login_for_caller(db_uri: str) -> None:
+    tc, store, _config, client = _app(db_uri, with_app=False)
+    resp = tc.post("/v1/connections/github/token", json={"token": "gho_abc"}, headers=_USER)
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["login"] == "octocat"
+    assert body["source"] == "gh_cli"
+    assert "gho_abc" not in resp.text
+    assert client.inspected == ["gho_abc"]
+    conn = store.get("alice@example.com", with_tokens=True)
+    assert conn is not None
+    assert conn.access_token == "gho_abc"
+    assert conn.refresh_token is None
+    assert conn.source == "gh_cli"
+    assert store.get("bob@example.com") is None
+
+    status = tc.get("/v1/connections/github/status", headers=_USER).json()
+    assert status["connected"] is True
+    assert status["source"] == "gh_cli"
+    assert status["app_connect"] is False
+    assert status["token_import"] is True
+    assert status["install_url"] is None
+
+
+@pytest.mark.usefixtures("token_import_on")
+def test_token_import_keeps_fine_grained_pat_expiry(db_uri: str) -> None:
+    tc, store, _config, client = _app(db_uri)
+    client.token_info = GitHubTokenInfo(
+        login="octocat", user_id=42, scopes=None, expires_at=1893553445
+    )
+    resp = tc.post("/v1/connections/github/token", json={"token": "github_pat_abc"}, headers=_USER)
+    assert resp.status_code == 200
+    conn = store.get("alice@example.com", with_tokens=True)
+    assert conn is not None
+    assert conn.source == "pat"
+    assert conn.token_expires_at == 1893553445
+
+
+@pytest.mark.usefixtures("token_import_on")
+@pytest.mark.parametrize(
+    ("token", "scopes", "detail"),
+    [
+        ("ghu_app_user_token", "repo", "personal access token"),
+        ("gho_abc", "gist, read:org", "'repo' scope"),
+        ("gho_revoked", "repo", "rejected"),
+    ],
+)
+def test_token_import_rejects_unusable_tokens(
+    db_uri: str, token: str, scopes: str, detail: str
+) -> None:
+    tc, store, _config, client = _app(db_uri)
+    client.token_info = GitHubTokenInfo(
+        login="octocat", user_id=42, scopes=scopes, expires_at=None
+    )
+    resp = tc.post("/v1/connections/github/token", json={"token": token}, headers=_USER)
+    assert resp.status_code == 400
+    assert detail in resp.json()["detail"]
+    assert store.get("alice@example.com") is None
+
+
+def test_connect_without_app_redirects_with_error(db_uri: str) -> None:
+    tc, _store, _config, client = _app(db_uri, with_app=False)
+    resp = tc.get(
+        "/v1/connections/github/connect", params={"return_to": "/settings"}, headers=_USER
+    )
+    assert resp.status_code == 302
+    assert resp.headers["location"] == "/settings?github=error"
+    assert client.exchanged == []

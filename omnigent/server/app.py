@@ -2689,13 +2689,14 @@ def create_app(
         extra store is wired.
     :param github_config: Parsed GitHub App configuration
         (:class:`omnigent.server.github_app.GitHubAppConfig`) enabling
-        the per-user "Connect GitHub" flow. ``None`` disables the
-        integration (the connect UI is hidden and the routes stay
-        unmounted).
+        the per-user "Connect GitHub" flow, or ``None`` when no App is
+        configured.
     :param github_store: Persistence for per-user GitHub connections
         (:class:`omnigent.connections.github.GithubConnectionStore`).
-        Required alongside ``github_config`` to enable the integration;
-        wired together by ``create_app``'s caller.
+        ``None`` disables the integration (the connect UI is hidden and the
+        routes stay unmounted). With no ``github_config``, connections come
+        only from tokens users store themselves; see
+        :func:`omnigent.connections.github.build_github_connection`.
     :param sharing_mode: Server policy for creating new session
         permission grants (see :class:`SharingMode`): ``ON`` allows
         grants at any level plus public/workspace read, ``READ_ONLY``
@@ -3921,7 +3922,9 @@ def create_app(
     }
     for _provider in connection_providers():
         _cfg, _store = _connection_inputs.get(_provider.name, (None, None))
-        _on = _cfg is not None and _store is not None
+        # A store_only provider (GitHub) runs on its store alone, for tokens
+        # users add themselves; its config then stays None.
+        _on = _store is not None and (_cfg is not None or _provider.store_only)
         setattr(app.state, f"{_provider.name}_config", _cfg if _on else None)
         setattr(app.state, f"{_provider.name}_store", _store if _on else None)
         setattr(
@@ -5067,13 +5070,13 @@ def create_app(
         # enabled_connections lists the connection providers this deploy has
         # wired (config + store present), in a stable order. The web UI shows
         # the Sandbox Integrations nav when the list is non-empty and renders
-        # one panel per provider. A provider appears only when both its config
-        # and its connection store are present.
+        # one panel per provider. A provider appears only when its connection
+        # store is wired, which already requires its config unless it is
+        # store_only (GitHub with user-supplied tokens).
         enabled_connections = [
             provider
             for provider in ("github", "databricks")
-            if getattr(app.state, f"{provider}_config", None) is not None
-            and getattr(app.state, f"{provider}_store", None) is not None
+            if getattr(app.state, f"{provider}_store", None) is not None
         ]
         if mcp_registry is not None:
             enabled_connections.append("mcp")
@@ -7080,7 +7083,7 @@ def create_app(
     for _provider in connection_providers():
         _cfg = getattr(app.state, f"{_provider.name}_config", None)
         _store = getattr(app.state, f"{_provider.name}_store", None)
-        if _cfg is None or _store is None:
+        if _store is None or (_cfg is None and not _provider.store_only):
             continue
         app.include_router(
             _provider.router_factory(

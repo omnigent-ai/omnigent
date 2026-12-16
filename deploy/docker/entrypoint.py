@@ -424,27 +424,13 @@ def build_app(resolved_config: _ResolvedConfig | None = None) -> _BuiltApp:
 
         account_store = SqlAlchemyAccountStore(database_url)
 
-    # GitHub App: same env-driven wiring as `omnigent server`
+    # GitHub connections: same env-driven wiring as `omnigent server`
     # (omnigent/cli.py). Without these kwargs the Docker image silently
     # leaves Connect GitHub disabled even when the OMNIGENT_GITHUB_APP_*
-    # env vars are set.
-    from omnigent.server.github_app import GitHubAppConfig
+    # or OMNIGENT_GITHUB_TOKEN_IMPORT env vars are set.
+    from omnigent.connections.github import build_github_connection
 
-    github_config = GitHubAppConfig.from_env()
-    github_store = None
-    if github_config is not None:
-        from omnigent.stores.credential_store import build_secret_cipher
-
-        cipher = build_secret_cipher()
-        if cipher is None:
-            logger.error(
-                "GitHub App is configured but disabled: set OMNIGENT_CREDENTIAL_ENC_KEY "
-                "(the credential store's encryption key) to enable it."
-            )
-        else:
-            from omnigent.connections.github import GithubConnectionStore
-
-            github_store = GithubConnectionStore(database_url, cipher)
+    github_config, github_store = build_github_connection(database_url)
 
     from omnigent.server.databricks_app import DatabricksConfig
 

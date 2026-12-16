@@ -30,6 +30,9 @@ class GithubConnection:
     :param created_at: Unix epoch seconds the connection was first made.
     :param updated_at: Unix epoch seconds of the last token refresh /
         reconnect.
+    :param source: How the token was obtained: ``"app"`` (GitHub App
+        connect), ``"gh_cli"`` (a user's imported ``gh`` login) or ``"pat"``
+        (a user-supplied personal access token).
     """
 
     user_id: str
@@ -42,3 +45,4 @@ class GithubConnection:
     scopes: str
     created_at: int
     updated_at: int
+    source: str = "app"

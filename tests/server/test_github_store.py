@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-from omnigent.connections.github import GithubConnectionStore
-from omnigent.server.github_app import GitHubTokenSet
+import pytest
+
+from omnigent.connections.github import GithubConnectionStore, build_github_connection
+from omnigent.server.github_app import GITHUB_TOKEN_IMPORT_ENV, GitHubTokenSet
 
 
 class SecretBox:  # test double for the KMS SecretCipher: key- and context-bound
@@ -114,3 +116,43 @@ def test_null_refresh_token(db_uri: str) -> None:
     conn = store.get("alice", with_tokens=True)
     assert conn is not None
     assert conn.refresh_token is None
+
+
+def test_upsert_records_source_and_refresh_keeps_it(db_uri: str) -> None:
+    store = _store(db_uri)
+    store.upsert(
+        "alice@example.com",
+        github_login="octocat",
+        github_user_id=7,
+        tokens=_tokens("gho_a", None),
+        source="gh_cli",
+    )
+    store.update_tokens("alice@example.com", _tokens("gho_b", None))
+    conn = store.get("alice@example.com", with_tokens=True)
+    assert conn is not None
+    assert conn.source == "gh_cli"
+    assert conn.access_token == "gho_b"
+
+
+def test_build_github_connection_wiring(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    import omnigent.stores.credential_store as credential_store
+
+    for name in (
+        "OMNIGENT_GITHUB_APP_CLIENT_ID",
+        "OMNIGENT_GITHUB_APP_CLIENT_SECRET",
+        GITHUB_TOKEN_IMPORT_ENV,
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(credential_store, "build_secret_cipher", lambda: SecretBox("enc-key"))
+    assert build_github_connection(db_uri) == (None, None)
+
+    monkeypatch.setenv(GITHUB_TOKEN_IMPORT_ENV, "1")
+    config, store = build_github_connection(db_uri)
+    assert config is None
+    assert isinstance(store, GithubConnectionStore)
+
+    monkeypatch.setattr(credential_store, "build_secret_cipher", lambda: None)
+    assert build_github_connection(db_uri) == (None, None)
+    assert "GitHub connections are configured but disabled" in caplog.text

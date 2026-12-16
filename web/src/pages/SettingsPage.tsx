@@ -1686,6 +1686,13 @@ function IntegrationsSection() {
   );
 }
 
+/** How a GitHub connection was made, as a suffix to "Connected as <login>". */
+function githubSourceSuffix(source: GithubConnectionStatus["source"]): string {
+  if (source === "gh_cli") return " with your GitHub CLI login";
+  if (source === "pat") return " with a personal access token";
+  return "";
+}
+
 /**
  * Connect / disconnect a GitHub account. Once connected, a managed
  * sandbox launched by this user authenticates ``gh`` / git as them and
@@ -1769,7 +1776,7 @@ function GithubIntegrationControl() {
           className="flex-1"
           description={
             status.connected && status.login
-              ? `Connected as ${status.login}. New sandboxes use your gh and git credentials and add your public SSH keys for SSH access.`
+              ? `Connected as ${status.login}${githubSourceSuffix(status.source)}. New sandboxes use your gh and git credentials and add your public SSH keys for SSH access.`
               : GITHUB_CONNECTION_ENTRY.description
           }
         />
@@ -1786,7 +1793,7 @@ function GithubIntegrationControl() {
             >
               Disconnect
             </Button>
-          ) : (
+          ) : status.app_connect !== false ? (
             <Button
               size="sm"
               className="h-9 gap-2"
@@ -1798,9 +1805,17 @@ function GithubIntegrationControl() {
               <GithubMark className="size-4" />
               Connect GitHub
             </Button>
-          )}
+          ) : null}
         </div>
       </div>
+
+      {!status.connected && status.token_import && (
+        <p className="text-xs text-muted-foreground" data-testid="github-token-connect">
+          {status.app_connect === false ? "To connect" : "Or, to connect with your own token"}, run{" "}
+          <code className="font-mono">omnigent github connect</code> on your computer. It uses your
+          GitHub CLI login.
+        </p>
+      )}
 
       {status.install_url && (
         <p className="text-xs text-muted-foreground">
