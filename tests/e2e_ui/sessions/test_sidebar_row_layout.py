@@ -120,8 +120,6 @@ def _horizontal_edges(locator: Locator) -> dict[str, float]:
     )
 
 
-
-
 def _open_actions_panel(page: Page) -> Locator:
     """Skip a previous row's panel while its closing animation finishes."""
     return page.locator('[data-testid="session-actions-panel"][data-state="open"]')
