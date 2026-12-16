@@ -74,10 +74,7 @@ def test_snapshot_lists_visible_dialog_whatever_wraps_it(
 
 
 def _agent_scripts(*steps: tuple[str, dict[str, object]]) -> list[str]:
-    """Page scripts the desktop's trusted input runs for agent actions.
-
-    Built in one process, as one app run builds them, so the steps' slot keys match.
-    """
+    """Trusted-input page scripts, built in one process so the steps' slot keys match."""
     build = (
         "const { buildAgentActionScript } = require('./web/electron/src/agentActionScripts.mjs');"
         "const steps = JSON.parse(process.argv[1]);"
