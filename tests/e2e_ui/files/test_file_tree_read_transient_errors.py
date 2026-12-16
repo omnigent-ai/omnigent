@@ -25,7 +25,7 @@ from playwright.sync_api import Locator, Page, Route, expect
 from tests._helpers.server_runner import server_runner
 from tests.e2e_ui.conftest import _BUILD_OUTPUT, open_right_rail
 
-pytestmark = pytest.mark.min_server_version("0.26.0")
+pytestmark = pytest.mark.min_server_version("0.27.0")
 
 # Longer than the listing's own retries last, so the tree has given up before the lift.
 _OUTAGE_S = 50.0
