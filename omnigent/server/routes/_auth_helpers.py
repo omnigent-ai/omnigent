@@ -35,6 +35,7 @@ from omnigent.server.auth import (
     local_single_user_enabled,
 )
 from omnigent.server.permissions import (
+    ConversationAncestry,
     check_session_access,
     project_level,
     resolved_allows,
@@ -334,7 +335,7 @@ def require_access_and_level_sync(
     conversation_store: ConversationStore,
     *,
     label_keys: tuple[str, ...] | None = None,
-    ancestry: dict[str, Conversation | None] | None = None,
+    ancestry: ConversationAncestry | None = None,
 ) -> SessionAccess:
     """Synchronous core of :func:`require_access_and_level`.
 
@@ -394,14 +395,12 @@ def require_access_and_level_sync(
             return SessionAccess(level=level, conversation=None)
 
         conv = (
-            ancestry[conversation_id]
-            if ancestry is not None and conversation_id in ancestry
+            ancestry.get_conversation(conversation_store, conversation_id, label_keys=label_keys)
+            if ancestry is not None
             else conversation_store.get_conversation(conversation_id)
             if label_keys is None
             else conversation_store.get_conversation(conversation_id, label_keys=label_keys)
         )
-        if ancestry is not None:
-            ancestry[conversation_id] = conv
         if conv is None:
             raise OmnigentError(
                 "Conversation not found",
@@ -468,7 +467,7 @@ async def require_access_and_level(
     conversation_store: ConversationStore,
     *,
     label_keys: tuple[str, ...] | None = None,
-    ancestry: dict[str, Conversation | None] | None = None,
+    ancestry: ConversationAncestry | None = None,
 ) -> SessionAccess:
     """Authorize a caller and resolve their display level in one threaded pass.
 

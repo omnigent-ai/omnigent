@@ -140,6 +140,7 @@ from omnigent.server.message_sender import (
     parent_session_sender,
     session_sender_context,
 )
+from omnigent.server.permissions import ConversationAncestry
 from omnigent.server.routes._auth_helpers import (
     attribution_user as _attribution_user,
 )
@@ -1365,23 +1366,24 @@ def register_events_routes(
     async def _startup_input_sender(
         sender_session_id: str,
         conversation_store: ConversationStore,
-        ancestry: dict[str, Conversation | None],
+        ancestry: ConversationAncestry,
         loaded: Any = None,
     ) -> str:
         """Name the verified session that sent a saved input, or no one if it is gone.
 
         The source was verified when the input was saved. Only the note reads this id.
         """
-        if sender_session_id not in ancestry:
-            ancestry[sender_session_id] = (
-                loaded
-                if loaded is not None and loaded.id == sender_session_id
-                else await asyncio.to_thread(
-                    conversation_store.get_conversation,
+        label_keys = (*parent_sender_label_keys(), AUTO_HARNESS_LABEL_KEY)
+        if not ancestry.covers_labels(sender_session_id, label_keys):
+            if loaded is not None and loaded.id == sender_session_id:
+                ancestry.remember(sender_session_id, loaded)
+            else:
+                await asyncio.to_thread(
+                    ancestry.get_conversation,
+                    conversation_store,
                     sender_session_id,
-                    label_keys=(*parent_sender_label_keys(), AUTO_HARNESS_LABEL_KEY),
+                    label_keys=label_keys,
                 )
-            )
         source = ancestry[sender_session_id]
         return parent_session_sender(source) if source is not None else NO_SENDER_NOTE
 
@@ -1390,7 +1392,7 @@ def register_events_routes(
         conv: Any,
         body: Any,
         conversation_store: ConversationStore,
-        ancestry: dict[str, Conversation | None],
+        ancestry: ConversationAncestry,
     ) -> tuple[str | None, Conversation | None]:
         """Return the sender note identity and the stored parent for routing.
 
@@ -1419,7 +1421,7 @@ def register_events_routes(
         conv: Any,
         body: Any,
         conversation_store: ConversationStore,
-        ancestry: dict[str, Conversation | None],
+        ancestry: ConversationAncestry,
         *,
         label_keys: tuple[str, ...],
     ) -> tuple[Conversation | None, bool]:
@@ -1429,9 +1431,10 @@ def register_events_routes(
             return None, False
         if not _has_runner_created_by_authority(request, conv):
             return None, False
-        if claimed not in ancestry:
-            ancestry[claimed] = await asyncio.to_thread(
-                conversation_store.get_conversation,
+        if not ancestry.covers_labels(claimed, label_keys):
+            await asyncio.to_thread(
+                ancestry.get_conversation,
+                conversation_store,
                 claimed,
                 label_keys=label_keys,
             )
@@ -1444,7 +1447,7 @@ def register_events_routes(
         body: Any,
         conversation_store: ConversationStore,
         peer_source: Any,
-        ancestry: dict[str, Conversation | None],
+        ancestry: ConversationAncestry,
     ) -> str | None:
         """The verified session that sent an input saved during startup, or None.
 
@@ -1488,7 +1491,7 @@ def register_events_routes(
         external_transcript: bool = False,
         label_keys: tuple[str, ...] | None = None,
         acting_user_id: str | None = None,
-        ancestry: dict[str, Conversation | None] | None = None,
+        ancestry: ConversationAncestry | None = None,
     ) -> tuple[str | None, Any]:
         """Authorize event writes, reserving transcripts for owners and bound runners."""
         user_id = acting_user_id or (
@@ -1521,7 +1524,7 @@ def register_events_routes(
                     raise _session_not_found()
                 request.authorized_source = source
                 if ancestry is not None:
-                    ancestry[source.id] = source
+                    ancestry.remember(source.id, source)
                 caller = await asyncio.to_thread(
                     agent_caller,
                     factory,
@@ -2005,7 +2008,7 @@ def register_events_routes(
         """
         # A report must not land on a replica that hands the session off before it is written.
         handoffs_at_request = handoff_count(session_id)
-        ancestry: dict[str, Conversation | None] = {}
+        ancestry = ConversationAncestry()
         start_fire_stage("owner_authorization", session_id=session_id)
         if delta_authorization is not None and body.type in _STREAM_DELTA_EVENT_TYPES:
             user_id, conv = delta_authorization
@@ -2117,7 +2120,7 @@ def register_events_routes(
                 manager_alias=manager_alias,
             )
             peer_source = source
-            ancestry.setdefault(source.id, source)
+            ancestry.remember(source.id, source)
             factory_message_actor = getattr(request.state, "factory_message_actor", None)
             if factory_message_actor is not None and not getattr(
                 request.state, "factory_message_project_active", False
@@ -5129,7 +5132,14 @@ def register_events_routes(
             if isinstance(request, StartupInputContext)
             else runner_sender
         )
-        if conv.parent_conversation_id is not None:
+        if conv.parent_conversation_id is not None and conv.parent_conversation_id in ancestry:
+            if not ancestry.covers_labels(conv.parent_conversation_id, (AUTO_HARNESS_LABEL_KEY,)):
+                await asyncio.to_thread(
+                    ancestry.get_conversation,
+                    conversation_store,
+                    conv.parent_conversation_id,
+                    label_keys=(AUTO_HARNESS_LABEL_KEY,),
+                )
             routing_parent = ancestry.get(conv.parent_conversation_id) or routing_parent
         # The agent is already loaded above, so only a message needs its harness read.
         notice_harness = (

@@ -1075,10 +1075,22 @@ def _record_dispatch_parent_reads(monkeypatch: pytest.MonkeyPatch, parent_id: st
 # the parent's record. A claimed parent that is not the child's stored parent names no one.
 @pytest.mark.parametrize("claim", ["parent", "unrelated"])
 @pytest.mark.parametrize("harness", ["openai-agents", "claude-native"])
+@pytest.mark.parametrize(
+    "authorization_label_keys,preload_empty",
+    [(None, False), ((), False), (None, True)],
+    ids=["all-labels", "no-labels", "reload-all-labels"],
+)
 async def test_parent_message_to_child_names_the_parent_session(
-    sender_session: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, claim: str, harness: str
+    sender_session: Any,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    claim: str,
+    harness: str,
+    authorization_label_keys: tuple[str, ...] | None,
+    preload_empty: bool,
 ) -> None:
     from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
+    from omnigent.runner.subagent_routing import AUTO_HARNESS_LABEL_KEY
     from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER
     from omnigent.server.routes import sessions as sessions_mod
     from omnigent.server.routes.sessions import routes_events as events_mod
@@ -1086,6 +1098,23 @@ async def test_parent_message_to_child_names_the_parent_session(
 
     app, store, _conv, runner, sent = sender_session
     app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "-factory"})
+    authorize = events_mod._require_access_and_level
+    dispatch = events_mod._dispatch_session_event_to_runner
+
+    async def authorize_projected(*args: Any, **kwargs: Any) -> Any:
+        if preload_empty:
+            await authorize(*args, **{**kwargs, "label_keys": ()})
+        access = await authorize(*args, **{**kwargs, "label_keys": authorization_label_keys})
+        if preload_empty and access.conversation is not None:
+            assert access.conversation.labels["label-probe"] == "present"
+        return access
+
+    async def dispatch_with_parent(*args: Any, **kwargs: Any) -> Any:
+        assert kwargs["parent_conversation"].labels[AUTO_HARNESS_LABEL_KEY] == "1"
+        return await dispatch(*args, **kwargs)
+
+    monkeypatch.setattr(events_mod, "_require_access_and_level", authorize_projected)
+    monkeypatch.setattr(events_mod, "_dispatch_session_event_to_runner", dispatch_with_parent)
 
     async def runner_client(*_args: Any, **_kwargs: Any) -> httpx.AsyncClient:
         return runner
@@ -1099,8 +1128,16 @@ async def test_parent_message_to_child_names_the_parent_session(
     permissions = SqlAlchemyPermissionStore(db_uri)
     parent = store.create_conversation(title="Parent")
     child = store.create_conversation(title="Child", parent_conversation_id=parent.id)
+    store.set_labels(child.id, {"label-probe": "present"})
     unrelated = store.create_conversation(title="Unrelated")
-    store.set_labels(parent.id, {PROJECT_IDENTITY_LABEL_KEY: "identity-7", _TURN_ACTOR_LABEL: BOB})
+    store.set_labels(
+        parent.id,
+        {
+            PROJECT_IDENTITY_LABEL_KEY: "identity-7",
+            _TURN_ACTOR_LABEL: BOB,
+            AUTO_HARNESS_LABEL_KEY: "1",
+        },
+    )
     store.update_conversation(child.id, harness_override=harness)
     store.set_task_summary(child.id, "Child task")
     for session in (parent, child):
@@ -1132,7 +1169,7 @@ async def test_parent_message_to_child_names_the_parent_session(
     )
     assert framework_notices(sent[-1]["content"]) == expected
 
-    assert parent_reads == []  # The author access check already loaded the parent.
+    assert parent_reads == ([parent.id] if authorization_label_keys == () or preload_empty else [])
 
 
 # SDK history replay after a runner restart carries no sender note, with Factory on or off, and

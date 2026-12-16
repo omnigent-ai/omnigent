@@ -1604,7 +1604,9 @@ async def test_queued_parent_runner_message_names_the_parent_on_first_delivery(
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from tests._helpers.statements import recorded_statements
+    import sqlalchemy as sa
+
+    from omnigent.server.routes import _auth_helpers
     from tests.server.integration.test_sessions_attribution import _bind_runner
 
     async def relay_ready(*_: Any, **__: Any) -> None:
@@ -1625,32 +1627,63 @@ async def test_queued_parent_runner_message_names_the_parent_on_first_delivery(
     startup.conversations.set_labels(child.id, {STARTUP_LABEL: "pending"})
     headers = {**_bind_runner(db_uri, parent["id"]), **_bind_runner(db_uri, child.id)}
 
-    parent_statements: list[str] = []
+    parent_authorizations: list[dict[str, Any]] = []
+    parent_reads: list[dict[str, Any]] = []
+    parent_label_statements: list[str] = []
+    check_access = _auth_helpers.check_session_access
     get_conversation = SqlAlchemyConversationStore.get_conversation
 
-    def record(store: Any, conversation_id: str, **kwargs: Any) -> Any:
-        if conversation_id != parent["id"]:
-            return get_conversation(store, conversation_id, **kwargs)
-        with recorded_statements(db_uri, own_work_only=True) as statements:
-            result = get_conversation(store, conversation_id, **kwargs)
-        parent_statements.extend(sql for sql in statements if "FROM conversations" in sql)
-        return result
+    def record_authorization(*args: Any, **kwargs: Any) -> bool:
+        if args[1] == parent["id"]:
+            parent_authorizations.append(dict(kwargs))
+        return check_access(*args, **kwargs)
 
-    monkeypatch.setattr(SqlAlchemyConversationStore, "get_conversation", record)
-    response = await auth_client.post(
-        f"/v1/sessions/{child.id}/events",
-        json={**_INPUT, "from_session_id": parent["id"]},
-        headers=headers,
-    )
-    assert response.status_code == 202, response.text
-    admission_reads = len(parent_statements)
-    turn = await _first_turn(auth_app, monkeypatch, child.id)
-    replay_reads = len(parent_statements) - admission_reads
+    def record_parent(store: Any, conversation_id: str, **kwargs: Any) -> Any:
+        if conversation_id == parent["id"]:
+            parent_reads.append(dict(kwargs))
+        return get_conversation(store, conversation_id, **kwargs)
+
+    def record_labels(
+        _connection: Any, _cursor: Any, sql: str, _parameters: Any, context: Any, _many: Any
+    ) -> None:
+        # Bind parameters distinguish the parent's label reads from the child's.
+        if (
+            sql.lstrip().upper().startswith("SELECT")
+            and "conversation_labels" in sql
+            and any(
+                parent["id"] in parameters.values()
+                for parameters in (context.compiled_parameters or ())
+            )
+        ):
+            parent_label_statements.append(sql)
+
+    monkeypatch.setattr(_auth_helpers, "check_session_access", record_authorization)
+    monkeypatch.setattr(SqlAlchemyConversationStore, "get_conversation", record_parent)
+    engine = startup.conversations._conv_engine
+    sa.event.listen(engine, "before_cursor_execute", record_labels)
+    try:
+        response = await auth_client.post(
+            f"/v1/sessions/{child.id}/events",
+            json={**_INPUT, "from_session_id": parent["id"]},
+            headers=headers,
+        )
+        assert response.status_code == 202, response.text
+        admission_reads = (len(parent_reads), len(parent_label_statements))
+        assert admission_reads == (1, 1), (parent_reads, parent_label_statements)
+        turn = await _first_turn(auth_app, monkeypatch, child.id)
+        replay_reads = (
+            len(parent_reads) - admission_reads[0],
+            len(parent_label_statements) - admission_reads[1],
+        )
+        assert replay_reads == (1, 1), (parent_reads, parent_label_statements)
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", record_labels)
     [notice] = framework_notices(turn["content"])
     assert f"session {parent['id']}" in notice
     assert "alice" not in notice
-    # Authorization, attribution and routing share one parent row per hop.
-    assert (admission_reads, replay_reads) == (1, 1), parent_statements
+    # Each hop reuses admission's full parent row without another label query.
+    assert [kwargs["label_keys"] for kwargs in parent_authorizations] == [None, None]
+    assert [kwargs.get("label_keys") for kwargs in parent_reads] == [None, None]
 
 
 async def _pending_session(auth_app: FastAPI, auth_client: httpx.AsyncClient) -> str:

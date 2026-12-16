@@ -105,6 +105,46 @@ def project_level(
     return project_session_levels(user_id, [conversation]).get(conversation.id)
 
 
+class ConversationAncestry(dict[str, Conversation | None]):
+    """Request-scoped rows with the label projections that were actually loaded."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._label_keys: dict[str, tuple[str, ...] | None] = {}
+
+    def covers_labels(self, conversation_id: str, label_keys: tuple[str, ...] | None) -> bool:
+        loaded_keys = self._label_keys.get(conversation_id, ())
+        return conversation_id in self and (
+            loaded_keys is None
+            or (label_keys is not None and all(key in loaded_keys for key in label_keys))
+        )
+
+    def remember(
+        self,
+        conversation_id: str,
+        conversation: Conversation | None,
+        label_keys: tuple[str, ...] | None = None,
+    ) -> None:
+        self[conversation_id] = conversation
+        self._label_keys[conversation_id] = label_keys
+
+    def get_conversation(
+        self,
+        conversation_store: ConversationStore,
+        conversation_id: str,
+        *,
+        label_keys: tuple[str, ...] | None = None,
+    ) -> Conversation | None:
+        if not self.covers_labels(conversation_id, label_keys):
+            conversation = (
+                conversation_store.get_conversation(conversation_id)
+                if label_keys is None
+                else conversation_store.get_conversation(conversation_id, label_keys=label_keys)
+            )
+            self.remember(conversation_id, conversation, label_keys)
+        return self[conversation_id]
+
+
 def check_session_access(
     user_id: str | None,
     conversation_id: str,
@@ -151,6 +191,12 @@ def check_session_access(
     while True:
         if conversation is not None:
             conv = conversation
+            if isinstance(ancestry, ConversationAncestry):
+                ancestry.remember(conversation_id, conv, label_keys)
+        elif isinstance(ancestry, ConversationAncestry):
+            conv = ancestry.get_conversation(
+                conversation_store, conversation_id, label_keys=label_keys
+            )
         elif ancestry is not None and conversation_id in ancestry:
             conv = ancestry[conversation_id]
         else:
