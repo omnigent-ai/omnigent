@@ -52,6 +52,7 @@ from omnigent.process_logging import (
     terminal_stream_handler,
     terminal_supports_color,
 )
+from tests._helpers.polling import poll_until
 
 
 @pytest.fixture(autouse=True)
@@ -1707,9 +1708,11 @@ def test_background_file_handler_writes_in_a_child_forked_mid_write(
         line = "p" * 1000
         for _ in range(500):  # far past the pipe buffer, so the writer blocks mid-write
             logger.info(line)
-        time.sleep(0.5)
         writer = process_logging._background_writer
-        assert writer is not None and writer._writing and writer._items, "writer is not blocked"
+        assert writer is not None
+        # 500 kB cannot fit in the pipe, so a writer still writing with records
+        # left is blocked in a write.
+        poll_until(lambda: writer._writing and writer._items, timeout_s=10, interval_s=0.05)
         with monkeypatch.context() as patch:
             if dup_fails:
                 patch.setattr(os, "dup", _fail_dup)  # the child's fork hook sees this
