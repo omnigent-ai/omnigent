@@ -94,7 +94,9 @@ describe("useStripControlsWidth", () => {
       <aside data-width={sidebarWidth} style={{ borderLeft: "1px solid" }}>
         <div data-width="419">
           <div ref={areaRef} data-width={areaWidth} />
-          {extra ? <button type="button" data-testid="extra" /> : null}
+          {extra ? (
+            <button type="button" data-testid="extra" data-workspace-collapse="" data-width="130" />
+          ) : null}
         </div>
       </aside>
     );
@@ -154,6 +156,8 @@ describe("useStripControlsWidth", () => {
     rerender(<Strip onWidth={onWidth} extra />);
     const extra = screen.getByTestId("extra");
     expect(observed.has(extra)).toBe(true);
+    resize();
+    expect(onWidth).toHaveBeenLastCalledWith(131);
 
     rect.mockClear();
     rerender(<Strip onWidth={onWidth} areaWidth={240} />);

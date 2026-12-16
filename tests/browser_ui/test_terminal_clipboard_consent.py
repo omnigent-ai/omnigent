@@ -18,6 +18,7 @@ import pytest
 from playwright.sync_api import Locator, Page, Request, Route, WebSocketRoute, expect
 
 from tests.browser_ui.conftest import BrowserContract
+from tests.e2e_ui.conftest import open_session_tool
 
 _TERMINAL_ID = "terminal_clipboard_e2e"
 _TERMINAL_LABEL = "bash · clipboard-e2e"
@@ -59,14 +60,8 @@ document.execCommand = (command, ...args) => {
 
 
 def _open_right_rail(page: Page) -> None:
-    toggle = page.locator(
-        'button[aria-label="Expand right panel"], button[aria-label="Collapse right panel"]'
-    ).first
-    expect(toggle).to_be_visible(timeout=20_000)
-    if toggle.get_attribute("aria-label") == "Expand right panel":
-        toggle.click()
+    open_session_tool(page, "Shell")
     rail = page.get_by_role("complementary", name="Workspace")
-    expect(rail).to_be_visible()
     # The sliding rail can move the shell's close button under a pending click.
     rail.evaluate("el => Promise.all(el.getAnimations().map(animation => animation.finished))")
 
@@ -541,7 +536,7 @@ def test_terminal_clipboard_serializes_copies_across_terminal_switches(
 
     if switch == "visibility":
         ui.page.get_by_role("button", name="Collapse right panel", exact=True).click()
-        ui.page.get_by_role("button", name="Expand right panel", exact=True).click()
+        open_session_tool(ui.page, "Shell")
     else:
         ui.page.locator(f'a[href="/c/{ui.session_ids[1]}"]').click()
         ui.page.wait_for_url(re.compile(rf"/c/{re.escape(ui.session_ids[1])}"))

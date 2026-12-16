@@ -9,6 +9,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const { openSessionRail } = require("./desktopBrowserTabHarness");
 const { desktopDepsAvailable, saveRecording } = require("./desktopHarness");
 const {
   MOCK_REPLY,
@@ -114,10 +115,7 @@ function recordMessages(window, backend, messages) {
 
 /** Open the session, its right panel, and a Browser tab in it. */
 async function openBrowserTab(window, backend) {
-  await window.goto(`${backend.serverUrl}/c/${backend.sessionId}`);
-  await window.getByRole("button", { name: /^(Expand|Collapse) right panel$/ }).waitFor();
-  const expand = window.getByRole("button", { name: "Expand right panel", exact: true });
-  if (await expand.isVisible()) await expand.click();
+  await openSessionRail(window, backend.serverUrl, backend.sessionId);
   const sidebar = window.getByRole("button", { name: "Close sidebar", exact: true });
   if (await sidebar.isVisible()) await sidebar.click();
   await window.getByRole("button", { name: "Open new", exact: true }).click();

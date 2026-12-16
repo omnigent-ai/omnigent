@@ -305,7 +305,7 @@ def _open_pull_requests_app(page: Page) -> Locator:
     open_right_rail(page)
     sidebar = page.get_by_role("complementary", name="Workspace")
     expect(sidebar.get_by_role("group", name="Workspace history")).to_be_visible(timeout=60_000)
-    sidebar.get_by_role("button", name="New tab", exact=True).click()
+    page.keyboard.press("ControlOrMeta+Alt+Shift+KeyN")
     picker = sidebar.get_by_role("combobox", name="Open an app in this tab")
     expect(picker).to_be_focused(timeout=10_000)
     # The app's card, not the recent-pages row for the same page.
@@ -1760,7 +1760,7 @@ def _open_classic_pull_requests_app(page: Page) -> Locator:
     open_right_rail(page)
     sidebar = page.get_by_role("complementary", name="Workspace")
     expect(sidebar.get_by_role("group", name="Workspace history")).to_be_visible(timeout=60_000)
-    sidebar.get_by_role("button", name="New tab", exact=True).click()
+    page.keyboard.press("ControlOrMeta+Alt+Shift+KeyN")
     picker = sidebar.get_by_role("combobox", name="Open an app in this tab")
     expect(picker).to_be_focused(timeout=10_000)
     sidebar.get_by_role("option", name=re.compile(r"^Pull Requests Review")).click()

@@ -706,7 +706,7 @@ it(
         "a moved session removes the previous local document",
       );
       await window.goto(`${backend.serverUrl}/c/${backend.otherSessionId}`);
-      await window.getByRole("button", { name: /^(Expand|Collapse) right panel$/ }).waitFor();
+      await window.getByRole("toolbar", { name: "Session tools" }).waitFor();
       const denied = await eventually(async () => {
         const result = await action(backend.otherSessionId);
         return result.error === "no browser renderer is connected" ? null : result;
@@ -985,7 +985,7 @@ it(
 
       mark("CUJ-4 remote session refused");
       await window.goto(`${backend.serverUrl}/c/${backend.otherSessionId}`);
-      await window.getByRole("button", { name: /^(Expand|Collapse) right panel$/ }).waitFor();
+      await window.getByRole("toolbar", { name: "Session tools" }).waitFor();
       const denied = await eventually(async () => {
         const result = await requestAgentNavigation(
           backend.serverUrl,

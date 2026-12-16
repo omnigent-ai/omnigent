@@ -32,7 +32,7 @@ import pytest
 from playwright.sync_api import Page, expect
 
 from tests.e2e_ui.agents.conftest import JokeSubagentsSession
-from tests.e2e_ui.conftest import open_right_rail
+from tests.e2e_ui.conftest import open_session_tool
 
 _COMPOSER = "Send a message…"
 _ASSISTANT = '[data-testid="message-bubble"][data-role="assistant"]'
@@ -88,10 +88,11 @@ def test_two_joke_subagents_appear_and_navigate(
     # defaults closed per session, so it is expanded first; lookups are
     # scoped to the desktop "Workspace" rail so they don't match the
     # hidden mobile drawer that mirrors the same testids.
-    open_right_rail(page)
     rail = page.get_by_role("complementary", name="Workspace")
-    agents_tab = rail.get_by_role("tab", name=re.compile("^Agents"))
-    agents_tab.click()
+    agents_tab = page.get_by_role("toolbar", name="Session tools").get_by_role(
+        "button", name="Agents", exact=True
+    )
+    open_session_tool(page, "Agents")
     rows = rail.locator(_SUBAGENT_ROW)
     expect(rows).to_have_count(2, timeout=30_000)
     expect(rail).to_contain_text("comic_one")

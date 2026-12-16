@@ -16,7 +16,7 @@ import re
 
 from playwright.sync_api import Page, expect
 
-from tests.e2e_ui.conftest import open_right_rail
+from tests.e2e_ui.conftest import open_session_tool
 
 _NOT_A_GIT_REPO = {
     "object": "session.github.info",
@@ -42,13 +42,14 @@ def test_github_tab_shows_empty_state_for_non_git_workspace(
     _stub_not_a_git_repo(page)
     page.goto(f"{base_url}/c/{session_id}")
 
-    open_right_rail(page)
     rail = page.get_by_role("complementary", name="Workspace")
 
     # The Pull Requests tab must be present — the panel handles the empty state.
-    github_tab = rail.get_by_role("tab", name="Pull Requests")
+    github_tab = page.get_by_role("toolbar", name="Session tools").get_by_role(
+        "button", name="Pull Requests", exact=True
+    )
     expect(github_tab).to_be_visible(timeout=30_000)
 
     # Clicking it must render the empty state, not crash or show a blank panel.
-    github_tab.click()
+    open_session_tool(page, "Pull Requests")
     expect(rail.get_by_text(re.compile(r"Not a git repository"))).to_be_visible(timeout=30_000)

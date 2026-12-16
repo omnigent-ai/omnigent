@@ -105,7 +105,7 @@ def test_one_collapse_right_icon_in_the_corner_opens_and_closes_the_workspace_si
     page: Page, seeded_session: tuple[str, str]
 ) -> None:
     """The open sidebar collapses from its own collapse-right icon, the header shows no second
-    toggle, and the header's Expand right panel opens it again while it's collapsed."""
+    toggle, and the tool strip reopens it while the header stays clear."""
     base_url, session_id = seeded_session
     _open(page, base_url, session_id, scheme="light")
     open_right_rail(page)
@@ -130,9 +130,11 @@ def test_one_collapse_right_icon_in_the_corner_opens_and_closes_the_workspace_si
             )
         page.emulate_media(color_scheme="light")
     collapse.click()
-    expand = page.locator("header.chat-header").get_by_role("button", name="Expand right panel")
+    expand = page.get_by_role("toolbar", name="Session tools").get_by_role(
+        "button", name="Agents", exact=True
+    )
     expect(expand).to_be_visible()
-    expect(header_toggles).to_have_count(1)
+    expect(header_toggles).to_have_count(0)
     expect(collapse).not_to_be_visible()
     if target := os.environ.get("OMNIGENT_E2E_CAPTURES"):
         clip = {"x": _VIEWPORT["width"] - 420, "y": 0, "width": 420, "height": 90}

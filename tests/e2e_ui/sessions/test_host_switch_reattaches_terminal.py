@@ -28,7 +28,7 @@ from urllib.parse import urlparse
 import pytest
 from playwright.sync_api import Page, Route, expect
 
-from tests.e2e_ui.conftest import fetch_with_retry, open_right_rail
+from tests.e2e_ui.conftest import fetch_with_retry, open_session_tool
 
 _FAKE_HOST_ID = "host_switch_origin"
 _TARGET_HOST_ID = "host_switch_target"
@@ -206,7 +206,7 @@ def test_switching_host_reattaches_the_web_terminal(
     badge = page.get_by_test_id("composer-host-select")
     expect(badge).to_be_visible(timeout=15_000)
 
-    open_right_rail(page)
+    open_session_tool(page, "Shell")
     rail = page.get_by_role("complementary", name="Workspace")
     tab_a = rail.locator(f'[role="button"][title="{_LABEL_HOST_A}"]')
     expect(tab_a).to_be_visible(timeout=15_000)
@@ -238,6 +238,7 @@ def test_switching_host_reattaches_the_web_terminal(
 
     # The switch is done: the terminal strip must show host B's shell and drop
     # host A's. On the buggy build it stays on host A -> tab_b never appears.
+    open_session_tool(page, "Shell")
     tab_b = rail.locator(f'[role="button"][title="{_LABEL_HOST_B}"]')
     expect(tab_b).to_be_visible(timeout=15_000)
     expect(rail.locator(f'[role="button"][title="{_LABEL_HOST_A}"]')).to_have_count(0)

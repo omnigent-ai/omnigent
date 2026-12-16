@@ -15,6 +15,7 @@ from playwright.sync_api import Page, expect
 
 from tests.e2e_ui.conftest import open_right_rail
 from tests.e2e_ui.desktop._mac_shell import MAC_SHELL_INIT_SCRIPT
+from tests.e2e_ui.sessions.test_workspace_sidebar_v2 import _search_tabs
 from tests.e2e_ui.shells.test_panes_view import _TWO_FRAMES, _capture, _set_flag
 
 # The command bridge on top of the base shell; `%s` is the commands its menu routes, or null.
@@ -105,13 +106,20 @@ def test_the_menus_close_closes_the_workspace_sidebar_tab_that_has_focus(
     open_right_rail(page)
     sidebar = page.get_by_role("complementary", name="Workspace")
     expect(sidebar.get_by_role("group", name="Workspace history")).to_be_visible(timeout=60_000)
-    tabs = sidebar.get_by_role("tab")
+    tabs = (
+        _search_tabs(page, modifier="Meta")
+        .get_by_role("option")
+        .filter(has_not_text="Reopen closed tab")
+    )
     expect(tabs.first).to_be_visible(timeout=10_000)
     tabs_before = tabs.count()
-    sidebar.get_by_role("button", name="New tab", exact=True).click()
-    expect(tabs).to_have_count(tabs_before + 1, timeout=10_000)
+    page.keyboard.press("Escape")
+    page.keyboard.press("Meta+Alt+Shift+KeyN")
     opened = sidebar.get_by_role("tab", selected=True)
     expect(opened).to_have_accessible_name(re.compile(r"^New tab"))
+    _search_tabs(page, modifier="Meta")
+    expect(tabs).to_have_count(tabs_before + 1)
+    page.keyboard.press("Escape")
     opened.focus()
     _capture(page, "sidebar-tab-focused")
 
@@ -119,7 +127,9 @@ def test_the_menus_close_closes_the_workspace_sidebar_tab_that_has_focus(
     page.evaluate(_TWO_FRAMES)
     _capture(page, "after-close")
     expect(page).to_have_url(re.compile(f"/c/{session_id}$"))
-    expect(tabs).to_have_count(tabs_before, timeout=10_000)
+    _search_tabs(page, modifier="Meta")
+    expect(tabs).to_have_count(tabs_before)
+    page.keyboard.press("Escape")
     expect(sidebar.get_by_role("tab", name=re.compile(r"^New tab"))).to_have_count(0)
 
     composer.focus()

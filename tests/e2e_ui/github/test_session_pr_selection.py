@@ -112,9 +112,11 @@ def test_session_pr_selection_and_unlink(
     expect(indicator).to_have_accessible_name("2 PRs", timeout=30_000)
     indicator.click()
     rail = page.get_by_role("complementary", name="Workspace")
-    expect(rail.get_by_role("tab", name="Pull Requests")).to_have_attribute(
-        "aria-selected", "true"
-    )
+    expect(
+        page.get_by_role("toolbar", name="Session tools").get_by_role(
+            "button", name="Pull Requests", exact=True
+        )
+    ).to_have_attribute("aria-pressed", "true")
     first_row = rail.get_by_role("button", name=one_label, exact=True)
     second_row = rail.get_by_role("button", name=two_label, exact=True)
     expect(first_row).to_have_attribute("title", one_label)

@@ -56,20 +56,26 @@ export function useStripControlsWidth(
     const area = tabsAreaRef.current;
     const strip = area?.parentElement;
     if (!area || !strip) return;
-    const stripWidth = strip.getBoundingClientRect().width;
+    const { width: stripWidth, left } = strip.getBoundingClientRect();
     if (stripWidth <= 0) return;
     const sidebar = strip.closest("aside");
     const sidebarStyle = sidebar ? getComputedStyle(sidebar) : null;
-    measured.current = stripControlsWidth({
-      stripWidth,
-      sidebarBorder: sidebarStyle
-        ? (Number.parseFloat(sidebarStyle.borderLeftWidth) || 0) +
-          (Number.parseFloat(sidebarStyle.borderRightWidth) || 0)
-        : 0,
-      tabsAreaWidth: area.getBoundingClientRect().width,
-      stripOverflow: strip.scrollWidth - strip.clientWidth,
-      stripEndPadding: Number.parseFloat(getComputedStyle(strip).paddingRight) || 0,
-    });
+    const sidebarBorder = sidebarStyle
+      ? (Number.parseFloat(sidebarStyle.borderLeftWidth) || 0) +
+        (Number.parseFloat(sidebarStyle.borderRightWidth) || 0)
+      : 0;
+    // In a shared title bar, tabs keep a minimum width and Full screen follows Collapse.
+    // The button's own edge tells us when the header must take over.
+    const collapse = strip.querySelector("[data-workspace-collapse]");
+    measured.current = collapse
+      ? Math.ceil(collapse.getBoundingClientRect().right - left + sidebarBorder)
+      : stripControlsWidth({
+          stripWidth,
+          sidebarBorder,
+          tabsAreaWidth: area.getBoundingClientRect().width,
+          stripOverflow: strip.scrollWidth - strip.clientWidth,
+          stripEndPadding: Number.parseFloat(getComputedStyle(strip).paddingRight) || 0,
+        });
     report.current();
   };
 

@@ -2069,6 +2069,7 @@ function WorkspaceTabsPanelImpl({
                     type="button"
                     variant="ghost"
                     aria-label="Collapse right panel"
+                    data-workspace-collapse={toolStripHost ? "" : undefined}
                     aria-keyshortcuts={shortcutAriaKeys("sidebar.right")}
                     onClick={onHide}
                     size="icon-xs"

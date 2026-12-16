@@ -33,6 +33,11 @@ function wideEnough(): boolean {
   return window.matchMedia(WIDE_WINDOW_QUERY).matches;
 }
 
+/** The session tool strip and the tabs sidebar share the same minimum width. */
+export function useWideWindow(): boolean {
+  return useSyncExternalStore(subscribeToWidth, wideEnough, () => false);
+}
+
 /**
  * Whether the tabs sidebar's wide-window controls apply now: the tabs sidebar on, in a window
  * 48rem or wider. There the sidebar collapses from its own button, its strip ends with the tab
@@ -40,6 +45,6 @@ function wideEnough(): boolean {
  */
 export function useWideTabsSidebar(): boolean {
   const tabsSidebar = useTabsSidebar();
-  const wide = useSyncExternalStore(subscribeToWidth, wideEnough, () => false);
+  const wide = useWideWindow();
   return wide && tabsSidebar;
 }

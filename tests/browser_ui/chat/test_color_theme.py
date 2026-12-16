@@ -25,6 +25,7 @@ import pytest
 from playwright.sync_api import Locator, Page, expect
 
 from tests.browser_ui.chat.session_contract import ChatSessionContract, message_item
+from tests.e2e_ui.conftest import open_right_rail
 
 
 def _data_theme(page: Page) -> str | None:
@@ -416,7 +417,7 @@ def test_guided_custom_theme_applies_to_both_modes_and_persists(
     assert _data_theme(page) == "custom"
 
     page.goto(f"{base_url}/c/{session_id}")
-    page.get_by_role("button", name="Expand right panel").click()
+    open_right_rail(page)
     workspace = page.get_by_role("complementary", name="Workspace")
     expect(workspace).to_be_visible(timeout=30_000)
     for rail in [page.locator(".conversations-sidebar"), workspace]:

@@ -2162,7 +2162,7 @@ describe('WorkspacePanel "+" new-tab menu', () => {
       isError: false,
     } as unknown as ReturnType<typeof useCreateTerminal>);
 
-    renderWorkspace({ showBrowserTab: false });
+    renderWorkspace({ toolStripHost: document.createElement("div") });
 
     // Open the flyout off the "Shell (zsh)" row (ArrowRight reveals the
     // submenu). It lists only the non-default types — zsh is already named in

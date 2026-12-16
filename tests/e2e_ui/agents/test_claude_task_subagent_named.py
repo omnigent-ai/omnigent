@@ -36,7 +36,7 @@ import httpx
 import pytest
 from playwright.sync_api import Page, expect
 
-from tests.e2e_ui.conftest import open_right_rail
+from tests.e2e_ui.conftest import open_session_tool
 
 # Realistic Claude-side identifiers, shaped like the values the claude-native
 # forwarder reads from ``agent-<id>.meta.json`` (see
@@ -106,9 +106,8 @@ def test_claude_task_subagent_row_is_named_not_hash(
     # The user journey: open the parent session, expand the Workspace rail,
     # and switch to the Agents tab where the sub-agent tree renders.
     page.goto(f"{base_url}/c/{parent_id}")
-    open_right_rail(page)
+    open_session_tool(page, "Agents")
     rail = page.get_by_role("complementary", name="Workspace")
-    rail.get_by_role("tab", name=re.compile("^Agents")).click()
 
     row = rail.locator(_SUBAGENT_ROW)
     expect(row).to_have_count(1, timeout=30_000)
