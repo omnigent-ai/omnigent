@@ -14771,6 +14771,8 @@ async def _create_session_from_existing_agent(
         )
 
     await asyncio.to_thread(validate_cross_user_agent, agent, user_id, artifact_store)
+    # The first message's image uploads resolve the session's harness from this row.
+    request.state.session_agent = agent
 
     # Resolve once for routing, permissions and terminal setup.
     root_spec = None

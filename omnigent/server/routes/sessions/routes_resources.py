@@ -397,16 +397,6 @@ _attachment_upload_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = (
 )
 
 
-async def _runs_claude_code(request: Request, conv: Conversation) -> bool:
-    """Whether *conv* runs Claude Code, resolved once for all the images one request uploads."""
-    known = getattr(request.state, "runs_claude_code", None)
-    if known is None or known[0] != conv.id:
-        native_agent = await asyncio.to_thread(_native_coding_agent_for_session, conv)
-        known = (conv.id, native_agent is not None and native_agent.harness == "claude-native")
-        request.state.runs_claude_code = known
-    return known[1]
-
-
 def _attachment_upload_lock(session_id: str) -> asyncio.Lock:
     """Return the lock serializing one session's attachment quota check and store."""
     lock = _attachment_upload_locks.get(session_id)
@@ -2751,7 +2741,12 @@ def register_resources_routes(
                 Feature.CLAUDE_NATIVE_IMAGES
             )
         ):
-            native_image = await _runs_claude_code(request, conv)
+            native_agent = await asyncio.to_thread(
+                _native_coding_agent_for_session,
+                conv,
+                agent=getattr(request.state, "session_agent", None),
+            )
+            native_image = native_agent is not None and native_agent.harness == "claude-native"
         # Hold the quota check through the store below, so parallel uploads can't
         # all spend the same remaining allowance.
         attachment_lock = (

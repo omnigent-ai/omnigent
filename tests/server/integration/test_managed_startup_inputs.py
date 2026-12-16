@@ -1142,31 +1142,32 @@ async def test_multipart_input_keeps_attachment_in_session_namespace(
     assert base64.b64decode(file_data.split(",", 1)[1]) == b"context that outlives the tab"
 
 
-@pytest.mark.parametrize("features", ["", "claude_native_images"], ids=["off", "on"])
-async def test_a_first_messages_images_read_its_agent_once(
-    startup_env: _Env, db_uri: str, features: str
-) -> None:
+async def test_a_first_messages_images_add_no_agent_reads(startup_env: _Env, db_uri: str) -> None:
     env = startup_env
-    env.app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": features})
-    # A custom Claude Code agent has no wrapper label, so its harness comes from the store.
+    # A custom Claude Code agent has no wrapper label, so its harness comes from its row.
     agent = await create_test_agent(
         env.client, executor={"type": "omnigent", "config": {"harness": "claude-native"}}
     )
     metadata = {"agent_id": agent["id"], "host_type": "managed", "initial_input": _INPUT}
-    agent_reads: list[int] = []
-    for image_count in (1, 2):
-        files = [
-            ("initial_files", (f"image-{index}.png", f"image-{index}".encode(), "image/png"))
-            for index in range(image_count)
-        ]
-        with recorded_statements(db_uri) as statements:
-            response = await env.client.post(
-                "/v1/sessions", data={"metadata": json.dumps(metadata)}, files=files
+    agent_reads: dict[tuple[str, int], int] = {}
+    for features in ("", "claude_native_images"):
+        env.app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": features})
+        for image_count in (1, 2):
+            files = [
+                ("initial_files", (f"image-{index}.png", f"image-{index}".encode(), "image/png"))
+                for index in range(image_count)
+            ]
+            with recorded_statements(db_uri) as statements:
+                response = await env.client.post(
+                    "/v1/sessions", data={"metadata": json.dumps(metadata)}, files=files
+                )
+            assert response.status_code == 201, response.text
+            agent_reads[features, image_count] = sum(
+                bool(re.search(r"\bFROM agents\b", sql)) for sql in statements
             )
-        assert response.status_code == 201, response.text
-        agent_reads.append(sum(bool(re.search(r"\bFROM agents\b", sql)) for sql in statements))
 
-    assert agent_reads[1] == agent_reads[0]
+    # Images read no agent row the create does not already read, with the flag on or off.
+    assert len(set(agent_reads.values())) == 1, agent_reads
 
 
 @pytest.mark.parametrize(
