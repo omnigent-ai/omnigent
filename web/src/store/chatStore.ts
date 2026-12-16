@@ -8321,8 +8321,13 @@ export async function startStreamPump(
       // Once the stream drops, a stop still waiting can't tell if its turn ended meanwhile.
       if (hasConnected) dropUnconfirmedStop(id, set, controller);
       let reuse = takeCarried();
-      // Presence changed while the handoff ran: open a stream that reports the current flag.
-      if (reuse !== null && reuse.idle !== presenceIdle.idleNow()) {
+      // Presence or the session's host changed while the handoff ran: open a stream that
+      // reports the current flag, to the current host. A host move leaves
+      // `hostReaddressed` set, so the reopen runs the full catch-up.
+      if (
+        reuse !== null &&
+        (reuse.idle !== presenceIdle.idleNow() || reuse.host !== getSessionHost(id))
+      ) {
         reuse.attempt.abort();
         void reuse.response.body?.cancel().catch(() => {});
         reuse = null;

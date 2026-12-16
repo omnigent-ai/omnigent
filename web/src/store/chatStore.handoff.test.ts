@@ -5,6 +5,7 @@ import type * as IdentityModule from "@/lib/identity";
 
 import { childSessionsQueryKey } from "@/hooks/useChildSessions";
 import { PRESENCE_IDLE_AFTER_MS } from "@/lib/presenceIdle";
+import { setSessionHost } from "@/lib/sessionHost";
 import { type TerminalInfo, terminalsQueryKey } from "@/lib/terminals";
 import { RATE_LIMIT_BASE_MS, resetRateLimitWindowForTests } from "@/lib/throttleWindow";
 import { toast } from "sonner";
@@ -70,7 +71,11 @@ interface StreamOpen {
   idle: boolean;
   signal: AbortSignal | undefined;
   status: number;
+  /** The host-routing key the open was addressed to. */
+  sliceKey: string | null;
 }
+
+const SLICE_KEY = "X-Databricks-Omnigent-Slice-Key";
 
 /**
  * Route stream opens to sinks the test pushes frames into. Aborting an open errors its
@@ -84,6 +89,7 @@ function routeStreams(answer?: (index: number) => Response | null): StreamOpen[]
     if (match) {
       const session = match[1]!;
       const idle = match[2] !== undefined;
+      const sliceKey = new Headers(init?.headers).get(SLICE_KEY);
       const override = answer?.(opens.length);
       if (override) {
         opens.push({
@@ -92,12 +98,20 @@ function routeStreams(answer?: (index: number) => Response | null): StreamOpen[]
           idle,
           signal: init?.signal ?? undefined,
           status: override.status,
+          sliceKey,
         });
         return override;
       }
       const sink = pushableStream();
       init?.signal?.addEventListener("abort", () => sink.error(abortError()));
-      opens.push({ session, sink, idle, signal: init?.signal ?? undefined, status: 200 });
+      opens.push({
+        session,
+        sink,
+        idle,
+        signal: init?.signal ?? undefined,
+        status: 200,
+        sliceKey,
+      });
       return mockResponse(null, { bodyStream: sink.stream });
     }
     const response = defaultFetchHandler(input, init);
@@ -468,6 +482,58 @@ describe("chatStore — planned stream handoff", () => {
     },
   );
 
+  it("reopens on the new host with the full catch-up when the host moves after the replacement is carried", async () => {
+    // Host routing exists only on a Databricks workspace.
+    vi.stubEnv("VITE_DATABRICKS_WORKSPACE", "true");
+    const id = "conv_handoff_carried_host_moved";
+    let host = "host_a";
+    setSessionHost(id, host);
+    try {
+      const opens = routeStreams();
+      // Session reads report the current host, as the server does.
+      const route = fetchMock.getMockImplementation()!;
+      fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const response = await route(input, init);
+        if (!String(input).startsWith(`/v1/sessions/${id}?`)) return response;
+        const body = (await response.json()) as object;
+        return mockResponse({ ...body, host_id: host });
+      });
+      const { stop } = await startViewed(id, opens);
+      const before = reads(id);
+      seedSession(id, [assistantMessage(`resp_${id}`, `Committed in the gap of ${id}`)]);
+      await reachAgeCap(opens[0]!.sink!);
+      expect(opens.map((open) => open.sliceKey)).toEqual(["host_a", "host_a"]);
+      // The session moves the moment the old stream is let go: after the replacement,
+      // opened to host_a, is carried and before the reconnect loop takes it.
+      opens[0]!.signal!.addEventListener(
+        "abort",
+        () => {
+          host = "host_b";
+          setSessionHost(id, host);
+        },
+        { once: true },
+      );
+      await behind[1](opens);
+      expect(opens[0]!.signal?.aborted).toBe(true);
+      // Past any reconnect stagger.
+      await settle(6_000);
+      // The carried stream to the old host is dropped for a fresh open to the new one.
+      expect(opens.map((open) => open.sliceKey)).toEqual(["host_a", "host_a", "host_b"]);
+      expect(opens.map((open) => open.signal?.aborted)).toEqual([true, true, false]);
+      opens[2]!.sink!.push(ready(0));
+      await settle(200);
+      // Re-addressed, so the full catch-up runs.
+      expect(reads(id).items).toBeGreaterThan(before.items);
+      expect(rendered(`Committed in the gap of ${id}`)).toBe(true);
+      await advanceWithHeartbeats(opens[2]!.sink!, 25_000);
+      expect(opens).toHaveLength(3);
+      await stop();
+    } finally {
+      setSessionHost(id, null);
+      vi.unstubAllEnvs();
+    }
+  });
+
   it.each(unproven)(
     "reopens with the current presence when the tab is shown while a replacement fails to prove continuity: %s",
     async (name, provoke) => {
@@ -600,6 +666,7 @@ describe("chatStore — planned stream handoff", () => {
           idle: false,
           signal: init?.signal ?? undefined,
           status: 429,
+          sliceKey: new Headers(init?.headers).get(SLICE_KEY),
         });
         return new Promise<Response>((resolve) => {
           refuse = () => {
