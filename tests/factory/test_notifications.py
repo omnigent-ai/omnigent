@@ -4698,10 +4698,15 @@ async def test_expiry_joins_an_in_flight_write_before_releasing_the_lock(
 
     monkeypatch.setattr(store, "set_notification_state", blocking)
     task = asyncio.create_task(board.worker.after_write(changes))
+    from tests._helpers.polling import poll_until_async
+
     await asyncio.wait_for(asyncio.to_thread(started.wait, 5), 5)
-    # The deadline passes while the write is still in its thread.
-    await asyncio.sleep(0.5)
-    assert board.worker._push_lock.locked()
+    loop = asyncio.get_running_loop()
+    past_deadline = loop.time() + 0.5
+    # The deadline passes while the write is still in its thread, and the lock stays held.
+    await poll_until_async(
+        lambda: loop.time() >= past_deadline and board.worker._push_lock.locked(), timeout_s=5
+    )
     release.set()
     await asyncio.wait_for(task, 5)
     assert settled and not board.worker._push_lock.locked()
