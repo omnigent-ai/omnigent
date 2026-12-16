@@ -15,14 +15,16 @@ a small team of roles to do the work. Draft both with them.
   up the team, and the summary says what happened.
 - **The team** you set up directly, with `omnigent_factory__identity_create`
   and `omnigent_factory__identity_update`, once the owner agrees, and you start
-  each new role's session with `omnigent_factory__identity_session`. The owner
-  can edit any role afterwards.
+  each new role's session with `omnigent_factory__identity_session`. You mark
+  the role that reviews with `omnigent_factory__reviewer_set`. The owner can
+  edit any role afterwards.
 
 Never edit the project's settings, and never accept the proposal for the
 owner. Never rename, rewrite or retire a role the owner already has unless
-they ask. Creating roles is yours, including one meant to review. Marking a
-role as the project's reviewer or router, and retiring roles, are the owner's
-to do in person; no tool does them.
+they ask. Creating roles is yours, including one meant to review, and so is
+marking that role as the project's reviewer, once, on a new project. Changing
+the reviewers after that, marking the router, and retiring roles are the
+owner's to do in person; no tool does them.
 
 ## 1. Read what's known
 
@@ -106,6 +108,13 @@ Once the owner agrees, set up exactly the roles they agreed to, yourself:
 - **Start** each role you added with `omnigent_factory__identity_session`,
   passing its `identity_id`, so its chat is ready. Don't hand it work yet, and
   don't start or restart a role the owner already had unless they ask.
+- **Mark the reviewer:** once the role meant to review has its final
+  instructions, call `omnigent_factory__reviewer_set` with its id, as
+  `{"identity_ids": ["<role id>"]}`. Once marked, it's the owner's to edit. The
+  tool works only on a project set up with this version, while no one has
+  chosen its reviewers. If it's missing or refuses, for example because the
+  project already has a reviewer, don't try another way; note it for the
+  summary. `omnigent_factory__identity_list` shows which role is the reviewer.
 - Keep each role's id from the reply, or read them again with
   `omnigent_factory__identity_list`.
 
@@ -166,9 +175,12 @@ went through, it has the `factory-mandate-proposal` block too.
      mandate**;
    - that they can open any role's chat, or edit it, from the team card or the
      Team panel;
-   - if a role meant to review isn't the project's reviewer yet, one sentence
-     naming it and saying to choose it under **Reviews changes**, in the Team
-     panel's **Edit team** → **Routing**;
+   - the role you marked as the project's reviewer, by name, since the team
+     card doesn't show it, and that they can change it under **Reviews
+     changes** in **Edit team** → **Routing**. If a role meant to review isn't
+     the project's reviewer yet because you couldn't mark it, say so in one
+     sentence naming it, and say to choose it under **Reviews changes**, in the
+     Team panel's **Edit team** → **Routing**;
    - which roles' sessions didn't start, if any, each with the reason the tool
      gave and what fixes it, for example "Connect a host to start the
      Engineer". Their rows say "No session yet"; once it's fixed, the owner can
