@@ -12,6 +12,7 @@ filesystem service.
 from __future__ import annotations
 
 import base64
+import hashlib
 import os
 import re
 import stat
@@ -710,6 +711,10 @@ def _entry_from_stat(
     )
 
 
+class ContentTooLargeToHash(Exception):
+    """A file is past the read cap, so its content cannot be hashed in full."""
+
+
 class CallerProcessFilesystem:
     """Filesystem service backed by the caller-process OSEnvironment.
 
@@ -1335,6 +1340,29 @@ print(json.dumps({'r': results, 't': truncated}))
             encoding="utf-8",
             truncated=bool(result.get("truncated")) or byte_truncated or line_truncated,
         )
+
+    async def content_sha256(self, path: str) -> str | None:
+        """SHA-256 over exactly the bytes a :meth:`read` serves, or ``None``.
+
+        A file read's strong ``ETag`` is this digest, and a write's
+        ``If-Match`` precondition is checked against it, so both sides hash
+        the same canonical form: the re-encoded UTF-8 of the decoded text, or
+        the raw bytes for binary. ``None`` — the path is missing or
+        unreadable — never matches, so a save that pinned content it can no
+        longer verify is refused rather than overwriting it.
+
+        :param path: Relative file path, or an absolute path in reach.
+        :returns: The hex digest, or ``None`` when the content cannot be read.
+        :raises ContentTooLargeToHash: The file is past the read cap, so it
+            cannot be hashed in full.
+        """
+        try:
+            content = await self.read(path, limit=None)
+        except (FilesystemPathNotFound, InvalidPath, PathUnreachable):
+            return None
+        if content.truncated:
+            raise ContentTooLargeToHash(path)
+        return hashlib.sha256(content.data).hexdigest()
 
     async def write(
         self,

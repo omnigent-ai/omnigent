@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import hashlib
 import json
 import logging
 import mimetypes
@@ -2214,7 +2215,10 @@ def register_resource_routes(
         relative_path: str,
         request: Request,
     ) -> JSONResponse:
-        from omnigent.runner.environment_filesystem import CallerProcessFilesystem
+        from omnigent.runner.environment_filesystem import (
+            CallerProcessFilesystem,
+            ContentTooLargeToHash,
+        )
 
         # A server forwards a large body unparsed, so refuse a bad one here as it would.
         try:
@@ -2234,6 +2238,32 @@ def register_resource_routes(
         encoding = body.get("encoding", "utf-8")
         create_parents = body.get("create_parents", True)
         content_bytes = content_str.encode(encoding)
+        if_match = request.headers.get("if-match")
+        if if_match is not None and if_match.strip() != "*":
+            # RFC 9110 If-Match: the caller pinned the ETag of the content it
+            # read, so a different current ETag means a newer write; refuse it.
+            # The check and the write below are separate awaits, not an atomic
+            # step: this narrows the race window to a few ms but does not
+            # close it. A file too large to hash never had an ETag issued.
+            try:
+                current_sha256 = await fs.content_sha256(relative_path)
+            except ContentTooLargeToHash:
+                current_sha256 = None
+            current_etag = f'"{current_sha256}"' if current_sha256 else None
+            offered = {tag.strip() for tag in if_match.split(",")}
+            if current_etag is None or current_etag not in offered:
+                return JSONResponse(
+                    status_code=412,
+                    content={
+                        "error": {
+                            "code": "precondition_failed",
+                            "message": (
+                                f"Path {relative_path!r} changed since it was "
+                                "read; reopen it and save again"
+                            ),
+                        }
+                    },
+                )
         await _seed_editor_original(fs, relative_path, session_id, environment_id)
         result = await fs.write(
             relative_path,
@@ -2488,7 +2518,11 @@ def register_resource_routes(
 
             payload["encoding"] = "base64"
             payload["content"] = base64.b64encode(content.data).decode()
-        return JSONResponse(status_code=200, content=payload)
+        headers = {}
+        if not content.truncated:
+            # Strong validator over the bytes a conditional write compares against.
+            headers["ETag"] = f'"{hashlib.sha256(content.data).hexdigest()}"'
+        return JSONResponse(status_code=200, content=payload, headers=headers)
 
     def _fs_entry_to_dict(entry: FilesystemEntry) -> dict[str, object]:
         from omnigent.runner.environment_filesystem import entry_payload
