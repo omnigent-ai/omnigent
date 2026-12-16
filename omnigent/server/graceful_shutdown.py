@@ -70,13 +70,14 @@ class ShutdownSignalingServer(uvicorn.server.Server):
         drop the background writer's last records (uvicorn's final shutdown
         lines among them).
         """
-        from omnigent.process_logging import flush_background_log_writes
+        from omnigent.process_logging import flush_background_log_writes_before_exit
 
         with super().capture_signals():
             try:
                 yield
             finally:
-                flush_background_log_writes()
+                # The process exits next; share one drain budget with atexit.
+                flush_background_log_writes_before_exit()
 
 
 def serve(config: uvicorn.Config) -> None:

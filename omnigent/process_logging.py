@@ -1000,7 +1000,7 @@ def _unlink_if_empty(path: Path) -> None:
     :param path: Log file to sweep, e.g. a self-allocated host log.
     """
     # Records queued for a background writer may not have reached the file yet.
-    _drain_for_exit()
+    flush_background_log_writes_before_exit()
     with contextlib.suppress(OSError):
         if path.stat().st_size == 0:
             path.unlink()
@@ -1207,15 +1207,19 @@ def _note_exit_started() -> None:
     _exiting = True
     # dictConfig may have dropped every wrapper from logging.shutdown's list
     # while loggers keep using them, so drain here too.
-    _drain_for_exit()
+    flush_background_log_writes_before_exit()
 
 
 # Runs before logging.shutdown, which logging registered earlier.
 atexit.register(_note_exit_started)
 
 
-def _drain_for_exit() -> bool:
-    """Drain within :data:`_BACKGROUND_LOG_EXIT_DRAIN_S` shared by every exit-time drain."""
+def flush_background_log_writes_before_exit() -> bool:
+    """Drain within :data:`_BACKGROUND_LOG_EXIT_DRAIN_S` shared by every exit-time drain.
+
+    Call this instead of :func:`flush_background_log_writes` on a path that is
+    about to exit, so it and the drains at interpreter exit wait 10 s in total.
+    """
     global _exit_drain_deadline
     if _exit_drain_deadline is None:
         _exit_drain_deadline = time.monotonic() + _BACKGROUND_LOG_EXIT_DRAIN_S
@@ -1266,30 +1270,11 @@ class BackgroundFileHandler(logging.handlers.QueueHandler):
         _live_background_handlers.add(self)
 
     def emit(self, record: logging.LogRecord) -> None:
-        if sys.is_finalizing():
-            self._emit_while_finalizing(record)
-        else:
+        # During interpreter finalization (a ``__del__`` after every exit
+        # callback) the writer can no longer run, and a write here could block
+        # on a stalled disk with no deadline left, so the record is dropped.
+        if not sys.is_finalizing():
             super().emit(record)
-
-    def _emit_while_finalizing(self, record: logging.LogRecord) -> None:
-        """Write a record logged after exit, e.g. from a ``__del__``, without the writer.
-
-        The writer thread can no longer run, and ``prepare()`` needs
-        ``copy``, which finalization dismantles. When the writer stopped
-        mid-work it may hold *target*'s locks, so the record is dropped.
-        """
-        writer = _background_writer
-        if writer is not None and (writer._writing or writer._items):
-            return
-        try:
-            text = self.format(record)
-            prepared = logging.LogRecord.__new__(logging.LogRecord)
-            prepared.__dict__.update(record.__dict__)
-            prepared.msg = prepared.message = text
-            prepared.args = prepared.exc_info = prepared.exc_text = prepared.stack_info = None
-            self.target.handle(prepared)
-        except Exception:  # noqa: BLE001 - as logging does for a failed emit
-            self.handleError(record)
 
     def enqueue(self, record: logging.LogRecord) -> None:
         if _write_inline:
@@ -1301,7 +1286,7 @@ class BackgroundFileHandler(logging.handlers.QueueHandler):
             # Exit may be past logging.shutdown's drains (an exit callback
             # registered before ``import logging``), and finalization stops
             # the writer, so wait here within exit's shared budget.
-            _drain_for_exit()
+            flush_background_log_writes_before_exit()
 
     def close(self) -> None:
         # dictConfig closes handlers and may keep using them, so each close
@@ -1311,7 +1296,11 @@ class BackgroundFileHandler(logging.handlers.QueueHandler):
         else:
             writer = _running_background_writer()
             writer.put(self.target, None)
-            drained = _drain_for_exit() if _exiting else writer.drain(_BACKGROUND_LOG_EXIT_DRAIN_S)
+            drained = (
+                flush_background_log_writes_before_exit()
+                if _exiting
+                else writer.drain(_BACKGROUND_LOG_EXIT_DRAIN_S)
+            )
             if drained:
                 # The writer is idle, so this does not wait on it.
                 self.target.close()

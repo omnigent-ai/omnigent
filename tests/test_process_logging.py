@@ -1817,6 +1817,72 @@ def test_interpreter_exit_drains_after_an_earlier_drain_timed_out(tmp_path: Path
     assert path.read_text(encoding="utf-8").splitlines() == [f"record {n}" for n in range(300)]
 
 
+_STALL_DURING_FINALIZATION = """
+import gc, logging, sys
+from omnigent import process_logging
+
+logger = logging.getLogger("finalizer")
+logger.propagate = False
+logger.setLevel(logging.INFO)
+logger.addHandler(process_logging.background_file_handler(sys.argv[1], encoding="utf-8"))
+logger.info("warmup")
+assert process_logging.flush_background_log_writes(timeout_s=10)
+
+
+class Cycle:
+    def __init__(self):
+        self.me = self
+
+    def __del__(self):
+        logger.info("f" * 131072)  # more than the pipe holds
+
+
+gc.disable()
+Cycle()
+"""
+
+_STALL_THEN_SHUTDOWN_FLUSH_THEN_EXIT = """
+import logging, sys
+from omnigent import process_logging
+
+logger = logging.getLogger("shutdown")
+logger.propagate = False
+logger.setLevel(logging.INFO)
+logger.addHandler(process_logging.background_file_handler(sys.argv[1], encoding="utf-8"))
+for _ in range(500):
+    logger.info("s" * 1000)
+# What the server does after uvicorn's last line on Ctrl-C, before exiting normally.
+assert not process_logging.flush_background_log_writes_before_exit()
+"""
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs os.mkfifo")
+@pytest.mark.parametrize(
+    "script",
+    [_STALL_DURING_FINALIZATION, _STALL_THEN_SHUTDOWN_FLUSH_THEN_EXIT],
+    ids=["stall-in-a-finalizer", "shutdown-flush-then-exit"],
+)
+def test_exit_waits_one_drain_budget_in_total_on_a_stalled_log_disk(
+    tmp_path: Path, script: str
+) -> None:
+    fifo = tmp_path / "stalled.fifo"
+    os.mkfifo(fifo)
+    read_fd = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)  # never read: a wedged disk
+    try:
+        started = time.monotonic()
+        completed = subprocess.run(
+            [sys.executable, "-c", script, str(fifo)],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        elapsed = time.monotonic() - started
+    finally:
+        os.close(read_fd)
+    assert completed.returncode == 0, completed.stderr
+    assert elapsed < process_logging._BACKGROUND_LOG_EXIT_DRAIN_S + 5
+
+
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs os.mkfifo")
 def test_interpreter_exit_does_not_wait_on_a_stalled_log_disk(tmp_path: Path) -> None:
     """Exit gives up on records the disk never takes; ``logging.shutdown`` does not hang."""
@@ -1836,7 +1902,7 @@ def test_interpreter_exit_does_not_wait_on_a_stalled_log_disk(tmp_path: Path) ->
         os.close(read_fd)
     assert completed.returncode == 0, completed.stderr
     # One exit drain of _BACKGROUND_LOG_EXIT_DRAIN_S, plus interpreter start-up.
-    assert elapsed < process_logging._BACKGROUND_LOG_EXIT_DRAIN_S + 20
+    assert elapsed < process_logging._BACKGROUND_LOG_EXIT_DRAIN_S + 5
 
 
 _LOG_FROM_EXIT_CALLBACKS = """
@@ -1885,9 +1951,8 @@ def test_records_logged_by_exit_callbacks_are_written(tmp_path: Path) -> None:
         "from a later exit callback",
         "from an earlier exit callback",
         "after logging.shutdown",
-        "from a finalizer",
     ]
-    # Nothing waits on a writer that finalization stopped.
+    # A finalizer's record is dropped: nothing waits on a writer that cannot run.
     assert time.monotonic() - started < process_logging._BACKGROUND_LOG_EXIT_DRAIN_S
 
 
