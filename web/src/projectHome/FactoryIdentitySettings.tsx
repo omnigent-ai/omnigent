@@ -2,6 +2,8 @@
 // Managers change how its sessions think and spend; only the owner changes
 // what runs with their credentials and where, and no mode that skips approval.
 
+import type { ReactNode } from "react";
+import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
@@ -24,6 +26,7 @@ import {
   canonicalNativeHarness,
 } from "@/lib/nativeHarnessModes";
 import { nativeCodingAgentForAvailableAgent } from "@/lib/nativeCodingAgents";
+import { cn } from "@/lib/utils";
 
 export type SessionOverrides = Record<string, unknown>;
 
@@ -123,6 +126,11 @@ export function sameOverrides(first: SessionOverrides, second: SessionOverrides)
 
 const INHERIT = "__inherit__";
 
+/** A role's stored permission mode from the server; absent from servers that predate it. */
+export interface IdentityPermissionView {
+  saved_permission_mode?: string | null;
+}
+
 /** Managers edit open settings; hidden owner settings pass through unchanged. */
 export function IdentitySessionSettings({
   projectId,
@@ -132,8 +140,10 @@ export function IdentitySessionSettings({
   onAgentChange,
   agentSelectionSupported,
   ownerSet,
+  permission,
   owner,
   canEdit,
+  className,
 }: {
   projectId: string;
   overrides: SessionOverrides;
@@ -142,27 +152,42 @@ export function IdentitySessionSettings({
   onAgentChange: (next: string | null) => void;
   agentSelectionSupported: boolean;
   ownerSet?: string[];
+  permission?: IdentityPermissionView;
   owner: boolean;
   canEdit: boolean;
+  className?: string;
 }) {
   const configuredByOwner = ownerSet ?? [
     ...(agentId !== null ? ["agent_id"] : []),
     ...OWNER_ONLY_OVERRIDE_KEYS.filter((key) => key in overrides),
   ];
+  // A server that sends the permission fields shows the mode in its own row, not in this list.
+  const permissionShown = permission?.saved_permission_mode !== undefined;
+  const ownerLines = permissionShown
+    ? configuredByOwner.filter((key) => key !== "permission_mode")
+    : configuredByOwner;
   const set = (key: string, value: unknown) => onChange(withOverride(overrides, key, value));
   const text = (key: string) => (typeof overrides[key] === "string" ? overrides[key] : "");
   return (
-    <fieldset className="flex flex-col gap-3 rounded-lg border border-border/60 p-3 text-sm">
+    <fieldset
+      className={cn(
+        "flex flex-col gap-3 rounded-lg border border-border/60 p-3 text-sm",
+        className,
+      )}
+    >
       <legend className="px-1 font-medium">Session settings</legend>
       <p className="text-muted-foreground">Leave a setting empty to use the project’s default.</p>
-      {!owner && configuredByOwner.length > 0 && (
+      {!owner && ownerLines.length > 0 && (
         <p className="text-muted-foreground">
           Set by owner:{" "}
-          {configuredByOwner
+          {ownerLines
             .map((key) => OWNER_SETTING_LABELS[key] ?? key.replaceAll("_", " "))
             .join(", ")}
           .
         </p>
+      )}
+      {!owner && permission && permissionShown && (
+        <PermissionReadOnly saved={permission.saved_permission_mode ?? null} />
       )}
       <div className="grid gap-3 sm:grid-cols-2">
         <TextSetting
@@ -254,7 +279,7 @@ function SettingSelect({
   value: string;
   disabled: boolean;
   onChange: (value: string) => void;
-  options: { value: string; label: string }[];
+  options: { value: string; label: string; icon?: ReactNode }[];
 }) {
   return (
     <label className="flex flex-col gap-1">
@@ -270,6 +295,7 @@ function SettingSelect({
         <SelectContent>
           {options.map((option) => (
             <SelectItem key={option.value} value={option.value}>
+              {option.icon}
               {option.label}
             </SelectItem>
           ))}
@@ -302,6 +328,17 @@ function SwitchSetting({
         { value: "off", label: "Off" },
       ]}
     />
+  );
+}
+
+/** A non-owner's read-only view of a role's saved permission mode. */
+function PermissionReadOnly({ saved }: { saved: string | null }) {
+  return (
+    <div className="flex flex-col gap-1 text-muted-foreground">
+      <p className="font-medium text-foreground">Permission mode</p>
+      <p>Saved: {saved ?? "inherited"}</p>
+      <p>Only the project owner can change this.</p>
+    </div>
   );
 }
 
@@ -349,15 +386,25 @@ function OwnerSettings({
     : [{ value: INHERIT, label: "Project / agent default" }, ...modes];
   const unsupportedMode =
     resolved && Boolean(displayedMode && !modes.some((option) => option.value === displayedMode));
+  const defaultAgent = agentFor(projectConfig?.agent_id || "");
   const agentOptions = [
-    { value: INHERIT, label: "Project default" },
+    {
+      value: INHERIT,
+      label: "Project default",
+      icon: defaultAgent ? <ComposerAgentIcon agent={defaultAgent} /> : undefined,
+    },
     ...selectableSessionAgents(agents).map((agent) => ({
       value: agent.id,
       label: agent.display_name || agent.name,
+      icon: <ComposerAgentIcon agent={agent} />,
     })),
   ];
   if (ownAgent && !agentOptions.some((option) => option.value === ownAgent)) {
-    agentOptions.push({ value: ownAgent, label: ownAgent });
+    agentOptions.push({
+      value: ownAgent,
+      label: ownAgent,
+      icon: <ComposerAgentIcon agent={{ name: ownAgent, harness: null }} />,
+    });
   }
   const others = OWNER_ONLY_OVERRIDE_KEYS.filter(
     (key) => (key !== "permission_mode" || APPROVAL_SKIPPING_MODES.has(mode)) && key in overrides,

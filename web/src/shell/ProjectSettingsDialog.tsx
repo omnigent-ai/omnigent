@@ -3,8 +3,9 @@
 // and effort for native harnesses), shown with the project's last start applied.
 
 import { ChevronDownIcon } from "lucide-react";
-import { type FormEvent, useEffect, useMemo, useRef, useState } from "react";
+import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
+import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
 import {
   Dialog,
   DialogContent,
@@ -22,23 +23,22 @@ import {
 } from "@/components/ui/select";
 import { FactoryOptInField } from "@/projectHome/FactoryOptInField";
 import { Switch } from "@/components/ui/switch";
-import { nativeEffortOptions } from "@/components/HarnessConfigControls";
 import { useProjectConfig, useUpdateProjectConfig } from "@/hooks/useConversations";
 import { useAvailableAgents } from "@/hooks/useAvailableAgents";
-import { useHostModelOptions, useHosts } from "@/hooks/useHosts";
+import { useAgentModelChoices } from "@/hooks/useAgentModelChoices";
+import { useHosts } from "@/hooks/useHosts";
 import { selectableSessionAgents } from "@/lib/agentGrouping";
-import { sandboxOptionLabel } from "@/lib/capabilities";
+import { isFeatureEnabled, sandboxOptionLabel } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { readAlwaysUseWorktree } from "@/lib/worktreeDefaultPreferences";
 import { SANDBOX_HOST_CHOICE } from "@/lib/hostPreferences";
-import { CLAUDE_NATIVE_MODELS } from "@/lib/claudeNativeModels";
-import { findNativeModelOption } from "@/lib/codexNativeModels";
 import { normalizeEffortLabel } from "@/lib/composerModelLabel";
 import {
-  isNativeCodingAgent,
-  nativeAgentHasCapability,
-  nativeCodingAgentForAvailableAgent,
-} from "@/lib/nativeCodingAgents";
+  factoryRuntimeConfigChanged,
+  factoryRuntimeConfigIssue,
+  type FactoryRuntimeConfigIssue,
+} from "@/lib/factoryRuntimeConfig";
+import { isNativeCodingAgent } from "@/lib/nativeCodingAgents";
 import type { ProjectConfig } from "@/lib/projectsApi";
 import {
   clearProjectLaunchDefaults,
@@ -132,6 +132,7 @@ export function ProjectSettingsDialog({
   // the fetched config arrives); local until saved.
   const [hostId, setHostId] = useState<string>(NONE);
   const [workspace, setWorkspace] = useState("");
+  const [workspaceHostId, setWorkspaceHostId] = useState<string | null>(null);
   // Worktree default for the project. The toggle seeds from the project's
   // stored value when set, else from the user-global "always use a worktree"
   // default (Settings › Git). On save it stays "inherit" (stores nothing) while
@@ -150,6 +151,25 @@ export function ProjectSettingsDialog({
   // effort ladder; NONE stores no default (unset key).
   const [effort, setEffort] = useState<string>(NONE);
   const [workspaceOpen, setWorkspaceOpen] = useState(false);
+  const [factoryStatus, setFactoryStatus] = useState<{
+    projectId: string;
+    enabled: boolean;
+  } | null>(null);
+  const [runtimeIssue, setRuntimeIssue] = useState<FactoryRuntimeConfigIssue | null>(null);
+  const [factoryPending, setFactoryPending] = useState(false);
+  const [placementChanged, setPlacementChanged] = useState(false);
+  const reportFactoryEnabled = useCallback(
+    (enabled: boolean) => {
+      if (projectId !== null) setFactoryStatus({ projectId, enabled });
+    },
+    [projectId],
+  );
+  const storedFactoryEnabled =
+    (stored as (ProjectConfig & { factory?: { enabled?: unknown } }) | undefined)?.factory
+      ?.enabled === true;
+  const factoryEnabled =
+    isFeatureEnabled(info, "factory") &&
+    (factoryStatus?.projectId === projectId ? factoryStatus.enabled : storedFactoryEnabled);
 
   // The agent picker and the host Select portal their dropdowns OUTSIDE
   // DialogContent, so their dismiss (pick an option / click the body while
@@ -193,8 +213,9 @@ export function ProjectSettingsDialog({
     // clobbering the fields would risk sending `{}` if the guard ever regressed.
     if (loadFailed) return;
     const c: ProjectConfig = projectConfigWithLaunch(stored ?? {}, launch);
-    setHostId(c.host_id ?? NONE);
+    setHostId(c.host_type === "managed" ? SANDBOX_HOST_CHOICE : (c.host_id ?? NONE));
     setWorkspace(c.workspace ?? "");
+    setWorkspaceHostId(c.workspace ? (c.host_id ?? null) : null);
     setUseWorktree(c.use_worktree ?? readAlwaysUseWorktree());
     setBaseBranch(c.base_branch ?? "");
     setAgentId(c.agent_id ?? null);
@@ -202,6 +223,8 @@ export function ProjectSettingsDialog({
     // The server stores config untyped, so ignore a malformed effort.
     setEffort(typeof c.effort === "string" && c.effort ? c.effort : NONE);
     setWorkspaceOpen(false);
+    setRuntimeIssue(null);
+    setPlacementChanged(false);
   }, [open, stored, loadFailed, launch]);
 
   const onSubmit = (e: FormEvent) => {
@@ -219,15 +242,25 @@ export function ProjectSettingsDialog({
     const config: ProjectConfig = {
       ...(savedAgentId === (seeded.agent_id ?? null) ? seeded : (stored ?? {})),
     };
-    if (hostId !== NONE) config.host_id = hostId;
-    else delete config.host_id;
-    // A workspace is host-relative and only meaningful with a concrete host —
-    // don't persist a stale path from a since-cleared host, and drop it for the
-    // sandbox (a sandbox create provisions its own workspace and ignores this).
-    const ws =
-      hostId !== NONE && hostId !== SANDBOX_HOST_CHOICE ? trimOrUndef(workspace) : undefined;
-    if (ws) config.workspace = ws;
-    else delete config.workspace;
+    if (!placementChanged) {
+      if (seeded.host_type !== undefined) config.host_type = seeded.host_type;
+      else delete config.host_type;
+      if (seeded.host_id !== undefined) config.host_id = seeded.host_id;
+      else delete config.host_id;
+      if (seeded.workspace !== undefined) config.workspace = seeded.workspace;
+      else delete config.workspace;
+    } else {
+      if (hostId !== NONE) config.host_id = hostId;
+      else delete config.host_id;
+      if (hostId !== SANDBOX_HOST_CHOICE) delete config.host_type;
+      // A workspace is host-relative and only meaningful with a concrete host —
+      // don't persist a stale path from a since-cleared host, and drop it for the
+      // sandbox (a sandbox create provisions its own workspace and ignores this).
+      const ws =
+        hostId !== NONE && hostId !== SANDBOX_HOST_CHOICE ? trimOrUndef(workspace) : undefined;
+      if (ws) config.workspace = ws;
+      else delete config.workspace;
+    }
     if (savedAgentId) config.agent_id = savedAgentId;
     else delete config.agent_id;
     // Store the worktree choice only when it overrides the user-global default;
@@ -252,6 +285,22 @@ export function ProjectSettingsDialog({
     else if (!agentUnresolved) delete config.model;
     if (supportsEffortDefault && effortValue !== NONE) config.effort = effortValue;
     else if (!agentUnresolved) delete config.effort;
+
+    const runtimeChanged = factoryRuntimeConfigChanged(stored ?? {}, config);
+    const workspaceChangedHosts =
+      factoryEnabled &&
+      runtimeChanged &&
+      config.workspace !== undefined &&
+      workspaceHostId !== config.host_id;
+    const runtimeConfig = workspaceChangedHosts ? { ...config, workspace: undefined } : config;
+    const issue =
+      factoryEnabled && runtimeChanged ? factoryRuntimeConfigIssue(runtimeConfig) : null;
+    if (workspaceChangedHosts) {
+      setWorkspace("");
+      setWorkspaceHostId(null);
+    }
+    setRuntimeIssue(issue);
+    if (issue) return;
 
     updateConfig.mutate(
       { id: projectId, name: projectName, config },
@@ -305,34 +354,14 @@ export function ProjectSettingsDialog({
     setModel(stored?.model ?? NONE);
     setEffort(typeof stored?.effort === "string" && stored.effort ? stored.effort : NONE);
   }, [launchAgentGone, stored]);
-  // Model default is offered for harnesses whose create call carries a model
-  // override — the declared modelPicker capability, plus Codex, whose picker
-  // is host-resolved rather than capability-flagged (mirrors the composer's
-  // model_override gate in NewChatDialog).
-  const selectedNativeSpec = nativeCodingAgentForAvailableAgent(selectedAgent);
-  const harnessTakesModel =
-    nativeAgentHasCapability(selectedAgent, "modelPicker") ||
-    selectedNativeSpec?.harness === "codex-native";
   // Live host-resolved model options. The project's default host when set,
   // else the first online host (the composer's auto-pick) — without the
   // fallback a Codex project (no static catalog) could never populate the
   // picker unless a host default was also stored.
   const modelCatalogHostId = browsableHostId ?? onlineHosts[0]?.host_id ?? null;
-  const { data: hostModelOptions } = useHostModelOptions(
-    modelCatalogHostId,
-    selectedNativeSpec?.harness ?? "",
-    harnessTakesModel && modelCatalogHostId !== null,
-  );
-  const modelOptions = useMemo(() => {
-    const live = (hostModelOptions ?? []).map((o) => ({
-      id: o.id,
-      label: o.displayName ?? o.id,
-    }));
-    if (live.length > 0) return live;
-    return selectedNativeSpec?.harness === "claude-native"
-      ? CLAUDE_NATIVE_MODELS.map((m) => ({ id: m.id, label: m.label }))
-      : [];
-  }, [hostModelOptions, selectedNativeSpec]);
+  const choices = useAgentModelChoices(selectedAgent, modelCatalogHostId);
+  const { modelOptions } = choices;
+  const pinned = (value: string) => (value === NONE ? null : value);
   // Keep a stored model the current options don't list as a labeled fallback
   // item, so opening + saving the dialog doesn't silently drop the default.
   const storedModelMissing = model !== NONE && !modelOptions.some((m) => m.id === model);
@@ -343,41 +372,19 @@ export function ProjectSettingsDialog({
   const modelPickerEmpty = modelOptions.length === 0 && model === NONE;
   // Offer the control only for a model-taking harness; when it can only render
   // "No default" it stays visible but disabled with an explanatory hint.
-  const supportsModelDefault = harnessTakesModel;
-  // Mirror the composer's effort ladder (Codex varies per model).
-  const effortLadder = (pinnedModel: string) =>
-    nativeEffortOptions(
-      selectedNativeSpec?.harness,
-      hostModelOptions ?? [],
-      pinnedModel === NONE ? null : pinnedModel,
-    );
-  // Codex ladders are known only once the catalog resolves the model; until then
-  // keep the stored level.
-  const effortLadderKnown = (pinnedModel: string) => {
-    if (selectedNativeSpec?.harness !== "codex-native") return true;
-    const options = hostModelOptions ?? [];
-    const target = pinnedModel === NONE ? options.find((m) => m.isDefault)?.id : pinnedModel;
-    return findNativeModelOption(options, target) !== null;
-  };
-  const effortOptions = supportsModelDefault ? effortLadder(model) : null;
-  const supportsEffortDefault = effortOptions !== null;
-  const effortInLadder = (options: typeof effortOptions, level: string) =>
-    (options ?? []).some((e) => e.value === level);
+  const supportsModelDefault = choices.harnessTakesModel;
   // A stored level a known ladder lacks would never apply, so show and save no default.
-  const effortValue =
-    effort !== NONE && effortLadderKnown(model) && !effortInLadder(effortOptions, effort)
-      ? NONE
-      : effort;
-  const effortDropped = effort !== NONE && effortValue === NONE;
-  const storedEffortMissing = effortValue !== NONE && !effortInLadder(effortOptions, effortValue);
+  const shown = choices.shownEffort(pinned(effort), pinned(model));
+  const effortOptions = shown.options;
+  const supportsEffortDefault = effortOptions !== null;
+  const effortValue = shown.value ?? NONE;
+  const effortDropped = shown.dropped;
+  const storedEffortMissing = shown.missing;
   const effortPickerEmpty = (effortOptions ?? []).length === 0 && effortValue === NONE;
   const selectModel = (next: string) => {
     setModel(next);
     // Keep only the shown level, and only if the new model's ladder can run it.
-    const dropEffort =
-      effortValue === NONE ||
-      (effortLadderKnown(next) && !effortInLadder(effortLadder(next), effortValue));
-    if (dropEffort) setEffort(NONE);
+    if (choices.effortClearsOnModel(pinned(effortValue), pinned(next))) setEffort(NONE);
   };
   // The host the agent picker's readiness badges check against (its config
   // hints show whether a harness is set up there). Null when no concrete host.
@@ -410,7 +417,15 @@ export function ProjectSettingsDialog({
           <Field label="Host" hint="Where new sessions run by default">
             <Select
               value={hostId}
-              onValueChange={setHostId}
+              onValueChange={(nextHostId) => {
+                if (nextHostId !== hostId && factoryEnabled) {
+                  setWorkspace("");
+                  setWorkspaceHostId(null);
+                }
+                setHostId(nextHostId);
+                setPlacementChanged(true);
+                setRuntimeIssue(null);
+              }}
               onOpenChange={onDropdownOpenChange}
               disabled={isLoading}
             >
@@ -436,6 +451,11 @@ export function ProjectSettingsDialog({
                 )}
               </SelectContent>
             </Select>
+            {runtimeIssue?.field === "host" && (
+              <p className="mt-1.5 text-destructive text-sm" role="alert">
+                {runtimeIssue.message}
+              </p>
+            )}
           </Field>
 
           <Field
@@ -487,7 +507,12 @@ export function ProjectSettingsDialog({
                   onOpenChange={setWorkspaceOpen}
                   hostId={browsableHostId}
                   initialPath={workspace}
-                  onConfirm={setWorkspace}
+                  onConfirm={(path) => {
+                    setWorkspace(path);
+                    setWorkspaceHostId(hostId);
+                    setPlacementChanged(true);
+                    setRuntimeIssue(null);
+                  }}
                 />
               </div>
             ) : (
@@ -499,9 +524,19 @@ export function ProjectSettingsDialog({
                 className="w-full rounded-md border bg-transparent px-3 py-2 text-ui outline-none disabled:cursor-not-allowed disabled:opacity-50"
                 placeholder="/path/to/repo"
                 value={workspace}
-                onChange={(e) => setWorkspace(e.target.value)}
+                onChange={(e) => {
+                  setWorkspace(e.target.value);
+                  setWorkspaceHostId(hostId);
+                  setPlacementChanged(true);
+                  setRuntimeIssue(null);
+                }}
                 disabled={isLoading}
               />
+            )}
+            {runtimeIssue?.field === "workspace" && (
+              <p className="mt-1.5 text-destructive text-sm" role="alert">
+                {runtimeIssue.message}
+              </p>
             )}
           </Field>
 
@@ -578,7 +613,17 @@ export function ProjectSettingsDialog({
                 // (full width, bordered, h-8) so the control right-aligns with
                 // the host / effort dropdowns instead of floating mid-row.
                 triggerClassName="h-8 w-full justify-between rounded-md border border-input bg-transparent px-3 text-foreground hover:bg-transparent hover:text-foreground"
-                triggerLabelClassName="max-w-none text-ui"
+                triggerLabelClassName="max-w-none flex-1 text-ui"
+                triggerIcon={
+                  selectedAgent ? (
+                    <span
+                      className="flex size-4 shrink-0 items-center justify-center"
+                      data-testid="project-settings-agent-icon"
+                    >
+                      <ComposerAgentIcon agent={selectedAgent} />
+                    </span>
+                  ) : undefined
+                }
               />
               {agentId && (
                 <Button
@@ -664,7 +709,14 @@ export function ProjectSettingsDialog({
             </Field>
           )}
 
-          {projectId !== null && <FactoryOptInField projectId={projectId} />}
+          {projectId !== null && (
+            <FactoryOptInField
+              projectId={projectId}
+              onEnabledChange={reportFactoryEnabled}
+              onPendingChange={setFactoryPending}
+              disabled={updateConfig.isPending}
+            />
+          )}
 
           {loadFailed && (
             <p
@@ -695,7 +747,7 @@ export function ProjectSettingsDialog({
               type="submit"
               data-testid="project-settings-save"
               loading={updateConfig.isPending}
-              disabled={isLoading || loadFailed}
+              disabled={isLoading || loadFailed || factoryPending}
             >
               Save
             </Button>

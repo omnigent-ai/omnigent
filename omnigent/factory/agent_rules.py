@@ -113,7 +113,7 @@ def spec_skips_approval(spec: AgentSpec, *, harness_override: str | None = None)
         launch_args = _derive_terminal_launch_args_from_spec(spec, headless_defaults=False)
     except ValueError:
         return True
-    return launch_args_skip_approval(launch_args or []) or (
+    return launch_args_skip_approval(launch_args or [], harness=harness) or (
         spec.executor.config.get("permission_mode") in APPROVAL_SKIPPING_PERMISSION_MODES
     )
 

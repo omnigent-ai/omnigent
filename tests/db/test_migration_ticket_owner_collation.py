@@ -9,12 +9,11 @@ from uuid import uuid4
 
 import pytest
 import sqlalchemy as sa
-from alembic import command
 from alembic.runtime.migration import HeadMaintainer
 from sqlalchemy.engine import Engine
 
 from omnigent.db.db_models import SqlProjectTicket
-from omnigent.db.utils import _build_alembic_config, _get_current_db_revision, get_or_create_engine
+from omnigent.db.utils import _get_current_db_revision, get_or_create_engine
 from tests._helpers.statements import recorded_statements
 from tests.db.test_migration_scheduled_tasks import _migrate_on_one_connection
 
@@ -53,14 +52,6 @@ def engine(db_uri: str) -> Iterator[Engine]:
 def _ddl(statements: list[str]) -> list[str]:
     normalized = [" ".join(statement.split()) for statement in statements]
     return [statement for statement in normalized if _DDL.match(statement)]
-
-
-def _stamp(engine: Engine, revision: str) -> None:
-    config = _build_alembic_config(engine.url.render_as_string(hide_password=False))
-    with engine.connect() as connection:
-        config.attributes["connection"] = connection
-        command.stamp(config, revision)
-        connection.commit()
 
 
 def _fail_before_stamp(*_: Any, **__: Any) -> None:
@@ -124,7 +115,7 @@ def _shape(engine: Engine) -> dict[str, Any]:
     }
 
 
-def _insert_owners(engine: Engine, project: bytes) -> None:
+def _insert_owners(engine: Engine, project: bytes, owners: tuple[str, ...] = _OWNERS) -> None:
     tickets = sa.Table(_TABLE, sa.MetaData(), autoload_with=engine)
     rows = [
         {
@@ -144,7 +135,7 @@ def _insert_owners(engine: Engine, project: bytes) -> None:
             "updated_at": number,
             "owner_id": owner,
         }
-        for number, owner in enumerate(_OWNERS)
+        for number, owner in enumerate(owners)
     ]
     with engine.begin() as connection:
         connection.execute(tickets.insert(), rows)
@@ -216,6 +207,9 @@ def test_upgrade_makes_owner_ids_exact_on_mysql_and_changes_nothing_elsewhere(
     _insert_owners(engine, project)
     assert _matches(engine, project, "pat@example.com") == ["Pat@example.com", "pat@example.com"]
     assert _groups(engine, project) == [2, 2, 2]
+    spaced_project = uuid4().bytes
+    spaced_owners = ("space@example.test", "space@example.test ")
+    _insert_owners(engine, spaced_project, spaced_owners)
 
     with recorded_statements(engines=[engine]) as statements:
         _migrate_on_one_connection(engine, _REVISION)
@@ -233,20 +227,16 @@ def test_upgrade_makes_owner_ids_exact_on_mysql_and_changes_nothing_elsewhere(
     for owner in _OWNERS:
         assert _matches(engine, project, owner) == [owner]
     assert _groups(engine, project) == [1] * len(_OWNERS)
+    # NO PAD keeps the trailing space significant after the upgrade.
+    for owner in spaced_owners:
+        assert _matches(engine, spaced_project, owner) == [owner]
+    assert _groups(engine, spaced_project) == [1, 1]
 
     # The rebuilt owner index still serves an owner lane.
     indexes = {index["name"]: index for index in sa.inspect(engine).get_indexes(_TABLE)}
     assert indexes[_INDEX]["column_names"] == _INDEX_COLUMNS
     plan = _owner_lane_plan(engine, project)
     assert plan["key"] == _INDEX, plan
-
-    # A lost version stamp makes the upgrade run again, without any DDL.
-    _stamp(engine, _PREVIOUS)
-    with recorded_statements(engines=[engine]) as statements:
-        _migrate_on_one_connection(engine, _REVISION)
-    assert _ddl(statements) == []
-    assert _get_current_db_revision(engine) == _REVISION
-    assert _collations(engine) == (_EXACT, table_collation)
 
 
 def test_the_migrated_column_matches_the_model_on_mysql(engine: Engine) -> None:

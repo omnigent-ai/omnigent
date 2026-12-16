@@ -19,17 +19,11 @@ const facts = (over: Partial<PanelDestinationFacts> = {}): PanelDestinationFacts
 });
 
 describe("panelDestinations", () => {
-  it("allows this Mac and new sandboxes, and no other host", () => {
-    const destinations = panelDestinations(facts());
-    expect(destinations).toEqual({
+  it("names this Mac's host once the shell and the server have answered", () => {
+    expect(panelDestinations(facts())).toEqual({
       pending: false,
       thisMac: { hostId: "host_mac", online: true },
-      sandboxes: true,
     });
-    expect(panelAllowsHost(destinations, "host_mac")).toBe(true);
-    expect(panelAllowsHost(destinations, "host_box")).toBe(false);
-    expect(panelAllowsHost(destinations, "host_old")).toBe(false);
-    expect(panelAllowsHost(destinations, null)).toBe(false);
   });
 
   it("waits while the shell, the host list or the server hasn't answered", () => {
@@ -40,22 +34,10 @@ describe("panelDestinations", () => {
     ] satisfies Partial<PanelDestinationFacts>[]) {
       expect(panelDestinations(facts(over)).pending).toBe(true);
     }
-    // Still waiting on any answer: no host can be chosen, even this Mac's.
-    for (const over of [
-      { thisMacHostId: undefined },
-      { hosts: null },
-      { sandboxesOffered: null },
-    ] satisfies Partial<PanelDestinationFacts>[]) {
-      expect(panelAllowsHost(panelDestinations(facts(over)), "host_mac")).toBe(false);
-    }
   });
 
-  it("offers no host when the shell can't say which is this Mac", () => {
-    const destinations = panelDestinations(facts({ thisMacHostId: null }));
-    expect(destinations.thisMac).toBeNull();
-    for (const host of ["host_mac", "host_box", "host_old"]) {
-      expect(panelAllowsHost(destinations, host)).toBe(false);
-    }
+  it("names no host when the shell can't say which is this Mac", () => {
+    expect(panelDestinations(facts({ thisMacHostId: null })).thisMac).toBeNull();
   });
 
   it("keeps an offline this Mac, which can be started again", () => {
@@ -63,10 +45,18 @@ describe("panelDestinations", () => {
       facts({ hosts: [{ host_id: "host_mac", status: "offline" }] }),
     );
     expect(destinations.thisMac).toEqual({ hostId: "host_mac", online: false });
-    expect(panelAllowsHost(destinations, "host_mac")).toBe(true);
   });
+});
 
-  it("has no sandbox when the server doesn't offer one", () => {
-    expect(panelDestinations(facts({ sandboxesOffered: false })).sandboxes).toBe(false);
+describe("panelAllowsHost", () => {
+  it("offers every online host and an offline this Mac, and no other offline host", () => {
+    const online = { host_id: "host_box", status: "online" };
+    const offlineMac = { host_id: "host_mac", status: "offline" };
+    const offline = { host_id: "host_old", status: "offline" };
+    expect(panelAllowsHost("host_mac", online)).toBe(true);
+    expect(panelAllowsHost(null, online)).toBe(true);
+    expect(panelAllowsHost("host_mac", offlineMac)).toBe(true);
+    expect(panelAllowsHost("host_mac", offline)).toBe(false);
+    expect(panelAllowsHost(null, offlineMac)).toBe(false);
   });
 });

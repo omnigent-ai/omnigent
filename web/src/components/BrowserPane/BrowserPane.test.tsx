@@ -12,6 +12,7 @@ import type * as NativeBridge from "@/lib/nativeBridge";
 import type * as Identity from "@/lib/identity";
 import { resolveIdentity } from "@/lib/identity";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { resetBrowserViewAttachmentForTests } from "@/lib/browserViewAttachment";
 import { resetDesktopCommandsForTests, useDesktopCommand } from "@/lib/desktopCommands";
 import { writeSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
 import { BrowserPane } from "./BrowserPane";
@@ -123,6 +124,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  resetBrowserViewAttachmentForTests();
   resetDesktopCommandsForTests();
   desktop.enabled = false;
   vi.clearAllMocks();
@@ -162,7 +164,8 @@ describe("BrowserPane cold-start (no view yet)", () => {
       expect(bridge.browserSetActive).toHaveBeenCalledWith("browser-tab:conv_a:two"),
     );
     cleanup();
-    expect(bridge.browserSetActive).toHaveBeenLastCalledWith(null);
+    // The page goes once the rest of the change has settled, which may show another.
+    await waitFor(() => expect(bridge.browserSetActive).toHaveBeenLastCalledWith(null));
   });
 
   const savedReport = (owner = "user-a", url = "https://example.com/report") =>
@@ -299,6 +302,86 @@ describe("BrowserPane cold-start (no view yet)", () => {
     },
   );
 
+  describe("a pane leaving the screen, while the window shows one page at a time", () => {
+    const withPages = () =>
+      installBridge({
+        browserHasView: vi.fn().mockResolvedValue({ exists: true, url: "https://example.com" }),
+      });
+    const pages = (pane: boolean, sidebar: boolean) => (
+      <>
+        {sidebar && <BrowserPane conversationId="conv_sidebar" active />}
+        <BrowserPane conversationId="conv_pane" active={pane} />
+      </>
+    );
+
+    it("keeps the sidebar's page on screen when it was shown after the pane's", async () => {
+      const bridge = withPages();
+      const { rerender } = render(pages(true, false));
+      await waitFor(() => expect(bridge.browserSetActive).toHaveBeenLastCalledWith("conv_pane"));
+      rerender(pages(true, true));
+      await waitFor(() => expect(bridge.browserSetActive).toHaveBeenLastCalledWith("conv_sidebar"));
+
+      // The pane goes behind a maximized pane; the sidebar's page is the one showing.
+      rerender(pages(false, true));
+      await act(async () => {});
+      expect(bridge.browserSetActive).not.toHaveBeenCalledWith(null);
+    });
+
+    it("hands the window back to the sidebar's page when its own was shown last, without the desktop app's reports", async () => {
+      const bridge = withPages();
+      // The sidebar's page shows first, then the pane's.
+      const { rerender } = render(pages(false, true));
+      await waitFor(() => expect(bridge.browserSetActive).toHaveBeenLastCalledWith("conv_sidebar"));
+      rerender(pages(true, true));
+      await waitFor(() => expect(bridge.browserSetActive).toHaveBeenLastCalledWith("conv_pane"));
+      bridge.browserSetActive.mockClear();
+
+      // The pane goes behind a maximized pane: its page goes, and the sidebar's, still on
+      // screen, shows again instead of staying blank.
+      rerender(pages(false, true));
+      await waitFor(() => expect(bridge.browserSetActive).toHaveBeenLastCalledWith("conv_sidebar"));
+      expect(bridge.browserSetActive).not.toHaveBeenCalledWith(null);
+      // What shows follows this window's own requests only, so a late report can't change it.
+      expect(bridge.onBrowserHostActiveChanged).not.toHaveBeenCalled();
+    });
+
+    it("leaves no page on screen when every page leaves at once, as when switching sessions", async () => {
+      const bridge = withPages();
+      const { rerender } = render(pages(false, true));
+      await waitFor(() => expect(bridge.browserSetActive).toHaveBeenLastCalledWith("conv_sidebar"));
+      rerender(pages(true, true));
+      await waitFor(() => expect(bridge.browserSetActive).toHaveBeenLastCalledWith("conv_pane"));
+      bridge.browserSetActive.mockClear();
+
+      rerender(pages(false, false));
+      await waitFor(() => expect(bridge.browserSetActive).toHaveBeenLastCalledWith(null));
+      // Neither page flashes back on the way out.
+      expect(bridge.browserSetActive).toHaveBeenCalledTimes(1);
+    });
+
+    it("leaves no page on screen when both stay mounted and go inactive together, the pane's first", async () => {
+      const bridge = withPages();
+      const paneFirst = (pane: boolean, sidebar: boolean) => (
+        <>
+          <BrowserPane conversationId="conv_pane" active={pane} />
+          <BrowserPane conversationId="conv_sidebar" active={sidebar} />
+        </>
+      );
+      // The sidebar's page shows, then the pane's replaces it.
+      const { rerender } = render(paneFirst(false, true));
+      await waitFor(() => expect(bridge.browserSetActive).toHaveBeenLastCalledWith("conv_sidebar"));
+      rerender(paneFirst(true, true));
+      await waitFor(() => expect(bridge.browserSetActive).toHaveBeenLastCalledWith("conv_pane"));
+      bridge.browserSetActive.mockClear();
+
+      // The pane's page, showing, leaves first; the sidebar's leaves in the same change, so it
+      // never shows again on the way out.
+      rerender(paneFirst(false, false));
+      await waitFor(() => expect(bridge.browserSetActive).toHaveBeenLastCalledWith(null));
+      expect(bridge.browserSetActive).toHaveBeenCalledTimes(1);
+    });
+  });
+
   it("reattaches the retained page without navigating when its rail is reopened", async () => {
     let fireActive: ((p: { conversationId: string | null }) => void) | undefined;
     const bridge = installBridge({
@@ -374,6 +457,22 @@ describe("BrowserPane cold-start (no view yet)", () => {
     await screen.findByRole("textbox", { name: /address bar/i });
     expect(screen.getByRole("button", { name: /reload/i })).toBeDisabled();
     expect(screen.getByRole("button", { name: /toggle devtools/i })).toBeDisabled();
+  });
+
+  it("shows a visible tooltip for a toolbar button, even a disabled one", async () => {
+    render(<BrowserPane conversationId="conv_tip" />);
+    await screen.findByRole("textbox", { name: /address bar/i });
+    const devTools = screen.getByRole("button", { name: /toggle devtools/i });
+    devTools.getBoundingClientRect = () =>
+      ({ left: 100, top: 4, right: 124, bottom: 28, width: 24, height: 24 }) as DOMRect;
+    // Disabled, so the pointer's move lands on the toolbar row.
+    fireEvent.pointerMove(devTools.parentElement!, {
+      clientX: 110,
+      clientY: 10,
+      pointerType: "mouse",
+    });
+    expect(await screen.findByRole("tooltip")).toHaveTextContent("Toggle DevTools");
+    expect(devTools).not.toHaveAttribute("title");
   });
 
   it("disables back and forward while no view is attached", async () => {

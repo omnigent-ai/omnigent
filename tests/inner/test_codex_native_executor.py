@@ -118,6 +118,10 @@ class _FakeCodexNativeClient:
         """
         self.closed = True
 
+    def discard_transport(self) -> None:
+        """The failed fake connection is no longer usable before cleanup/reconnect."""
+        self.connected = False
+
     async def request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         """
         Capture a Codex JSON-RPC request and return a canned response.
@@ -831,6 +835,16 @@ _PROJECT_CONFIG_REFUSAL = (
             "provider unavailable",
             "codex_provider_changed",
         ),
+        (
+            -32600,
+            {
+                "type": "modelProviderPolicyConflict",
+                "modelProvider": "previous",
+                "requiredModelProvider": "gateway",
+            },
+            "provider not allowed",
+            "codex_provider_changed",
+        ),
         (-32600, {"type": "modelProviderMismatch"}, "provider unavailable", None),
         (
             -32600,
@@ -863,6 +877,7 @@ _PROJECT_CONFIG_REFUSAL = (
     ids=[
         "mismatch",
         "missing-provider",
+        "policy-conflict",
         "missing-detail",
         "unrelated-type",
         "internal-error",

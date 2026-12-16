@@ -1,7 +1,7 @@
 """Add cost_alerts table.
 
 Revision ID: zb3c4d5e6f7a
-Revises: 2f989bb985f7
+Revises: b06f7f99c355
 Create Date: 2026-08-21 00:00:00.000000
 
 Adds a ``cost_alerts`` table for per-user spending thresholds. Each alert
@@ -21,7 +21,7 @@ from alembic import op
 from omnigent.db.db_models import Uuid16
 
 revision: str = "zb3c4d5e6f7a"
-down_revision: str | None = "2f989bb985f7"
+down_revision: str | None = "b06f7f99c355"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

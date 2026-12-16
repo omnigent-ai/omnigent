@@ -73,19 +73,45 @@ class DirectoryIgnores:
     async def _holding_tracked_files(self, names: set[str], deadline: Deadline) -> set[str]:
         """The ``names`` that are tracked files, or folders holding a tracked file.
 
-        Only tracked files the ignore rules cover can sit in an ignored name, so listing
-        those keeps the answer as small as the overlap.
+        Everything below an ignored name is ignored too, so the tracked files under the
+        names are the overlap. Asking Git to match them against the rules instead reads every
+        folder's rules for every tracked file, which outruns the deadline in a large checkout.
         """
-        output = await self.repository.run(
-            ["ls-files", "-z", "--cached", "--ignored", "--exclude-standard", "--", *names],
+        held: set[str] = set()
+        rest = bytearray()
+        maximum_depth = max((name.count("/") + 1 for name in names), default=0)
+
+        def consume(chunk: bytes) -> None:
+            if held == names:
+                return
+            end = chunk.rfind(b"\0") + 1
+            if not end:
+                rest.extend(chunk)
+                return
+            records = bytes(rest) + chunk[:end] if rest else chunk[:end]
+            rest[:] = chunk[end:]
+            for record in records.split(b"\0"):
+                if record:
+                    held.update(
+                        names.intersection(_path_and_folders(os.fsdecode(record), maximum_depth))
+                    )
+                    if held == names:
+                        rest.clear()
+                        return
+
+        # Keep only requested names, not every tracked descendant and its ancestors.
+        output = await self.repository.run_unchecked(
+            ["ls-files", "-z", "--cached", "--", *names],
             deadline=deadline,
             stdout_bytes=LISTING_OUTPUT_BYTES,
+            stdout_sink=consume,
         )
-        tracked = (os.fsdecode(record) for record in output.split(b"\0") if record)
-        return {folder for path in tracked for folder in _path_and_folders(path)} & names
+        if not output.success:
+            raise failure(output, "ls-files")
+        return held
 
 
-def _path_and_folders(path: str) -> list[str]:
-    """``"a/b/c"`` and the folders above it: ``["a", "a/b", "a/b/c"]``."""
-    parts = path.split("/")
-    return ["/".join(parts[: depth + 1]) for depth in range(len(parts))]
+def _path_and_folders(path: str, maximum_depth: int) -> list[str]:
+    """``"a/b/c"`` and its ancestors, no deeper than any requested name."""
+    parts = path.split("/", maximum_depth)
+    return ["/".join(parts[: depth + 1]) for depth in range(min(maximum_depth, len(parts)))]

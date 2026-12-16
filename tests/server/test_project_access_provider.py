@@ -6,18 +6,21 @@ route consults the injected provider.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
 import pytest
+import sqlalchemy as sa
 from fastapi import FastAPI
 
+from omnigent.db.db_models import SqlProject
 from omnigent.entities import Project
-from omnigent.errors import OmnigentError
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.share_provider import SqlProjectShareProvider
-from omnigent.factory.sharing_policy import SharingPolicyProvider
+from omnigent.factory.sharing_policy import SharingPolicyProvider, require_factory_sharing_allowed
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
 from omnigent.server.auth import LEVEL_OWNER, UnifiedAuthProvider
@@ -34,11 +37,14 @@ from omnigent.stores.project_store.access import (
     LEVEL_READ,
     MAX_LEVELS_BATCH,
     DefaultProjectAccessProvider,
+    Grant,
     Page,
     ProjectAccessProvider,
+    ProjectGrantCleanup,
     session_level_via_project,
 )
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests._helpers.statements import recorded_statements
 
 ALICE = "alice@example.com"
 BOB = "bob@example.com"
@@ -90,6 +96,7 @@ def test_default_provider_gives_the_owner_manage_and_nobody_else_a_level() -> No
     provider = DefaultProjectAccessProvider()
 
     assert isinstance(provider, ProjectAccessProvider)
+    assert isinstance(provider, ProjectGrantCleanup)
     assert provider.level(_project(ALICE), ALICE) == LEVEL_MANAGE
     assert provider.level(_project(ALICE), BOB) is None
     assert provider.level(_project(ALICE), None) is None
@@ -139,6 +146,40 @@ class _RecordingProvider(DefaultProjectAccessProvider):
         self.calls: list[str] = []
 
 
+class _StructuralProvider:
+    """An owner-only provider implementing the original access contract."""
+
+    def __init__(self) -> None:
+        self.inner = DefaultProjectAccessProvider()
+
+    def level(self, project: Project, user_id: str | None) -> int | None:
+        return self.inner.level(project, user_id)
+
+    def levels(self, project_ids: Sequence[str], user_id: str) -> dict[str, int]:
+        return self.inner.levels(project_ids, user_id)
+
+    def shared_with_me(self, user_id: str, *, after: str | None, limit: int) -> Page[str]:
+        return self.inner.shared_with_me(user_id, after=after, limit=limit)
+
+    def grants(self, project: Project, *, after: str | None, limit: int) -> Page[Grant]:
+        return self.inner.grants(project, after=after, limit=limit)
+
+    def grant(self, project: Project, user_id: str, level: int, *, actor: str) -> None:
+        self.inner.grant(project, user_id, level, actor=actor)
+
+    def revoke(self, project: Project, user_id: str, *, actor: str) -> None:
+        self.inner.revoke(project, user_id, actor=actor)
+
+    def session_levels(self, user_id: str, session_ids: Sequence[str]) -> dict[str, int]:
+        return self.inner.session_levels(user_id, session_ids)
+
+    def on_project_created(self, project: Project) -> None:
+        self.inner.on_project_created(project)
+
+    def on_project_deleted(self, project: Project) -> None:
+        self.inner.on_project_deleted(project)
+
+
 def _recording(name: str) -> Callable[..., Any]:
     inner = getattr(DefaultProjectAccessProvider, name)
 
@@ -149,7 +190,7 @@ def _recording(name: str) -> Callable[..., Any]:
     return method
 
 
-for _name in _PROVIDER_METHODS:
+for _name in (*_PROVIDER_METHODS, "cleanup_project_grants"):
     setattr(_RecordingProvider, _name, _recording(_name))
 
 
@@ -158,6 +199,9 @@ def _build_app(
     tmp_path: Path,
     provider: ProjectAccessProvider | None,
     features: str | FeatureFlags = "",
+    *,
+    project_store: SqlAlchemyProjectStore | None = None,
+    plane: str | None = None,
 ) -> FastAPI:
     artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
     return create_app(
@@ -166,7 +210,7 @@ def _build_app(
         conversation_store=SqlAlchemyConversationStore(db_uri),
         artifact_store=artifacts,
         agent_cache=AgentCache(artifact_store=artifacts, cache_dir=tmp_path / "cache"),
-        project_store=SqlAlchemyProjectStore(db_uri),
+        project_store=project_store or SqlAlchemyProjectStore(db_uri),
         permission_store=SqlAlchemyPermissionStore(db_uri),
         auth_provider=UnifiedAuthProvider(source="header"),
         feature_flags=(
@@ -175,7 +219,32 @@ def _build_app(
             else resolve_feature_flags({"OMNIGENT_FEATURES": features})
         ),
         project_access_provider=provider,
+        **({"plane": plane} if plane is not None else {}),
     )
+
+
+@pytest.mark.parametrize(
+    ("hook", "refused"),
+    [
+        # Unset hook: OSS allows everyone.
+        (None, False),
+        (lambda owner_id: True, False),
+        (lambda owner_id: False, True),
+        # A truthy non-bool or a raising hook must not open sharing.
+        (lambda owner_id: "yes", True),
+        (lambda owner_id: 1 / 0, True),
+    ],
+)
+def test_pilot_hook_refuses_unless_it_answers_true(
+    hook: Callable[..., Any] | None, refused: bool
+) -> None:
+    state = SimpleNamespace(factory_sharing_allowed=hook)
+    if refused:
+        with pytest.raises(OmnigentError) as caught:
+            require_factory_sharing_allowed(state, "owner@example.com")
+        assert caught.value.code == ErrorCode.FORBIDDEN
+    else:
+        require_factory_sharing_allowed(state, "owner@example.com")
 
 
 def test_create_app_caps_the_project_shares_provider_or_an_injected_one(
@@ -187,6 +256,58 @@ def test_create_app_caps_the_project_shares_provider_or_an_injected_one(
     provider = _RecordingProvider()
     installed = _build_app(db_uri, tmp_path, provider).state.project_access_provider
     assert isinstance(installed, SharingPolicyProvider) and installed.inner is provider
+
+
+def test_project_delete_uses_the_registered_provider_with_factory_off(
+    runtime_init: None, db_uri: str, tmp_path: Path
+) -> None:
+    projects = SqlAlchemyProjectStore(db_uri, sql_grants_ready=lambda: False)
+    provider = _RecordingProvider()
+    app = _build_app(db_uri, tmp_path, provider, "-factory", project_store=projects)
+    assert not app.state.factory_enabled_for(ALICE)
+    project = projects.create("b" * 32, "Delete", ALICE)
+    with projects._engine.begin() as connection:
+        connection.execute(
+            sa.update(SqlProject)
+            .where(SqlProject.id == project.id)
+            .values(config='{"factory":{}}')
+        )
+    with recorded_statements(engines=[projects._engine]) as statements:
+        assert projects.delete(project.id, user_id=ALICE)
+    assert statements and not any("project_shares" in sql for sql in statements)
+    assert provider.calls == ["cleanup_project_grants"]
+
+
+@pytest.mark.asyncio
+async def test_structural_provider_without_cleanup_supports_project_delete(
+    runtime_init: None, db_uri: str, tmp_path: Path
+) -> None:
+    provider = _StructuralProvider()
+    assert not hasattr(provider, "cleanup_project_grants")
+    assert isinstance(provider, ProjectAccessProvider)
+    assert not isinstance(provider, ProjectGrantCleanup)
+    projects = SqlAlchemyProjectStore(db_uri, sql_grants_ready=lambda: False)
+    app = _build_app(db_uri, tmp_path, provider, "-factory", project_store=projects)
+    project = projects.create("c" * 32, "Delete", ALICE)
+    with projects._engine.begin() as connection:
+        connection.execute(
+            sa.update(SqlProject)
+            .where(SqlProject.id == project.id)
+            .values(config='{"factory":{}}')
+        )
+    transport = httpx.ASGITransport(app=app)
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            with recorded_statements(engines=[projects._engine]) as statements:
+                response = await client.delete(
+                    f"/v1/projects/{project.id}", headers={"X-Forwarded-Email": ALICE}
+                )
+        assert response.status_code == 200, response.text
+        assert projects.get(project.id, user_id=ALICE) is None
+        assert statements and not any("project_shares" in sql for sql in statements)
+        assert not any("preferences.user_id IN" in sql for sql in statements)
+    finally:
+        app.state.factory.close()
 
 
 def _seed_session(db_uri: str, owner: str) -> str:

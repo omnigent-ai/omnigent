@@ -43,8 +43,9 @@ The workspace web-UI URL (`https://<workspace>/omnigent`) works too. A
 header and picks the `~/.databrickscfg` profile whose `workspace_id` matches,
 when several profiles share the host. Set `OMNIGENT_DATABRICKS_PROFILE=<name>`
 to choose the profile yourself. These tokens are never sent
-over plain `http://`, except to localhost. `omnidev ui` (see
-`dev/omnidev/README.md`) wraps this with a recent-server picker.
+over plain `http://`, except to localhost. `just dev ui` (`omnidev ui`, see
+`dev/omnidev/README.md`) wraps this with a recent-server picker, plus `--prod`
+to serve the production build and `--https` to serve over HTTP/2.
 
 Additional `omnigent server` options:
 
@@ -161,7 +162,7 @@ alone.
 - Tailwind v4 (`@import "tailwindcss"`, no config file)
 - shadcn/ui (`radix-nova` preset, neutral base, CSS variables)
 - TanStack Query, Zustand, React Router v7
-- streamdown (+ `@streamdown/code`, `@streamdown/math`, `@streamdown/mermaid`),
+- streamdown (+ `@streamdown/math`, `@streamdown/mermaid`),
   shiki, framer-motion, cmdk, react-hotkeys-hook, use-stick-to-bottom,
   next-themes, react-hook-form, zod
 - Lint: oxlint. Format: prettier.

@@ -12,6 +12,7 @@ No LLM runs. Set ``SPACE_EXAMPLE_SHOTS`` to a directory to save the stage screen
 from __future__ import annotations
 
 import os
+import re
 import uuid
 from pathlib import Path
 
@@ -162,3 +163,61 @@ def test_the_example_page_shows_its_action_from_request_to_done_and_after_reload
     expect(_status(frame)).to_have_text(f"done: {SUMMARY}", timeout=_UI_MS)
     expect(frame.get_by_role("button", name="Summarize")).to_be_enabled(timeout=_UI_MS)
     _shot(page, "3-reloaded")
+
+
+# -- The design kit: the page takes the app's colours in each scheme --
+
+_APP_COLOURS = """() => {
+  const read = (variable, property) => {
+    const probe = document.createElement("div");
+    probe.style.setProperty(property, "var(" + variable + ")");
+    document.body.appendChild(probe);
+    const value = getComputedStyle(probe).getPropertyValue(property);
+    probe.remove();
+    return value;
+  };
+  return {
+    background: read("--background", "background-color"),
+    text: read("--foreground", "color"),
+    action: read("--primary-cta", "background-color"),
+    onAction: read("--primary-cta-foreground", "color"),
+  };
+}"""
+
+
+def _expect_app_colours(page: Page, frame: FrameLocator) -> None:
+    """The frame's body and primary button use the app's colours in the scheme the app is in."""
+    colours = page.evaluate(_APP_COLOURS)
+    body = frame.locator("body")
+    expect(body).to_have_class("omni-page", timeout=_UI_MS)
+    expect(body).to_have_css("background-color", colours["background"], timeout=_UI_MS)
+    expect(body).to_have_css("color", colours["text"], timeout=_UI_MS)
+    add = frame.get_by_role("button", name="Add")
+    expect(add).to_have_class(re.compile(r"\bomni-button--primary\b"))
+    expect(add).to_have_css("background-color", colours["action"])
+    expect(add).to_have_css("color", colours["onAction"])
+
+
+@pytest.mark.timeout(240)
+def test_the_kit_page_takes_the_app_colours_in_light_and_then_dark_without_reloading(
+    page: Page, spaces_server: str
+) -> None:
+    base = spaces_server
+    space_id = _published_example(base)
+    page.set_viewport_size({"width": 1280, "height": 800})
+    page.emulate_media(color_scheme="light")
+    page.goto(f"{base}/space/{space_id}")
+    frame = _space_frame(page)
+    expect(frame.get_by_role("button", name="Add")).to_be_visible(timeout=_UI_MS)
+    expect(page.locator("html")).not_to_have_class(re.compile(r"\bdark\b"), timeout=_UI_MS)
+
+    _expect_app_colours(page, frame)
+    _shot(page, "design_kit_light")
+    # A marker only a frame that is not reloaded keeps.
+    frame.locator("body").evaluate("(element) => { element.dataset.designKitMarker = 'kept'; }")
+
+    page.emulate_media(color_scheme="dark")
+    expect(page.locator("html")).to_have_class(re.compile(r"\bdark\b"), timeout=_UI_MS)
+    _expect_app_colours(page, frame)
+    expect(frame.locator("body")).to_have_attribute("data-design-kit-marker", "kept")
+    _shot(page, "design_kit_dark")

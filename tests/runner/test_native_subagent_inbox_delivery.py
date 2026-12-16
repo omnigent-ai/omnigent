@@ -309,17 +309,29 @@ async def _post_native_idle(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("parent_harness", ["codex-native", "claude-native"])
 @pytest.mark.parametrize("origin", ["dispatch", "snapshot", "init-envelope", "restart"])
-@pytest.mark.parametrize("wrapper", [None, "codex-native-ui", "codex-native-ui-subagent"])
+@pytest.mark.parametrize(
+    ("parent_harness", "wrapper", "expects_wake"),
+    [
+        ("codex-native", None, True),
+        ("codex-native", "codex-native-ui", True),
+        ("codex-native", "codex-native-ui-subagent", False),
+        ("claude-native", None, True),
+        ("claude-native", "codex-native-ui", True),
+        ("claude-native", "codex-native-ui-subagent", False),
+        ("antigravity-native", "antigravity-native-ui", True),
+        ("antigravity-native", "antigravity-native-ui-subagent", False),
+    ],
+)
 async def test_parent_wake_follows_child_ownership(
     _clean_subagent_registry: None,
     monkeypatch: pytest.MonkeyPatch,
     parent_harness: str,
     origin: str,
     wrapper: str | None,
+    expects_wake: bool,
 ) -> None:
-    """Wake for independent workers, but not Codex-owned threads, including recovery."""
+    """Completion wakes follow child ownership across each registration path."""
     monkeypatch.setattr(runner_app, "_launch_native_terminal", AsyncMock(return_value=True))
     labels = {subagent_work.SUBAGENT_DISPATCH_ID_LABEL_KEY: DISPATCH_ID}
     if wrapper is not None:
@@ -348,15 +360,16 @@ async def test_parent_wake_follows_child_ownership(
             return await super().post(url, **kwargs)
 
     async def resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
-        # The child is an independent codex-native worker; a claude-native
-        # child's bare idle would need the forwarder's turn_completed flag.
+        child_harness = (
+            "antigravity-native" if parent_harness == "antigravity-native" else "codex-native"
+        )
         is_parent = agent_id == "ag_orchestrator"
         return AgentSpec(
             spec_version=1,
             name="orchestrator" if is_parent else "reviewer",
             executor=ExecutorSpec(
                 type="omnigent",
-                config={"harness": parent_harness if is_parent else "codex-native"},
+                config={"harness": parent_harness if is_parent else child_harness},
             ),
         )
 
@@ -428,11 +441,11 @@ async def test_parent_wake_follows_child_ownership(
     inbox = subagent_work._session_inboxes_ref[PARENT_SESSION_ID]
     assert inbox.qsize() == 1
     assert inbox.get_nowait()["output"] == "review complete: LGTM"
-    if wrapper == "codex-native-ui-subagent":
-        assert server.wakes == []
-    else:
+    if expects_wake:
         assert len(server.wakes) == 1
         assert "sys_read_inbox" in server.wakes[0]["data"]["content"][0]["text"]
+    else:
+        assert server.wakes == []
 
 
 @pytest.mark.asyncio
@@ -1250,6 +1263,7 @@ def _wake_candidate(
     *,
     wrapper_label: str | None,
     completed_at: float | None,
+    status: str = "completed",
 ) -> subagent_work._SubagentWorkEntry:
     return subagent_work._SubagentWorkEntry(
         parent_session_id=PARENT_SESSION_ID,
@@ -1259,27 +1273,33 @@ def _wake_candidate(
         title="review",
         wrapper_label=wrapper_label,
         completed_at=completed_at,
+        status=status,
     )
 
 
-def test_stranded_wake_rescue_skips_a_later_codex_owned_thread() -> None:
-    """A suppressed thread finishing last must not shadow an independent child's wake.
-
-    The stranded-wake rescue picks one entry per parent to re-send. Selecting the
-    absolute latest would choose a Codex-owned thread that completed after an
-    independent child, and the ownership guard would then drop the wake the child
-    is still owed.
-    """
+@pytest.mark.parametrize(
+    ("wrapper", "status", "expects_wake"),
+    [
+        ("codex-native-ui-subagent", "completed", False),
+        ("antigravity-native-ui-subagent", "completed", False),
+        ("antigravity-native-ui-subagent", "failed", True),
+        ("antigravity-native-ui-subagent", "cancelled", True),
+    ],
+)
+def test_stranded_wake_rescue_follows_native_child_outcome(
+    wrapper: str, status: str, expects_wake: bool
+) -> None:
+    """A native completion must not shadow an independent child's stranded wake."""
     independent = _wake_candidate(
         "conv_worker", wrapper_label="codex-native-ui", completed_at=100.0
     )
-    codex_owned = _wake_candidate(
-        "conv_side", wrapper_label="codex-native-ui-subagent", completed_at=200.0
+    native_child = _wake_candidate(
+        "conv_native", wrapper_label=wrapper, status=status, completed_at=200.0
     )
 
-    picked = subagent_work.latest_wake_eligible_subagent_work([independent, codex_owned])
+    picked = subagent_work.latest_wake_eligible_subagent_work([independent, native_child])
 
-    assert picked is independent
+    assert picked is (native_child if expects_wake else independent)
 
 
 def test_stranded_wake_rescue_has_nothing_for_a_codex_only_parent() -> None:

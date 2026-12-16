@@ -47,7 +47,12 @@ def test_the_skill_comes_with_the_space_tool_group_not_with_workflows() -> None:
 
 def _skill_text() -> str:
     """SKILL.md and every file it points to, so a name counts wherever the guidance lives."""
-    return "\n".join(path.read_text() for path in sorted(SKILL_DIR.rglob("*")) if path.is_file())
+    text_suffixes = {".md", ".html", ".js", ".css", ".json", ".py"}
+    return "\n".join(
+        path.read_text()
+        for path in sorted(SKILL_DIR.rglob("*"))
+        if path.is_file() and path.suffix in text_suffixes
+    )
 
 
 def test_the_skill_names_only_tools_that_exist_and_the_exact_watch_signatures() -> None:
@@ -58,12 +63,24 @@ def test_the_skill_names_only_tools_that_exist_and_the_exact_watch_signatures() 
     assert "watch: OmnigentWatch;" in SDK_REFERENCE.read_text()
 
 
+def test_the_template_reference_uses_only_options_the_tools_take() -> None:
+    text = (SKILL_DIR / "references" / "templates.md").read_text()
+    schemas = {tool.name(): tool().get_schema() for tool in SPACE_TOOLS}
+    create = schemas["sys_space_create"]["function"]["parameters"]["properties"]
+    assert "`as_template`" in text and create["as_template"]["type"] == "boolean"
+    assert "`sys_space_publish`" in text  # Named to say the agent doesn't call it.
+    assert set(re.findall(r"sys_space_[a-z_]+", text)) <= SPACE_TOOL_NAMES
+
+
 def test_every_reference_the_skill_names_exists() -> None:
     named = set(re.findall(r"references/[A-Za-z0-9_.-]+", SKILL.read_text()))
     assert named == {
         "references/sdk.md",
         "references/revisions.md",
+        "references/design.md",
         "references/example-page.html",
+        "references/templates.md",
+        "references/local-preview.md",
     }
     for name in named:
         assert (SKILL_DIR / name).is_file(), name
@@ -217,6 +234,183 @@ def test_the_example_page_has_one_status_source_while_following_a_request(tmp_pa
         "disabled": False,
     }
     assert observed["snapshot after a rejected request"]["status"] == "Could not request it: boom"
+
+
+# -- The pending-write pattern in the SDK reference ----------------------------------------------
+
+_PENDING_WRITE_HEADING = "### Showing a write before it is saved"
+
+_PENDING_WRITE_HARNESS = """
+const fs = require("node:fs");
+const vm = require("node:vm");
+const flush = () => new Promise((resolve) => setImmediate(resolve));
+let seed = 0;
+const drawn = [];
+const errors = [];
+const listeners = [];
+const creates = [];
+const crypto = { getRandomValues: (out) => { out[0] = ++seed; return out; } };
+const ideas = {
+  watch(listener) { listeners.push(listener); return { dispose() {} }; },
+  create(value, options) {
+    const { id, idempotencyKey } = options;
+    return new Promise((resolve, reject) =>
+      creates.push({ id, idempotencyKey, value, resolve, reject }));
+  },
+};
+const sandbox = {
+  crypto,
+  ideas,
+  drawRows: (rows) => drawn.push(rows.map((row) => ({ ...row }))),
+  showError: (message, retry) => errors.push({ message, retry }),
+  console,
+};
+vm.runInNewContext(fs.readFileSync(process.argv[2], "utf8"), sandbox);
+const item = (id) => ({ id, value: { title: "T" }, version: "v1" });
+const push = (items, cached, status = "live") =>
+  listeners.forEach((listener) =>
+    listener({ status, items, nextCursor: null, updatedAt: null, error: null,
+      ...(cached ? { cached: true } : {}) }));
+const last = () => drawn[drawn.length - 1];
+const rows = (key) => last().filter((row) => row.id === key);
+const expect = (ok, message) => {
+  if (!ok) { console.error(message + ": " + JSON.stringify(last())); process.exit(1); }
+};
+(async () => {
+  await flush();
+  // (a) The watch shows the record, then the create resolves.
+  const pa = sandbox.addIdea("A");
+  const ka = creates[0].id;
+  expect(rows(ka).length === 1 && rows(ka)[0].saving === true, "a: one saving row");
+  push([item(ka)]);
+  expect(rows(ka).length === 1 && !("saving" in rows(ka)[0]), "a: the item's row takes over");
+  creates[0].resolve({ id: ka, version: "v1" });
+  await pa;
+  await flush();
+  expect(rows(ka).length === 1 && !("saving" in rows(ka)[0]), "a: no duplicate after resolve");
+  // (b) The create resolves, then the watch shows the record.
+  const pb = sandbox.addIdea("B");
+  const kb = creates[1].id;
+  creates[1].resolve({ id: kb, version: "v1" });
+  await pb;
+  await flush();
+  expect(rows(kb).length === 1 && rows(kb)[0].saving === false, "b: saved row, no flicker");
+  push([item(kb)]);
+  expect(rows(kb).length === 1 && !("saving" in rows(kb)[0]), "b: the item's row takes over");
+  // (c) Seen, then deleted, then resolve.
+  const pc = sandbox.addIdea("C");
+  const kc = creates[2].id;
+  push([item(kc)]);
+  push([]);
+  expect(rows(kc).length === 1 && rows(kc)[0].saving === true, "c: saving row while unresolved");
+  creates[2].resolve({ id: kc, version: "v1" });
+  await pc;
+  await flush();
+  expect(rows(kc).length === 0, "c: no stale row for a deleted record");
+  // (d) The create is rejected.
+  const pd = sandbox.addIdea("D").catch(() => {});
+  const kd = creates[3].id;
+  creates[3].reject(Object.assign(new Error("boom"), { operationId: "op-d" }));
+  await pd;
+  await flush();
+  expect(rows(kd).length === 0, "d: no row for an unsaved write");
+  expect(errors.some((error) => error.message.includes("boom")), "d: the error is shown");
+  // (e) Resolve, then one live snapshot without the record.
+  const pe = sandbox.addIdea("E");
+  const ke = creates[4].id;
+  creates[4].resolve({ id: ke, version: "v1" });
+  await pe;
+  await flush();
+  expect(rows(ke).length === 1 && rows(ke)[0].saving === false, "e: saved row first");
+  push([item(ka)], true); // a cached page does not settle the entry
+  expect(rows(ke).length === 1, "e: kept through a cached snapshot");
+  push([item(ka)], false, "reconnecting"); // nor does a failed read
+  expect(rows(ke).length === 1, "e: kept through a failed read");
+  push([item(ka)]); // a live snapshot without ke; no further snapshot is needed
+  expect(rows(ke).length === 0, "e: dropped at the first live snapshot");
+  // (d, retry) The retry repeats the call: same id and value, the failed call's operation id.
+  errors[0].retry();
+  const retried = creates[creates.length - 1];
+  expect(retried.id === kd && retried.value.title === "D" && retried.idempotencyKey === "op-d",
+    "d: the retry reuses the id, the value and the operation id");
+  expect(rows(kd).length === 1 && rows(kd)[0].saving === true, "d: the retry shows a saving row");
+  const started = creates.length;
+  errors[0].retry(); // a second click while the first retry runs starts nothing
+  expect(creates.length === started, "d: a second retry starts no second write");
+  retried.resolve({ id: kd, version: "v1" });
+  await flush();
+  push([item(ka), item(kd)]);
+  expect(rows(kd).length === 1 && !("saving" in rows(kd)[0]), "d: the retried record shows once");
+  expect(errors.length === 1, "d: no error after the retry succeeds");
+  const ids = last().map((row) => row.id);
+  expect(new Set(ids).size === ids.length, "no duplicate rows in the last draw");
+  console.log("ok");
+})().catch((error) => { console.error(error); process.exit(1); });
+"""
+
+
+def _pending_write_example_js() -> str:
+    section = SDK_REFERENCE.read_text().split(_PENDING_WRITE_HEADING, 1)[1]
+    match = re.search(r"```js\n(.*?)```", section, re.DOTALL)
+    assert match is not None, "the pending-write section has a js example"
+    return match.group(1)
+
+
+def test_the_pending_write_example_shows_each_documented_ordering(tmp_path: Path) -> None:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is needed to run the example's script")
+    (tmp_path / "pending.js").write_text(_pending_write_example_js())
+    (tmp_path / "harness.js").write_text(_PENDING_WRITE_HARNESS)
+    result = subprocess.run(
+        [node, "harness.js", "pending.js"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+# -- Design kit parity with web/src/spaces/sdk/spaceDesignKit.ts --------------------------------
+
+DESIGN_REFERENCE = SKILL_DIR / "references" / "design.md"
+DESIGN_KIT = REPO_ROOT / "web" / "src" / "spaces" / "sdk" / "spaceDesignKit.ts"
+_KIT_STYLESHEET = re.compile(r"export const SPACE_DESIGN_KIT_CSS = `(.*?)`;", re.DOTALL)
+_KIT_CLASS = re.compile(r"\.(omni-[a-z][a-z0-9_-]*)")
+_DOCUMENTED_CLASS = re.compile(r"(?<![\w-])(omni-[a-z][a-z0-9_-]*)")
+_KIT_TOKEN = re.compile(r"(--omni-[a-z][a-z-]*)\s*:")
+_DOCUMENTED_TOKEN = re.compile(r"(--omni-[a-z][a-z-]*)")
+
+
+def _kit_stylesheet() -> str:
+    match = _KIT_STYLESHEET.search(DESIGN_KIT.read_text())
+    assert match is not None, "spaceDesignKit.ts exports SPACE_DESIGN_KIT_CSS"
+    return match.group(1)
+
+
+def test_the_design_reference_documents_exactly_the_kit_classes_and_tokens() -> None:
+    stylesheet = _kit_stylesheet()
+    document = DESIGN_REFERENCE.read_text()
+    kit_classes = set(_KIT_CLASS.findall(stylesheet))
+    documented_classes = set(_DOCUMENTED_CLASS.findall(document))
+    assert documented_classes - kit_classes == set(), "documented but not in the kit"
+    assert kit_classes - documented_classes == set(), "in the kit but not documented"
+    kit_tokens = set(_KIT_TOKEN.findall(stylesheet))
+    documented_tokens = set(_DOCUMENTED_TOKEN.findall(document))
+    assert documented_tokens - kit_tokens == set(), "documented but not declared"
+    assert kit_tokens - documented_tokens == set(), "declared but not documented"
+
+
+def test_the_example_page_uses_only_kit_classes_on_an_omni_page_body() -> None:
+    classes = set(_KIT_CLASS.findall(_kit_stylesheet()))
+    page = EXAMPLE_PAGE.read_text()
+    assert '<body class="omni-page">' in page
+    # Class names in HTML attributes and in the script's `className =` assignments.
+    used = set(
+        _DOCUMENTED_CLASS.findall(" ".join(re.findall(r'class(?:Name)?\s*=\s*"([^"]*)"', page)))
+    )
+    assert used <= classes, used - classes
 
 
 def test_the_skill_stays_a_short_first_build_guide() -> None:

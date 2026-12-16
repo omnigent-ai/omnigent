@@ -5,6 +5,11 @@ import { toast } from "sonner";
 
 import { copySpace, getSpaceShelf, pinSpace, renameSpace } from "@/spaces/api/spaceApi";
 import { copyText } from "@/lib/clipboard";
+import {
+  hasRememberedSpaceConsent,
+  isSpaceConsentRemembered,
+  rememberSpaceConsent,
+} from "@/spaces/host/spaceConsentStore";
 import { SpaceActions, SpaceName, SpacePinButton } from "./SpaceToolbar";
 import { SPACES_INFO, renderWithSpaces, spaceFixture } from "./testUtils";
 import type * as SpaceApiModule from "@/spaces/api/spaceApi";
@@ -105,7 +110,7 @@ describe("the space's name", () => {
 });
 
 describe("Pin", () => {
-  it("pins the space to the viewer's sidebar, then offers to unpin it", async () => {
+  it("pins the space to the viewer's sidebar, and shows the pin as pressed", async () => {
     vi.mocked(pinSpace).mockResolvedValue({
       pinned: [{ id: "board", name: "Launch board" }],
       hasOwned: true,
@@ -116,10 +121,10 @@ describe("Pin", () => {
     await waitFor(() => expect(pin).toBeEnabled());
     fireEvent.click(pin);
     await waitFor(() => expect(pinSpace).toHaveBeenCalledWith("board", true));
-    const unpin = await screen.findByRole("button", { name: "Unpin from sidebar" });
-    expect(unpin).toHaveAttribute("aria-pressed", "true");
+    const pinned = await screen.findByRole("button", { name: "Pin to sidebar" });
+    expect(pinned).toHaveAttribute("aria-pressed", "true");
     // A filled pin, not a crossed-out one, shows it is pinned.
-    expect(unpin.querySelector("svg")).toHaveClass("fill-current");
+    expect(pinned.querySelector("svg")).toHaveClass("fill-current");
   });
 });
 
@@ -200,6 +205,138 @@ describe("Share and the ⋯ menu", () => {
     openMenu();
     expect(await screen.findByRole("menuitem", { name: "Delete space" })).toBeInTheDocument();
     expect(screen.queryByRole("menuitem", { name: "Share" })).toBeNull();
+  });
+
+  it("offers no Share in the bar or the menu while space sharing is off", async () => {
+    const info = { ...SPACES_INFO, space_sharing: false, space_template_links: false };
+    const { unmount } = renderWithSpaces(
+      <SpaceActions space={BOARD} onDeleted={vi.fn()} shareInMenu={false} />,
+      { info },
+    );
+    expect(screen.queryByRole("button", { name: "Share space" })).toBeNull();
+    unmount();
+
+    renderWithSpaces(<SpaceActions space={BOARD} onDeleted={vi.fn()} shareInMenu />, { info });
+    openMenu();
+    expect(await screen.findByRole("menuitem", { name: "Delete space" })).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: "Share" })).toBeNull();
+  });
+});
+
+describe("Ask again in Space details", () => {
+  // Allows are kept per account registration, which the space's principal ID carries.
+  const VIEWED = { ...BOARD, viewer_principal_id: "principal-1" };
+  const VIEWER = VIEWED.viewer_principal_id;
+  const READS_CONTENT = {
+    revision_id: "rev-1",
+    html: "<main></main>",
+    sdk_version: 1,
+    capabilities: ["data.read", "sessions.read", "tickets.read"],
+  };
+
+  beforeEach(() => window.localStorage.clear());
+  afterEach(() => window.localStorage.clear());
+
+  async function openDetails() {
+    renderWithSpaces(
+      <SpaceActions
+        space={VIEWED}
+        content={READS_CONTENT}
+        onDeleted={vi.fn()}
+        shareInMenu={false}
+      />,
+    );
+    fireEvent.pointerDown(screen.getByRole("button", { name: "More space actions" }), {
+      button: 0,
+    });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Space details" }));
+    const details = await screen.findByRole("dialog", { name: "Space details" });
+    return within(details).getByRole("list", { name: "Capabilities" });
+  }
+
+  it("offers Ask again only for a remembered Allow, and forgets it for every project on click", async () => {
+    rememberSpaceConsent({
+      kind: "tickets",
+      viewerId: VIEWER,
+      spaceId: BOARD.id,
+      projectId: "project-1",
+      revisionId: "rev-1",
+      ownsSpace: false,
+    });
+    const capabilities = await openDetails();
+
+    const tickets = within(capabilities).getByText("Read this project's tickets").closest("li");
+    expect(within(tickets as HTMLElement).getByRole("button", { name: "Ask again" })).toBeVisible();
+    const sessions = within(capabilities).getByText("Read your sessions").closest("li");
+    expect(within(sessions as HTMLElement).queryByRole("button", { name: "Ask again" })).toBeNull();
+
+    fireEvent.click(within(tickets as HTMLElement).getByRole("button", { name: "Ask again" }));
+    expect(within(tickets as HTMLElement).queryByRole("button", { name: "Ask again" })).toBeNull();
+    expect(hasRememberedSpaceConsent("tickets", VIEWER, BOARD.id)).toBe(false);
+  });
+
+  it("says so when the browser refuses to forget the Allow, which this tab then stops using", async () => {
+    rememberSpaceConsent({
+      kind: "sessions",
+      viewerId: VIEWER,
+      spaceId: BOARD.id,
+      revisionId: "rev-1",
+      ownsSpace: false,
+    });
+    const capabilities = await openDetails();
+    const blocked = [
+      vi.spyOn(Storage.prototype, "setItem"),
+      vi.spyOn(Storage.prototype, "removeItem"),
+    ].map((method) =>
+      method.mockImplementation(() => {
+        throw new Error("blocked");
+      }),
+    );
+
+    const sessions = within(capabilities).getByText("Read your sessions").closest("li");
+    fireEvent.click(within(sessions as HTMLElement).getByRole("button", { name: "Ask again" }));
+    for (const method of blocked) method.mockRestore();
+
+    expect(within(sessions as HTMLElement).getByRole("alert")).toHaveTextContent(
+      "will ask again in this tab only",
+    );
+    // A space opened again in this tab does not use the Allow the browser kept.
+    expect(
+      isSpaceConsentRemembered({
+        kind: "sessions",
+        viewerId: VIEWER,
+        spaceId: BOARD.id,
+        revisionId: "rev-1",
+        ownsSpace: false,
+      }),
+    ).toBe(false);
+  });
+
+  it("forgets a remembered sessions Allow", async () => {
+    rememberSpaceConsent({
+      kind: "sessions",
+      viewerId: VIEWER,
+      spaceId: BOARD.id,
+      revisionId: "rev-1",
+      ownsSpace: false,
+    });
+    const capabilities = await openDetails();
+
+    const sessions = within(capabilities).getByText("Read your sessions").closest("li");
+    fireEvent.click(within(sessions as HTMLElement).getByRole("button", { name: "Ask again" }));
+    expect(hasRememberedSpaceConsent("sessions", VIEWER, BOARD.id)).toBe(false);
+  });
+
+  it("offers nothing when no Allow is remembered, or only one under the same username", async () => {
+    rememberSpaceConsent({
+      kind: "sessions",
+      viewerId: "an-earlier-registration",
+      spaceId: BOARD.id,
+      revisionId: "rev-1",
+      ownsSpace: false,
+    });
+    const capabilities = await openDetails();
+    expect(within(capabilities).queryByRole("button", { name: "Ask again" })).toBeNull();
   });
 });
 
