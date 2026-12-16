@@ -78,9 +78,11 @@ ROUTER_SETTING = "router_identity"
 REVIEWER_SETTING = "reviewer_identity"
 #: Other reviewers, bound to the first: {"first": identity_id, "ids": [identity_id, ...]}.
 EXTRA_REVIEWERS_SETTING = "extra_reviewer_identities"
-#: ``True`` once a person has set or cleared the reviewers, so the Lead's tool, which may
-#: choose them only for a project whose reviewers were never chosen, leaves them alone.
-REVIEWERS_CHOSEN_SETTING = "reviewers_chosen"
+#: ``True`` from the moment Factory is first turned on, until anyone sets or clears the
+#: reviewers or deletes a reviewing role: the Lead's tool may choose them only while it's
+#: present. A project set up before it existed never has it, so its reviewers stay a
+#: person's to choose.
+REVIEWER_CHOICE_OPEN_SETTING = "reviewer_choice_open"
 #: Most identities a project may name as its reviewers.
 REVIEWER_IDENTITY_MAX = 5
 RETIRED_SETTING = "retired_roles"
@@ -482,7 +484,7 @@ def _forget_identity(session: Session, project: SqlProject, identity_id: str) ->
             else:
                 settings[key] = value
         # Only a person deletes a role, so dropping a reviewer is a person's choice too.
-        settings[REVIEWERS_CHOSEN_SETTING] = True
+        settings.pop(REVIEWER_CHOICE_OPEN_SETTING, None)
         named = True
     if named or normalized:
         config[FACTORY_CONFIG_KEY] = settings

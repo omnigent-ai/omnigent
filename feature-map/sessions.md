@@ -273,9 +273,10 @@ the header menu), and each place is a separate entry point.
   role's **Remove** button to keep an ordered list of up to five reviewers.
   Any selected reviewer can approve changes; tickets entering review go to the
   first listed role. Additional reviewers must be roles created by a person.
-  The Lead's own session can also choose them, once, with its `reviewer_set`
-  tool while no one has chosen them, as `/setup-project` does. Once a person has
-  set or cleared them, or deleted a reviewing role, changing them stays with the owner.
+  On a project whose Factory was first turned on since the Lead could, the Lead's
+  own session can also choose them, once, with its `reviewer_set` tool, as
+  `/setup-project` does. Any choice of reviewers, or deleting a reviewing role, ends
+  that, and on older projects the owner chooses them here.
   Removing one preserves the remaining order. With an automatic review stage,
   removing all shows **No reviewer set** because automatic handoffs need an
   explicit role; a project without that stage shows **Project owner only**.

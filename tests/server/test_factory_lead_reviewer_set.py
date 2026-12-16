@@ -7,6 +7,7 @@ import pytest
 from omnigent.factory import tools as factory_tools
 from omnigent.factory.identity_store import (
     LEAD_IDENTITY_UUID,
+    REVIEWER_CHOICE_OPEN_SETTING,
     REVIEWER_SETTING,
     ROUTER_SETTING,
     api_identity_id,
@@ -89,7 +90,7 @@ async def test_the_lead_marks_the_reviewer_it_created_and_the_call_is_audited(
     failed, message = await _call(
         client, lead, "reviewer_set", identity_ids=[created["id"]], parse_json=False
     )
-    assert failed and "already been chosen" in message
+    assert failed and "are the owner's to choose" in message
 
 
 @pytest.mark.parametrize("choice", [[], "the role"], ids=["cleared", "set, then cleared"])
@@ -113,7 +114,32 @@ async def test_a_choice_the_owner_made_stays_theirs_even_once_cleared(
     failed, message = await _call(
         client, lead, "reviewer_set", identity_ids=[api_identity_id(role)], parse_json=False
     )
-    assert failed and "already been chosen" in message, message
+    assert failed and "are the owner's to choose" in message, message
+    assert _reviewer(client, project) is None
+
+
+@pytest.mark.parametrize("history", ["set up before", "cleared on an older server"])
+async def test_a_project_without_the_open_choice_stays_the_owners(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    history: str,
+) -> None:
+    """A project an older server set up never stored the open choice, and neither did an
+    older server's set or clear, so nothing shows the owner left it to the Lead: refused."""
+    client, project, role, lead = await _team(client_for, db_uri)
+    settings = SqlAlchemyFactorySettingsStore(db_uri)
+    if history == "cleared on an older server":
+        # An older server sets, then clears, the reviewer without touching the open choice;
+        # its project, set up before this release, never had one.
+        settings.update(project, actor_user_id=ALICE, changes={REVIEWER_SETTING: role})
+        settings.update(project, actor_user_id=ALICE, changes={REVIEWER_SETTING: None})
+    settings.update(project, actor_user_id=ALICE, changes={REVIEWER_CHOICE_OPEN_SETTING: None})
+    stored = client._transport.app.state.factory.project(project)
+    assert REVIEWER_CHOICE_OPEN_SETTING not in factory_settings(stored.config)
+    failed, message = await _call(
+        client, lead, "reviewer_set", identity_ids=[api_identity_id(role)], parse_json=False
+    )
+    assert failed and "are the owner's to choose" in message, message
     assert _reviewer(client, project) is None
 
 
@@ -138,7 +164,7 @@ async def test_the_owner_deleting_the_reviewer_the_lead_chose_keeps_the_choice_t
     failed, message = await _call(
         client, lead, "reviewer_set", identity_ids=[api_identity_id(role)], parse_json=False
     )
-    assert failed and "already been chosen" in message, message
+    assert failed and "are the owner's to choose" in message, message
     assert _reviewer(client, project) is None
 
 

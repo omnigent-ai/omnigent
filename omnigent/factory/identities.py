@@ -35,8 +35,8 @@ from omnigent.factory.identity_store import (
     IDENTITY_PAGE_MAX,
     LEAD_IDENTITY_UUID,
     OWNER_ONLY_OVERRIDE_KEYS,
+    REVIEWER_CHOICE_OPEN_SETTING,
     REVIEWER_SETTING,
-    REVIEWERS_CHOSEN_SETTING,
     ROUTER_SETTING,
     UNCHANGED_AGENT,
     ProjectIdentity,
@@ -503,9 +503,9 @@ def set_reviewer(
     or the owner may choose them, in person.
 
     With *by_lead*, the project's Lead chooses them through its tool, which has checked
-    that the call comes from the Lead's own session: only while no one has chosen them,
-    and never the Lead itself. A person's choice, clearing them included, is recorded,
-    so changing them after that stays with a person.
+    that the call comes from the Lead's own session: only on a project set up since the
+    Lead could, while no one has set or cleared them, and never the Lead itself. Any
+    choice ends that, so changing them after it stays with a person.
 
     Work that goes to one reviewer, such as a ticket that moves into review, goes to
     the first one listed.
@@ -533,11 +533,11 @@ def set_reviewer(
         settings = factory_settings(project.config)
         if by_lead and (
             settings.get(REVIEWER_SETTING) is not None
-            or settings.get(REVIEWERS_CHOSEN_SETTING) is True
+            or settings.get(REVIEWER_CHOICE_OPEN_SETTING) is not True
         ):
             raise OmnigentError(
-                "This project's reviewers have already been chosen, so changing them is the "
-                "owner's: they can do it in the Team panel",
+                "The Lead can choose only a new project's first reviewers, and this project's "
+                "are the owner's to choose: they can do it in the Team panel",
                 code=ErrorCode.FORBIDDEN,
             )
         if project.user_id == caller.user_id:
@@ -554,10 +554,10 @@ def set_reviewer(
     project = factory.settings.update(
         caller.project.id,
         actor_user_id=caller.user_id,
+        # Any choice, the Lead's or a person's, even an empty one, ends the Lead's.
         changes={
             **reviewer_settings(validate_reviewers(keys)),
-            # A person's choice stays theirs, even an empty one.
-            **({} if by_lead else {REVIEWERS_CHOSEN_SETTING: True}),
+            REVIEWER_CHOICE_OPEN_SETTING: None,
         },
         actor_level=caller.level,
         authorize=authorize,
