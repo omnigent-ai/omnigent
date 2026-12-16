@@ -1771,17 +1771,27 @@ async def test_client_supplied_sender_fields_cannot_change_the_person_named(
     assert notice.startswith('Message sender: "alice"')
 
 
+@pytest.mark.parametrize("harness_override", [None, "openai-agents"])
 async def test_sender_resolution_reuses_missing_agent_lookup(
-    auth_app: FastAPI, auth_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, db_uri: str
+    auth_app: FastAPI,
+    auth_client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    db_uri: str,
+    harness_override: str | None,
 ) -> None:
     import re
 
+    from omnigent.runtime.prompt import sender_notice
     from tests._helpers.statements import recorded_statements
     from tests.server.helpers import create_test_session
 
     auth_client.headers["X-Forwarded-Email"] = "alice"
     session = await create_test_session(auth_client)
     assert not session.get("harness_override")
+    if harness_override:
+        auth_app.state.startup_inputs.conversations.update_conversation(
+            session["id"], harness_override=harness_override
+        )
     assert auth_app.state.agent_store.delete(session["agent_id"])
     forwarded: list[dict[str, Any]] = []
     async with _stub_runner(monkeypatch, forwarded):
@@ -1789,10 +1799,14 @@ async def test_sender_resolution_reuses_missing_agent_lookup(
             response = await auth_client.post(f"/v1/sessions/{session['id']}/events", json=_INPUT)
     assert response.status_code == 202, response.text
     [turn] = [event for event in forwarded if event.get("type") == "message"]
-    assert turn["content"] == _INPUT["data"]["content"]
     reads = [sql for sql in statements if re.search(r"\bFROM\s+agents\b", sql, re.I)]
-    # Existing admission, native terminal and dispatch checks account for eight reads.
-    assert 0 < len(reads) <= 8
+    if harness_override:
+        assert len(reads) == 3
+        assert framework_notices(turn["content"]) == [sender_notice("alice")]
+    else:
+        assert turn["content"] == _INPUT["data"]["content"]
+        # Without an override, admission, native terminal and dispatch checks need eight reads.
+        assert len(reads) == 8
 
 
 # A person's queued message, with Factory off, costs the same agent and artifact reads as a

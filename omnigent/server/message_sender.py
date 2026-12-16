@@ -4,14 +4,12 @@ from __future__ import annotations
 
 from typing import Any
 
-from omnigent.harness_aliases import canonicalize_harness, is_native_harness
+from omnigent.harness_aliases import canonicalize_harness
 from omnigent.inner.native_attachments import framework_text_notice_block
 from omnigent.runtime.prompt import sender_context_enabled, sender_notice
 
-# Harnesses whose executors read framework notices: OpenAI Agents as system
-# context, the Claude SDK and Claude Code through their prompt-hook context.
-# Others would drop the block or reject it, so they get the message as typed.
-_NOTICE_HARNESSES = frozenset({"openai-agents", "claude-sdk", "claude-native"})
+# Native terminals cannot verify who submitted matching text in a shared pane.
+_NOTICE_HARNESSES = frozenset({"openai-agents", "claude-sdk"})
 # Sender named for runner-posted turns, which no person typed.
 RUNNER_SENDER = "system"
 
@@ -53,31 +51,12 @@ def _is_harness_command(content: list[dict[str, Any]], harness: str | None) -> b
 
     Only text-only content can be a command; an attachment makes it a prompt.
     """
+    if harness != "claude-sdk":
+        return False
     if not all(block.get("type") in {"input_text", "text"} for block in content):
         return False
     text = "\n".join(str(block.get("text", "")) for block in content).strip()
-    if harness == "claude-sdk":
-        return text == "/compact"
-    if harness == "claude-native":
-        from omnigent.harnesses.claude_native.bridge import is_passthrough_slash_command
-
-        return (
-            text in {"exit", "quit", ":q", ":q!", ":wq", ":wq!"}
-            or text.startswith("!")
-            or is_passthrough_slash_command(text)
-        )
-    return False
-
-
-def claude_native_content_with_sender(
-    content: list[dict[str, Any]], sender: str | None
-) -> list[dict[str, Any]]:
-    """Add the sender beside a Claude Code message; its typed text stays as sent.
-
-    Commands the terminal runs itself get no context, so a notice can't linger
-    for the next prompt typed directly in the terminal.
-    """
-    return runner_message_content(content, sender, "claude-native")
+    return text == "/compact"
 
 
 def runner_message_content(
@@ -86,7 +65,7 @@ def runner_message_content(
     """Name the sender beside the message for the harness that runs it.
 
     The sender travels as a framework notice block, which clients can never author.
-    Only harnesses that read notices get it; every other harness, an unresolved one
+    Only supported SDK harnesses get it. Other harnesses, unresolved harnesses
     and harness commands get the message exactly as typed.
     """
     harness = _notice_harness(harness)
@@ -99,7 +78,7 @@ def runner_message_content(
 def add_history_agent_content(items: list[dict[str, Any]], harness: str | None) -> None:
     """Keep the SDK replay field on eligible user messages without inferring a sender."""
     harness = _notice_harness(harness)
-    if harness not in _NOTICE_HARNESSES or is_native_harness(harness):
+    if harness not in _NOTICE_HARNESSES:
         return
     for item in items:
         if item.get("type") != "message" or item.get("role") != "user":

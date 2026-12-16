@@ -215,7 +215,7 @@ def add_pending_framework_context(
 ) -> None:
     """Queue *notice* behind earlier prompts under *entry_id*, for a later removal or withdrawal.
 
-    Each submission keeps its own entry, so the same text sent twice keeps two senders.
+    Each submission keeps its own entry, even for identical prompt text.
     Entries are never evicted: an evicted copy could still be pending, and the next
     note would then land on another message. The queue is cleared at each launch.
     """
@@ -239,8 +239,8 @@ def remove_pending_framework_context(bridge_dir: Path, entry_id: str) -> None:
 def withdraw_pending_framework_note(bridge_dir: Path, entry_id: str) -> None:
     """Keep the entry queued under *entry_id* for its hook, but with no note.
 
-    Used when a submission may have gone out: the hook still consumes the entry in order,
-    and no identical prompt from anyone else can take its sender.
+    After an uncertain submission, the hook still consumes the entry in order
+    so an identical prompt cannot take its attachment notice.
     """
     with _framework_context_lock(bridge_dir):
         entries = _read_pending_framework_context(bridge_dir)
@@ -252,13 +252,11 @@ def withdraw_pending_framework_note(bridge_dir: Path, entry_id: str) -> None:
 
 
 def take_pending_framework_context(bridge_dir: Path, prompt: str | None) -> str | None:
-    """Consume the oldest entry for *prompt* and return its note, if it is trusted.
+    """Consume the oldest entry for *prompt* and return any unambiguous attachment notice.
 
-    An entry can outlive a prompt that was dropped before submission, so a note is
-    trusted only when every queued copy of this text names the same sender, is a real
-    note, and is not expired. Otherwise no note is shown, and the copies that remain
-    become no-note markers, so nothing later is trusted. The oldest copy is always
-    consumed, which keeps the queue aligned with what Claude submits next.
+    All matching entries must be fresh and carry the same nonempty notice.
+    Otherwise clear the remaining matches so a dropped prompt cannot shift a
+    notice to a later submission. Legacy sender notices are always withheld.
     """
     if prompt is None or not (bridge_dir / CLAUDE_FRAMEWORK_CONTEXT_FILE).exists():
         return None
@@ -11912,23 +11910,6 @@ def _escape_unsupported_slash_command(content: str) -> str:
         # Unknown name: likely a skill; let Claude Code handle it.
         return content
     return _escape_slash_command_text(content)
-
-
-def is_passthrough_slash_command(content: str) -> bool:
-    """
-    Return whether the bridge hands *content* to Claude Code as a slash command.
-
-    That's an allowed built-in, or an unknown name that may be a skill (``/btw``
-    included). Known-dropped commands are escaped to plain text instead.
-
-    :param content: User text from the Omnigent web UI.
-    :returns: ``True`` when :func:`_escape_unsupported_slash_command` keeps it verbatim.
-    """
-    name = _first_slash_command_name(content)
-    return name is not None and (
-        name in _CLAUDE_NATIVE_ALLOWED_USER_SLASH_COMMANDS
-        or name not in _CLAUDE_CLI_DROPPED_COMMANDS
-    )
 
 
 def is_auth_slash_command(content: str) -> bool:
