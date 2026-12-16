@@ -227,6 +227,10 @@ from omnigent.server.server_config import (
     RESTRICT_TO_AGENT_NAMES_KEY,
     PickerCuration,
 )
+from omnigent.server.session_archive_retention import (
+    SessionArchiveRetentionService,
+    SessionArchiveRetentionSweeper,
+)
 from omnigent.server.session_instructions import register_session_instructions_provider
 from omnigent.server.ws_origin import WebSocketOriginMiddleware
 from omnigent.spaces.access import PermissionStoreSpaceAccess, SpaceAccess
@@ -244,6 +248,7 @@ from omnigent.stores.conversation_store import (
     SessionConnectivity,
     runner_seen_is_fresh,
 )
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.inbox_item_store import InboxItemStore
 from omnigent.stores.memory_store import MemoryStore
@@ -3307,6 +3312,21 @@ def create_app(
                 await managed_sandbox_reaper.start()
 
         session_pull_requests.install_refresher(pull_request_refresher)
+        retention_sweeper: SessionArchiveRetentionSweeper | None = None
+        retention_service = getattr(app_inst.state, "session_archive_retention", None)
+        if isinstance(retention_service, SessionArchiveRetentionService):
+            retention_sweeper = SessionArchiveRetentionSweeper(retention_service)
+            app_inst.state.session_archive_retention_sweeper = retention_sweeper
+            # Retention is housekeeping: a failure to arm the loop must not
+            # take down server boot. The next process start tries again.
+            try:
+                await retention_sweeper.start()
+            except Exception:
+                _logger.exception(
+                    "session archive retention sweeper failed to start; "
+                    "continuing without automatic archival"
+                )
+                retention_sweeper = None
         install_background_title_coordinator(background_title_coordinator)
         # Reads only for forks, so other sessions' inits need no worker thread.
         unregister_fork_environment_instructions = register_session_instructions_provider(
@@ -3422,6 +3442,8 @@ def create_app(
                 await scheduled_task_scheduler.stop()
             elif scheduled_task_scheduler is not None:
                 scheduled_task_scheduler.stop()
+            if retention_sweeper is not None:
+                await retention_sweeper.shutdown()
             if managed_sandbox_reaper is not None:
                 await managed_sandbox_reaper.shutdown()
             metrics_publish_task.cancel()
@@ -5675,6 +5697,11 @@ def create_app(
         prefix="/v1",
         tags=["sharing"],
     )
+    if isinstance(conversation_store, SqlAlchemyConversationStore):
+        app.state.session_archive_retention = SessionArchiveRetentionService(
+            conversation_store,
+            enforce_ownership=permission_store is not None,
+        )
     # First-class projects (owner-private session containers). Mounted only
     # when a project store is wired; the endpoints self-scope to the caller.
     if project_store is not None:
