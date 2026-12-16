@@ -72,8 +72,8 @@ export function useSideChats(conversationId: string) {
   }
   // A pending tab's React key, kept after it's rekeyed so an open editor survives.
   const tabKeys = useRef(new Map<string, string>());
-  const openTabs = useRef(state.tabs);
-  openTabs.current = state.tabs;
+  const openState = useRef(state);
+  openState.current = state;
   useEffect(() => {
     unsaved.current = null;
   }, [stateKey]);
@@ -169,15 +169,20 @@ export function useSideChats(conversationId: string) {
    *  already a tab, the pending one is just dropped. */
   const rekey = useCallback(
     (oldId: string, newId: string) => {
-      if (openTabs.current.includes(oldId) && !openTabs.current.includes(newId)) {
+      const { tabs: openTabs, names: openNames } = openState.current;
+      if (openTabs.includes(oldId) && !openTabs.includes(newId)) {
         tabKeys.current.set(newId, tabKeys.current.get(oldId) ?? oldId);
       }
+      // Keep the name in the replay closure if only one storage write succeeds.
+      const pendingName = openTabs.includes(oldId) ? openNames[oldId] : undefined;
       update((current) => {
         const index = current.tabs.indexOf(oldId);
-        if (index === -1) return current;
+        if (index === -1 && (pendingName === undefined || !current.tabs.includes(newId))) {
+          return current;
+        }
         const selected = current.selected === oldId ? newId : current.selected;
         // A name given to the pending tab follows it to the real child.
-        const oldName = current.names[oldId];
+        const oldName = current.names[oldId] ?? pendingName;
         const names =
           oldName === undefined || current.names[newId] !== undefined
             ? withoutName(current.names, oldId)

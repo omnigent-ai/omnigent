@@ -7,7 +7,7 @@ import {
   writeSessionWorkspaceState,
 } from "@/lib/sessionWorkspaceState";
 import * as identity from "@/lib/identity";
-import { readSideChatNames } from "@/lib/sideChatNames";
+import { readSideChatNames, sideChatNamesKey } from "@/lib/sideChatNames";
 import { subagentTabId } from "@/lib/subagentTabs";
 import { useSideChats } from "./useSideChats";
 
@@ -375,6 +375,40 @@ describe("sub-agent tabs", () => {
 });
 
 describe("side-chat tabs when storage writes fail", () => {
+  it.each([SESSION_WORKSPACE_STATE_KEY, sideChatNamesKey("user_a")])(
+    "keep a pending tab's name when only %s refuses a rekey write",
+    (failedKey) => {
+      vi.spyOn(identity, "getCurrentUserId").mockReturnValue("user_a");
+      const { result, unmount } = renderHook(() => useSideChats("session-a"));
+      let pendingId = "";
+      act(() => {
+        pendingId = result.current.openPending();
+      });
+      act(() => result.current.rename(pendingId, "Research"));
+      const write = Storage.prototype.setItem;
+      const setItem = vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (
+        this: Storage,
+        key,
+        value,
+      ) {
+        if (key === failedKey) throw new DOMException("Quota exceeded", "QuotaExceededError");
+        write.call(this, key, value);
+      });
+      act(() => result.current.rekey(pendingId, "conv_real"));
+      expect(result.current.names).toEqual({ conv_real: "Research" });
+      setItem.mockRestore();
+
+      const other = renderHook(() => useSideChats("session-a"));
+      act(() => other.result.current.open("conv_other"));
+      act(() => other.result.current.rename("conv_other", "Notes"));
+      act(() => result.current.select("conv_real"));
+      unmount();
+      const reloaded = renderHook(() => useSideChats("session-a"));
+      expect(reloaded.result.current.names).toEqual({ conv_real: "Research", conv_other: "Notes" });
+      expect(reloaded.result.current.tabs).toEqual(["conv_real", "conv_other"]);
+    },
+  );
+
   it("keep one chat's unsaved changes out of the next chat", () => {
     const hook = renderHook(({ id }) => useSideChats(id), { initialProps: { id: "session-a" } });
     const setItem = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {

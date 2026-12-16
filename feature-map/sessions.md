@@ -2067,8 +2067,9 @@ feature overrides cannot enable unavailable ticket routes.
   synthetic `dblclick`; it does not prove real touch delivery, so check a
   double-tap on a phone. `web/src/hooks/useSideChats.test.tsx` checks blank
   names, accounts, an older client's store rewrite, pending-tab creation
-  (including onto an already-open tab, named or not), reload and close;
-  `web/src/lib/sideChatNames.test.ts` checks the stored format. To see it in the
+  (including onto an already-open tab, named or not), recovery when only one
+  storage write succeeds, reload and close; `web/src/lib/sideChatNames.test.ts`
+  checks the stored format. To see it in the
   app, start two side chats, rename one by double-click and the other from its
   tab menu, reload, and expect both names.
 - **`side-chat-quotes`, desktop Ask in side chat and Reply:**
