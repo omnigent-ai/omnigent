@@ -2264,7 +2264,7 @@ def test_overview_dispatches_to_correct_manager(
     result = CliRunner().invoke(cli, ["setup", "--no-internal-beta"], input=f"{choice}\nq\n")
     assert result.exit_code == 0, result.output
     assert [name for name, _ in called] == [manager_attr]
-    acp_rows = {"11": "antigravity-acp", "12": "grok", "13": "jcode"}
+    acp_rows = {"12": "antigravity-acp", "13": "grok", "14": "jcode"}
     if choice in acp_rows:
         assert called[0][1][:1] == (acp_rows[choice],)
 
