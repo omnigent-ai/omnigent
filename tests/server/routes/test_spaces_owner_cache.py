@@ -388,16 +388,20 @@ async def test_losses_applied_before_their_notifier_returns_leave_no_bookkeeping
     assert after == before
 
 
+@pytest.mark.parametrize("history", ["always-off", "after-a-first-attestation-without-an-epoch"])
 async def test_the_off_path_makes_no_ownership_call(
-    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, history: str
 ) -> None:
     # With the feature off, writes and reads reach the store's files, the provider is never asked,
     # and responses carry no routing key. The write deadline is already over, and writes still
-    # succeed: nothing is fenced with the feature off.
+    # succeed: nothing is fenced with the feature off. Also after the feature was on with a
+    # provider that gives no epoch, attested for the first time (which owes a reset), withdrew
+    # its attestation, and moved the space: the reset waits for the feature, and no drain
+    # follows, since nothing was ever cached.
     from omnigent.server import spaces as spaces_routes
 
     monkeypatch.setattr(spaces_routes, "SPACE_WRITE_DEADLINE_SECONDS", 0.0)
-    owner = _Ownership(True)
+    owner = _Ownership(True) if history == "always-off" else _Ownership(True, epoch=None)
     app = _app(stores, tmp_path, features="spaces", ownership=owner)
     opened, scanned = record_file_access(monkeypatch, tmp_path, binary_reads_only=True)
     async with httpx.AsyncClient(
@@ -405,11 +409,26 @@ async def test_the_off_path_makes_no_ownership_call(
     ) as client:
         space = await _published(client)
         base = f"/v1/spaces/{space['id']}/rpc"
+        if history != "always-off":
+            off = app.state.feature_flags
+            app.state.feature_flags = resolve_feature_flags(
+                {"OMNIGENT_FEATURES": "spaces,space_owner_cache"}
+            )
+            for attested in (False, True):
+                owner.attested = attested
+                seen = await client.get(f"/v1/spaces/{space['id']}", headers=_as(ALICE))
+                assert seen.status_code == 200, seen.text
+            owner.attested = False
+            app.state.feature_flags = off
+            owner.answer = False  # another process owns it now; the off path must not ask
+            owner.asked.clear()
+            owner.fence_checks = 0
         created = await client.post(
             base,
             json=_rpc(space, "create", value={"title": "v1"}, operation_id="c1"),
             headers=_as(ALICE),
         )
+        assert created.status_code == 200, created.text
         record = created.json()["result"]
         replaced = await client.post(
             base,
