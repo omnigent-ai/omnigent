@@ -1,7 +1,11 @@
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { RoutingModelSelect, type RoutingModelOption } from "@/components/HarnessConfigControls";
+import {
+  RoutingModelSelect,
+  nativeEffortOptions,
+  type RoutingModelOption,
+} from "@/components/HarnessConfigControls";
 
 afterEach(cleanup);
 
@@ -60,5 +64,38 @@ describe("RoutingModelSelect", () => {
     openModelSelect(PI_MODELS.slice(0, 4));
     expect(screen.queryAllByRole("group")).toHaveLength(0);
     expect(screen.getAllByRole("option")).toHaveLength(5);
+  });
+});
+
+describe("nativeEffortOptions for copilot-native", () => {
+  const models = [
+    {
+      id: "auto",
+      isDefault: true,
+      supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "high" }],
+    },
+    {
+      id: "claude-opus-5",
+      supportedReasoningEfforts: [
+        { reasoningEffort: "medium" },
+        { reasoningEffort: "high" },
+        { reasoningEffort: "max" },
+      ],
+    },
+    { id: "gpt-5-mini" },
+  ];
+
+  it("offers the picked model's own ladder", () => {
+    expect(
+      nativeEffortOptions("copilot-native", models, "claude-opus-5")?.map((o) => o.value),
+    ).toEqual(["medium", "high", "max"]);
+  });
+
+  it("falls back to the default model's ladder and offers none for a model without one", () => {
+    expect(nativeEffortOptions("copilot-native", models, null)?.map((o) => o.value)).toEqual([
+      "low",
+      "high",
+    ]);
+    expect(nativeEffortOptions("copilot-native", models, "gpt-5-mini")).toEqual([]);
   });
 });

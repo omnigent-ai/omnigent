@@ -4058,6 +4058,13 @@ function NewChatLandingContent({
   } = useHostModelOptions(selectedHostId, "devin-native", canLoadHostModels("devin-native"), {
     poll: selectedNativeHarness === "devin-native",
   });
+  const {
+    data: hostCopilotModelOptions,
+    isLoading: hostCopilotModelsLoading,
+    error: hostCopilotModelsError,
+  } = useHostModelOptions(selectedHostId, "copilot-native", canLoadHostModels("copilot-native"), {
+    poll: selectedNativeHarness === "copilot-native",
+  });
   const previewHarness = selectedNativeHarness ?? pickedHarness ?? selectedAgent?.harness ?? null;
   const previewSandboxProvider =
     sandboxProvider ?? (info !== "loading" ? info.sandbox_provider : null);
@@ -4165,6 +4172,11 @@ function NewChatLandingContent({
   const devinModelOptions = useMemo(
     () => (sandboxSelected ? (sandboxCatalog ?? []) : (hostDevinModelOptions ?? [])),
     [hostDevinModelOptions, sandboxSelected, sandboxCatalog],
+  );
+  // The signed-in Copilot account's models, each carrying its own effort ladder.
+  const copilotModelOptions = useMemo(
+    () => (sandboxSelected ? (sandboxCatalog ?? []) : (hostCopilotModelOptions ?? [])),
+    [hostCopilotModelOptions, sandboxSelected, sandboxCatalog],
   );
   const piModelOptions = useMemo(
     () =>
@@ -4285,16 +4297,18 @@ function NewChatLandingContent({
       ];
     }
     if (supportsModelPicker && !supportsPermissionMode && !supportsCursorMode) {
+      const isCopilot = selectedNativeHarness === "copilot-native";
+      const modelOptions = isCopilot ? copilotModelOptions : piModelOptions;
       const modelValue =
-        piModelOptions.find((model) => model.id === pickedModel)?.displayName ??
-        defaultModelLabel(piModelOptions);
-      const thinkingLevelValue = normalizeEffortLabel(pickedEffort);
+        modelOptions.find((model) => model.id === pickedModel)?.displayName ??
+        defaultModelLabel(modelOptions);
+      const effortValue = normalizeEffortLabel(pickedEffort);
       return [
         { label: "Model", value: modelValue },
-        ...(selectedNativeHarness === "pi-native" && thinkingLevelValue
-          ? [{ label: "Thinking level", value: thinkingLevelValue }]
+        ...((selectedNativeHarness === "pi-native" || isCopilot) && effortValue
+          ? [{ label: isCopilot ? "Effort" : "Thinking level", value: effortValue }]
           : []),
-        ...sourceRows(piModelOptions),
+        ...sourceRows(modelOptions),
       ];
     }
     if (supportsPermissionMode) {
@@ -4419,6 +4433,7 @@ function NewChatLandingContent({
     codexModelOptions,
     piModelOptions,
     cursorModelOptions,
+    copilotModelOptions,
     pickedEffort,
     permissionMode,
     approvalMode,
@@ -4450,7 +4465,9 @@ function NewChatLandingContent({
             ? cursorModelOptions
             : selectedNativeHarness === "codex-native"
               ? codexModelOptions
-              : [];
+              : selectedNativeHarness === "copilot-native"
+                ? copilotModelOptions
+                : [];
   const pickerModelsLoading =
     sandboxCatalogPending ||
     (!sandboxSelected &&
@@ -4465,7 +4482,9 @@ function NewChatLandingContent({
               ? hostDevinModelsLoading
               : selectedNativeHarness === "cursor-native"
                 ? hostCursorModelsLoading
-                : false));
+                : selectedNativeHarness === "copilot-native"
+                  ? hostCopilotModelsLoading
+                  : false));
   const pickerModelsError = sandboxSelected
     ? sandboxCatalogError || sandboxDefaultCatalogError
       ? new Error((sandboxCatalogError ?? sandboxDefaultCatalogError)!)
@@ -4478,7 +4497,9 @@ function NewChatLandingContent({
           ? hostDevinModelsError
           : selectedNativeHarness === "cursor-native"
             ? hostCursorModelsError
-            : null;
+            : selectedNativeHarness === "copilot-native"
+              ? hostCopilotModelsError
+              : null;
   const modelCatalogLookupEnabled = sandboxSelected
     ? sandboxPreviewEnabled && sandboxInferenceConfigured
     : selectedNativeHarness !== null && canLoadHostModels(selectedNativeHarness);
@@ -4657,12 +4678,18 @@ function NewChatLandingContent({
     const effortModel = sandboxDefaultModelsEnabled
       ? picked
       : picked || codexModelOptions.find((option) => option.isDefault)?.id;
+    // A picked effort survives a model change only while the new model offers it.
+    const copilotEffortModel = picked || copilotModelOptions.find((option) => option.isDefault)?.id;
     const effort =
-      (sandboxDefaultModelsEnabled || selectedNativeHarness === "codex-native") &&
+      (sandboxDefaultModelsEnabled ||
+        selectedNativeHarness === "codex-native" ||
+        selectedNativeHarness === "copilot-native") &&
       !(
         sandboxDefaultModelsEnabled
           ? sandboxEffortLevels(pickerModelOptions, effortModel)
-          : codexEffortLevelsForModel(codexModelOptions, effortModel)
+          : selectedNativeHarness === "copilot-native"
+            ? codexEffortLevelsForModel(copilotModelOptions, copilotEffortModel)
+            : codexEffortLevelsForModel(codexModelOptions, effortModel)
       ).includes(pickedEffort)
         ? ""
         : pickedEffort;
@@ -4920,6 +4947,7 @@ function NewChatLandingContent({
     "pi-native": availablePiModels,
     "devin-native": hostDevinModelOptions,
     "cursor-native": availableCursorModels,
+    "copilot-native": hostCopilotModelOptions,
   };
   const pickerEntrySummaries = Object.fromEntries(
     [...harnessEntries, ...agentEntries].map((agent) => {
@@ -4943,7 +4971,9 @@ function NewChatLandingContent({
                 ? devinModelOptions
                 : native.iconKind === "cursor"
                   ? cursorModelOptions
-                  : [];
+                  : native.iconKind === "copilot"
+                    ? copilotModelOptions
+                    : [];
       const savedFusion = fusionOption(catalog)?.fusion;
       // Preserve saved IDs while host data is absent; an empty result is authoritative.
       const hostCatalogUnavailable =
@@ -4963,7 +4993,7 @@ function NewChatLandingContent({
       );
       const efforts = native.iconKind === "pi" ? PI_NATIVE_EFFORTS : CLAUDE_NATIVE_EFFORTS;
       const effort =
-        native.iconKind === "codex"
+        native.iconKind === "codex" || native.iconKind === "copilot"
           ? normalizeEffortLabel(saved.effort ?? "")
           : efforts.find((option) => option.value === saved.effort)?.label;
       return [agent.id, [compactModelTriggerLabel(label), effort].filter(Boolean).join(" ")];
@@ -5062,7 +5092,9 @@ function NewChatLandingContent({
             ? cursorModelOptions
             : selectedNativeHarness === "codex-native"
               ? codexModelOptions
-              : [];
+              : selectedNativeHarness === "copilot-native"
+                ? copilotModelOptions
+                : [];
   const projectDefaultModelValid =
     projectDefaultModel != null && projectModelVocab.some((m) => m.id === projectDefaultModel)
       ? projectDefaultModel
@@ -5155,6 +5187,25 @@ function NewChatLandingContent({
           : "",
       );
     }
+    if (selectedNativeHarness === "copilot-native") {
+      const seededCopilotModel =
+        projectSeed(copilotModelOptions) ??
+        (stored.model != null && copilotModelOptions.some((model) => model.id === stored.model)
+          ? stored.model
+          : "");
+      setPickedModel(seededCopilotModel);
+      // Keep a remembered effort only while the seeded model still offers it.
+      seedEffort(
+        projectEffortSeed(copilotModelOptions, seededCopilotModel),
+        stored.effort != null &&
+          codexEffortLevelsForModel(
+            copilotModelOptions,
+            seededCopilotModel || (copilotModelOptions.find((m) => m.isDefault)?.id ?? null),
+          ).includes(stored.effort)
+          ? stored.effort
+          : "",
+      );
+    }
     if (supportsPermissionMode) {
       setPermissionMode(
         resolve(CLAUDE_NATIVE_PERMISSION_MODES, CLAUDE_NATIVE_DEFAULT_PERMISSION_MODE),
@@ -5241,6 +5292,7 @@ function NewChatLandingContent({
     codexModelOptions,
     piModelOptions,
     cursorModelOptions,
+    copilotModelOptions,
     projectDefaultModel,
     projectDefaultEffort,
     readRememberedHarnessOptions,
@@ -6825,7 +6877,8 @@ function NewChatLandingContent({
           agentSupportsPermissionMode ||
           selectedNativeHarness === "pi-native" ||
           nativeAgent?.harness === "codex-native" ||
-          nativeAgent?.harness === "devin-native") &&
+          nativeAgent?.harness === "devin-native" ||
+          nativeAgent?.harness === "copilot-native") &&
         pickedEffort
           ? pickedEffort
           : null;
@@ -7273,7 +7326,9 @@ function NewChatLandingContent({
           supportsAgySkipPermissions: agentSupportsAgySkip,
           supportsModelPicker: agentSupportsModelPicker || nativeAgent?.harness === "codex-native",
           supportsEffortPicker:
-            selectedNativeHarness === "pi-native" || selectedNativeHarness === "codex-native",
+            selectedNativeHarness === "pi-native" ||
+            selectedNativeHarness === "codex-native" ||
+            selectedNativeHarness === "copilot-native",
           permissionMode,
           approvalMode,
           bypassSandbox,

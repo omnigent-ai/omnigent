@@ -28,6 +28,7 @@ export const HARNESS_DESCRIPTIONS: Readonly<Record<NativeHarnessId, string>> = {
   "cursor-native": "An AI editor with agents for navigating and editing code.",
   "pi-native": "A minimal, extensible terminal coding agent.",
   "devin-native": "Cognition’s autonomous coding agent.",
+  "copilot-native": "GitHub’s coding agent in your terminal.",
   "antigravity-native": "Google’s agent platform for software development.",
   "kiro-native": "An agentic IDE for spec-driven development.",
   "qwen-native": "An open-source terminal coding agent powered by Qwen.",
