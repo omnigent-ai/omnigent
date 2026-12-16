@@ -8,7 +8,7 @@ here. Each use spawns a short-lived ``genie app-server`` on the host's real
 
 Spawning costs seconds (Genie mints a token and probes its workspace at
 startup), so readiness ticks keep reading Genie's config file
-(:func:`omnigent.onboarding.harness_workspaces.genie_workspaces`); this module
+(:func:`omnigent.onboarding.harness_install.genie_onboarded`); this module
 is for reads and changes a person asked for.
 
 Genie's methods are its ``account/databricks/*`` requests, plus upstream's
@@ -147,7 +147,11 @@ class GenieAppServer:
         try:
             try:
                 await session.start_app_server()
-            except (ConnectionError, TimeoutError) as exc:
+            except AppServerError as exc:
+                # Genie answered `initialize` with an error.
+                raise GenieAppServerError(exc.detail or "Genie refused to start.") from exc
+            except (ConnectionError, TimeoutError, RuntimeError, OSError) as exc:
+                # Genie exited or hung, or couldn't be run at all (not executable, gone).
                 raise GenieAppServerError(
                     _last_line(await session.stderr_text()) or "Genie did not start."
                 ) from exc
@@ -306,6 +310,7 @@ async def genie_cli_version(binary: str | None = None) -> str | None:
         stdout, _ = await asyncio.wait_for(process.communicate(), timeout=_GENIE_VERSION_TIMEOUT_S)
     except TimeoutError:
         process.kill()
+        await process.wait()
         return None
     match = _VERSION_PATTERN.search(stdout.decode(errors="replace"))
     return match.group(0) if match else None

@@ -369,3 +369,14 @@ async def test_a_missing_genie_is_reported_as_not_installed(
     with pytest.raises(GenieAppServerError, match="genie is not installed"):
         async with GenieAppServer.open():
             pass
+
+
+async def test_a_genie_that_cannot_be_run_is_reported_not_raised(tmp_path: Path) -> None:
+    """A Genie path without the exec bit is a "did not start" refusal, not a crash."""
+    binary = tmp_path / "genie"
+    binary.write_text("#!/bin/sh\n")
+    binary.chmod(0o644)
+
+    with pytest.raises(GenieAppServerError):
+        async with GenieAppServer.open(str(binary)):
+            pass
