@@ -179,6 +179,7 @@
               "useFormState",
               "useFormStatus"
             ],
+            "allowTypeImports": true,
             "message": "The runtime still defaults to React 18; don't use React 19-only APIs."
           },
           {
