@@ -2120,6 +2120,51 @@ describe("useWorkspaceFileExists", () => {
     onlineMock.mockReturnValue(true);
   });
 
+  it("shares sibling lookups until a new directory listing replaces the old one", async () => {
+    const client = new QueryClient();
+    const key = ["workspace-dir-listing", "conv_files", "docs"];
+    let reads = 0;
+    const files = Array.from({ length: 100 }, (_, i) => ({
+      ...dirEntry(`docs/${i}.md`),
+      get path() {
+        reads++;
+        return `docs/${i}.md`;
+      },
+    }));
+    // A directory changed between pages. Keep the first answer, as a linear search would.
+    client.setQueryData(key, {
+      files: [...files, dirEntry("docs/99.md", "directory")],
+      truncated: true,
+    });
+    const { result } = renderHook(
+      () => ({
+        first: useWorkspaceFileExists("conv_files", "docs/0.md"),
+        last: useWorkspaceFileExists("conv_files", "docs/99.md"),
+        sibling: useWorkspaceFileExists("conv_files", "docs/98.md"),
+        missing: useWorkspaceFileExists("conv_files", "docs/missing.md"),
+      }),
+      {
+        wrapper: ({ children }) => (
+          <QueryClientProvider client={client}>{children}</QueryClientProvider>
+        ),
+      },
+    );
+
+    expect(result.current.first.exists).toBe(true);
+    expect(result.current.last).toEqual({ exists: true, isDirectory: false, settled: true });
+    expect(result.current.sibling.exists).toBe(true);
+    expect(result.current.missing.settled).toBe(false);
+    expect(reads).toBeLessThanOrEqual(2 * files.length);
+
+    act(() => {
+      client.setQueryData(key, { files: [dirEntry("docs/99.md", "directory")], truncated: false });
+    });
+    await waitFor(() => expect(result.current.last.isDirectory).toBe(true));
+    expect(result.current.last.exists).toBe(false);
+    expect(result.current.sibling).toEqual({ exists: false, isDirectory: false, settled: true });
+    expect(result.current.missing.settled).toBe(true);
+  });
+
   it("checks the parent through the workspace API, leaving a miss open when it has more", async () => {
     vi.mocked(listDirectoryViaWorkspaceApi).mockResolvedValueOnce(
       apiListing(["docs/target.md"], true),

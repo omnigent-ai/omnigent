@@ -1123,6 +1123,30 @@ interface DirListingPage {
 
 const FILE_EXISTENCE_SCAN_LIMIT = 10_000;
 
+// Sibling citations share React Query's immutable listing. A single citation needs no index.
+const entriesByListing = new WeakMap<readonly WorkspaceFile[], Map<string, WorkspaceFile> | null>();
+
+function findListingEntry(
+  files: readonly WorkspaceFile[],
+  path: string,
+): WorkspaceFile | undefined {
+  const cached = entriesByListing.get(files);
+  if (cached) return cached.get(path);
+  if (cached === undefined) {
+    entriesByListing.set(files, null);
+    return files.find((file) => file.path === path);
+  }
+
+  const byPath = new Map<string, WorkspaceFile>();
+  for (const file of files) {
+    // A path can recur across pages. Match the first entry just like find().
+    const key = file.path;
+    if (!byPath.has(key)) byPath.set(key, file);
+  }
+  entriesByListing.set(files, byPath);
+  return byPath.get(path);
+}
+
 async function fetchDirEntriesTolerant(
   conversationId: string,
   dirPath: string,
@@ -1253,7 +1277,7 @@ export function useWorkspaceFileExists(
   // not run-and-found-nothing — it must never read as "verified absent".
   if (!candidate) return { exists: false, isDirectory: false, settled: false };
   const listing = query.data ?? null;
-  const entry = listing?.files.find((e) => e.path === candidate);
+  const entry = listing && findListingEntry(listing.files, candidate);
   // Only a listing that genuinely completed proves absence: errors and
   // unavailable-runner responses (data === null) leave the answer open. A
   // hit settles even a truncated page, but a miss on a truncated page
