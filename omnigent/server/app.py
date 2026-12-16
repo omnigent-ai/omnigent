@@ -2993,10 +2993,15 @@ def create_app(
                     server_metrics, otel_publisher=server_metrics_otel
                 )
             )
+            push_factory = app_inst.state.factory_push
+            stop_push = push_factory.push_on_writes() if push_factory is not None else None
             try:
                 with monitor_event_loop():
                     yield
             finally:
+                if stop_push is not None:
+                    stop_push()
+                    await push_factory.stop_push()
                 metrics_publish_task.cancel()
                 with suppress(asyncio.CancelledError):
                     await metrics_publish_task
@@ -3772,6 +3777,22 @@ def create_app(
         if plane == "project"
         else app.state.role_session_create
     )
+    # Project plane only: plans a ticket write's events right after commit, with the outbox's
+    # settings, so a turn is delivered through turn_delivery without waiting for the outbox.
+    app.state.factory_push = (
+        FactoryNotifications(
+            app.state.factory,
+            deliver_factory_turn,
+            owner_scope=factory_owner_scope,
+            batch_writes_enabled=lambda: deployment_gate_enabled(
+                lambda: app.state.feature_flags.enabled(Feature.FACTORY_DIGEST_WRITES),
+                "factory_digest_writes",
+            ),
+        )
+        if plane == "project" and app.state.factory is not None
+        else None
+    )
+
     queues = (startup_inputs, factory_inputs)
     for inputs in {id(queue): queue for queue in queues if queue is not None}.values():
         inputs.session_access = app.state.factory

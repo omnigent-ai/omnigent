@@ -106,9 +106,36 @@ from omnigent.util.backoff import retry_delay
 if TYPE_CHECKING:
     from omnigent.entities import Conversation, Project
     from omnigent.factory.identity_store import ProjectIdentity
-    from omnigent.factory.runtime import FactoryRuntime
+    from omnigent.factory.runtime import FactoryRuntime, TicketActivityChange
 
 _logger = logging.getLogger(__name__)
+
+#: Failures a push expects, such as an unreachable session plane or a storage blip; the
+#: outbox delivers such an event later, so only other errors are logged with a traceback.
+_PUSH_FAILURES = (
+    ConnectionError,
+    OSError,
+    TimeoutError,
+    SQLAlchemyError,
+    TicketStoreError,
+    EnvelopeDecodeError,
+    EnvelopeCipherUnavailableError,
+)
+
+
+def _log_push_failure(ticket_id: str, error: Exception, *, event_id: str | None = None) -> None:
+    """Report a failed push at warning, with the traceback at debug; other errors are logged
+    in full."""
+    subject = f"event {event_id}" if event_id else f"ticket {ticket_id}"
+    if isinstance(error, _PUSH_FAILURES):
+        _logger.warning(
+            "Ticket activity push for %s failed (%s); the outbox will deliver it",
+            subject,
+            type(error).__name__,
+        )
+        _logger.debug("Ticket activity push failure for %s", subject, exc_info=error)
+    else:
+        _logger.error("Could not push ticket activity for %s", subject, exc_info=error)
 
 
 @telemetry_guarded
@@ -154,6 +181,8 @@ _LANES = (
 PENDING_MAX_AGE_SECONDS = 24 * 3600
 HANDOFF_SAVE_GRACE_SECONDS = 3600
 DELIVERY_TIMEOUT_SECONDS = 600
+#: Longest a push from a ticket write may run; an unsettled event stays for the outbox.
+PUSH_TIMEOUT_SECONDS = 5.0
 #: Most comments relayed on one ticket in review per window, so two agents can't loop.
 RELAY_LIMIT = 30
 RELAY_WINDOW_SECONDS = 3600.0
@@ -370,6 +399,9 @@ class FactoryNotifications:
         self._wake = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
         self._delivery_tasks: set[asyncio.Task[bool | None]] = set()
+        self._push_tasks: set[asyncio.Task[None]] = set()
+        # Pushes run one at a time, in write order, as the outbox plans its events.
+        self._push_lock = asyncio.Lock()
         self._stops: list[Callable[[], None]] = []
         self._enabled: Callable[[], bool] = lambda: True
 
@@ -402,6 +434,91 @@ class FactoryNotifications:
                 await self._task
         for task in tuple(self._delivery_tasks):
             task.cancel()
+
+    def push_on_writes(self) -> Callable[[], None]:
+        """Plan the events each ticket write records, from its writer's replica, right after
+        commit. Each event is planned and settled as the outbox would; one left unsettled
+        stays pending for the outbox. Needs the running loop; returns the stop function.
+        """
+        loop = asyncio.get_running_loop()
+
+        def written(change: TicketActivityChange) -> None:
+            if change.events:
+                # Runs on the writer's thread; the task is created on the loop.
+                with contextlib.suppress(RuntimeError):
+                    loop.call_soon_threadsafe(self._spawn_push, change)
+
+        return self._runtime.on_ticket_events(written)
+
+    def _spawn_push(self, change: TicketActivityChange) -> None:
+        task = asyncio.create_task(self._push(change), name="factory-ticket-push")
+        self._push_tasks.add(task)
+        task.add_done_callback(self._push_tasks.discard)
+
+    async def _push(self, change: TicketActivityChange) -> None:
+        try:
+            async with self._push_lock, asyncio.timeout(PUSH_TIMEOUT_SECONDS):
+                await self._deliver_written(change)
+        except TimeoutError:
+            _logger.warning(
+                "Ticket activity push for %s timed out; the outbox will deliver it",
+                change.ticket_id,
+            )
+        except Exception as error:  # noqa: BLE001 - Logged by kind; the outbox still holds it.
+            _log_push_failure(change.ticket_id, error)
+
+    async def _deliver_written(self, change: TicketActivityChange) -> None:
+        """Plan the written events in the outbox's order, then deliver the digest ones now due.
+
+        Each event is re-read first, so one already settled or claimed by the outbox, or by an
+        earlier event in this push, is left alone.
+        """
+        with workspace_scope(change.workspace_id):
+            project = await asyncio.to_thread(self._runtime.project, change.project_id)
+            if project is None:
+                return
+            owner_scope = await asyncio.to_thread(self._owner_scope, project.user_id)
+            with owner_scope:
+                if not await asyncio.to_thread(self._runtime.project_active, project):
+                    return
+                due: list[TicketEvent] = []
+                try:
+                    for written in change.events:
+                        try:
+                            event = await self._current(written)
+                            if event is None:
+                                continue
+                            if event.notification_state in _IMMEDIATE_STATES:
+                                state = await self._event(project, event)
+                                if state is None:
+                                    continue
+                                await self._settle_all([event], state)
+                                event = await self._current(event)
+                                if event is None:
+                                    continue
+                            if event.notification_state == NOTIFICATION_DIGEST_PENDING and (
+                                self._digest_due(event)
+                            ):
+                                due.append(event)
+                        except Exception as error:  # noqa: BLE001 - Logged by kind; left pending.
+                            _log_push_failure(change.ticket_id, error, event_id=written.id)
+                    if due:
+                        await self._digest_events(project, due)
+                except Exception as error:  # noqa: BLE001 - Logged by kind; left pending.
+                    _log_push_failure(change.ticket_id, error)
+                finally:
+                    self._pass_roles.pop(project.id, None)
+
+    async def _current(self, event: TicketEvent) -> TicketEvent | None:
+        """The event as stored now, or ``None`` when it can't be read."""
+        return await asyncio.to_thread(self._runtime.tickets.notification_event, event)
+
+    async def stop_push(self) -> None:
+        """Cancel pushes still running; the events they hold stay pending for the outbox."""
+        tasks = tuple(self._push_tasks)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     def _delivery_finished(self, task: asyncio.Task[bool | None]) -> None:
         self._delivery_tasks.discard(task)

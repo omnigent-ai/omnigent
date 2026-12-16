@@ -2271,7 +2271,7 @@ class SqlAlchemyProjectTicketStore:
             next_cursor,
         )
 
-    def notification_event(self, event: PendingNotification) -> TicketEvent | None:
+    def notification_event(self, event: PendingNotification | TicketEvent) -> TicketEvent | None:
         """Load an outbox event only after its workspace and project gates pass."""
         if current_workspace_id() != event.workspace_id:
             raise TicketStoreError("notification payload requires its workspace scope")

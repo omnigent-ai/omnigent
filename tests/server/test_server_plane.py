@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from pathlib import Path
 from typing import Any
@@ -10,8 +11,17 @@ import httpx
 import pytest
 from fastapi import FastAPI, Request
 
+from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+from omnigent.factory.ticket_store import (
+    NOTIFICATION_AWAITING_WORKER,
+    NOTIFICATION_PENDING,
+    NOTIFICATION_QUEUED,
+    NOTIFICATION_ROUTER_PENDING,
+)
+from omnigent.planes.api import TurnDeliveryRequest
 from omnigent.planes.guards import CONVERSATION_READS, PlaneWriteError
+from omnigent.planes.inprocess import InProcessTurnDelivery
 from omnigent.planes.routes import (
     PROJECT_SERVED_NOW,
     SHARED_ROUTES,
@@ -19,12 +29,26 @@ from omnigent.planes.routes import (
     route_identity,
 )
 from omnigent.server import app as app_module
+from omnigent.server.auth import LEVEL_OWNER
 from omnigent.stores.conversation_store import ConversationStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests.server.test_factory_access import ALICE, AS_ALICE, AS_BOB, _app
 
 FACTORY_PATH = "/v1/projects/{project_id}/factory"
+# Ticket writes the project plane serves, so their events are planned after commit.
+PROJECT_TICKET_WRITES = {
+    ("/v1/projects/{project_id}/tickets:delete-all", "POST"),
+    ("/v1/projects/{project_id}/tickets", "POST"),
+    ("/v1/projects/{project_id}/tickets/{ticket_id}", "PATCH"),
+    ("/v1/projects/{project_id}/tickets/{ticket_id}/owner", "POST"),
+    ("/v1/projects/{project_id}/tickets/{ticket_id}/comments", "POST"),
+    ("/v1/projects/{project_id}/tickets/{ticket_id}/sign-offs", "POST"),
+    ("/v1/projects/{project_id}/tickets/{ticket_id}/sessions/{session_id}", "PUT"),
+    ("/v1/projects/{project_id}/tickets/{ticket_id}/sessions/{session_id}", "DELETE"),
+    ("/v1/projects/{project_id}/tickets/{ticket_id}/seen", "POST"),
+}
 
 
 @pytest.fixture
@@ -173,8 +197,8 @@ async def test_plane_route_mounting(
         assert {route_identity(entry.route) for entry in recorded} == PROJECT_SERVED_NOW | set(
             SHARED_ROUTES
         )
-        assert routes == {(FACTORY_PATH, "GET"), ("/health", "GET")}
-        assert len(app.routes) == 2
+        assert routes == {(FACTORY_PATH, "GET"), ("/health", "GET"), *PROJECT_TICKET_WRITES}
+        assert len(app.routes) == len(PROJECT_SERVED_NOW) + len(SHARED_ROUTES)
 
 
 @pytest.mark.asyncio
@@ -276,3 +300,198 @@ async def test_session_plane_keeps_the_existing_worker_lifespan(
     app = plane_app(plane)
     async with app.router.lifespan_context(app):
         assert started == ["harness", "seed", "beta-hooks", "retention", "notifications"]
+
+
+class _SessionPlane:
+    """A session-plane client that records each turn and can be made unreachable."""
+
+    def __init__(self, *, unreachable: bool = False) -> None:
+        self.unreachable = unreachable
+        self.calls: list[tuple[str, TurnDeliveryRequest]] = []
+
+    async def deliver(self, session_id: str, request: TurnDeliveryRequest) -> bool:
+        self.calls.append((session_id, request))
+        if self.unreachable:
+            raise ConnectionError("session plane unreachable")
+        return True
+
+    async def withdraw_forwards(
+        self, session_id: str, workspace_id: int, project_id: str, binding_id: str
+    ) -> int:
+        return 0
+
+
+def _project_with_lead_session(db_uri: str, factory) -> tuple[str, str]:
+    """A Factory project whose Lead works in one saved session; returns their ids."""
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+
+    project = SqlAlchemyProjectStore(db_uri).create(uuid.uuid4().hex, "Board", ALICE)
+    factory.settings.update(project.id, actor_user_id=ALICE, changes={"enabled": True})
+    lead = factory.identities.get_identity(project.id, LEAD_IDENTITY_UUID)
+    assert lead is not None
+    conversations = SqlAlchemyConversationStore(db_uri)
+    session = conversations.create_conversation(project_id=project.id)
+    # A project delivers only to sessions its owner owns.
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user(ALICE)
+    permissions.grant(ALICE, session.id, LEVEL_OWNER)
+    conversations.set_labels(session.id, {PROJECT_IDENTITY_LABEL_KEY: lead.id})
+    assert factory.identities.set_active_session(project.id, lead.id, session.id)
+    return project.id, session.id
+
+
+async def _until(condition, timeout: float = 10.0) -> None:
+    deadline = asyncio.get_running_loop().time() + timeout
+    while not condition():
+        assert asyncio.get_running_loop().time() < deadline, "timed out waiting for a push"
+        await asyncio.sleep(0.01)
+
+
+async def _pushes_done(worker, timeout: float = 10.0) -> None:
+    """Wait for the pushes a write scheduled, if it scheduled any, to finish."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while not worker._push_tasks and loop.time() < deadline:
+        await asyncio.sleep(0.01)
+    await asyncio.gather(*tuple(worker._push_tasks))
+
+
+async def _write_comment(client: httpx.AsyncClient, project_id: str) -> str:
+    created = await client.post(
+        f"/v1/projects/{project_id}/tickets", json={"title": "Fix login"}, headers=AS_ALICE
+    )
+    assert created.status_code < 300, created.text
+    ticket_id = created.json()["id"]
+    commented = await client.post(
+        f"/v1/projects/{project_id}/tickets/{ticket_id}/comments",
+        json={"text": "Ship it?"},
+        headers=AS_ALICE,
+    )
+    assert commented.status_code < 300, commented.text
+    return ticket_id
+
+
+@pytest.mark.asyncio
+async def test_project_plane_serves_ticket_writes_and_pushes_their_turns(
+    plane_app, db_uri: str
+) -> None:
+    app = plane_app("project")
+    delivery = _SessionPlane()
+    app.state.turn_delivery = delivery
+    project_id, lead_session = _project_with_lead_session(db_uri, app.state.factory)
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            ticket_id = await _write_comment(client, project_id)
+
+            def settled() -> bool:
+                comments = app.state.factory.tickets.list_events(project_id, ticket_id).items
+                # Wait for the final state, not the router claim the push passes through.
+                return all(
+                    e.notification_state in (NOTIFICATION_QUEUED, NOTIFICATION_AWAITING_WORKER)
+                    for e in comments
+                    if e.kind == "comment"
+                )
+
+            await _until(settled)
+    await _until(lambda: delivery.calls)
+    # The filing and the comment are two events, each delivered once to the Lead.
+    assert {session for session, _ in delivery.calls} == {lead_session}
+    assert len({request.stable_id for _, request in delivery.calls}) == len(delivery.calls)
+    comments = [
+        e
+        for e in app.state.factory.tickets.list_events(project_id, ticket_id, limit=100).items
+        if e.kind == "comment"
+    ]
+    assert [e.notification_state for e in comments] == [NOTIFICATION_QUEUED]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_push_leaves_the_write_and_its_turn_for_the_outbox(
+    plane_app, db_uri: str
+) -> None:
+    app = plane_app("project")
+    delivery = _SessionPlane(unreachable=True)
+    app.state.turn_delivery = delivery
+    project_id, _ = _project_with_lead_session(db_uri, app.state.factory)
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            ticket_id = await _write_comment(client, project_id)
+            await _until(lambda: delivery.calls)
+    comments = [
+        e
+        for e in app.state.factory.tickets.list_events(project_id, ticket_id, limit=100).items
+        if e.kind == "comment"
+    ]
+    assert [e.notification_state for e in comments] in (
+        [NOTIFICATION_PENDING],
+        [NOTIFICATION_ROUTER_PENDING],
+    )
+
+
+@pytest.mark.asyncio
+async def test_project_plane_default_delivery_leaves_pushed_turns_for_the_outbox(
+    plane_app, db_uri: str
+) -> None:
+    # The default in-process delivery refuses this turn from the project plane, so the push
+    # settles nothing and the outbox delivers the event.
+    app = plane_app("project")
+    assert isinstance(app.state.turn_delivery, InProcessTurnDelivery)
+    project_id, _ = _project_with_lead_session(db_uri, app.state.factory)
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            ticket_id = await _write_comment(client, project_id)
+            await _pushes_done(app.state.factory_push)
+    comments = [
+        e
+        for e in app.state.factory.tickets.list_events(project_id, ticket_id, limit=100).items
+        if e.kind == "comment"
+    ]
+    assert [e.notification_state for e in comments] in (
+        [NOTIFICATION_PENDING],
+        [NOTIFICATION_ROUTER_PENDING],
+    )
+
+
+@pytest.mark.parametrize("plane", ["all", "session"])
+def test_worker_planes_keep_the_outbox_and_no_push(plane_app, plane: str) -> None:
+    app = plane_app(plane)
+    assert app.state.factory_push is None
+    assert isinstance(app.state.turn_delivery, InProcessTurnDelivery)
+
+
+@pytest.mark.asyncio
+async def test_project_plane_ticket_writes_run_without_session_writes(
+    plane_app, db_uri: str
+) -> None:
+    # A read-only conversation store raises PlaneWriteError, which would surface as a 500.
+    app = plane_app("project")
+    project_id, session_id = _project_with_lead_session(db_uri, app.state.factory)
+    base = f"/v1/projects/{project_id}"
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            created = await client.post(
+                f"{base}/tickets", json={"title": "Fix login"}, headers=AS_ALICE
+            )
+            assert created.status_code < 300, created.text
+            ticket = f"{base}/tickets/{created.json()['id']}"
+            writes = [
+                ("PATCH", ticket, {"title": "Fix the login"}),
+                ("POST", f"{ticket}/owner", {"owner_id": ALICE, "expected_owner_id": None}),
+                ("PUT", f"{ticket}/sessions/{session_id}", {"involvement": "worker"}),
+                ("DELETE", f"{ticket}/sessions/{session_id}", None),
+                ("POST", f"{ticket}/seen", {"position": 0}),
+                ("POST", f"{base}/tickets:delete-all?dry_run=true", None),
+            ]
+            for method, url, body in writes:
+                response = await client.request(method, url, json=body, headers=AS_ALICE)
+                # Ownership handoffs sit behind their own gate, which answers 404 here.
+                expected = 404 if url.endswith("/owner") else 200
+                assert response.status_code == expected, f"{method} {url}: {response.text}"

@@ -56,7 +56,7 @@ from omnigent.factory.responder import (
     review_turn,
     ticket_batch_turn,
 )
-from omnigent.factory.runtime import FactoryRuntime
+from omnigent.factory.runtime import FactoryRuntime, TicketActivityChange
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.stages import REVIEW_STAGE_SETTING, project_stages, review_stage
 from omnigent.factory.ticket_store import (
@@ -4461,3 +4461,190 @@ async def test_recovered_skip_counts_only_the_committed_callback_choice(
     assert board.states(project, ticket) == [expected]
     assert notification_outcomes() == ({} if fault == "replay-changed-choice" else {"skipped": 1})
     assert commits == (2 if fault == "replay" else 1)
+
+
+class _Unreachable(_Sessions):
+    """A fake delivery whose first turn can't reach the session plane, then recovers."""
+
+    def __init__(self, mode: str) -> None:
+        super().__init__()
+        self.mode = mode
+        self.failed = False
+
+    async def __call__(self, session: Any, text: str, **options: Any) -> bool | None:
+        if not self.failed:
+            self.failed = True
+            if self.mode == "raises":
+                raise ConnectionError("session plane unreachable")
+            return None
+        return await super().__call__(session, text, **options)
+
+
+async def _pushed(worker: FactoryNotifications) -> None:
+    """Wait for the pushes that ticket writes on this loop have scheduled."""
+    await asyncio.sleep(0)
+    await asyncio.gather(*tuple(worker._push_tasks))
+
+
+def _comment_events(board: _Board, project: Project, ticket: str) -> list[TicketEvent]:
+    events = board.factory.tickets.list_events(project.id, ticket, limit=100).items
+    return [event for event in events if event.kind == "comment"]
+
+
+@pytest.mark.asyncio
+async def test_a_pushed_comment_is_delivered_once_and_the_outbox_leaves_it_alone(
+    board: _Board,
+) -> None:
+    project = board.project()
+    lead = board.lead(project)
+    ticket = board.ticket(project)
+    stop = board.worker.push_on_writes()
+    try:
+        board.comment(project, ticket, "Ship it?")
+        await _pushed(board.worker)
+        assert board.sent.to() == [lead]
+        assert board.states(project, ticket) == [NOTIFICATION_QUEUED]
+        # The outbox reads the settled event and sends nothing more.
+        await board.worker.run_pass()
+        assert board.sent.to() == [lead]
+    finally:
+        stop()
+        await board.worker.stop_push()
+
+
+@pytest.mark.asyncio
+async def test_without_a_push_the_outbox_delivers_a_write_alone(board: _Board) -> None:
+    project = board.project()
+    lead = board.lead(project)
+    ticket = board.ticket(project)
+    board.comment(project, ticket, "Ship it?")
+    assert board.sent.to() == []
+    await board.worker.run_pass()
+    assert board.sent.to() == [lead]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["unreachable", "raises"])
+async def test_a_failed_push_leaves_the_event_pending_for_the_outbox(
+    board: _Board, mode: str
+) -> None:
+    project = board.project()
+    lead = board.lead(project)
+    ticket = board.ticket(project)
+    flaky = _Unreachable(mode)
+    board.worker._deliver = flaky
+    stop = board.worker.push_on_writes()
+    try:
+        board.comment(project, ticket, "Ship it?")
+        await _pushed(board.worker)
+        # The router claim may already be recorded; either unsettled state is the outbox's.
+        [state] = board.states(project, ticket)
+        assert state in (NOTIFICATION_PENDING, NOTIFICATION_ROUTER_PENDING)
+        assert flaky.turns == []
+        await board.worker.run_pass()
+        assert flaky.to() == [lead]
+        assert board.states(project, ticket) == [NOTIFICATION_QUEUED]
+    finally:
+        stop()
+        await board.worker.stop_push()
+
+
+@pytest.mark.asyncio
+async def test_a_push_racing_the_outbox_shares_the_delivery_id(board: _Board) -> None:
+    project = board.project()
+    lead = board.lead(project)
+    ticket = board.ticket(project)
+    board.comment(project, ticket, "Ship it?")
+    change = TicketActivityChange(
+        current_workspace_id(),
+        project.id,
+        ticket,
+        0,
+        tuple(_comment_events(board, project, ticket)),
+    )
+    # Both may deliver before either settles; the session plane dedupes on the shared id.
+    await asyncio.gather(board.worker._deliver_written(change), board.worker.run_pass())
+    assert board.sent.to() and set(board.sent.to()) == {lead}
+    assert len({turn.stable_id for turn in board.sent.turns}) == 1
+    assert board.states(project, ticket) == [NOTIFICATION_QUEUED]
+
+
+@pytest.mark.asyncio
+async def test_a_person_filing_a_ticket_is_pushed_to_the_router_once(board: _Board) -> None:
+    project = board.project()
+    lead = board.lead(project)
+    stop = board.worker.push_on_writes()
+    try:
+        tickets.create_ticket(board.factory, board.person(project), title="Fix the login")
+        await _pushed(board.worker)
+        assert board.sent.to() == [lead]
+        # The outbox's own pass finds the creation already settled.
+        await board.worker.run_pass()
+        assert board.sent.to() == [lead]
+    finally:
+        stop()
+        await board.worker.stop_push()
+
+
+@pytest.mark.asyncio
+async def test_an_agent_filed_ticket_is_not_pushed_early(board: _Board) -> None:
+    project = board.project()
+    lead = board.lead(project)
+    stop = board.worker.push_on_writes()
+    try:
+        created = tickets.create_ticket(
+            board.factory, board.agent(project, lead), title="Agent filed"
+        )
+        await _pushed(board.worker)
+        assert board.sent.to() == []
+        assert board.states(project, created["id"], "created") == [NOTIFICATION_DIGEST_PENDING]
+    finally:
+        stop()
+        await board.worker.stop_push()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mention", [False, True], ids=["plain", "mentions-router"])
+async def test_a_pushed_creation_and_first_comment_settle_as_the_outbox_does(
+    board: _Board, mention: bool
+) -> None:
+    def scenario(push: bool) -> tuple[str, str, Project]:
+        project = board.project()
+        lead = board.lead(project)
+        identity = board.factory.identities.get_identity(project.id, LEAD_IDENTITY_UUID)
+        assert identity is not None
+        text = f"@{identity.name} on it" if mention else "On it"
+        stop = board.worker.push_on_writes() if push else None
+        try:
+            ticket = tickets.create_ticket(
+                board.factory, board.person(project), title="Fix the login"
+            )["id"]
+            board.comment(project, ticket, text)
+        finally:
+            if stop is not None:
+                stop()
+        return lead, ticket, project
+
+    async def settle(push: bool):
+        lead, ticket, project = scenario(push)
+        before = len(board.sent.turns)
+        if push:
+            await _pushed(board.worker)
+        else:
+            await board.worker.run_pass()
+        turns = [turn.session_id for turn in board.sent.turns[before:]]
+        states = (
+            board.states(project, ticket, "created"),
+            board.states(project, ticket, "comment"),
+        )
+        return lead, turns, states
+
+    loop_lead, loop_turns, loop_states = await settle(push=False)
+    push_lead, push_turns, push_states = await settle(push=True)
+    assert loop_turns and set(loop_turns) == {loop_lead}
+    assert push_turns and set(push_turns) == {push_lead}
+    assert len(push_turns) == len(loop_turns)
+    assert push_states == loop_states
+    if mention:
+        # The loop coalesces a mentioned first comment into its creation's turn.
+        assert len(loop_turns) == 1

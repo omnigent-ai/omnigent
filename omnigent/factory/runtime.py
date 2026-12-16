@@ -171,12 +171,17 @@ class IdentitySessionLive(OmnigentError):
 
 @dataclass(frozen=True)
 class TicketActivityChange:
-    """A committed ticket write; only a hint to recheck authorized state."""
+    """A committed ticket write; a hint to recheck authorized state.
+
+    :param events: The events the write recorded, when its writer has them. The
+        project plane plans these right after commit; other listeners ignore them.
+    """
 
     workspace_id: int
     project_id: str
     ticket_id: str
     position: int
+    events: tuple[TicketEvent, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1022,13 +1027,16 @@ class FactoryRuntime:
 
         return remove
 
-    def ticket_events_written(self, ticket: Ticket | TicketEvent) -> None:
-        """Tell the listeners a ticket write recorded activity. Runs no query."""
+    def ticket_events_written(
+        self, ticket: Ticket | TicketEvent, events: Sequence[TicketEvent] = ()
+    ) -> None:
+        """Tell the listeners a ticket write recorded activity, and its *events*. Runs no query."""
         change = TicketActivityChange(
             current_workspace_id(),
             ticket.project_id,
             ticket.ticket_id if isinstance(ticket, TicketEvent) else ticket.id,
             ticket.position if isinstance(ticket, TicketEvent) else ticket.next_event_position - 1,
+            tuple(events),
         )
         with self._lock:
             listeners = tuple(self._ticket_listeners)
