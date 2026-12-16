@@ -2171,9 +2171,15 @@ def _pr_json_unless_unchanged(
     finally:
         _bound_pr_token.reset(binding)
     if data is not None:
-        # GitHub works out mergeability after a push or a base move; read again until it has.
+        # GitHub works out an open PR's mergeability after a push or a base move; read again
+        # until it has. A merged or closed PR stays UNKNOWN, with nothing left to settle.
         merge_state = data.get("mergeStateStatus")
-        unknown = isinstance(merge_state, str) and merge_state.upper() == "UNKNOWN"
+        state = data.get("state")
+        unknown = (
+            isinstance(merge_state, str)
+            and merge_state.upper() == "UNKNOWN"
+            and not (isinstance(state, str) and state.upper() in ("MERGED", "CLOSED"))
+        )
         github_etag_reads.keep(
             read,
             data,

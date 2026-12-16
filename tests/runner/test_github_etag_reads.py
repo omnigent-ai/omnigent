@@ -43,6 +43,7 @@ class FakeGitHub:
     pr_reads: int = 0
     echo_etags: bool = True
     merge_state: str = "CLEAN"
+    state: str = "OPEN"
     # Whether the token may read checks; gh drops ``statusCheckRollup`` when it may not.
     checks_readable: bool = True
     # The timeout each REST probe ran with.
@@ -63,6 +64,7 @@ class FakeGitHub:
             self.pr_reads += 1
             pr = {"number": 7, "url": _URL, "title": self.title, "headRefOid": self.head}
             pr["mergeStateStatus"] = self.merge_state
+            pr["state"] = self.state
             if self.checks_readable:
                 pr["statusCheckRollup"] = []
             return 0, json.dumps({**pr, "read": self.pr_reads}), ""
@@ -171,6 +173,16 @@ def test_a_read_whose_merge_state_is_still_unknown_isnt_reused(github: FakeGitHu
     assert not github_etag_reads._kept
     github.merge_state = "BEHIND"
     assert [_read()["read"] for _ in range(3)] == [6, 7, 7]
+
+
+@pytest.mark.parametrize("state", ["MERGED", "CLOSED"])
+def test_a_pr_no_longer_open_is_reused_though_its_merge_state_is_unknown(
+    github: FakeGitHub, state: str
+) -> None:
+    # GitHub reports no mergeability for a merged or closed PR; there's nothing left to settle.
+    github.merge_state, github.state = "UNKNOWN", state
+
+    assert [_read()["read"] for _ in range(4)] == [1, 2, 2, 2]
 
 
 def test_a_head_that_isnt_a_commit_sha_is_never_probed(github: FakeGitHub) -> None:
